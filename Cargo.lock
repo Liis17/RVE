@@ -1053,6 +1053,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-nav"
+version = "0.1.0"
+dependencies = [
+ "glam",
+]
+
+[[package]]
 name = "engine-network"
 version = "0.7.0"
 dependencies = [
