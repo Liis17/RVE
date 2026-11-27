@@ -3,12 +3,17 @@
 mod heightfield;
 mod navmesh;
 mod navmesh_format;
+mod query;
 
 use glam::{Vec2, Vec3};
 
 pub use heightfield::{CompactHeightfield, Heightfield, MAX_GRID_CELLS, MAX_SPANS};
 pub use navmesh::{MAX_DETAIL_TRIANGLES, MAX_NAV_POLYGONS, NavMesh, NavPolygon, NavPortal};
 pub use navmesh_format::{NAV_FORMAT_VERSION, NavFormatError};
+pub use query::{
+    MAX_PATH_POINTS, MAX_SEARCH_NODES, NavGraph, NearestPoint, PathResult, PathStatus,
+    RaycastResult,
+};
 
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
