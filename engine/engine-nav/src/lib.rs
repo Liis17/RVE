@@ -186,9 +186,8 @@ pub fn bake_navmesh(
     exclusions: &[ConvexVolume],
     config: NavConfig,
 ) -> Result<NavMesh, BakeError> {
-    let source = Heightfield::rasterize(triangles, config)?;
-    let compact = source.compact(exclusions, config)?;
-    NavMesh::bake(&source, compact, config)
+    let compact = bake_compact_heightfield(triangles, exclusions, config)?;
+    NavMesh::bake(compact, config)
 }
 
 #[cfg(test)]

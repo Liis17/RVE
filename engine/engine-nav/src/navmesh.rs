@@ -1,9 +1,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
-use crate::heightfield::{CompactHeightfield, CompactSpanRecord, Heightfield};
+use crate::heightfield::{CompactHeightfield, CompactSpanRecord};
 use crate::{BakeError, NavConfig};
 
 pub const MAX_NAV_POLYGONS: usize = 65_535;
@@ -24,6 +24,8 @@ pub struct NavPolygon {
 }
 
 /// Переход между соседними полигонами по общему отрезку.
+///
+/// `left` и `right` заданы относительно направления от полигона `from` к `to`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NavPortal {
     pub from: u32,
@@ -63,19 +65,16 @@ struct Rect {
     x1: usize,
     z1: usize,
     region: u32,
-    layer: usize,
 }
 
-/// Ключ угла сетки: регион, слой и целочисленные координаты угла.
-type CornerKey = (u32, usize, usize, usize);
+/// Угол прямоугольника: индекс прямоугольника и координаты угла в сетке ячеек.
+type RectCorner = (usize, usize, usize);
+
+/// Высоты клеток, покрытых прямоугольниками: ключ — прямоугольник и координаты клетки.
+type RectCellHeights = HashMap<RectCorner, f32>;
 
 impl NavMesh {
-    /// Строит полигоны по компактному полю; `source` даёт высоты углов detail mesh.
-    pub(crate) fn bake(
-        source: &Heightfield,
-        field: CompactHeightfield,
-        config: NavConfig,
-    ) -> Result<Self, BakeError> {
+    pub(crate) fn bake(field: CompactHeightfield, config: NavConfig) -> Result<Self, BakeError> {
         config.validate()?;
         let records = field.records();
         if records.is_empty() {
@@ -109,18 +108,16 @@ impl NavMesh {
         assign_layers(&mut nodes);
 
         let (rectangles, node_rect) = cover_regions(&nodes, field.cell_size(), config)?;
-        let heights = corner_heights(&nodes);
+        let heights = rect_cell_heights(&nodes, &node_rect);
         let mut vertices = Vec::new();
-        let mut vertex_map: HashMap<CornerKey, u32> = HashMap::new();
+        let mut vertex_map: HashMap<RectCorner, u32> = HashMap::new();
         let mut polygons = Vec::with_capacity(rectangles.len());
-        for rect in &rectangles {
+        for (rect_index, rect) in rectangles.iter().enumerate() {
             let mut corner = |x: usize, z: usize| {
                 corner_vertex(
                     &field,
-                    source,
                     &heights,
-                    (rect.region, rect.layer, x, z),
-                    config.max_climb,
+                    (rect_index, x, z),
                     &mut vertices,
                     &mut vertex_map,
                 )
@@ -150,7 +147,7 @@ impl NavMesh {
             });
         }
 
-        let portals = build_portals(&nodes, &node_rect, &field, config.max_climb);
+        let portals = build_portals(&nodes, &node_rect, &rectangles, &field, config.max_climb);
         if portals.len() > MAX_NAV_PORTALS {
             return Err(BakeError::PolygonBudgetExceeded);
         }
@@ -429,12 +426,15 @@ fn cover_regions(
             .or_default()
             .insert((node.cell_z, node.cell_x), index);
     }
+    // Прямоугольник растёт только между клетками почти одной высоты: ступень выше
+    // 2·cell_height делит покрытие, поэтому плоскость полигона не смешивает этажи.
+    let rect_step = 2.0 * config.cell_height;
     let max_side = ((config.edge_max_len / cell_size) + 1.0e-3)
         .floor()
         .max(1.0) as usize;
     let mut rectangles = Vec::new();
     let mut node_rect = vec![usize::MAX; nodes.len()];
-    for ((region, layer), cells) in layers {
+    for ((region, _layer), cells) in layers {
         let mut used = BTreeSet::new();
         for (&(z, x), &start_node) in &cells {
             if used.contains(&(z, x)) {
@@ -447,11 +447,7 @@ fn cover_regions(
                     break;
                 };
                 if used.contains(&(z, x1))
-                    || !height_neighbors(
-                        nodes[previous].floor,
-                        nodes[candidate].floor,
-                        config.max_climb,
-                    )
+                    || !height_neighbors(nodes[previous].floor, nodes[candidate].floor, rect_step)
                 {
                     break;
                 }
@@ -467,7 +463,7 @@ fn cover_regions(
                                 && height_neighbors(
                                     nodes[below].floor,
                                     nodes[above].floor,
-                                    config.max_climb,
+                                    rect_step,
                                 )
                         }
                         _ => false,
@@ -492,7 +488,6 @@ fn cover_regions(
                 x1,
                 z1,
                 region,
-                layer,
             });
             if rectangles.len() > MAX_NAV_POLYGONS {
                 return Err(BakeError::PolygonBudgetExceeded);
@@ -502,76 +497,66 @@ fn cover_regions(
     Ok((rectangles, node_rect))
 }
 
-/// Усредняет высоты поверхностей региона и слоя в каждом углу сетки.
-fn corner_heights(nodes: &[RegionNode]) -> HashMap<CornerKey, f32> {
-    let mut sums = HashMap::<CornerKey, (f32, u32)>::new();
-    for node in nodes.iter().filter(|node| node.region != 0) {
-        for (x, z) in [
-            (node.cell_x, node.cell_z),
-            (node.cell_x + 1, node.cell_z),
-            (node.cell_x + 1, node.cell_z + 1),
-            (node.cell_x, node.cell_z + 1),
-        ] {
-            let entry = sums
-                .entry((node.region, node.layer, x, z))
-                .or_insert((0.0, 0));
-            entry.0 += node.floor;
-            entry.1 += 1;
-        }
-    }
-    sums.into_iter()
-        .map(|(key, (sum, count))| (key, sum / count as f32))
+/// Высоты клеток каждого прямоугольника: только клеток самого прямоугольника.
+///
+/// Углы прямоугольника не смешивают поверхности соседних прямоугольников, поэтому
+/// полигон остаётся плоским между собственными клетками.
+fn rect_cell_heights(nodes: &[RegionNode], node_rect: &[usize]) -> RectCellHeights {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| node_rect[*index] != usize::MAX)
+        .map(|(index, node)| ((node_rect[index], node.cell_x, node.cell_z), node.floor))
         .collect()
 }
 
-/// Высота угла по исходным поверхностям: среднее по поверхностям четырёх ячеек вокруг угла,
-/// которые лежат в пределах `max_climb` от опорной высоты региона. Так граница региона
-/// не теряет соседнюю колонку, отброшенную фильтрами.
-fn corner_vertex(
-    field: &CompactHeightfield,
-    source: &Heightfield,
-    heights: &HashMap<CornerKey, f32>,
-    key: CornerKey,
-    max_climb: f32,
-    vertices: &mut Vec<Vec3>,
-    vertex_map: &mut HashMap<CornerKey, u32>,
-) -> u32 {
-    if let Some(&index) = vertex_map.get(&key) {
-        return index;
-    }
-    let (_, _, x, z) = key;
-    let reference = heights.get(&key).copied().unwrap_or(0.0);
+/// Высота угла — среднее высот клеток прямоугольника, касающихся угла.
+fn corner_height(heights: &RectCellHeights, rect: usize, x: usize, z: usize) -> f32 {
     let mut sum = 0.0_f32;
     let mut count = 0_u32;
     for cell_z in [z.checked_sub(1), Some(z)].into_iter().flatten() {
         for cell_x in [x.checked_sub(1), Some(x)].into_iter().flatten() {
-            for floor in source.floors_at(cell_x, cell_z) {
-                if (floor - reference).abs() <= max_climb {
-                    sum += floor;
-                    count += 1;
-                }
+            if let Some(&floor) = heights.get(&(rect, cell_x, cell_z)) {
+                sum += floor;
+                count += 1;
             }
         }
     }
-    let y = if count == 0 {
-        reference
-    } else {
-        sum / count as f32
-    };
+    if count == 0 { 0.0 } else { sum / count as f32 }
+}
+
+fn corner_vertex(
+    field: &CompactHeightfield,
+    heights: &RectCellHeights,
+    key: RectCorner,
+    vertices: &mut Vec<Vec3>,
+    vertex_map: &mut HashMap<RectCorner, u32>,
+) -> u32 {
+    if let Some(&index) = vertex_map.get(&key) {
+        return index;
+    }
+    let (rect, x, z) = key;
     let xz = field.world_at_cell_corner(x, z);
     let index = vertices.len() as u32;
-    vertices.push(Vec3::new(xz.x, y, xz.y));
+    vertices.push(Vec3::new(xz.x, corner_height(heights, rect, x, z), xz.y));
     vertex_map.insert(key, index);
     index
 }
 
+/// Порталы между полигонами: одно прямолинейное общее ребро на пару полигонов и линию шва.
+///
+/// Соседние клетки одного шва сливаются в один портал; иначе funnel ограничивался бы одной
+/// клеткой перехода. `left` и `right` заданы относительно направления от `from` к `to`,
+/// где `from` — полигон с меньшим индексом.
 fn build_portals(
     nodes: &[RegionNode],
     node_rect: &[usize],
+    rectangles: &[Rect],
     field: &CompactHeightfield,
     max_climb: f32,
 ) -> Vec<NavPortal> {
-    let mut portals = Vec::new();
+    // (from, to, вдоль X, линия шва) -> (начало, конец вдоль шва, сумма высот, число клеток)
+    let mut seams = BTreeMap::<(usize, usize, bool, usize), (usize, usize, f32, u32)>::new();
     for (index, node) in nodes.iter().enumerate() {
         for &neighbor in &node.neighbors {
             let other = &nodes[neighbor];
@@ -588,36 +573,60 @@ fn build_portals(
             if !height_neighbors(node.floor, other.floor, max_climb) {
                 continue;
             }
-            let (start, end) = if along_x {
-                (
-                    field.world_at_cell_corner(node.cell_x + 1, node.cell_z),
-                    field.world_at_cell_corner(node.cell_x + 1, node.cell_z + 1),
-                )
+            let (line, start) = if along_x {
+                (node.cell_x + 1, node.cell_z)
             } else {
-                (
-                    field.world_at_cell_corner(node.cell_x, node.cell_z + 1),
-                    field.world_at_cell_corner(node.cell_x + 1, node.cell_z + 1),
-                )
+                (node.cell_z + 1, node.cell_x)
             };
-            let y = (node.floor + other.floor) * 0.5;
-            portals.push(NavPortal {
-                from: from as u32,
-                to: to as u32,
-                left: Vec3::new(start.x, y, start.y),
-                right: Vec3::new(end.x, y, end.y),
-            });
+            let entry = seams
+                .entry((from.min(to), from.max(to), along_x, line))
+                .or_insert((start, start + 1, 0.0, 0));
+            entry.0 = entry.0.min(start);
+            entry.1 = entry.1.max(start + 1);
+            entry.2 += (node.floor + other.floor) * 0.5;
+            entry.3 += 1;
         }
     }
-    portals.sort_by(|left, right| {
-        left.from
-            .cmp(&right.from)
-            .then_with(|| left.to.cmp(&right.to))
-            .then_with(|| left.left.x.total_cmp(&right.left.x))
-            .then_with(|| left.left.z.total_cmp(&right.left.z))
-            .then_with(|| left.right.x.total_cmp(&right.right.x))
-            .then_with(|| left.right.z.total_cmp(&right.right.z))
-    });
-    portals
+    seams
+        .into_iter()
+        .map(
+            |((from, to, along_x, line), (start, end, floor_sum, count))| {
+                let corner = |along: usize| {
+                    if along_x {
+                        field.world_at_cell_corner(line, along)
+                    } else {
+                        field.world_at_cell_corner(along, line)
+                    }
+                };
+                let first = corner(start);
+                let last = corner(end);
+                let direction =
+                    rect_center(&rectangles[to], field) - rect_center(&rectangles[from], field);
+                let middle = (first + last) * 0.5;
+                let (left, right) = if cross2(direction, first - middle) > 0.0 {
+                    (first, last)
+                } else {
+                    (last, first)
+                };
+                let y = floor_sum / count as f32;
+                NavPortal {
+                    from: from as u32,
+                    to: to as u32,
+                    left: Vec3::new(left.x, y, left.y),
+                    right: Vec3::new(right.x, y, right.y),
+                }
+            },
+        )
+        .collect()
+}
+
+fn rect_center(rect: &Rect, field: &CompactHeightfield) -> Vec2 {
+    (field.world_at_cell_corner(rect.x0, rect.z0) + field.world_at_cell_corner(rect.x1, rect.z1))
+        * 0.5
+}
+
+fn cross2(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
 }
 
 fn height_neighbors(left: f32, right: f32, max_climb: f32) -> bool {
@@ -638,7 +647,7 @@ mod tests {
     ) -> Result<NavMesh, BakeError> {
         let source = Heightfield::rasterize(geometry, cfg)?;
         let field = source.compact(volumes, cfg)?;
-        NavMesh::bake(&source, field, cfg)
+        NavMesh::bake(field, cfg)
     }
 
     fn rectangle(x0: f32, x1: f32, z0: f32, z1: f32, y_at_x: impl Fn(f32) -> f32) -> Vec<Triangle> {

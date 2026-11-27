@@ -160,15 +160,6 @@ impl Heightfield {
         (self.width, self.depth)
     }
 
-    /// Высоты всех растеризованных поверхностей ячейки, включая отброшенные фильтрами.
-    pub(crate) fn floors_at(&self, x: usize, z: usize) -> impl Iterator<Item = f32> + '_ {
-        let key = z * self.width + x;
-        let spans = (x < self.width && z < self.depth)
-            .then(|| self.cells.get(&key))
-            .flatten();
-        spans.into_iter().flatten().map(|span| span.floor)
-    }
-
     pub fn rasterized_span_count(&self) -> usize {
         self.cells.values().map(Vec::len).sum()
     }
@@ -351,7 +342,8 @@ fn triangle_intersects_rect(points: [Vec2; 3], min: Vec2, max: Vec2) -> bool {
             .iter()
             .map(|point| point.dot(*axis))
             .fold(f32::NEG_INFINITY, f32::max);
-        tri_max >= rect_min && rect_max >= tri_min
+        // Строгое пересечение: треугольник, лежащий на границе клетки, её не занимает.
+        tri_max > rect_min && rect_max > tri_min
     })
 }
 
@@ -442,42 +434,38 @@ fn filter_ledges(
     depth: usize,
     max_climb: f32,
 ) {
-    let keys: Vec<usize> = cells.keys().copied().collect();
-    let mut removals = Vec::new();
-    for key in keys {
-        let x = key % width;
-        let z = key / width;
-        let neighbors = [
-            x.checked_sub(1).map(|nx| z * width + nx),
-            (x + 1 < width).then_some(z * width + x + 1),
-            z.checked_sub(1).map(|nz| nz * width + x),
-            (z + 1 < depth).then_some((z + 1) * width + x),
-        ];
-        let spans = cells.get(&key).cloned().unwrap_or_default();
-        let mut keep = Vec::new();
-        for span in spans {
-            let connected = neighbors.iter().all(|neighbor| {
-                neighbor
-                    .and_then(|neighbor| cells.get(&neighbor))
-                    .is_some_and(|other| {
-                        other
-                            .iter()
-                            .any(|other_span| (other_span.floor - span.floor).abs() <= max_climb)
+    // Решения принимаются по исходному снимку, иначе результат зависел бы от порядка обхода HashMap.
+    let kept: Vec<(usize, Vec<CompactSpan>)> = cells
+        .iter()
+        .filter_map(|(&key, spans)| {
+            let x = key % width;
+            let z = key / width;
+            let neighbors = [
+                x.checked_sub(1).map(|nx| z * width + nx),
+                (x + 1 < width).then_some(z * width + x + 1),
+                z.checked_sub(1).map(|nz| nz * width + x),
+                (z + 1 < depth).then_some((z + 1) * width + x),
+            ];
+            let keep: Vec<CompactSpan> = spans
+                .iter()
+                .copied()
+                .filter(|span| {
+                    neighbors.iter().all(|neighbor| {
+                        neighbor
+                            .and_then(|neighbor| cells.get(&neighbor))
+                            .is_some_and(|other| {
+                                other.iter().any(|other_span| {
+                                    (other_span.floor - span.floor).abs() <= max_climb
+                                })
+                            })
                     })
-            });
-            if connected {
-                keep.push(span);
-            }
-        }
-        if keep.is_empty() {
-            removals.push(key);
-        } else {
-            cells.insert(key, keep);
-        }
-    }
-    for key in removals {
-        cells.remove(&key);
-    }
+                })
+                .collect();
+            (!keep.is_empty()).then_some((key, keep))
+        })
+        .collect();
+    cells.clear();
+    cells.extend(kept);
 }
 
 fn erode(
