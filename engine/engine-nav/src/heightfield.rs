@@ -47,6 +47,13 @@ pub struct CompactHeightfield {
     cells: HashMap<usize, Vec<CompactSpan>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompactSpanRecord {
+    pub cell_x: usize,
+    pub cell_z: usize,
+    pub floor: f32,
+}
+
 impl Heightfield {
     pub fn rasterize(triangles: &[Triangle], config: NavConfig) -> Result<Self, BakeError> {
         config.validate()?;
@@ -153,6 +160,15 @@ impl Heightfield {
         (self.width, self.depth)
     }
 
+    /// Высоты всех растеризованных поверхностей ячейки, включая отброшенные фильтрами.
+    pub(crate) fn floors_at(&self, x: usize, z: usize) -> impl Iterator<Item = f32> + '_ {
+        let key = z * self.width + x;
+        let spans = (x < self.width && z < self.depth)
+            .then(|| self.cells.get(&key))
+            .flatten();
+        spans.into_iter().flatten().map(|span| span.floor)
+    }
+
     pub fn rasterized_span_count(&self) -> usize {
         self.cells.values().map(Vec::len).sum()
     }
@@ -255,6 +271,31 @@ impl CompactHeightfield {
 
     pub fn bounds(&self) -> (Vec3, Vec3) {
         (self.bounds.min, self.bounds.max)
+    }
+
+    pub(crate) fn cell_size(&self) -> f32 {
+        self.cell_size
+    }
+
+    pub(crate) fn records(&self) -> Vec<CompactSpanRecord> {
+        let mut keys: Vec<usize> = self.cells.keys().copied().collect();
+        keys.sort_unstable();
+        keys.into_iter()
+            .flat_map(|key| {
+                self.cells[&key].iter().map(move |span| CompactSpanRecord {
+                    cell_x: key % self.width,
+                    cell_z: key / self.width,
+                    floor: span.floor,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn world_at_cell_corner(&self, x: usize, z: usize) -> Vec2 {
+        Vec2::new(
+            self.bounds.min.x + x as f32 * self.cell_size,
+            self.bounds.min.z + z as f32 * self.cell_size,
+        )
     }
 }
 

@@ -1,10 +1,14 @@
 //! Навигационная сетка и её CPU-конвейер запекания.
 
 mod heightfield;
+mod navmesh;
+mod navmesh_format;
 
 use glam::{Vec2, Vec3};
 
 pub use heightfield::{CompactHeightfield, Heightfield, MAX_GRID_CELLS, MAX_SPANS};
+pub use navmesh::{MAX_DETAIL_TRIANGLES, MAX_NAV_POLYGONS, NavMesh, NavPolygon, NavPortal};
+pub use navmesh_format::{NAV_FORMAT_VERSION, NavFormatError};
 
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,7 +65,7 @@ impl Default for NavConfig {
 }
 
 impl NavConfig {
-    fn validate(self) -> Result<(), BakeError> {
+    pub(crate) fn validate(self) -> Result<(), BakeError> {
         let positive = [
             self.cell_size,
             self.cell_height,
@@ -159,6 +163,8 @@ pub enum BakeError {
     EmptyGeometry,
     GridTooLarge,
     SpanBudgetExceeded,
+    PolygonBudgetExceeded,
+    DetailTriangleBudgetExceeded,
 }
 
 /// Растеризует треугольники, фильтрует непроходимые области, применяет статику и эрозию.
@@ -172,6 +178,17 @@ pub fn bake_compact_heightfield(
         volume.validate()?;
     }
     Heightfield::rasterize(triangles, config)?.compact(exclusions, config)
+}
+
+/// Запекает компактное поле в полигоны с detail mesh.
+pub fn bake_navmesh(
+    triangles: &[Triangle],
+    exclusions: &[ConvexVolume],
+    config: NavConfig,
+) -> Result<NavMesh, BakeError> {
+    let source = Heightfield::rasterize(triangles, config)?;
+    let compact = source.compact(exclusions, config)?;
+    NavMesh::bake(&source, compact, config)
 }
 
 #[cfg(test)]
