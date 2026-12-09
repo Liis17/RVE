@@ -72,8 +72,7 @@ pub enum ProjectDialog {
         update_references: bool,
     },
     Delete {
-        path: String,
-        is_dir: bool,
+        paths: Vec<String>,
         references: AssetReferences,
     },
     NewPhysicsMaterial {
@@ -129,6 +128,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 create_menu(ui, state, state.current_folder.clone());
                 if ui.button("Import…").clicked() {
                     state.action(Action::ImportDialog);
+                }
+                if ui
+                    .add_enabled(
+                        state.project.is_some() && !state.project_files.paths.is_empty(),
+                        egui::Button::new("Delete"),
+                    )
+                    .on_hover_text("Move selected files and folders to the system trash")
+                    .clicked()
+                {
+                    request_delete(state, state.project_files.paths.iter().cloned().collect());
                 }
                 ui.separator();
                 ui.add(
@@ -758,15 +767,54 @@ fn tile(
             });
         }
         if ui.button("Delete").clicked() {
-            let references = find_references(state, &entry.path);
-            state.project_dialog = Some(ProjectDialog::Delete {
-                path: entry.path.clone(),
-                is_dir: entry.is_dir,
-                references,
-            });
+            let paths = if state.project_files.paths.contains(&entry.path) {
+                state.project_files.paths.iter().cloned().collect()
+            } else {
+                vec![entry.path.clone()]
+            };
+            request_delete(state, paths);
         }
     });
     rect
+}
+
+/// Снимок выбранных ресурсов и их ссылок для общего диалога корзины.
+fn request_delete(state: &mut EditorState, paths: Vec<String>) {
+    let Some(project) = &state.project else {
+        return;
+    };
+    let plan = match project.assets_dir.plan_trash(&paths) {
+        Ok(plan) => plan,
+        Err(error) => {
+            state.log.error(error.to_string());
+            return;
+        }
+    };
+    let paths: Vec<_> = plan.into_iter().map(|(path, _)| path).collect();
+    if paths.is_empty() {
+        return;
+    }
+    let mut references = AssetReferences::default();
+    for path in &paths {
+        let found = find_references(state, path);
+        for reference in found.files {
+            if let Some(existing) = references
+                .files
+                .iter_mut()
+                .find(|existing| existing.source == reference.source)
+            {
+                existing.count += reference.count;
+            } else {
+                references.files.push(reference);
+            }
+        }
+        for document in found.unsaved {
+            if !references.unsaved.contains(&document) {
+                references.unsaved.push(document);
+            }
+        }
+    }
+    state.project_dialog = Some(ProjectDialog::Delete { paths, references });
 }
 
 /// Resolves where a Create action from Project should write its asset.
@@ -894,23 +942,22 @@ pub fn show_dialog(ctx: &egui::Context, state: &mut EditorState) {
                     }
                 }
             }
-            ProjectDialog::Delete {
-                path,
-                is_dir,
-                references,
-            } => {
+            ProjectDialog::Delete { paths, references } => {
                 ui.heading("Delete");
-                let what = if *is_dir {
-                    "папку с содержимым"
-                } else {
-                    "файл"
-                };
-                ui.label(format!("Удалить {what} {path}? Это действие необратимо."));
+                ui.label("Переместить в системную корзину? Папки отправятся вместе с содержимым.");
+                egui::ScrollArea::vertical()
+                    .id_salt("trash_paths")
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for path in paths {
+                            ui.label(path.as_str());
+                        }
+                    });
                 if !references.is_empty() {
                     ui.add_space(4.0);
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        "На него ссылаются файлы; после удаления ссылки останутся битыми:",
+                        "На эти ресурсы ссылаются файлы; после удаления ссылки останутся битыми:",
                     );
                     show_references(ui, references);
                 }
@@ -991,6 +1038,13 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         }
         return;
     }
+    if let ProjectDialog::Delete { paths, .. } = dialog {
+        match project.assets_dir.trash(paths) {
+            Ok(outcome) => apply_trash_outcome(state, outcome),
+            Err(error) => state.log.error(error.to_string()),
+        }
+        return;
+    }
     let project_root = project.root.clone();
     let assets = project.assets_dir.clone();
     let result = match dialog {
@@ -1032,9 +1086,7 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         },
         ProjectDialog::NewPhysicsMaterial { .. } | ProjectDialog::NewUi { .. } => return,
         ProjectDialog::NewMaterial { .. } | ProjectDialog::NewShader { .. } => return,
-        ProjectDialog::Delete { path, .. } => {
-            assets.remove(path).map(|()| format!("Удалён {path}"))
-        }
+        ProjectDialog::Delete { .. } => return,
     };
     match result {
         Ok(message) => {
@@ -1043,6 +1095,55 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         }
         Err(error) => state.log.error(error.to_string()),
     }
+}
+
+pub(crate) fn apply_trash_outcome(
+    state: &mut EditorState,
+    outcome: crate::assets_fs::TrashOutcome,
+) {
+    for error in outcome.errors {
+        state.log.error(error);
+    }
+    if outcome.trashed.is_empty() {
+        return;
+    }
+    let removed = |path: &str| {
+        outcome.trashed.iter().any(|parent| {
+            path == parent
+                || path
+                    .strip_prefix(parent)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
+    };
+    state.project_files.paths.retain(|path| !removed(path));
+    for path in [
+        &mut state.project_selection,
+        &mut state.project_files.anchor,
+        &mut state.inspected_asset,
+    ] {
+        if path.as_deref().is_some_and(removed) {
+            *path = None;
+        }
+    }
+    if state
+        .physics_material_edit
+        .as_ref()
+        .is_some_and(|edit| removed(&edit.path))
+    {
+        state.physics_material_edit = None;
+    }
+    while removed(&state.current_folder) {
+        state.current_folder = state
+            .current_folder
+            .rsplit_once('/')
+            .map_or("", |(parent, _)| parent)
+            .to_owned();
+    }
+    state.project_files.cancel_drag();
+    for path in outcome.trashed {
+        state.log.info(format!("В корзину: {path}"));
+    }
+    state.action(Action::RefreshTree);
 }
 
 /// Файлы, ссылающиеся на ресурс, который переименовывают или удаляют.
@@ -1289,6 +1390,69 @@ fn combine_label(mode: CombineMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_trash_clears_deleted_paths_and_leaves_failed_items_selected() {
+        let mut state = EditorState::new(None);
+        state.current_folder = "group/sub/inner".into();
+        state.project_files.paths = [
+            "group".into(),
+            "group/sub/material.rvemat".into(),
+            "keep.txt".into(),
+        ]
+        .into();
+        state.project_files.anchor = Some("group/sub/material.rvemat".into());
+        state.project_selection = Some("group/sub/material.rvemat".into());
+        state.inspected_asset = state.project_selection.clone();
+        state.physics_material_edit = Some(PhysicsMaterialEdit {
+            path: "group/material.rvephysmat".into(),
+            settings: Default::default(),
+        });
+        apply_trash_outcome(
+            &mut state,
+            crate::assets_fs::TrashOutcome {
+                trashed: vec!["group".into()],
+                errors: vec!["keep.txt: locked".into()],
+            },
+        );
+        assert_eq!(state.project_files.paths, ["keep.txt".into()].into());
+        assert!(state.project_files.anchor.is_none());
+        assert!(state.project_selection.is_none());
+        assert!(state.inspected_asset.is_none());
+        assert!(state.physics_material_edit.is_none());
+        assert!(state.current_folder.is_empty());
+        assert!(
+            state
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::RefreshTree))
+        );
+        assert!(
+            state
+                .log
+                .entries()
+                .any(|entry| entry.message == "keep.txt: locked")
+        );
+    }
+
+    #[test]
+    fn failed_trash_keeps_the_current_folder_and_selection() {
+        let mut state = EditorState::new(None);
+        state.current_folder = "group/sub".into();
+        state.project_files.paths = ["group".into()].into();
+        state.project_files.anchor = Some("group".into());
+        apply_trash_outcome(
+            &mut state,
+            crate::assets_fs::TrashOutcome {
+                trashed: Vec::new(),
+                errors: vec!["group: locked".into()],
+            },
+        );
+        assert_eq!(state.current_folder, "group/sub");
+        assert_eq!(state.project_files.paths, ["group".into()].into());
+        assert_eq!(state.project_files.anchor.as_deref(), Some("group"));
+        assert!(state.actions.is_empty());
+    }
 
     #[test]
     fn file_selection_supports_toggle_ranges_and_missing_anchor() {

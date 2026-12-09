@@ -2424,6 +2424,91 @@ fn project_drags_move_the_selection_to_tree_and_grid_folders() {
 }
 
 #[test]
+fn project_delete_button_requires_selection_and_snapshots_all_selected_items() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("a.txt", "a");
+    fixture.write_asset("b.txt", "b");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let labels = project_panel_frame(&mut h, Vec::new());
+    h.click(position_of(&labels, "Delete"), project_panel::show);
+    assert!(h.state.project_dialog.is_none());
+    let labels = project_panel_frame(&mut h, Vec::new());
+    project_click_with(&mut h, position_of(&labels, "a.txt"), Modifiers::NONE);
+    project_click_with(&mut h, position_of(&labels, "b.txt"), Modifiers::CTRL);
+    h.click(position_of(&labels, "Delete"), project_panel::show);
+    let Some(project_panel::ProjectDialog::Delete { paths, .. }) = &h.state.project_dialog else {
+        panic!("no trash dialog");
+    };
+    assert_eq!(paths, &["a.txt", "b.txt"]);
+    // The first modal frame measures its Area before it can paint the contents.
+    let input = h.input(Vec::new());
+    let mut output = h.ctx.run_ui(input, |ui| {
+        project_panel::show_dialog(ui.ctx(), &mut h.state)
+    });
+    output.textures_delta.clear();
+    let input = h.input(Vec::new());
+    let mut output = h.ctx.run_ui(input, |ui| {
+        project_panel::show_dialog(ui.ctx(), &mut h.state)
+    });
+    output.textures_delta.clear();
+    assert!(
+        texts(&output.shapes)
+            .iter()
+            .any(|(text, _)| text.contains("системную корзину"))
+    );
+    let input = h.input(vec![key(egui::Key::Escape)]);
+    let mut output = h.ctx.run_ui(input, |ui| {
+        project_panel::show_dialog(ui.ctx(), &mut h.state)
+    });
+    output.textures_delta.clear();
+    assert!(h.state.project_dialog.is_none());
+    assert!(fixture.0.join("Assets/a.txt").exists());
+    assert!(fixture.0.join("Assets/b.txt").exists());
+}
+
+#[test]
+fn project_context_delete_uses_the_selection_only_when_the_clicked_item_is_selected() {
+    for clicked_selected in [true, false] {
+        let fixture = ProjectFixture::new("");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fixture.write_asset(name, name);
+        }
+        let mut h = Harness::new();
+        open_asset_fixture(&mut h, &fixture);
+        let labels = project_panel_frame(&mut h, Vec::new());
+        let a = position_of(&labels, "a.txt");
+        let b = position_of(&labels, "b.txt");
+        let clicked = if clicked_selected {
+            a
+        } else {
+            position_of(&labels, "c.txt")
+        };
+        project_click_with(&mut h, a, Modifiers::NONE);
+        project_click_with(&mut h, b, Modifiers::CTRL);
+        for event in [
+            Event::PointerMoved(clicked),
+            button(clicked, PointerButton::Secondary, true),
+            button(clicked, PointerButton::Secondary, false),
+        ] {
+            project_panel_frame(&mut h, vec![event]);
+        }
+        let labels = project_panel_frame(&mut h, Vec::new());
+        h.click(last_position_of(&labels, "Delete"), project_panel::show);
+        let Some(project_panel::ProjectDialog::Delete { paths, .. }) = &h.state.project_dialog
+        else {
+            panic!("no trash dialog");
+        };
+        let expected: Vec<String> = if clicked_selected {
+            vec!["a.txt".into(), "b.txt".into()]
+        } else {
+            vec!["c.txt".into()]
+        };
+        assert_eq!(paths, &expected);
+    }
+}
+
+#[test]
 fn project_tree_supports_ranges_and_dragging_folders() {
     let fixture = ProjectFixture::new("");
     for name in ["a/file.txt", "b/file.txt", "c/file.txt"] {

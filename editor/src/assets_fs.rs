@@ -1,4 +1,4 @@
-//! Файловые операции над каталогом ресурсов проекта. Все пути остаются внутри `Assets/`.
+//! Файловые операции над ресурсами проекта с проверкой путей относительно `Assets/`.
 
 use engine_files::VirtualPath;
 pub use engine_scene::AssetKind;
@@ -21,6 +21,12 @@ pub struct AssetEntry {
 #[derive(Clone, Debug)]
 pub struct AssetsDir {
     root: PathBuf,
+}
+
+#[derive(Debug, Default)]
+pub struct TrashOutcome {
+    pub trashed: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 impl AssetsDir {
@@ -188,17 +194,68 @@ impl AssetsDir {
         Ok(moves)
     }
 
-    /// Необратимо удаляет файл или папку с содержимым; подтверждение остаётся за вызывающим.
-    pub fn remove(&self, path: &str) -> io::Result<()> {
-        if path.is_empty() {
-            return Err(invalid_input("нельзя удалить корень ресурсов"));
+    /// Проверяет всю группу до обращения к корзине; выбранные потомки папки исключаются.
+    pub fn plan_trash(&self, paths: &[String]) -> io::Result<Vec<(String, PathBuf)>> {
+        let root = self.root.canonicalize()?;
+        let selected: std::collections::BTreeSet<_> = paths.iter().collect();
+        let mut plan = Vec::new();
+        for path in &selected {
+            if path.is_empty() {
+                return Err(invalid_input("нельзя удалить корень ресурсов"));
+            }
+            let target = self.resolve(path)?;
+            let parent = target
+                .parent()
+                .ok_or_else(|| invalid_input("нет родительской папки"))?
+                .canonicalize()?;
+            if !parent.starts_with(&root) {
+                return Err(invalid_input("путь выходит за пределы Assets"));
+            }
+            let target = parent.join(
+                target
+                    .file_name()
+                    .ok_or_else(|| invalid_input("нет имени ресурса"))?,
+            );
+            fs::symlink_metadata(&target)?;
+            if selected
+                .iter()
+                .any(|parent| parent != path && path.starts_with(&format!("{parent}/")))
+            {
+                continue;
+            }
+            plan.push(((*path).clone(), target));
         }
-        let target = self.resolve(path)?;
-        if fs::symlink_metadata(&target)?.is_dir() {
-            fs::remove_dir_all(target)
-        } else {
-            fs::remove_file(target)
+        Ok(plan)
+    }
+
+    pub fn trash(&self, paths: &[String]) -> io::Result<TrashOutcome> {
+        self.trash_with(paths, |target| {
+            #[cfg(target_os = "macos")]
+            {
+                use trash::macos::TrashContextExtMacos;
+                let mut context = trash::TrashContext::default();
+                context.set_delete_method(trash::macos::DeleteMethod::NsFileManager);
+                context.delete(target).map_err(io::Error::other)
+            }
+            #[cfg(windows)]
+            trash::delete(target).map_err(io::Error::other)
+        })
+    }
+
+    pub(crate) fn trash_with(
+        &self,
+        paths: &[String],
+        mut recycle: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<TrashOutcome> {
+        let plan = self.plan_trash(paths)?;
+        let mut outcome = TrashOutcome::default();
+        for (path, target) in plan {
+            match recycle(&target) {
+                Ok(()) => outcome.trashed.push(path),
+                Err(error) => outcome.errors.push(format!("{path}: {error}")),
+            }
         }
+        Ok(outcome)
     }
 
     /// Копирует внешний файл или папку в Assets; при совпадении имени добавляет номер.
@@ -564,16 +621,157 @@ mod tests {
     }
 
     #[test]
-    fn remove_deletes_files_and_folders_but_never_the_root() {
+    fn trash_moves_files_and_folders_once_and_preserves_their_contents() {
         let temp = TempAssets::new();
         temp.write("d/a.png");
         temp.write("b.png");
-        temp.assets.remove("b.png").unwrap();
-        temp.assets.remove("d").unwrap();
+        let bin = temp.base.join("test-bin");
+        fs::create_dir(&bin).unwrap();
+        let outcome = temp
+            .assets
+            .trash_with(
+                &["d/a.png".into(), "d".into(), "b.png".into(), "b.png".into()],
+                |path| fs::rename(path, bin.join(path.file_name().unwrap())),
+            )
+            .unwrap();
+        assert_eq!(outcome.trashed, ["b.png", "d"]);
+        assert!(outcome.errors.is_empty());
         assert!(temp.assets.list().unwrap().is_empty());
-        assert!(temp.assets.remove("").is_err());
+        assert_eq!(fs::read(bin.join("b.png")).unwrap(), b"data");
+        assert_eq!(fs::read(bin.join("d/a.png")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn invalid_trash_selection_never_reaches_the_backend() {
+        let temp = TempAssets::new();
+        temp.write("keep.png");
+        for paths in [
+            vec![String::new()],
+            vec!["../Assets".into()],
+            vec!["keep.png".into(), "missing.png".into()],
+        ] {
+            assert!(
+                temp.assets
+                    .trash_with(&paths, |_| panic!("invalid selection reached trash"))
+                    .is_err()
+            );
+        }
         assert!(temp.assets.root().is_dir());
-        assert!(temp.assets.remove("../Assets").is_err());
+        assert!(temp.assets.root().join("keep.png").exists());
+    }
+
+    #[test]
+    fn trash_rejects_paths_through_a_folder_link_outside_assets() {
+        let temp = TempAssets::new();
+        let outside = temp.base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"outside").unwrap();
+        let link = temp.assets.root().join("linked");
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(
+            temp.assets
+                .trash_with(&["linked/keep.txt".into()], |_| panic!("escaped Assets"))
+                .is_err()
+        );
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"outside");
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
+    }
+
+    #[test]
+    fn trash_errors_preserve_failed_files_and_report_partial_success() {
+        let temp = TempAssets::new();
+        temp.write("a.png");
+        temp.write("b.png");
+        let bin = temp.base.join("test-bin");
+        fs::create_dir(&bin).unwrap();
+        let outcome = temp
+            .assets
+            .trash_with(&["a.png".into(), "b.png".into()], |path| {
+                if path.file_name().unwrap() == "a.png" {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"));
+                }
+                fs::rename(path, bin.join(path.file_name().unwrap()))
+            })
+            .unwrap();
+        assert_eq!(outcome.trashed, ["b.png"]);
+        assert_eq!(outcome.errors, ["a.png: locked"]);
+        assert_eq!(fs::read(temp.assets.root().join("a.png")).unwrap(), b"data");
+        assert_eq!(fs::read(bin.join("b.png")).unwrap(), b"data");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "round trip through the real Windows Recycle Bin"]
+    fn system_recycle_bin_round_trip_restores_a_file_and_a_folder() {
+        // Exercise the same volume as the project, using only isolated build artifacts.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("build")
+            .join(format!("recycle-bin-check-{}", std::process::id()));
+        let root = base.join("Assets");
+        fs::create_dir_all(&root).unwrap();
+        let temp = TempAssets {
+            base,
+            assets: AssetsDir::new(root),
+        };
+        temp.write("folder/nested/file.txt");
+        temp.write("file.txt");
+        let original_parent = engine_files::strip_windows_verbatim_prefix(
+            &temp.assets.root().canonicalize().unwrap(),
+        )
+        .unwrap();
+        let outcome = temp
+            .assets
+            .trash(&[
+                "folder".into(),
+                "folder/nested/file.txt".into(),
+                "file.txt".into(),
+            ])
+            .unwrap();
+        let sources_gone = !temp.assets.root().join("folder").exists()
+            && !temp.assets.root().join("file.txt").exists();
+        // Restore only this test's own items, never any other contents of the user's bin.
+        let own_items: Vec<_> = trash::os_limited::list()
+            .unwrap()
+            .into_iter()
+            .filter(|item| {
+                item.original_parent == original_parent
+                    && (item.name == "file.txt" || item.name == "folder")
+            })
+            .collect();
+        let count = own_items.len();
+        trash::os_limited::restore_all(own_items).unwrap();
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.trashed, ["file.txt", "folder"]);
+        assert!(sources_gone);
+        assert_eq!(count, 2);
+        assert_eq!(
+            fs::read(temp.assets.root().join("file.txt")).unwrap(),
+            b"data"
+        );
+        assert_eq!(
+            fs::read(temp.assets.root().join("folder/nested/file.txt")).unwrap(),
+            b"data"
+        );
     }
 
     #[test]
