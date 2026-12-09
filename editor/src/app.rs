@@ -702,6 +702,8 @@ impl EditorApp {
     }
 
     fn reset_project_assets(&mut self) {
+        self.state.project_files = Default::default();
+        self.state.project_selection = None;
         self.asset_changes = ChangeBatch::default();
         self.state.previews.clear();
         self.state.clear_lite_schemas();

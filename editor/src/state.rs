@@ -258,6 +258,7 @@ pub struct EditorState {
     pub current_folder: String,
     /// Ресурс, на который перешёл Inspector.
     pub project_selection: Option<String>,
+    pub project_files: crate::ui::project_panel::FileSelection,
     pub project_dialog: Option<crate::ui::project_panel::ProjectDialog>,
     /// `.rvephysmat`, открытый панелью полей Project.
     pub physics_material_edit: Option<crate::ui::project_panel::PhysicsMaterialEdit>,
@@ -379,6 +380,7 @@ impl EditorState {
             asset_tree: Vec::new(),
             current_folder: String::new(),
             project_selection: None,
+            project_files: Default::default(),
             project_dialog: None,
             physics_material_edit: None,
             inspected_asset: None,

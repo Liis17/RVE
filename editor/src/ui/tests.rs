@@ -963,6 +963,7 @@ fn escape_keeps_the_selection_while_a_dialog_is_open_or_playing() {
     let mut harness = Harness::new();
     harness.scene_mut().select(Some("camera"));
     harness.state.project_dialog = Some(project_panel::ProjectDialog::NewFolder {
+        folder: String::new(),
         name: String::new(),
     });
     harness.press(egui::Key::Escape, Modifiers::NONE);
@@ -2215,6 +2216,108 @@ fn open_asset_fixture(harness: &mut Harness, fixture: &ProjectFixture) {
     harness.state.project = Some(project);
 }
 
+fn project_click_with(harness: &mut Harness, at: Pos2, modifiers: Modifiers) {
+    for event in [
+        Event::PointerMoved(at),
+        button(at, PointerButton::Primary, true),
+        button(at, PointerButton::Primary, false),
+    ] {
+        project_panel_frame(harness, vec![Event::ModifiersChanged(modifiers), event]);
+    }
+    project_panel_frame(harness, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+}
+
+#[test]
+fn project_mouse_selection_supports_ctrl_shift_marquee_and_blank_click() {
+    let fixture = ProjectFixture::new("");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fixture.write_asset(name, name);
+    }
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let labels = project_panel_frame(&mut h, Vec::new());
+    let a = position_of(&labels, "a.txt");
+    let b = position_of(&labels, "b.txt");
+    let c = position_of(&labels, "c.txt");
+    project_click_with(&mut h, a, Modifiers::NONE);
+    assert_eq!(h.state.project_files.paths, ["a.txt".into()].into());
+    project_click_with(&mut h, c, Modifiers::CTRL);
+    assert_eq!(h.state.project_files.paths.len(), 2);
+    project_click_with(&mut h, a, Modifiers::CTRL);
+    assert_eq!(h.state.project_files.paths, ["c.txt".into()].into());
+    project_click_with(&mut h, b, Modifiers::SHIFT);
+    assert_eq!(
+        h.state.project_files.paths,
+        ["a.txt".into(), "b.txt".into()].into()
+    );
+    h.drag(
+        pos2(c.x + 60.0, c.y + 120.0),
+        a - vec2(30.0, 55.0),
+        PointerButton::Primary,
+        project_panel::show,
+    );
+    assert_eq!(h.state.project_files.paths.len(), 3);
+    h.click(pos2(900.0, 500.0), project_panel::show);
+    assert!(h.state.project_files.paths.is_empty());
+}
+
+#[test]
+fn project_drags_move_the_selection_to_tree_and_grid_folders() {
+    for tree_target in [true, false] {
+        let fixture = ProjectFixture::new("");
+        fixture.write_asset("dest/keep.txt", "keep");
+        fixture.write_asset("a.txt", "a");
+        fixture.write_asset("b.txt", "b");
+        let mut h = Harness::new();
+        open_asset_fixture(&mut h, &fixture);
+        let labels = project_panel_frame(&mut h, Vec::new());
+        let a = position_of(&labels, "a.txt");
+        let b = position_of(&labels, "b.txt");
+        let dest = if tree_target {
+            position_of(&labels, "dest")
+        } else {
+            last_position_of(&labels, "dest")
+        };
+        project_click_with(&mut h, a, Modifiers::NONE);
+        project_click_with(&mut h, b, Modifiers::CTRL);
+        h.drag(a, dest, PointerButton::Primary, project_panel::show);
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("Assets/dest/a.txt")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("Assets/dest/b.txt")).unwrap(),
+            "b"
+        );
+        assert!(!fixture.0.join("Assets/a.txt").exists());
+        assert_eq!(
+            h.state.project_files.paths,
+            ["dest/a.txt".into(), "dest/b.txt".into()].into()
+        );
+    }
+}
+
+#[test]
+fn project_tree_supports_ranges_and_dragging_folders() {
+    let fixture = ProjectFixture::new("");
+    for name in ["a/file.txt", "b/file.txt", "c/file.txt"] {
+        fixture.write_asset(name, "data");
+    }
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let labels = project_panel_frame(&mut h, Vec::new());
+    let a = position_of(&labels, "a");
+    let b = position_of(&labels, "b");
+    let c = position_of(&labels, "c");
+    project_click_with(&mut h, a, Modifiers::NONE);
+    project_click_with(&mut h, b, Modifiers::SHIFT);
+    assert_eq!(h.state.project_files.paths, ["a".into(), "b".into()].into());
+    h.drag(a, c, PointerButton::Primary, project_panel::show);
+    assert!(fixture.0.join("Assets/c/a/file.txt").is_file());
+    assert!(fixture.0.join("Assets/c/b/file.txt").is_file());
+    assert_eq!(h.state.current_folder, "c/b");
+}
+
 #[test]
 fn clicking_material_opens_asset_inspector_and_shader_combo_lists_project_shaders() {
     let fixture = ProjectFixture::new("");
@@ -2414,6 +2517,69 @@ fn create_menu_opens_material_and_shader_items_without_a_second_create_level() {
     assert_eq!(count("Create"), 1, "{labels:?}");
     assert_eq!(count("Material"), 1, "{labels:?}");
     assert_eq!(count("Shader"), 1, "{labels:?}");
+    for name in [
+        "Folder",
+        "Scene",
+        "Camera Settings",
+        "Post Processing",
+        "Physics Material",
+    ] {
+        assert_eq!(count(name), 1, "{labels:?}");
+    }
+    let y = |name: &str| {
+        labels
+            .iter()
+            .find(|(text, _)| text == name)
+            .unwrap()
+            .1
+            .center()
+            .y
+    };
+    assert!(y("Folder") < y("Scene"));
+    assert!(
+        y("Scene") - y("Folder") > y("Camera Settings") - y("Scene"),
+        "separator follows Folder"
+    );
+}
+
+#[test]
+fn create_context_menu_writes_new_asset_types_into_its_target_folder() {
+    for (item, file) in [
+        ("Folder", "New Folder"),
+        ("Scene", "New Scene.rvescene"),
+        ("Camera Settings", "New Camera Settings.camerasettings"),
+        ("Post Processing", "New Post Processing.postprocess"),
+        ("Physics Material", "New Physics Material.rvephysmat"),
+    ] {
+        let fixture = ProjectFixture::new("");
+        std::fs::create_dir(fixture.0.join("Assets/Target")).unwrap();
+        let mut h = Harness::new();
+        open_asset_fixture(&mut h, &fixture);
+        let labels = project_panel_frame(&mut h, Vec::new());
+        let target = position_of(&labels, "Target");
+        for event in [
+            Event::PointerMoved(target),
+            button(target, PointerButton::Secondary, true),
+            button(target, PointerButton::Secondary, false),
+        ] {
+            project_panel_frame(&mut h, vec![event]);
+        }
+        let labels = project_panel_frame(&mut h, Vec::new());
+        h.click(last_position_of(&labels, "Create"), project_panel::show);
+        let labels = project_panel_frame(&mut h, Vec::new());
+        h.click(position_of(&labels, item), project_panel::show);
+        let input = h.input(vec![key(egui::Key::Enter)]);
+        let state = &mut h.state;
+        let mut output = h
+            .ctx
+            .run_ui(input, |ui| project_panel::show_dialog(ui.ctx(), state));
+        output.textures_delta.clear();
+        assert!(
+            fixture.0.join("Assets/Target").join(file).exists(),
+            "{item}"
+        );
+        assert!(!fixture.0.join("Assets").join(file).exists(), "{item}");
+    }
 }
 
 #[test]

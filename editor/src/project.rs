@@ -236,6 +236,39 @@ impl OpenProject {
             .map_err(|error| format!("{name}: {error}"))
     }
 
+    /// Создаёт настройки камеры со значениями по умолчанию.
+    pub fn create_camera_settings(&self, folder: &str, name: &str) -> Result<String, String> {
+        let name = with_extension(name, ".camerasettings");
+        let source = CameraSettings::default()
+            .to_toml()
+            .map_err(|error| error.to_string())?;
+        self.assets_dir
+            .create_file(folder, &name, &source)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn create_post_process(&self, folder: &str, name: &str) -> Result<String, String> {
+        let name = with_extension(name, ".postprocess");
+        let source = PostProcessSettings::default()
+            .to_toml()
+            .map_err(|error| error.to_string())?;
+        self.assets_dir
+            .create_file(folder, &name, &source)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn create_scene(&self, folder: &str, name: &str) -> Result<String, String> {
+        let name = with_extension(name, ".rvescene");
+        let scene = crate::scene_edit::EditorScene::new_untitled()?;
+        let source = scene
+            .document()
+            .to_toml()
+            .map_err(|error| error.to_string())?;
+        self.assets_dir
+            .create_file(folder, &name, &source)
+            .map_err(|error| error.to_string())
+    }
+
     /// Creates a default `.rvemat` without replacing an existing asset.
     pub fn create_material(&self, folder: &str, name: &str) -> Result<String, String> {
         let name = with_extension(name, ".rvemat");
@@ -846,6 +879,51 @@ mod tests {
         assert!(project.create_shader("materials", "stone").is_err());
         let shader_source = fs::read_to_string(temp.0.join("Assets").join(&shader_path)).unwrap();
         ShaderAsset::parse(&shader_path, &shader_source).unwrap();
+    }
+
+    #[test]
+    fn camera_post_process_and_scene_assets_use_valid_defaults_without_overwrite() {
+        let temp = TempProject::new(Some(SETTINGS), true);
+        fs::create_dir_all(temp.0.join("Assets/settings")).unwrap();
+        let project = OpenProject::open(&temp.0).unwrap();
+        let camera = project
+            .create_camera_settings("settings", "Camera")
+            .unwrap();
+        let post = project
+            .create_post_process("settings", "Look.POSTPROCESS")
+            .unwrap();
+        let scene = project.create_scene("settings", "Level").unwrap();
+        assert_eq!(camera, "settings/Camera.camerasettings");
+        assert_eq!(post, "settings/Look.POSTPROCESS");
+        assert_eq!(scene, "settings/Level.rvescene");
+        let read = |path: &str| fs::read_to_string(temp.0.join("Assets").join(path)).unwrap();
+        assert_eq!(
+            CameraSettings::parse(&camera, &read(&camera)).unwrap(),
+            CameraSettings::default()
+        );
+        assert_eq!(
+            PostProcessSettings::parse(&post, &read(&post)).unwrap(),
+            PostProcessSettings::default()
+        );
+        let document = SceneDocument::parse(&scene, &read(&scene)).unwrap();
+        assert!(
+            document
+                .objects
+                .iter()
+                .any(|object| object.camera.is_some())
+        );
+        assert!(
+            project
+                .create_camera_settings("settings", "Camera")
+                .is_err()
+        );
+        assert!(
+            project
+                .create_post_process("settings", "Look.POSTPROCESS")
+                .is_err()
+        );
+        assert!(project.create_scene("settings", "Level").is_err());
+        assert!(project.create_scene("missing", "Level").is_err());
     }
 
     #[test]

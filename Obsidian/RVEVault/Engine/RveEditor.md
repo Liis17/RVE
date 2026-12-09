@@ -25,11 +25,10 @@ Parent: [[Index]]
 | `editor/src/autosave.rs` | `AutosaveStore`, `AutosaveCopies`, `age_text` | Копии несохранённых сцен: два поколения в слотах, миграция прежней схемы и ошибки чтения |
 | `editor/src/assets_fs.rs` | `AssetsDir` | Файловые операции в `Assets/` с проверкой путей |
 | `editor/src/toml_preserve.rs` | `preserve_formatting` | Перенос комментариев и оформления прежнего файла в сохраняемый TOML |
-| `editor/src/asset_refs.rs` | `PathRemap`, `scan`, `rename_with_references` | Поиск ссылок сцен, префабов и `prefabs.rveprefabs` и переименование в Project вместе с их переписыванием без частичного состояния |
+| `editor/src/asset_refs.rs` | `PathRemap`, `scan`, `rename_with_references`, `move_with_references` | Поиск ссылок сцен, префабов и `prefabs.rveprefabs` и переименование/перенос ресурса в Project вместе с их переписыванием и откатом при ошибке |
 | `editor/src/asset_watch.rs` | `AssetWatcher`, `AssetChanges`, `ChangeBatch` | Watcher `Assets/`, классификация путей, debounce и выборочная обработка изменений |
 | `editor/src/play_network.rs` | `PlayNetwork`, `PlayNetworkForm`, `PlayNetworkPlan`, `PlayNetworkMode`, `ProcessNetwork` | Сетевой Play: выбор Offline/Host/Client, проверка полей и мост к миру сессии; для Play в отдельном процессе те же проверки дают флаги `rve-player` |
 | `editor/src/play_process.rs` | `PlayProcess`, `PlayMachine`, `PlayEvent`, `PlayerLaunch`, `player_program`, `player_args` | Play в отдельном процессе `rve-player --editor-ipc`: поиск бинаря, аргументы, протокол stdin/stdout, машина состояний с таймаутами и завершение дерева процессов |
-| `editor/src/project.rs` | `OpenProject` | Настройки проекта и ресурсы в режиме loose; сохранение назначенных `.camerasettings` |
 | `editor/src/project.rs` | `OpenProject` | Настройки проекта и ресурсы в режиме loose; сохранение назначенных `.camerasettings` и `.postprocess`; создание, сохранение и загрузка `.rvephysmat` для Play |
 | `editor/src/new_project.rs` | `create_project` | Встроенный starter template и атомарное создание нового проекта |
 | `editor/src/previews.rs` | `PreviewCache` | Фоновое декодирование PNG/Radiance HDR, tone mapping HDR thumbnails и LRU-кэш UI-текстур |
@@ -93,7 +92,7 @@ PNG-текстуры сцены и материалов и HDR environments де
 
 ### Материалы и шейдеры
 
-Project → Create и контекстное меню папки создают .rvemat и .rveshader; новые файлы не перезаписывают существующие. Двойной щелчок по текстовому asset открывает системный редактор; ненулевой код его выхода пишется в Console. Project показывает отдельные SVG icons для Material и Shader. Inspector разбирает shader schema, предлагает Material asset picker, alpha/cutoff/double-sided, numeric и texture properties, отображает compile/parse diagnostics; material drafts записываются при завершении drag, а не на каждом кадре.
+Project → Create и контекстное меню создают папку (первый пункт, отделённый разделителем), сцену `.rvescene` с камерой и directional light, настройки камеры `.camerasettings`, постобработку `.postprocess`, физический материал `.rvephysmat`, материал `.rvemat` и шейдер `.rveshader`. Файлы используют значения по умолчанию; существующие файлы не перезаписываются. Цель Create — папка под курсором, родитель файла или текущая папка для пустого места и шапки. Двойной щелчок по `.rvemat` или `.rveshader` открывает системный редактор; ненулевой код его выхода пишется в Console. Project показывает отдельные SVG icons для Material и Shader. Inspector разбирает shader schema, предлагает Material asset picker, alpha/cutoff/double-sided, numeric и texture properties, отображает compile/parse diagnostics; material drafts записываются при завершении drag, а не на каждом кадре.
 
 Кнопка Preview фокусирует уже открытую вкладку Material Preview или создаёт её. Preview отображает выбранный материал на plane, cube или sphere с orbit/zoom. Без выбранного ресурса вкладка показывает подсказку, и проход превью не выполняется. Mesh Renderer Inspector редактирует .rvemat slots отдельно для каждой FBX part; добавление ссылки добавляет asset в сцену, очистка оставляет FBX material.
 
@@ -309,6 +308,12 @@ Play передаёт хосту включённые сцены проекта 
 - Apply to Prefab после подтверждения переносит override объекта в файл префаба атомарно; для корня вложенного экземпляра `name` и `transform` переходят в его поля экземпляра, остальные поля — в override вложенного экземпляра. Затем override удаляется из сцены.
 
 **Undo и файлы.** Create Prefab и Apply to Prefab пишут файлы вне истории сцены: undo возвращает сцену, но файл префаба остаётся.
+
+## Выделение и перенос файлов Project
+
+`ui/project_panel.rs::FileSelection` хранит выделение отдельно от выделения объектов сцены. ЛКМ выбирает элемент; Ctrl/Cmd переключает его, Shift выделяет диапазон от опорного элемента в порядке видимых элементов, Ctrl/Cmd+Shift добавляет диапазон. В основной области протягивание мышью по пустому месту выделяет рамкой; с Ctrl/Cmd или Shift прежнее выделение сохраняется. Щелчок по пустому месту снимает выделение. В дереве одиночный щелчок также открывает папку, в основной области папка открывается двойным щелчком.
+
+Перетаскивание выбранного элемента переносит всё выделение. Источник — дерево или основная область; цель — папка дерева, плитка папки, корень Assets либо пустое место открытой папки. Выбранные потомки перемещаются вместе с выбранной родительской папкой. `AssetsDir::plan_moves` до переноса проверяет всю группу: запрещены совпадения имён, перенос корня и папки внутрь себя; элементы, уже лежащие в цели, пропускаются. Ссылки сцен/префабов и открытые пути обновляются так же, как при Rename, всегда с обновлением ссылок. При ошибке записи откатывается текущий ресурс и его ссылки; уже завершённые переносы других ресурсов группы сохраняются. Файловые операции не входят в undo; ошибки выводятся в Console. Перетаскивание одиночного ресурса в Scene, Hierarchy и Inspector сохраняет прежний контракт `AssetDrag`.
 
 ## Ссылки при переименовании и удалении
 
