@@ -931,7 +931,7 @@ mod tests {
         assert_eq!(project_settings["project"]["settings"]["name"], "Fixture");
         assert_eq!(
             project_settings["bootstrap"]["settings"]["window_size_x"],
-            1280
+            1920
         );
 
         let hierarchy = call("get_scene_hierarchy", &json!({}), &mut state, permissions).unwrap();

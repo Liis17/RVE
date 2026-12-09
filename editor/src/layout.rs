@@ -62,9 +62,9 @@ impl Tab {
 pub fn default_layout() -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Scene, Tab::Game]);
     let surface = dock.main_surface_mut();
-    let [center, inspector] = surface.split_right(NodeIndex::root(), 0.78, vec![Tab::Inspector]);
-    surface.split_below(inspector, 0.62, vec![Tab::MaterialPreview]);
-    let [center, _hierarchy] = surface.split_left(center, 0.22, vec![Tab::Hierarchy]);
+    let [center, inspector] = surface.split_right(NodeIndex::root(), 0.758, vec![Tab::Inspector]);
+    surface.split_below(inspector, 0.5, vec![Tab::MaterialPreview]);
+    let [center, _hierarchy] = surface.split_left(center, 0.265, vec![Tab::Hierarchy]);
     surface.split_below(center, 0.68, vec![Tab::Project, Tab::Console]);
     dock
 }

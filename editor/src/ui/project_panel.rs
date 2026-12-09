@@ -101,6 +101,25 @@ pub enum ProjectDialog {
     },
 }
 
+#[cfg(target_os = "macos")]
+const FILE_MANAGER_BUTTON: &str = "Show in Finder";
+#[cfg(not(target_os = "macos"))]
+const FILE_MANAGER_BUTTON: &str = "Show in Explorer";
+
+fn open_current_folder(state: &mut EditorState) {
+    let Some(project) = &state.project else {
+        return;
+    };
+    let result = project
+        .assets_dir
+        .resolve(&state.current_folder)
+        .map_err(|error| format!("{}: {error}", state.current_folder))
+        .and_then(|dir| crate::external_editor::open_in_file_manager(&dir));
+    if let Err(error) = result {
+        state.log.error(error);
+    }
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     // Keep the toolbar from expanding the tab's bounds used by the panels below.
     egui::ScrollArea::horizontal()
@@ -138,6 +157,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                     .clicked()
                 {
                     request_delete(state, state.project_files.paths.iter().cloned().collect());
+                }
+                if ui
+                    .add_enabled(
+                        state.project.is_some(),
+                        egui::Button::new(FILE_MANAGER_BUTTON),
+                    )
+                    .on_hover_text("Open the current folder in the system file manager")
+                    .clicked()
+                {
+                    open_current_folder(state);
                 }
                 ui.separator();
                 ui.add(

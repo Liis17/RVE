@@ -284,8 +284,8 @@ mod tests {
         );
 
         let bootstrap = BootstrapConfig::load(project_dir.join("bootstrap.rves")).unwrap();
-        assert_eq!(bootstrap.window_size_x, Some(1280));
-        assert_eq!(bootstrap.window_size_y, Some(720));
+        assert_eq!(bootstrap.window_size_x, Some(1920));
+        assert_eq!(bootstrap.window_size_y, Some(1080));
         assert_eq!(bootstrap.window_title.as_deref(), Some("First Game"));
 
         let scene_source = project.read_text("/scenes/main.rvescene").unwrap();

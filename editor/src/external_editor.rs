@@ -36,19 +36,48 @@ pub fn command_spec(path: &Path, platform: EditorPlatform) -> CommandSpec {
     }
 }
 
-/// Builds the command requested by the editor's host platform without invoking a shell.
-pub fn text_editor_command(path: &Path) -> Command {
-    let platform = if cfg!(target_os = "macos") {
+/// Команда, открывающая каталог в файловом менеджере ОС: Explorer или Finder.
+pub fn file_manager_spec(dir: &Path, platform: EditorPlatform) -> CommandSpec {
+    let program = match platform {
+        EditorPlatform::Macos => "open",
+        EditorPlatform::Windows => "explorer.exe",
+        EditorPlatform::Other => "xdg-open",
+    };
+    CommandSpec {
+        program,
+        args: vec![dir.as_os_str().to_owned()],
+    }
+}
+
+fn host_platform() -> EditorPlatform {
+    if cfg!(target_os = "macos") {
         EditorPlatform::Macos
     } else if cfg!(target_os = "windows") {
         EditorPlatform::Windows
     } else {
         EditorPlatform::Other
-    };
-    let spec = command_spec(path, platform);
+    }
+}
+
+fn spec_command(spec: CommandSpec) -> Command {
     let mut command = Command::new(spec.program);
     command.args(spec.args);
     command
+}
+
+/// Builds the command requested by the editor's host platform without invoking a shell.
+pub fn text_editor_command(path: &Path) -> Command {
+    spec_command(command_spec(path, host_platform()))
+}
+
+/// Открывает каталог в файловом менеджере ОС, не дожидаясь его. Код завершения не
+/// проверяется: `explorer.exe` возвращает 1 и при успешном открытии.
+pub fn open_in_file_manager(dir: &Path) -> Result<(), String> {
+    let mut child = spec_command(file_manager_spec(dir, host_platform()))
+        .spawn()
+        .map_err(|error| format!("{}: {error}", dir.display()))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Сообщение для журнала, если редактор завершился с ошибкой или ожидание его процесса не удалось.
@@ -112,6 +141,24 @@ impl ExternalEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_manager_opens_the_folder_with_the_platform_browser() {
+        let dir = Path::new("C:/Game Project/Assets/scenes");
+        for (platform, program) in [
+            (EditorPlatform::Windows, "explorer.exe"),
+            (EditorPlatform::Macos, "open"),
+            (EditorPlatform::Other, "xdg-open"),
+        ] {
+            assert_eq!(
+                file_manager_spec(dir, platform),
+                CommandSpec {
+                    program,
+                    args: vec![dir.as_os_str().to_owned()],
+                }
+            );
+        }
+    }
 
     #[test]
     fn command_is_platform_specific_and_preserves_path_as_one_argument() {
