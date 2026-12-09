@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "engine-physics"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "engine-files",
  "engine-scene",
@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.41.0"
+version = "0.41.1"
 dependencies = [
  "crash-handler",
  "egui",

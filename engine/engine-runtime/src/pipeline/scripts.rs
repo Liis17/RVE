@@ -714,6 +714,15 @@ pub(crate) fn scripts_thread(
         }
 
         let build_started = Instant::now();
+        // Кадр показывает dynamic-тела между двумя последними подшагами физики; позы физики
+        // возвращаются в `World` сразу после снимка, до следующего чтения скриптами.
+        if let Some(sync) = physics_sync.as_mut()
+            && let Err(error) = sync.apply_render_poses(&mut world)
+        {
+            status.record_failure(format!("ошибка интерполяции поз физики: {error}"));
+            let _ = render_tx.send(RenderControl::Shutdown);
+            break;
+        }
         let (scene_frame, warnings) = world.build_frame();
         timings.record(
             script_phase::LOOP,
@@ -750,6 +759,9 @@ pub(crate) fn scripts_thread(
             snapshot
         });
         lod_selector.finish_frame();
+        if let Some(sync) = physics_sync.as_mut() {
+            sync.restore_physics_poses(&mut world);
+        }
         timings.record(
             script_phase::LOOP,
             script_phase::MAKE_SNAPSHOT,
