@@ -2603,6 +2603,123 @@ fn clicking_material_opens_asset_inspector_and_shader_combo_lists_project_shader
 }
 
 #[test]
+fn physics_material_selected_in_project_is_edited_in_the_inspector() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset(
+        "physics/ice.rvephysmat",
+        &engine_scene::PhysicsMaterialSettings::default()
+            .to_toml()
+            .unwrap(),
+    );
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+    harness.state.current_folder = "physics".to_owned();
+
+    let assets = project_panel_frame(&mut harness, Vec::new());
+    harness.click(position_of(&assets, "ice.rvephysmat"), project_panel::show);
+    assert_eq!(
+        harness.state.inspected_asset.as_deref(),
+        Some("physics/ice.rvephysmat")
+    );
+    assert!(harness.state.inspected_material().is_none());
+    let assets = project_panel_frame(&mut harness, Vec::new());
+    assert!(!assets.iter().any(|(text, _)| text == "Static Friction"));
+
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    position_of(&inspector, "Physics Material");
+    position_of(&inspector, "Static Friction");
+    inspector_click(&mut harness, position_of(&inspector, "Average"));
+    let choices = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, last_position_of(&choices, "Maximum"));
+    let saved = std::fs::read_to_string(fixture.0.join("Assets/physics/ice.rvephysmat")).unwrap();
+    let saved = engine_scene::PhysicsMaterialSettings::parse("ice", &saved).unwrap();
+    assert_eq!(saved.friction_combine, engine_scene::CombineMode::Maximum);
+}
+
+#[test]
+fn camera_settings_selected_in_project_are_saved_from_the_inspector() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset(
+        "cameras/main.camerasettings",
+        &engine_scene::CameraSettings::default().to_toml().unwrap(),
+    );
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+    harness.state.inspected_asset = Some("cameras/main.camerasettings".to_owned());
+
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    position_of(&inspector, "Camera Settings");
+    position_of(&inspector, "Field of View");
+    inspector_click(&mut harness, position_of(&inspector, "FXAA"));
+    let choices = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, last_position_of(&choices, "TAA"));
+    let file = fixture.0.join("Assets/cameras/main.camerasettings");
+    let read = || {
+        engine_scene::CameraSettings::parse("main", &std::fs::read_to_string(&file).unwrap())
+            .unwrap()
+            .render
+            .anti_aliasing
+    };
+    assert_eq!(read(), engine_scene::AntiAliasing::Fxaa, "draft until Save");
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&inspector, "Save"));
+    assert_eq!(read(), engine_scene::AntiAliasing::Taa);
+}
+
+#[test]
+fn post_process_not_used_by_any_camera_opens_in_the_inspector() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset(
+        "cameras/look.postprocess",
+        &engine_scene::PostProcessSettings::default()
+            .to_toml()
+            .unwrap(),
+    );
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+    harness.state.inspected_asset = Some("cameras/look.postprocess".to_owned());
+
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    position_of(&inspector, "Post Process");
+    position_of(&inspector, "Exposure");
+    position_of(&inspector, "Save");
+}
+
+#[test]
+fn scenes_and_folders_selected_in_project_show_a_summary_in_the_inspector() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset(
+        "scenes/main.rvescene",
+        "[[objects]]\nid = \"cam\"\n[objects.camera]\n",
+    );
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+
+    let assets = project_panel_frame(&mut harness, Vec::new());
+    harness.click(last_position_of(&assets, "scenes"), project_panel::show);
+    assert_eq!(harness.state.inspected_asset.as_deref(), Some("scenes"));
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    position_of(&inspector, "Folder");
+    position_of(&inspector, "Items");
+
+    harness.state.current_folder = "scenes".to_owned();
+    let assets = project_panel_frame(&mut harness, Vec::new());
+    harness.click(position_of(&assets, "main.rvescene"), project_panel::show);
+    assert_eq!(
+        harness.state.inspected_asset.as_deref(),
+        Some("scenes/main.rvescene")
+    );
+    assert!(harness.state.inspected_material().is_none());
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    position_of(&inspector, "Scene");
+    inspector_click(&mut harness, position_of(&inspector, "Open"));
+    assert!(harness.state.actions.iter().any(|action| matches!(
+        action,
+        Action::OpenScene(Some(path)) if path == "scenes/main.rvescene"
+    )));
+}
+
+#[test]
 fn material_property_reset_writes_the_asset_file() {
     let fixture = ProjectFixture::new("");
     fixture.write_asset(

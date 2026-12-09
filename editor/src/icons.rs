@@ -71,6 +71,7 @@ pub fn folder_icon(name: &str, has_children: bool) -> &'static str {
 /// Иконка плитки файла; `None` — плитка показывает превью или заглушку по типу.
 pub fn file_icon(kind: AssetKind) -> Option<&'static str> {
     match kind {
+        AssetKind::Scene => Some("Folders/scene"),
         AssetKind::CameraSettings => Some("camera-settings"),
         AssetKind::PostProcess => Some("camera-settings"),
         AssetKind::Material => Some("material"),
@@ -287,7 +288,8 @@ mod tests {
             file_icon(AssetKind::CameraSettings),
             Some("camera-settings")
         );
-        assert_eq!(file_icon(AssetKind::Scene), None);
+        assert_eq!(file_icon(AssetKind::Scene), Some("Folders/scene"));
+        assert_eq!(file_icon(AssetKind::Prefab), None);
         assert_eq!(file_icon(AssetKind::Material), Some("material"));
         assert_eq!(file_icon(AssetKind::Shader), Some("shader"));
         let components = [
@@ -310,6 +312,7 @@ mod tests {
         let icons = components
             .into_iter()
             .filter_map(component_icon)
+            .chain(file_icon(AssetKind::Scene))
             .chain(file_icon(AssetKind::CameraSettings))
             .chain(file_icon(AssetKind::Material))
             .chain(file_icon(AssetKind::Shader))

@@ -4,8 +4,6 @@ use crate::asset_refs::{self, PathRemap, Reference, ReferenceSource};
 use crate::assets_fs::{AssetEntry, AssetKind};
 use crate::icons::{file_icon, folder_icon};
 use crate::state::{Action, AssetDrag, EditorState};
-use engine_files::VirtualPath;
-use engine_scene::{CombineMode, PhysicsMaterialSettings};
 
 const TILE_SIZE: f32 = 88.0;
 
@@ -216,11 +214,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 state.asset_tree = tree;
             });
         });
-    if state.physics_material_edit.is_some() {
-        egui::Panel::bottom("physics_material").show(ui, |ui| {
-            show_physics_material_fields(ui, state);
-        });
-    }
     egui::CentralPanel::default().show(ui, |ui| {
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -589,9 +582,10 @@ fn entry_interaction(
             .paths
             .contains(&entry.path)
             .then(|| entry.path.clone());
-        if state.project_selection.is_none() {
-            state.inspected_asset = None;
-        }
+        // Как в Unity: щелчок по файлу или папке показывает их свойства в Inspector,
+        // значения перечитываются с диска при каждом выборе.
+        state.inspected_asset = state.project_selection.clone();
+        state.asset_edit = None;
     }
     if response.drag_started_by(egui::PointerButton::Primary) {
         if !state.project_files.paths.contains(&entry.path) {
@@ -749,20 +743,6 @@ fn tile(
         );
     }
     let response = response.on_hover_text(&entry.path);
-    if response.clicked()
-        && !entry.is_dir
-        && AssetKind::of(&entry.path) == AssetKind::PhysicsMaterial
-    {
-        open_physics_material(state, &entry.path);
-    }
-    if response.clicked() && !entry.is_dir {
-        state.project_selection = Some(entry.path.clone());
-        state.inspected_asset = matches!(
-            AssetKind::of(&entry.path),
-            AssetKind::Material | AssetKind::Shader
-        )
-        .then(|| entry.path.clone());
-    }
     if response.double_clicked() {
         if AssetKind::of(&entry.path) == AssetKind::Ui && !entry.is_dir {
             crate::ui_editor::open(state, &entry.path);
@@ -1155,11 +1135,11 @@ pub(crate) fn apply_trash_outcome(
         }
     }
     if state
-        .physics_material_edit
+        .asset_edit
         .as_ref()
         .is_some_and(|edit| removed(&edit.path))
     {
-        state.physics_material_edit = None;
+        state.asset_edit = None;
     }
     while removed(&state.current_folder) {
         state.current_folder = state
@@ -1271,7 +1251,7 @@ fn follow_rename(
             *value = mapped;
         }
     }
-    if let Some(edit) = &mut state.physics_material_edit
+    if let Some(edit) = &mut state.asset_edit
         && let Some(mapped) = remap.map_asset_path(&edit.path)
     {
         edit.path = mapped;
@@ -1307,115 +1287,6 @@ fn follow_rename(
     }
 }
 
-/// `.rvephysmat`, открытый панелью полей: значения записываются в файл при каждом изменении.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PhysicsMaterialEdit {
-    pub path: String,
-    pub settings: PhysicsMaterialSettings,
-}
-
-fn open_physics_material(state: &mut EditorState, path: &str) {
-    let Some(project) = state.project.as_ref() else {
-        return;
-    };
-    let settings = project.read_text(path).and_then(|source| {
-        PhysicsMaterialSettings::parse(path, &source).map_err(|error| error.to_string())
-    });
-    match settings {
-        Ok(settings) => {
-            state.physics_material_edit = Some(PhysicsMaterialEdit {
-                path: path.to_owned(),
-                settings,
-            });
-        }
-        Err(error) => state.log.error(error),
-    }
-}
-
-/// Панель полей выбранного `.rvephysmat`; изменение сразу сохраняется в файл.
-fn show_physics_material_fields(ui: &mut egui::Ui, state: &mut EditorState) {
-    let Some(mut edit) = state.physics_material_edit.take() else {
-        return;
-    };
-    let mut changed = false;
-    let mut close = false;
-    ui.horizontal(|ui| {
-        ui.strong(format!("Physics Material {}", edit.path));
-        close = ui.button("Close").clicked();
-    });
-    egui::Grid::new("physics_material_fields")
-        .num_columns(2)
-        .show(ui, |ui| {
-            changed |= field_drag(
-                ui,
-                "Static Friction",
-                &mut edit.settings.static_friction,
-                0.0..=f32::MAX,
-            );
-            changed |= field_drag(
-                ui,
-                "Dynamic Friction",
-                &mut edit.settings.dynamic_friction,
-                0.0..=f32::MAX,
-            );
-            changed |= field_drag(ui, "Bounciness", &mut edit.settings.bounciness, 0.0..=1.0);
-            changed |= combine_row(ui, "Friction Combine", &mut edit.settings.friction_combine);
-            changed |= combine_row(ui, "Bounce Combine", &mut edit.settings.bounce_combine);
-        });
-    if changed
-        && let Some(project) = state.project.as_ref()
-        && let Ok(path) = VirtualPath::parse(&edit.path)
-        && let Err(error) = project.save_physics_material(&path, &edit.settings)
-    {
-        state.log.error(error);
-    }
-    if !close {
-        state.physics_material_edit = Some(edit);
-    }
-}
-
-fn field_drag(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-) -> bool {
-    ui.label(label);
-    let changed = ui
-        .add(egui::DragValue::new(value).speed(0.01).range(range))
-        .changed();
-    ui.end_row();
-    changed
-}
-
-fn combine_row(ui: &mut egui::Ui, label: &str, mode: &mut CombineMode) -> bool {
-    ui.label(label);
-    let before = *mode;
-    egui::ComboBox::from_id_salt(label)
-        .selected_text(combine_label(*mode))
-        .show_ui(ui, |ui| {
-            for option in [
-                CombineMode::Average,
-                CombineMode::Minimum,
-                CombineMode::Multiply,
-                CombineMode::Maximum,
-            ] {
-                ui.selectable_value(mode, option, combine_label(option));
-            }
-        });
-    ui.end_row();
-    *mode != before
-}
-
-fn combine_label(mode: CombineMode) -> &'static str {
-    match mode {
-        CombineMode::Average => "Average",
-        CombineMode::Minimum => "Minimum",
-        CombineMode::Multiply => "Multiply",
-        CombineMode::Maximum => "Maximum",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1433,9 +1304,9 @@ mod tests {
         state.project_files.anchor = Some("group/sub/material.rvemat".into());
         state.project_selection = Some("group/sub/material.rvemat".into());
         state.inspected_asset = state.project_selection.clone();
-        state.physics_material_edit = Some(PhysicsMaterialEdit {
+        state.asset_edit = Some(super::super::asset_inspector::AssetEdit {
             path: "group/material.rvephysmat".into(),
-            settings: Default::default(),
+            data: Err("not loaded".into()),
         });
         apply_trash_outcome(
             &mut state,
@@ -1448,7 +1319,7 @@ mod tests {
         assert!(state.project_files.anchor.is_none());
         assert!(state.project_selection.is_none());
         assert!(state.inspected_asset.is_none());
-        assert!(state.physics_material_edit.is_none());
+        assert!(state.asset_edit.is_none());
         assert!(state.current_folder.is_empty());
         assert!(
             state

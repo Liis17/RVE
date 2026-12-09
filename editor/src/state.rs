@@ -268,9 +268,9 @@ pub struct EditorState {
     pub project_selection: Option<String>,
     pub project_files: crate::ui::project_panel::FileSelection,
     pub project_dialog: Option<crate::ui::project_panel::ProjectDialog>,
-    /// `.rvephysmat`, открытый панелью полей Project.
-    pub physics_material_edit: Option<crate::ui::project_panel::PhysicsMaterialEdit>,
-    /// `.rvemat`/`.rveshader` selected in Project for the asset inspector.
+    /// Значения `.rvephysmat`, `.camerasettings` или `.postprocess`, открытого в Inspector.
+    pub asset_edit: Option<crate::ui::asset_inspector::AssetEdit>,
+    /// Файл или папка из Project, свойства которых показывает Inspector.
     pub inspected_asset: Option<String>,
     pub materials: MaterialLibrary,
     pub external_editor: ExternalEditor,
@@ -391,7 +391,7 @@ impl EditorState {
             project_selection: None,
             project_files: Default::default(),
             project_dialog: None,
-            physics_material_edit: None,
+            asset_edit: None,
             inspected_asset: None,
             materials: MaterialLibrary::default(),
             external_editor: ExternalEditor::default(),
@@ -632,13 +632,21 @@ impl EditorState {
             return;
         };
         settings.render.anti_aliasing = anti_aliasing;
+        self.save_camera_settings(&path, settings);
+    }
+
+    /// Сохраняет `.camerasettings` и обновляет все камеры мира редактора, которые его используют.
+    pub fn save_camera_settings(&mut self, path: &VirtualPath, settings: CameraSettings) -> bool {
+        if self.is_playing() {
+            return false;
+        }
         let Some(project) = self.project.as_ref() else {
             self.log.error("проект не открыт");
-            return;
+            return false;
         };
-        if let Err(error) = project.save_camera_settings(&path, &settings) {
+        if let Err(error) = project.save_camera_settings(path, &settings) {
             self.log.error(error);
-            return;
+            return false;
         }
         let handles = self
             .world_mut()
@@ -651,7 +659,7 @@ impl EditorState {
                             .camera
                             .as_ref()
                             .and_then(|camera| camera.settings.as_ref())
-                            == Some(&path)
+                            == Some(path)
                     })
                     .map(|object| object.handle)
                     .collect::<Vec<_>>()
@@ -663,6 +671,7 @@ impl EditorState {
             }
         }
         self.log.info(format!("Сохранены настройки камеры {path}"));
+        true
     }
 
     /// Сбрасывает данные, связанные с прежней сценой.
@@ -902,6 +911,13 @@ impl EditorState {
     /// Схема Rust-скрипта из загруженной библиотеки.
     pub fn heavy_schema(&self, name: &str) -> Option<ParamSchema> {
         self.library.as_ref()?.schema(name).cloned()
+    }
+
+    /// Материал или шейдер, открытый в Inspector; остальные ресурсы в Material Preview не идут.
+    pub fn inspected_material(&self) -> Option<&str> {
+        self.inspected_asset
+            .as_deref()
+            .filter(|path| matches!(AssetKind::of(path), AssetKind::Material | AssetKind::Shader))
     }
 
     /// Пути ресурсов заданного вида для выпадающих списков Inspector.

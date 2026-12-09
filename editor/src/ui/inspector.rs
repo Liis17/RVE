@@ -764,7 +764,7 @@ fn show_camera(ui: &mut egui::Ui, state: &mut EditorState, id: &str, camera: &Ca
 
 const CAMERA_CURSOR_TIP: &str = "Действует, если камера активна при старте сцены";
 
-const ANTI_ALIASING_OPTIONS: [(AntiAliasing, &str); 5] = [
+pub(super) const ANTI_ALIASING_OPTIONS: [(AntiAliasing, &str); 5] = [
     (AntiAliasing::Fxaa, "FXAA"),
     (AntiAliasing::None, "None"),
     (AntiAliasing::Taa, "TAA"),
@@ -772,7 +772,7 @@ const ANTI_ALIASING_OPTIONS: [(AntiAliasing, &str); 5] = [
     (AntiAliasing::Dlss, "DLSS"),
 ];
 
-const fn anti_aliasing_label(value: AntiAliasing) -> &'static str {
+pub(super) const fn anti_aliasing_label(value: AntiAliasing) -> &'static str {
     match value {
         AntiAliasing::Fxaa => "FXAA",
         AntiAliasing::None => "None",
@@ -4668,14 +4668,7 @@ fn show_post_process_editor(ui: &mut egui::Ui, state: &mut EditorState, path: &V
         .unwrap_or_else(|| cached.clone());
     let mut save = false;
     let mut revert = false;
-    // `.cube` не выделены в отдельный AssetKind: LUT ищутся среди прочих файлов по расширению.
-    let mut lut_options = vec![NO_LUT.to_owned()];
-    lut_options.extend(
-        state
-            .assets_of_kind(AssetKind::Other)
-            .into_iter()
-            .filter(|path| path.ends_with(".cube")),
-    );
+    let lut_options = lut_options(state);
     egui::CollapsingHeader::new("Post Process")
         .id_salt(draft_id)
         .default_open(false)
@@ -4704,9 +4697,22 @@ fn show_post_process_editor(ui: &mut egui::Ui, state: &mut EditorState, path: &V
 /// Пункт выбора LUT, означающий цветокоррекцию без LUT.
 const NO_LUT: &str = "None";
 
+/// `None` и пути `.cube` проекта для выбора LUT в постобработке.
+pub(super) fn lut_options(state: &EditorState) -> Vec<String> {
+    // `.cube` не выделены в отдельный AssetKind: LUT ищутся среди прочих файлов по расширению.
+    let mut options = vec![NO_LUT.to_owned()];
+    options.extend(
+        state
+            .assets_of_kind(AssetKind::Other)
+            .into_iter()
+            .filter(|path| path.ends_with(".cube")),
+    );
+    options
+}
+
 /// Все секции эффектов; поля связаны с полями `PostProcessSettings`. `lut_options` — `None` и
 /// пути `.cube` проекта.
-fn post_process_sections(
+pub(super) fn post_process_sections(
     ui: &mut egui::Ui,
     post: &mut engine_scene::PostProcessSettings,
     lut_options: &[String],

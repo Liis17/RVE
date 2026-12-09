@@ -17,7 +17,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             state
                 .material_preview_asset
                 .as_deref()
-                .or(state.inspected_asset.as_deref())
+                .or(state.inspected_material())
                 .unwrap_or("Select a material or shader"),
         );
     });
@@ -29,7 +29,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         (rect.width() * pixels_per_point).round().max(0.0) as u32,
         (rect.height() * pixels_per_point).round().max(0.0) as u32,
     ];
-    let has_asset = state.material_preview_asset.is_some() || state.inspected_asset.is_some();
+    let has_asset = state.material_preview_asset.is_some() || state.inspected_material().is_some();
     if let (true, Some(texture)) = (has_asset, state.material_preview_texture) {
         ui.painter().image(
             texture,

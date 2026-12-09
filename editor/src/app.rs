@@ -2748,8 +2748,8 @@ fn render_scene_frame(
         .as_ref()
         .and_then(capture::CaptureJob::offscreen_frame);
     let preview_asset = state
-        .inspected_asset
-        .clone()
+        .inspected_material()
+        .map(str::to_owned)
         .or_else(|| state.material_preview_asset.clone());
     let preview_primitive = state.material_preview_primitive;
     let preview_yaw = state.material_preview_yaw;
