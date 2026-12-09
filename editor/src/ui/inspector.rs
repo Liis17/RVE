@@ -4119,6 +4119,8 @@ fn all_assets(entries: &[crate::assets_fs::AssetEntry]) -> Vec<String> {
 }
 
 fn navigate_asset(state: &mut EditorState, path: &str) {
+    state.project_files = Default::default();
+    state.project_files.paths.insert(path.to_owned());
     state.project_selection = Some(path.to_owned());
     state.current_folder = path
         .rsplit_once('/')

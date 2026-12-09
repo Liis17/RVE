@@ -112,14 +112,27 @@ impl AssetsDir {
     /// Переименовывает файл или папку в пределах родительской папки, не перезаписывая соседей.
     pub fn rename(&self, path: &str, new_name: &str) -> io::Result<String> {
         validate_name(new_name)?;
+        self.relocate(path, &renamed_path(path, new_name))
+    }
+
+    /// Перемещает ресурс по новому пути, не заменяя существующие файлы и папки.
+    pub fn relocate(&self, path: &str, target_path: &str) -> io::Result<String> {
         if path.is_empty() {
             return Err(invalid_input("нельзя переименовать корень ресурсов"));
         }
-        let target_path = renamed_path(path, new_name);
+        if target_path.is_empty() {
+            return Err(invalid_input("нельзя заменить корень ресурсов"));
+        }
         let source = self.resolve(path)?;
-        let target = self.resolve(&target_path)?;
+        let target = self.resolve(target_path)?;
+        if target_path
+            .to_lowercase()
+            .starts_with(&format!("{}/", path.to_lowercase()))
+        {
+            return Err(invalid_input("нельзя переместить папку внутрь себя"));
+        }
         // Смена только регистра на нечувствительной ФС — это тот же файл, а не коллизия.
-        let same_entry = path.eq_ignore_ascii_case(&target_path);
+        let same_entry = path.eq_ignore_ascii_case(target_path);
         if target.exists() && !same_entry {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -127,7 +140,52 @@ impl AssetsDir {
             ));
         }
         fs::rename(source, target)?;
-        Ok(target_path)
+        Ok(target_path.to_owned())
+    }
+
+    /// Готовит перенос выделения: вложенные выбранные элементы переносятся вместе с папкой.
+    pub fn plan_moves(&self, paths: &[String], folder: &str) -> io::Result<Vec<(String, String)>> {
+        if !self.resolve(folder)?.is_dir() {
+            return Err(invalid_input("папка назначения не существует"));
+        }
+        let mut moves = Vec::new();
+        for path in paths {
+            if path.is_empty() {
+                return Err(invalid_input("нельзя переместить корень ресурсов"));
+            }
+            if paths
+                .iter()
+                .any(|parent| parent != path && path.starts_with(&format!("{parent}/")))
+            {
+                continue;
+            }
+            let source = self.resolve(path)?;
+            if !source.exists() {
+                return Err(invalid_input(format!("{path} не существует")));
+            }
+            let target = join(folder, path.rsplit('/').next().unwrap_or(path));
+            if target == *path {
+                continue;
+            }
+            if target
+                .to_lowercase()
+                .starts_with(&format!("{}/", path.to_lowercase()))
+            {
+                return Err(invalid_input("нельзя переместить папку внутрь себя"));
+            }
+            if self.resolve(&target)?.exists()
+                || moves
+                    .iter()
+                    .any(|(_, existing): &(String, String)| existing.eq_ignore_ascii_case(&target))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{target} уже существует"),
+                ));
+            }
+            moves.push((path.clone(), target));
+        }
+        Ok(moves)
     }
 
     /// Необратимо удаляет файл или папку с содержимым; подтверждение остаётся за вызывающим.
@@ -208,7 +266,7 @@ fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-fn validate_name(name: &str) -> io::Result<()> {
+pub(crate) fn validate_name(name: &str) -> io::Result<()> {
     let valid = !name.is_empty()
         && name != "."
         && name != ".."
@@ -371,6 +429,54 @@ mod tests {
         temp.write("a.png");
         assert_eq!(temp.assets.rename("a.png", "A.png").unwrap(), "A.png");
         assert!(temp.assets.root().join("A.png").is_file());
+    }
+
+    #[test]
+    fn moves_prune_selected_descendants_and_preserve_contents() {
+        let temp = TempAssets::new();
+        temp.write("source/nested/a.png");
+        temp.write("b.png");
+        temp.assets.create_folder("", "dest").unwrap();
+        let paths = ["source", "source/nested/a.png", "b.png"].map(str::to_owned);
+        let moves = temp.assets.plan_moves(&paths, "dest").unwrap();
+        assert_eq!(moves.len(), 2);
+        for (from, to) in moves {
+            temp.assets.relocate(&from, &to).unwrap();
+        }
+        assert_eq!(
+            fs::read(temp.assets.root().join("dest/source/nested/a.png")).unwrap(),
+            b"data"
+        );
+        assert!(temp.assets.root().join("dest/b.png").is_file());
+        assert!(!temp.assets.root().join("source").exists());
+        assert!(
+            temp.assets
+                .plan_moves(&["dest/b.png".into()], "dest")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn moves_reject_conflicts_descendants_roots_and_invalid_destinations() {
+        let temp = TempAssets::new();
+        temp.write("a/file.png");
+        temp.write("b/file.png");
+        temp.write("dest/file.png");
+        let paths = ["a/file.png".into(), "b/file.png".into()];
+        assert!(temp.assets.plan_moves(&paths, "dest").is_err());
+        temp.assets.create_folder("", "empty").unwrap();
+        assert!(temp.assets.plan_moves(&paths, "empty").is_err());
+        for folder in ["a", "a/child", "missing", "../outside", "b/file.png"] {
+            assert!(
+                temp.assets.plan_moves(&["a".into()], folder).is_err(),
+                "{folder}"
+            );
+        }
+        assert!(temp.assets.plan_moves(&[String::new()], "empty").is_err());
+        assert!(temp.assets.relocate("a", "a/child").is_err());
+        assert!(temp.assets.relocate("a/file.png", "dest/file.png").is_err());
+        assert!(temp.assets.root().join("a/file.png").is_file());
     }
 
     #[test]

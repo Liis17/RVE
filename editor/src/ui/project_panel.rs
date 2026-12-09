@@ -9,10 +9,48 @@ use engine_scene::{CombineMode, PhysicsMaterialSettings};
 
 const TILE_SIZE: f32 = 88.0;
 
+#[derive(Default)]
+pub struct FileSelection {
+    pub paths: std::collections::BTreeSet<String>,
+    anchor: Option<String>,
+    drag_paths: Vec<String>,
+    marquee: Option<(egui::Pos2, std::collections::BTreeSet<String>)>,
+}
+
+impl FileSelection {
+    fn select(&mut self, path: &str, ordered: &[&str], toggle: bool, range: bool) {
+        if range
+            && let Some(anchor) = self
+                .anchor
+                .as_deref()
+                .and_then(|anchor| ordered.iter().position(|p| *p == anchor))
+            && let Some(end) = ordered.iter().position(|p| *p == path)
+        {
+            if !toggle {
+                self.paths.clear();
+            }
+            self.paths.extend(
+                ordered[anchor.min(end)..=anchor.max(end)]
+                    .iter()
+                    .map(|p| (*p).to_owned()),
+            );
+        } else {
+            if !toggle {
+                self.paths.clear();
+            }
+            if !toggle || !self.paths.remove(path) {
+                self.paths.insert(path.to_owned());
+            }
+            self.anchor = Some(path.to_owned());
+        }
+    }
+}
+
 /// Открытый диалог файловой операции.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProjectDialog {
     NewFolder {
+        folder: String,
         name: String,
     },
     NewUi {
@@ -30,9 +68,22 @@ pub enum ProjectDialog {
         references: AssetReferences,
     },
     NewPhysicsMaterial {
+        folder: String,
         name: String,
     },
     NewMaterial {
+        folder: String,
+        name: String,
+    },
+    NewCameraSettings {
+        folder: String,
+        name: String,
+    },
+    NewPostProcess {
+        folder: String,
+        name: String,
+    },
+    NewScene {
         folder: String,
         name: String,
     },
@@ -51,11 +102,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         }
         if ui.button("New Folder").clicked() {
             state.project_dialog = Some(ProjectDialog::NewFolder {
+                folder: state.current_folder.clone(),
                 name: String::new(),
             });
         }
         if ui.button("New Physics Material").clicked() {
             state.project_dialog = Some(ProjectDialog::NewPhysicsMaterial {
+                folder: state.current_folder.clone(),
                 name: "New Physics Material".to_owned(),
             });
         }
@@ -83,17 +136,30 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         .show(ui, |ui| {
             egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
                 let root_selected = state.current_folder.is_empty();
-                let root_response = ui
-                    .horizontal(|ui| {
-                        folder_icon_image(ui, state, "Assets", !state.asset_tree.is_empty());
-                        if ui.selectable_label(root_selected, "Assets").clicked() {
-                            state.current_folder.clear();
-                        }
-                    })
-                    .response;
+                let root_response = folder_button(
+                    ui,
+                    state,
+                    "Assets",
+                    !state.asset_tree.is_empty(),
+                    root_selected,
+                );
+                if root_response.clicked() {
+                    state.current_folder.clear();
+                    state.project_files = FileSelection::default();
+                    state.project_selection = None;
+                }
+                folder_drop(ui, state, &root_response, "");
                 root_response.context_menu(|ui| create_menu(ui, state, "".to_owned()));
                 let tree = std::mem::take(&mut state.asset_tree);
-                folder_tree(ui, state, &tree);
+                let mut rows = Vec::new();
+                folder_tree(ui, state, &tree, &mut rows);
+                let ordered: Vec<_> = rows.iter().map(|(entry, _)| entry.path.as_str()).collect();
+                for (entry, response) in &rows {
+                    entry_interaction(ui, state, entry, response, &ordered);
+                    if response.clicked() {
+                        state.current_folder = entry.path.clone();
+                    }
+                }
                 state.asset_tree = tree;
             });
         });
@@ -117,71 +183,134 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 } else {
                     search_entries(&tree, &query)
                 };
+                let background = ui.interact(
+                    ui.max_rect(),
+                    ui.make_persistent_id("project_background"),
+                    egui::Sense::click_and_drag(),
+                );
+                let ordered: Vec<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
+                let mut tiles = Vec::new();
                 ui.horizontal_wrapped(|ui| {
-                    for entry in entries {
-                        tile(ui, state, entry);
+                    for entry in &entries {
+                        let rect = tile(ui, state, entry, &ordered);
+                        tiles.push((entry.path.as_str(), rect));
                     }
                 });
-                let available = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
-                let empty_response = ui.interact(
-                    available,
-                    ui.make_persistent_id("project_empty_context"),
-                    egui::Sense::click(),
-                );
-                empty_response.context_menu(|ui| {
+                if background.clicked() {
+                    state.project_files.paths.clear();
+                    state.project_files.anchor = None;
+                    state.project_selection = None;
+                    state.inspected_asset = None;
+                }
+                if background.drag_started_by(egui::PointerButton::Primary)
+                    && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+                {
+                    let base = if ui
+                        .input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift)
+                    {
+                        state.project_files.paths.clone()
+                    } else {
+                        Default::default()
+                    };
+                    state.project_files.marquee =
+                        Some((origin - ui.min_rect().min.to_vec2(), base));
+                }
+                if let Some((origin, base)) = &state.project_files.marquee
+                    && let Some(pointer) = ui.input(|i| i.pointer.interact_pos())
+                {
+                    let rect =
+                        egui::Rect::from_two_pos(*origin + ui.min_rect().min.to_vec2(), pointer);
+                    state.project_files.paths = base.clone();
+                    state.project_files.paths.extend(
+                        tiles
+                            .iter()
+                            .filter(|(_, tile)| rect.intersects(*tile))
+                            .map(|(path, _)| (*path).to_owned()),
+                    );
+                    state.project_selection = state.project_files.paths.first().cloned();
+                    state.inspected_asset = None;
+                    ui.painter().rect_filled(
+                        rect,
+                        0.0,
+                        ui.visuals().selection.bg_fill.gamma_multiply(0.2),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        0.0,
+                        ui.visuals().selection.stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if ui.input(|i| !i.pointer.primary_down()) {
+                    state.project_files.marquee = None;
+                }
+                folder_drop(ui, state, &background, &state.current_folder.clone());
+                background.context_menu(|ui| {
                     create_menu(ui, state, state.current_folder.clone());
                 });
                 state.asset_tree = tree;
             });
     });
+    if ui.input(|i| !i.pointer.primary_down()) {
+        state.project_files.drag_paths.clear();
+    }
 }
 
-/// Иконка папки перед подписью в дереве; без загруженной текстуры подпись выводится одна.
-fn folder_icon_image(ui: &mut egui::Ui, state: &EditorState, name: &str, has_children: bool) {
-    let Some(texture) = state.icons.get(folder_icon(name, has_children)) else {
-        return;
-    };
-    let size = ui.spacing().interact_size.y;
-    ui.add(egui::Image::new(egui::load::SizedTexture::new(
-        texture,
-        egui::vec2(size, size),
-    )));
+/// Иконка и подпись папки образуют единую область выбора и перетаскивания.
+fn folder_button(
+    ui: &mut egui::Ui,
+    state: &EditorState,
+    name: &str,
+    has_children: bool,
+    selected: bool,
+) -> egui::Response {
+    let image = state
+        .icons
+        .get(folder_icon(name, has_children))
+        .map(|texture| {
+            let size = ui.spacing().interact_size.y;
+            egui::Image::new(egui::load::SizedTexture::new(
+                texture,
+                egui::vec2(size, size),
+            ))
+        });
+    ui.add(
+        egui::Button::opt_image_and_text(image, Some(name.into()))
+            .selected(selected)
+            .frame_when_inactive(selected)
+            .frame(true)
+            .sense(egui::Sense::click_and_drag()),
+    )
 }
 
-fn folder_tree(ui: &mut egui::Ui, state: &mut EditorState, entries: &[AssetEntry]) {
+fn folder_tree<'a>(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    entries: &'a [AssetEntry],
+    rows: &mut Vec<(&'a AssetEntry, egui::Response)>,
+) {
     for entry in entries.iter().filter(|entry| entry.is_dir) {
-        let selected = state.current_folder == entry.path;
+        let selected = state.project_files.paths.contains(&entry.path);
         let has_folders = entry.children.iter().any(|child| child.is_dir);
         let has_children = !entry.children.is_empty();
         if has_folders {
             let id = ui.make_persistent_id(("project_folder", &entry.path));
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
                 .show_header(ui, |ui| {
-                    folder_icon_image(ui, state, &entry.name, has_children);
-                    let response = ui.selectable_label(selected, &entry.name);
-                    if response.clicked() {
-                        state.current_folder = entry.path.clone();
-                    }
-                    response.context_menu(|ui| {
-                        create_menu(ui, state, create_target(Some(entry), ""));
-                    });
+                    let response = folder_button(ui, state, &entry.name, has_children, selected);
+                    response.context_menu(|ui| create_menu(ui, state, entry.path.clone()));
+                    rows.push((entry, response));
                 })
-                .body(|ui| folder_tree(ui, state, &entry.children));
+                .body(|ui| folder_tree(ui, state, &entry.children, rows));
         } else {
             let response = ui
                 .horizontal(|ui| {
                     ui.add_space(ui.spacing().indent);
-                    folder_icon_image(ui, state, &entry.name, has_children);
-                    let response = ui.selectable_label(selected, &entry.name);
-                    if response.clicked() {
-                        state.current_folder = entry.path.clone();
-                    }
-                    response
+                    folder_button(ui, state, &entry.name, has_children, selected)
                 })
                 .inner;
-            response.context_menu(|ui| {
-                create_menu(ui, state, create_target(Some(entry), ""));
-            });
+            response.context_menu(|ui| create_menu(ui, state, entry.path.clone()));
+            rows.push((entry, response));
         }
     }
 }
@@ -239,7 +368,105 @@ fn kind_label(entry: &AssetEntry) -> &'static str {
     }
 }
 
-fn tile(ui: &mut egui::Ui, state: &mut EditorState, entry: &AssetEntry) {
+fn entry_interaction(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    entry: &AssetEntry,
+    response: &egui::Response,
+    ordered: &[&str],
+) {
+    if response.clicked() {
+        let modifiers = ui.input(|i| i.modifiers);
+        state.project_files.select(
+            &entry.path,
+            ordered,
+            modifiers.command || modifiers.ctrl,
+            modifiers.shift,
+        );
+        state.project_selection = state
+            .project_files
+            .paths
+            .contains(&entry.path)
+            .then(|| entry.path.clone());
+        if state.project_selection.is_none() {
+            state.inspected_asset = None;
+        }
+    }
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        if !state.project_files.paths.contains(&entry.path) {
+            state
+                .project_files
+                .select(&entry.path, ordered, false, false);
+            state.project_selection = Some(entry.path.clone());
+        }
+        state.project_files.drag_paths = state.project_files.paths.iter().cloned().collect();
+        // Keep the single-asset payload understood by Scene, Hierarchy and Inspector.
+        egui::DragAndDrop::set_payload(ui.ctx(), AssetDrag(entry.path.clone()));
+    }
+    if entry.is_dir {
+        folder_drop(ui, state, response, &entry.path);
+    }
+}
+
+fn folder_drop(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    response: &egui::Response,
+    folder: &str,
+) {
+    if response.dnd_hover_payload::<AssetDrag>().is_some() {
+        ui.painter().rect_stroke(
+            response.rect,
+            3.0,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(payload) = response.dnd_release_payload::<AssetDrag>() {
+        let paths = if state.project_files.drag_paths.contains(&payload.0) {
+            state.project_files.drag_paths.clone()
+        } else {
+            vec![payload.0.clone()]
+        };
+        move_assets(state, &paths, folder);
+    }
+}
+
+fn move_assets(state: &mut EditorState, paths: &[String], folder: &str) {
+    let Some(project) = state.project.as_ref() else {
+        return;
+    };
+    let assets = project.assets_dir.clone();
+    let root = project.root.clone();
+    let moves = match assets.plan_moves(paths, folder) {
+        Ok(moves) => moves,
+        Err(error) => {
+            state.log.error(error.to_string());
+            return;
+        }
+    };
+    for (path, target) in moves {
+        let references = find_references(state, &path);
+        match asset_refs::move_with_references(&root, &assets, &path, &target, &references.files) {
+            Ok((target, written)) => {
+                follow_rename(state, &PathRemap::new(&path, &target), written, true);
+                state.log.info(format!("{path} перемещён в {target}"));
+                state.action(Action::RefreshTree);
+            }
+            Err(error) => {
+                state.log.error(error);
+                break;
+            }
+        }
+    }
+}
+
+fn tile(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    entry: &AssetEntry,
+    ordered: &[&str],
+) -> egui::Rect {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(TILE_SIZE, TILE_SIZE),
         egui::Sense::click_and_drag(),
@@ -250,7 +477,9 @@ fn tile(ui: &mut egui::Ui, state: &mut EditorState, entry: &AssetEntry) {
         if response.hovered() {
             painter.rect_filled(rect, 4.0, visuals.bg_fill);
         }
-        if state.project_selection.as_deref() == Some(entry.path.as_str()) {
+        if state.project_files.paths.contains(&entry.path)
+            || state.project_selection.as_deref() == Some(entry.path.as_str())
+        {
             painter.rect_stroke(
                 rect,
                 4.0,
@@ -352,9 +581,7 @@ fn tile(ui: &mut egui::Ui, state: &mut EditorState, entry: &AssetEntry) {
             state.log.error(error);
         }
     }
-    if !entry.is_dir {
-        response.dnd_set_drag_payload(AssetDrag(entry.path.clone()));
-    }
+    entry_interaction(ui, state, entry, &response, ordered);
     response.context_menu(|ui| {
         create_menu(ui, state, create_target(Some(entry), &state.current_folder));
         ui.separator();
@@ -376,6 +603,7 @@ fn tile(ui: &mut egui::Ui, state: &mut EditorState, entry: &AssetEntry) {
             });
         }
     });
+    rect
 }
 
 /// Resolves where a Create action from Project should write its asset.
@@ -394,6 +622,42 @@ pub fn create_target(entry: Option<&AssetEntry>, current_folder: &str) -> String
 /// Подменю «Create» с пунктами создания ресурсов в `folder`; используется и в шапке, и в контекстных меню.
 pub(super) fn create_menu(ui: &mut egui::Ui, state: &mut EditorState, folder: String) {
     ui.menu_button("Create", |ui| {
+        if ui.button("Folder").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewFolder {
+                folder: folder.clone(),
+                name: "New Folder".into(),
+            });
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Scene").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewScene {
+                folder: folder.clone(),
+                name: "New Scene".into(),
+            });
+            ui.close();
+        }
+        if ui.button("Camera Settings").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewCameraSettings {
+                folder: folder.clone(),
+                name: "New Camera Settings".into(),
+            });
+            ui.close();
+        }
+        if ui.button("Post Processing").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewPostProcess {
+                folder: folder.clone(),
+                name: "New Post Processing".into(),
+            });
+            ui.close();
+        }
+        if ui.button("Physics Material").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewPhysicsMaterial {
+                folder: folder.clone(),
+                name: "New Physics Material".into(),
+            });
+            ui.close();
+        }
         if ui.button("Material").clicked() {
             state.project_dialog = Some(ProjectDialog::NewMaterial {
                 folder: folder.clone(),
@@ -425,12 +689,18 @@ pub fn show_dialog(ctx: &egui::Context, state: &mut EditorState) {
                 ui.heading("New UI Canvas");
                 ui.text_edit_singleline(name);
             }
-            ProjectDialog::NewFolder { name } => {
+            ProjectDialog::NewFolder { name, .. } => {
                 ui.heading("New Folder");
                 ui.text_edit_singleline(name).request_focus();
             }
-            ProjectDialog::NewPhysicsMaterial { name } => {
+            ProjectDialog::NewPhysicsMaterial { name, .. } => {
                 ui.heading("New Physics Material");
+                ui.text_edit_singleline(name).request_focus();
+            }
+            ProjectDialog::NewCameraSettings { name, .. }
+            | ProjectDialog::NewPostProcess { name, .. }
+            | ProjectDialog::NewScene { name, .. } => {
+                ui.heading("Create Asset");
                 ui.text_edit_singleline(name).request_focus();
             }
             ProjectDialog::NewMaterial { name, .. } => {
@@ -528,8 +798,8 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         }
         return;
     }
-    if let ProjectDialog::NewPhysicsMaterial { name } = dialog {
-        match project.create_physics_material(&state.current_folder, name) {
+    if let ProjectDialog::NewPhysicsMaterial { folder, name } = dialog {
+        match project.create_physics_material(folder, name) {
             Ok(path) => {
                 state.log.info(format!("Создан физический материал {path}"));
                 state.action(Action::RefreshTree);
@@ -561,9 +831,21 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
     let project_root = project.root.clone();
     let assets = project.assets_dir.clone();
     let result = match dialog {
-        ProjectDialog::NewFolder { name } => assets
-            .create_folder(&state.current_folder, name)
+        ProjectDialog::NewFolder { folder, name } => assets
+            .create_folder(folder, name)
             .map(|path| format!("Создана папка {path}")),
+        ProjectDialog::NewCameraSettings { folder, name } => project
+            .create_camera_settings(folder, name)
+            .map(|path| format!("Создан {path}"))
+            .map_err(std::io::Error::other),
+        ProjectDialog::NewPostProcess { folder, name } => project
+            .create_post_process(folder, name)
+            .map(|path| format!("Создан {path}"))
+            .map_err(std::io::Error::other),
+        ProjectDialog::NewScene { folder, name } => project
+            .create_scene(folder, name)
+            .map(|path| format!("Создан {path}"))
+            .map_err(std::io::Error::other),
         ProjectDialog::Rename {
             path,
             name,
@@ -676,6 +958,36 @@ fn follow_rename(
     written: Vec<ReferenceSource>,
     update_references: bool,
 ) {
+    state.current_folder = remap
+        .map_asset_path(&state.current_folder)
+        .unwrap_or_else(|| state.current_folder.clone());
+    state.project_files.paths = state
+        .project_files
+        .paths
+        .iter()
+        .map(|path| remap.map_asset_path(path).unwrap_or_else(|| path.clone()))
+        .collect();
+    for path in [
+        &mut state.project_selection,
+        &mut state.project_files.anchor,
+        &mut state.inspected_asset,
+    ] {
+        if let Some(value) = path
+            && let Some(mapped) = remap.map_asset_path(value)
+        {
+            *value = mapped;
+        }
+    }
+    if let Some(edit) = &mut state.physics_material_edit
+        && let Some(mapped) = remap.map_asset_path(&edit.path)
+    {
+        edit.path = mapped;
+    }
+    if let Some(document) = &mut state.ui_document
+        && let Some(mapped) = remap.map_asset_path(&document.path)
+    {
+        document.path = mapped;
+    }
     if !written.is_empty() {
         let list = written
             .iter()
@@ -814,6 +1126,42 @@ fn combine_label(mode: CombineMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_selection_supports_toggle_ranges_and_missing_anchor() {
+        let ordered = ["a", "b", "c", "d"];
+        let mut selection = FileSelection::default();
+        selection.select("b", &ordered, false, false);
+        selection.select("d", &ordered, false, true);
+        assert_eq!(
+            selection
+                .paths
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["b", "c", "d"]
+        );
+        selection.select("c", &ordered, true, false);
+        assert_eq!(
+            selection
+                .paths
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["b", "d"]
+        );
+        selection.select("a", &ordered, true, true);
+        assert_eq!(selection.paths.len(), 4);
+        selection.select("x", &["x", "y"], false, true);
+        assert_eq!(
+            selection
+                .paths
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["x"]
+        );
+    }
 
     fn folder(name: &str, path: &str, children: Vec<AssetEntry>) -> AssetEntry {
         AssetEntry {

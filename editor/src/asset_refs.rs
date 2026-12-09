@@ -219,16 +219,57 @@ fn rename_with_writer(
     references: &[Reference],
     write: &mut FileWriter<'_>,
 ) -> Result<(String, Vec<ReferenceSource>), String> {
-    let remap = PathRemap::new(path, &renamed_path(path, new_name));
+    crate::assets_fs::validate_name(new_name).map_err(|error| error.to_string())?;
+    relocate_with_writer(
+        project_root,
+        assets,
+        path,
+        &renamed_path(path, new_name),
+        references,
+        write,
+    )
+}
+
+/// Переносит ресурс между папками с теми же проверками и откатом, что и переименование.
+pub fn move_with_references(
+    project_root: &Path,
+    assets: &AssetsDir,
+    path: &str,
+    target: &str,
+    references: &[Reference],
+) -> Result<(String, Vec<ReferenceSource>), String> {
+    relocate_with_writer(
+        project_root,
+        assets,
+        path,
+        target,
+        references,
+        &mut |file, contents| write_atomic(file, contents),
+    )
+}
+
+fn relocate_with_writer(
+    project_root: &Path,
+    assets: &AssetsDir,
+    path: &str,
+    target: &str,
+    references: &[Reference],
+    write: &mut FileWriter<'_>,
+) -> Result<(String, Vec<ReferenceSource>), String> {
+    let remap = PathRemap::new(path, target);
     let mut prepared = Vec::new();
     for reference in references {
         let rewrite = prepare_rewrite(project_root, assets, &reference.source, &remap)
             .map_err(|error| format!("{}: {error}", reference.source))?;
         prepared.extend(rewrite);
     }
-    let target = assets
-        .rename(path, new_name)
-        .map_err(|error| error.to_string())?;
+    let parent = |path: &str| path.rsplit_once('/').map(|(parent, _)| parent.to_owned());
+    let target = if parent(path) == parent(target) {
+        assets.rename(path, target.rsplit('/').next().unwrap_or(target))
+    } else {
+        assets.relocate(path, target)
+    }
+    .map_err(|error| error.to_string())?;
 
     let mut written: Vec<(&PreparedRewrite, std::path::PathBuf)> = Vec::new();
     for rewrite in &prepared {
@@ -247,8 +288,7 @@ fn rename_with_writer(
                             .push_str(&format!("; не восстановлен {}: {error}", restored.source));
                     }
                 }
-                let original_name = path.rsplit('/').next().unwrap_or(path);
-                if let Err(error) = assets.rename(&target, original_name) {
+                if let Err(error) = assets.relocate(&target, path) {
                     message.push_str(&format!(
                         "; {target} не переименован обратно в {path}: {error}"
                     ));
@@ -408,6 +448,56 @@ mod tests {
 
     const SCENE: &str = "# сцена\n[[assets]]\npath = \"/prefabs/p.rveprefab\"\n\n\
                          [[instances]]\nid = \"p\"\nprefab = \"/prefabs/p.rveprefab\"\n";
+
+    #[test]
+    fn moving_a_folder_updates_references_inside_and_outside_it() {
+        let project = TempProject::new();
+        let assets = project.assets();
+        project.write("Assets/main.rvescene", SCENE);
+        project.write("Assets/prefabs/p.rveprefab", "[[objects]]\nid = \"root\"\n");
+        project.write("Assets/prefabs/inner.rvescene", SCENE);
+        fs::create_dir(project.0.join("Assets/dest")).unwrap();
+        let remap = PathRemap::new("prefabs", "dest/prefabs");
+        let references = scan(&project.0, &assets, &remap).references;
+        move_with_references(&project.0, &assets, "prefabs", "dest/prefabs", &references).unwrap();
+        assert_eq!(
+            project.read("Assets/main.rvescene"),
+            SCENE.replace("/prefabs/", "/dest/prefabs/")
+        );
+        assert_eq!(
+            project.read("Assets/dest/prefabs/inner.rvescene"),
+            SCENE.replace("/prefabs/", "/dest/prefabs/")
+        );
+        assert!(!project.0.join("Assets/prefabs").exists());
+    }
+
+    #[test]
+    fn failed_reference_write_rolls_a_move_back_to_its_original_parent() {
+        let project = TempProject::new();
+        let assets = project.assets();
+        project.write("Assets/main.rvescene", SCENE);
+        project.write("Assets/prefabs/p.rveprefab", "[[objects]]\nid = \"root\"\n");
+        fs::create_dir(project.0.join("Assets/dest")).unwrap();
+        let references = scan(
+            &project.0,
+            &assets,
+            &PathRemap::new("prefabs", "dest/prefabs"),
+        )
+        .references;
+        let error = relocate_with_writer(
+            &project.0,
+            &assets,
+            "prefabs",
+            "dest/prefabs",
+            &references,
+            &mut |_, _| Err("injected write failure".into()),
+        )
+        .unwrap_err();
+        assert!(error.contains("injected write failure"));
+        assert_eq!(project.read("Assets/main.rvescene"), SCENE);
+        assert!(project.0.join("Assets/prefabs/p.rveprefab").is_file());
+        assert!(!project.0.join("Assets/dest/prefabs").exists());
+    }
 
     #[test]
     fn folder_rename_rewrites_scenes_prefabs_and_catalog_including_moved_documents() {
