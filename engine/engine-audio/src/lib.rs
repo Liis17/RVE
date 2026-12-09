@@ -11,6 +11,10 @@
 //! Владельцы голосов (игровой поток через [`AudioBridge`], редактор) вызывают [`AudioHandle`].
 //! Позиции излучателей и слушателя пишутся в seqlock-таблицу, а не в очередь команд.
 
+// Без `device` логическое ядро и микшерные типы остаются собраны для виртуального режима,
+// хотя production-путь не использует callback и его приватные команды.
+#![cfg_attr(not(feature = "device"), allow(dead_code))]
+
 pub mod bridge;
 pub mod decode;
 mod effects;
@@ -19,20 +23,21 @@ pub mod mixer;
 pub mod output;
 pub mod prepared;
 pub mod stream;
+pub mod virtual_voices;
 
 pub use bridge::AudioBridge;
 pub use decode::{Clip, DecodeError};
 pub use mixer::{Distances, PlayRequest, Rolloff};
+pub use virtual_voices::MAX_VIRTUAL_VOICES;
 
 use decode::{MAX_CLIP_FILE_BYTES, decode};
 use engine_resources::{ResourceHandle, ResourceRequest};
 use engine_scene::{AudioGroup, AudioGroupEffects, VoiceId};
-#[cfg(feature = "device")]
 use flume::Selector;
 use flume::{Receiver, Sender, TrySendError};
 #[cfg(feature = "device")]
-use mixer::RETIRED_CAPACITY;
-use mixer::{MixerCommand, Spatial, VOICE_SLOTS};
+use mixer::RetiredStream;
+use mixer::{MixerCommand, RETIRED_CAPACITY, Spatial, VOICE_SLOTS};
 #[cfg(feature = "device")]
 use output::{Channels, Reconnect, Signals};
 #[cfg(feature = "device")]
@@ -44,23 +49,20 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-#[cfg(feature = "device")]
 use std::thread;
-#[cfg(feature = "device")]
 use std::time::{Duration, Instant};
-#[cfg(feature = "device")]
 use stream::StreamReader;
-#[cfg(feature = "device")]
 use stream::stream_loop;
-use stream::{ByteSource, OpenSource, PlaybackId, StreamEvent, StreamJob, StreamMetadata};
+use stream::{ByteSource, OpenSource, PlaybackId, StreamEvent, StreamJob};
+use virtual_voices::{
+    Candidate, MAX_STREAM_OPENS, MAX_TRANSITIONS_PER_TICK, SCHEDULE_PERIOD, audibility,
+    envelope_gain, select,
+};
 
 /// Бюджет декодированных клипов в кеше (512 МБ).
 const CACHE_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 /// Ожидание команд, пока есть незавершённые чтения или микшер (опрос кольца завершённых голосов).
-#[cfg(feature = "device")]
 const READ_POLL: Duration = Duration::from_millis(10);
-/// Ожидание команд без чтений.
-#[cfg(feature = "device")]
 const IDLE_POLL: Duration = Duration::from_millis(500);
 const COMMAND_CAPACITY: usize = 1024;
 /// Кольцо команд микшера (поток `rve-audio` → callback).
@@ -78,7 +80,7 @@ pub struct AudioConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioError {
-    /// Все слоты заняты зацикленными голосами.
+    /// Зарезервированы все логические голоса (`MAX_VIRTUAL_VOICES`).
     NoFreeVoice,
     /// Очередь команд заполнена; команда не отправлена.
     QueueFull,
@@ -89,7 +91,7 @@ pub enum AudioError {
 impl fmt::Display for AudioError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoFreeVoice => write!(f, "все {VOICE_SLOTS} голосов заняты зацикленными клипами"),
+            Self::NoFreeVoice => write!(f, "нет свободного слота логического голоса"),
             Self::QueueFull => write!(f, "очередь звуковых команд заполнена"),
             Self::Stopped => write!(f, "звуковой поток остановлен"),
         }
@@ -101,7 +103,7 @@ impl std::error::Error for AudioError {}
 /// Событие для владельцев голосов.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioEvent {
-    /// Голос закончился, был остановлен или вытеснен новым голосом.
+    /// Логический голос завершился или был остановлен.
     VoiceEnded(VoiceId),
     /// Звук не сработал: клип не прочитан или не декодирован, устройство не открылось.
     /// Текст готов для показа автору сцены.
@@ -113,7 +115,7 @@ pub enum AudioEvent {
 pub(crate) enum Command {
     Play {
         voice: VoiceId,
-        lane: usize,
+        emitter: usize,
         path: String,
         request: PlayRequest,
     },
@@ -143,18 +145,16 @@ pub(crate) enum Command {
     Shutdown,
 }
 
-/// Владение слотами голосов. Слот голоса совпадает с полосой позиции в [`Spatial`].
-/// Выделяет и освобождает слоты поток, владеющий голосом; callback таблицу не трогает.
+/// Владение слотами излучателей. Хендл выделяет слот синхронно, Core освобождает после конца
+/// логического голоса и возврата всех попыток из callback.
 struct Lanes {
-    slots: [Option<LaneSlot>; VOICE_SLOTS],
-    started: u64,
+    slots: [Option<LaneSlot>; MAX_VIRTUAL_VOICES],
 }
 
 impl Default for Lanes {
     fn default() -> Self {
         Self {
-            slots: [None; VOICE_SLOTS],
-            started: 0,
+            slots: [None; MAX_VIRTUAL_VOICES],
         }
     }
 }
@@ -162,61 +162,38 @@ impl Default for Lanes {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LaneSlot {
     voice: VoiceId,
-    looping: bool,
-    started: u64,
 }
 
 impl Lanes {
-    /// Возвращает свободный слот. Если их нет, вытесняет самый старый не-looping голос;
-    /// его прежний слот возвращается вызывающему (на случай отката через `Lanes::restore`).
-    fn allocate(
-        &mut self,
-        voice: VoiceId,
-        looping: bool,
-    ) -> Result<(usize, Option<LaneSlot>), AudioError> {
-        self.started += 1;
-        let slot = LaneSlot {
-            voice,
-            looping,
-            started: self.started,
-        };
-        if let Some(index) = self.slots.iter().position(Option::is_none) {
-            self.slots[index] = Some(slot);
-            return Ok((index, None));
+    /// Выделяет слот излучателя, не вытесняя уже живой логический голос.
+    fn allocate(&mut self, voice: VoiceId) -> Result<usize, AudioError> {
+        if self.slots.iter().flatten().any(|slot| slot.voice == voice) {
+            return Err(AudioError::NoFreeVoice);
         }
-        let victim = self
+        let index = self
             .slots
             .iter()
-            .enumerate()
-            .filter_map(|(index, lane)| {
-                lane.filter(|lane| !lane.looping)
-                    .map(|lane| (index, lane.started))
-            })
-            .min_by_key(|&(_, started)| started)
-            .map(|(index, _)| index)
+            .position(Option::is_none)
             .ok_or(AudioError::NoFreeVoice)?;
-        let evicted = self.slots[victim].replace(slot);
-        Ok((victim, evicted))
+        self.slots[index] = Some(LaneSlot { voice });
+        Ok(index)
     }
 
-    /// Отменяет `Lanes::allocate`, если команда не ушла: слот возвращается прежнему владельцу
-    /// или освобождается. Вытесненный голос при этом продолжает владеть своим слотом.
-    fn restore(&mut self, lane: usize, previous: Option<LaneSlot>) {
-        self.slots[lane] = previous;
+    /// Откатывает слот при `QueueFull`, только если его ещё держит этот голос.
+    fn rollback(&mut self, lane: usize, voice: VoiceId) {
+        if self.slots[lane].is_some_and(|slot| slot.voice == voice) {
+            self.slots[lane] = None;
+        }
     }
 
     /// Освобождает слот, если его занимает `voice`. Чужой слот не трогает.
-    fn release(&mut self, voice: VoiceId) -> bool {
-        for slot in &mut self.slots {
-            if slot.is_some_and(|lane| lane.voice == voice) {
-                *slot = None;
-                return true;
-            }
-        }
-        false
+    fn release(&mut self, voice: VoiceId) -> Option<usize> {
+        let index = self.slot_of(voice)?;
+        self.slots[index] = None;
+        Some(index)
     }
 
-    fn lane_of(&self, voice: VoiceId) -> Option<usize> {
+    fn slot_of(&self, voice: VoiceId) -> Option<usize> {
         self.slots
             .iter()
             .position(|slot| slot.is_some_and(|lane| lane.voice == voice))
@@ -235,8 +212,8 @@ pub struct AudioHandle {
 }
 
 impl AudioHandle {
-    /// Запускает клип на голосе `voice`. Слот выделяется сразу; при отсутствии свободных слотов
-    /// вытесняется самый старый не-looping голос (он обрывается, см. `mixer`).
+    /// Запускает клип на голосе `voice`. Слот логического голоса выделяется сразу; при занятых
+    /// 1024 слотах возвращается `NoFreeVoice`.
     pub fn play(&self, voice: VoiceId, path: &str, request: PlayRequest) -> Result<(), AudioError> {
         self.start(voice, path, request, None)
     }
@@ -260,22 +237,18 @@ impl AudioHandle {
         position: Option<[f32; 3]>,
     ) -> Result<(), AudioError> {
         let mut lanes = self.locked();
-        let (lane, evicted) = lanes.allocate(voice, request.looping)?;
+        let emitter = lanes.allocate(voice)?;
         if let Some(position) = position {
-            self.spatial.set_emitter(lane, position);
+            self.spatial.set_emitter(emitter, position);
         }
-        let sent = evicted
-            .map_or(Ok(()), |evicted| self.send(Command::Stop(evicted.voice)))
-            .and_then(|()| {
-                self.send(Command::Play {
-                    voice,
-                    lane,
-                    path: path.to_owned(),
-                    request,
-                })
-            });
+        let sent = self.send(Command::Play {
+            voice,
+            emitter,
+            path: path.to_owned(),
+            request,
+        });
         if sent.is_err() {
-            lanes.restore(lane, evicted);
+            lanes.rollback(emitter, voice);
         }
         sent
     }
@@ -340,9 +313,9 @@ impl AudioHandle {
 
     /// Пишет позицию излучателя голоса. Голос без слота (уже завершён) игнорируется.
     pub fn set_emitter(&self, voice: VoiceId, position: [f32; 3]) {
-        let lane = self.locked().lane_of(voice);
-        if let Some(lane) = lane {
-            self.spatial.set_emitter(lane, position);
+        let lanes = self.locked();
+        if let Some(emitter) = lanes.slot_of(voice) {
+            self.spatial.set_emitter(emitter, position);
         }
     }
 
@@ -383,7 +356,7 @@ impl AudioHandle {
 
     #[cfg(test)]
     pub(crate) fn lane_of(&self, voice: VoiceId) -> Option<usize> {
-        self.locked().lane_of(voice)
+        self.locked().slot_of(voice)
     }
 
     /// Клиент без потока: команды читает тест через возвращённый приёмник.
@@ -434,9 +407,7 @@ impl AudioEngine {
     }
 
     /// Блокирует поток до [`AudioHandle::shutdown`] или до освобождения всех хендлов.
-    /// Ошибка открытия и потеря устройства не прерывают работу: звук выключается с предупреждением
-    /// и открывается заново по расписанию [`Reconnect`].
-    #[cfg(feature = "device")]
+    /// Без устройства Core продолжает вести виртуальные голоса и их часы.
     pub fn run(self) {
         let AudioEngine {
             config,
@@ -476,6 +447,7 @@ impl AudioEngine {
 
         let read = read_source(config.resources);
         // Открытие устройства передаётся замыканием: тесты подставляют своё.
+        #[cfg(feature = "device")]
         let open: Option<OpenOutput<output::Output>> = config.output.then(|| {
             let spatial = Arc::clone(&spatial);
             Box::new(move |channels: Channels, signals: Signals| {
@@ -483,41 +455,33 @@ impl AudioEngine {
             }) as OpenOutput<output::Output>
         });
 
-        let mut core = Core {
+        let now = Instant::now();
+        let mut core = Core::new(
             lanes,
+            spatial,
             read,
-            loading: HashMap::new(),
-            decoding: HashSet::new(),
-            cache: HashMap::new(),
-            cache_bytes: 0,
-            failed: HashSet::new(),
-            pending: Vec::new(),
-            mixer: None,
-            outbox: VecDeque::new(),
-            in_mixer: HashSet::new(),
-            settings: MixerSettings::default(),
-            events: events_tx.clone(),
+            events_tx.clone(),
             decode_tx,
-            stream_tx: streamer.is_ok().then_some(stream_tx),
-            streams: Vec::new(),
-            stream_playbacks: HashMap::new(),
-            stream_metadata: HashMap::new(),
-            stream_probes: HashSet::new(),
-            next_playback_id: 0,
-        };
-        let mut device = Device::new(open, events_tx, Instant::now());
+            streamer.is_ok().then_some(stream_tx),
+            now,
+        );
+        #[cfg(feature = "device")]
+        let mut device = Device::new(open, events_tx.clone(), now);
         loop {
             if stopping.load(Ordering::Acquire) {
                 break;
             }
-            // Устройство присылает завершённые голоса через кольцо: опрашиваем его при каждом
-            // пробуждении, а пробуждаемся не реже READ_POLL, пока есть микшер или чтения.
-            // Ожидание не длиннее времени до следующей попытки открытия.
-            let mut timeout = if core.mixer.is_some() || !core.loading.is_empty() {
+            let before_wait = Instant::now();
+            core.clock.update(before_wait);
+            let mut timeout = if core.has_work() {
                 READ_POLL
             } else {
                 IDLE_POLL
             };
+            if let Some(deadline) = core.next_schedule_in(before_wait) {
+                timeout = timeout.min(deadline);
+            }
+            #[cfg(feature = "device")]
             if let Some(retry) = device.retry_in(Instant::now()) {
                 timeout = timeout.min(retry);
             }
@@ -526,11 +490,14 @@ impl AudioEngine {
                 .recv(&decoded_rx, Incoming::Decoded)
                 .recv(&stream_events, Incoming::Stream)
                 .wait_timeout(timeout);
-            // Потеря устройства обрабатывается до команд этого пробуждения: они попадут уже в новый микшер.
-            device.poll(Instant::now(), &mut core);
+            let now = Instant::now();
+            core.clock.update(now);
+            #[cfg(feature = "device")]
+            // Потеря устройства обрабатывается до команд этого пробуждения.
+            device.poll(now, &mut core);
             match incoming {
                 Ok(Incoming::Command(Ok(command))) => {
-                    if !core.command(command) {
+                    if !core.command_at(command, now) {
                         break;
                     }
                 }
@@ -540,15 +507,18 @@ impl AudioEngine {
                 // `keepalive_*` живут до конца `run`, поэтому отключения не бывает.
                 Ok(Incoming::Decoded(Err(_))) | Ok(Incoming::Stream(Err(_))) | Err(_) => {}
             }
+            #[cfg(feature = "device")]
             device.drain(&mut core);
             core.flush_mixer();
             core.poll_reads();
+            core.tick(now);
         }
 
         cancel_decode.store(true, Ordering::Relaxed);
         // Сначала останавливаем устройство: голоса микшера держат `Arc<Clip>`, и их последняя
         // ссылка не должна освободиться в callback. Кеш `core` живёт дольше потока вывода.
         stream_cancel.store(true, Ordering::Relaxed);
+        #[cfg(feature = "device")]
         drop(device);
         drop(core);
         drop(keepalive_decoded);
@@ -560,17 +530,8 @@ impl AudioEngine {
             let _ = streamer.join();
         }
     }
-
-    /// Сигнализирует, что движок собран без вывода на аудиоустройство.
-    #[cfg(not(feature = "device"))]
-    pub fn run(self) {
-        let _ = self.events_tx.send(AudioEvent::Failed(
-            "движок собран без feature device".to_owned(),
-        ));
-    }
 }
 
-#[cfg(feature = "device")]
 enum Incoming {
     Command(Result<Command, flume::RecvError>),
     Decoded(Result<Decoded, flume::RecvError>),
@@ -590,46 +551,134 @@ struct Decoded {
     result: Result<Clip, DecodeError>,
 }
 
-/// Воспроизведение, которое ждёт загрузки клипа.
-struct Pending {
-    voice: VoiceId,
-    lane: usize,
-    path: String,
-    request: PlayRequest,
-    playback_id: Option<PlaybackId>,
+#[derive(Clone)]
+struct VoiceMetadata {
+    frames: u64,
+    sample_rate: u32,
+    envelope: Arc<[u8]>,
 }
 
-/// Состояние потока `rve-audio`. Без устройства и потоков, поэтому тестируется напрямую.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceStatus {
+    Loading,
+    Virtual,
+    Opening(PlaybackId),
+    Starting(PlaybackId),
+    Real(PlaybackId),
+    Transition(PlaybackId),
+    Stopping(PlaybackId),
+}
+
+struct LogicalVoice {
+    path: String,
+    emitter: usize,
+    request: PlayRequest,
+    started_at: Duration,
+    metadata: Option<VoiceMetadata>,
+    status: VoiceStatus,
+    want_real: bool,
+    stop_seconds: Option<f32>,
+    first_start: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackLocation {
+    Starting,
+    Real,
+    Tail,
+    Stopping,
+}
+
+struct Playback {
+    voice: VoiceId,
+    location: PlaybackLocation,
+    ended: bool,
+    retired: bool,
+}
+
+struct OpeningStream {
+    voice: VoiceId,
+    start_frame: u64,
+}
+
+struct ReadyStream {
+    playback_id: PlaybackId,
+    voice: VoiceId,
+    start_frame: u64,
+    reader: StreamReader,
+}
+
+/// Монотонные часы `rve-audio`: пауза не добавляет прошедшее время.
+struct AudioClock {
+    elapsed: Duration,
+    last_wall: Instant,
+    paused: bool,
+}
+
+impl AudioClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            elapsed: Duration::ZERO,
+            last_wall: now,
+            paused: false,
+        }
+    }
+
+    fn update(&mut self, now: Instant) {
+        if !self.paused {
+            self.elapsed += now.saturating_duration_since(self.last_wall);
+        }
+        self.last_wall = now;
+    }
+
+    fn set_paused(&mut self, paused: bool, now: Instant) {
+        self.update(now);
+        self.paused = paused;
+    }
+}
+
+impl VoiceStatus {
+    fn playback(self) -> Option<PlaybackId> {
+        match self {
+            Self::Opening(id)
+            | Self::Starting(id)
+            | Self::Real(id)
+            | Self::Transition(id)
+            | Self::Stopping(id) => Some(id),
+            Self::Loading | Self::Virtual => None,
+        }
+    }
+}
+
+/// Состояние потока `rve-audio`. Core владеет логическими голосами и попытками микшера.
 struct Core {
     lanes: Arc<Mutex<Lanes>>,
+    spatial: Arc<Spatial>,
     read: ReadSource,
     loading: HashMap<String, ReadPoll>,
     decoding: HashSet<String>,
     cache: HashMap<String, Arc<Clip>>,
     cache_bytes: usize,
     failed: HashSet<String>,
-    pending: Vec<Pending>,
+    voices: HashMap<VoiceId, LogicalVoice>,
+    /// Логические голоса уже завершены, но слот излучателя ждёт последнего возврата callback-а.
+    terminal_slots: HashMap<VoiceId, usize>,
     mixer: Option<Producer<MixerCommand>>,
-    /// Команды микшера, которые не влезли в кольцо; уходят в порядке поступления.
+    /// Команды микшера, которые не влезли в кольцо; уходят по порядку.
     outbox: VecDeque<MixerCommand>,
-    /// Голоса, которые отданы микшеру (`Play`/`PlayStream` в `outbox` или в кольце) и ещё не
-    /// завершились. При потере устройства завершаются все они, по одному разу.
-    in_mixer: HashSet<VoiceId>,
-    /// Настройки микшера, заданные командами: новый микшер получает их первыми.
+    playbacks: HashMap<PlaybackId, Playback>,
     settings: MixerSettings,
     events: Sender<AudioEvent>,
     decode_tx: Sender<DecodeJob>,
-    /// Задания потоку стриминга; `None`, если поток не запустился.
     stream_tx: Option<Sender<StreamJob>>,
-    /// Стрим-голоса, которые ждут заполнения кольца.
-    streams: Vec<Pending>,
-    /// PlaybackId текущего стрима для каждой логической полосы.
-    stream_playbacks: HashMap<VoiceId, PlaybackId>,
-    /// Метаданные стримов, полученные отдельным запросом без кольца.
-    stream_metadata: HashMap<String, StreamMetadata>,
-    /// Запросы, которые ещё ждут ответа Probed.
-    stream_probes: HashSet<PlaybackId>,
+    stream_metadata: HashMap<String, VoiceMetadata>,
+    stream_probes: HashMap<PlaybackId, (String, VoiceId)>,
+    stream_probe_paths: HashMap<String, PlaybackId>,
+    stream_openings: HashMap<PlaybackId, OpeningStream>,
+    ready_streams: VecDeque<ReadyStream>,
     next_playback_id: u64,
+    clock: AudioClock,
+    next_schedule: Instant,
 }
 
 /// Настройки микшера, которые переживают смену устройства.
@@ -642,6 +691,16 @@ struct MixerSettings {
 }
 
 impl MixerSettings {
+    fn group_gain(&self, group: AudioGroup) -> f32 {
+        let volume = |group| {
+            self.volumes
+                .iter()
+                .find_map(|&(entry, value)| (entry == group).then_some(value))
+                .unwrap_or(1.0)
+        };
+        volume(AudioGroup::Master) * volume(group)
+    }
+
     fn commands(&self) -> Vec<MixerCommand> {
         let mut commands = vec![
             MixerCommand::SetPaused(self.paused),
@@ -670,29 +729,67 @@ fn remember<T>(entries: &mut Vec<(AudioGroup, T)>, group: AudioGroup, value: T) 
 }
 
 impl Core {
+    fn new(
+        lanes: Arc<Mutex<Lanes>>,
+        spatial: Arc<Spatial>,
+        read: ReadSource,
+        events: Sender<AudioEvent>,
+        decode_tx: Sender<DecodeJob>,
+        stream_tx: Option<Sender<StreamJob>>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            lanes,
+            spatial,
+            read,
+            loading: HashMap::new(),
+            decoding: HashSet::new(),
+            cache: HashMap::new(),
+            cache_bytes: 0,
+            failed: HashSet::new(),
+            voices: HashMap::new(),
+            terminal_slots: HashMap::new(),
+            mixer: None,
+            outbox: VecDeque::new(),
+            playbacks: HashMap::new(),
+            settings: MixerSettings::default(),
+            events,
+            decode_tx,
+            stream_tx,
+            stream_metadata: HashMap::new(),
+            stream_probes: HashMap::new(),
+            stream_probe_paths: HashMap::new(),
+            stream_openings: HashMap::new(),
+            ready_streams: VecDeque::new(),
+            next_playback_id: 0,
+            clock: AudioClock::new(now),
+            next_schedule: now,
+        }
+    }
+
     /// Возвращает `false`, если поток нужно остановить.
-    fn command(&mut self, command: Command) -> bool {
+    fn command_at(&mut self, command: Command, now: Instant) -> bool {
+        self.clock.update(now);
         match command {
             Command::Play {
                 voice,
-                lane,
+                emitter,
                 path,
                 request,
-            } => self.play(voice, lane, path, request),
-            Command::Stop(voice) => {
-                self.cancel_pending(|pending| pending.voice == voice);
-                self.send_mixer(MixerCommand::Stop { voice });
-            }
+            } => self.play(voice, emitter, path, request),
+            Command::Stop(voice) => self.stop(voice, 0.005),
             Command::FadeOut { voice, seconds } => {
-                self.cancel_pending(|pending| pending.voice == voice);
-                self.send_mixer(MixerCommand::FadeOut { voice, seconds });
+                self.stop(voice, seconds.max(0.005));
             }
             Command::StopAll => {
-                self.cancel_pending(|_| true);
-                self.send_mixer(MixerCommand::StopAll);
+                let voices: Vec<_> = self.voices.keys().copied().collect();
+                for voice in voices {
+                    self.stop(voice, 0.005);
+                }
             }
             Command::SetPaused(paused) => {
                 self.settings.paused = paused;
+                self.clock.set_paused(paused, now);
                 self.send_mixer(MixerCommand::SetPaused(paused));
             }
             Command::SetMonoOutput(mono) => {
@@ -700,13 +797,8 @@ impl Core {
                 self.send_mixer(MixerCommand::SetMonoOutput(mono));
             }
             Command::SetVoiceVolume { voice, volume } => {
-                for pending in self
-                    .pending
-                    .iter_mut()
-                    .chain(self.streams.iter_mut())
-                    .filter(|pending| pending.voice == voice)
-                {
-                    pending.request.volume = volume;
+                if let Some(voice) = self.voices.get_mut(&voice) {
+                    voice.request.volume = volume;
                 }
                 self.send_mixer(MixerCommand::SetVoiceVolume { voice, volume });
             }
@@ -731,106 +823,155 @@ impl Core {
         true
     }
 
-    fn play(&mut self, voice: VoiceId, lane: usize, path: String, request: PlayRequest) {
-        if request.stream {
-            return self.play_stream(voice, lane, path, request);
-        }
-        if let Some(clip) = self.cache.get(&path).cloned() {
-            return self.start_voice(voice, lane, clip, request);
-        }
-        if self.failed.contains(&path) {
-            return self.voice_ended(voice);
-        }
-        self.pending.push(Pending {
-            voice,
-            lane,
-            path: path.clone(),
-            request,
-            playback_id: None,
-        });
-        self.ensure_loaded(&path);
-    }
-
     fn allocate_playback_id(&mut self) -> PlaybackId {
         let id = PlaybackId(self.next_playback_id);
         self.next_playback_id = self.next_playback_id.wrapping_add(1);
         id
     }
 
-    /// Просит поток стриминга открыть клип; голос уйдёт микшеру, когда кольцо заполнится.
-    fn play_stream(&mut self, voice: VoiceId, lane: usize, path: String, request: PlayRequest) {
-        let playback_id = self.allocate_playback_id();
-        if self.mixer.is_none() || self.failed.contains(&path) {
-            return self.voice_ended(voice);
+    fn play(&mut self, voice: VoiceId, emitter: usize, path: String, request: PlayRequest) {
+        if self.voices.contains_key(&voice) {
+            return;
         }
-        let use_probe = !self.stream_metadata.contains_key(&path);
-        let job = if use_probe {
-            self.stream_probes.insert(playback_id);
-            StreamJob::Probe {
-                playback_id,
-                voice,
-                path: path.clone(),
-            }
+        let metadata = self.stream_metadata.get(&path).cloned();
+        let ready = if request.stream {
+            metadata.is_some()
         } else {
-            StreamJob::Open {
-                playback_id,
-                voice,
-                path: path.clone(),
-                looping: request.looping,
-                start_frame: 0,
-            }
+            self.cache.contains_key(&path)
         };
-        self.streams.push(Pending {
+        let started_at = self.clock.elapsed;
+        self.voices.insert(
             voice,
-            lane,
-            path: path.clone(),
-            request,
-            playback_id: Some(playback_id),
+            LogicalVoice {
+                path: path.clone(),
+                emitter,
+                request,
+                started_at,
+                metadata,
+                status: if ready {
+                    VoiceStatus::Virtual
+                } else {
+                    VoiceStatus::Loading
+                },
+                want_real: false,
+                stop_seconds: None,
+                first_start: false,
+            },
+        );
+        if self.failed.contains(&path) {
+            self.terminal_voice(voice);
+        } else if request.stream {
+            if !ready {
+                self.ensure_probe(&path, voice);
+            }
+        } else if !ready {
+            self.ensure_loaded(&path);
+        } else if let Some(metadata) = self.clip_metadata(&path)
+            && let Some(voice) = self.voices.get_mut(&voice)
+        {
+            voice.metadata = Some(metadata);
+        }
+    }
+
+    fn stop(&mut self, id: VoiceId, seconds: f32) {
+        let Some(voice) = self.voices.get_mut(&id) else {
+            return;
+        };
+        voice.stop_seconds = Some(seconds);
+        voice.want_real = false;
+        let status = voice.status;
+        if matches!(
+            status,
+            VoiceStatus::Loading | VoiceStatus::Virtual | VoiceStatus::Opening(_)
+        ) {
+            self.terminal_voice(id);
+        }
+    }
+
+    fn ensure_probe(&mut self, path: &str, voice: VoiceId) {
+        if self.stream_probe_paths.contains_key(path) {
+            return;
+        }
+        let playback_id = self.allocate_playback_id();
+        let sent = self.stream_tx.as_ref().is_some_and(|stream| {
+            stream
+                .send(StreamJob::Probe {
+                    playback_id,
+                    voice,
+                    path: path.to_owned(),
+                })
+                .is_ok()
         });
-        let sent = self
-            .stream_tx
-            .as_ref()
-            .is_some_and(|stream| stream.send(job).is_ok());
-        if !sent {
-            self.stream_probes.remove(&playback_id);
+        if sent {
+            self.stream_probe_paths.insert(path.to_owned(), playback_id);
+            self.stream_probes
+                .insert(playback_id, (path.to_owned(), voice));
+        } else {
+            self.fail(path, "поток стриминга не запущен");
+        }
+    }
+
+    fn ensure_stream_open(&mut self, voice_id: VoiceId, start_frame: u64) {
+        let Some(voice) = self.voices.get(&voice_id) else {
+            return;
+        };
+        let path = voice.path.clone();
+        let request = voice.request;
+        let playback_id = self.allocate_playback_id();
+        let sent = self.stream_tx.as_ref().is_some_and(|stream| {
+            stream
+                .send(StreamJob::Open {
+                    playback_id,
+                    voice: voice_id,
+                    path: path.clone(),
+                    looping: request.looping,
+                    start_frame,
+                })
+                .is_ok()
+        });
+        if sent {
+            self.stream_openings.insert(
+                playback_id,
+                OpeningStream {
+                    voice: voice_id,
+                    start_frame,
+                },
+            );
+            self.voices.get_mut(&voice_id).unwrap().status = VoiceStatus::Opening(playback_id);
+        } else {
             self.fail(&path, "поток стриминга не запущен");
         }
     }
 
-    /// Ответ потока стриминга: готовое кольцо уходит микшеру, ошибка завершает голоса клипа.
     fn stream_event(&mut self, event: StreamEvent) {
         match event {
             StreamEvent::Probed {
                 playback_id,
-                voice,
+                voice: probed_voice,
                 path,
                 metadata,
             } => {
-                let Some(pending) = self.streams.iter().find(|pending| {
-                    pending.voice == voice
-                        && pending.playback_id == Some(playback_id)
-                        && pending.path == path
-                }) else {
-                    return;
-                };
-                if !self.stream_probes.remove(&playback_id) {
+                if self.stream_probes.remove(&playback_id).is_none_or(
+                    |(expected_path, expected_voice)| {
+                        expected_path != path || expected_voice != probed_voice
+                    },
+                ) {
                     return;
                 }
-                let looping = pending.request.looping;
-                self.stream_metadata.insert(path.clone(), metadata);
-                let job = StreamJob::Open {
-                    playback_id,
-                    voice,
-                    path: path.clone(),
-                    looping,
-                    start_frame: 0,
+                self.stream_probe_paths.remove(&path);
+                let metadata = VoiceMetadata {
+                    frames: metadata.frames,
+                    sample_rate: metadata.sample_rate,
+                    envelope: Arc::from(metadata.envelope),
                 };
-                let sent = self
-                    .stream_tx
-                    .as_ref()
-                    .is_some_and(|stream| stream.send(job).is_ok());
-                if !sent {
-                    self.fail(&path, "поток стриминга не запущен");
+                self.stream_metadata.insert(path.clone(), metadata.clone());
+                for voice in self.voices.values_mut().filter(|voice| {
+                    voice.path == path
+                        && voice.request.stream
+                        && voice.status == VoiceStatus::Loading
+                }) {
+                    voice.metadata = Some(metadata.clone());
+                    voice.status = VoiceStatus::Virtual;
                 }
             }
             StreamEvent::Ready {
@@ -838,23 +979,17 @@ impl Core {
                 voice,
                 reader,
             } => {
-                let Some(index) = self.streams.iter().position(|pending| {
-                    pending.voice == voice && pending.playback_id == Some(playback_id)
-                }) else {
-                    // Голос остановили, пока стрим открывался: кольцо освобождается здесь.
+                let Some(opening) = self.stream_openings.remove(&playback_id) else {
                     return;
                 };
-                let pending = self.streams.remove(index);
-                if self.mixer.is_none() {
-                    return self.voice_ended(voice);
+                if opening.voice != voice {
+                    return;
                 }
-                self.stream_playbacks.insert(voice, playback_id);
-                self.in_mixer.insert(voice);
-                self.send_mixer(MixerCommand::PlayStream {
+                self.ready_streams.push_back(ReadyStream {
+                    playback_id,
                     voice,
-                    lane: pending.lane,
-                    stream: reader,
-                    request: pending.request,
+                    start_frame: opening.start_frame,
+                    reader,
                 });
             }
             StreamEvent::OpenFailed {
@@ -863,31 +998,35 @@ impl Core {
                 path,
                 message,
             } => {
-                let waiting = self.streams.iter().any(|pending| {
-                    pending.voice == voice
-                        && pending.playback_id == Some(playback_id)
-                        && pending.path == path
-                });
-                if !waiting {
-                    return;
+                let probe = self.stream_probes.remove(&playback_id).is_some_and(
+                    |(expected_path, expected_voice)| {
+                        expected_path == path && expected_voice == voice
+                    },
+                );
+                let opening = self.stream_openings.remove(&playback_id);
+                if probe {
+                    self.stream_probe_paths.remove(&path);
                 }
-                if self.failed.contains(&path) {
-                    self.cancel_pending(|pending| {
-                        pending.voice == voice && pending.playback_id == Some(playback_id)
-                    });
-                } else {
+                let active = self.voices.get(&voice).is_some_and(|entry| {
+                    entry.path == path
+                        && (probe || entry.status == VoiceStatus::Opening(playback_id))
+                });
+                if active {
                     self.fail(&path, message);
                 }
+                let _ = opening;
             }
-            // Сбой посреди воспроизведения может быть разовым (I/O): голос доигрывает кольцо,
-            // а клип не помечается ошибочным, чтобы следующие запуски и ожидающие голоса жили.
             StreamEvent::Broken {
                 playback_id,
                 voice,
                 path,
                 message,
             } => {
-                if self.stream_playbacks.get(&voice) != Some(&playback_id) {
+                if self
+                    .playbacks
+                    .get(&playback_id)
+                    .is_none_or(|playback| playback.voice != voice)
+                {
                     return;
                 }
                 let message =
@@ -955,106 +1094,111 @@ impl Core {
             return self.fail(&path, "бюджет декодированных клипов исчерпан");
         }
         self.cache_bytes += clip.bytes();
+        let metadata = VoiceMetadata {
+            frames: clip.frames() as u64,
+            sample_rate: clip.sample_rate,
+            envelope: Arc::from(clip.envelope.clone()),
+        };
         let clip = Arc::new(clip);
         self.cache.insert(path.clone(), Arc::clone(&clip));
-        let (ready, waiting): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.pending)
-            .into_iter()
-            .partition(|pending| pending.path == path);
-        self.pending = waiting;
-        for pending in ready {
-            self.start_voice(
-                pending.voice,
-                pending.lane,
-                Arc::clone(&clip),
-                pending.request,
-            );
+        self.stream_metadata.insert(path.clone(), metadata.clone());
+        for voice in self.voices.values_mut().filter(|voice| {
+            voice.path == path && !voice.request.stream && voice.status == VoiceStatus::Loading
+        }) {
+            voice.metadata = Some(metadata.clone());
+            voice.status = VoiceStatus::Virtual;
         }
     }
 
-    /// Отдаёт голос микшеру. Без устройства голос сразу завершается: он никогда не будет звучать.
-    fn start_voice(&mut self, voice: VoiceId, lane: usize, clip: Arc<Clip>, request: PlayRequest) {
-        if self.mixer.is_none() {
-            return self.voice_ended(voice);
-        }
-        self.in_mixer.insert(voice);
-        self.send_mixer(MixerCommand::Play {
-            voice,
-            lane,
-            clip,
-            request,
-        });
+    fn clip_metadata(&self, path: &str) -> Option<VoiceMetadata> {
+        let clip = self.cache.get(path)?;
+        Some(VoiceMetadata {
+            frames: clip.frames() as u64,
+            sample_rate: clip.sample_rate,
+            envelope: Arc::from(clip.envelope.clone()),
+        })
     }
 
-    /// Сообщает об ошибке клипа один раз и завершает его ожидающие голоса.
     fn fail(&mut self, path: &str, message: impl fmt::Display) {
-        let message = format!("аудиоклип {path}: {message}; звук не будет воспроизведён");
-        log::warn!("{message}");
-        let _ = self.events.send(AudioEvent::Failed(message));
-        self.failed.insert(path.to_owned());
+        let first = self.failed.insert(path.to_owned());
+        if first {
+            let message = format!("аудиоклип {path}: {message}; звук не будет воспроизведён");
+            log::warn!("{message}");
+            let _ = self.events.send(AudioEvent::Failed(message));
+        }
         self.loading.remove(path);
         self.decoding.remove(path);
-        self.cancel_pending(|pending| pending.path == path);
-    }
-
-    /// Убирает ожидающие голоса, которые подходят под `matches`, и завершает их: микшер их не видел.
-    /// Касается и клипов, ждущих загрузки, и стримов, ждущих заполнения кольца.
-    fn cancel_pending(&mut self, matches: impl Fn(&Pending) -> bool) {
-        let mut cancelled = Vec::new();
-        for list in [&mut self.pending, &mut self.streams] {
-            let (removed, waiting): (Vec<Pending>, Vec<Pending>) = std::mem::take(list)
-                .into_iter()
-                .partition(|pending| matches(pending));
-            *list = waiting;
-            cancelled.extend(removed);
-        }
-        for pending in cancelled {
-            if let Some(playback_id) = pending.playback_id {
-                self.stream_probes.remove(&playback_id);
-            }
-            self.voice_ended(pending.voice);
+        let voices: Vec<_> = self
+            .voices
+            .iter()
+            .filter_map(|(&voice, entry)| (entry.path == path).then_some(voice))
+            .collect();
+        for voice in voices {
+            self.terminal_voice(voice);
         }
     }
 
-    /// Освобождает слот голоса и сообщает о завершении. Вызывается один раз на голос: из микшера,
-    /// при отмене ожидающего голоса или когда голос не может начать звучать.
-    fn voice_ended(&mut self, voice: VoiceId) {
-        self.stream_playbacks.remove(&voice);
-        self.release(voice);
+    fn terminal_voice(&mut self, voice: VoiceId) {
+        let Some(entry) = self.voices.remove(&voice) else {
+            return;
+        };
+        self.stream_openings
+            .retain(|_, opening| opening.voice != voice);
+        self.ready_streams.retain(|ready| ready.voice != voice);
+        self.terminal_slots.insert(voice, entry.emitter);
         let _ = self.events.send(AudioEvent::VoiceEnded(voice));
+        self.release_if_idle(voice);
     }
 
-    /// Завершение голоса из кольца микшера. Голос, которого нет в учёте, уже завершён (например,
-    /// при потере устройства): повтор игнорируется, поэтому `VoiceEnded` уходит ровно один раз.
-    fn mixer_ended(&mut self, voice: VoiceId) {
-        if self.in_mixer.remove(&voice) {
-            self.voice_ended(voice);
+    fn release_if_idle(&mut self, voice: VoiceId) {
+        if self
+            .playbacks
+            .values()
+            .any(|playback| playback.voice == voice)
+        {
+            return;
+        }
+        if self.terminal_slots.remove(&voice).is_some() {
+            self.lanes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(voice);
         }
     }
 
-    /// Устройство потеряно: микшер и его очередь больше не действуют. Голоса, которые микшер
-    /// не вернул, завершаются здесь. Ожидающие загрузки и стрима голоса сохраняются.
-    #[cfg(feature = "device")]
     fn device_lost(&mut self) {
         self.mixer = None;
         self.outbox.clear();
-        for voice in std::mem::take(&mut self.in_mixer) {
-            self.voice_ended(voice);
+        self.ready_streams.clear();
+        self.playbacks.clear();
+        let voices: Vec<_> = self.voices.keys().copied().collect();
+        for id in voices {
+            if self
+                .voices
+                .get(&id)
+                .is_some_and(|voice| voice.stop_seconds.is_some() || self.is_finished(voice))
+            {
+                self.terminal_voice(id);
+            } else if let Some(voice) = self.voices.get_mut(&id) {
+                voice.status = if voice.metadata.is_some() {
+                    VoiceStatus::Virtual
+                } else {
+                    VoiceStatus::Loading
+                };
+                voice.want_real = false;
+            }
+        }
+        let terminal: Vec<_> = self.terminal_slots.keys().copied().collect();
+        for voice in terminal {
+            self.release_if_idle(voice);
         }
     }
 
-    /// Новое устройство: сначала возвращаются настройки микшера, затем продолжается очередь.
     fn device_opened(&mut self, mixer: Producer<MixerCommand>) {
         self.mixer = Some(mixer);
         for command in self.settings.commands() {
             self.send_mixer(command);
         }
-    }
-
-    fn release(&mut self, voice: VoiceId) {
-        self.lanes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(voice);
     }
 
     fn send_mixer(&mut self, command: MixerCommand) {
@@ -1067,15 +1211,462 @@ impl Core {
 
     /// Переносит команды из `outbox` в кольцо, пока в нём есть место.
     fn flush_mixer(&mut self) {
-        let Some(mixer) = self.mixer.as_mut() else {
+        if self.mixer.is_none() {
             return;
-        };
+        }
         while let Some(command) = self.outbox.pop_front() {
-            if let Err(PushError::Full(command)) = mixer.push(command) {
-                self.outbox.push_front(command);
-                break;
+            let playback_id = match &command {
+                MixerCommand::Play { playback_id, .. }
+                | MixerCommand::PlayStream { playback_id, .. } => Some(*playback_id),
+                _ => None,
+            };
+            let result = self
+                .mixer
+                .as_mut()
+                .expect("микшер проверен выше")
+                .push(command);
+            match result {
+                Ok(()) => {
+                    if let Some(playback_id) = playback_id {
+                        let voice_id = self
+                            .playbacks
+                            .get(&playback_id)
+                            .map(|playback| playback.voice);
+                        if let Some(playback) = self.playbacks.get_mut(&playback_id)
+                            && playback.location == PlaybackLocation::Starting
+                        {
+                            playback.location = PlaybackLocation::Real;
+                        }
+                        if let Some(voice_id) = voice_id
+                            && let Some(voice) = self.voices.get_mut(&voice_id)
+                            && voice.status == VoiceStatus::Starting(playback_id)
+                        {
+                            voice.status = VoiceStatus::Real(playback_id);
+                        }
+                    }
+                }
+                Err(PushError::Full(command)) => {
+                    self.outbox.push_front(command);
+                    break;
+                }
             }
         }
+    }
+
+    fn playback_event(&mut self, event: crate::mixer::PlaybackEvent) {
+        use crate::mixer::PlaybackEvent;
+        let (playback_id, rejected) = match event {
+            PlaybackEvent::Ended(id) => (id, false),
+            PlaybackEvent::StartRejected(id) => (id, true),
+        };
+        let Some(playback) = self.playbacks.get_mut(&playback_id) else {
+            return;
+        };
+        let voice_id = playback.voice;
+        playback.ended = true;
+
+        let status = self.voices.get(&voice_id).map(|voice| voice.status);
+        if status.is_some_and(|status| status.playback() == Some(playback_id)) {
+            if rejected {
+                if self.voices[&voice_id].stop_seconds.is_some() {
+                    self.terminal_voice(voice_id);
+                } else if let Some(voice) = self.voices.get_mut(&voice_id) {
+                    voice.status = VoiceStatus::Virtual;
+                }
+            } else if status == Some(VoiceStatus::Transition(playback_id)) {
+                if self
+                    .voices
+                    .get(&voice_id)
+                    .is_some_and(|voice| self.is_finished(voice))
+                {
+                    self.terminal_voice(voice_id);
+                } else if let Some(voice) = self.voices.get_mut(&voice_id) {
+                    voice.status = VoiceStatus::Virtual;
+                }
+            } else {
+                self.terminal_voice(voice_id);
+            }
+        }
+        self.finish_playback_if_returned(playback_id);
+    }
+
+    fn playback_retired(&mut self, playback_id: PlaybackId) {
+        if let Some(playback) = self.playbacks.get_mut(&playback_id) {
+            playback.retired = true;
+        }
+        self.finish_playback_if_returned(playback_id);
+    }
+
+    fn finish_playback_if_returned(&mut self, playback_id: PlaybackId) {
+        let finished = self
+            .playbacks
+            .get(&playback_id)
+            .is_some_and(|playback| playback.ended && playback.retired);
+        if finished && let Some(playback) = self.playbacks.remove(&playback_id) {
+            self.release_if_idle(playback.voice);
+        }
+    }
+
+    fn tick(&mut self, now: Instant) {
+        self.clock.update(now);
+        if now < self.next_schedule {
+            return;
+        }
+        self.next_schedule = now + SCHEDULE_PERIOD;
+        self.finish_elapsed_voices();
+        let listener = self
+            .spatial
+            .listener()
+            .unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]));
+        let candidates: Vec<_> = self
+            .voices
+            .iter()
+            .filter_map(|(&id, voice)| {
+                let metadata = voice.metadata.as_ref()?;
+                if voice.stop_seconds.is_some() {
+                    return None;
+                }
+                let position = self.position_frames(voice);
+                let envelope = envelope_gain(&metadata.envelope, position, metadata.sample_rate);
+                let emitter = self.spatial.emitter(voice.emitter).unwrap_or([0.0; 3]);
+                let gain = audibility(
+                    emitter,
+                    listener,
+                    voice.request.spatial,
+                    voice.request.spatial_blend,
+                    voice.request.rolloff,
+                    voice.request.volume * self.settings.group_gain(voice.request.group) * envelope,
+                );
+                Some(Candidate {
+                    voice: id,
+                    gain,
+                    current: matches!(
+                        voice.status,
+                        VoiceStatus::Starting(_) | VoiceStatus::Real(_)
+                    ),
+                })
+            })
+            .collect();
+        let selected: HashSet<_> = select(&candidates).into_iter().collect();
+        for (&id, voice) in &mut self.voices {
+            voice.want_real = selected.contains(&id);
+        }
+
+        let mut transitions = 0;
+        let stopping: Vec<_> = self
+            .voices
+            .iter()
+            .filter_map(|(&id, voice)| voice.stop_seconds.map(|_| id))
+            .collect();
+        for id in stopping {
+            if transitions >= MAX_TRANSITIONS_PER_TICK {
+                break;
+            }
+            let Some(voice) = self.voices.get(&id) else {
+                continue;
+            };
+            let Some(playback_id) = voice.status.playback() else {
+                continue;
+            };
+            let is_tail = self
+                .playbacks
+                .get(&playback_id)
+                .is_some_and(|playback| playback.location == PlaybackLocation::Tail);
+            let seconds = voice.stop_seconds.unwrap_or(0.005);
+            let command = if seconds <= 0.005 {
+                MixerCommand::Stop { playback_id }
+            } else {
+                MixerCommand::FadeOut {
+                    playback_id,
+                    seconds,
+                }
+            };
+            self.send_mixer(command);
+            if let Some(voice) = self.voices.get_mut(&id) {
+                voice.status = VoiceStatus::Stopping(playback_id);
+            }
+            if !is_tail && let Some(playback) = self.playbacks.get_mut(&playback_id) {
+                playback.location = PlaybackLocation::Stopping;
+            }
+            transitions += 1;
+        }
+
+        transitions = self.start_ready_streams(transitions);
+        let ids: Vec<_> = self.voices.keys().copied().collect();
+        for id in ids {
+            if transitions >= MAX_TRANSITIONS_PER_TICK {
+                break;
+            }
+            let status = match self.voices.get(&id) {
+                Some(voice) => voice.status,
+                None => continue,
+            };
+            let want_real = self.voices.get(&id).is_some_and(|voice| voice.want_real);
+            match status {
+                VoiceStatus::Opening(playback_id) if !want_real => {
+                    if let Some(voice) = self.voices.get_mut(&id) {
+                        voice.status = VoiceStatus::Virtual;
+                    }
+                    let _ = playback_id;
+                }
+                VoiceStatus::Real(playback_id) | VoiceStatus::Starting(playback_id)
+                    if !want_real =>
+                {
+                    if self.tail_count() >= VOICE_SLOTS {
+                        continue;
+                    }
+                    self.send_mixer(MixerCommand::Virtualize { playback_id });
+                    if let Some(voice) = self.voices.get_mut(&id) {
+                        voice.status = VoiceStatus::Transition(playback_id);
+                    }
+                    if let Some(playback) = self.playbacks.get_mut(&playback_id) {
+                        playback.location = PlaybackLocation::Tail;
+                    }
+                    transitions += 1;
+                }
+                VoiceStatus::Virtual if want_real && self.mixer.is_some() => {
+                    if transitions >= MAX_TRANSITIONS_PER_TICK
+                        || self.mixer_voice_count() >= VOICE_SLOTS
+                        || !self.has_playback_capacity()
+                    {
+                        continue;
+                    }
+                    let stream = self.voices[&id].request.stream;
+                    if stream {
+                        if self.stream_openings.len() >= MAX_STREAM_OPENS
+                            || self
+                                .stream_openings
+                                .values()
+                                .any(|opening| opening.voice == id)
+                        {
+                            continue;
+                        }
+                        let start_frame = self.position_frames(&self.voices[&id]) as u64;
+                        self.ensure_stream_open(id, start_frame);
+                    } else {
+                        self.start_clip(id);
+                    }
+                    transitions += 1;
+                }
+                _ => {}
+            }
+        }
+        self.flush_mixer();
+    }
+
+    fn start_ready_streams(&mut self, mut transitions: usize) -> usize {
+        while transitions < MAX_TRANSITIONS_PER_TICK {
+            let Some(ready) = self.ready_streams.pop_front() else {
+                break;
+            };
+            let matches = self.voices.get(&ready.voice).is_some_and(|voice| {
+                voice.status == VoiceStatus::Opening(ready.playback_id) && voice.want_real
+            });
+            if !matches || self.mixer.is_none() {
+                if let Some(voice) = self.voices.get_mut(&ready.voice)
+                    && voice.status == VoiceStatus::Opening(ready.playback_id)
+                {
+                    voice.status = VoiceStatus::Virtual;
+                }
+                continue;
+            }
+            if self.mixer_voice_count() >= VOICE_SLOTS || !self.has_playback_capacity() {
+                self.ready_streams.push_front(ready);
+                break;
+            }
+            let current = self.position_frames(&self.voices[&ready.voice]);
+            if self.is_finished(&self.voices[&ready.voice]) {
+                self.terminal_voice(ready.voice);
+                continue;
+            }
+            let start = ready.start_frame;
+            let duration = self.voices[&ready.voice]
+                .metadata
+                .as_ref()
+                .map_or(0, |metadata| metadata.frames);
+            let delta = if self.voices[&ready.voice].request.looping && duration > 0 {
+                ((current as u64 % duration) + duration - start % duration) % duration
+            } else {
+                (current as u64).saturating_sub(start)
+            };
+            let mut ready = ready;
+            if delta > 0 && !ready.reader.discard_frames(delta) {
+                self.ensure_stream_open(ready.voice, current as u64);
+                transitions += 1;
+                continue;
+            }
+            let (request, emitter) = {
+                let voice = self
+                    .voices
+                    .get_mut(&ready.voice)
+                    .expect("голос проверен выше");
+                let mut request = voice.request;
+                request.fade_in = if voice.first_start {
+                    0.005
+                } else {
+                    request.fade_in
+                };
+                voice.first_start = true;
+                voice.status = VoiceStatus::Starting(ready.playback_id);
+                (request, voice.emitter)
+            };
+            self.playbacks.insert(
+                ready.playback_id,
+                Playback {
+                    voice: ready.voice,
+                    location: PlaybackLocation::Starting,
+                    ended: false,
+                    retired: false,
+                },
+            );
+            self.send_mixer(MixerCommand::PlayStream {
+                voice: ready.voice,
+                playback_id: ready.playback_id,
+                emitter,
+                stream: ready.reader,
+                request,
+            });
+            transitions += 1;
+        }
+        transitions
+    }
+
+    fn start_clip(&mut self, voice_id: VoiceId) {
+        let Some(voice) = self.voices.get(&voice_id) else {
+            return;
+        };
+        let path = voice.path.clone();
+        let position = self.position_frames(voice);
+        let mut request = voice.request;
+        request.fade_in = if voice.first_start {
+            0.005
+        } else {
+            request.fade_in
+        };
+        let emitter = voice.emitter;
+        let Some(clip) = self.cache.get(&path).cloned() else {
+            return;
+        };
+        let _ = voice;
+        let playback_id = self.allocate_playback_id();
+        let start_frame = position.max(0.0).min(u64::MAX as f64) as u64;
+        if let Some(voice) = self.voices.get_mut(&voice_id) {
+            voice.first_start = true;
+            voice.status = VoiceStatus::Starting(playback_id);
+        }
+        self.playbacks.insert(
+            playback_id,
+            Playback {
+                voice: voice_id,
+                location: PlaybackLocation::Starting,
+                ended: false,
+                retired: true,
+            },
+        );
+        self.send_mixer(MixerCommand::Play {
+            voice: voice_id,
+            playback_id,
+            emitter,
+            clip,
+            request,
+            start_frame,
+        });
+    }
+
+    fn finish_elapsed_voices(&mut self) {
+        let ids: Vec<_> = self
+            .voices
+            .iter()
+            .filter_map(|(&id, voice)| self.is_finished(voice).then_some(id))
+            .collect();
+        for id in ids {
+            let status = self.voices[&id].status;
+            match status {
+                VoiceStatus::Virtual | VoiceStatus::Loading | VoiceStatus::Opening(_) => {
+                    self.terminal_voice(id);
+                }
+                VoiceStatus::Real(_) | VoiceStatus::Starting(_) => {
+                    if let Some(voice) = self.voices.get_mut(&id) {
+                        voice.stop_seconds = Some(0.005);
+                        voice.want_real = false;
+                    }
+                }
+                VoiceStatus::Transition(_) | VoiceStatus::Stopping(_) => {}
+            }
+        }
+    }
+
+    fn is_finished(&self, voice: &LogicalVoice) -> bool {
+        let Some(metadata) = &voice.metadata else {
+            return false;
+        };
+        if metadata.frames == 0 {
+            return true;
+        }
+        !voice.request.looping && self.position_frames(voice) >= metadata.frames as f64
+    }
+
+    fn position_frames(&self, voice: &LogicalVoice) -> f64 {
+        let Some(metadata) = &voice.metadata else {
+            return 0.0;
+        };
+        let elapsed = self
+            .clock
+            .elapsed
+            .saturating_sub(voice.started_at)
+            .as_secs_f64();
+        let pitch = if voice.request.pitch.is_finite() && voice.request.pitch > 0.0 {
+            f64::from(voice.request.pitch)
+        } else {
+            1.0
+        };
+        let position = elapsed * f64::from(metadata.sample_rate) * pitch;
+        if voice.request.looping && metadata.frames > 0 {
+            position % metadata.frames as f64
+        } else {
+            position.min(metadata.frames as f64)
+        }
+    }
+
+    fn mixer_voice_count(&self) -> usize {
+        self.playbacks
+            .values()
+            .filter(|playback| {
+                !playback.ended
+                    && matches!(
+                        playback.location,
+                        PlaybackLocation::Starting
+                            | PlaybackLocation::Real
+                            | PlaybackLocation::Stopping
+                    )
+            })
+            .count()
+    }
+
+    fn tail_count(&self) -> usize {
+        self.playbacks
+            .values()
+            .filter(|playback| !playback.ended && playback.location == PlaybackLocation::Tail)
+            .count()
+    }
+
+    /// Keeps callback attempts within the retired-stream capacity until both return events arrive.
+    fn has_playback_capacity(&self) -> bool {
+        self.playbacks.len() < RETIRED_CAPACITY
+    }
+
+    fn next_schedule_in(&self, now: Instant) -> Option<Duration> {
+        (!self.voices.is_empty()).then(|| self.next_schedule.saturating_duration_since(now))
+    }
+
+    fn has_work(&self) -> bool {
+        !self.voices.is_empty()
+            || !self.loading.is_empty()
+            || !self.decoding.is_empty()
+            || !self.stream_probes.is_empty()
+            || !self.stream_openings.is_empty()
+            || !self.ready_streams.is_empty()
+            || self.mixer.is_some()
     }
 }
 
@@ -1101,8 +1692,8 @@ struct Device<O> {
 struct Active<O> {
     output: O,
     signals: Signals,
-    ended: Consumer<VoiceId>,
-    retired: Consumer<StreamReader>,
+    ended: Consumer<crate::mixer::PlaybackEvent>,
+    retired: Consumer<RetiredStream>,
 }
 
 #[cfg(feature = "device")]
@@ -1222,15 +1813,16 @@ impl<O> Device<O> {
 
 #[cfg(feature = "device")]
 fn drain_rings(
-    ended: &mut Consumer<VoiceId>,
-    retired: &mut Consumer<StreamReader>,
+    ended: &mut Consumer<crate::mixer::PlaybackEvent>,
+    retired: &mut Consumer<RetiredStream>,
     core: &mut Core,
 ) {
-    while let Ok(voice) = ended.pop() {
-        core.mixer_ended(voice);
-    }
     while let Ok(reader) = retired.pop() {
-        drop(reader);
+        core.playback_retired(reader.playback_id);
+        drop(reader.reader);
+    }
+    while let Ok(event) = ended.pop() {
+        core.playback_event(event);
     }
 }
 

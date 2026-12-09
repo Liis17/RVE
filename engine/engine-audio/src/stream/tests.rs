@@ -574,6 +574,7 @@ fn metadata_probe_reports_frames_rate_and_channels_without_opening_a_ring() {
             frames: 1234,
             sample_rate: 44_100,
             channels: 2,
+            envelope: vec![u8::MAX],
         }
     );
 
@@ -584,10 +585,12 @@ fn metadata_probe_reports_frames_rate_and_channels_without_opening_a_ring() {
             frames: 10_769,
             sample_rate: 22_050,
             channels: 1,
+            envelope: vec![u8::MAX],
         }
     );
 
     let prepared_pcm = prepared::encode("wav", &wav).unwrap();
+    let pcm_clip = prepared::decode(&prepared_pcm).unwrap();
     let pcm_metadata =
         probe_metadata("music/metadata.rvaudio", memory(prepared_pcm.clone())).unwrap();
     assert_eq!(
@@ -596,6 +599,7 @@ fn metadata_probe_reports_frames_rate_and_channels_without_opening_a_ring() {
             frames: 1234,
             sample_rate: 44_100,
             channels: 2,
+            envelope: pcm_clip.envelope,
         }
     );
     let prepared_vorbis = prepared::encode("ogg", OGG_FIXTURE).unwrap();
@@ -608,6 +612,7 @@ fn metadata_probe_reports_frames_rate_and_channels_without_opening_a_ring() {
             frames: vorbis_clip.frames() as u64,
             sample_rate: vorbis_clip.sample_rate,
             channels: vorbis_clip.channels,
+            envelope: vorbis_clip.envelope,
         }
     );
 

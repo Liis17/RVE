@@ -1,5 +1,6 @@
 use super::*;
 use crate::stream::Frame;
+use rtrb::PushError;
 
 const RATE: u32 = 48_000;
 
@@ -46,19 +47,24 @@ fn mixer() -> Mixer {
     Mixer::new(RATE, Arc::new(Spatial::new()))
 }
 
-fn play(mixer: &mut Mixer, id: u64, lane: usize, clip: Arc<Clip>, request: PlayRequest) {
+fn play(mixer: &mut Mixer, id: u64, emitter: usize, clip: Arc<Clip>, request: PlayRequest) {
     mixer.apply(MixerCommand::Play {
         voice: voice(id),
-        lane,
+        playback_id: PlaybackId(id),
+        emitter,
         clip,
         request,
+        start_frame: 0,
     });
 }
 
 fn drain(mixer: &mut Mixer) -> Vec<VoiceId> {
     let mut ids = Vec::new();
-    mixer.drain_ended(|id| {
-        ids.push(id);
+    mixer.drain_ended(|event| {
+        let playback_id = match event {
+            PlaybackEvent::Ended(id) | PlaybackEvent::StartRejected(id) => id,
+        };
+        ids.push(voice(playback_id.0));
         true
     });
     ids
@@ -232,7 +238,7 @@ fn resampling_22050_to_48000_produces_expected_frame_count() {
 }
 
 #[test]
-fn playing_into_an_occupied_lane_replaces_and_reports_the_old_voice() {
+fn multiple_real_voices_can_share_an_emitter_slot() {
     let mut mixer = mixer();
     play(
         &mut mixer,
@@ -248,8 +254,8 @@ fn playing_into_an_occupied_lane_replaces_and_reports_the_old_voice() {
         clip(RATE, 1, vec![0.5; 100_000]),
         request(false),
     );
-    assert_eq!(drain(&mut mixer), vec![voice(1)]);
-    assert_eq!(mixer.active_voices(), 1);
+    assert!(drain(&mut mixer).is_empty());
+    assert_eq!(mixer.active_voices(), 2);
 }
 
 #[test]
@@ -263,7 +269,9 @@ fn stop_fades_out_then_removes_the_voice() {
         request(true),
     );
     render_mono(&mut mixer, 512);
-    mixer.apply(MixerCommand::Stop { voice: voice(1) });
+    mixer.apply(MixerCommand::Stop {
+        playback_id: PlaybackId(1),
+    });
     let fade = render_mono(&mut mixer, 512);
     assert!(
         fade[0] > 0.9,
@@ -361,8 +369,11 @@ fn ended_queue_keeps_events_until_the_sink_accepts_them() {
     }
     render_mono(&mut mixer, 8);
     let mut attempts = Vec::new();
-    mixer.drain_ended(|id| {
-        attempts.push(id);
+    mixer.drain_ended(|event| {
+        let playback_id = match event {
+            PlaybackEvent::Ended(id) | PlaybackEvent::StartRejected(id) => id,
+        };
+        attempts.push(voice(playback_id.0));
         attempts.len() < 2
     });
     assert_eq!(attempts, vec![voice(1), voice(2)]);
@@ -418,7 +429,9 @@ fn stopped_voice_fades_out_without_a_jump_while_a_new_voice_starts_on_another_la
         request(false),
     );
     let _ = render_mono(&mut mixer, 256);
-    mixer.apply(MixerCommand::Stop { voice: voice(1) });
+    mixer.apply(MixerCommand::Stop {
+        playback_id: PlaybackId(1),
+    });
     play(
         &mut mixer,
         2,
@@ -716,7 +729,7 @@ fn peak(values: &[f32]) -> f32 {
 }
 
 #[test]
-fn evicted_voice_fades_out_in_a_tail_instead_of_being_cut() {
+fn virtualized_voice_fades_out_in_a_tail_instead_of_being_cut() {
     let mut mixer = mixer();
     play(
         &mut mixer,
@@ -726,8 +739,10 @@ fn evicted_voice_fades_out_in_a_tail_instead_of_being_cut() {
         request(false),
     );
     let _ = render_mono(&mut mixer, 256);
-    // Как при полном пуле: Stop вытесненного, затем Play нового в ту же полосу.
-    mixer.apply(MixerCommand::Stop { voice: voice(1) });
+    // Виртуализация освобождает физический голос, а хвост доживает в отдельном пуле.
+    mixer.apply(MixerCommand::Virtualize {
+        playback_id: PlaybackId(1),
+    });
     play(
         &mut mixer,
         2,
@@ -737,8 +752,8 @@ fn evicted_voice_fades_out_in_a_tail_instead_of_being_cut() {
     );
     assert_eq!(
         drain(&mut mixer),
-        vec![voice(1)],
-        "VoiceEnded вытесненного приходит сразу: полоса уже у нового голоса"
+        Vec::<VoiceId>::new(),
+        "событие приходит только после затухания хвоста"
     );
     assert_eq!(mixer.fading_tails(), 1);
 
@@ -756,9 +771,10 @@ fn evicted_voice_fades_out_in_a_tail_instead_of_being_cut() {
     assert!(out[fade..].iter().all(|value| *value == 0.0));
     assert_eq!(mixer.fading_tails(), 0);
     assert_eq!(mixer.active_voices(), 1, "новый голос звучит дальше");
-    assert!(
-        drain(&mut mixer).is_empty(),
-        "хвост не повторяет VoiceEnded"
+    assert_eq!(
+        drain(&mut mixer),
+        vec![voice(1)],
+        "хвост завершается один раз"
     );
 }
 
@@ -804,7 +820,7 @@ fn fade_out_on_request_lasts_its_duration_and_short_values_use_the_default() {
     );
     let _ = render_mono(&mut mixer, 256);
     mixer.apply(MixerCommand::FadeOut {
-        voice: voice(1),
+        playback_id: PlaybackId(1),
         seconds: 0.05,
     });
     let frames = (0.05 * RATE as f32).ceil() as usize;
@@ -826,7 +842,7 @@ fn fade_out_on_request_lasts_its_duration_and_short_values_use_the_default() {
         request(true),
     );
     mixer.apply(MixerCommand::FadeOut {
-        voice: voice(2),
+        playback_id: PlaybackId(2),
         seconds: 0.0,
     });
     let out = render_mono(&mut mixer, 512);
@@ -844,9 +860,11 @@ fn a_second_stop_can_shorten_a_fade_but_never_extend_it() {
         clip(RATE, 1, vec![1.0; 200_000]),
         request(true),
     );
-    mixer.apply(MixerCommand::Stop { voice: voice(1) });
+    mixer.apply(MixerCommand::Stop {
+        playback_id: PlaybackId(1),
+    });
     mixer.apply(MixerCommand::FadeOut {
-        voice: voice(1),
+        playback_id: PlaybackId(1),
         seconds: 1.0,
     });
     let out = render_mono(&mut mixer, 1024);
@@ -950,7 +968,8 @@ fn stream_voice_plays_its_frames_ends_and_returns_its_ring() {
     let mut mixer = mixer();
     mixer.apply(MixerCommand::PlayStream {
         voice: voice(1),
-        lane: 0,
+        playback_id: PlaybackId(1),
+        emitter: 0,
         stream: reader,
         request: request(false),
     });
@@ -982,7 +1001,8 @@ fn stream_underrun_is_silence_and_the_voice_keeps_playing() {
     let mut mixer = mixer();
     mixer.apply(MixerCommand::PlayStream {
         voice: voice(1),
-        lane: 0,
+        playback_id: PlaybackId(1),
+        emitter: 0,
         stream: reader,
         request: request(false),
     });
@@ -1002,7 +1022,8 @@ fn retired_rings_stay_queued_while_the_sink_is_full() {
         let (_producer, reader) = crate::stream::test_reader(&[], RATE, true);
         mixer.apply(MixerCommand::PlayStream {
             voice: voice(id),
-            lane: id as usize,
+            playback_id: PlaybackId(id),
+            emitter: id as usize,
             stream: reader,
             request: request(false),
         });
@@ -1015,4 +1036,76 @@ fn retired_rings_stay_queued_while_the_sink_is_full() {
         Ok(())
     });
     assert_eq!(returned, 2);
+}
+
+#[test]
+fn hundreds_of_tail_replacements_survive_full_ended_and_retired_rings() {
+    let mut mixer = mixer();
+    let (mut ended_tx, mut ended_rx) = rtrb::RingBuffer::new(1);
+    let (mut retired_tx, mut retired_rx) = rtrb::RingBuffer::new(1);
+    let mut completed = Vec::new();
+    let mut retired_count = 0;
+    let reader_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    for batch in 0..4_u64 {
+        for index in 1..=VOICE_SLOTS as u64 {
+            let id = batch * VOICE_SLOTS as u64 + index;
+            let (_producer, reader) = crate::stream::test_reader_with_drop_counter(
+                &[[0.25; 2]; 1024],
+                RATE,
+                false,
+                Arc::clone(&reader_drops),
+            );
+            mixer.apply(MixerCommand::PlayStream {
+                voice: voice(id),
+                playback_id: PlaybackId(id),
+                emitter: index as usize,
+                stream: reader,
+                request: request(true),
+            });
+        }
+        for index in 1..=VOICE_SLOTS as u64 {
+            let id = batch * VOICE_SLOTS as u64 + index;
+            mixer.apply(MixerCommand::Virtualize {
+                playback_id: PlaybackId(id),
+            });
+        }
+        let _ = render_stereo(&mut mixer, 512);
+        mixer.drain_ended(|event| ended_tx.push(event).is_ok());
+        mixer.drain_retired(|retired| match retired_tx.push(retired) {
+            Ok(()) => Ok(()),
+            Err(PushError::Full(retired)) => Err(retired),
+        });
+
+        while let Ok(event) = ended_rx.pop() {
+            completed.push(event);
+            mixer.drain_ended(|event| ended_tx.push(event).is_ok());
+        }
+        while let Ok(retired) = retired_rx.pop() {
+            retired_count += 1;
+            drop(retired.reader);
+            mixer.drain_retired(|retired| match retired_tx.push(retired) {
+                Ok(()) => Ok(()),
+                Err(PushError::Full(retired)) => Err(retired),
+            });
+        }
+    }
+
+    assert_eq!(completed.len(), VOICE_SLOTS * 4);
+    assert_eq!(retired_count, VOICE_SLOTS * 4);
+    assert_eq!(
+        reader_drops.load(std::sync::atomic::Ordering::Relaxed),
+        VOICE_SLOTS * 4,
+        "все 256 колец стримов освобождены принимающим потоком"
+    );
+    let mut ids: Vec<_> = completed
+        .into_iter()
+        .map(|event| match event {
+            PlaybackEvent::Ended(id) | PlaybackEvent::StartRejected(id) => id.0,
+        })
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=(VOICE_SLOTS * 4) as u64).collect::<Vec<_>>());
+    assert_eq!(mixer.ended_overflows(), 0);
+    assert_eq!(mixer.retired_overflows(), 0);
 }

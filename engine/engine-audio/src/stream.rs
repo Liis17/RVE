@@ -30,11 +30,12 @@ pub type Frame = [f32; 2];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PlaybackId(pub(crate) u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StreamMetadata {
     pub frames: u64,
     pub sample_rate: u32,
     pub channels: u16,
+    pub envelope: Vec<u8>,
 }
 
 /// Сколько секунд звука держит кольцо одного голоса.
@@ -70,6 +71,8 @@ pub struct StreamReader {
     shared: Arc<Shared>,
     pub sample_rate: u32,
     pub channels: u16,
+    #[cfg(test)]
+    drop_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 /// Результат чтения кадра из кольца.
@@ -96,6 +99,16 @@ impl StreamReader {
             Err(_) => Pull::End,
         }
     }
+
+    pub(crate) fn discard_frames(&mut self, frames: u64) -> bool {
+        for _ in 0..frames {
+            match self.pull() {
+                Pull::Frame(_) => {}
+                Pull::Underrun | Pull::End => return false,
+            }
+        }
+        true
+    }
 }
 
 impl fmt::Debug for StreamReader {
@@ -104,6 +117,15 @@ impl fmt::Debug for StreamReader {
             .field("sample_rate", &self.sample_rate)
             .field("channels", &self.channels)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+impl Drop for StreamReader {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.drop_counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1050,10 +1072,12 @@ fn probe_metadata_inner(
         }
         let header_bytes = read_exact_range(&mut *source, 0..64)?;
         let header = prepared::parse_prepared_header(&header_bytes, size)?;
+        let envelope = read_exact_range(&mut *source, 64..header.index_start)?;
         return Ok(StreamMetadata {
             frames: header.frames,
             sample_rate: header.sample_rate,
             channels: header.channels,
+            envelope,
         });
     }
     match Path::new(path)
@@ -1069,6 +1093,7 @@ fn probe_metadata_inner(
                 frames: decoder.frames,
                 sample_rate: decoder.sample_rate(),
                 channels: decoder.channels(),
+                envelope: vec![u8::MAX],
             })
         }
         "ogg" => probe_ogg(source),
@@ -1117,6 +1142,7 @@ fn probe_ogg(source: Box<dyn ByteSource>) -> Result<StreamMetadata, DecodeError>
         frames,
         sample_rate: ident.audio_sample_rate,
         channels: u16::from(ident.audio_channels),
+        envelope: vec![u8::MAX],
     })
 }
 
@@ -1264,6 +1290,8 @@ fn open_stream(open: &mut OpenSource, job: &StreamJob) -> Result<(Active, Stream
         shared: Arc::clone(&shared),
         sample_rate,
         channels: decoder.channels(),
+        #[cfg(test)]
+        drop_counter: None,
     };
     let mut active = Active {
         playback_id: *playback_id,
@@ -1395,7 +1423,21 @@ pub(crate) fn test_reader(
         }),
         sample_rate,
         channels: 2,
+        #[cfg(test)]
+        drop_counter: None,
     };
+    (producer, reader)
+}
+
+#[cfg(test)]
+pub(crate) fn test_reader_with_drop_counter(
+    frames: &[Frame],
+    sample_rate: u32,
+    finished: bool,
+    drop_counter: Arc<std::sync::atomic::AtomicUsize>,
+) -> (Producer<Frame>, StreamReader) {
+    let (producer, mut reader) = test_reader(frames, sample_rate, finished);
+    reader.drop_counter = Some(drop_counter);
     (producer, reader)
 }
 

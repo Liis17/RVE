@@ -241,7 +241,12 @@ fn clip_outside_assets_still_plays_at_its_position() {
         &world,
     );
     let sent = rig.take();
-    let Some(Command::Play { lane, request, .. }) = sent.first() else {
+    let Some(Command::Play {
+        emitter: lane,
+        request,
+        ..
+    }) = sent.first()
+    else {
         panic!("ожидался Play: {sent:?}");
     };
     assert_eq!(request.spatial, Some(SCRIPT_DISTANCES));
@@ -409,7 +414,12 @@ fn follow_moves_the_emitter_and_stops_when_the_object_is_deactivated() {
         &scene,
     );
     let sent = rig.take();
-    let Some(Command::Play { lane, request, .. }) = sent.first() else {
+    let Some(Command::Play {
+        emitter: lane,
+        request,
+        ..
+    }) = sent.first()
+    else {
         panic!("ожидался Play: {sent:?}");
     };
     assert_eq!(request.spatial, Some(SCRIPT_DISTANCES));
@@ -445,7 +455,7 @@ fn set_voice_position_detaches_the_follow_object() {
         &scene,
     );
     let lane = match rig.take().first() {
-        Some(Command::Play { lane, .. }) => *lane,
+        Some(Command::Play { emitter, .. }) => *emitter,
         other => panic!("ожидался Play: {other:?}"),
     };
     rig.bridge.apply(

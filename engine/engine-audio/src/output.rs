@@ -9,14 +9,12 @@
 //! Callback сообщает потоку `rve-audio` двумя атомарными флагами в [`Signals`]: потеря устройства
 //! и первый отработавший блок. По ним [`Reconnect`] решает, когда открыть устройство снова.
 
-use crate::mixer::{Mixer, MixerCommand, Spatial};
-use crate::stream::StreamReader;
+use crate::mixer::{Mixer, MixerCommand, PlaybackEvent, RetiredStream, Spatial};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig,
     SupportedStreamConfigRange,
 };
-use engine_scene::VoiceId;
 use rtrb::{Consumer, Producer, PushError};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -48,8 +46,8 @@ pub struct Output {
 /// Концы колец одного открытия: callback читает `commands`, пишет `ended` и `retired`.
 pub(crate) struct Channels {
     pub(crate) commands: Consumer<MixerCommand>,
-    pub(crate) ended: Producer<VoiceId>,
-    pub(crate) retired: Producer<StreamReader>,
+    pub(crate) ended: Producer<PlaybackEvent>,
+    pub(crate) retired: Producer<RetiredStream>,
 }
 
 /// Флаги, которые callback выставляет для потока `rve-audio`. Оба пишутся только через `store`.
@@ -61,23 +59,7 @@ pub(crate) struct Signals {
     pub(crate) alive: Arc<AtomicBool>,
 }
 
-/// Открывает устройство вывода по умолчанию и запускает поток. Ошибка не паникует:
-/// вызывающий код выводит предупреждение и повторяет попытку через [`Reconnect`].
-pub fn open(
-    commands: Consumer<MixerCommand>,
-    ended: Producer<VoiceId>,
-    retired: Producer<StreamReader>,
-    spatial: Arc<Spatial>,
-) -> Result<Output, String> {
-    let channels = Channels {
-        commands,
-        ended,
-        retired,
-    };
-    open_device(channels, spatial, Signals::default())
-}
-
-/// Как [`open`], но сигналы callback-а задаёт вызывающий: поток `rve-audio` по ним видит потерю.
+/// Открывает устройство с сигналами callback-а, по которым поток `rve-audio` видит потерю.
 pub(crate) fn open_device(
     channels: Channels,
     spatial: Arc<Spatial>,
@@ -267,8 +249,8 @@ fn retry_delay(attempts: u32) -> Duration {
 struct CallbackState {
     mixer: Mixer,
     commands: Consumer<MixerCommand>,
-    ended: Producer<VoiceId>,
-    retired: Producer<StreamReader>,
+    ended: Producer<PlaybackEvent>,
+    retired: Producer<RetiredStream>,
 }
 
 fn build<T>(
@@ -307,7 +289,7 @@ where
                 retired,
                 ..
             } = &mut state;
-            mixer.drain_ended(|voice| ended.push(voice).is_ok());
+            mixer.drain_ended(|event| ended.push(event).is_ok());
             mixer.drain_retired(|reader| {
                 retired
                     .push(reader)

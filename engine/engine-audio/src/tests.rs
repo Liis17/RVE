@@ -1,5 +1,5 @@
 use super::*;
-use crate::stream::StreamReader;
+use crate::stream::{PlaybackId, StreamMetadata, StreamReader};
 use engine_scene::AudioGroup;
 use rtrb::RingBuffer;
 #[cfg(feature = "device")]
@@ -9,7 +9,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::thread;
 use std::time::Duration;
-#[cfg(feature = "device")]
 use std::time::Instant;
 
 fn voice(id: u64) -> VoiceId {
@@ -42,12 +41,6 @@ fn request(looping: bool) -> PlayRequest {
 }
 
 /// Минимальный 16-битный моно WAV нужной длины в кадрах (22050 Гц).
-fn evicted_voice(
-    result: Result<(usize, Option<LaneSlot>), AudioError>,
-) -> Result<(usize, Option<VoiceId>), AudioError> {
-    result.map(|(lane, evicted)| (lane, evicted.map(|slot| slot.voice)))
-}
-
 fn wav_bytes(frames: usize) -> Vec<u8> {
     let data_len = (frames * 2) as u32;
     let mut out = Vec::new();
@@ -63,62 +56,40 @@ fn wav_bytes(frames: usize) -> Vec<u8> {
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    out.resize(out.len() + data_len as usize, 0);
+    let data_start = out.len();
+    out.resize(data_start + data_len as usize, 0);
+    for sample in out[data_start..].as_chunks_mut::<2>().0 {
+        sample.copy_from_slice(&0x4000_u16.to_le_bytes());
+    }
     out
 }
 
 #[test]
-fn lanes_fill_then_evict_the_oldest_one_shot() {
+fn logical_pool_fills_without_evicting_live_voices() {
     let mut table = Lanes::default();
-    for id in 1..=VOICE_SLOTS as u64 {
-        assert_eq!(
-            table.allocate(voice(id), false),
-            Ok(((id - 1) as usize, None))
-        );
+    for id in 1..=MAX_VIRTUAL_VOICES as u64 {
+        assert_eq!(table.allocate(voice(id)), Ok((id - 1) as usize));
     }
-    assert_eq!(
-        evicted_voice(table.allocate(voice(100), false)),
-        Ok((0, Some(voice(1))))
-    );
-    assert_eq!(table.lane_of(voice(100)), Some(0));
-    assert_eq!(table.lane_of(voice(1)), None);
+    assert_eq!(table.allocate(voice(1025)), Err(AudioError::NoFreeVoice));
+    assert_eq!(table.slot_of(voice(1)), Some(0));
 }
 
 #[test]
-fn eviction_skips_loops_and_takes_the_oldest_one_shot() {
+fn duplicate_logical_voice_is_rejected_without_replacing_its_slot() {
     let mut table = Lanes::default();
-    table.allocate(voice(1), true).unwrap();
-    for id in 2..=VOICE_SLOTS as u64 {
-        table.allocate(voice(id), false).unwrap();
-    }
-    assert_eq!(
-        evicted_voice(table.allocate(voice(200), false)),
-        Ok((1, Some(voice(2))))
-    );
-    assert_eq!(table.lane_of(voice(1)), Some(0));
-}
-
-#[test]
-fn looping_voices_are_never_evicted() {
-    let mut table = Lanes::default();
-    for id in 1..=VOICE_SLOTS as u64 {
-        table.allocate(voice(id), true).unwrap();
-    }
-    assert_eq!(
-        table.allocate(voice(200), false),
-        Err(AudioError::NoFreeVoice)
-    );
-    assert_eq!(table.lane_of(voice(1)), Some(0));
+    table.allocate(voice(1)).unwrap();
+    assert_eq!(table.allocate(voice(1)), Err(AudioError::NoFreeVoice));
+    assert_eq!(table.slot_of(voice(1)), Some(0));
 }
 
 #[test]
 fn release_frees_only_the_lane_owned_by_that_voice() {
     let mut table = Lanes::default();
-    table.allocate(voice(1), false).unwrap();
-    assert!(!table.release(voice(2)));
-    assert_eq!(table.lane_of(voice(1)), Some(0));
-    assert!(table.release(voice(1)));
-    assert_eq!(table.lane_of(voice(1)), None);
+    table.allocate(voice(1)).unwrap();
+    assert_eq!(table.release(voice(2)), None);
+    assert_eq!(table.slot_of(voice(1)), Some(0));
+    assert_eq!(table.release(voice(1)), Some(0));
+    assert_eq!(table.slot_of(voice(1)), None);
 }
 
 #[test]
@@ -131,12 +102,12 @@ fn play_reserves_a_lane_and_sends_it_with_the_command() {
     match commands.try_recv() {
         Ok(Command::Play {
             voice: sent,
-            lane: sent_lane,
+            emitter: sent_emitter,
             path,
             ..
         }) => {
             assert_eq!(sent, voice(1));
-            assert_eq!(sent_lane, lane);
+            assert_eq!(sent_emitter, lane);
             assert_eq!(path, "audio/hum.wav");
         }
         other => panic!("ожидалась команда Play: {other:?}"),
@@ -144,25 +115,22 @@ fn play_reserves_a_lane_and_sends_it_with_the_command() {
 }
 
 #[test]
-fn full_pool_sends_stop_for_the_evicted_voice_before_the_new_play() {
+fn full_logical_pool_rejects_play_without_sending_or_evicting() {
     let (handle, commands, _events) = AudioHandle::detached();
-    for id in 1..=VOICE_SLOTS as u64 {
+    for id in 1..=MAX_VIRTUAL_VOICES as u64 {
         handle
             .play(voice(id), "audio/hum.wav", request(false))
             .unwrap();
     }
-    let _: Vec<Command> = commands.try_iter().collect();
-    handle
-        .play(voice(100), "audio/hum.wav", request(false))
-        .unwrap();
+    assert_eq!(commands.try_iter().count(), MAX_VIRTUAL_VOICES);
+    assert_eq!(
+        handle.play(voice(1025), "audio/hum.wav", request(false)),
+        Err(AudioError::NoFreeVoice)
+    );
     let sent: Vec<Command> = commands.try_iter().collect();
     assert!(
-        matches!(
-            sent.as_slice(),
-            [Command::Stop(stopped), Command::Play { voice: new, .. }]
-                if *stopped == voice(1) && *new == voice(100)
-        ),
-        "{sent:?}"
+        sent.is_empty(),
+        "заполненный пул не посылает команду замены"
     );
 }
 
@@ -243,6 +211,7 @@ struct Harness {
     stream_jobs: Receiver<StreamJob>,
     reads: flume::Sender<Result<Vec<u8>, String>>,
     reads_started: Arc<AtomicUsize>,
+    now: Instant,
 }
 
 impl Harness {
@@ -252,6 +221,7 @@ impl Harness {
             commands,
             events_tx,
             lanes,
+            spatial,
             ..
         } = engine;
         let (reads, script) = flume::unbounded::<Result<Vec<u8>, String>>();
@@ -269,28 +239,17 @@ impl Harness {
         let (mixer_tx, mixer) = RingBuffer::new(MIXER_CAPACITY);
         let (decode_tx, decode_jobs) = flume::unbounded();
         let (stream_tx, stream_jobs) = flume::unbounded();
-        let core = Core {
+        let now = Instant::now();
+        let mut core = Core::new(
             lanes,
+            spatial,
             read,
-            loading: HashMap::new(),
-            decoding: HashSet::new(),
-            cache: HashMap::new(),
-            cache_bytes: 0,
-            failed: HashSet::new(),
-            pending: Vec::new(),
-            mixer: Some(mixer_tx),
-            outbox: VecDeque::new(),
-            in_mixer: HashSet::new(),
-            settings: MixerSettings::default(),
-            events: events_tx,
+            events_tx,
             decode_tx,
-            stream_tx: Some(stream_tx),
-            streams: Vec::new(),
-            stream_playbacks: HashMap::new(),
-            stream_metadata: HashMap::new(),
-            stream_probes: HashSet::new(),
-            next_playback_id: 0,
-        };
+            Some(stream_tx),
+            now,
+        );
+        core.mixer = Some(mixer_tx);
         Self {
             handle,
             commands,
@@ -300,14 +259,13 @@ impl Harness {
             stream_jobs,
             reads,
             reads_started,
+            now,
         }
     }
 
     /// Выполняет накопленные команды, запускает готовые чтения и декодирует полученные байты.
     fn step(&mut self) {
-        while let Ok(command) = self.commands.try_recv() {
-            assert!(self.core.command(command));
-        }
+        self.dispatch_commands();
         self.core.poll_reads();
         while let Ok(job) = self.decode_jobs.try_recv() {
             let result = decode("wav", &job.bytes, &AtomicBool::new(false));
@@ -315,6 +273,13 @@ impl Harness {
                 path: job.path,
                 result,
             });
+        }
+        self.core.tick(self.now);
+    }
+
+    fn dispatch_commands(&mut self) {
+        while let Ok(command) = self.commands.try_recv() {
+            assert!(self.core.command_at(command, self.now));
         }
     }
 
@@ -325,6 +290,52 @@ impl Harness {
     /// Команды, дошедшие до кольца микшера, в порядке отправки.
     fn sent(&mut self) -> Vec<MixerCommand> {
         std::iter::from_fn(|| self.mixer.pop().ok()).collect()
+    }
+
+    fn advance(&mut self, duration: Duration) {
+        self.now += duration;
+        self.core.tick(self.now);
+    }
+
+    fn complete_voice(&mut self, id: VoiceId) {
+        let playbacks: Vec<_> = self
+            .core
+            .playbacks
+            .iter()
+            .filter_map(|(&playback_id, playback)| (playback.voice == id).then_some(playback_id))
+            .collect();
+        for playback_id in playbacks {
+            self.core
+                .playback_event(crate::mixer::PlaybackEvent::Ended(playback_id));
+            self.core.playback_retired(playback_id);
+        }
+    }
+
+    fn cache_clip(&mut self, path: &str, frames: usize, sample_rate: u32) {
+        let clip = Arc::new(Clip {
+            sample_rate,
+            channels: 1,
+            samples: vec![0.5; frames],
+            envelope: Vec::new(),
+        });
+        self.core.cache_bytes += clip.bytes();
+        self.core.cache.insert(path.to_owned(), Arc::clone(&clip));
+        self.core.stream_metadata.insert(
+            path.to_owned(),
+            VoiceMetadata {
+                frames: frames as u64,
+                sample_rate,
+                envelope: Arc::from([]),
+            },
+        );
+    }
+
+    fn real_voices(&self) -> HashSet<VoiceId> {
+        self.core
+            .voices
+            .iter()
+            .filter_map(|(&id, voice)| matches!(voice.status, VoiceStatus::Real(_)).then_some(id))
+            .collect()
     }
 }
 
@@ -363,13 +374,13 @@ fn ready_clip_is_sent_to_the_mixer_on_its_lane_and_cached_for_later_plays() {
         [
             MixerCommand::Play {
                 voice: id,
-                lane,
+                emitter,
                 clip,
                 ..
             },
         ] => {
             assert_eq!(*id, voice(1));
-            assert_eq!(*lane, 0);
+            assert_eq!(*emitter, 0);
             assert_eq!(clip.frames(), 2205);
         }
         other => panic!("ожидалась команда Play: {other:?}"),
@@ -379,6 +390,7 @@ fn ready_clip_is_sent_to_the_mixer_on_its_lane_and_cached_for_later_plays() {
         .play(voice(2), "audio/hum.wav", request(false))
         .unwrap();
     h.step();
+    h.advance(SCHEDULE_PERIOD);
     assert!(matches!(
         h.sent().as_slice(),
         [MixerCommand::Play { voice: id, .. }] if *id == voice(2)
@@ -451,12 +463,20 @@ fn stop_all_drops_every_waiting_play() {
     h.handle.stop_all().unwrap();
     h.reads.send(Ok(wav_bytes(2205))).unwrap();
     h.step();
-    let sent = h.sent();
-    assert!(
-        sent.iter()
-            .all(|command| matches!(command, MixerCommand::StopAll)),
-        "{sent:?}"
-    );
+    assert!(h.sent().is_empty(), "waiting voices end in Core");
+    assert_eq!(h.handle.lane_of(voice(1)), None);
+    assert_eq!(h.handle.lane_of(voice(2)), None);
+    let mut ended: Vec<_> = h
+        .handle
+        .poll_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AudioEvent::VoiceEnded(id) => Some(id),
+            AudioEvent::Failed(_) => None,
+        })
+        .collect();
+    ended.sort_by_key(|id| id.get());
+    assert_eq!(ended, vec![voice(1), voice(2)]);
 }
 
 #[test]
@@ -468,7 +488,7 @@ fn ended_voice_frees_its_lane_and_reports_the_event() {
     h.reads.send(Ok(wav_bytes(2205))).unwrap();
     h.step();
     assert!(matches!(h.sent().as_slice(), [MixerCommand::Play { .. }]));
-    h.core.voice_ended(voice(1));
+    h.complete_voice(voice(1));
     assert_eq!(h.handle.lane_of(voice(1)), None);
     assert_eq!(
         h.handle.poll_events(),
@@ -549,6 +569,55 @@ fn commands_beyond_the_mixer_ring_wait_in_order_and_none_are_lost() {
 }
 
 #[test]
+fn delayed_play_keeps_a_queued_virtualization_when_the_ring_frees() {
+    let mut h = Harness::new();
+    h.cache_clip("loop.wav", 1_000_000, 48_000);
+    for _ in 0..MIXER_CAPACITY {
+        h.core.send_mixer(MixerCommand::SetPaused(false));
+    }
+    h.handle
+        .play(
+            voice(1),
+            "loop.wav",
+            PlayRequest {
+                spatial_blend: 1.0,
+                ..spatial_request(true)
+            },
+        )
+        .unwrap();
+    h.dispatch_commands();
+    h.core.tick(h.now);
+    let playback_id = match h.core.playbacks.keys().copied().next() {
+        Some(id) => id,
+        None => panic!("ожидалась попытка воспроизведения"),
+    };
+    assert_eq!(h.core.outbox.len(), 1);
+
+    h.handle.set_emitter(voice(1), [100.0, 0.0, 0.0]);
+    h.advance(SCHEDULE_PERIOD);
+    assert_eq!(h.core.outbox.len(), 2);
+    assert_eq!(
+        h.core.playbacks[&playback_id].location,
+        PlaybackLocation::Tail
+    );
+
+    let _ = h.sent();
+    h.core.flush_mixer();
+    assert!(matches!(
+        h.sent().as_slice(),
+        [
+            MixerCommand::Play { playback_id: started, .. },
+            MixerCommand::Virtualize { playback_id: virtualized },
+        ] if *started == playback_id && *virtualized == playback_id
+    ));
+    assert_eq!(
+        h.core.playbacks[&playback_id].location,
+        PlaybackLocation::Tail
+    );
+    assert_eq!(h.core.tail_count(), 1);
+}
+
+#[test]
 fn shutdown_ends_run_even_when_the_command_queue_is_full() {
     let (engine, handle) = AudioEngine::new(AudioConfig::default());
     for _ in 0..COMMAND_CAPACITY {
@@ -613,24 +682,74 @@ fn stopped_voice_keeps_its_lane_until_the_mixer_reports_it_ended() {
         "новый запуск получает другой слот"
     );
     h.step();
+    h.advance(SCHEDULE_PERIOD);
     assert!(
         matches!(
             h.sent().as_slice(),
             [
-                MixerCommand::Stop { voice: stopped },
-                MixerCommand::Play { voice: started, lane: 1, .. },
-            ] if *stopped == voice(1) && *started == voice(2)
+                MixerCommand::Stop { playback_id: stopped },
+                MixerCommand::Play { voice: started, emitter: 1, .. },
+            ] if *stopped == PlaybackId(0) && *started == voice(2)
         ),
         "порядок: Stop старого, затем Play нового"
     );
 
-    h.core.voice_ended(voice(1));
+    h.complete_voice(voice(1));
     assert_eq!(h.handle.lane_of(voice(1)), None);
     assert_eq!(h.handle.lane_of(voice(2)), Some(1));
 }
 
 #[test]
-fn voices_that_never_reach_the_mixer_end_at_once_so_the_source_can_play_again() {
+fn stop_fade_during_virtualization_fades_the_tail_and_ends_once() {
+    let mut h = Harness::new();
+    h.cache_clip("loop.wav", 1_000_000, 48_000);
+    h.handle
+        .play(
+            voice(1),
+            "loop.wav",
+            PlayRequest {
+                spatial_blend: 1.0,
+                ..spatial_request(true)
+            },
+        )
+        .unwrap();
+    h.dispatch_commands();
+    h.core.tick(h.now);
+    let playback_id = match h.sent().as_slice() {
+        [MixerCommand::Play { playback_id, .. }] => *playback_id,
+        commands => panic!("ожидался запуск клипа: {commands:?}"),
+    };
+
+    h.handle.set_emitter(voice(1), [100.0, 0.0, 0.0]);
+    h.advance(SCHEDULE_PERIOD);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Virtualize { playback_id: sent }] if *sent == playback_id
+    ));
+
+    h.handle.stop_fade(voice(1), 0.25).unwrap();
+    h.dispatch_commands();
+    h.advance(SCHEDULE_PERIOD);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::FadeOut { playback_id: sent, seconds: 0.25 }] if *sent == playback_id
+    ));
+
+    h.core
+        .playback_event(crate::mixer::PlaybackEvent::Ended(playback_id));
+    h.core.playback_retired(playback_id);
+    assert_eq!(h.handle.lane_of(voice(1)), None);
+    assert_eq!(
+        h.handle.poll_events(),
+        vec![AudioEvent::VoiceEnded(voice(1))]
+    );
+    h.core
+        .playback_event(crate::mixer::PlaybackEvent::Ended(playback_id));
+    assert!(h.handle.poll_events().is_empty());
+}
+
+#[test]
+fn looping_voices_without_a_device_remain_virtual_and_alive() {
     let mut h = Harness::new();
     h.core.mixer = None;
     h.handle
@@ -638,21 +757,325 @@ fn voices_that_never_reach_the_mixer_end_at_once_so_the_source_can_play_again() 
         .unwrap();
     h.reads.send(Ok(wav_bytes(2205))).unwrap();
     h.step();
-    assert_eq!(h.handle.lane_of(voice(1)), None);
-    assert_eq!(
-        h.handle.poll_events(),
-        vec![AudioEvent::VoiceEnded(voice(1))]
-    );
+    assert_eq!(h.handle.lane_of(voice(1)), Some(0));
+    assert!(h.handle.poll_events().is_empty());
 
     h.handle
         .play(voice(2), "audio/hum.wav", request(true))
         .unwrap();
     h.step();
-    assert_eq!(h.handle.lane_of(voice(2)), None);
+    assert_eq!(h.handle.lane_of(voice(2)), Some(1));
+    assert!(h.handle.poll_events().is_empty());
+}
+
+fn transition_count(commands: &[MixerCommand]) -> usize {
+    commands
+        .iter()
+        .filter(|command| {
+            matches!(
+                command,
+                MixerCommand::Play { .. }
+                    | MixerCommand::PlayStream { .. }
+                    | MixerCommand::Virtualize { .. }
+                    | MixerCommand::Stop { .. }
+                    | MixerCommand::FadeOut { .. }
+            )
+        })
+        .count()
+}
+
+#[test]
+fn core_selects_sixty_four_audible_voices_and_follows_the_listener() {
+    let mut h = Harness::new();
+    h.cache_clip("shared.wav", 1_000_000, 48_000);
+    let request = PlayRequest {
+        spatial: Some(Distances {
+            min: 1.0,
+            max: 30.0,
+        }),
+        spatial_blend: 1.0,
+        ..request(true)
+    };
+    for id in 1..=200 {
+        h.handle.play(voice(id), "shared.wav", request).unwrap();
+        let position = if id <= 136 { 100.0 } else { 0.0 };
+        h.handle.set_emitter(voice(id), [position, 0.0, 0.0]);
+    }
+    h.dispatch_commands();
+    h.core.tick(h.now);
+    assert!(transition_count(&h.sent()) <= MAX_TRANSITIONS_PER_TICK);
+    for _ in 0..7 {
+        h.advance(SCHEDULE_PERIOD);
+        let commands = h.sent();
+        assert!(transition_count(&commands) <= MAX_TRANSITIONS_PER_TICK);
+    }
+    let expected: HashSet<_> = (137..=200).map(voice).collect();
+    assert_eq!(h.real_voices(), expected);
+
+    h.handle
+        .set_listener([100.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    for _ in 0..24 {
+        h.advance(SCHEDULE_PERIOD);
+        let commands = h.sent();
+        assert!(transition_count(&commands) <= MAX_TRANSITIONS_PER_TICK);
+        for command in commands {
+            if let MixerCommand::Virtualize { playback_id } = command {
+                h.core
+                    .playback_event(crate::mixer::PlaybackEvent::Ended(playback_id));
+                h.core.playback_retired(playback_id);
+            }
+        }
+    }
+    let expected: HashSet<_> = (1..=64).map(voice).collect();
+    assert_eq!(h.real_voices(), expected);
+}
+
+#[test]
+fn partial_spatial_voice_remains_audible_beyond_its_max_distance() {
+    let mut h = Harness::new();
+    h.cache_clip("shared.wav", 1_000_000, 48_000);
+    for id in 1..=64 {
+        let quiet = PlayRequest {
+            volume: 0.4,
+            ..request(true)
+        };
+        h.handle.play(voice(id), "shared.wav", quiet).unwrap();
+    }
+    let partial = PlayRequest {
+        spatial: Some(Distances {
+            min: 1.0,
+            max: 30.0,
+        }),
+        spatial_blend: 0.5,
+        ..request(true)
+    };
+    h.handle.play(voice(65), "shared.wav", partial).unwrap();
+    h.handle.set_emitter(voice(65), [100.0, 0.0, 0.0]);
+    h.dispatch_commands();
+    h.core.tick(h.now);
+    assert!(transition_count(&h.sent()) <= MAX_TRANSITIONS_PER_TICK);
+    for _ in 0..7 {
+        h.advance(SCHEDULE_PERIOD);
+        let commands = h.sent();
+        assert!(transition_count(&commands) <= MAX_TRANSITIONS_PER_TICK);
+    }
+    assert!(h.real_voices().contains(&voice(65)));
+    assert!(!h.real_voices().contains(&voice(64)));
+}
+
+#[test]
+fn a_paused_clock_keeps_a_never_rendered_one_shot_alive_then_ends_it_once() {
+    let mut h = Harness::new();
+    h.core.mixer = None;
+    h.cache_clip("short.wav", 4_800, 48_000);
+    h.handle
+        .play(voice(1), "short.wav", request(false))
+        .unwrap();
+    h.step();
+    h.advance(Duration::from_millis(50));
+    h.handle.set_paused(true).unwrap();
+    h.step();
+    h.advance(Duration::from_millis(200));
+    assert_eq!(h.handle.lane_of(voice(1)), Some(0));
+    assert!(h.handle.poll_events().is_empty());
+
+    h.handle.set_paused(false).unwrap();
+    h.step();
+    h.advance(Duration::from_millis(50));
+    assert_eq!(h.handle.lane_of(voice(1)), None);
     assert_eq!(
         h.handle.poll_events(),
-        vec![AudioEvent::VoiceEnded(voice(2))]
+        vec![AudioEvent::VoiceEnded(voice(1))]
     );
+    h.advance(SCHEDULE_PERIOD);
+    assert!(h.handle.poll_events().is_empty());
+}
+
+#[test]
+fn returning_clip_voice_starts_at_its_logical_frame() {
+    let mut h = Harness::new();
+    h.cache_clip("loop.wav", 1_000_000, 48_000);
+    h.handle.play(voice(1), "loop.wav", request(true)).unwrap();
+    h.step();
+    let first_playback = match h.sent().as_slice() {
+        [
+            MixerCommand::Play {
+                voice: id,
+                playback_id,
+                start_frame: 0,
+                ..
+            },
+        ] if *id == voice(1) => *playback_id,
+        other => panic!("ожидался первый запуск: {other:?}"),
+    };
+
+    h.advance(Duration::from_millis(100));
+    h.handle.set_voice_volume(voice(1), 0.0).unwrap();
+    h.step();
+    let _ = h.sent();
+    h.advance(SCHEDULE_PERIOD);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Virtualize { playback_id }] if *playback_id == first_playback
+    ));
+    h.core
+        .playback_event(crate::mixer::PlaybackEvent::Ended(first_playback));
+    h.core.playback_retired(first_playback);
+
+    h.handle.set_voice_volume(voice(1), 1.0).unwrap();
+    h.step();
+    let _ = h.sent();
+    h.advance(SCHEDULE_PERIOD);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Play { voice: id, start_frame: 6_240, .. }] if *id == voice(1)
+    ));
+}
+
+#[test]
+fn returning_stream_uses_a_fresh_open_at_the_logical_frame() {
+    let mut h = Harness::new();
+    h.handle
+        .play(voice(1), "music/loop.ogg", stream_request(true))
+        .unwrap();
+    h.step();
+    let probe = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Probe { playback_id, .. } => playback_id,
+        _ => panic!("ожидался Probe"),
+    };
+    answer_probe_with(
+        &mut h,
+        probe,
+        voice(1),
+        "music/loop.ogg",
+        StreamMetadata {
+            frames: 480_000,
+            sample_rate: 48_000,
+            channels: 2,
+            envelope: vec![u8::MAX],
+        },
+    );
+    h.advance(SCHEDULE_PERIOD);
+    let first_open = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Open {
+            playback_id,
+            start_frame: 720,
+            ..
+        } => playback_id,
+        other => panic!("ожидался стартовый Open: {other:?}"),
+    };
+    h.core.stream_event(StreamEvent::Ready {
+        playback_id: first_open,
+        voice: voice(1),
+        reader: indexed_reader(720, 20_000, 48_000),
+    });
+    h.advance(SCHEDULE_PERIOD);
+    let first_playback = match h.sent().pop().unwrap() {
+        MixerCommand::PlayStream {
+            playback_id,
+            mut stream,
+            ..
+        } => {
+            assert_eq!(stream.pull(), crate::stream::Pull::Frame([1_440.0; 2]));
+            playback_id
+        }
+        other => panic!("ожидался первый PlayStream: {other:?}"),
+    };
+
+    h.advance(Duration::from_millis(70));
+    h.handle.set_voice_volume(voice(1), 0.0).unwrap();
+    h.step();
+    let _ = h.sent();
+    h.advance(SCHEDULE_PERIOD);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Virtualize { playback_id }] if *playback_id == first_playback
+    ));
+    h.core.playback_retired(first_playback);
+    h.core
+        .playback_event(crate::mixer::PlaybackEvent::Ended(first_playback));
+
+    h.handle.set_voice_volume(voice(1), 1.0).unwrap();
+    h.step();
+    let _ = h.sent();
+    h.advance(SCHEDULE_PERIOD);
+    let resumed_open = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Open {
+            playback_id,
+            start_frame: 6_240,
+            ..
+        } => playback_id,
+        other => panic!("ожидался новый Open с текущим кадром: {other:?}"),
+    };
+    h.core.stream_event(StreamEvent::Ready {
+        playback_id: resumed_open,
+        voice: voice(1),
+        reader: indexed_reader(6_240, 20_000, 48_000),
+    });
+    h.advance(SCHEDULE_PERIOD);
+    let expected_frame = h.core.position_frames(&h.core.voices[&voice(1)]).floor() as f32;
+    match h.sent().pop().unwrap() {
+        MixerCommand::PlayStream { mut stream, .. } => {
+            assert_eq!(
+                stream.pull(),
+                crate::stream::Pull::Frame([expected_frame; 2])
+            );
+        }
+        other => panic!("ожидался возобновлённый PlayStream: {other:?}"),
+    }
+}
+
+#[test]
+fn core_opens_no_more_than_four_streams_per_scheduler_tick() {
+    let mut h = Harness::new();
+    h.core.stream_metadata.insert(
+        "music/shared.ogg".to_owned(),
+        VoiceMetadata {
+            frames: 480_000,
+            sample_rate: 48_000,
+            envelope: Arc::from([u8::MAX]),
+        },
+    );
+    for id in 1..=100 {
+        h.handle
+            .play(voice(id), "music/shared.ogg", stream_request(true))
+            .unwrap();
+    }
+    h.dispatch_commands();
+    h.core.tick(h.now);
+    assert_eq!(h.core.stream_openings.len(), MAX_STREAM_OPENS);
+    assert_eq!(h.stream_jobs.try_iter().count(), MAX_STREAM_OPENS);
+}
+
+#[test]
+fn core_waits_for_a_retired_playback_slot_before_starting_another_attempt() {
+    let mut h = Harness::new();
+    h.cache_clip("loop.wav", 1_000_000, 48_000);
+    h.handle.play(voice(1), "loop.wav", request(true)).unwrap();
+    h.dispatch_commands();
+    for id in 0..RETIRED_CAPACITY {
+        h.core.playbacks.insert(
+            PlaybackId(10_000 + id as u64),
+            Playback {
+                voice: voice(1000),
+                location: PlaybackLocation::Tail,
+                ended: true,
+                retired: false,
+            },
+        );
+    }
+
+    h.core.tick(h.now);
+    assert!(h.sent().is_empty());
+    assert_eq!(h.core.playbacks.len(), RETIRED_CAPACITY);
+    assert_eq!(h.core.voices[&voice(1)].status, VoiceStatus::Virtual);
+
+    h.core.playbacks.remove(&PlaybackId(10_000));
+    h.advance(SCHEDULE_PERIOD);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Play { voice: started, start_frame: 720, .. }] if *started == voice(1)
+    ));
 }
 
 #[test]
@@ -705,23 +1128,41 @@ fn stream_request(looping: bool) -> PlayRequest {
 }
 
 fn ready_reader() -> StreamReader {
-    crate::stream::test_reader(&[[0.5; 2]; 16], 22_050, true).1
+    crate::stream::test_reader(&[[0.5; 2]; 20_000], 22_050, true).1
+}
+
+fn indexed_reader(start_frame: usize, frames: usize, sample_rate: u32) -> StreamReader {
+    let frames: Vec<_> = (start_frame..start_frame + frames)
+        .map(|frame| [frame as f32, frame as f32])
+        .collect();
+    crate::stream::test_reader(&frames, sample_rate, true).1
 }
 
 fn probed_metadata() -> StreamMetadata {
     StreamMetadata {
-        frames: 16,
+        frames: 220_500,
         sample_rate: 22_050,
         channels: 2,
+        envelope: vec![u8::MAX],
     }
 }
 
 fn answer_probe(h: &mut Harness, playback_id: PlaybackId, voice: VoiceId, path: &str) {
+    answer_probe_with(h, playback_id, voice, path, probed_metadata());
+}
+
+fn answer_probe_with(
+    h: &mut Harness,
+    playback_id: PlaybackId,
+    voice: VoiceId,
+    path: &str,
+    metadata: StreamMetadata,
+) {
     h.core.stream_event(StreamEvent::Probed {
         playback_id,
         voice,
         path: path.to_owned(),
-        metadata: probed_metadata(),
+        metadata,
     });
 }
 
@@ -751,20 +1192,27 @@ fn stream_play_opens_a_stream_instead_of_reading_the_whole_clip() {
     );
 
     answer_probe(&mut h, playback_id, voice(1), "music/theme.ogg");
-    assert!(matches!(
-        h.stream_jobs.try_recv(),
-        Ok(StreamJob::Open { playback_id: id, voice: v, looping: true, start_frame: 0, .. })
-            if id == playback_id && v == voice(1)
-    ));
+    h.advance(SCHEDULE_PERIOD);
+    let open_id = match h.stream_jobs.try_recv() {
+        Ok(StreamJob::Open {
+            playback_id: open_id,
+            voice: id,
+            looping: true,
+            start_frame: 330,
+            ..
+        }) if open_id != playback_id && id == voice(1) => open_id,
+        other => panic!("ожидалось открытие стрима: {other:?}"),
+    };
 
     h.core.stream_event(StreamEvent::Ready {
-        playback_id,
+        playback_id: open_id,
         voice: voice(1),
         reader: ready_reader(),
     });
+    h.advance(SCHEDULE_PERIOD);
     assert!(matches!(
         h.sent().as_slice(),
-        [MixerCommand::PlayStream { voice: started, lane: 0, request, .. }]
+        [MixerCommand::PlayStream { voice: started, emitter: 0, request, .. }]
             if *started == voice(1) && request.stream
     ));
     assert!(h.core.cache.is_empty(), "стрим не попадает в кеш клипов");
@@ -801,9 +1249,15 @@ fn late_stream_responses_from_an_old_playback_do_not_affect_reused_voice() {
         .play(voice(1), "music/theme.ogg", stream_request(false))
         .unwrap();
     h.step();
-    let old_id = match h.stream_jobs.try_recv().unwrap() {
+    let old_probe = match h.stream_jobs.try_recv().unwrap() {
         StreamJob::Probe { playback_id, .. } => playback_id,
         _ => panic!("ожидался Probe старой попытки"),
+    };
+    answer_probe(&mut h, old_probe, voice(1), "music/theme.ogg");
+    h.advance(SCHEDULE_PERIOD);
+    let old_id = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Open { playback_id, .. } => playback_id,
+        _ => panic!("ожидался Open старой попытки"),
     };
 
     h.handle.stop(voice(1)).unwrap();
@@ -814,9 +1268,10 @@ fn late_stream_responses_from_an_old_playback_do_not_affect_reused_voice() {
         .play(voice(1), "music/theme.ogg", stream_request(false))
         .unwrap();
     h.step();
+    h.advance(SCHEDULE_PERIOD);
     let new_id = match h.stream_jobs.try_recv().unwrap() {
-        StreamJob::Probe { playback_id, .. } => playback_id,
-        _ => panic!("ожидался Probe новой попытки"),
+        StreamJob::Open { playback_id, .. } => playback_id,
+        _ => panic!("ожидался Open новой попытки"),
     };
     assert_ne!(old_id, new_id);
     assert_eq!(h.handle.lane_of(voice(1)), Some(0));
@@ -836,13 +1291,12 @@ fn late_stream_responses_from_an_old_playback_do_not_affect_reused_voice() {
     assert!(h.handle.poll_events().is_empty());
     assert!(h.sent().is_empty());
 
-    answer_probe(&mut h, new_id, voice(1), "music/theme.ogg");
-    let _ = h.stream_jobs.try_recv().unwrap();
     h.core.stream_event(StreamEvent::Ready {
         playback_id: new_id,
         voice: voice(1),
         reader: ready_reader(),
     });
+    h.advance(SCHEDULE_PERIOD);
     assert!(matches!(
         h.sent().as_slice(),
         [MixerCommand::PlayStream { voice: started, .. }] if *started == voice(1)
@@ -894,14 +1348,19 @@ fn stream_broken_mid_play_reports_but_does_not_poison_the_clip() {
         other => panic!("ожидался Probe: {other:?}"),
     };
     answer_probe(&mut h, playback_id, voice(1), "music/theme.ogg");
-    let _ = h.stream_jobs.try_recv().unwrap();
+    h.advance(SCHEDULE_PERIOD);
+    let open_id = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Open { playback_id, .. } => playback_id,
+        _ => panic!("ожидался Open"),
+    };
     h.core.stream_event(StreamEvent::Ready {
-        playback_id,
+        playback_id: open_id,
         voice: voice(1),
         reader: ready_reader(),
     });
+    h.advance(SCHEDULE_PERIOD);
     h.core.stream_event(StreamEvent::Broken {
-        playback_id,
+        playback_id: open_id,
         voice: voice(1),
         path: "music/theme.ogg".into(),
         message: "чтение: диск недоступен".into(),
@@ -921,33 +1380,70 @@ fn stream_broken_mid_play_reports_but_does_not_poison_the_clip() {
         .play(voice(2), "music/theme.ogg", stream_request(false))
         .unwrap();
     h.step();
+    h.advance(SCHEDULE_PERIOD);
     assert!(
         matches!(
             h.stream_jobs.try_recv(),
-            Ok(StreamJob::Open { voice: id, start_frame: 0, .. }) if id == voice(2)
+            Ok(StreamJob::Open { voice: id, start_frame: 330, .. }) if id == voice(2)
         ),
         "клип можно запустить снова"
     );
 }
 
 #[test]
-fn stream_without_an_output_device_ends_at_once_without_opening() {
+fn stream_without_output_keeps_a_looping_voice_virtual_after_probe() {
     let mut h = Harness::new();
     h.core.mixer = None;
     h.handle
         .play(voice(1), "music/theme.ogg", stream_request(true))
         .unwrap();
     h.step();
-    assert!(h.stream_jobs.try_recv().is_err());
-    assert_eq!(
-        h.handle.poll_events(),
-        vec![AudioEvent::VoiceEnded(voice(1))]
+    let playback_id = match h.stream_jobs.try_recv() {
+        Ok(StreamJob::Probe {
+            playback_id,
+            voice: id,
+            ..
+        }) if id == voice(1) => playback_id,
+        other => panic!("ожидался Probe: {other:?}"),
+    };
+    h.core.stream_event(StreamEvent::Probed {
+        playback_id,
+        voice: voice(1),
+        path: "music/theme.ogg".into(),
+        metadata: StreamMetadata {
+            frames: 48_000,
+            sample_rate: 48_000,
+            channels: 2,
+            envelope: vec![u8::MAX],
+        },
+    });
+    h.advance(SCHEDULE_PERIOD);
+    assert!(
+        h.stream_jobs.try_recv().is_err(),
+        "без микшера Open не запускается"
     );
+    assert_eq!(h.handle.lane_of(voice(1)), Some(0));
+    assert!(h.handle.poll_events().is_empty());
 }
 
 #[test]
 fn fade_out_and_group_effects_reach_the_mixer() {
     let mut h = Harness::new();
+    h.handle
+        .play(voice(7), "audio/hum.wav", request(true))
+        .unwrap();
+    h.reads.send(Ok(wav_bytes(220_500))).unwrap();
+    h.step();
+    let playback_id = match h.sent().as_slice() {
+        [
+            MixerCommand::Play {
+                playback_id,
+                voice: id,
+                ..
+            },
+        ] if *id == voice(7) => *playback_id,
+        other => panic!("ожидался старт голоса: {other:?}"),
+    };
     let effects = AudioGroupEffects {
         lowpass_hz: 800.0,
         ..AudioGroupEffects::default()
@@ -957,12 +1453,13 @@ fn fade_out_and_group_effects_reach_the_mixer() {
         .set_group_effects(AudioGroup::Music, effects)
         .unwrap();
     h.step();
+    h.advance(SCHEDULE_PERIOD);
     assert!(matches!(
         h.sent().as_slice(),
         [
-            MixerCommand::FadeOut { voice: stopped, seconds },
             MixerCommand::SetGroupEffects { group: AudioGroup::Music, effects: sent },
-        ] if *stopped == voice(7) && *seconds == 1.5 && *sent == effects
+            MixerCommand::FadeOut { playback_id: stopped, seconds },
+        ] if *stopped == playback_id && *seconds == 1.5 && *sent == effects
     ));
 }
 
@@ -990,7 +1487,7 @@ fn failed_events(events: &[AudioEvent]) -> Vec<String> {
 #[cfg(feature = "device")]
 struct FakeDevice {
     commands: Consumer<MixerCommand>,
-    ended: Producer<VoiceId>,
+    ended: Producer<crate::mixer::PlaybackEvent>,
     signals: Signals,
 }
 
@@ -1025,7 +1522,7 @@ impl Rig {
                 Err("устройство занято".to_owned())
             }
         });
-        let base = Instant::now();
+        let base = h.now;
         let device = Device::new(output.then_some(open), h.core.events.clone(), base);
         Self {
             h,
@@ -1039,6 +1536,8 @@ impl Rig {
     /// Выполняет очередь потери и открытия в момент `ms` от старта.
     fn poll_at(&mut self, ms: u64) {
         let now = self.base + Duration::from_millis(ms);
+        self.h.now = now;
+        self.h.core.clock.update(now);
         self.device.poll(now, &mut self.h.core);
     }
 
@@ -1088,9 +1587,16 @@ impl Rig {
 
     /// Callback устройства `index` сообщает, что голос закончился.
     fn callback_ended(&self, index: usize, voice_id: VoiceId) {
+        let playback_id = self
+            .h
+            .core
+            .voices
+            .get(&voice_id)
+            .and_then(|voice| voice.status.playback())
+            .expect("голос имеет попытку микшера");
         self.devices.borrow_mut()[index]
             .ended
-            .push(voice_id)
+            .push(crate::mixer::PlaybackEvent::Ended(playback_id))
             .expect("кольцо завершённых голосов свободно");
     }
 }
@@ -1183,11 +1689,11 @@ fn without_output_the_device_never_tries_to_open() {
 
 #[cfg(feature = "device")]
 #[test]
-fn a_loss_is_handled_before_the_commands_of_the_same_wakeup() {
+fn a_loss_is_handled_before_the_commands_of_the_same_wakeup_and_preserves_old_voices() {
     let mut r = Rig::new(true);
     r.poll_at(0);
     r.h.handle
-        .play(voice(1), "audio/hum.wav", request(false))
+        .play(voice(1), "audio/hum.wav", request(true))
         .unwrap();
     r.h.reads.send(Ok(wav_bytes(2205))).unwrap();
     r.h.step();
@@ -1201,19 +1707,50 @@ fn a_loss_is_handled_before_the_commands_of_the_same_wakeup() {
     r.poll_at(1);
     r.set_lost(0);
     r.h.handle
-        .play(voice(2), "audio/hum.wav", request(false))
+        .play(voice(2), "audio/hum.wav", request(true))
         .unwrap();
-    r.poll_at(2);
+    r.poll_at(15);
     r.h.step();
 
     let events = r.h.handle.poll_events();
-    assert_eq!(voice_ended_count(&events, voice(1)), 1);
+    assert_eq!(voice_ended_count(&events, voice(1)), 0);
     assert_eq!(voice_ended_count(&events, voice(2)), 0);
-    assert_eq!(
-        r.played(1),
-        vec![voice(2)],
-        "команда дошла до нового устройства"
-    );
+    let commands = r.received(1);
+    let mut started: Vec<_> = commands
+        .iter()
+        .filter_map(|command| match command {
+            MixerCommand::Play {
+                voice, start_frame, ..
+            } => Some((*voice, *start_frame)),
+            _ => None,
+        })
+        .collect();
+    started.sort_by_key(|(voice, _)| voice.get());
+    assert_eq!(started, vec![(voice(1), 330), (voice(2), 0)]);
+}
+
+#[cfg(feature = "device")]
+#[test]
+fn a_voice_ending_at_device_loss_emits_one_terminal_event() {
+    let mut r = Rig::new(true);
+    r.poll_at(0);
+    r.h.handle
+        .play(voice(1), "audio/short.wav", request(false))
+        .unwrap();
+    r.h.reads.send(Ok(wav_bytes(2205))).unwrap();
+    r.h.step();
+    let playback_id = r.h.core.voices[&voice(1)].status.playback().unwrap();
+    let _ = r.received(0);
+
+    r.poll_at(100);
+    r.set_lost(0);
+    r.poll_at(100);
+    r.h.core
+        .playback_event(crate::mixer::PlaybackEvent::Ended(playback_id));
+
+    let events = r.h.handle.poll_events();
+    assert_eq!(voice_ended_count(&events, voice(1)), 1, "{events:?}");
+    assert_eq!(r.h.handle.lane_of(voice(1)), None);
 }
 
 #[cfg(feature = "device")]
@@ -1229,9 +1766,9 @@ fn a_voice_in_the_mixer_ends_once_when_the_device_is_lost() {
     let _ = r.received(0);
     r.callback_ended(0, voice(1));
     r.set_alive(0);
-    r.poll_at(0);
+    r.poll_at(1);
     r.set_lost(0);
-    r.poll_at(0);
+    r.poll_at(2);
 
     let events = r.h.handle.poll_events();
     assert_eq!(voice_ended_count(&events, voice(1)), 1, "{events:?}");
@@ -1252,7 +1789,7 @@ fn a_voice_the_old_ring_still_holds_ends_once() {
     r.callback_ended(0, voice(1));
     r.set_lost(0);
     r.poll_at(0);
-    r.h.core.mixer_ended(voice(1));
+    r.h.complete_voice(voice(1));
 
     let events = r.h.handle.poll_events();
     assert_eq!(voice_ended_count(&events, voice(1)), 1, "{events:?}");
@@ -1260,7 +1797,7 @@ fn a_voice_the_old_ring_still_holds_ends_once() {
 
 #[cfg(feature = "device")]
 #[test]
-fn a_voice_pushed_into_a_full_ring_ends_when_the_device_is_lost() {
+fn a_voice_queued_in_a_full_ring_survives_device_loss() {
     let mut r = Rig::new(true);
     r.poll_at(0);
     r.h.handle
@@ -1278,10 +1815,12 @@ fn a_voice_pushed_into_a_full_ring_ends_when_the_device_is_lost() {
         .play(voice(9), "audio/hum.wav", request(false))
         .unwrap();
     r.h.step();
+    r.poll_at(15);
+    r.h.step();
     assert!(!r.h.core.outbox.is_empty(), "команда ждёт места в кольце");
 
     r.set_lost(0);
-    r.poll_at(0);
+    r.poll_at(16);
     assert!(
         r.h.core
             .outbox
@@ -1289,13 +1828,15 @@ fn a_voice_pushed_into_a_full_ring_ends_when_the_device_is_lost() {
             .all(|command| !matches!(command, MixerCommand::Play { .. }))
     );
     let events = r.h.handle.poll_events();
-    assert_eq!(voice_ended_count(&events, voice(9)), 1, "{events:?}");
-    assert_eq!(voice_ended_count(&events, voice(100)), 1, "{events:?}");
+    assert_eq!(voice_ended_count(&events, voice(9)), 0, "{events:?}");
+    assert_eq!(voice_ended_count(&events, voice(100)), 0, "{events:?}");
+    assert_eq!(r.h.handle.lane_of(voice(9)), Some(1));
+    assert_eq!(r.h.handle.lane_of(voice(100)), Some(0));
 }
 
 #[cfg(feature = "device")]
 #[test]
-fn a_voice_that_has_no_device_ends_at_once_and_plays_after_the_reopen() {
+fn one_shot_without_device_remains_virtual_and_a_later_voice_plays_after_reopen() {
     let mut r = Rig::new(true);
     r.poll_at(0);
     r.h.handle
@@ -1314,7 +1855,7 @@ fn a_voice_that_has_no_device_ends_at_once_and_plays_after_the_reopen() {
         .play(voice(2), "audio/hum.wav", request(false))
         .unwrap();
     r.h.step();
-    assert_eq!(voice_ended_count(&r.h.handle.poll_events(), voice(2)), 1);
+    assert_eq!(voice_ended_count(&r.h.handle.poll_events(), voice(2)), 0);
 
     r.poll_at(252);
     r.h.handle
@@ -1347,6 +1888,7 @@ fn a_loaded_voice_waiting_for_its_clip_keeps_its_lane_and_plays_on_the_new_devic
     assert_eq!(voice_ended_count(&r.h.handle.poll_events(), voice(1)), 0);
 
     r.h.reads.send(Ok(wav_bytes(2205))).unwrap();
+    r.poll_at(16);
     r.h.step();
     assert_eq!(
         r.played(1),
@@ -1369,19 +1911,37 @@ fn a_stream_waiting_for_its_ring_survives_the_loss_and_starts_on_the_new_device(
         _ => panic!("ожидался Probe"),
     };
     answer_probe(&mut r.h, playback_id, voice(1), "music/theme.ogg");
-    let _ = r.h.stream_jobs.try_recv().unwrap();
+    r.poll_at(15);
+    r.h.step();
+    let old_open = match r.h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Open { playback_id, .. } => playback_id,
+        _ => panic!("ожидался Open"),
+    };
 
     r.set_alive(0);
-    r.poll_at(1);
+    r.poll_at(16);
     r.set_lost(0);
-    r.poll_at(1);
+    r.poll_at(16);
     assert_eq!(voice_ended_count(&r.h.handle.poll_events(), voice(1)), 0);
 
     r.h.core.stream_event(StreamEvent::Ready {
-        playback_id,
+        playback_id: old_open,
         voice: voice(1),
         reader: ready_reader(),
     });
+    r.poll_at(30);
+    r.h.step();
+    let new_open = match r.h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Open { playback_id, .. } => playback_id,
+        _ => panic!("ожидался повторный Open после потери устройства"),
+    };
+    r.h.core.stream_event(StreamEvent::Ready {
+        playback_id: new_open,
+        voice: voice(1),
+        reader: ready_reader(),
+    });
+    r.poll_at(45);
+    r.h.step();
     assert_eq!(
         r.played(1),
         vec![voice(1)],
@@ -1428,7 +1988,7 @@ fn mixer_settings_are_restored_first_on_the_new_device() {
 
 #[cfg(feature = "device")]
 #[test]
-fn a_loss_with_eviction_ends_both_voices_once_and_late_reports_are_ignored() {
+fn a_loss_keeps_logical_voices_and_ignores_late_reports() {
     let mut h = Harness::new();
     h.handle
         .play(voice(1), "audio/hum.wav", request(false))
@@ -1450,10 +2010,10 @@ fn a_loss_with_eviction_ends_both_voices_once_and_late_reports_are_ignored() {
     h.step();
 
     h.core.device_lost();
-    h.core.mixer_ended(voice(1));
+    h.complete_voice(voice(1));
     let events = h.handle.poll_events();
     for id in 1..=VOICE_SLOTS as u64 + 1 {
-        assert_eq!(voice_ended_count(&events, voice(id)), 1, "голос {id}");
+        assert_eq!(voice_ended_count(&events, voice(id)), 0, "голос {id}");
+        assert!(h.handle.lane_of(voice(id)).is_some(), "голос {id} жив");
     }
-    assert_eq!(h.handle.lane_of(voice(1)), None);
 }
