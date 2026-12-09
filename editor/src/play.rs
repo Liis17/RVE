@@ -16,7 +16,9 @@ use engine_physics::{
     PhysicsCommand, PhysicsInitialization, PhysicsReceive, PhysicsSceneDesc, PhysicsSceneSync,
     PhysicsServer, PhysicsServerError, ShapeCache,
 };
-use engine_project::{GamepadSettings, InputSettings, PhysicsSettings, PrefabCatalogFile};
+use engine_project::{
+    GamepadSettings, InputSettings, LocalizationSettings, PhysicsSettings, PrefabCatalogFile,
+};
 use engine_resources::ResourceHandle;
 use engine_scene::document::mesh_collider_model;
 use engine_scene::prefab::PREFAB_EXTENSION;
@@ -38,12 +40,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Дольше этого Lua-вызов считается зависшим и прерывается, чтобы UI ожил.
+/// Дольше этого вызов скрипта считается зависшим и прерывается, чтобы UI ожил.
 const SCRIPT_TIME_LIMIT: Duration = Duration::from_secs(5);
 
-/// Прерывает Lua, если отмеченный участок выполняется дольше предела.
+/// Прерывает скрипты, если отмеченный участок выполняется дольше предела.
 ///
-/// ABI-скрипты прервать нельзя: зависший Rust-скрипт останавливает весь редактор.
+/// Lua прерывается всегда. Rust-скрипт останавливается на ближайшем вызове API движка или
+/// проверке `Context::is_interrupted`; цикл без них по-прежнему останавливает редактор.
 struct Watchdog {
     shared: Arc<WatchdogShared>,
     thread: Option<JoinHandle<()>>,
@@ -62,12 +65,16 @@ struct WatchdogShared {
 }
 
 impl Watchdog {
-    fn start(interrupt: ScriptInterruptHandle) -> std::io::Result<Self> {
+    fn start(interrupt: ScriptInterruptHandle, limit: Duration) -> std::io::Result<Self> {
+        Self::start_with(move || interrupt.interrupt(), limit)
+    }
+
+    fn start_with(fire: impl Fn() + Send + 'static, limit: Duration) -> std::io::Result<Self> {
         let shared = Arc::new(WatchdogShared::default());
         let thread_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("rve-editor-watchdog".to_owned())
-            .spawn(move || watch(&thread_shared, &interrupt))?;
+            .spawn(move || watch(&thread_shared, &fire, limit))?;
         Ok(Self {
             shared,
             thread: Some(thread),
@@ -94,7 +101,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-fn watch(shared: &WatchdogShared, interrupt: &ScriptInterruptHandle) {
+/// Пока участок не закрыт, срок после срабатывания взводится снова: Rust-вызов прерывается
+/// однократно, и следующий зависший Rust-вызов того же участка тоже должен быть прерван.
+fn watch(shared: &WatchdogShared, fire: &dyn Fn(), limit: Duration) {
     let mut state = lock(&shared.state);
     while !state.stop {
         state = match state.deadline {
@@ -105,8 +114,8 @@ fn watch(shared: &WatchdogShared, interrupt: &ScriptInterruptHandle) {
             Some(deadline) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    interrupt.interrupt();
-                    state.deadline = None;
+                    fire();
+                    state.deadline = Some(now + limit);
                     continue;
                 }
                 shared
@@ -165,6 +174,27 @@ impl PlayPrefabs {
             return Err("ресурсы проекта недоступны для UI Canvas".to_owned());
         };
         self.ui = engine_script::load_ui(&ProjectUiAssets { resources, assets }, paths.iter())?;
+        Ok(())
+    }
+
+    /// Загружает таблицы строк проекта для Play; вызывать после [`Self::prepare_ui`].
+    /// Без `[localization]` ключи UI показываются как есть.
+    pub fn prepare_localization(
+        &mut self,
+        settings: Option<&LocalizationSettings>,
+        assets: &Assets,
+    ) -> Result<(), String> {
+        let Some(settings) = settings else {
+            return Ok(());
+        };
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| "ресурсы проекта недоступны для таблиц строк".to_owned())?;
+        self.ui.localization = Some(engine_script::load_localization(
+            &ProjectUiAssets { resources, assets },
+            settings,
+        )?);
         Ok(())
     }
 
@@ -849,7 +879,7 @@ impl PlaySession {
             }
         }
         let interrupt = ScriptInterruptHandle::new();
-        let watchdog = Watchdog::start(interrupt.clone())
+        let watchdog = Watchdog::start(interrupt.clone(), time_limit)
             .map_err(|error| format!("не удалось запустить watchdog скриптов: {error}"))?;
         watchdog.set_deadline(Some(Instant::now() + time_limit));
         let mut host = ScriptHost::load_with_options(
@@ -942,8 +972,12 @@ impl PlaySession {
     }
 
     /// Loads the editor-isolated save file before the first Play callback.
-    pub fn load_save_file(&mut self, path: &Path) -> Result<(), String> {
-        self.host.load_save_file(path)
+    pub fn load_save_file(
+        &mut self,
+        path: &Path,
+        schema: &engine_script::SaveSchema,
+    ) -> Result<(), String> {
+        self.host.load_save_file(path, schema)
     }
 
     /// Мир и мост анимации для кадра: палитры берутся из моста, а скиннинг — из мира.
@@ -1111,13 +1145,22 @@ impl PlaySession {
         self.rumble = self.host.take_rumble_requests();
         // Порядок как в runtime: запросы скриптов, затем время; события уйдут в следующий update.
         self.animation.apply(self.host.drain_animation_requests());
-        let finished = self.animation.advance(frame_time.dt);
-        self.host.queue_animation_events(
-            &self.world,
-            finished.into_iter().map(|event| match event {
-                AnimationEvent::Finished { object, motion } => (object, motion),
-            }),
-        );
+        let events = self.animation.advance(frame_time.dt);
+        let mut finished = Vec::new();
+        let mut markers = Vec::new();
+        for event in events {
+            match event {
+                AnimationEvent::Finished { object, motion } => finished.push((object, motion)),
+                AnimationEvent::Marker {
+                    object,
+                    motion,
+                    clip,
+                    marker,
+                } => markers.push((object, motion, clip, marker)),
+            }
+        }
+        self.host.queue_animation_events(&self.world, finished);
+        self.host.queue_animation_markers(&self.world, markers);
         if let Some(network) = &mut self.network {
             network.apply(&mut self.world, &mut self.host);
         }
@@ -1272,7 +1315,7 @@ impl PlaySession {
         }
         let mut requests: Vec<AudioRequest> = despawned
             .iter()
-            .map(|&object| AudioRequest::StopSource { object })
+            .map(|&object| AudioRequest::StopSource { object, fade: 0.0 })
             .collect();
         if let Some(physics) = &mut self.physics {
             physics
@@ -1890,7 +1933,7 @@ return Rotate
         session.world.set_active(ball, false).unwrap();
         let hidden = session.apply_activity_changes();
         assert!(
-            matches!(hidden.as_slice(), [AudioRequest::StopSource { object }] if *object == ball),
+            matches!(hidden.as_slice(), [AudioRequest::StopSource { object, .. }] if *object == ball),
             "{hidden:?}"
         );
 
@@ -2248,6 +2291,9 @@ end
 function Hero:on_message(sender, name, value)
   rve.log_info(name .. ":" .. value)
 end
+function Hero:on_animation_marker(marker, motion, clip)
+  rve.log_info("animation_marker:" .. marker .. ":" .. motion .. ":" .. clip)
+end
 return Hero
 "#;
 
@@ -2298,6 +2344,57 @@ return Hero
                 .any(|message| message == "animation_finished:Walk"),
             "{messages:?}"
         );
+        assert!(session.drain_animation_warnings().is_empty());
+    }
+
+    #[test]
+    fn animation_marker_reaches_play_script_before_animation_finished() {
+        let document = document(ANIMATED_SCENE);
+        let world = World::from_document(&document).unwrap();
+        let mut model = crate::viewport::animation::test_support::walk_model();
+        model.animations[0]
+            .markers
+            .push(engine_assets::ModelMarker {
+                name: "last_step".to_owned(),
+                time: 1.0,
+            });
+        let animation = AnimationBridge::build(
+            &world,
+            |_| Ok(std::sync::Arc::new(model.clone())),
+            |_| Ok(std::sync::Arc::new(Vec::new())),
+        );
+        let mut session = PlaySession::start_with_world_limit(
+            &document,
+            world,
+            None,
+            &InputSettings::default(),
+            |_| Ok(ANIMATED_HERO.to_owned()),
+            PlayPrefabs::default(),
+            Vec::new(),
+            &PhysicsSettings::default(),
+            SCRIPT_TIME_LIMIT,
+            AudioConfig::default(),
+            animation,
+        )
+        .unwrap();
+
+        for _ in 0..12 {
+            session.step(0.1).unwrap();
+        }
+        let messages: Vec<_> = session
+            .drain_events()
+            .into_iter()
+            .map(|event| event.message)
+            .collect();
+        let marker = messages
+            .iter()
+            .position(|message| message == "animation_marker:last_step:Walk:Walk")
+            .expect("the Lua marker hook runs in Play");
+        let finished = messages
+            .iter()
+            .position(|message| message == "animation_finished:Walk")
+            .expect("animation_finished remains a message in Play");
+        assert!(marker < finished, "{messages:?}");
         assert!(session.drain_animation_warnings().is_empty());
     }
 
@@ -2418,6 +2515,24 @@ return Hero
         assert!(!session.drain_events().is_empty());
         // Прерывание постоянно: следующий кадр не должен снова зависнуть.
         session.step(0.1).unwrap();
+    }
+
+    #[test]
+    fn watchdog_fires_again_while_the_section_stays_open() {
+        let (fired_tx, fired_rx) = std::sync::mpsc::channel();
+        let watchdog = Watchdog::start_with(
+            move || {
+                let _ = fired_tx.send(());
+            },
+            Duration::from_millis(5),
+        )
+        .unwrap();
+        watchdog.set_deadline(Some(Instant::now()));
+        // Второй зависший Rust-вызов участка получает собственное прерывание.
+        for _ in 0..2 {
+            fired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        watchdog.set_deadline(None);
     }
 
     #[test]
@@ -3066,6 +3181,50 @@ return Spawner
             let _ = self.resources.shutdown();
             let _ = std::fs::remove_dir_all(&self.parent);
         }
+    }
+
+    #[test]
+    fn play_loads_project_string_tables_after_ui() {
+        let assets = TempAssets::new(&[
+            ("locales/en.toml", "menu.title = \"Menu\"\n"),
+            ("locales/ru.toml", "menu.title = 1\n"),
+        ]);
+        let project_assets = Assets::with_resources(assets.handle());
+        let settings = |tables: &[(&str, &str)]| LocalizationSettings {
+            default_language: "en".to_owned(),
+            tables: tables
+                .iter()
+                .map(|(language, path)| ((*language).to_owned(), (*path).to_owned()))
+                .collect(),
+        };
+
+        let mut prefabs = PlayPrefabs::default().with_resources(assets.handle());
+        prefabs.prepare_localization(None, &project_assets).unwrap();
+        assert!(
+            prefabs.ui.localization.is_none(),
+            "без [localization] таблиц нет"
+        );
+
+        prefabs
+            .prepare_localization(
+                Some(&settings(&[("en", "/locales/en.toml")])),
+                &project_assets,
+            )
+            .unwrap();
+        let localization = prefabs.ui.localization.as_ref().unwrap();
+        assert_eq!(localization.language(), "en");
+        assert_eq!(localization.resolve("menu.title"), "Menu");
+
+        let error = prefabs
+            .prepare_localization(
+                Some(&settings(&[
+                    ("en", "/locales/en.toml"),
+                    ("ru", "/locales/ru.toml"),
+                ])),
+                &project_assets,
+            )
+            .unwrap_err();
+        assert!(error.contains("/locales/ru.toml"), "{error}");
     }
 
     /// Запускает Play со сценой `source`; тяжёлые префабы из `catalog` грузятся из `assets`.

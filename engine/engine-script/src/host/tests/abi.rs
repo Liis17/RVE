@@ -19,8 +19,8 @@ use rve_sdk::abi::{
     RVE_SPAWN_HAS_PARENT, RVE_TRIGGER_EXIT, RveCollisionEvent, RveCreateFn, RveHeader, RveHost,
     RveModule, RveParamDescV13, RveParams, RveScriptDesc, RveScriptDescV1, RveScriptDescV3,
     RveScriptDescV4, RveScriptDescV6, RveScriptDescV13, RveScriptDescV15, RveScriptDescV16,
-    RveScriptDescV17, RveScriptDescV19, RveScriptDescV20, RveSpawnOptions, RveStatus, RveStr,
-    RveTransform, RveUpdateFn, RveValue,
+    RveScriptDescV17, RveScriptDescV19, RveScriptDescV20, RveScriptDescV22, RveSpawnOptions,
+    RveStatus, RveStr, RveTransform, RveUpdateFn, RveValue,
 };
 use rve_sdk::{
     AntiAliasing, CameraSettings, CollisionContact, ConsoleLevel, Context, Key, MouseButton,
@@ -38,6 +38,7 @@ static PROPERTY_SETTER_CALLS: AtomicUsize = AtomicUsize::new(0);
 static CREATE_MESSAGE_DELIVERIES: AtomicUsize = AtomicUsize::new(0);
 static ERROR_MESSAGE_DELIVERIES: AtomicUsize = AtomicUsize::new(0);
 static BULK_MESSAGE_DELIVERIES: AtomicUsize = AtomicUsize::new(0);
+static ANIMATION_MARKER_MESSAGE_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     TEST_LOCK
@@ -74,6 +75,8 @@ struct CameraControl {
     panic_update: bool,
 }
 
+struct AnimationMarkerProbe;
+
 struct AbiConsoleCommand {
     panic_update: bool,
 }
@@ -87,6 +90,25 @@ fn camera_control_factory(params: &Params) -> Result<Box<dyn Script>, String> {
     Ok(Box::new(CameraControl {
         panic_update: matches!(params.get("panic_update"), Some(Value::Bool(true))),
     }))
+}
+
+fn animation_marker_probe_factory(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(AnimationMarkerProbe))
+}
+
+impl Script for AnimationMarkerProbe {
+    fn on_animation_marker(&mut self, ctx: &mut Context<'_>, marker: &rve_sdk::AnimationMarker) {
+        ctx.log_info(format!(
+            "marker {} {} {}",
+            marker.marker, marker.motion, marker.clip
+        ));
+    }
+
+    fn on_message(&mut self, _: &mut Context<'_>, _: &str, name: &str, _: &Value) {
+        if name == "animation_finished" {
+            ANIMATION_MARKER_MESSAGE_CALLBACKS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 fn quit_probe_factory(params: &Params) -> Result<Box<dyn Script>, String> {
@@ -347,6 +369,68 @@ impl Script for AudioProbe {
         ctx.set_group_volume(rve_sdk::AudioGroup::Music, 0.5)
             .unwrap();
         ctx.log_info("ABI audio API staged");
+    }
+}
+
+struct AudioPlaybackProbe;
+
+fn audio_playback_probe_factory(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(AudioPlaybackProbe))
+}
+
+impl Script for AudioPlaybackProbe {
+    fn on_update(&mut self, ctx: &mut rve_sdk::Context<'_>, _: f32) {
+        let actor = ctx.find("actor").expect("actor exists");
+        let before = actor.audio_playback(ctx).expect("source exists");
+        assert!(!before.stream && before.fade_in == 0.0);
+        let playback = rve_sdk::abi::RveAudioPlayback {
+            stream: true,
+            fade_in: 1.5,
+        };
+        actor.set_audio_playback(ctx, &playback).unwrap();
+        assert_eq!(actor.audio_playback(ctx), Some(playback));
+        assert!(
+            actor
+                .set_audio_playback(
+                    ctx,
+                    &rve_sdk::abi::RveAudioPlayback {
+                        stream: false,
+                        fade_in: -1.0,
+                    },
+                )
+                .is_err()
+        );
+        actor.stop_sound_fade(ctx, 0.5).unwrap();
+        let params = rve_sdk::abi::RveAudioPlayExParams {
+            group: rve_sdk::abi::RVE_AUDIO_GROUP_MUSIC,
+            volume: 1.0,
+            ..Default::default()
+        };
+        let voice = ctx
+            .play_clip_playback("/audio/hum.wav", &params, &playback)
+            .unwrap();
+        ctx.stop_voice_fade(voice, 2.0).unwrap();
+        let effects = rve_sdk::abi::RveAudioGroupEffects {
+            lowpass_hz: 800.0,
+            has_reverb: true,
+            reverb: rve_sdk::abi::RveAudioReverb {
+                room_size: 0.5,
+                damping: 0.5,
+                wet: 0.25,
+            },
+            ..Default::default()
+        };
+        ctx.set_group_effects(rve_sdk::AudioGroup::Music, &effects)
+            .unwrap();
+        let invalid = rve_sdk::abi::RveAudioGroupEffects {
+            highpass_hz: 5.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            ctx.set_group_effects(rve_sdk::AudioGroup::Music, &invalid),
+            Err(rve_sdk::AudioError::Rejected)
+        );
+        ctx.log_info("ABI v26 audio API staged");
     }
 }
 
@@ -956,6 +1040,7 @@ impl Script for ClockProbe {
 fn sdk_module() -> &'static RveModule {
     rve_sdk::script_module! {
         "Probe" => probe_factory,
+        "AnimationMarkerProbe" => animation_marker_probe_factory,
         "Error" => error_factory,
         "Panic" => panic_factory,
         "DoubleWrite" => double_write_factory,
@@ -966,6 +1051,7 @@ fn sdk_module() -> &'static RveModule {
         "JumpProbe" => jump_probe_factory,
         "AudioProbe" => audio_probe_factory,
         "AudioRejected" => audio_rejected_factory,
+        "AudioPlaybackProbe" => audio_playback_probe_factory,
         "RumbleProbe" => rumble_probe_factory,
         "InputActionsProbe" => input_actions_probe_factory,
         "SpawnDriver" => spawn_driver_factory,
@@ -1007,6 +1093,50 @@ fn sdk_module() -> &'static RveModule {
             later: f64 = 2.5,
         },
     }
+}
+
+fn legacy_v27_two_marker_module() -> &'static RveModule {
+    let current = rve_sdk::script_module! {
+        "FirstMarkerProbe" => animation_marker_probe_factory,
+        "SecondMarkerProbe" => animation_marker_probe_factory,
+    };
+    // SAFETY: the SDK macro owns an immutable process-lifetime descriptor table.
+    let descriptors = unsafe { std::slice::from_raw_parts(current.scripts, current.script_count) };
+    let legacy: &'static [RveScriptDescV22] = Box::leak(
+        descriptors
+            .iter()
+            .map(|descriptor| RveScriptDescV22 {
+                name: descriptor.name,
+                create: descriptor.create,
+                start: descriptor.start,
+                update: descriptor.update,
+                message: descriptor.message,
+                destroy: descriptor.destroy,
+                drop: descriptor.drop,
+                params: descriptor.params,
+                param_count: descriptor.param_count,
+                command: descriptor.command,
+                collision: descriptor.collision,
+                net_event: descriptor.net_event,
+                ui_event: descriptor.ui_event,
+                on_enable: descriptor.on_enable,
+                on_disable: descriptor.on_disable,
+                on_fixed_update: descriptor.on_fixed_update,
+                on_late_update: descriptor.on_late_update,
+                on_timer: descriptor.on_timer,
+                set_property: descriptor.set_property,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    Box::leak(Box::new(RveModule {
+        header: RveHeader {
+            abi_version: 27,
+            header_size: std::mem::size_of::<RveHeader>() as u32,
+        },
+        scripts: legacy.as_ptr().cast(),
+        script_count: legacy.len(),
+    }))
 }
 
 fn library() -> crate::ScriptLibrary {
@@ -1104,6 +1234,67 @@ fn message_list(host: &mut ScriptHost) -> Vec<String> {
         .into_iter()
         .map(|event| event.message)
         .collect()
+}
+
+#[test]
+fn rust_guest_receives_animation_marker_fields() {
+    let _lock = test_lock();
+    let mut world = scripted_world("AnimationMarkerProbe", "{}");
+    let library = library();
+    let mut host = load_host(&world, &library);
+    let camera = world.handle("camera").unwrap();
+    host.queue_animation_markers(
+        &world,
+        [(
+            camera,
+            "walk".to_owned(),
+            "walk.fbx".to_owned(),
+            "footstep".to_owned(),
+        )],
+    );
+
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+
+    assert_eq!(message_list(&mut host), ["marker footstep walk walk.fbx"]);
+}
+
+#[test]
+fn abi_v27_reads_both_historical_descriptors_and_skips_marker_callbacks() {
+    let _lock = test_lock();
+    ANIMATION_MARKER_MESSAGE_CALLBACKS.store(0, Ordering::SeqCst);
+    let mut world = world(
+        r#"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects.heavy_scripts]]
+name = "FirstMarkerProbe"
+[[objects.heavy_scripts]]
+name = "SecondMarkerProbe"
+"#,
+    );
+    // SAFETY: the helper constructs process-lifetime historical v27 descriptors.
+    let library = unsafe {
+        crate::ScriptLibrary::from_module(std::ptr::from_ref(legacy_v27_two_marker_module()))
+    }
+    .unwrap();
+    let mut host = load_host(&world, &library);
+    let camera = world.handle("camera").unwrap();
+    host.queue_animation_markers(
+        &world,
+        [(
+            camera,
+            "walk".to_owned(),
+            "walk.fbx".to_owned(),
+            "footstep".to_owned(),
+        )],
+    );
+    host.queue_animation_events(&world, [(camera, "walk".to_owned())]);
+
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+
+    assert_eq!(ANIMATION_MARKER_MESSAGE_CALLBACKS.load(Ordering::SeqCst), 2);
+    assert!(message_list(&mut host).is_empty());
 }
 
 #[test]
@@ -1529,7 +1720,7 @@ name = "AudioProbe"
     };
     assert!(matches!(
         requests[3],
-        AudioRequest::StopVoice { voice } if voice == played
+        AudioRequest::StopVoice { voice, fade } if voice == played && fade == 0.0
     ));
     assert!(matches!(
         requests[4],
@@ -1542,6 +1733,57 @@ name = "AudioProbe"
         message_list(&mut host)
             .iter()
             .any(|message| message == "ABI audio API staged")
+    );
+}
+
+#[test]
+fn abi_v26_audio_callbacks_stage_fades_effects_and_playback() {
+    let _lock = test_lock();
+    let mut world = world(
+        r#"
+[[assets]]
+path = "/audio/hum.wav"
+[[objects]]
+id = "actor"
+[objects.audio_source]
+clip = "/audio/hum.wav"
+[[objects.heavy_scripts]]
+name = "AudioPlaybackProbe"
+"#,
+    );
+    let mut host = load_host(&world, &library());
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+
+    let actor = world.handle("actor").unwrap();
+    let audio = world.audio_source(actor).unwrap();
+    assert!(audio.stream && audio.fade_in == 1.5, "{audio:?}");
+    let requests = host.drain_audio_requests();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(matches!(requests[0], AudioRequest::StopSource { fade, .. } if fade == 0.5));
+    let played = match &requests[1] {
+        AudioRequest::PlayClip { voice, params, .. } => {
+            assert!(params.stream && params.fade_in == 1.5);
+            assert_eq!(params.group, engine_scene::AudioGroup::Music);
+            *voice
+        }
+        other => panic!("ожидался PlayClip: {other:?}"),
+    };
+    assert!(matches!(
+        requests[2],
+        AudioRequest::StopVoice { voice, fade } if voice == played && fade == 2.0
+    ));
+    match requests[3] {
+        AudioRequest::SetGroupEffects { group, effects } => {
+            assert_eq!(group, engine_scene::AudioGroup::Music);
+            assert_eq!(effects.lowpass_hz, 800.0);
+            assert_eq!(effects.reverb.map(|reverb| reverb.wet), Some(0.25));
+        }
+        ref other => panic!("ожидался SetGroupEffects: {other:?}"),
+    }
+    assert!(
+        message_list(&mut host)
+            .iter()
+            .any(|message| message == "ABI v26 audio API staged")
     );
 }
 
@@ -2793,6 +3035,7 @@ fn null_module() -> &'static RveModule {
         on_late_update: None,
         on_timer: None,
         set_property: None,
+        animation_marker: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -2822,6 +3065,7 @@ fn null_name_module() -> &'static RveModule {
         on_late_update: None,
         on_timer: None,
         set_property: None,
+        animation_marker: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -2852,6 +3096,7 @@ fn invalid_utf8_name_module() -> &'static RveModule {
         on_late_update: None,
         on_timer: None,
         set_property: None,
+        animation_marker: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -3262,6 +3507,7 @@ fn error_message_module() -> &'static RveModule {
             on_late_update: None,
             on_timer: None,
             set_property: None,
+            animation_marker: None,
         },
         RveScriptDesc {
             name: RveStr::from_static("ErrorObserver"),
@@ -3283,6 +3529,7 @@ fn error_message_module() -> &'static RveModule {
             on_late_update: None,
             on_timer: None,
             set_property: None,
+            animation_marker: None,
         },
     ];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
@@ -3320,6 +3567,7 @@ fn set_local_during_create_module() -> &'static RveModule {
         on_late_update: None,
         on_timer: None,
         set_property: None,
+        animation_marker: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -3346,6 +3594,7 @@ fn poisoned_create_module() -> &'static RveModule {
         on_late_update: None,
         on_timer: None,
         set_property: None,
+        animation_marker: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -4001,6 +4250,7 @@ fn module_with_params(params: &'static [rve_sdk::abi::RveParamDesc]) -> RveModul
         on_late_update: None,
         on_timer: None,
         set_property: None,
+        animation_marker: None,
     }]));
     RveModule::new(scripts)
 }
@@ -4087,6 +4337,7 @@ fn malformed_parameter_tables_are_rejected() {
             on_late_update: None,
             on_timer: None,
             set_property: None,
+            animation_marker: None,
         }]));
         module.scripts = scripts.as_ptr();
         module
@@ -4330,6 +4581,7 @@ fn raw_module(create: RveCreateFn, update: RveUpdateFn) -> &'static RveModule {
         on_late_update: None,
         on_timer: None,
         set_property: None,
+        animation_marker: None,
     }]));
     Box::leak(Box::new(RveModule::new(scripts)))
 }

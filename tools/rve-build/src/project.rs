@@ -1,7 +1,11 @@
 use crate::error::BuildError;
+use crate::models::{ModelPreparationMode, ModelPreparer};
+use crate::temporary::TempDir;
+use crate::trace::{ArchiveReason, BuildTrace};
 use engine_assets::{AssetError, Assets};
 use engine_files::{VirtualPath, strip_windows_verbatim_prefix};
 use engine_gui::document::UiDocument;
+use engine_gui::strings::StringTable;
 use engine_project::{
     BootstrapConfig, PREFAB_CATALOG_FILE_NAME, PrefabCatalogFile, ProjectSettings,
 };
@@ -10,7 +14,7 @@ use engine_resources::{
     ResourceConfig, ResourceError, ResourceErrorKind, ResourceHandle, ResourceSystem, SourceMode,
 };
 use engine_scene::{
-    CameraSettings, ComponentKind, MaterialAsset, ParamKind, PhysicsMaterialSettings,
+    CameraSettings, ComponentKind, CubeLut, MaterialAsset, ParamKind, PhysicsMaterialSettings,
     PostProcessSettings,
 };
 use engine_scene::{
@@ -39,6 +43,9 @@ pub(crate) struct ProjectBuild {
     #[cfg(windows)]
     pub(crate) icon: Option<VirtualPath>,
     pub(crate) heavy_scripts: Vec<HeavyScriptUse>,
+    /// Keeps staged ready models alive until `build_project_archives` has consumed them.
+    pub(crate) _prepared_model_temp: Option<Arc<TempDir>>,
+    pub(crate) model_preparation_mode: ModelPreparationMode,
 }
 
 /// Heavy-скрипт объекта сцены или префаба.
@@ -60,7 +67,7 @@ pub(crate) struct ScriptReferenceContext {
 }
 
 /// Владелец ассета: включённая сцена или тяжёлый префаб из `prefabs.rveprefabs`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Owner {
     Scene(usize),
     HeavyPrefab(VirtualPath),
@@ -89,6 +96,11 @@ struct AssetSources<'a> {
     assets_dir: &'a Path,
 }
 
+struct AssetWalk<'trace, 'models> {
+    trace: Option<&'trace mut BuildTrace>,
+    model_preparer: &'models mut ModelPreparer,
+}
+
 #[derive(Clone)]
 struct EnabledScene {
     path: VirtualPath,
@@ -96,6 +108,35 @@ struct EnabledScene {
 }
 
 pub(crate) fn prepare_project(project_dir: &Path) -> Result<ProjectBuild, BuildError> {
+    prepare_project_with_trace(project_dir, None, ModelPreparationMode::Direct)
+}
+
+pub(crate) fn prepare_project_for_build(project_dir: &Path) -> Result<ProjectBuild, BuildError> {
+    prepare_project_with_trace(project_dir, None, ModelPreparationMode::Build)
+}
+
+pub(crate) fn prepare_project_for_check(project_dir: &Path) -> Result<ProjectBuild, BuildError> {
+    prepare_project_with_trace(project_dir, None, ModelPreparationMode::ReadOnly)
+}
+
+/// Как [`prepare_project`], но дополнительно собирает трассу ссылок и причин архивов для `explain`.
+pub(crate) fn prepare_project_traced(
+    project_dir: &Path,
+) -> Result<(ProjectBuild, BuildTrace), BuildError> {
+    let mut trace = BuildTrace::default();
+    let project = prepare_project_with_trace(
+        project_dir,
+        Some(&mut trace),
+        ModelPreparationMode::ReadOnly,
+    )?;
+    Ok((project, trace))
+}
+
+fn prepare_project_with_trace(
+    project_dir: &Path,
+    trace: Option<&mut BuildTrace>,
+    model_mode: ModelPreparationMode,
+) -> Result<ProjectBuild, BuildError> {
     let project_dir = fs::canonicalize(project_dir).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             BuildError::input(format!(
@@ -138,12 +179,12 @@ pub(crate) fn prepare_project(project_dir: &Path) -> Result<ProjectBuild, BuildE
     .map_err(|error| resource_error("не удалось открыть Assets", error))?;
     let result = prepare_with_resources(
         project_dir,
-        assets_dir,
-        bootstrap_path,
         settings,
         prefabs,
         bootstrap,
         &mut resources,
+        trace,
+        model_mode,
     );
     let shutdown = resources.shutdown().map_err(|error| {
         BuildError::operational(format!("не удалось остановить ResourceSystem: {error}"))
@@ -157,13 +198,15 @@ pub(crate) fn prepare_project(project_dir: &Path) -> Result<ProjectBuild, BuildE
 
 fn prepare_with_resources(
     project_dir: PathBuf,
-    assets_dir: PathBuf,
-    bootstrap_path: PathBuf,
     settings: ProjectSettings,
     prefabs: PrefabCatalogFile,
     bootstrap: BootstrapConfig,
     resources: &mut ResourceSystem,
+    mut trace: Option<&mut BuildTrace>,
+    model_mode: ModelPreparationMode,
 ) -> Result<ProjectBuild, BuildError> {
+    let assets_dir = project_dir.join("Assets");
+    let bootstrap_path = project_dir.join("bootstrap.rves");
     let handle = resources.handle();
     let assets = Assets::with_resources(handle.clone());
     let sources = AssetSources {
@@ -171,6 +214,7 @@ fn prepare_with_resources(
         assets: &assets,
         assets_dir: &assets_dir,
     };
+    let mut model_preparer = ModelPreparer::new(&project_dir, model_mode);
     let mut enabled_scenes = Vec::new();
     let mut heavy_scripts = Vec::new();
     let mut usages = BTreeMap::<VirtualPath, AssetUsage>::new();
@@ -195,10 +239,22 @@ fn prepare_with_resources(
         })?;
         let document = SceneDocument::parse(format!("/{path}"), &source)
             .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
+        let scene_index = enabled_scenes.len();
+        let owner = Owner::Scene(scene_index);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.add_root(owner.clone(), path.clone());
+            trace.record_document(&owner, &path, &document);
+        }
         // Зависимости, скрипты и параметры берутся из раскрытого документа: префабы
         // приносят свои `[[assets]]` и объекты.
-        let expansion = expand(&document, &mut |prefab| load_prefab(&handle, prefab))
-            .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
+        let expansion = expand(&document, &mut |prefab: &VirtualPath| {
+            let loaded = load_prefab(&handle, prefab)?;
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.record_document(&owner, prefab, &loaded);
+            }
+            Ok(loaded)
+        })
+        .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
         let document = expansion.document;
         validate_lite_params(
             &document.objects,
@@ -226,30 +282,52 @@ fn prepare_with_resources(
             })
         }));
         let mut scene_assets = document.assets.clone();
+        let unused_prefabs = document
+            .assets
+            .iter()
+            .filter(|asset| extension_is(asset.path.as_str(), "rveprefab"))
+            .filter(|asset| !expansion.prefabs.contains(&asset.path))
+            .map(|asset| asset.path.clone())
+            .collect::<Vec<_>>();
         scene_assets.extend(unused_prefab_assets(
             &path,
-            &document.assets,
-            &expansion.prefabs,
+            &unused_prefabs,
             &handle,
             &mut lite_schemas,
             &mut heavy_scripts,
+            &owner,
+            trace.as_deref_mut(),
         )?);
 
         base_paths.insert(path.clone());
-        let scene_index = enabled_scenes.len();
         enabled_scenes.push(EnabledScene {
             path: path.clone(),
             stem,
         });
-        let owner = Owner::Scene(scene_index);
 
         // Файлы префабов, раскрытых сценой, учитываются как её ресурсы; для них не нужна
         // запись `[[assets]]`.
         for prefab in &expansion.prefabs {
-            record_asset(&mut usages, &sources, prefab, &owner, None)?;
+            record_asset(
+                &mut usages,
+                &sources,
+                prefab,
+                &owner,
+                None,
+                trace.as_deref_mut(),
+                &mut model_preparer,
+            )?;
         }
         for asset in scene_assets {
-            record_asset(&mut usages, &sources, &asset.path, &owner, None)?;
+            record_asset(
+                &mut usages,
+                &sources,
+                &asset.path,
+                &owner,
+                None,
+                trace.as_deref_mut(),
+                &mut model_preparer,
+            )?;
             if let Some(archive) = asset.archive {
                 add_explicit_archive(&mut usages, &asset.path, &owner, archive);
             }
@@ -266,12 +344,17 @@ fn prepare_with_resources(
             ))
         })?;
         let owner = Owner::HeavyPrefab(path.clone());
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.add_root(owner.clone(), path.clone());
+        }
         let template = load_spawn_template(
             &path,
             &format!("префаб /{path}"),
             &handle,
             &mut lite_schemas,
             &mut heavy_scripts,
+            &owner,
+            trace.as_deref_mut(),
         )?;
         template.check_spawnable().map_err(|error| {
             BuildError::input(format!("тяжёлый префаб /{path} нельзя заспавнить: {error}"))
@@ -283,6 +366,8 @@ fn prepare_with_resources(
                 &asset.path,
                 &owner,
                 entry.archive.as_deref(),
+                trace.as_deref_mut(),
+                &mut model_preparer,
             )?;
             if let Some(archive) = &asset.archive {
                 add_explicit_archive(&mut usages, &asset.path, &owner, archive.clone());
@@ -308,15 +393,53 @@ fn prepare_with_resources(
         require_asset_file(&assets_dir, icon_path)?;
         base_paths.insert(icon_path.clone());
     }
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.icon = icon.clone();
+    }
+    // Мигратор сохранений не достижим из сцен: runtime читает его до старта скриптов, поэтому он
+    // лежит в базовом архиве.
+    let save_migration = settings.save.migration_path();
+    if let Some(migration) = &save_migration {
+        read_asset_text(&sources, migration, "мигратор сохранений")?;
+        base_paths.insert(migration.clone());
+    }
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.save_migration = save_migration.clone();
+    }
+    let mut base_reasons = BTreeMap::new();
+    if let Some(migration) = &save_migration {
+        base_reasons.insert(migration.clone(), ArchiveReason::SaveMigration);
+    }
+    if let Some(icon_path) = &icon {
+        base_reasons.insert(icon_path.clone(), ArchiveReason::AppIcon);
+    }
+    for (language, table) in string_tables(&settings, &assets_dir)? {
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.string_tables.push((language.clone(), table.clone()));
+        }
+        base_paths.insert(table.clone());
+        base_reasons.insert(table, ArchiveReason::StringTable { language });
+    }
 
     let files = usages
         .keys()
         .chain(base_paths.iter())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|path| Ok((path.clone(), require_asset_file(&assets_dir, path)?)))
+        .map(|path| {
+            let source = if let Some(source) = model_preparer.file_for(path) {
+                source.to_path_buf()
+            } else {
+                require_asset_file(&assets_dir, path)?
+            };
+            Ok((path.clone(), source))
+        })
         .collect::<Result<BTreeMap<_, _>, BuildError>>()?;
-    let assignments = assign_archives(&enabled_scenes, &usages, &base_paths, icon.as_ref())?;
+    let (assignments, reasons) =
+        assign_archives(&enabled_scenes, &usages, &base_paths, &base_reasons)?;
+    if let Some(trace) = trace {
+        trace.reasons = reasons;
+    }
     let archives = archive_order(&assignments);
 
     validate_heavy_scripts_configured(&settings, &heavy_scripts)?;
@@ -332,6 +455,8 @@ fn prepare_with_resources(
         #[cfg(windows)]
         icon,
         heavy_scripts,
+        _prepared_model_temp: model_preparer.into_temp_dir(),
+        model_preparation_mode: model_mode,
     })
 }
 
@@ -340,26 +465,23 @@ fn prepare_with_resources(
 /// ресурсы шаблона, включая вложенные префабы.
 fn unused_prefab_assets(
     scene: &VirtualPath,
-    assets: &[SceneAsset],
-    instanced: &[VirtualPath],
+    unused: &[VirtualPath],
     handle: &ResourceHandle,
     schemas: &mut BTreeMap<VirtualPath, Option<ParamSchema>>,
     heavy_scripts: &mut Vec<HeavyScriptUse>,
+    owner: &Owner,
+    mut trace: Option<&mut BuildTrace>,
 ) -> Result<Vec<SceneAsset>, BuildError> {
     let mut extra = Vec::new();
-    for asset in assets
-        .iter()
-        .filter(|asset| extension_is(asset.path.as_str(), "rveprefab"))
-    {
-        if instanced.contains(&asset.path) {
-            continue;
-        }
+    for path in unused {
         let template = load_spawn_template(
-            &asset.path,
+            path,
             &format!("сцена /{scene}"),
             handle,
             schemas,
             heavy_scripts,
+            owner,
+            trace.as_deref_mut(),
         )?;
         extra.extend(template.assets().iter().cloned());
     }
@@ -374,11 +496,20 @@ fn load_spawn_template(
     handle: &ResourceHandle,
     schemas: &mut BTreeMap<VirtualPath, Option<ParamSchema>>,
     heavy_scripts: &mut Vec<HeavyScriptUse>,
+    trace_owner: &Owner,
+    mut trace: Option<&mut BuildTrace>,
 ) -> Result<PrefabTemplate, BuildError> {
-    let template = PrefabTemplate::load(path, &mut |child: &VirtualPath| {
-        read_prefab_text(handle, child)
-    })
-    .map_err(|error| BuildError::input(format!("ошибка префаба /{path}: {error}")))?;
+    let template =
+        PrefabTemplate::load(path, &mut |child: &VirtualPath| -> Result<String, String> {
+            let text = read_prefab_text(handle, child)?;
+            if let Some(trace) = trace.as_deref_mut()
+                && let Ok(document) = SceneDocument::parse_prefab(format!("/{child}"), &text)
+            {
+                trace.record_document(trace_owner, child, &document);
+            }
+            Ok(text)
+        })
+        .map_err(|error| BuildError::input(format!("ошибка префаба /{path}: {error}")))?;
     let reference_objects = template
         .objects()
         .iter()
@@ -429,7 +560,13 @@ fn record_asset(
     path: &VirtualPath,
     owner: &Owner,
     list_archive: Option<&str>,
+    trace: Option<&mut BuildTrace>,
+    model_preparer: &mut ModelPreparer,
 ) -> Result<(), BuildError> {
+    let mut walk = AssetWalk {
+        trace,
+        model_preparer,
+    };
     record_asset_recursive(
         usages,
         sources,
@@ -437,7 +574,21 @@ fn record_asset(
         owner,
         list_archive,
         &mut BTreeSet::new(),
+        &mut walk,
     )
+}
+
+/// Пишет зависимость `from → to` в трассу, если трассировка включена.
+fn note_dependency(
+    trace: Option<&mut BuildTrace>,
+    owner: &Owner,
+    from: &VirtualPath,
+    to: &VirtualPath,
+    label: &'static str,
+) {
+    if let Some(trace) = trace {
+        trace.add_dependency(owner, from, to, label);
+    }
 }
 
 fn record_asset_recursive(
@@ -447,10 +598,14 @@ fn record_asset_recursive(
     owner: &Owner,
     list_archive: Option<&str>,
     visited: &mut BTreeSet<VirtualPath>,
+    walk: &mut AssetWalk<'_, '_>,
 ) -> Result<(), BuildError> {
     usages.entry(path.clone()).or_default().add_owner(owner);
     if let Some(archive) = list_archive {
         add_explicit_archive(usages, path, owner, archive.to_owned());
+        if let Some(trace) = walk.trace.as_deref_mut() {
+            trace.record_list_archive(path, owner, archive);
+        }
     }
     if !visited.insert(path.clone()) {
         return Ok(());
@@ -486,7 +641,24 @@ fn record_asset_recursive(
         let source = String::from_utf8(bytes).map_err(|error| {
             BuildError::input(format!("постобработка /{path} должна быть UTF-8: {error}"))
         })?;
-        PostProcessSettings::parse(format!("/{path}"), &source)
+        let settings = PostProcessSettings::parse(format!("/{path}"), &source)
+            .map_err(|error| BuildError::input(error.to_string()))?;
+        // LUT цветокоррекции — зависимость файла постобработки: тот же владелец и архив.
+        if let Some(lut) = settings.color_grading.lut_path() {
+            note_dependency(
+                walk.trace.as_deref_mut(),
+                owner,
+                path,
+                &lut,
+                "LUT цветокоррекции",
+            );
+            record_asset_recursive(usages, sources, &lut, owner, list_archive, visited, walk)?;
+        }
+    }
+
+    if extension_is(path.as_str(), "cube") {
+        let source = read_asset_text(sources, path, "LUT")?;
+        CubeLut::parse(format!("/{path}"), &source)
             .map_err(|error| BuildError::input(error.to_string()))?;
     }
 
@@ -547,12 +719,18 @@ fn record_asset_recursive(
                 .and_then(|request| request.wait())
                 .map_err(|error| resource_error(&format!("UI-ассет /{dependency}"), error))?;
             require_asset_file(sources.assets_dir, &dependency)?;
+            if let Some(trace) = walk.trace.as_deref_mut() {
+                trace.add_dependency(owner, path, &dependency, "картинка или шрифт UI");
+            }
             usages
                 .entry(dependency.clone())
                 .or_default()
                 .add_owner(owner);
             if let Some(archive) = list_archive {
                 add_explicit_archive(usages, &dependency, owner, archive.to_owned());
+                if let Some(trace) = walk.trace.as_deref_mut() {
+                    trace.record_list_archive(&dependency, owner, archive);
+                }
             }
         }
     }
@@ -562,7 +740,22 @@ fn record_asset_recursive(
         let material = MaterialAsset::parse(format!("/{path}"), &source)
             .map_err(|error| BuildError::input(error.to_string()))?;
         for dependency in material.dependencies() {
-            record_asset_recursive(usages, sources, &dependency, owner, list_archive, visited)?;
+            note_dependency(
+                walk.trace.as_deref_mut(),
+                owner,
+                path,
+                &dependency,
+                "shader или текстура материала",
+            );
+            record_asset_recursive(
+                usages,
+                sources,
+                &dependency,
+                owner,
+                list_archive,
+                visited,
+                walk,
+            )?;
         }
     }
 
@@ -572,21 +765,74 @@ fn record_asset_recursive(
             .map_err(|error| BuildError::input(error.to_string()))?;
         for property in shader.properties {
             if let ShaderPropertyDefault::Texture(Some(dependency)) = property.default {
-                record_asset_recursive(usages, sources, &dependency, owner, list_archive, visited)?;
+                note_dependency(
+                    walk.trace.as_deref_mut(),
+                    owner,
+                    path,
+                    &dependency,
+                    "текстура шейдера по умолчанию",
+                );
+                record_asset_recursive(
+                    usages,
+                    sources,
+                    &dependency,
+                    owner,
+                    list_archive,
+                    visited,
+                    walk,
+                )?;
             }
         }
     }
 
     if extension_is(path.as_str(), "fbx") {
-        let dependencies = sources
-            .assets
-            .model_dependencies(&format!("/{path}"))
-            .map_err(|error| asset_error(&format!("модель /{path}"), error))?;
+        let dependencies = if walk.model_preparer.converts_models() {
+            if let Some(dependencies) = walk.model_preparer.dependencies_for(path) {
+                dependencies
+            } else {
+                let asset_path = format!("/{path}");
+                let fbx_bytes = sources
+                    .handle
+                    .read_all(asset_path.clone())
+                    .and_then(|request| request.wait())
+                    .map_err(|error| resource_error(&format!("модель {asset_path}"), error))?;
+                let prepared = walk
+                    .model_preparer
+                    .prepare(sources.assets, path, &fbx_bytes)?;
+                let dependencies = sources
+                    .assets
+                    .model_dependencies_from_bytes(&asset_path, &prepared)
+                    .map_err(|error| asset_error(&format!("модель /{path}"), error))?;
+                walk.model_preparer
+                    .remember_dependencies(path, &dependencies);
+                dependencies
+            }
+        } else {
+            sources
+                .assets
+                .model_dependencies(&format!("/{path}"))
+                .map_err(|error| asset_error(&format!("модель /{path}"), error))?
+        };
         for dependency in dependencies {
             let dependency = VirtualPath::parse(&dependency).map_err(|error| {
                 BuildError::input(format!("модель /{path} вернула неверную текстуру: {error}"))
             })?;
-            record_asset_recursive(usages, sources, &dependency, owner, list_archive, visited)?;
+            note_dependency(
+                walk.trace.as_deref_mut(),
+                owner,
+                path,
+                &dependency,
+                "текстура FBX",
+            );
+            record_asset_recursive(
+                usages,
+                sources,
+                &dependency,
+                owner,
+                list_archive,
+                visited,
+                walk,
+            )?;
         }
     }
     Ok(())
@@ -800,13 +1046,22 @@ fn validate_heavy_scripts_configured(
     Ok(())
 }
 
+/// Назначение архивов и ветка, которая выбрала архив каждого ресурса.
+type Assignments = (
+    BTreeMap<VirtualPath, String>,
+    BTreeMap<VirtualPath, ArchiveReason>,
+);
+
+/// Назначает архивы и возвращает вместе с ними ветку, которая выбрала каждый архив.
 fn assign_archives(
     scenes: &[EnabledScene],
     usages: &BTreeMap<VirtualPath, AssetUsage>,
     base_paths: &BTreeSet<VirtualPath>,
-    icon: Option<&VirtualPath>,
-) -> Result<BTreeMap<VirtualPath, String>, BuildError> {
+    // Причина для файлов `base`, не являющихся сценами: AppIcon и таблицы строк.
+    base_reasons: &BTreeMap<VirtualPath, ArchiveReason>,
+) -> Result<Assignments, BuildError> {
     let mut assignments = BTreeMap::new();
+    let mut reasons = BTreeMap::new();
     for path in usages
         .keys()
         .chain(base_paths.iter())
@@ -814,16 +1069,25 @@ fn assign_archives(
     {
         let usage = usages.get(path);
         if base_paths.contains(path) {
+            let base_reason = base_reasons
+                .get(path)
+                .cloned()
+                .unwrap_or(ArchiveReason::SceneFile);
             if let Some((owner, archive)) = usage.and_then(|usage| {
                 usage
                     .explicit_archives
                     .iter()
                     .find(|(_, archive)| archive != "base")
             }) {
-                let reason = if icon == Some(path) {
-                    "AppIcon всегда должен находиться в base"
-                } else {
-                    "файл включённой сцены всегда должен находиться в base"
+                let reason = match base_reason {
+                    ArchiveReason::AppIcon => "AppIcon всегда должен находиться в base",
+                    ArchiveReason::SaveMigration => {
+                        "мигратор сохранений всегда должен находиться в base"
+                    }
+                    ArchiveReason::StringTable { .. } => {
+                        "таблица строк всегда должна находиться в base"
+                    }
+                    _ => "файл включённой сцены всегда должен находиться в base",
                 };
                 return Err(BuildError::input(format!(
                     "{reason}: /{path} явно назначен в архив {archive:?} ({})",
@@ -831,6 +1095,7 @@ fn assign_archives(
                 )));
             }
             assignments.insert((*path).clone(), "base".to_owned());
+            reasons.insert((*path).clone(), base_reason);
             continue;
         }
 
@@ -857,34 +1122,66 @@ fn assign_archives(
                 )));
             }
             assignments.insert((*path).clone(), first.1.clone());
+            reasons.insert(
+                (*path).clone(),
+                ArchiveReason::Explicit {
+                    owner: first.0.clone(),
+                    archive: first.1.clone(),
+                },
+            );
             continue;
         }
         if let Some(first) = usage.explicit_archives.first() {
-            let archive = if usage
+            let (archive, reason) = if usage
                 .explicit_archives
                 .iter()
                 .all(|(_, archive)| archive == &first.1)
             {
-                first.1.clone()
+                (
+                    first.1.clone(),
+                    ArchiveReason::Explicit {
+                        owner: first.0.clone(),
+                        archive: first.1.clone(),
+                    },
+                )
             } else {
-                "shared".to_owned()
+                (
+                    "shared".to_owned(),
+                    ArchiveReason::ConflictingExplicit {
+                        assignments: usage.explicit_archives.clone(),
+                    },
+                )
             };
             assignments.insert((*path).clone(), archive);
+            reasons.insert((*path).clone(), reason);
             continue;
         }
 
-        let archive = if usage.scenes.len() == 1 {
+        let (archive, reason) = if usage.scenes.len() == 1 {
             let scene_index = *usage.scenes.first().unwrap();
             let archive = format!("scene-{}", scenes[scene_index].stem);
             validate_scene_archive_name(&archive, &scenes[scene_index].path)?;
-            archive
+            let scene = scenes[scene_index].path.clone();
+            (archive, ArchiveReason::SingleScene { scene })
         } else {
-            "shared".to_owned()
+            let reason = if usage.scenes.is_empty() {
+                ArchiveReason::NoScene
+            } else {
+                ArchiveReason::SharedScenes {
+                    scenes: usage
+                        .scenes
+                        .iter()
+                        .map(|index| scenes[*index].path.clone())
+                        .collect(),
+                }
+            };
+            ("shared".to_owned(), reason)
         };
         assignments.insert((*path).clone(), archive);
+        reasons.insert((*path).clone(), reason);
     }
     validate_archive_names(assignments.values())?;
-    Ok(assignments)
+    Ok((assignments, reasons))
 }
 
 /// Метка владельца для сообщений об ошибках: «сцена /…» или «тяжёлый префаб /…».
@@ -956,6 +1253,29 @@ fn is_reserved_windows_name(name: &str) -> bool {
         })
 }
 
+/// Таблицы строк `[localization]`: путь каждого языка проверяется как обычный файл Assets и
+/// разбирается тем же парсером, что и в игре.
+fn string_tables(
+    settings: &ProjectSettings,
+    assets_dir: &Path,
+) -> Result<Vec<(String, VirtualPath)>, BuildError> {
+    let Some(localization) = &settings.localization else {
+        return Ok(Vec::new());
+    };
+    let mut tables = Vec::with_capacity(localization.tables.len());
+    for (language, path) in &localization.tables {
+        let path = VirtualPath::parse(path).map_err(|error| {
+            BuildError::input(format!("таблица строк языка {language:?}: {error}"))
+        })?;
+        let file = require_asset_file(assets_dir, &path)?;
+        let text = read_project_text(&file)?;
+        StringTable::parse(&format!("/{path}"), &text)
+            .map_err(|error| BuildError::input(format!("таблица строк: {error}")))?;
+        tables.push((language.clone(), path));
+    }
+    Ok(tables)
+}
+
 fn read_project_text(path: &Path) -> Result<String, BuildError> {
     let bytes = fs::read(path).map_err(|error| project_file_error(path, error))?;
     String::from_utf8(bytes).map_err(|error| {
@@ -974,10 +1294,19 @@ fn project_file_error(path: &Path, error: std::io::Error) -> BuildError {
     }
 }
 
+/// Ошибка файла ресурса: отсутствующий файл называет виртуальный путь, а не только путь ФС.
+fn asset_file_error(path: &VirtualPath, source: &Path, error: std::io::Error) -> BuildError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        BuildError::input(format!("ресурс /{path} не найден ({})", source.display()))
+    } else {
+        project_file_error(source, error)
+    }
+}
+
 fn require_asset_file(root: &Path, path: &VirtualPath) -> Result<PathBuf, BuildError> {
     let source = root.join(path.as_str());
     let metadata =
-        fs::symlink_metadata(&source).map_err(|error| project_file_error(&source, error))?;
+        fs::symlink_metadata(&source).map_err(|error| asset_file_error(path, &source, error))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(BuildError::input(format!(
             "ресурс /{path} должен быть обычным файлом без symlink"
@@ -986,7 +1315,7 @@ fn require_asset_file(root: &Path, path: &VirtualPath) -> Result<PathBuf, BuildE
     let canonical_root = fs::canonicalize(root).map_err(|error| project_file_error(root, error))?;
     let canonical_root = normalize_project_path(&canonical_root)?;
     let canonical_source =
-        fs::canonicalize(&source).map_err(|error| project_file_error(&source, error))?;
+        fs::canonicalize(&source).map_err(|error| asset_file_error(path, &source, error))?;
     let canonical_source = normalize_project_path(&canonical_source)?;
     if !canonical_source.starts_with(&canonical_root) {
         return Err(BuildError::input(format!(
@@ -1051,8 +1380,8 @@ fn extension_is(path: &str, extension: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssetUsage, EnabledScene, HeavyScriptUse, Owner, ScriptReferenceContext, assign_archives,
-        validate_heavy_scripts_configured,
+        ArchiveReason, AssetUsage, EnabledScene, HeavyScriptUse, Owner, ScriptReferenceContext,
+        assign_archives, validate_heavy_scripts_configured,
     };
     use engine_files::VirtualPath;
     use engine_project::ProjectSettings;
@@ -1123,7 +1452,8 @@ mod tests {
                 explicit_archives: vec![(Owner::Scene(1), "props".to_owned())],
             },
         );
-        let assignments = assign_archives(&scenes(), &usages, &BTreeSet::new(), None).unwrap();
+        let (assignments, _) =
+            assign_archives(&scenes(), &usages, &BTreeSet::new(), &BTreeMap::new()).unwrap();
         assert_eq!(assignments[&path("/models/one.fbx")], "scene-main");
         assert_eq!(assignments[&path("/models/shared.fbx")], "shared");
         assert_eq!(assignments[&path("/models/props.fbx")], "props");
@@ -1142,7 +1472,8 @@ mod tests {
                 ],
             },
         )]);
-        let error = assign_archives(&scenes(), &usages, &BTreeSet::new(), None).unwrap_err();
+        let error =
+            assign_archives(&scenes(), &usages, &BTreeSet::new(), &BTreeMap::new()).unwrap_err();
         assert!(error.to_string().contains("/scenes/main.rvescene"));
         assert!(error.to_string().contains("/scenes/second.rvescene"));
     }
@@ -1165,7 +1496,8 @@ mod tests {
                 },
             ),
         ]);
-        let error = assign_archives(&scenes(), &usages, &BTreeSet::new(), None).unwrap_err();
+        let error =
+            assign_archives(&scenes(), &usages, &BTreeSet::new(), &BTreeMap::new()).unwrap_err();
         assert!(error.to_string().contains("Props"));
         assert!(error.to_string().contains("props"));
     }
@@ -1184,7 +1516,7 @@ mod tests {
             &scenes(),
             &usages,
             &BTreeSet::from([icon.clone()]),
-            Some(&icon),
+            &BTreeMap::from([(icon.clone(), ArchiveReason::AppIcon)]),
         )
         .unwrap_err();
         assert!(error.to_string().contains("AppIcon"));
@@ -1204,7 +1536,8 @@ mod tests {
                 explicit_archives: Vec::new(),
             },
         )]);
-        let error = assign_archives(&[scene], &usages, &BTreeSet::new(), None).unwrap_err();
+        let error =
+            assign_archives(&[scene], &usages, &BTreeSet::new(), &BTreeMap::new()).unwrap_err();
         assert!(error.to_string().contains("scene-bad scene"));
         assert!(error.to_string().contains("имени сцены"));
     }
@@ -1311,6 +1644,33 @@ mod lite_params_tests {
             assert!(error.to_string().contains("\"camera\""), "{error}");
             assert!(error.to_string().contains("/scripts/rotate.lua"), "{error}");
         }
+    }
+
+    #[test]
+    fn save_migration_is_packed_even_though_no_scene_references_it() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-save").unwrap();
+        project(root.path(), "{ speed = 90 }");
+        let settings = root.path().join("project.rveproject");
+        let mut contents = fs::read_to_string(&settings).unwrap();
+        contents.push_str("[save]\nversion = 2\nmigration = \"/scripts/save_migration.lua\"\n");
+        fs::write(&settings, contents).unwrap();
+
+        let error = prepare_project(root.path()).unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(
+            error.to_string().contains("/scripts/save_migration.lua"),
+            "{error}"
+        );
+
+        fs::write(
+            root.path().join("Assets/scripts/save_migration.lua"),
+            "return { migrate = function(_, values) return values end }\n",
+        )
+        .unwrap();
+        let build = prepare_project(root.path()).unwrap();
+        let migration = VirtualPath::parse("/scripts/save_migration.lua").unwrap();
+        assert!(build.files.contains_key(&migration));
+        assert_eq!(build.assignments[&migration], "base");
     }
 
     #[test]

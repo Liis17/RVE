@@ -10,6 +10,7 @@ use crate::materials::MaterialLibrary;
 use crate::play::PlaySession;
 use crate::play_cursor::PlayCursor;
 use crate::play_network::PlayNetworkForm;
+use crate::play_process::PlayProcess;
 use crate::previews::PreviewCache;
 use crate::profile::EditorProfile;
 use crate::project::OpenProject;
@@ -20,6 +21,7 @@ use crate::viewport::camera::{EditorCamera, View};
 use crate::viewport::colliders::ColliderCache;
 use crate::viewport::gizmo::{GizmoDrag, GizmoSpace, GizmoTool, SnapSettings};
 use crate::viewport::model_loader::ModelLoader;
+use crate::viewport::picking::PickCache;
 use engine_animation::AnimationBridge;
 use engine_assets::Model;
 use engine_files::VirtualPath;
@@ -79,18 +81,32 @@ pub enum Action {
     SaveThen(Box<Action>),
     /// Выполнить действие, отбросив несохранённые изменения.
     Discard(Box<Action>),
-    /// Открыть сцену из найденного автосохранения.
-    RestoreAutosave,
-    /// Удалить найденное автосохранение.
+    /// Открыть сцену из найденной копии автосохранения с данным индексом.
+    RestoreAutosave(usize),
+    /// Удалить найденные автосохранения.
     DiscardAutosave,
+    /// Закрыть окно восстановления, оставив копии на диске.
+    KeepAutosave,
 }
 
 /// Найденное при открытии сцены автосохранение.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryPrompt {
-    /// Сцена копии; `None` — несохранённая новая сцена.
+    /// Сцена копий; `None` — несохранённая новая сцена.
     pub scene: Option<VirtualPath>,
+    /// Исправные копии, на которые можно нажать Restore.
+    pub copies: Vec<RecoveryCopy>,
+    /// Ошибки чтения файлов копий.
+    pub errors: Vec<String>,
+}
+
+/// Копия в окне восстановления.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryCopy {
     pub contents: String,
+    pub saved_at: std::time::SystemTime,
+    /// Причина неудачного Restore; окно остаётся открытым.
+    pub restore_error: Option<String>,
 }
 
 /// Подтверждение действия при несохранённых изменениях сцены.
@@ -189,6 +205,8 @@ pub struct EditorState {
     pub mcp_generation: u64,
     /// Незавершённый `capture_view`: ответ отправляется, когда кадр отдал PNG или задача снята.
     pub(crate) mcp_capture: Option<crate::mcp::capture::CaptureJob>,
+    /// Кодировщик PNG для `capture_view`; поток `rve-mcp-png` создаётся при первом задании.
+    pub(crate) png_encoder: crate::mcp::capture::PngEncoder,
     pub project: Option<OpenProject>,
     /// Открытый в подокне «Project Prefabs» список тяжёлых префабов; хранится с несохранёнными правками.
     pub project_prefabs: Option<ProjectPrefabs>,
@@ -208,6 +226,12 @@ pub struct EditorState {
     pub smart_zoom: bool,
     pub gizmo_drag: Option<GizmoDrag>,
     pub play: Option<PlaySession>,
+    /// Play в отдельном процессе `rve-player`: процесс и журнал его сессии.
+    pub play_process: Option<PlayProcess>,
+    /// Следующий Play запускается отдельным процессом; копия настройки `play_in_process`.
+    pub play_in_process: bool,
+    /// Действие, отложенное до выхода Play-процесса: выход или смена проекта.
+    pub play_deferred: Option<Action>,
     /// The editor's gamepad backend, created by the first Play and kept across Play sessions.
     pub gamepads: Option<GilrsBackend>,
     pub scripts_path: Option<PathBuf>,
@@ -225,6 +249,11 @@ pub struct EditorState {
     pub actions: Vec<Action>,
     pub unsaved_prompt: Option<UnsavedPrompt>,
     pub recovery_prompt: Option<RecoveryPrompt>,
+    /// Файл открытой сцены изменён вне редактора при несохранённых правках: текст файла,
+    /// ожидающий решения пользователя.
+    pub external_scene_prompt: Option<String>,
+    /// Проверка файла сцены отложена до конца Play: во время Play документ не меняется.
+    pub scene_file_check_pending: bool,
     pub asset_tree: Vec<AssetEntry>,
     pub current_folder: String,
     /// Ресурс, на который перешёл Inspector.
@@ -275,6 +304,8 @@ pub struct EditorState {
     pub pending_frame: Option<String>,
     /// CPU-модели, загруженные для отрисовки: по ним работают picking и фокус камеры.
     pub models: HashMap<String, Arc<Model>>,
+    /// BVH для picking по ключам `models`; сбрасывается вместе с ними.
+    pub pick_cache: PickCache,
     /// Объект, чьи overrides ждут подтверждения переноса в префаб.
     pub apply_prompt: Option<String>,
     /// Идущая сборка релиза; одновременно — не больше одной.
@@ -312,6 +343,7 @@ impl EditorState {
             ui_editor_rect: None,
             mcp_generation: 0,
             mcp_capture: None,
+            png_encoder: crate::mcp::capture::PngEncoder::new(),
             project: None,
             project_prefabs: None,
             tags_layers: None,
@@ -328,6 +360,9 @@ impl EditorState {
             smart_zoom: false,
             gizmo_drag: None,
             play: None,
+            play_process: None,
+            play_in_process: false,
+            play_deferred: None,
             gamepads: None,
             scripts_path,
             recent_projects: Vec::new(),
@@ -339,6 +374,8 @@ impl EditorState {
             actions: Vec::new(),
             unsaved_prompt: None,
             recovery_prompt: None,
+            external_scene_prompt: None,
+            scene_file_check_pending: false,
             asset_tree: Vec::new(),
             current_folder: String::new(),
             project_selection: None,
@@ -374,6 +411,7 @@ impl EditorState {
             game_camera: None,
             pending_frame: None,
             models: HashMap::new(),
+            pick_cache: PickCache::default(),
             build: None,
             build_output_tail: Vec::new(),
             build_succeeded: None,
@@ -390,8 +428,9 @@ impl EditorState {
         }
     }
 
+    /// Идёт ли Play: встроенный или в отдельном процессе. Пока он идёт, правки запрещены.
     pub fn is_playing(&self) -> bool {
-        self.play.is_some()
+        self.play.is_some() || self.play_process.is_some()
     }
 
     pub fn advance_mcp_generation(&mut self) {
@@ -548,7 +587,7 @@ impl EditorState {
             .unwrap_or_default();
         if let Some(world) = self.world_mut() {
             for handle in handles {
-                let _ = world.set_post_process(handle, settings);
+                let _ = world.set_post_process(handle, settings.clone());
             }
         }
         self.log.info(format!("Сохранена постобработка {path}"));
@@ -624,6 +663,75 @@ impl EditorState {
         self.game_camera = None;
         self.pending_frame = None;
         self.inspected_asset = None;
+        self.external_scene_prompt = None;
+        self.scene_file_check_pending = false;
+    }
+
+    /// Сверяет открытую сцену с её файлом после события watcher. Сцену без несохранённых правок
+    /// перечитывает сразу, при правках спрашивает пользователя. Своё сохранение и повтор того же
+    /// содержимого не считаются внешним изменением; отсутствующий файл не трогает сцену.
+    pub fn check_scene_file(&mut self) {
+        if self.is_playing() {
+            self.scene_file_check_pending = true;
+            return;
+        }
+        self.scene_file_check_pending = false;
+        let (Some(project), Some(scene)) = (self.project.as_ref(), self.scene.as_mut()) else {
+            return;
+        };
+        let Some(path) = scene.path().cloned() else {
+            return;
+        };
+        let Ok(text) = project
+            .assets_dir
+            .resolve(path.as_str())
+            .and_then(std::fs::read_to_string)
+        else {
+            return;
+        };
+        if !scene.differs_from_disk(&text) {
+            return;
+        }
+        if scene.is_dirty() {
+            self.external_scene_prompt = Some(text);
+            return;
+        }
+        match scene.reload_from_disk(&text) {
+            Ok(()) => self.log.info(format!(
+                "/{}: перечитана после изменения на диске",
+                path.as_str()
+            )),
+            Err(error) => {
+                // Повреждённый файл не заменяет сцену; повтор того же текста не сообщается снова.
+                scene.acknowledge_disk_text(&text);
+                self.log.error(format!(
+                    "/{}: изменение на диске не применено: {error}",
+                    path.as_str()
+                ));
+            }
+        }
+        self.advance_mcp_generation();
+    }
+
+    /// Решение по [`Self::external_scene_prompt`]: перечитать файл, отбросив правки, или оставить
+    /// правки, и тогда следующее сохранение перезапишет файл.
+    pub fn resolve_external_scene(&mut self, reload: bool) {
+        let Some(text) = self.external_scene_prompt.take() else {
+            return;
+        };
+        let Some(scene) = self.scene.as_mut() else {
+            return;
+        };
+        if !reload {
+            scene.acknowledge_disk_text(&text);
+            return;
+        }
+        if let Err(error) = scene.reload_from_disk(&text) {
+            scene.acknowledge_disk_text(&text);
+            self.log
+                .error(format!("Сцена не перечитана, правки сохранены: {error}"));
+        }
+        self.advance_mcp_generation();
     }
 
     /// Список тяжёлых префабов относится к проекту, который открыт сейчас: при открытии другого
@@ -1264,5 +1372,114 @@ settings = "/cameras/problem.camerasettings"
         assert!(state.project_prefabs.is_none());
         assert!(!state.has_unsaved_changes());
         assert!(ProjectPrefabs::open(&temp.0).entries().is_empty());
+    }
+
+    const DISK_SCENE: &str = "[[objects]]\nid = \"cam\"\n[objects.camera]\n";
+
+    fn scene_ids(state: &EditorState) -> Vec<String> {
+        state
+            .scene
+            .as_ref()
+            .unwrap()
+            .document()
+            .objects
+            .iter()
+            .map(|object| object.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn external_scene_changes_reload_a_clean_scene_and_ask_before_dropping_edits() {
+        let temp = TempProject::new(None);
+        let file = temp.0.join("Assets/s.rvescene");
+        fs::write(&file, DISK_SCENE).unwrap();
+        let mut state = EditorState::new(None);
+        state.project = Some(OpenProject::open(&temp.0).unwrap());
+        let path = VirtualPath::parse("s.rvescene").unwrap();
+        state.scene = Some(EditorScene::parse(path.clone(), DISK_SCENE, no_prefabs()).unwrap());
+
+        // Событие без изменения содержимого и собственное сохранение не трогают сцену.
+        state.check_scene_file();
+        state
+            .scene
+            .as_mut()
+            .unwrap()
+            .save(&file, path.clone())
+            .unwrap();
+        state.check_scene_file();
+        assert!(state.external_scene_prompt.is_none());
+        assert!(!state.scene.as_ref().unwrap().can_undo());
+
+        // Сцена без правок перечитывается молча, выделение сохраняется.
+        state.scene.as_mut().unwrap().select(Some("cam"));
+        let outside = format!("{DISK_SCENE}\n[[objects]]\nid = \"box\"\n");
+        fs::write(&file, &outside).unwrap();
+        state.check_scene_file();
+        assert_eq!(scene_ids(&state), ["cam", "box"]);
+        assert!(!state.scene.as_ref().unwrap().is_dirty());
+        assert_eq!(state.scene.as_ref().unwrap().selection(), Some("cam"));
+        assert!(state.external_scene_prompt.is_none());
+
+        // С несохранёнными правками — вопрос; Keep оставляет правки и не спрашивает повторно.
+        state
+            .scene
+            .as_mut()
+            .unwrap()
+            .create_object(&NewObject::Empty, None)
+            .unwrap();
+        let edited = scene_ids(&state);
+        let second = format!("{outside}\n[[objects]]\nid = \"wall\"\n");
+        fs::write(&file, &second).unwrap();
+        state.check_scene_file();
+        assert_eq!(
+            state.external_scene_prompt.as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(scene_ids(&state), edited);
+        state.resolve_external_scene(false);
+        assert!(state.external_scene_prompt.is_none());
+        assert!(state.scene.as_ref().unwrap().is_dirty());
+        state.check_scene_file();
+        assert!(state.external_scene_prompt.is_none());
+
+        // Reload заменяет документ файлом, а Undo возвращает правки.
+        let third = format!("{outside}\n[[objects]]\nid = \"door\"\n");
+        fs::write(&file, &third).unwrap();
+        state.check_scene_file();
+        state.resolve_external_scene(true);
+        assert_eq!(scene_ids(&state), ["cam", "box", "door"]);
+        assert!(!state.scene.as_ref().unwrap().is_dirty());
+        assert!(state.scene.as_mut().unwrap().undo());
+        assert_eq!(scene_ids(&state), edited);
+    }
+
+    #[test]
+    fn broken_external_scene_keeps_the_document_and_reports_once() {
+        let temp = TempProject::new(None);
+        let file = temp.0.join("Assets/s.rvescene");
+        fs::write(&file, DISK_SCENE).unwrap();
+        let mut state = EditorState::new(None);
+        state.project = Some(OpenProject::open(&temp.0).unwrap());
+        let path = VirtualPath::parse("s.rvescene").unwrap();
+        state.scene = Some(EditorScene::parse(path, DISK_SCENE, no_prefabs()).unwrap());
+        let errors = |state: &EditorState| {
+            state
+                .log
+                .entries()
+                .filter(|entry| entry.level == crate::console::LogLevel::Error)
+                .count()
+        };
+
+        fs::write(&file, "objects = [").unwrap();
+        state.check_scene_file();
+        state.check_scene_file();
+        assert_eq!(scene_ids(&state), ["cam"]);
+        assert_eq!(errors(&state), 1);
+
+        // Удалённый файл не меняет открытую сцену.
+        fs::remove_file(&file).unwrap();
+        state.check_scene_file();
+        assert_eq!(scene_ids(&state), ["cam"]);
+        assert_eq!(errors(&state), 1);
     }
 }

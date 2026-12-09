@@ -7,10 +7,12 @@ use crate::layout::Tab;
 use crate::mcp::{McpHost, capture};
 use crate::play::{PlayPrefabs, PlayScene, PlaySession, editor_gamepads, gamepad_tuning};
 use crate::play_cursor;
+use crate::play_process::{self, PlayEvent, PlayProcess, PlayerLaunch, Waker};
 use crate::project::OpenProject;
+use crate::project_prefabs::{ProjectPrefabs, play_catalog};
 use crate::scene_edit::EditorScene;
 use crate::settings::{SettingsStore, UserSettings};
-use crate::state::{Action, EditorState, RecoveryPrompt, UnsavedPrompt, ViewCommand};
+use crate::state::{Action, EditorState, RecoveryCopy, RecoveryPrompt, UnsavedPrompt, ViewCommand};
 use crate::ui;
 use crate::ui::game_view;
 use crate::ui::preferences::Preferences;
@@ -22,7 +24,7 @@ use engine_console::{
     CommandCatalog, ConsoleBuffer, ConsoleLevel, ConsoleLine, install_logger, parse_command_line,
 };
 use engine_files::VirtualPath;
-use engine_project::{BootstrapReflexMode, PREFAB_CATALOG_FILE_NAME, PrefabCatalogFile};
+use engine_project::BootstrapReflexMode;
 use engine_render::{
     DebugView, DirectionalLight, Frame, FrameCamera, FrameStatus, LatencyHandle, LatencyMarker,
     LowLatencyMode, RenderError, Renderer, RendererConfig, UiImage, UiPrimitive, ViewSettings,
@@ -58,6 +60,24 @@ fn player_save_path(project_root: &Path) -> PathBuf {
         .join("save.toml")
 }
 
+/// Схема сохранений Play из `[save]` проекта; Lua-мигратор читается как ресурс проекта.
+fn play_save_schema(
+    settings: &engine_project::SaveSettings,
+    read_text: impl Fn(&str) -> Result<String, String>,
+) -> Result<engine_script::SaveSchema, String> {
+    let lua_migration = match settings.migration_path() {
+        Some(path) => Some(engine_script::LuaSaveMigration {
+            source: read_text(&format!("/{path}"))?,
+            path: path.as_str().to_owned(),
+        }),
+        None => None,
+    };
+    Ok(engine_script::SaveSchema {
+        version: settings.version,
+        lua_migration,
+    })
+}
+
 fn load_project_starting_scene(project: &OpenProject) -> Result<EditorScene, String> {
     let starting_scene = project
         .settings
@@ -84,12 +104,13 @@ fn enabled_scene_paths(project: &OpenProject) -> Vec<String> {
 /// цель записи: сцена собирается отдельно и попадает только в сессию Play.
 fn prepare_play_scene(
     project: &OpenProject,
+    edited_prefabs: Option<&ProjectPrefabs>,
     path: &str,
 ) -> Result<(PlayScene, Vec<String>), String> {
     let text = project.read_text(path)?;
     let virtual_path = VirtualPath::parse(path).map_err(|error| error.to_string())?;
     let scene = EditorScene::parse(virtual_path, &text, project.prefab_loader())?;
-    let heavy = PrefabCatalogFile::load(project.root.join(PREFAB_CATALOG_FILE_NAME))?;
+    let heavy = play_catalog(&project.root, edited_prefabs)?;
     let (prefabs, warnings) = PlayPrefabs::load(
         scene.view(),
         &mut |label| project.read_text(label),
@@ -172,12 +193,13 @@ fn apply_play_scene_request(state: &mut EditorState) {
         return;
     };
     let result = match state.project.as_ref() {
-        Some(project) => prepare_play_scene(project, &path).and_then(|(scene, warnings)| {
-            for warning in warnings {
-                state.log.push(LogLevel::Warn, warning);
-            }
-            play.replace_scene(scene)
-        }),
+        Some(project) => prepare_play_scene(project, state.project_prefabs.as_ref(), &path)
+            .and_then(|(scene, warnings)| {
+                for warning in warnings {
+                    state.log.push(LogLevel::Warn, warning);
+                }
+                play.replace_scene(scene)
+            }),
         None => Err("проект не открыт".to_owned()),
     };
     if let Err(error) = result {
@@ -219,6 +241,8 @@ pub struct EditorApp {
     /// Ревизия сцены в последней копии автосохранения и время записи.
     autosaved_revision: Option<u64>,
     last_autosave: Instant,
+    /// Предупреждения последней записи копии; одинаковые не выводятся в Console повторно.
+    autosave_warnings: Vec<String>,
     exit: bool,
     pub exit_code: u8,
     window_title: String,
@@ -266,6 +290,7 @@ impl EditorApp {
             continuous_redraw: false,
             autosaved_revision: None,
             last_autosave: Instant::now(),
+            autosave_warnings: Vec::new(),
             exit: false,
             exit_code: 0,
             window_title: String::new(),
@@ -302,6 +327,7 @@ impl EditorApp {
         }
         let dock = user.layout_or_default();
         state.scroll_navigation = user.scroll_navigation;
+        state.play_in_process = user.play_in_process;
         state.recent_projects = user.recent_projects.clone();
         let preferences = Preferences::default();
         Self {
@@ -330,6 +356,7 @@ impl EditorApp {
             continuous_redraw: false,
             autosaved_revision: None,
             last_autosave: Instant::now(),
+            autosave_warnings: Vec::new(),
             exit: false,
             exit_code: 0,
             window_title: String::new(),
@@ -564,7 +591,9 @@ impl EditorApp {
             }
         }
         self.start_play();
-        if self.state.is_playing() {
+        if self.state.play_process.is_some() {
+            Ok("starting".to_owned())
+        } else if self.state.is_playing() {
             Ok("running".to_owned())
         } else if self.state.pending_play {
             Ok("building_scripts".to_owned())
@@ -573,8 +602,15 @@ impl EditorApp {
         }
     }
 
-    pub(crate) fn mcp_stop_play(&mut self) {
+    /// Статус для MCP: `stopping`, пока отдельный процесс ещё не вышел, иначе `stopped`.
+    pub(crate) fn mcp_stop_play(&mut self) -> &'static str {
+        let separate_process = self.state.play_process.is_some();
         self.stop_play();
+        if separate_process {
+            "stopping"
+        } else {
+            "stopped"
+        }
     }
 
     pub(crate) fn mcp_console_command(&mut self, command: &str) {
@@ -670,6 +706,7 @@ impl EditorApp {
         self.state.previews.clear();
         self.state.clear_lite_schemas();
         self.state.models.clear();
+        self.state.pick_cache.clear();
         self.state.screen_shader_errors.clear();
         self.state.materials = crate::materials::MaterialLibrary::default();
         self.state.inspected_asset = None;
@@ -754,9 +791,15 @@ impl EditorApp {
         }
     }
 
-    /// Превью или модели ещё готовятся в фоне: окно должно проснуться, чтобы показать их.
+    /// Превью, модели или изображения сцены ещё готовятся в фоне: окно должно проснуться,
+    /// чтобы показать их.
     fn background_pending(&self) -> bool {
-        self.state.previews.has_pending() || self.state.model_loader.has_pending()
+        self.state.previews.has_pending()
+            || self.state.model_loader.has_pending()
+            || self
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| gpu.scene.images_pending())
     }
 
     /// Записывает недавние проекты и раскладку панелей; ошибка только пишется в Console.
@@ -767,6 +810,7 @@ impl EditorApp {
         self.user_settings.recent_projects = self.state.recent_projects.clone();
         self.user_settings.layout = Some(self.dock.clone());
         self.user_settings.scroll_navigation = self.state.scroll_navigation;
+        self.user_settings.play_in_process = self.state.play_in_process;
         let runtime_enabled = self.user_settings.mcp.enabled;
         if self.mcp_cli_enabled {
             self.user_settings.mcp.enabled = self.stored_mcp_enabled;
@@ -784,8 +828,9 @@ impl EditorApp {
         let Some(mut settings) = self.preferences.take_pending() else {
             return;
         };
+        settings.hash_known_token();
         if settings.enabled
-            && settings.token.is_empty()
+            && settings.token_hash.is_empty()
             && let Err(error) = settings.regenerate_token()
         {
             self.state
@@ -800,6 +845,15 @@ impl EditorApp {
     }
 
     fn apply_asset_changes(&mut self, changes: AssetChanges) {
+        let scene_file_changed = self
+            .state
+            .scene
+            .as_ref()
+            .and_then(EditorScene::path)
+            .is_some_and(|path| changes.rescan || changes.contains_path_or_parent(path));
+        if scene_file_changed {
+            self.state.check_scene_file();
+        }
         if let (Some(editor), Some(project)) = (&mut self.state.ui_document, &self.state.project) {
             editor.refresh_external(project, &changes);
         }
@@ -904,19 +958,36 @@ impl EditorApp {
         ))
     }
 
-    /// Предлагает восстановить автосохранение открытой сцены, если оно осталось.
+    /// Предлагает восстановить автосохранение открытой сцены, если оно осталось или не читается.
     fn offer_recovery(&mut self) {
         let scene = self
             .state
             .scene
             .as_ref()
             .and_then(|scene| scene.path().cloned());
-        if let Some(contents) = self
-            .autosave_store()
-            .and_then(|store| store.read(scene.as_ref()))
-        {
-            self.state.recovery_prompt = Some(RecoveryPrompt { scene, contents });
+        let Some(store) = self.autosave_store() else {
+            return;
+        };
+        let found = store.read(scene.as_ref());
+        for error in &found.errors {
+            self.state.log.error(error.clone());
         }
+        if found.copies.is_empty() && found.errors.is_empty() {
+            return;
+        }
+        self.state.recovery_prompt = Some(RecoveryPrompt {
+            scene,
+            copies: found
+                .copies
+                .into_iter()
+                .map(|copy| RecoveryCopy {
+                    contents: copy.contents,
+                    saved_at: copy.saved_at,
+                    restore_error: None,
+                })
+                .collect(),
+            errors: found.errors,
+        });
     }
 
     fn remove_autosave(&mut self, scene: Option<&VirtualPath>) {
@@ -924,6 +995,29 @@ impl EditorApp {
             && let Err(error) = store.remove(scene)
         {
             self.state.log.push(LogLevel::Warn, error);
+        }
+    }
+
+    /// Удаляет копии сцены из окна восстановления. При неудаче окно остаётся открытым, а путь и
+    /// причина попадают в список ошибок окна и в Console.
+    fn discard_autosave(&mut self) {
+        let Some(prompt) = &self.state.recovery_prompt else {
+            return;
+        };
+        let scene = prompt.scene.clone();
+        let removed = self
+            .autosave_store()
+            .map_or(Ok(()), |store| store.remove(scene.as_ref()));
+        match removed {
+            Ok(()) => self.state.recovery_prompt = None,
+            Err(error) => {
+                self.state.log.push(LogLevel::Error, error.clone());
+                if let Some(prompt) = &mut self.state.recovery_prompt
+                    && !prompt.errors.contains(&error)
+                {
+                    prompt.errors.push(error);
+                }
+            }
         }
     }
 
@@ -962,15 +1056,30 @@ impl EditorApp {
             return;
         };
         let revision = scene.revision();
-        // Пока решение о копии прошлого сеанса не принято, её нельзя перезаписать.
         if self.state.is_playing()
-            || self.state.recovery_prompt.is_some()
             || !autosave_due(
                 scene.is_dirty(),
                 revision,
                 self.autosaved_revision,
                 self.last_autosave.elapsed(),
             )
+        {
+            return;
+        }
+        self.write_autosave();
+    }
+
+    /// Сразу записывает копию изменённой сцены, если последняя копия устарела. Вызывается и перед
+    /// Play: зависший Rust-скрипт останавливает главный поток, и правки иначе потерялись бы.
+    fn write_autosave(&mut self) {
+        let Some(scene) = &self.state.scene else {
+            return;
+        };
+        let revision = scene.revision();
+        // Пока решение о копии прошлого сеанса не принято, её нельзя перезаписать.
+        if self.state.recovery_prompt.is_some()
+            || !scene.is_dirty()
+            || self.autosaved_revision == Some(revision)
         {
             return;
         }
@@ -985,7 +1094,17 @@ impl EditorApp {
             .map_err(|error| error.to_string())
             .and_then(|text| store.write(scene.path(), &text));
         match result {
-            Ok(()) => self.autosaved_revision = Some(revision),
+            Ok(warnings) => {
+                self.autosaved_revision = Some(revision);
+                if warnings != self.autosave_warnings {
+                    for warning in &warnings {
+                        self.state
+                            .log
+                            .push(LogLevel::Warn, format!("автосохранение: {warning}"));
+                    }
+                    self.autosave_warnings = warnings;
+                }
+            }
             Err(error) => self
                 .state
                 .log
@@ -1003,26 +1122,39 @@ impl EditorApp {
         waiting.then(|| self.last_autosave + AUTOSAVE_INTERVAL)
     }
 
-    fn restore_autosave(&mut self) {
-        let Some(prompt) = self.state.recovery_prompt.take() else {
+    /// Открывает копию с индексом `index`. При ошибке окно остаётся открытым, чтобы выбрать другую копию.
+    fn restore_autosave(&mut self, index: usize) {
+        let Some(prompt) = &self.state.recovery_prompt else {
             return;
         };
+        let Some(copy) = prompt.copies.get(index) else {
+            return;
+        };
+        let scene = prompt.scene.clone();
+        let contents = copy.contents.clone();
         let loader = self.state.project.as_ref().map(OpenProject::prefab_loader);
         let recovered = match loader {
-            Some(loader) => {
-                EditorScene::recover_with_loader(prompt.scene, &prompt.contents, loader)
-            }
-            None => EditorScene::recover(prompt.scene, &prompt.contents),
+            Some(loader) => EditorScene::recover_with_loader(scene, &contents, loader),
+            None => EditorScene::recover(scene, &contents),
         };
         match recovered {
             Ok(scene) => {
                 self.set_scene(scene);
                 self.state.log.info("Восстановлено автосохранение");
             }
-            Err(error) => self
-                .state
-                .log
-                .error(format!("автосохранение не восстановлено: {error}")),
+            Err(error) => {
+                self.state
+                    .log
+                    .error(format!("автосохранение не восстановлено: {error}"));
+                if let Some(copy) = self
+                    .state
+                    .recovery_prompt
+                    .as_mut()
+                    .and_then(|prompt| prompt.copies.get_mut(index))
+                {
+                    copy.restore_error = Some(error);
+                }
+            }
         }
     }
 
@@ -1318,7 +1450,7 @@ impl EditorApp {
     }
 
     fn reload_generated_library(&mut self, source: &Path) -> Result<(), String> {
-        if self.state.play.is_some() {
+        if self.state.is_playing() {
             return Err("scripts cannot be reloaded during Play".to_owned());
         }
         let project = self
@@ -1485,6 +1617,9 @@ impl EditorApp {
     }
 
     fn start_play(&mut self) {
+        if self.state.is_playing() {
+            return;
+        }
         let Some(scene) = &self.state.scene else {
             return;
         };
@@ -1504,6 +1639,14 @@ impl EditorApp {
     }
 
     fn start_play_now(&mut self) {
+        if self.state.project.is_none() {
+            return;
+        }
+        self.write_autosave();
+        if self.state.play_in_process {
+            self.start_player_process();
+            return;
+        }
         let Some(project) = &self.state.project else {
             return;
         };
@@ -1516,7 +1659,7 @@ impl EditorApp {
                 return;
             }
         };
-        let heavy = match PrefabCatalogFile::load(project.root.join(PREFAB_CATALOG_FILE_NAME)) {
+        let heavy = match play_catalog(&project.root, self.state.project_prefabs.as_ref()) {
             Ok(heavy) => heavy,
             Err(error) => {
                 self.state.log.error(error);
@@ -1579,6 +1722,8 @@ impl EditorApp {
             project.apply_camera_settings(&mut world)?;
             project.apply_physics_materials(&mut world)?;
             prefabs.prepare_ui(&world, &project.assets)?;
+            prefabs
+                .prepare_localization(project.settings.localization.as_ref(), &project.assets)?;
             ui_images = Some(prefabs.ui_images().clone());
             let model_geometry =
                 PlaySession::load_model_geometry(&world, &prefabs, &project.assets)?;
@@ -1599,7 +1744,9 @@ impl EditorApp {
                 },
                 animation,
             )?;
-            if let Err(error) = session.load_save_file(&player_save_path) {
+            let loaded = play_save_schema(&project.settings.save, |path| project.read_text(path))
+                .and_then(|schema| session.load_save_file(&player_save_path, &schema));
+            if let Err(error) = loaded {
                 save_warning = Some(error);
             }
             if let Some(plan) = network {
@@ -1636,6 +1783,123 @@ impl EditorApp {
         }
     }
 
+    /// Play в отдельном процессе: `rve-player --editor-ipc` читает проект с диска. Библиотека скриптов
+    /// передаётся путём к копии, несохранённый список тяжёлых префабов — временным файлом. Редактор
+    /// библиотеку на этом пути не загружает: её грузит только Inspector.
+    fn start_player_process(&mut self) {
+        let Some(project) = &self.state.project else {
+            return;
+        };
+        let root = project.root.clone();
+        let network = match self
+            .state
+            .play_network
+            .process_arguments(&project.settings.network)
+        {
+            Ok(network) => network,
+            Err(error) => {
+                self.state.log.error(error);
+                return;
+            }
+        };
+        let (network_args, network_summary, password) = match network {
+            Some(network) => (network.args, Some(network.summary), network.password),
+            None => (Vec::new(), None, None),
+        };
+        let program = match std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_owned))
+            .ok_or_else(|| "не удалось определить каталог редактора".to_owned())
+            .and_then(|dir| play_process::player_program(&dir))
+        {
+            Ok(program) => program,
+            Err(error) => {
+                self.state.log.error(error);
+                return;
+            }
+        };
+        let scripts = self.state.scripts_path.clone().or_else(|| {
+            self.state
+                .script_generation
+                .as_ref()
+                .map(|generation| generation.path.clone())
+        });
+        // Снимок нужен только для несохранённого списка: сохранённый player читает с диска.
+        let snapshot = self
+            .state
+            .project_prefabs
+            .as_ref()
+            .filter(|list| list.is_dirty() && list.root() == root);
+        let waker: Waker = match self.proxy.clone() {
+            Some(proxy) => Arc::new(move || proxy.wake()),
+            None => Arc::new(|| {}),
+        };
+        match spawn_play_process(
+            &root,
+            scripts.as_deref(),
+            snapshot,
+            program,
+            &network_args,
+            password,
+            waker,
+        ) {
+            Ok(process) => {
+                self.state.play_process = Some(process);
+                self.state.play_cursor.reset();
+                self.state.log.info("Play в отдельном процессе");
+                if let Some(summary) = network_summary {
+                    self.state.log.info(summary);
+                }
+            }
+            Err(error) => self.state.log.error(error),
+        }
+    }
+
+    /// Переносит события Play-процесса в Console. Возвращает `true`, если процесс завершился.
+    fn take_play_events(&mut self, events: Vec<PlayEvent>) -> bool {
+        let mut finished = false;
+        for event in events {
+            match event {
+                PlayEvent::Log { level, text } => self.state.log.push(level, text),
+                PlayEvent::Finished { level, message } => {
+                    self.state.log.push(level, message);
+                    finished = true;
+                }
+            }
+        }
+        finished
+    }
+
+    /// Опрос из кадра: при завершении процесса редактор возвращается в edit mode, а действие,
+    /// отложенное выходом или сменой проекта, выполняется. `true`, если было событие.
+    fn poll_play_process(&mut self, now: Instant) -> bool {
+        let Some(process) = self.state.play_process.as_mut() else {
+            return false;
+        };
+        let events = process.poll(now);
+        if events.is_empty() {
+            return false;
+        }
+        if self.take_play_events(events) {
+            self.state.play_process = None;
+            if let Some(action) = self.state.play_deferred.take() {
+                self.state.action(action);
+                self.run_actions();
+            }
+        }
+        true
+    }
+
+    /// Выход или смена проекта во время Play-процесса: процесс останавливается, действие выполнится
+    /// после его выхода, поэтому окно редактора не закрывается раньше времени. Отложенный выход не
+    /// перезаписывается: запрос на закрытие важнее смены проекта.
+    fn defer_until_play_process_exits(&mut self, action: Action) {
+        self.stop_play();
+        if self.state.play_deferred != Some(Action::Exit) {
+            self.state.play_deferred = Some(action);
+        }
+    }
+
     /// Loads the explicit `--scripts` library used for Inspector schemas and Play.
     fn load_manual_library(&mut self) -> bool {
         if self.state.library.is_some() {
@@ -1658,6 +1922,11 @@ impl EditorApp {
     }
 
     fn stop_play(&mut self) {
+        if let Some(process) = self.state.play_process.as_mut() {
+            let events = process.request_stop(Instant::now());
+            self.take_play_events(events);
+            return;
+        }
         Self::stop_play_session(&mut self.state, self.gpu.as_mut());
     }
 
@@ -1764,12 +2033,9 @@ impl EditorApp {
                     self.remove_autosave(scene.as_ref());
                     self.run_confirmed(*then);
                 }
-                Action::RestoreAutosave => self.restore_autosave(),
-                Action::DiscardAutosave => {
-                    if let Some(prompt) = self.state.recovery_prompt.take() {
-                        self.remove_autosave(prompt.scene.as_ref());
-                    }
-                }
+                Action::RestoreAutosave(index) => self.restore_autosave(index),
+                Action::DiscardAutosave => self.discard_autosave(),
+                Action::KeepAutosave => self.state.recovery_prompt = None,
                 Action::SaveThen(then) => {
                     if self.save(false) {
                         match self.state.save_project_prefabs() {
@@ -1791,6 +2057,13 @@ impl EditorApp {
                     } else {
                         self.run_confirmed(Action::CreatePrefab(id));
                     }
+                }
+                // Выход и смена проекта во время Play-процесса ждут его завершения. Смена сцены
+                // отклоняется, как во встроенном Play: сцена не меняется под запущенной игрой.
+                action @ (Action::OpenProject | Action::OpenProjectAt(_) | Action::Exit)
+                    if self.state.play_process.is_some() =>
+                {
+                    self.defer_until_play_process_exits(action);
                 }
                 action @ (Action::NewScene
                 | Action::OpenScene(_)
@@ -2098,6 +2371,7 @@ pub(crate) fn console_modal_open(state: &EditorState) -> bool {
         || state.project_dialog.is_some()
         || state.new_project_dialog.is_some()
         || state.recovery_prompt.is_some()
+        || state.external_scene_prompt.is_some()
         || state.apply_prompt.is_some()
 }
 
@@ -2168,7 +2442,12 @@ fn submit_console_command(state: &mut EditorState, text: &str) {
     }
 
     let Some(play) = &mut state.play else {
-        state.log.error("доступно только в Play");
+        let message = if state.play_process.is_some() {
+            "консоль недоступна для Play в отдельном процессе"
+        } else {
+            "доступно только в Play"
+        };
+        state.log.error(message);
         return;
     };
     let result = play.execute_command(&command);
@@ -2176,6 +2455,57 @@ fn submit_console_command(state: &mut EditorState, text: &str) {
     if let Err(error) = result {
         state.log.error(error.to_string());
     }
+}
+
+/// Запуск `rve-player --editor-ipc`. `snapshot` — несохранённый список префабов: он пишется во
+/// временный файл `--prefab-catalog`, который удаляется после выхода процесса или при сбое запуска.
+/// Библиотека скриптов сюда только передаётся путём; редактор её не загружает.
+fn spawn_play_process(
+    root: &Path,
+    scripts: Option<&Path>,
+    snapshot: Option<&ProjectPrefabs>,
+    program: PathBuf,
+    network_args: &[String],
+    password: Option<String>,
+    waker: Waker,
+) -> Result<PlayProcess, String> {
+    let mut temp_files = Vec::new();
+    if snapshot.is_some() {
+        temp_files.push(write_play_catalog(root, snapshot)?);
+    }
+    let launch = PlayerLaunch {
+        program,
+        args: play_process::player_args(
+            root,
+            &player_save_path(root),
+            scripts,
+            temp_files.first().map(PathBuf::as_path),
+            network_args,
+        ),
+        password,
+        temp_files: temp_files.clone(),
+        env: Vec::new(),
+    };
+    PlayProcess::spawn(launch, Instant::now(), waker).map_err(|error| {
+        for path in &temp_files {
+            let _ = std::fs::remove_file(path);
+        }
+        format!("не удалось запустить rve-player: {error}")
+    })
+}
+
+/// Снимок несохранённого списка тяжёлых префабов для `--prefab-catalog`. Файл живёт в каталоге
+/// `.rve/editor/play` и удаляется, когда процесс Play завершился.
+fn write_play_catalog(root: &Path, edited: Option<&ProjectPrefabs>) -> Result<PathBuf, String> {
+    let text = play_catalog(root, edited)?.to_toml()?;
+    let dir = root.join(".rve/editor/play");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let path = dir.join(format!("prefabs-{}-{nanos}.rveprefabs", std::process::id()));
+    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(path)
 }
 
 fn editor_log_buffer() -> Arc<Mutex<ConsoleBuffer>> {
@@ -2260,7 +2590,7 @@ fn render_scene_frame(
     let offscreen_capture = state
         .mcp_capture
         .as_ref()
-        .is_some_and(|job| job.plan.is_offscreen());
+        .is_some_and(capture::CaptureJob::wants_offscreen_frame);
     if !capture::needs_scene_frame(scene_size.is_some(), game_size.is_some(), offscreen_capture)
         && preview_size.is_none()
     {
@@ -2269,7 +2599,7 @@ fn render_scene_frame(
     let capture_frame = state
         .mcp_capture
         .as_ref()
-        .and_then(|job| capture::offscreen_frame(&job.plan));
+        .and_then(capture::CaptureJob::offscreen_frame);
     let preview_asset = state
         .inspected_asset
         .clone()
@@ -2333,7 +2663,7 @@ fn render_scene_frame(
         let game_post = parts
             .world
             .post_process(game_camera_handle)
-            .copied()
+            .cloned()
             .unwrap_or_default();
         let has_light = parts
             .world
@@ -2390,6 +2720,9 @@ fn render_scene_frame(
             &capture_screen_shaders,
             &mut state.screen_shader_errors,
         );
+        // LUT игровой и активной камеры; Scene-вид в Play показывает активную камеру.
+        scene.sync_color_lut(renderer, project, &game_post, &mut state.log);
+        scene.sync_color_lut(renderer, project, &scene_frame.post_process, &mut state.log);
     }
     if let Some((center, radius)) = frame_target
         && state.camera.needs_framing(center, radius)
@@ -2407,7 +2740,7 @@ fn render_scene_frame(
         CameraSettings::default()
     };
     let scene_post = if playing {
-        scene_frame.post_process
+        scene_frame.post_process.clone()
     } else {
         engine_scene::PostProcessSettings::default()
     };
@@ -2433,17 +2766,20 @@ fn render_scene_frame(
             capture::CameraChoice::Editor => Some(capture::CaptureCamera {
                 camera: scene_camera,
                 settings: scene_settings,
-                post: scene_post,
+                post: scene_post.clone(),
                 scene_like: true,
             }),
             capture::CameraChoice::Game => Some(capture::CaptureCamera {
                 camera: game_camera,
                 settings: game_settings,
-                post: game_post,
+                post: game_post.clone(),
                 scene_like: false,
             }),
             capture::CameraChoice::Object(id) => capture::object_camera(&*parts.world, id),
         });
+    if let Some(camera) = &capture_camera {
+        scene.sync_color_lut(renderer, parts.project, &camera.post, parts.log);
+    }
     let (local_lights, local_light_shadows) = render_local_lights(&scene_frame.local_lights);
     scene.begin_motion_frame(game_camera_handle, playing);
     scene.build_draws(
@@ -2456,11 +2792,11 @@ fn render_scene_frame(
         &scene_frame,
         &particle_commands,
         particle_dt,
-        scene_camera.position,
-        game_camera.position,
+        scene_camera,
+        game_camera,
         grid_camera_distance,
         parts.animation,
-        capture_camera.as_ref().map(|camera| camera.camera.position),
+        capture_camera.as_ref().map(|camera| camera.camera),
     )?;
     scene.sync_environment(renderer, scene_frame.environment.as_ref(), parts.log)?;
     let scene_shadow_cascades = scene_size.map_or_else(Vec::new, |[width, height]| {
@@ -2526,7 +2862,7 @@ fn render_scene_frame(
             width,
             height,
             scene_settings,
-            scene_post,
+            &scene_post,
             &[],
             &scene_frame.light,
             &local_lights,
@@ -2545,7 +2881,7 @@ fn render_scene_frame(
             width,
             height,
             game_settings,
-            game_post,
+            &game_post,
             &game_screen_shaders,
             &scene_frame.light,
             &local_lights,
@@ -2575,7 +2911,7 @@ fn render_scene_frame(
                 width,
                 height,
                 camera.settings,
-                camera.post,
+                &camera.post,
                 &capture_screen_shaders,
                 &scene_frame.light,
                 &local_lights,
@@ -2764,7 +3100,7 @@ impl WindowHandler for EditorApp {
         {
             self.state.log.error(error);
         }
-        if self.user_settings.mcp.enabled && self.user_settings.mcp.token.is_empty() {
+        if self.user_settings.mcp.enabled && self.user_settings.mcp.token_hash.is_empty() {
             if let Err(error) = self.user_settings.mcp.regenerate_token() {
                 self.state
                     .log
@@ -2873,8 +3209,14 @@ impl WindowHandler for EditorApp {
         let mut mcp_host = std::mem::take(&mut self.mcp_host);
         let handled_mcp_calls = mcp_host.drain(self);
         self.mcp_host = mcp_host;
-        let capture_pending = self.state.mcp_capture.is_some();
-        if handled_mcp_calls || capture_pending || *self.mcp_host.status() != previous_mcp_status {
+        // Фаза Encoding кадра не требует: её опрашивает `next_wakeup` каждые 16 мс.
+        let capture_rendering = self
+            .state
+            .mcp_capture
+            .as_ref()
+            .is_some_and(|job| job.rendering());
+        if handled_mcp_calls || capture_rendering || *self.mcp_host.status() != previous_mcp_status
+        {
             window.request_redraw();
         }
         let watcher_errors = self
@@ -2892,6 +3234,10 @@ impl WindowHandler for EditorApp {
             self.apply_asset_changes(changes);
             window.request_redraw();
         }
+        if self.state.scene_file_check_pending && !self.state.is_playing() {
+            self.state.check_scene_file();
+            window.request_redraw();
+        }
         // Вне Play очередь геймпадов дренируется без доставки в скрипты; в Play опрос идёт в кадре.
         if self.state.play.is_none()
             && let Some(gamepads) = self.state.gamepads.as_mut()
@@ -2905,13 +3251,19 @@ impl WindowHandler for EditorApp {
         let previews_pending = self.state.previews.has_pending();
         let build_output = self.poll_build();
         let scripts_output = self.poll_scripts_build();
+        let play_output = self.poll_play_process(now);
         let background_pending = self.background_pending();
         if let Some(deadline) = self.repaint_at
             && Instant::now() >= deadline
         {
             self.repaint_at = None;
             window.request_redraw();
-        } else if previews_pending || build_output || scripts_output || background_pending {
+        } else if previews_pending
+            || build_output
+            || scripts_output
+            || play_output
+            || background_pending
+        {
             window.request_redraw();
         }
         !self.exit
@@ -2938,6 +3290,17 @@ impl WindowHandler for EditorApp {
             .mcp_capture
             .is_some()
             .then(|| Instant::now() + CAPTURE_POLL);
+        // Процесс Play не даёт кадров: опрос идёт по таймеру, пока он жив, и к его срокам.
+        let play_process = self
+            .state
+            .play_process
+            .is_some()
+            .then(|| Instant::now() + play_process::POLL_INTERVAL);
+        let play_deadline = self
+            .state
+            .play_process
+            .as_ref()
+            .and_then(PlayProcess::next_deadline);
         [
             self.repaint_at,
             preview,
@@ -2945,6 +3308,8 @@ impl WindowHandler for EditorApp {
             scripts,
             idle_pads,
             capture,
+            play_process,
+            play_deadline,
             self.mcp_host.next_wakeup(),
             self.autosave_deadline(),
             self.asset_changes.deadline(),
@@ -2964,6 +3329,9 @@ impl WindowHandler for EditorApp {
     }
 
     fn exiting(&mut self) {
+        if let Some(mut process) = self.state.play_process.take() {
+            process.shutdown(play_process::SHUTDOWN_GRACE);
+        }
         self.stop_play();
         capture::cancel_active(self, "editor is shutting down");
         self.mcp_host.shutdown();
@@ -3093,6 +3461,31 @@ mod tests {
     use egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
 
     #[test]
+    fn play_save_schema_reads_the_lua_migration_from_project_resources() {
+        let settings = engine_project::SaveSettings {
+            version: 2,
+            migration: Some("/scripts/save_migration.lua".to_owned()),
+        };
+        let schema = play_save_schema(&settings, |path| {
+            assert_eq!(path, "/scripts/save_migration.lua");
+            Ok("return {}".to_owned())
+        })
+        .unwrap();
+        assert_eq!(schema.version, 2);
+        let migration = schema.lua_migration.unwrap();
+        assert_eq!(migration.path, "scripts/save_migration.lua");
+        assert_eq!(migration.source, "return {}");
+
+        let error = play_save_schema(&settings, |_| Err("missing".to_owned())).unwrap_err();
+        assert_eq!(error, "missing");
+        let plain = play_save_schema(&engine_project::SaveSettings::default(), |_| {
+            unreachable!("no migration is declared")
+        })
+        .unwrap();
+        assert_eq!(plain, engine_script::SaveSchema::default());
+    }
+
+    #[test]
     fn editor_player_save_path_is_scoped_inside_the_project() {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3202,6 +3595,283 @@ mod tests {
         assert_eq!(
             app.state.scene.as_ref().unwrap().view().objects[0].id,
             "edit-root"
+        );
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn play_start_writes_the_autosave_before_scripts_run() {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rve-editor-play-autosave-{id}"));
+        std::fs::create_dir_all(root.join("Assets/scenes")).unwrap();
+        std::fs::write(
+            root.join("project.rveproject"),
+            "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n",
+        )
+        .unwrap();
+        // Стартовой сцены на диске нет: Play остановится на её загрузке, уже после записи копии,
+        // и тест не запускает звук и физику.
+        let scene_path = VirtualPath::parse("scenes/start.rvescene").unwrap();
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        app.state.scene = Some(
+            EditorScene::parse(
+                scene_path.clone(),
+                "[[objects]]\nid = \"project-camera\"\n[objects.camera]\n",
+                crate::scene_edit::no_prefabs(),
+            )
+            .unwrap(),
+        );
+        app.state
+            .create_object(&crate::scene_edit::NewObject::Empty, None);
+        // Интервал автосохранения ещё не истёк: обычный тик копию не пишет.
+        app.autosave_tick();
+        let store = AutosaveStore::for_project(&root);
+        assert!(store.read(Some(&scene_path)).copies.is_empty());
+
+        app.start_play_now();
+
+        assert!(!app.state.is_playing());
+        let copy = store
+            .read(Some(&scene_path))
+            .copies
+            .into_iter()
+            .next()
+            .expect("autosave written")
+            .contents;
+        let objects = app.state.scene.as_ref().unwrap().view().objects.len();
+        assert_eq!(copy.matches("[[objects]]").count(), objects);
+        assert_eq!(objects, 2);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Временный проект без сцен; копии в нём пишутся через `AutosaveStore`.
+    fn temp_project(name: &str) -> std::path::PathBuf {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rve-editor-{name}-{id}"));
+        std::fs::create_dir_all(root.join("Assets")).unwrap();
+        std::fs::write(
+            root.join("project.rveproject"),
+            "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n",
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn unreadable_autosave_opens_the_recovery_window_and_logs_the_error() {
+        let root = temp_project("unreadable-autosave");
+        // Каталог на месте файла копии: прочитать его нельзя.
+        std::fs::create_dir_all(root.join(".rve/editor/autosave/~untitled.autosave")).unwrap();
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        app.state.scene = Some(EditorScene::new_untitled().unwrap());
+
+        app.offer_recovery();
+
+        let prompt = app.state.recovery_prompt.as_ref().expect("window opens");
+        assert!(prompt.copies.is_empty());
+        assert_eq!(prompt.errors.len(), 1);
+        assert!(prompt.errors[0].contains("~untitled.autosave"));
+        assert_eq!(
+            app.state.log.entries().next_back().map(|entry| entry.level),
+            Some(LogLevel::Error)
+        );
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_restore_keeps_the_recovery_window_open() {
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.recovery_prompt = Some(RecoveryPrompt {
+            scene: None,
+            copies: vec![RecoveryCopy {
+                contents: "[[objects]\n".to_owned(),
+                saved_at: std::time::SystemTime::UNIX_EPOCH,
+                restore_error: None,
+            }],
+            errors: Vec::new(),
+        });
+
+        app.state.action(Action::RestoreAutosave(0));
+        app.run_actions();
+
+        let prompt = app
+            .state
+            .recovery_prompt
+            .as_ref()
+            .expect("window stays open");
+        assert!(prompt.copies[0].restore_error.is_some());
+    }
+
+    #[test]
+    fn broken_newest_copy_is_skipped_by_restoring_the_previous_one_from_the_same_window() {
+        let previous = EditorScene::new_untitled()
+            .unwrap()
+            .document()
+            .to_toml()
+            .unwrap();
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.recovery_prompt = Some(RecoveryPrompt {
+            scene: None,
+            copies: vec![
+                RecoveryCopy {
+                    contents: "[[objects]\n".to_owned(),
+                    saved_at: std::time::SystemTime::UNIX_EPOCH,
+                    restore_error: None,
+                },
+                RecoveryCopy {
+                    contents: previous,
+                    saved_at: std::time::SystemTime::UNIX_EPOCH,
+                    restore_error: None,
+                },
+            ],
+            errors: Vec::new(),
+        });
+
+        app.state.action(Action::RestoreAutosave(0));
+        app.run_actions();
+        let prompt = app
+            .state
+            .recovery_prompt
+            .as_ref()
+            .expect("window stays open");
+        assert!(prompt.copies[0].restore_error.is_some());
+        assert!(prompt.copies[1].restore_error.is_none());
+
+        app.state.action(Action::RestoreAutosave(1));
+        app.run_actions();
+        assert!(app.state.recovery_prompt.is_none());
+        assert_eq!(
+            app.state.scene.as_ref().unwrap().document().objects.len(),
+            2
+        );
+    }
+
+    #[test]
+    fn failed_discard_keeps_the_recovery_window_open_with_the_path() {
+        let root = temp_project("failed-discard");
+        // Непустой каталог на месте прежнего файла: `remove_file` его не удалит. Путь собирается
+        // по компонентам, как в `AutosaveStore::for_project`, чтобы `display()` совпал на Windows.
+        let legacy = root
+            .join(".rve")
+            .join("editor")
+            .join("autosave")
+            .join("~untitled.autosave");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("inner"), "x").unwrap();
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        app.state.recovery_prompt = Some(RecoveryPrompt {
+            scene: None,
+            copies: Vec::new(),
+            errors: Vec::new(),
+        });
+
+        app.state.action(Action::DiscardAutosave);
+        app.run_actions();
+        // Повторный Discard не дублирует ошибку в окне.
+        app.state.action(Action::DiscardAutosave);
+        app.run_actions();
+
+        let prompt = app
+            .state
+            .recovery_prompt
+            .as_ref()
+            .expect("window stays open");
+        assert_eq!(prompt.errors.len(), 1);
+        assert!(prompt.errors[0].starts_with(&legacy.display().to_string()));
+        assert_eq!(
+            app.state.log.entries().next_back().map(|entry| entry.level),
+            Some(LogLevel::Error)
+        );
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discard_removes_the_copies_and_closes_the_window() {
+        let root = temp_project("discard");
+        let store = AutosaveStore::for_project(&root);
+        store.write(None, "untitled copy").unwrap();
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        app.state.recovery_prompt = Some(RecoveryPrompt {
+            scene: None,
+            copies: Vec::new(),
+            errors: Vec::new(),
+        });
+
+        app.state.action(Action::DiscardAutosave);
+        app.run_actions();
+
+        assert!(app.state.recovery_prompt.is_none());
+        assert!(store.read(None).copies.is_empty());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn autosave_warning_is_logged_once_while_it_stays_the_same() {
+        let root = temp_project("autosave-warning");
+        // Прежний файл `~untitled` — каталог: вторая запись не может его удалить.
+        std::fs::create_dir_all(root.join(".rve/editor/autosave/~untitled.autosave")).unwrap();
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        app.state.scene = Some(EditorScene::new_untitled().unwrap());
+        let warnings = |app: &EditorApp| {
+            app.state
+                .log
+                .entries()
+                .filter(|entry| {
+                    entry.level == LogLevel::Warn && entry.message.contains("~untitled.autosave")
+                })
+                .count()
+        };
+
+        for _ in 0..3 {
+            app.state
+                .create_object(&crate::scene_edit::NewObject::Empty, None);
+            app.write_autosave();
+        }
+
+        // Первая запись заполняет один слот, вторая и третья пытаются удалить прежний файл.
+        assert_eq!(warnings(&app), 1);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn keep_closes_the_recovery_window_and_leaves_the_copy_on_disk() {
+        let root = temp_project("keep-autosave");
+        let store = AutosaveStore::for_project(&root);
+        store.write(None, "untitled copy").unwrap();
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        app.state.scene = Some(EditorScene::new_untitled().unwrap());
+        app.offer_recovery();
+        assert!(app.state.recovery_prompt.is_some());
+
+        app.state.action(Action::KeepAutosave);
+        app.run_actions();
+
+        assert!(app.state.recovery_prompt.is_none());
+        assert_eq!(
+            store
+                .read(None)
+                .copies
+                .first()
+                .map(|copy| copy.contents.as_str()),
+            Some("untitled copy")
         );
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
@@ -3473,5 +4143,178 @@ return S
             delivered[1],
             engine_scene::world::ParticleCommand::Restart { .. }
         ));
+    }
+
+    /// Ждёт завершения Play-процесса через события читателей, а не опросом по таймеру.
+    fn wait_for_play_process_exit(app: &mut EditorApp) {
+        let started = Instant::now();
+        while app.state.play_process.is_some() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "Play process did not finish"
+            );
+            app.poll_play_process(Instant::now());
+            if let Some(process) = app.state.play_process.as_mut() {
+                process.wait_event(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn separate_play(app: &mut EditorApp, mode: &str) {
+        let launch = crate::play_process::test_stub_launch(mode, Vec::new());
+        let process = PlayProcess::spawn(launch, Instant::now(), Arc::new(|| {})).unwrap();
+        app.state.play_process = Some(process);
+    }
+
+    #[test]
+    fn separate_play_process_blocks_edits_logs_its_output_and_returns_to_edit_mode() {
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        separate_play(&mut app, "hang");
+        assert!(app.state.is_playing());
+
+        // Журнал процесса попадает в Console до остановки: hang-стаб сообщает pid потомка.
+        let started = Instant::now();
+        while !app
+            .state
+            .log
+            .entries()
+            .any(|entry| entry.level == LogLevel::Info && entry.message.contains("descendant"))
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "no log line from the process"
+            );
+            app.poll_play_process(Instant::now());
+            if let Some(process) = app.state.play_process.as_mut() {
+                process.wait_event(Duration::from_millis(100));
+            }
+        }
+
+        // Hang-стаб не выходит по `stop`: срок остановки проверяется синтетическим временем.
+        assert_eq!(app.mcp_stop_play(), "stopping");
+        let deadline = app
+            .state
+            .play_process
+            .as_ref()
+            .and_then(PlayProcess::next_deadline)
+            .expect("stop deadline");
+        app.poll_play_process(deadline);
+        wait_for_play_process_exit(&mut app);
+
+        assert!(
+            !app.state.is_playing(),
+            "after exit the editor is back in edit mode"
+        );
+        assert!(app.state.log.entries().any(|entry| {
+            entry.level == LogLevel::Warn && entry.message.contains("завершён редактором")
+        }));
+    }
+
+    #[test]
+    fn exit_waits_for_the_separate_play_process_before_closing_the_editor() {
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        separate_play(&mut app, "exit");
+        app.state.action(Action::Exit);
+        app.run_actions();
+        assert!(!app.exit, "the window stays open while rve-player runs");
+        assert!(app.state.play_process.is_some());
+        assert_eq!(app.state.play_deferred, Some(Action::Exit));
+
+        wait_for_play_process_exit(&mut app);
+        assert!(
+            app.exit,
+            "the deferred exit runs after the process has finished"
+        );
+        assert!(app.state.play_deferred.is_none());
+        assert!(
+            app.state
+                .log
+                .entries()
+                .any(|entry| { entry.level == LogLevel::Info && entry.message == "Play stopped" })
+        );
+    }
+
+    #[test]
+    fn separate_play_process_rejects_scene_switches_and_defers_only_exit_and_project_changes() {
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        separate_play(&mut app, "exit");
+        app.state.action(Action::NewScene);
+        app.state
+            .action(Action::OpenScene(Some("scenes/main.rvescene".to_owned())));
+        app.run_actions();
+        assert!(app.state.play_deferred.is_none());
+        // Консоль не дублирует подряд идущее сообщение, поэтому проверяется наличие, а не число.
+        assert!(app.state.log.entries().any(|entry| {
+            entry.level == LogLevel::Error && entry.message == "Сначала остановите Play-режим"
+        }));
+
+        app.state.action(Action::OpenProject);
+        app.run_actions();
+        assert_eq!(app.state.play_deferred, Some(Action::OpenProject));
+
+        // Отложенный выход не перезаписывается последующей сменой проекта.
+        app.state.action(Action::Exit);
+        app.state
+            .action(Action::OpenProjectAt(PathBuf::from("/nonexistent/project")));
+        app.run_actions();
+        assert_eq!(app.state.play_deferred, Some(Action::Exit));
+
+        wait_for_play_process_exit(&mut app);
+        assert!(app.exit, "the kept exit closes the editor after Play stops");
+    }
+
+    fn play_snapshots(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn unsaved_prefab_snapshot_lives_until_the_player_exits_and_is_removed_on_a_failed_start() {
+        let root = std::env::temp_dir().join(format!("rve-play-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("prefabs.rveprefabs"), "").unwrap();
+        let list = ProjectPrefabs::open(&root);
+        let play_dir = root.join(".rve/editor/play");
+
+        // Бинарь не существует: снимок записан, но после сбоя запуска удалён.
+        let failed = spawn_play_process(
+            &root,
+            None,
+            Some(&list),
+            root.join("no-such-player"),
+            &[],
+            None,
+            Arc::new(|| {}),
+        );
+        assert!(failed.is_err());
+        assert!(play_snapshots(&play_dir).is_empty());
+
+        // Тестовый бинарь запускается как player: он выходит сразу, не разбирая аргументы. Путь
+        // библиотеки передаётся строкой и не открывается, поэтому её загрузка не запускается.
+        let mut process = spawn_play_process(
+            &root,
+            Some(Path::new("/nonexistent/lib.dylib")),
+            Some(&list),
+            std::env::current_exe().unwrap(),
+            &[],
+            None,
+            Arc::new(|| {}),
+        )
+        .expect("spawn test binary as a player");
+        assert_eq!(
+            play_snapshots(&play_dir).len(),
+            1,
+            "the snapshot exists while the process is alive"
+        );
+        let started = Instant::now();
+        while !process.is_finished() {
+            assert!(started.elapsed() < Duration::from_secs(20), "no finish");
+            process.poll(Instant::now());
+            process.wait_event(Duration::from_millis(100));
+        }
+        assert!(play_snapshots(&play_dir).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

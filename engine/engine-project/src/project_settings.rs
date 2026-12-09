@@ -1,12 +1,12 @@
 use crate::input_settings::InputSettings;
 use engine_files::VirtualPath;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Validated contents of a `project.rveproject` file.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectSettings {
     pub id: String,
@@ -39,6 +39,59 @@ pub struct ProjectSettings {
     /// Слои объектов: `[layers] names = [...]`. Индекс имени — значение `layer` объекта.
     #[serde(default, skip_serializing_if = "LayerSettings::is_default")]
     pub layers: LayerSettings,
+    /// Схема сохранений игры: `[save]`. Значения по умолчанию не сериализуются.
+    #[serde(default, skip_serializing_if = "SaveSettings::is_default")]
+    pub save: SaveSettings,
+    /// Таблицы строк игрового UI: `[localization]`. Без секции ключи показываются как есть.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub localization: Option<LocalizationSettings>,
+}
+
+/// Локализация проекта: таблица строк на каждый язык и язык по умолчанию.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalizationSettings {
+    /// Язык при запуске и запасной язык для отсутствующих строк; у него обязана быть таблица.
+    pub default_language: String,
+    /// Код языка `[A-Za-z0-9_-]{1,32}` → виртуальный путь таблицы строк в Assets.
+    pub tables: BTreeMap<String, String>,
+}
+
+impl LocalizationSettings {
+    fn validate(&self) -> Result<(), String> {
+        if self.tables.is_empty() {
+            return Err("localization.tables должен содержать хотя бы один язык".to_owned());
+        }
+        let mut paths = HashSet::new();
+        for (language, path) in &self.tables {
+            if !is_language_code(language) {
+                return Err(format!(
+                    "localization.tables: код языка {language:?} должен соответствовать [A-Za-z0-9_-]{{1,32}}"
+                ));
+            }
+            let virtual_path = VirtualPath::parse(path)
+                .map_err(|error| format!("localization.tables.{language}: {error}"))?;
+            if !paths.insert(virtual_path) {
+                return Err(format!(
+                    "localization.tables.{language}: путь {path:?} уже занят другим языком"
+                ));
+            }
+        }
+        if !self.tables.contains_key(&self.default_language) {
+            return Err(format!(
+                "localization.default_language {:?} отсутствует в localization.tables",
+                self.default_language
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_language_code(code: &str) -> bool {
+    (1..=32).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// Наибольшее число слоёв проекта; `layer` объекта меньше этого значения.
@@ -164,6 +217,42 @@ impl Default for RuntimeSettings {
     }
 }
 
+/// Версия схемы сохранений и необязательный Lua-мигратор: `[save] version = 2`,
+/// `migration = "/scripts/save_migration.lua"`. Файл сохранения без версии имеет версию 0.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SaveSettings {
+    pub version: u32,
+    /// Virtual path Lua-файла с функцией `migrate(from_version, values)`.
+    pub migration: Option<String>,
+}
+
+impl SaveSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Канонический virtual path Lua-мигратора.
+    pub fn migration_path(&self) -> Option<VirtualPath> {
+        self.migration
+            .as_deref()
+            .and_then(|path| VirtualPath::parse(path).ok())
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if let Some(path) = &self.migration
+            && !self
+                .migration_path()
+                .is_some_and(|path| path.as_str().ends_with(".lua"))
+        {
+            return Err(format!(
+                "save.migration {path:?} должен быть virtual path Lua-файла (.lua)"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Звуковые настройки проекта: `[audio] mono_output = true` сводит весь вывод к моно.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -270,7 +359,7 @@ fn is_default_collision_matrix(matrix: &CollisionMatrixSettings) -> bool {
 }
 
 /// Сетевые настройки проекта: `[network]`. Пароль и ключ сервера в проект не записываются.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkSettings {
     /// Включает сетевой режим в player; без флагов сети приложение работает offline.
@@ -283,6 +372,10 @@ pub struct NetworkSettings {
     pub tick_hz: u32,
     /// Тайм-аут молчащего пира, 1000..=120000 мс.
     pub timeout_ms: u32,
+    /// Шаг квантования позиции в сети, 1e-5..=1.0. Ошибка позиции не больше половины шага.
+    pub position_step: f32,
+    /// Радиус значимости spawn-поддеревьев вокруг owned-объектов участника. 0 выключает фильтр.
+    pub interest_radius: f32,
 }
 
 impl Default for NetworkSettings {
@@ -293,6 +386,8 @@ impl Default for NetworkSettings {
             max_clients: 8,
             tick_hz: 30,
             timeout_ms: 10_000,
+            position_step: 0.01,
+            interest_radius: 0.0,
         }
     }
 }
@@ -360,6 +455,10 @@ impl ProjectSettings {
         self.input.validate()?;
         self.tags.validate()?;
         self.layers.validate()?;
+        if let Some(localization) = &self.localization {
+            localization.validate()?;
+        }
+        self.save.validate()?;
         if let Some(path) = &self.heavy_scripts
             && !is_relative_project_path(path)
         {
@@ -411,6 +510,14 @@ impl ProjectSettings {
         }
         if !(1000..=120_000).contains(&self.network.timeout_ms) {
             return Err("network.timeout_ms должен быть в диапазоне 1000..=120000".to_owned());
+        }
+        // Вне диапазона попадают и NaN, и бесконечность.
+        if !(1e-5..=1.0).contains(&self.network.position_step) {
+            return Err("network.position_step должен быть в диапазоне 0.00001..=1.0".to_owned());
+        }
+        // NaN и бесконечность не проходят проверку.
+        if !(self.network.interest_radius.is_finite() && self.network.interest_radius >= 0.0) {
+            return Err("network.interest_radius должен быть конечным и не меньше нуля".to_owned());
         }
         if let Some(path) = &self.runtime.fsr_library
             && (!is_relative_project_path(path)
@@ -514,7 +621,7 @@ fn default_background_tick_hz() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{NetworkSettings, PhysicsSettings, ProjectSettings, RuntimeSettings};
+    use super::{NetworkSettings, PhysicsSettings, ProjectSettings, RuntimeSettings, SaveSettings};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -531,6 +638,59 @@ mod tests {
 
     fn project(scene_lines: &str) -> String {
         format!("id = \"demo-game\"\nname = \"Demo Game\"\nversion = \"1.2.3\"\n{scene_lines}")
+    }
+
+    #[test]
+    fn localization_parses_round_trips_and_is_optional() {
+        const SCENE: &str = "[[scenes]]\npath = \"scene.rvescene\"\n";
+        let plain = ProjectSettings::parse(&project(SCENE)).unwrap();
+        assert_eq!(plain.localization, None);
+        assert!(!plain.to_toml().unwrap().contains("localization"));
+
+        let source = project(&format!(
+            "{SCENE}[localization]\ndefault_language = \"en\"\ntables = {{ en = \"/locales/en.toml\", pt-BR = \"/locales/pt.toml\" }}\n"
+        ));
+        let settings = ProjectSettings::parse(&source).unwrap();
+        let localization = settings.localization.as_ref().unwrap();
+        assert_eq!(localization.default_language, "en");
+        assert_eq!(localization.tables["pt-BR"], "/locales/pt.toml");
+        let again = ProjectSettings::parse(&settings.to_toml().unwrap()).unwrap();
+        assert_eq!(again, settings);
+    }
+
+    #[test]
+    fn localization_rejects_bad_languages_paths_and_default() {
+        let cases = [
+            ("default_language = \"en\"\ntables = {}", "хотя бы один"),
+            (
+                "default_language = \"de\"\ntables = { en = \"/en.toml\" }",
+                "default_language",
+            ),
+            (
+                "default_language = \"en\"\ntables = { \"e n\" = \"/en.toml\" }",
+                "код языка",
+            ),
+            (
+                "default_language = \"en\"\ntables = { en = \"../en.toml\" }",
+                "localization.tables.en",
+            ),
+            (
+                "default_language = \"en\"\ntables = { en = \"/a.toml\", ru = \"/a.toml\" }",
+                "уже занят",
+            ),
+            (
+                "default_language = \"en\"\ntables = { en = \"/en.toml\" }\nextra = 1",
+                "extra",
+            ),
+            ("tables = { en = \"/en.toml\" }", "default_language"),
+        ];
+        for (section, needle) in cases {
+            let source = project(&format!(
+                "[[scenes]]\npath = \"scene.rvescene\"\n[localization]\n{section}\n"
+            ));
+            let error = ProjectSettings::parse(&source).unwrap_err();
+            assert!(error.contains(needle), "{section}: {error}");
+        }
     }
 
     #[test]
@@ -740,6 +900,39 @@ mod tests {
             );
             let error = ProjectSettings::parse(&contents).unwrap_err();
             assert!(error.contains("physics"), "{field}={value}: {error}");
+        }
+    }
+
+    #[test]
+    fn save_section_parses_version_and_lua_migration_and_omits_defaults() {
+        let base = project("[[scenes]]\npath = \"scene.rvescene\"\n");
+        let settings = ProjectSettings::parse(&base).unwrap();
+        assert_eq!(settings.save, SaveSettings::default());
+        assert!(!settings.to_toml().unwrap().contains("[save]"));
+
+        let contents =
+            format!("{base}\n[save]\nversion = 2\nmigration = \"/scripts/save_migration.lua\"\n");
+        let settings = ProjectSettings::parse(&contents).unwrap();
+        assert_eq!(settings.save.version, 2);
+        assert_eq!(
+            settings.save.migration_path().unwrap().as_str(),
+            "scripts/save_migration.lua"
+        );
+        let reparsed = ProjectSettings::parse(&settings.to_toml().unwrap()).unwrap();
+        assert_eq!(reparsed.save, settings.save);
+
+        for invalid in [
+            "migration = \"/scripts/save.txt\"",
+            "migration = \"../save.lua\"",
+            "version = -1",
+            "unknown = true",
+        ] {
+            let contents = format!("{base}\n[save]\n{invalid}\n");
+            let error = ProjectSettings::parse(&contents).unwrap_err();
+            assert!(
+                error.contains("save") || error.contains("unknown") || error.contains("version"),
+                "{invalid}: {error}"
+            );
         }
     }
 
@@ -1008,6 +1201,49 @@ mod tests {
     }
 
     #[test]
+    fn position_step_defaults_when_missing_and_persists_when_set() {
+        let legacy = ProjectSettings::parse(&format!(
+            "{}\n[network]\nenabled = true\nport = 9000\n",
+            project("[[scenes]]\npath = \"scene.rvescene\"\n")
+        ))
+        .unwrap();
+        assert_eq!(legacy.network.position_step, 0.01);
+
+        let custom = ProjectSettings::parse(&format!(
+            "{}\n[network]\nenabled = true\nposition_step = 0.5\n",
+            project("[[scenes]]\npath = \"scene.rvescene\"\n")
+        ))
+        .unwrap();
+        assert_eq!(custom.network.position_step, 0.5);
+        let serialized = custom.to_toml().unwrap();
+        assert!(serialized.contains("position_step = 0.5"), "{serialized}");
+        assert_eq!(ProjectSettings::parse(&serialized).unwrap(), custom);
+    }
+
+    #[test]
+    fn interest_radius_defaults_to_zero_and_persists_when_set() {
+        let legacy = ProjectSettings::parse(&format!(
+            "{}\n[network]\nenabled = true\n",
+            project("[[scenes]]\npath = \"scene.rvescene\"\n")
+        ))
+        .unwrap();
+        assert_eq!(legacy.network.interest_radius, 0.0);
+
+        let custom = ProjectSettings::parse(&format!(
+            "{}\n[network]\nenabled = true\ninterest_radius = 25.0\n",
+            project("[[scenes]]\npath = \"scene.rvescene\"\n")
+        ))
+        .unwrap();
+        assert_eq!(custom.network.interest_radius, 25.0);
+        let serialized = custom.to_toml().unwrap();
+        assert!(
+            serialized.contains("interest_radius = 25.0"),
+            "{serialized}"
+        );
+        assert_eq!(ProjectSettings::parse(&serialized).unwrap(), custom);
+    }
+
+    #[test]
     fn network_section_round_trips_and_checks_ranges() {
         let settings = ProjectSettings::parse(&format!(
             "{}\n[network]\nenabled = true\nport = 9000\nmax_clients = 64\ntick_hz = 240\ntimeout_ms = 120000\n",
@@ -1022,6 +1258,8 @@ mod tests {
                 max_clients: 64,
                 tick_hz: 240,
                 timeout_ms: 120_000,
+                position_step: 0.01,
+                interest_radius: 0.0,
             }
         );
         let serialized = settings.to_toml().unwrap();
@@ -1036,6 +1274,13 @@ mod tests {
             ("tick_hz", "241"),
             ("timeout_ms", "999"),
             ("timeout_ms", "120001"),
+            ("position_step", "0.000001"),
+            ("position_step", "1.5"),
+            ("position_step", "nan"),
+            ("position_step", "inf"),
+            ("interest_radius", "-1.0"),
+            ("interest_radius", "nan"),
+            ("interest_radius", "inf"),
         ] {
             let contents = format!(
                 "{}\n[network]\n{field} = {value}\n",

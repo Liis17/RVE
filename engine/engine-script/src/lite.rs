@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const LUA_HOOK_INSTRUCTION_INTERVAL: u32 = 1_000;
-const LUA_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const LUA_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PROPERTY_ARRAY_DEPTH: usize = 4;
 
 pub(crate) const MAX_PENDING_LOG_EVENTS: usize = 1_024;
@@ -250,7 +250,7 @@ impl CallDeadline {
         })
     }
 
-    fn install_sparse_hook(&self, lua: &Lua) -> mlua::Result<()> {
+    pub(crate) fn install_sparse_hook(&self, lua: &Lua) -> mlua::Result<()> {
         let deadline = self.clone();
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(LUA_HOOK_INSTRUCTION_INTERVAL),
@@ -644,6 +644,7 @@ pub(crate) fn compile_class(
         "on_fixed_update",
         "on_late_update",
         "on_message",
+        "on_animation_marker",
         "on_destroy",
         "on_collision_enter",
         "on_collision_exit",
@@ -1147,6 +1148,18 @@ impl LuaInstance {
                 name,
                 param_value(lua, value, &self.active_call, None)?,
             ),
+        )
+    }
+
+    pub(crate) fn invoke_animation_marker(
+        &self,
+        marker: &str,
+        motion: &str,
+        clip: &str,
+    ) -> mlua::Result<()> {
+        self.invoke(
+            "on_animation_marker",
+            (self.instance.clone(), marker, motion, clip),
         )
     }
 
@@ -2179,14 +2192,27 @@ fn add_audio_object_api(
     let stop_active = active_call.clone();
     object.set(
         "stop_sound",
-        lua.create_function(move |_, _arguments: MultiValue| {
+        lua.create_function(move |lua, arguments: MultiValue| {
+            let arguments = method_arguments(lua, arguments, handle)?;
+            let fade = match arguments.as_slice() {
+                [] => 0.0,
+                [value] => audio_fade(value, "object.stop_sound")?,
+                _ => {
+                    return Err(LuaError::runtime(
+                        "object.stop_sound expects an optional fade in seconds",
+                    ));
+                }
+            };
             if !object_alive(&stop_active, handle)? {
                 return Ok(false);
             }
             with_active_call(&stop_active, |transaction| {
                 require_audio_source(transaction, handle, "object.stop_sound")?;
                 transaction
-                    .stage_audio(AudioRequest::StopSource { object: handle })
+                    .stage_audio(AudioRequest::StopSource {
+                        object: handle,
+                        fade,
+                    })
                     .map_err(LuaError::runtime)?;
                 Ok(true)
             })
@@ -2616,6 +2642,22 @@ fn require_audio_source(
 }
 
 /// Громкость из Lua: конечное число не меньше нуля.
+/// Длительность затухания в секундах: конечная, `0..=MAX_AUDIO_FADE`.
+fn audio_fade(value: &Value, name: &str) -> mlua::Result<f32> {
+    let seconds = match value {
+        Value::Integer(value) => *value as f64,
+        Value::Number(value) => *value,
+        _ => return Err(LuaError::runtime(format!("{name} expects a numeric fade"))),
+    };
+    let max = f64::from(engine_scene::MAX_AUDIO_FADE);
+    if !seconds.is_finite() || !(0.0..=max).contains(&seconds) {
+        return Err(LuaError::runtime(format!(
+            "{name} fade must be a finite number of seconds from 0 to {max}"
+        )));
+    }
+    Ok(seconds as f32)
+}
+
 fn audio_volume(value: &Value, name: &str) -> mlua::Result<f32> {
     let volume = match value {
         Value::Integer(value) => *value as f64,
@@ -2679,6 +2721,12 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
                 if let Some(position) = options.get::<Option<Table>>("position")? {
                     params.position = Some(read_vector(&position, "rve.audio.play position")?);
                 }
+                if let Some(stream) = options.get::<Option<bool>>("stream")? {
+                    params.stream = stream;
+                }
+                if let Some(fade_in) = options.get::<Option<Value>>("fade_in")? {
+                    params.fade_in = audio_fade(&fade_in, "rve.audio.play")?;
+                }
             }
             with_active_call(&play_active, |transaction| {
                 let voice = VoiceId::allocate();
@@ -2697,14 +2745,35 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
     let stop_active = active_call.clone();
     audio.set(
         "stop",
-        lua.create_function(move |_, id: i64| {
+        lua.create_function(move |_, (id, fade): (i64, Option<Value>)| {
             let voice = u64::try_from(id)
                 .ok()
                 .and_then(VoiceId::from_raw)
                 .ok_or_else(|| LuaError::runtime("rve.audio.stop expects a voice id"))?;
+            let fade = match fade {
+                Some(fade) => audio_fade(&fade, "rve.audio.stop")?,
+                None => 0.0,
+            };
             with_active_call(&stop_active, |transaction| {
                 transaction
-                    .stage_audio(AudioRequest::StopVoice { voice })
+                    .stage_audio(AudioRequest::StopVoice { voice, fade })
+                    .map_err(LuaError::runtime)
+            })
+        })?,
+    )?;
+
+    let effects_active = active_call.clone();
+    audio.set(
+        "set_group_effects",
+        lua.create_function(move |_, (group, effects): (String, Option<Table>)| {
+            let group = audio_group(&group, true)?;
+            let effects = match effects {
+                Some(table) => component_api::read_group_effects(&table)?,
+                None => engine_scene::AudioGroupEffects::default(),
+            };
+            with_active_call(&effects_active, |transaction| {
+                transaction
+                    .stage_audio(AudioRequest::SetGroupEffects { group, effects })
                     .map_err(LuaError::runtime)
             })
         })?,
@@ -4379,9 +4448,14 @@ pub(crate) fn lua_boolean(value: Value, function: &str) -> mlua::Result<bool> {
     }
 }
 
-struct AssetUserData(VirtualPath);
+pub(crate) struct AssetUserData(pub(crate) VirtualPath);
 
 impl UserData for AssetUserData {}
+
+/// Object reference inside a save migration: the stored object id, opaque to Lua.
+pub(crate) struct SaveObjectUserData(pub(crate) String);
+
+impl UserData for SaveObjectUserData {}
 
 fn asset_function(lua: &Lua) -> mlua::Result<Function> {
     lua.create_function(|lua, path: LuaString| {
@@ -4767,7 +4841,7 @@ fn lua_message_name(value: LuaString) -> mlua::Result<String> {
         .map_err(|_| LuaError::runtime("message names must contain valid UTF-8"))
 }
 
-fn lua_param_value(value: Value) -> mlua::Result<ParamValue> {
+pub(crate) fn lua_param_value(value: Value) -> mlua::Result<ParamValue> {
     lua_param_value_with_size(value).map(|(value, _)| value)
 }
 
@@ -4811,6 +4885,12 @@ fn lua_param_value_inner(
                 .map_err(|_| LuaError::runtime("message strings must contain valid UTF-8"))
         }
         Value::UserData(value) => {
+            if let Ok(object) = value.borrow::<SaveObjectUserData>() {
+                budget
+                    .add_string(object.0.len())
+                    .map_err(LuaError::runtime)?;
+                return Ok(ParamValue::Object(object.0.clone()));
+            }
             let asset = value
                 .borrow::<AssetUserData>()
                 .map_err(|_| LuaError::runtime("save userdata values must be assets"))?;

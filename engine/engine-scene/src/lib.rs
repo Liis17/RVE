@@ -5,6 +5,7 @@ pub mod asset_kind;
 pub mod audio;
 pub mod camera;
 pub mod camera_settings;
+pub mod color_lut;
 pub mod document;
 pub mod light;
 pub mod material_asset;
@@ -24,12 +25,14 @@ pub mod world;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use animation::{
-    AnimationRequest, AnimatorComponent, BlendTree, BlendTreePoint, MAX_BLEND_TREE_POINTS,
+    AnimationMarker, AnimationRequest, AnimatorComponent, BlendTree, BlendTreePoint,
+    MAX_BLEND_TREE_POINTS,
 };
 pub use asset_kind::AssetKind;
 pub use audio::{
-    AudioGroup, AudioRequest, AudioRolloff, AudioSourceComponent, ClipParams, MAX_AUDIO_PITCH,
-    MAX_AUDIO_VOLUME, VoiceId, activity_audio_requests,
+    AudioGroup, AudioGroupEffects, AudioRequest, AudioReverb, AudioRolloff, AudioSourceComponent,
+    ClipParams, MAX_AUDIO_FADE, MAX_AUDIO_FILTER_HZ, MAX_AUDIO_PITCH, MAX_AUDIO_VOLUME,
+    MIN_AUDIO_FILTER_HZ, VoiceId, activity_audio_requests, fade_problem, group_effects_problem,
 };
 pub use light::ShadowSettings;
 pub use material_asset::{
@@ -41,10 +44,10 @@ pub use network::{
     NetworkIdentityComponent, NetworkTransformComponent, PeerId, SERVER_PEER_ID, scene_net_id,
 };
 pub use particles::{
-    MAX_ADDITIVE_PARTICLE_CAPACITY, MAX_ALPHA_PARTICLE_CAPACITY, ParticleBlendMode,
-    ParticleBurstComponent, ParticleCollisionComponent, ParticleColorKeyComponent,
-    ParticleEmitterComponent, ParticleFlipbookComponent, ParticleShapeComponent,
-    ParticleSizeKeyComponent,
+    MAX_ADDITIVE_PARTICLE_CAPACITY, MAX_ALPHA_PARTICLE_CAPACITY, MAX_PARTICLE_CURVE_KEYS,
+    ParticleBlendMode, ParticleBurstComponent, ParticleCollisionComponent,
+    ParticleColorKeyComponent, ParticleEmitterComponent, ParticleFlipbookComponent,
+    ParticleShapeComponent, ParticleSizeKeyComponent,
 };
 pub use physics_material::{CombineMode, PhysicsMaterialError, PhysicsMaterialSettings};
 pub use shader_asset::{
@@ -58,10 +61,11 @@ pub use camera_settings::{
     AntiAliasing, CameraColorSettings, CameraRenderSettings, CameraSettings, CameraSettingsError,
     ProjectionSettings, Tonemapper,
 };
+pub use color_lut::{CubeLut, CubeLutError, MAX_CUBE_LUT_SIZE, MIN_CUBE_LUT_SIZE};
 pub use document::{
     CameraComponent, CameraCursor, CharacterControllerComponent, ColliderComponent, ColliderShape,
-    DirectionalLightComponent, EnvironmentComponent, HeavyScript, LAYER_COUNT, LiteScript,
-    LodGroup, LodLevel, MAX_LOD_LEVELS, MAX_SCREEN_SHADER_PARAMS, MAX_SCREEN_SHADERS,
+    DirectionalLightComponent, EnvironmentComponent, HeavyScript, LAYER_COUNT, LOD_HYSTERESIS,
+    LiteScript, LodGroup, LodLevel, MAX_LOD_LEVELS, MAX_SCREEN_SHADER_PARAMS, MAX_SCREEN_SHADERS,
     MaterialAlphaMode, MaterialOverride, MeshRenderer, ParamValue, PointLightComponent,
     ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind, SceneAsset, SceneDocument,
     SceneError, SceneObject, SceneTransform, ScreenShaderRef, ScreenShaderStage,
@@ -80,7 +84,8 @@ pub use prefab::{
     expand_without_overrides,
 };
 pub use world::{
-    EnvironmentState, LightState, LocalLightState, LocalTransform, MAX_GENERATION,
-    MAX_LIVE_OBJECTS, MeshInstance, ObjectEdit, ObjectHandle, ParticleEmitterInstance, SceneFrame,
-    SceneReplacement, SceneWarning, SpawnOptions, World, WorldObject,
+    EnvironmentState, LOD_REFERENCE_FOV, LightState, LocalLightState, LocalTransform, LodSelector,
+    MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance, ObjectEdit, ObjectHandle,
+    ParticleEmitterInstance, SceneFrame, SceneReplacement, SceneWarning, SpawnOptions, World,
+    WorldObject, quat_from_yxz_degrees, yxz_degrees_from_quat,
 };

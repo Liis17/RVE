@@ -5,6 +5,7 @@ RVE — игровой движок на Rust с рабочим оконным �
 ## Архитектура
 
 - [[Architecture|Архитектура]] — устройство workspace, зависимости, поток кадра и ограничения
+- [[Glossary|Словарь терминов]] — ресурсы, префабы и смена сцены
 
 ## Компоненты
 
@@ -18,27 +19,29 @@ RVE — игровой движок на Rust с рабочим оконным �
 | [[Engine/EngineGui]] | Игровой UI: формат `.rveui`, layout, интерактивные виджеты и draw list |
 | [[Engine/EngineMaterials]] | Форматы .rvemat/.rveshader, shader properties и renderer material contract |
 | [[Engine/EngineFiles]] | Канонические пути и позиционное чтение файлов |
-| [[Engine/EnginePak]] | Формат RVEPAK, builder manifest, CLI и межархивный каталог |
+| [[Engine/EnginePak]] | Формат RVEPAK, builder manifest, CLI, межархивный каталог и кеш сжатых блоков |
 | [[Engine/EngineResources]] | Фоновое чтение loose и packed бинарных ресурсов |
 | [[Engine/EngineAssets]] | Пути ресурсов, загрузка моделей FBX, текстур PNG и Radiance HDR environments |
 | [[Engine/EnginePhysics]] | Геометрия, столкновения, solver и fixed-step physics world |
+| [[Engine/EngineNav]] | CPU-конвейер запекания навигационной сетки и бюджет его heightfield-стадий |
 | [[Engine/EngineScene]] | Формат сцен `.rvescene`, runtime-граф `World` со spawn/despawn и CPU-переносом persistent roots, камеры, трансформации и свет |
-| [[Engine/EnginePostProcess]] | Формат `.postprocess`, разрешение с legacy `[color]`, порядок проходов экспозиции, bloom, GTAO и composite |
-| [[Engine/EngineScreenShaders]] | Пользовательские GLSL-шейдеры камеры: стадии `before_post`/`after_post`, prelude, проверка IR, ABI 14, Lua и редактор |
+| [[Engine/EnginePostProcess]] | Формат `.postprocess` и LUT `.cube`, разрешение с legacy `[color]`, порядок проходов экспозиции, bloom, GTAO и composite |
+| [[Engine/EngineScreenShaders]] | Пользовательские GLSL-шейдеры камеры: стадии `before_post`/`after_post`, prelude, проверка IR, гостевой API, Lua и редактор |
 | [[Engine/EngineScript]] | Lua host и ABI-загрузка Rust-скриптов, lifecycle, spawn/destroy и отмена Lua |
 | [[Engine/EngineAudio]] | Звук: декодирование WAV/Ogg, микшер на `cpal`, мост сцены и Play |
 | [[Engine/EngineInput]] | Геймпады: `gilrs`-бэкенд, перевод событий, слоты 1–4, фокусный гейт снимка и вибрация |
 | [[Engine/EngineAnimation]] | Скелетная анимация: позы, клипы, blend tree, one-shot с переходом, палитры skinning и мост аниматоров |
 | [[Engine/EngineNetwork]] | Сеть: UDP-протокол с шифрованием и рукопожатием, sans-IO Server/Client, репликация объектов, снимки и мост к миру |
-| [[Engine/EngineConsole]] | Ограниченный буфер лога, команды и общий egui developer console |
+| [[Engine/EngineConsole]] | Ограниченный буфер лога, кольцо последних строк для отчётов о падении, упорядоченный каталог команд с поиском по ссылкам и общий egui developer console |
 | [[Engine/RveSdk]] | C ABI и гостевой API для игровых Rust-скриптов в `cdylib` |
-| [[Engine/EngineRuntime]] | Runtime игры: layout проекта, потоки сцены, скриптов и рендера, быстрые и тяжёлые префабы, сетевой режим и выделенный сервер `rve-server`, завершение и коды выхода |
-| [[Engine/RveBuild]] | Сборка релиза проекта в player и набор RVEPAK |
+| [[Engine/EngineRuntime]] | Runtime игры: layout проекта, потоки сцены, скриптов и рендера, быстрые и тяжёлые префабы, сетевой режим и выделенный сервер `rve-server`, отчёты о падении (текстовые и minidump через `rve-crash-monitor`), завершение и коды выхода |
+| [[Engine/RvePlayIpc]] | Протокол Play в отдельном процессе: строки stdin/stdout с маркером, сообщения `hello`/`status`/`log`/`exit` и `start`/`stop`, версия протокола |
+| [[Engine/RveBuild]] | Сборка релиза проекта в player, сервер и монитор падений `rve-crash-monitor` и набор RVEPAK |
 | [[Engine/Sandbox]] | Пример приложения и CLI для проверки движка |
 | [[Engine/RveEditor]] | Графический редактор сцен на egui: панели, правки с undo, вьюпорт и Play |
 | [[Engine/EngineMcp]] | Локальный MCP-сервер редактора: Streamable HTTP на `127.0.0.1`, сессии, права и очередь вызовов |
 
-Пустой модуль `engine-neural` описан в [[Architecture]]; отдельной заметки для него нет.
+Заглушка `engine-neural` без потребителей описана в [[Architecture]]; отдельной заметки для него нет.
 
 ## Обновление памяти
 

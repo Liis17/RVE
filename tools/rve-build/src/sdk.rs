@@ -2,6 +2,7 @@ use crate::error::BuildError;
 use crate::platform;
 use crate::player;
 use crate::temporary::TempDir;
+use engine_assets::PREBUILT_MODEL_VERSION;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,13 +16,24 @@ pub(crate) struct SdkManifest {
     target: String,
     #[serde(default)]
     pub(crate) dlss_enabled: bool,
+    #[serde(default)]
+    pub(crate) prebuilt_model_version: u32,
+}
+
+/// Игрок и монитор, собранные cargo в checkout. Оба пути берутся из `compiler-artifact` в выводе cargo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckoutPlayer {
+    pub(crate) executable: PathBuf,
+    pub(crate) crash_monitor: PathBuf,
 }
 
 #[derive(Debug)]
 pub(crate) enum PlayerLocation {
-    Checkout(PathBuf),
+    Checkout(CheckoutPlayer),
     Sdk {
         executable: PathBuf,
+        /// `None` у SDK, собранного до появления монитора падений.
+        crash_monitor: Option<PathBuf>,
         manifest: SdkManifest,
     },
 }
@@ -29,7 +41,7 @@ pub(crate) enum PlayerLocation {
 pub(crate) fn locate_player_in(
     executable_dir: &Path,
     flavor: player::PlayerFlavor,
-    checkout_player: impl FnOnce(player::PlayerFlavor) -> Result<PathBuf, BuildError>,
+    checkout_player: impl FnOnce(player::PlayerFlavor) -> Result<CheckoutPlayer, BuildError>,
 ) -> Result<PlayerLocation, BuildError> {
     locate_player_in_with_dlss(executable_dir, flavor, false, checkout_player)
 }
@@ -38,7 +50,7 @@ pub(crate) fn locate_player_in_with_dlss(
     executable_dir: &Path,
     flavor: player::PlayerFlavor,
     requires_dlss: bool,
-    checkout_player: impl FnOnce(player::PlayerFlavor) -> Result<PathBuf, BuildError>,
+    checkout_player: impl FnOnce(player::PlayerFlavor) -> Result<CheckoutPlayer, BuildError>,
 ) -> Result<PlayerLocation, BuildError> {
     let marker = executable_dir.join(SDK_MARKER);
     let contents = match fs::read_to_string(&marker) {
@@ -65,7 +77,7 @@ pub(crate) fn locate_player_in_with_dlss(
             marker.display()
         ))
     })?;
-    validate_sdk_manifest(&manifest)?;
+    validate_sdk_manifest(&manifest, flavor != player::PlayerFlavor::Dev)?;
     if requires_dlss && !manifest.dlss_enabled {
         return Err(BuildError::operational(
             "этот SDK player собран без DLSS; пересоберите SDK с RVE_DLSS_SDK, указывающим на NVIDIA DLSS SDK",
@@ -79,8 +91,10 @@ pub(crate) fn locate_player_in_with_dlss(
             executable.display()
         )));
     }
+    let crash_monitor = executable_dir.join(crash_monitor_filename());
     Ok(PlayerLocation::Sdk {
         executable,
+        crash_monitor: crash_monitor.is_file().then_some(crash_monitor),
         manifest,
     })
 }
@@ -89,7 +103,10 @@ fn parse_sdk_manifest(contents: &str) -> Result<SdkManifest, String> {
     toml::from_str(contents).map_err(|error| error.to_string())
 }
 
-fn validate_sdk_manifest(manifest: &SdkManifest) -> Result<(), BuildError> {
+fn validate_sdk_manifest(
+    manifest: &SdkManifest,
+    require_prebuilt_models: bool,
+) -> Result<(), BuildError> {
     let expected_abi = rve_sdk::abi::RVE_SCRIPT_ABI_VERSION;
     if manifest.abi_version != expected_abi {
         return Err(BuildError::operational(format!(
@@ -104,7 +121,29 @@ fn validate_sdk_manifest(manifest: &SdkManifest) -> Result<(), BuildError> {
             manifest.target
         )));
     }
+    if require_prebuilt_models && manifest.prebuilt_model_version != PREBUILT_MODEL_VERSION {
+        let sdk_model_format = if manifest.prebuilt_model_version == 0 {
+            "маркер SDK не содержит версию формата готовой модели".to_owned()
+        } else {
+            format!(
+                "SDK player читает готовые модели формата v{}",
+                manifest.prebuilt_model_version
+            )
+        };
+        return Err(BuildError::operational(format!(
+            "{sdk_model_format}; rve-build требует формат v{PREBUILT_MODEL_VERSION}; обновите SDK"
+        )));
+    }
     Ok(())
+}
+
+/// Имя монитора падений рядом с игроком и сервером в SDK и в release.
+pub(crate) fn crash_monitor_filename() -> &'static str {
+    if cfg!(windows) {
+        "rve-crash-monitor.exe"
+    } else {
+        "rve-crash-monitor"
+    }
 }
 
 /// Имя исполняемого файла варианта player или сервера рядом с rve-build и в release-раскладке.
@@ -157,18 +196,16 @@ pub(crate) fn build_sdk(
         &executable_dir,
         player::PlayerFlavor::Distribution,
         |flavor| {
-            player::build_sdk_binary(
-                "rve-player",
-                flavor == player::PlayerFlavor::Distribution,
-                dlss_enabled,
-            )
+            player::build_sdk_player(flavor == player::PlayerFlavor::Distribution, dlss_enabled)
         },
     )?;
-    let rve_player = checkout_player_for_sdk(location)?;
-    let rve_player_dev = player::build_sdk_binary("rve-player", false, dlss_enabled)?;
-    let rve_server = player::build_sdk_binary("rve-server", true, false)?;
-    let rve_editor = player::build_sdk_binary("rve-editor", false, false)?;
-    let rve_build = player::build_sdk_binary("rve-build", false, false)?;
+    let checkout = checkout_player_for_sdk(location)?;
+    let rve_player = checkout.executable;
+    let rve_crash_monitor = checkout.crash_monitor;
+    let rve_player_dev = player::build_sdk_binary("rve-player", false, dlss_enabled, false)?;
+    let rve_server = player::build_sdk_binary("rve-server", true, false, true)?;
+    let rve_editor = player::build_sdk_binary("rve-editor", false, false, false)?;
+    let rve_build = player::build_sdk_binary("rve-build", false, false, false)?;
 
     let output_parent = output.parent().ok_or_else(|| {
         BuildError::input(format!(
@@ -226,11 +263,13 @@ pub(crate) fn build_sdk(
             rve_player: &rve_player,
             rve_player_dev: &rve_player_dev,
             rve_server: &rve_server,
+            rve_crash_monitor: &rve_crash_monitor,
             rve_sdk: &root.join("engine/rve-sdk"),
             engine_version: env!("CARGO_PKG_VERSION"),
             abi_version: rve_sdk::abi::RVE_SCRIPT_ABI_VERSION,
             target: &current_target(),
             dlss_enabled,
+            prebuilt_model_version: PREBUILT_MODEL_VERSION,
         },
     )?;
 
@@ -246,9 +285,9 @@ pub(crate) fn build_sdk(
     }
 }
 
-fn checkout_player_for_sdk(location: PlayerLocation) -> Result<PathBuf, BuildError> {
+fn checkout_player_for_sdk(location: PlayerLocation) -> Result<CheckoutPlayer, BuildError> {
     match location {
-        PlayerLocation::Checkout(executable) => Ok(executable),
+        PlayerLocation::Checkout(checkout) => Ok(checkout),
         PlayerLocation::Sdk { .. } => Err(BuildError::operational(
             "команда `sdk` доступна только в checkout-режиме rve-build",
         )),
@@ -262,11 +301,13 @@ struct SdkSources<'a> {
     rve_player: &'a Path,
     rve_player_dev: &'a Path,
     rve_server: &'a Path,
+    rve_crash_monitor: &'a Path,
     rve_sdk: &'a Path,
     engine_version: &'a str,
     abi_version: u32,
     target: &'a str,
     dlss_enabled: bool,
+    prebuilt_model_version: u32,
 }
 
 fn assemble_sdk_layout(staging: &Path, sources: &SdkSources<'_>) -> Result<(), BuildError> {
@@ -288,6 +329,10 @@ fn assemble_sdk_layout(staging: &Path, sources: &SdkSources<'_>) -> Result<(), B
         sources.rve_server,
         &staging.join(player_filename(player::PlayerFlavor::Server)),
     )?;
+    player::copy_file(
+        sources.rve_crash_monitor,
+        &staging.join(crash_monitor_filename()),
+    )?;
 
     let sdk_directory = staging.join("rve-sdk");
     player::create_dir_all(&sdk_directory)?;
@@ -298,8 +343,12 @@ fn assemble_sdk_layout(staging: &Path, sources: &SdkSources<'_>) -> Result<(), B
     copy_directory(&sources.rve_sdk.join("src"), &sdk_directory.join("src"))?;
 
     let marker = format!(
-        "engine_version = {:?}\nabi_version = {}\ntarget = {:?}\ndlss_enabled = {}\n",
-        sources.engine_version, sources.abi_version, sources.target, sources.dlss_enabled
+        "engine_version = {:?}\nabi_version = {}\ntarget = {:?}\ndlss_enabled = {}\nprebuilt_model_version = {}\n",
+        sources.engine_version,
+        sources.abi_version,
+        sources.target,
+        sources.dlss_enabled,
+        sources.prebuilt_model_version
     );
     fs::write(staging.join(SDK_MARKER), marker).map_err(|error| {
         BuildError::operational(format!("не удалось записать SDK-маркер: {error}"))
@@ -406,18 +455,20 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), BuildError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PlayerLocation, SdkManifest, SdkSources, assemble_sdk_layout, checkout_player_for_sdk,
-        current_target, locate_player_in, locate_player_in_with_dlss, player_filename,
+        CheckoutPlayer, PlayerLocation, SdkManifest, SdkSources, assemble_sdk_layout,
+        checkout_player_for_sdk, crash_monitor_filename, current_target, locate_player_in,
+        locate_player_in_with_dlss, player_filename,
     };
     use crate::error::BuildError;
     use crate::player::PlayerFlavor;
     use crate::temporary::TempDir;
+    use engine_assets::PREBUILT_MODEL_VERSION;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn sdk_marker(abi_version: u32, target: &str) -> String {
         format!(
-            "engine_version = \"0.1.0\"\nabi_version = {abi_version}\ntarget = \"{target}\"\ndlss_enabled = false\n"
+            "engine_version = \"0.1.0\"\nabi_version = {abi_version}\ntarget = \"{target}\"\ndlss_enabled = false\nprebuilt_model_version = {PREBUILT_MODEL_VERSION}\n"
         )
     }
 
@@ -465,16 +516,62 @@ mod tests {
         assert!(!destination.join("src/obsolete.rs").exists());
     }
 
+    /// Checkout-локатор в тестах: монитор лежит рядом с игроком.
+    fn checkout_at(executable: &Path) -> Result<CheckoutPlayer, BuildError> {
+        Ok(CheckoutPlayer {
+            executable: executable.to_owned(),
+            crash_monitor: executable.with_file_name(crash_monitor_filename()),
+        })
+    }
+
+    #[test]
+    fn sdk_without_crash_monitor_is_located_with_none() {
+        let root = temp_dir("rve-sdk-no-monitor");
+        fs::write(
+            root.path().join("rve-sdk.toml"),
+            sdk_marker(rve_sdk::abi::RVE_SCRIPT_ABI_VERSION, &current_target()),
+        )
+        .unwrap();
+        let executable = root.path().join(player_name());
+        fs::write(&executable, b"prebuilt player").unwrap();
+
+        let found = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
+            panic!("checkout must not be used")
+        })
+        .unwrap();
+        assert!(matches!(
+            found,
+            PlayerLocation::Sdk {
+                crash_monitor: None,
+                ..
+            }
+        ));
+
+        let monitor = root.path().join(crash_monitor_filename());
+        fs::write(&monitor, b"monitor").unwrap();
+        let found = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
+            panic!("checkout must not be used")
+        })
+        .unwrap();
+        assert!(matches!(
+            found,
+            PlayerLocation::Sdk { crash_monitor: Some(ref path), .. } if *path == monitor
+        ));
+    }
+
     #[test]
     fn marker_absence_selects_checkout_and_calls_injected_locator() {
         let root = temp_dir("rve-sdk-no-marker");
         let checkout_player = PathBuf::from("checkout/rve-player");
         let found = locate_player_in(root.path(), PlayerFlavor::Dev, |flavor| {
             assert_eq!(flavor, PlayerFlavor::Dev);
-            Ok(checkout_player.clone())
+            checkout_at(&checkout_player)
         })
         .unwrap();
-        assert!(matches!(found, PlayerLocation::Checkout(path) if path == checkout_player));
+        assert!(matches!(
+            found,
+            PlayerLocation::Checkout(ref checkout) if checkout.executable == checkout_player
+        ));
     }
 
     #[test]
@@ -507,8 +604,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             found,
-            PlayerLocation::Sdk { executable: path, manifest }
-                if path == executable && manifest.engine_version == "0.1.0"
+            PlayerLocation::Sdk { executable: path, manifest, .. }
+                if path == executable
+                    && manifest.engine_version == "0.1.0"
+                    && manifest.prebuilt_model_version == PREBUILT_MODEL_VERSION
         ));
     }
 
@@ -530,6 +629,66 @@ mod tests {
         assert!(
             matches!(found, PlayerLocation::Sdk { executable: path, .. } if path == executable)
         );
+    }
+
+    #[test]
+    fn old_sdk_marker_is_accepted_for_dev_run_but_rejected_for_distribution_build() {
+        let root = temp_dir("rve-sdk-old-model-format");
+        fs::write(
+            root.path().join("rve-sdk.toml"),
+            format!(
+                "engine_version = \"0.1.0\"\nabi_version = {}\ntarget = {:?}\ndlss_enabled = false\n",
+                rve_sdk::abi::RVE_SCRIPT_ABI_VERSION,
+                current_target()
+            ),
+        )
+        .unwrap();
+        fs::write(root.path().join(dev_player_name()), b"dev player").unwrap();
+        fs::write(root.path().join(player_name()), b"release player").unwrap();
+
+        let dev = locate_player_in(root.path(), PlayerFlavor::Dev, |_| {
+            panic!("checkout must not be used")
+        })
+        .unwrap();
+        assert!(matches!(
+            dev,
+            PlayerLocation::Sdk { manifest, .. } if manifest.prebuilt_model_version == 0
+        ));
+
+        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
+            panic!("checkout must not be used")
+        })
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("не содержит версию формата готовой модели"));
+        assert!(message.contains(&format!(
+            "rve-build требует формат v{PREBUILT_MODEL_VERSION}"
+        )));
+        assert!(message.contains("обновите SDK"));
+    }
+
+    #[test]
+    fn sdk_marker_rejects_a_different_prebuilt_model_version_for_build() {
+        let root = temp_dir("rve-sdk-wrong-model-format");
+        let marker = sdk_marker(rve_sdk::abi::RVE_SCRIPT_ABI_VERSION, &current_target()).replace(
+            &format!("prebuilt_model_version = {PREBUILT_MODEL_VERSION}"),
+            &format!("prebuilt_model_version = {}", PREBUILT_MODEL_VERSION + 1),
+        );
+        fs::write(root.path().join("rve-sdk.toml"), marker).unwrap();
+
+        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
+            panic!("checkout must not be used")
+        })
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&format!(
+            "SDK player читает готовые модели формата v{}",
+            PREBUILT_MODEL_VERSION + 1
+        )));
+        assert!(message.contains(&format!(
+            "rve-build требует формат v{PREBUILT_MODEL_VERSION}"
+        )));
+        assert!(message.contains("обновите SDK"));
     }
 
     #[test]
@@ -582,11 +741,13 @@ mod tests {
     fn sdk_command_is_rejected_when_the_current_player_location_is_sdk_mode() {
         let error = checkout_player_for_sdk(PlayerLocation::Sdk {
             executable: PathBuf::from("sdk/rve-player"),
+            crash_monitor: None,
             manifest: SdkManifest {
                 engine_version: "0.1.0".to_owned(),
                 abi_version: rve_sdk::abi::RVE_SCRIPT_ABI_VERSION,
                 target: current_target(),
                 dlss_enabled: false,
+                prebuilt_model_version: PREBUILT_MODEL_VERSION,
             },
         })
         .unwrap_err();
@@ -697,6 +858,7 @@ mod tests {
         fs::write(source.join("rve-player"), b"player binary").unwrap();
         fs::write(source.join("rve-player-dev"), b"dev player binary").unwrap();
         fs::write(source.join("rve-server"), b"server binary").unwrap();
+        fs::write(source.join(crash_monitor_filename()), b"monitor binary").unwrap();
         fs::write(
             sdk_source.join("Cargo.toml"),
             b"[package]\nname = \"rve-sdk\"\n",
@@ -742,6 +904,7 @@ mod tests {
         let rve_player = source.join("rve-player");
         let rve_player_dev = source.join("rve-player-dev");
         let rve_server = source.join("rve-server");
+        let rve_crash_monitor = source.join(crash_monitor_filename());
         let target = current_target();
         assemble_sdk_layout(
             &staging,
@@ -752,11 +915,13 @@ mod tests {
                 rve_player: &rve_player,
                 rve_player_dev: &rve_player_dev,
                 rve_server: &rve_server,
+                rve_crash_monitor: &rve_crash_monitor,
                 rve_sdk: &sdk_source,
                 engine_version: "0.1.0-test",
                 abi_version: 42,
                 target: &target,
                 dlss_enabled: true,
+                prebuilt_model_version: PREBUILT_MODEL_VERSION,
             },
         )
         .unwrap();
@@ -776,6 +941,10 @@ mod tests {
         assert_eq!(
             fs::read(staging.join(server_name())).unwrap(),
             b"server binary"
+        );
+        assert_eq!(
+            fs::read(staging.join(crash_monitor_filename())).unwrap(),
+            b"monitor binary"
         );
         assert_eq!(
             fs::read(staging.join("rve-sdk/Cargo.toml")).unwrap(),
@@ -803,5 +972,8 @@ mod tests {
         assert!(marker.contains("abi_version = 42"));
         assert!(marker.contains(&format!("target = \"{target}\"")));
         assert!(marker.contains("dlss_enabled = true"));
+        assert!(marker.contains(&format!(
+            "prebuilt_model_version = {PREBUILT_MODEL_VERSION}"
+        )));
     }
 }

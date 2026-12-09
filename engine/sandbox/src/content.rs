@@ -152,6 +152,7 @@ impl Content {
                         normal: vertex.normal,
                         uv: vertex.uv,
                         color: [1.0, 1.0, 1.0],
+                        tangent: vertex.tangent,
                     })
                     .collect(),
                 indices: mesh.indices,
@@ -370,6 +371,7 @@ mod tests {
             position,
             normal: [0.0, 0.0, 1.0],
             uv: [0.25, 0.75],
+            tangent: [0.0; 4],
         };
         Model {
             meshes: vec![
@@ -407,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn stress_scene_places_a_static_cube_grid_on_its_floor_with_shadowed_lights() {
+    fn stress_scene_lays_out_a_cube_grid_on_its_floor_with_shadowed_lights() {
         let content = Content::from_scene(Scene::Stress);
 
         assert_eq!(content.copies.len(), STRESS_GRID * STRESS_GRID);

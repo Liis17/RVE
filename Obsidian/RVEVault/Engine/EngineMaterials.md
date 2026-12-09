@@ -22,7 +22,7 @@ engine-scene задаёт форматы .rvemat и .rveshader без завис
 
 Файл — строгий TOML-документ с необязательным shader, alpha_mode (opaque, mask, blend), alpha_cutoff (конечный [0, 1], default 0.5), double_sided (default false) и таблицей [properties]. Без shader применяется встроенная Lit schema renderer. Значения свойств — конечное число, массив из 2–4 конечных чисел либо строка с canonical virtual path. Некорректные TOML, диапазоны и virtual paths дают MaterialAssetError с путём и, когда доступно, строкой.
 
-Встроенная Lit schema предоставляет base_color, metallic, roughness, emissive, opacity, normal_scale, occlusion_strength и карты base_color_texture, metallic_roughness_texture, normal_texture, emissive_texture, occlusion_texture. Цветовые данные используют sRGB, карты параметров — linear. Для выбранной schema отсутствующее значение получает объявленный default без предупреждения, несовместимое — default и предупреждение; ключи, которых нет в schema, сохраняются при редактировании, но не влияют на результат и тоже предупреждаются.
+Встроенная Lit schema предоставляет base_color, metallic, roughness, emissive, opacity, normal_scale, occlusion_strength и карты base_color_texture, metallic_roughness_texture, normal_texture, emissive_texture, occlusion_texture. Цветовые данные используют sRGB, карты параметров — linear. Слот `normal_texture` встроенного Lit (модельный материал, переопределение MeshRenderer.material и .rvemat) загружается с ролью `Normal`: mip-уровни нормализуются на CPU, runtime и редактор строят их в потоках загрузки (см. [[Engine/EngineRender]], [[Engine/EngineRuntime]]). Остальные слоты и все текстуры пользовательского shader, включая `fallback = normal`, загружаются с ролью `Color`. Для выбранной schema отсутствующее значение получает объявленный default без предупреждения, несовместимое — default и предупреждение; ключи, которых нет в schema, сохраняются при редактировании, но не влияют на результат и тоже предупреждаются.
 
 При назначении слота Lit .rvemat задаёт материал вместо FBX material этой части. Затем применяется MeshRenderer.texture как замена base-color, затем заданные поля legacy MeshRenderer.material. Если слот пуст, сохраняется FBX material и тот же texture/override порядок. Пользовательский shader применяет только объявленные properties; legacy MeshRenderer.texture и MeshRenderer.material к нему не применяются.
 
@@ -30,7 +30,7 @@ MaterialAsset::dependencies() возвращает уникальные пути
 
 ## Формат .rveshader
 
-Файл состоит из TOML header и GLSL body, разделённых строкой ---. Header содержит [shader] с lighting = "lit" (default) или "unlit" и упорядоченные [[properties]]:
+Файл состоит из TOML header и GLSL body, разделённых строкой ---. Header содержит [shader] с lighting = "lit" (default) или "unlit" и упорядоченные `[[properties]]`:
 
 - name — уникальный GLSL identifier; label необязателен и по умолчанию получается из name;
 - type — float, vec2, vec3, vec4, color или texture; default, min и max задают default и диапазон чисел;
@@ -44,7 +44,7 @@ GLSL body определяет void surface(inout Surface s). Surface несёт
 
 Renderer::create_surface_shader(&SurfaceShaderSource) компилирует SPIR-V для alpha Opaque, Mask и Blend, после чего создаёт четыре graphics pipelines: opaque, opaque-after-depth-prepass, mask и blend. Частичный сбой уничтожает уже созданные shader/pipeline объекты. Выбор pipeline учитывает ShaderId, alpha mode и проход; wireframe и overdraw debug draws используют встроенные pipelines.
 
-Material.shader: Option<ShaderId>, user_values: [[f32; 4]; 16] и user_textures: [Option<TextureId>; 8] передают выбранный Surface Shader и его фиксированные данные. create_material проверяет shader id, layout slots, texture ids и color spaces; нарушение shader-контракта возвращает RenderError::InvalidShader, а material/texture ошибки — InvalidMaterial. destroy_surface_shader возвращает ошибку, пока хоть один живой material ссылается на этот shader. Сначала уничтожаются такие materials, затем shader.
+Material.shader: Option<ShaderId>, `user_values: [[f32; 4]; 16]` и user_textures: [Option<TextureId>; 8] передают выбранный Surface Shader и его фиксированные данные. create_material проверяет shader id, layout slots, texture ids и color spaces; нарушение shader-контракта возвращает RenderError::InvalidShader, а material/texture ошибки — InvalidMaterial. destroy_surface_shader возвращает ошибку, пока хоть один живой material ссылается на этот shader. Сначала уничтожаются такие materials, затем shader.
 
 Пользовательский shader проходит через тот же Lit lighting path при lighting = "lit" либо не добавляет освещение при unlit. Ошибка shader/material не уничтожает прежнюю валидную GPU-версию при editor reload; для нового слота runtime и editor показывают magenta Lit error material и пишут ошибку в log/Console. Этот fallback принадлежит потребителям renderer, не renderer API.
 

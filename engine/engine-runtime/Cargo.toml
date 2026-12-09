@@ -1,6 +1,6 @@
 [package]
 name = "engine-runtime"
-version = "0.29.0"
+version = "0.41.0"
 edition.workspace = true
 license.workspace = true
 
@@ -10,20 +10,23 @@ path = "src/lib.rs"
 [features]
 dev-console = ["dep:egui", "dep:egui-winit", "dep:winit", "engine-ui/egui"]
 dlss = ["engine-render/dlss"]
+crash-dumps = ["dep:crash-handler", "dep:minidumper", "dep:getrandom"]
+fbx = ["engine-assets/fbx"]
 
 [dependencies]
 engine-core = { path = "../engine-core" }
 engine-console = { path = "../engine-console" }
+rve-play-ipc = { path = "../rve-play-ipc" }
+rve-crash-monitor = { path = "../rve-crash-monitor", default-features = false }
 engine-input = { path = "../engine-input" }
 egui = { workspace = true, optional = true }
 egui-winit = { workspace = true, optional = true }
-engine-assets = { path = "../engine-assets" }
+engine-assets = { path = "../engine-assets", default-features = false }
 engine-ui = { path = "../engine-ui", default-features = false }
 engine-files = { path = "../engine-files" }
 engine-gui = { path = "../engine-gui" }
 engine-audio = { path = "../engine-audio" }
 engine-animation = { path = "../engine-animation" }
-engine-neural = { path = "../engine-neural" }
 engine-network = { path = "../engine-network" }
 engine-physics = { path = "../engine-physics" }
 engine-platform = { path = "../engine-platform" }
@@ -31,6 +34,7 @@ engine-project = { path = "../engine-project" }
 engine-render = { path = "../engine-render" }
 engine-resources = { path = "../engine-resources" }
 engine-scene = { path = "../engine-scene" }
+engine-scene-render = { path = "../engine-scene-render" }
 engine-script = { path = "../engine-script" }
 engine-window = { path = "../engine-window" }
 epaint = "=0.36.2"
@@ -43,4 +47,10 @@ sysinfo.workspace = true
 winit = { workspace = true, optional = true }
 
 [dev-dependencies]
+engine-assets = { path = "../engine-assets", features = ["fbx"] }
 rve-sdk = { path = "../rve-sdk" }
+
+[target.'cfg(any(all(windows, target_arch = "x86_64"), target_os = "macos"))'.dependencies]
+crash-handler = { workspace = true, optional = true }
+minidumper = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }

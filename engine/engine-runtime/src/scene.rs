@@ -1,5 +1,7 @@
 use crate::game_ui::{PreparedUi, UiImageData, load_ui};
-use crate::pipeline::GpuSceneTable;
+use crate::pipeline::{GpuSceneTable, SkinLevel};
+use crate::prefabs::LoadError;
+use engine_animation::PaletteRemap;
 use engine_assets::{
     Assets, Model, ModelAlphaMode, ModelAnimation, ModelMaterial, ModelSkin, TextureData,
 };
@@ -9,28 +11,27 @@ use engine_physics::{
 };
 use engine_project::PhysicsSettings;
 use engine_render::{
-    AlphaMode, EnvironmentSource, Material, MaterialId, MeshId, ParticleBlend, ParticleBurst,
-    ParticleCollision, ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook, ParticleShape,
-    ParticleSizeKey, RenderError, Renderer, ShaderId, SkinVertex, SurfaceLighting, SurfaceProperty,
-    SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback, TextureColorSpace, TextureId,
-    Vertex,
+    AlphaMode, EnvironmentSource, Material, MaterialId, MeshId, NormalMipChain,
+    ParticleEmitterDesc, RenderError, Renderer, ShaderId, SkinVertex, SurfaceLighting,
+    SurfaceProperty, SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback,
+    TextureColorSpace, TextureId, TextureRole, Vertex,
 };
 use engine_resources::ResourceHandle;
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
     AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, MaterialAlphaMode,
-    MaterialAsset, MaterialOverride, MeshRenderer, ObjectHandle, ParticleBlendMode,
-    ParticleEmitterComponent, ParticleShapeComponent, PrefabTemplate, SceneDocument, SceneError,
-    ShaderAsset, ShaderColorSpace, ShaderLighting, ShaderPropertyKind, TextureFallback, World,
-    expand,
+    MaterialAsset, MaterialOverride, MeshRenderer, ObjectHandle, ParticleEmitterComponent,
+    PrefabTemplate, SceneDocument, SceneError, ShaderAsset, ShaderColorSpace, ShaderLighting,
+    ShaderPropertyKind, TextureFallback, World, expand,
 };
-use engine_scene::{CameraSettings, PostProcessSettings, resolve_post_process};
+use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_process};
+use engine_scene_render::particle_emitter_desc;
 use engine_script::{PrefabCatalog, PrefabKind, PrefabSpec};
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Ресурсы одного объекта с мешом: уровни LOD (модель и текстура) и замена материала.
 #[derive(Clone, Debug)]
@@ -65,6 +66,11 @@ pub(crate) struct PreparedRenderAssets {
     /// Исходники `.glsl` экранных шейдеров камер по пути. Заполняются только для игрового клиента:
     /// headless-сервер шейдеры не читает.
     pub screen_shaders: BTreeMap<String, String>,
+    /// 3D LUT цветокоррекции камер по каноническому пути `.cube`. Как и экранные шейдеры,
+    /// читаются только игровым клиентом.
+    pub color_luts: BTreeMap<String, CubeLut>,
+    /// Mip-цепочки normal map, построенные при подготовке (в потоке загрузки).
+    pub normal_chains: NormalChains,
 }
 
 #[derive(Default)]
@@ -73,6 +79,107 @@ pub(crate) struct PreparedMaterialAssets {
     pub textures: HashMap<String, TextureData>,
     pub material_assets: HashMap<String, Result<MaterialAsset, String>>,
     pub shader_assets: HashMap<String, Result<ShaderAsset, String>>,
+    pub normal_chains: NormalChains,
+}
+
+/// Mip-цепочки normal map для текстур, которые могут занять слот `normal_texture` встроенного
+/// Lit. Строятся при подготовке; ключи совпадают с ключами загрузки в `upload_material_texture`
+/// и `TextureSources`: модельные — путь модели и индекс текстуры, сценовые — путь. Текстура без
+/// цепочки (например, назначенная скриптом через `set_material`) строится на render thread.
+///
+/// Цепочка выдаётся один раз ([`NormalChains::take`]): после создания GPU-текстуры она уходит из
+/// подготовленных ресурсов и не живёт всю сессию. Повторное создание (после выселения из кэша)
+/// идёт по inline-пути.
+#[derive(Default)]
+pub(crate) struct NormalChains {
+    slots: Mutex<NormalChainSlots>,
+}
+
+#[derive(Default)]
+struct NormalChainSlots {
+    models: HashMap<String, HashMap<usize, NormalMipChain>>,
+    scene: HashMap<String, NormalMipChain>,
+}
+
+impl NormalChains {
+    /// Забирает цепочку из подготовленных ресурсов; повторный запрос вернёт `None`.
+    pub(crate) fn take(
+        &self,
+        model_path: &str,
+        source: &MaterialTextureSource,
+    ) -> Option<NormalMipChain> {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        match source {
+            MaterialTextureSource::Model(index) => slots.models.get_mut(model_path)?.remove(index),
+            MaterialTextureSource::Scene(path) => slots.scene.remove(path),
+        }
+    }
+
+    /// Строит цепочки для кандидатов: индексы normal-текстур мешей моделей и пути normal-текстур
+    /// материалов сцены (переопределения и `.rvemat` без шейдера). Кандидаты — надмножество
+    /// того, что выберет загрузка: лишняя цепочка стоит памяти, пропущенная даёт только
+    /// построение на render thread. Ошибка построения пропускает текстуру: загрузка повторит
+    /// построение и вернёт её ошибку, как и раньше. `None` — подготовка прервана через `stop`.
+    pub(crate) fn build(
+        enabled: bool,
+        models: &HashMap<String, Model>,
+        textures: &HashMap<String, TextureData>,
+        scene_paths: &BTreeSet<String>,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Self> {
+        if !enabled {
+            return Some(Self::default());
+        }
+        let mut chains = NormalChainSlots::default();
+        for (model_path, model) in models {
+            let indices = model
+                .meshes
+                .iter()
+                .filter_map(|mesh| mesh.material.normal_texture)
+                .collect::<BTreeSet<_>>();
+            for index in indices {
+                if stop() {
+                    return None;
+                }
+                let Some(texture) = model.textures.get(index) else {
+                    continue;
+                };
+                if let Some(chain) = build_normal_chain(model_path, texture) {
+                    chains
+                        .models
+                        .entry(model_path.clone())
+                        .or_default()
+                        .insert(index, chain);
+                }
+            }
+        }
+        for path in scene_paths {
+            if stop() {
+                return None;
+            }
+            let Some(texture) = textures.get(path) else {
+                continue;
+            };
+            if let Some(chain) = build_normal_chain(path, texture) {
+                chains.scene.insert(path.clone(), chain);
+            }
+        }
+        Some(Self {
+            slots: Mutex::new(chains),
+        })
+    }
+}
+
+fn build_normal_chain(owner: &str, texture: &TextureData) -> Option<NormalMipChain> {
+    match NormalMipChain::build(texture.width, texture.height, &texture.rgba) {
+        Ok(chain) => Some(chain),
+        Err(error) => {
+            log::warn!(
+                "[material] {owner}: mip-цепочка normal map не построена: {error}; цепочка строится при загрузке"
+            );
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -81,6 +188,7 @@ pub(crate) struct MaterialAssetView<'a> {
     pub textures: &'a HashMap<String, TextureData>,
     pub material_assets: &'a HashMap<String, Result<MaterialAsset, String>>,
     pub shader_assets: &'a HashMap<String, Result<ShaderAsset, String>>,
+    normal_chains: &'a NormalChains,
     fallback: Option<&'a PreparedRenderAssets>,
 }
 
@@ -91,6 +199,7 @@ impl<'a> MaterialAssetView<'a> {
             textures: &assets.textures,
             material_assets: &assets.material_assets,
             shader_assets: &assets.shader_assets,
+            normal_chains: &assets.normal_chains,
             fallback: None,
         }
     }
@@ -104,8 +213,20 @@ impl<'a> MaterialAssetView<'a> {
             textures: &assets.textures,
             material_assets: &assets.material_assets,
             shader_assets: &assets.shader_assets,
+            normal_chains: &assets.normal_chains,
             fallback,
         }
+    }
+
+    fn normal_chain(
+        &self,
+        model_path: &str,
+        source: &MaterialTextureSource,
+    ) -> Option<NormalMipChain> {
+        self.normal_chains.take(model_path, source).or_else(|| {
+            self.fallback
+                .and_then(|assets| assets.normal_chains.take(model_path, source))
+        })
     }
 
     fn model(&self, path: &str) -> Option<&'a Model> {
@@ -196,31 +317,110 @@ pub(crate) fn load_scene(
     resources: &ResourceHandle,
     assets: &Assets,
     scene_path: &str,
+    build_normal_chains: bool,
 ) -> Result<PreparedScene, String> {
-    let contents = read_utf8(resources, scene_path)?;
-    let document =
-        SceneDocument::parse(scene_path, &contents).map_err(|error| error.to_string())?;
-    let expansion = expand(&document, &mut |path| load_prefab(resources, path))
-        .map_err(|error| error.to_string())?;
+    load_scene_interruptible(resources, assets, scene_path, build_normal_chains, &|| {
+        false
+    })
+    .map_err(load_error_text)
+}
+
+/// Текст ошибки для вызовов без прерывания: их `interrupted` всегда ложный.
+fn load_error_text(error: LoadError) -> String {
+    match error {
+        LoadError::Interrupted => "подготовка сцены прервана".to_owned(),
+        LoadError::Failed(message) => message,
+    }
+}
+
+/// Синхронная CPU-фаза загрузки сцены с точками отмены между крупными операциями.
+pub(crate) fn load_scene_interruptible(
+    resources: &ResourceHandle,
+    assets: &Assets,
+    scene_path: &str,
+    build_normal_chains: bool,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<PreparedScene, LoadError> {
+    check_scene_interrupted(interrupted)?;
+    let contents = classify_scene_load(read_utf8(resources, scene_path), interrupted)?;
+    let document = classify_scene_load(
+        SceneDocument::parse(scene_path, &contents).map_err(|error| error.to_string()),
+        interrupted,
+    )?;
+    check_scene_interrupted(interrupted)?;
+    let expansion = classify_scene_load(
+        expand(&document, &mut |path| load_prefab(resources, path))
+            .map_err(|error| error.to_string()),
+        interrupted,
+    )?;
+    check_scene_interrupted(interrupted)?;
     let instanced = expansion.prefabs;
     let mut expanded = expansion.document;
     let scene_hash = engine_network::replication::scene_hash(&expanded);
-    let prefabs = load_fast_prefabs(resources, &mut expanded, &instanced)?;
-    let ui = load_ui(
+    let prefabs = classify_scene_load(
+        load_fast_prefabs(resources, &mut expanded, &instanced),
+        interrupted,
+    )?;
+    check_scene_interrupted(interrupted)?;
+    let ui = classify_scene_load(
+        load_ui(
+            resources,
+            assets,
+            expanded.assets.iter().map(|asset| &asset.path),
+        ),
+        interrupted,
+    )?;
+    check_scene_interrupted(interrupted)?;
+    let mut world = classify_scene_load(
+        World::from_document(&expanded).map_err(|error| error.to_string()),
+        interrupted,
+    )?;
+    classify_scene_load(
+        world
+            .resolve_physics_materials(&mut |path: &VirtualPath| {
+                read_utf8(resources, &format!("/{}", path.as_str()))
+            })
+            .map_err(|error| error.to_string()),
+        interrupted,
+    )?;
+    let mut prepared = prepare_scene_with_loaders_interruptible(
         resources,
         assets,
-        expanded.assets.iter().map(|asset| &asset.path),
+        scene_path,
+        world,
+        prefabs,
+        scene_hash,
+        build_normal_chains,
+        interrupted,
+        &mut |path: &str| assets.load_model(path).map_err(|error| error.to_string()),
+        &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
     )?;
-    let mut world = World::from_document(&expanded).map_err(|error| error.to_string())?;
-    world
-        .resolve_physics_materials(&mut |path: &VirtualPath| {
-            read_utf8(resources, &format!("/{}", path.as_str()))
-        })
-        .map_err(|error| error.to_string())?;
-    let mut prepared = prepare_scene(resources, assets, scene_path, world, prefabs, scene_hash)?;
+    check_scene_interrupted(interrupted)?;
     prepared.render_assets.ui_images = ui.images.clone();
     prepared.ui = ui;
     Ok(prepared)
+}
+
+fn check_scene_interrupted(interrupted: &dyn Fn() -> bool) -> Result<(), LoadError> {
+    if interrupted() {
+        Err(LoadError::Interrupted)
+    } else {
+        Ok(())
+    }
+}
+
+fn classify_scene_load<T>(
+    result: Result<T, String>,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<T, LoadError> {
+    match result {
+        Ok(value) => {
+            check_scene_interrupted(interrupted)?;
+            Ok(value)
+        }
+        Err(_) if interrupted() => Err(LoadError::Interrupted),
+        Err(error) => Err(LoadError::Failed(error)),
+    }
 }
 
 /// Раскрывает каждый `.rveprefab` из `[[assets]]` сцены в шаблон для spawn. Ассеты шаблонов
@@ -292,25 +492,6 @@ fn load_prefab(
     SceneDocument::parse_prefab(label, &text)
 }
 
-fn prepare_scene(
-    resources: &ResourceHandle,
-    assets: &Assets,
-    scene_path: &str,
-    world: World,
-    prefabs: PreparedPrefabs,
-    scene_hash: [u8; 32],
-) -> Result<PreparedScene, String> {
-    prepare_scene_with_model_loader(
-        resources,
-        assets,
-        scene_path,
-        world,
-        prefabs,
-        scene_hash,
-        |path| assets.load_model(path).map_err(|error| error.to_string()),
-    )
-}
-
 /// Ресурсы объектов сцены и шаблонов префабов, собранные за один проход. Модели и текстуры
 /// общие: объект сцены и префаб с одним FBX загружают его один раз.
 #[derive(Default)]
@@ -323,6 +504,8 @@ struct RenderAssetSet {
     environments: HashMap<String, Arc<EnvironmentSource>>,
     clips: HashMap<String, Arc<Vec<ModelAnimation>>>,
     lite_paths: BTreeSet<String>,
+    /// Normal-текстуры переопределений материала объектов (кандидаты для mip-цепочек).
+    normal_scene_paths: BTreeSet<String>,
 }
 
 /// Компоненты объекта, из которых готовятся его ресурсы. Одинаковы для объекта мира и для
@@ -335,15 +518,47 @@ struct ObjectParts<'a> {
     lite_scripts: &'a [LiteScript],
 }
 
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn prepare_scene_with_model_loader(
+    resources: &ResourceHandle,
+    assets: &Assets,
+    scene_path: &str,
+    world: World,
+    prefabs: PreparedPrefabs,
+    scene_hash: [u8; 32],
+    build_normal_chains: bool,
+    load_model: impl FnMut(&str) -> Result<Model, String>,
+) -> Result<PreparedScene, String> {
+    prepare_scene_with_loaders_interruptible(
+        resources,
+        assets,
+        scene_path,
+        world,
+        prefabs,
+        scene_hash,
+        build_normal_chains,
+        &|| false,
+        load_model,
+        |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
+    )
+    .map_err(load_error_text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_scene_with_loaders_interruptible(
     resources: &ResourceHandle,
     assets: &Assets,
     scene_path: &str,
     mut world: World,
     prefabs: PreparedPrefabs,
     scene_hash: [u8; 32],
+    build_normal_chains: bool,
+    interrupted: &dyn Fn() -> bool,
     mut load_model: impl FnMut(&str) -> Result<Model, String>,
-) -> Result<PreparedScene, String> {
+    mut load_texture: impl FnMut(&str) -> Result<TextureData, String>,
+) -> Result<PreparedScene, LoadError> {
+    check_scene_interrupted(interrupted)?;
     // Пути файлов камер собираются до изменения мира; каждый файл читается один раз.
     let cameras = world
         .objects()
@@ -368,19 +583,25 @@ fn prepare_scene_with_model_loader(
         .iter()
         .filter_map(|(_, settings, _)| settings.as_ref())
     {
+        check_scene_interrupted(interrupted)?;
         if !loaded_settings.contains_key(path) {
-            let source = read_utf8(resources, path)?;
-            let settings =
-                CameraSettings::parse(path, &source).map_err(|error| error.to_string())?;
+            let source = classify_scene_load(read_utf8(resources, path), interrupted)?;
+            let settings = classify_scene_load(
+                CameraSettings::parse(path, &source).map_err(|error| error.to_string()),
+                interrupted,
+            )?;
             loaded_settings.insert(path.clone(), settings);
         }
     }
     let mut loaded_post_process = HashMap::<String, PostProcessSettings>::new();
     for path in cameras.iter().filter_map(|(_, _, post)| post.as_ref()) {
+        check_scene_interrupted(interrupted)?;
         if !loaded_post_process.contains_key(path) {
-            let source = read_utf8(resources, path)?;
-            let settings =
-                PostProcessSettings::parse(path, &source).map_err(|error| error.to_string())?;
+            let source = classify_scene_load(read_utf8(resources, path), interrupted)?;
+            let settings = classify_scene_load(
+                PostProcessSettings::parse(path, &source).map_err(|error| error.to_string()),
+                interrupted,
+            )?;
             loaded_post_process.insert(path.clone(), settings);
         }
     }
@@ -388,7 +609,7 @@ fn prepare_scene_with_model_loader(
         if let Some(path) = settings_path {
             world
                 .set_camera_settings(*handle, loaded_settings[path])
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| LoadError::Failed(error.to_string()))?;
         }
     }
     for (handle, _, post_path) in &cameras {
@@ -397,13 +618,14 @@ fn prepare_scene_with_model_loader(
         let post_file = post_path.as_ref().map(|path| &loaded_post_process[path]);
         world
             .set_post_process(*handle, resolve_post_process(&camera_settings, post_file))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| LoadError::Failed(error.to_string()))?;
     }
 
     let mut set = RenderAssetSet::default();
     let mut objects = Vec::new();
     let mut particles = Vec::new();
     for object in world.objects() {
+        check_scene_interrupted(interrupted)?;
         let parts = ObjectParts {
             environment: object.environment.as_ref(),
             mesh_renderer: object.mesh_renderer.as_ref(),
@@ -411,12 +633,22 @@ fn prepare_scene_with_model_loader(
             animator: object.animator.as_ref(),
             lite_scripts: &object.lite_scripts,
         };
-        if let Some(model) = set.add_object(assets, scene_path, parts, &mut load_model)? {
+        if let Some(model) = set.add_object_interruptible(
+            assets,
+            scene_path,
+            parts,
+            &mut load_model,
+            &mut load_texture,
+            interrupted,
+        )? {
             objects.push((object.handle, model));
         }
-        if let Some(source) =
-            set.add_particle(assets, scene_path, object.particle_emitter.as_ref())?
-        {
+        if let Some(source) = set.add_particle_interruptible(
+            scene_path,
+            object.particle_emitter.as_ref(),
+            &mut load_texture,
+            interrupted,
+        )? {
             particles.push((object.handle, source));
         }
     }
@@ -427,6 +659,7 @@ fn prepare_scene_with_model_loader(
         let mut levels = Vec::with_capacity(template.objects().len());
         let mut emitters = Vec::with_capacity(template.objects().len());
         for object in template.objects() {
+            check_scene_interrupted(interrupted)?;
             let parts = ObjectParts {
                 environment: object.environment.as_ref(),
                 mesh_renderer: object.mesh_renderer.as_ref(),
@@ -434,11 +667,19 @@ fn prepare_scene_with_model_loader(
                 animator: None,
                 lite_scripts: &object.lite_scripts,
             };
-            levels.push(set.add_object(assets, scene_path, parts, &mut load_model)?);
-            emitters.push(set.add_particle(
+            levels.push(set.add_object_interruptible(
                 assets,
                 scene_path,
+                parts,
+                &mut load_model,
+                &mut load_texture,
+                interrupted,
+            )?);
+            emitters.push(set.add_particle_interruptible(
+                scene_path,
                 object.particle_emitter.as_ref(),
+                &mut load_texture,
+                interrupted,
             )?);
         }
         prefab_objects.insert(path.clone(), levels);
@@ -451,7 +692,17 @@ fn prepare_scene_with_model_loader(
             set.material_paths.insert(path.as_str().to_owned());
         }
     }
-    set.load_surface_assets(resources, assets, scene_path);
+    set.load_surface_assets_interruptible(resources, scene_path, interrupted, &mut load_texture)?;
+    check_scene_interrupted(interrupted)?;
+    let normal_chains = NormalChains::build(
+        build_normal_chains,
+        &set.models,
+        &set.textures,
+        &set.normal_scene_paths,
+        interrupted,
+    )
+    .ok_or(LoadError::Interrupted)?;
+    check_scene_interrupted(interrupted)?;
 
     let RenderAssetSet {
         models,
@@ -462,10 +713,15 @@ fn prepare_scene_with_model_loader(
         clips,
         lite_paths,
         material_paths: _,
+        normal_scene_paths: _,
     } = set;
     let mut sources = BTreeMap::new();
     for path in lite_paths {
-        sources.insert(path.clone(), read_utf8(resources, &path)?);
+        check_scene_interrupted(interrupted)?;
+        sources.insert(
+            path.clone(),
+            classify_scene_load(read_utf8(resources, &path), interrupted)?,
+        );
     }
 
     Ok(PreparedScene {
@@ -476,6 +732,7 @@ fn prepare_scene_with_model_loader(
         scene_hash,
         render_assets: PreparedRenderAssets {
             screen_shaders: BTreeMap::new(),
+            color_luts: BTreeMap::new(),
             models,
             textures,
             material_assets,
@@ -487,6 +744,7 @@ fn prepare_scene_with_model_loader(
             particles,
             prefab_particles,
             ui_images: BTreeMap::new(),
+            normal_chains,
         },
         prefabs,
     })
@@ -502,6 +760,29 @@ impl RenderAssetSet {
         parts: ObjectParts<'_>,
         load_model: &mut impl FnMut(&str) -> Result<Model, String>,
     ) -> Result<Option<ObjectModel>, String> {
+        self.add_object_interruptible(
+            assets,
+            scene_path,
+            parts,
+            load_model,
+            &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
+            &|| false,
+        )
+        .map_err(load_error_text)
+    }
+
+    fn add_object_interruptible(
+        &mut self,
+        assets: &Assets,
+        scene_path: &str,
+        parts: ObjectParts<'_>,
+        load_model: &mut impl FnMut(&str) -> Result<Model, String>,
+        load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Option<ObjectModel>, LoadError> {
+        if interrupted() {
+            return Err(LoadError::Interrupted);
+        }
         if let Some(path) = parts
             .environment
             .and_then(|environment| environment.hdr.as_ref())
@@ -510,7 +791,7 @@ impl RenderAssetSet {
             if let std::collections::hash_map::Entry::Vacant(entry) = self.environments.entry(key) {
                 let image = assets
                     .load_hdr(entry.key())
-                    .map_err(|error| format!("{scene_path}: {error}"))?;
+                    .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?;
                 entry.insert(Arc::new(EnvironmentSource::Equirect {
                     width: image.width,
                     height: image.height,
@@ -520,10 +801,13 @@ impl RenderAssetSet {
         }
         if let Some(animator) = parts.animator {
             for path in &animator.clips {
+                if interrupted() {
+                    return Err(LoadError::Interrupted);
+                }
                 if !self.clips.contains_key(path.as_str()) {
                     let animations = assets
                         .load_animations(&format!("/{}", path.as_str()))
-                        .map_err(|error| format!("{scene_path}: {error}"))?;
+                        .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?;
                     self.clips
                         .insert(path.as_str().to_owned(), Arc::new(animations));
                 }
@@ -538,7 +822,7 @@ impl RenderAssetSet {
             if let Some(group) = parts.lod_group {
                 for level in &group.levels {
                     let model_path = VirtualPath::parse(&level.model)
-                        .map_err(|error| format!("{scene_path}: {error}"))?
+                        .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?
                         .as_str()
                         .to_owned();
                     let texture_path = level
@@ -549,20 +833,34 @@ impl RenderAssetSet {
                         .map(|path| {
                             VirtualPath::parse(path)
                                 .map(|path| path.as_str().to_owned())
-                                .map_err(|error| format!("{scene_path}: {error}"))
+                                .map_err(|error| {
+                                    LoadError::Failed(format!("{scene_path}: {error}"))
+                                })
                         })
                         .transpose()?;
                     levels.push((model_path, replacement_texture));
                 }
             }
             let material = mesh.material.clone();
+            if let Some(path) = material
+                .as_ref()
+                .and_then(|material| material.normal_texture.as_ref())
+            {
+                self.normal_scene_paths.insert(path.as_str().to_owned());
+            }
             for path in mesh.materials.iter().flatten() {
                 self.material_paths.insert(path.as_str().to_owned());
             }
             for (model_path, _) in &levels {
+                if interrupted() {
+                    return Err(LoadError::Interrupted);
+                }
                 if !self.models.contains_key(model_path) {
-                    let model =
-                        load_model(model_path).map_err(|error| format!("{scene_path}: {error}"))?;
+                    let model = load_model(model_path)
+                        .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?;
+                    if interrupted() {
+                        return Err(LoadError::Interrupted);
+                    }
                     self.models.insert(model_path.clone(), model);
                 }
             }
@@ -582,11 +880,16 @@ impl RenderAssetSet {
                 }))
                 .collect::<Vec<_>>();
             for path in scene_texture_paths {
+                if interrupted() {
+                    return Err(LoadError::Interrupted);
+                }
                 if let std::collections::hash_map::Entry::Vacant(entry) = self.textures.entry(path)
                 {
-                    let texture = assets
-                        .load_texture(entry.key())
-                        .map_err(|error| format!("{scene_path}: {error}"))?;
+                    let texture = load_texture(entry.key())
+                        .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?;
+                    if interrupted() {
+                        return Err(LoadError::Interrupted);
+                    }
                     entry.insert(texture);
                 }
             }
@@ -614,9 +917,28 @@ impl RenderAssetSet {
         scene_path: &str,
         emitter: Option<&ParticleEmitterComponent>,
     ) -> Result<Option<ParticleSource>, String> {
+        self.add_particle_interruptible(
+            scene_path,
+            emitter,
+            &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
+            &|| false,
+        )
+        .map_err(load_error_text)
+    }
+
+    fn add_particle_interruptible(
+        &mut self,
+        scene_path: &str,
+        emitter: Option<&ParticleEmitterComponent>,
+        load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Option<ParticleSource>, LoadError> {
         let Some(emitter) = emitter else {
             return Ok(None);
         };
+        if interrupted() {
+            return Err(LoadError::Interrupted);
+        }
         let texture = emitter
             .texture
             .as_ref()
@@ -625,9 +947,11 @@ impl RenderAssetSet {
             && let std::collections::hash_map::Entry::Vacant(entry) =
                 self.textures.entry(path.clone())
         {
-            let data = assets
-                .load_texture(entry.key())
-                .map_err(|error| format!("{scene_path}: {error}"))?;
+            let data = load_texture(entry.key())
+                .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?;
+            if interrupted() {
+                return Err(LoadError::Interrupted);
+            }
             entry.insert(data);
         }
         Ok(Some(ParticleSource {
@@ -637,14 +961,33 @@ impl RenderAssetSet {
     }
 
     fn load_surface_assets(&mut self, resources: &ResourceHandle, assets: &Assets, owner: &str) {
+        self.load_surface_assets_interruptible(resources, owner, &|| false, &mut |path: &str| {
+            assets.load_texture(path).map_err(|error| error.to_string())
+        })
+        .expect("uninterruptible scene asset preparation cannot stop");
+    }
+
+    fn load_surface_assets_interruptible(
+        &mut self,
+        resources: &ResourceHandle,
+        owner: &str,
+        interrupted: &dyn Fn() -> bool,
+        load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
+    ) -> Result<(), LoadError> {
         let mut shader_paths = BTreeSet::new();
         for path in &self.material_paths {
+            if interrupted() {
+                return Err(LoadError::Interrupted);
+            }
             let parsed = read_utf8(resources, &format!("/{path}"))
                 .and_then(|source| {
                     MaterialAsset::parse(format!("/{path}"), &source)
                         .map_err(|error| error.to_string())
                 })
                 .map_err(|error| format!("{owner}: {error}"));
+            if interrupted() {
+                return Err(LoadError::Interrupted);
+            }
             if let Ok(material) = &parsed
                 && let Some(shader) = &material.shader
             {
@@ -653,12 +996,18 @@ impl RenderAssetSet {
             self.material_assets.insert(path.clone(), parsed);
         }
         for path in &shader_paths {
+            if interrupted() {
+                return Err(LoadError::Interrupted);
+            }
             let parsed = read_utf8(resources, &format!("/{path}"))
                 .and_then(|source| {
                     ShaderAsset::parse(format!("/{path}"), &source)
                         .map_err(|error| error.to_string())
                 })
                 .map_err(|error| format!("{owner}: {error}"));
+            if interrupted() {
+                return Err(LoadError::Interrupted);
+            }
             self.shader_assets.insert(path.clone(), parsed);
         }
         let mut texture_paths = BTreeSet::new();
@@ -679,6 +1028,12 @@ impl RenderAssetSet {
                 None => engine_scene::ShaderSchema::lit(),
             };
             let resolved = material.resolve(&schema);
+            // Без шейдера normal-слот — встроенный Lit, его текстура может стать Normal.
+            if material.shader.is_none()
+                && let Some(Some((path, _))) = resolved.textures.get(2)
+            {
+                self.normal_scene_paths.insert(path.as_str().to_owned());
+            }
             texture_paths.extend(
                 resolved
                     .textures
@@ -688,11 +1043,17 @@ impl RenderAssetSet {
             );
         }
         for path in texture_paths {
+            if interrupted() {
+                return Err(LoadError::Interrupted);
+            }
             if self.textures.contains_key(&path) {
                 continue;
             }
-            match assets.load_texture(&path) {
+            match load_texture(&path) {
                 Ok(texture) => {
+                    if interrupted() {
+                        return Err(LoadError::Interrupted);
+                    }
                     self.textures.insert(path, texture);
                 }
                 Err(error) => {
@@ -700,6 +1061,7 @@ impl RenderAssetSet {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -748,8 +1110,8 @@ pub(crate) struct MaterialUploadCaches {
 }
 
 pub(crate) struct GpuTextureCache<T> {
-    model: HashMap<(String, usize, TextureColorSpace), T>,
-    scene: HashMap<(String, TextureColorSpace), T>,
+    model: HashMap<(String, usize, TextureColorSpace, TextureRole), T>,
+    scene: HashMap<(String, TextureColorSpace, TextureRole), T>,
 }
 
 impl<T> Default for GpuTextureCache<T> {
@@ -1355,6 +1717,7 @@ pub(crate) struct PreparedTemplate {
     pub sources: BTreeMap<String, String>,
     /// `.rveui` шаблона и их ассеты: регистрируются в скриптах и загружаются в GPU при `PrefabReady`.
     pub ui: PreparedUi,
+    pub normal_chains: NormalChains,
 }
 
 /// Заспавненные объекты пока не получают анимацию: аниматор шаблона не готовится, и предупреждение
@@ -1378,6 +1741,7 @@ pub(crate) fn prepare_template(
     assets: &Assets,
     label: &str,
     template: &PrefabTemplate,
+    build_normal_chains: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<PreparedTemplate, String> {
     const STOPPED: &str = "подготовка префаба прервана";
@@ -1419,6 +1783,14 @@ pub(crate) fn prepare_template(
         }
     }
     set.load_surface_assets(resources, assets, label);
+    let normal_chains = NormalChains::build(
+        build_normal_chains,
+        &set.models,
+        &set.textures,
+        &set.normal_scene_paths,
+        stop,
+    )
+    .ok_or_else(|| STOPPED.to_owned())?;
     let RenderAssetSet {
         models,
         textures,
@@ -1428,6 +1800,7 @@ pub(crate) fn prepare_template(
         clips: _,
         lite_paths,
         material_paths: _,
+        normal_scene_paths: _,
     } = set;
     let mut sources = BTreeMap::new();
     for path in lite_paths {
@@ -1450,6 +1823,7 @@ pub(crate) fn prepare_template(
         particles,
         sources,
         ui,
+        normal_chains,
     })
 }
 
@@ -1515,6 +1889,71 @@ pub(crate) fn load_screen_shader_sources(
     sources
 }
 
+/// Создание LUT цветокоррекции; шов для тестов без GPU. Реализован для [`Renderer`].
+pub(crate) trait ColorLutGpu {
+    type Lut: Copy;
+
+    fn create_color_lut(&mut self, lut: &CubeLut) -> Result<Self::Lut, RenderError>;
+}
+
+impl ColorLutGpu for Renderer {
+    type Lut = engine_render::ColorLutId;
+
+    fn create_color_lut(&mut self, lut: &CubeLut) -> Result<Self::Lut, RenderError> {
+        Renderer::create_color_lut(self, lut.size(), lut.texels())
+    }
+}
+
+/// Создаёт LUT по разобранным файлам. Ошибка записывается в лог, LUT пропускается, и камера
+/// рисуется без неё, как с пропущенным экранным шейдером.
+pub(crate) fn upload_color_luts<G: ColorLutGpu>(
+    gpu: &mut G,
+    luts: &BTreeMap<String, CubeLut>,
+) -> HashMap<String, G::Lut> {
+    let mut ids = HashMap::with_capacity(luts.len());
+    for (path, lut) in luts {
+        match gpu.create_color_lut(lut) {
+            Ok(id) => {
+                ids.insert(path.clone(), id);
+            }
+            Err(error) => log::error!("LUT /{path} пропущена: {error}"),
+        }
+    }
+    ids
+}
+
+/// Канонические пути LUT цветокоррекции всех камер мира без повторов.
+pub(crate) fn color_lut_paths(world: &World) -> BTreeSet<String> {
+    world
+        .objects()
+        .iter()
+        .filter_map(|object| object.post_process.as_ref())
+        .filter_map(|post| post.color_grading.lut_path())
+        .map(|path| path.as_str().to_owned())
+        .collect()
+}
+
+/// Читает и разбирает LUT камер. Файл, который не читается или не разбирается, пропускается с
+/// записью в лог: `rve-build` проверяет LUT при сборке, а в разработке сцена продолжает работать.
+pub(crate) fn load_color_luts(
+    resources: &ResourceHandle,
+    world: &World,
+) -> BTreeMap<String, CubeLut> {
+    let mut luts = BTreeMap::new();
+    for path in color_lut_paths(world) {
+        let parsed = read_utf8(resources, &path).and_then(|source| {
+            CubeLut::parse(format!("/{path}"), &source).map_err(|error| error.to_string())
+        });
+        match parsed {
+            Ok(lut) => {
+                luts.insert(path, lut);
+            }
+            Err(error) => log::error!("LUT не загружена: {error}"),
+        }
+    }
+    luts
+}
+
 /// Как загрузка сцены отдаёт частицы объектов: эмиттеры создаются сразу, как при старте, либо
 /// отдаются описаниями, которые замена сцены создаёт по финальному хендлу объекта.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1528,6 +1967,7 @@ trait SceneUploadCleanupGpu {
     type Material: Copy + Eq + Hash;
     type Skin: Copy + Eq + Hash;
     type ScreenShader: Copy + Eq + Hash;
+    type ColorLut: Copy + Eq + Hash;
     type Particle: Copy + Eq + Hash;
     type UiTexture: Copy + Eq + Hash;
     type Texture: Copy + Eq + Hash;
@@ -1537,6 +1977,7 @@ trait SceneUploadCleanupGpu {
     fn destroy_material(&mut self, id: Self::Material) -> Result<(), String>;
     fn destroy_skin(&mut self, id: Self::Skin) -> Result<(), String>;
     fn destroy_screen_shader(&mut self, id: Self::ScreenShader) -> Result<(), String>;
+    fn destroy_color_lut(&mut self, id: Self::ColorLut) -> Result<(), String>;
     fn destroy_particle(&mut self, id: Self::Particle) -> Result<(), String>;
     fn destroy_ui_texture(&mut self, id: Self::UiTexture) -> Result<(), String>;
     fn destroy_texture(&mut self, id: Self::Texture) -> Result<(), String>;
@@ -1548,6 +1989,7 @@ impl SceneUploadCleanupGpu for Renderer {
     type Material = MaterialId;
     type Skin = engine_render::SkinId;
     type ScreenShader = engine_render::ScreenShaderId;
+    type ColorLut = engine_render::ColorLutId;
     type Particle = engine_render::ParticleEmitterId;
     type UiTexture = engine_render::UiTextureId;
     type Texture = TextureId;
@@ -1567,6 +2009,10 @@ impl SceneUploadCleanupGpu for Renderer {
 
     fn destroy_screen_shader(&mut self, id: Self::ScreenShader) -> Result<(), String> {
         Renderer::destroy_screen_shader(self, id).map_err(|error| error.to_string())
+    }
+
+    fn destroy_color_lut(&mut self, id: Self::ColorLut) -> Result<(), String> {
+        Renderer::destroy_color_lut(self, id).map_err(|error| error.to_string())
     }
 
     fn destroy_particle(&mut self, id: Self::Particle) -> Result<(), String> {
@@ -1591,6 +2037,7 @@ struct SceneUploadResources<G: SceneUploadCleanupGpu> {
     materials: HashSet<G::Material>,
     skins: HashSet<G::Skin>,
     screen_shaders: HashSet<G::ScreenShader>,
+    color_luts: HashSet<G::ColorLut>,
     particles: HashSet<G::Particle>,
     ui_textures: HashSet<G::UiTexture>,
     textures: HashSet<G::Texture>,
@@ -1604,6 +2051,7 @@ impl<G: SceneUploadCleanupGpu> Default for SceneUploadResources<G> {
             materials: HashSet::new(),
             skins: HashSet::new(),
             screen_shaders: HashSet::new(),
+            color_luts: HashSet::new(),
             particles: HashSet::new(),
             ui_textures: HashSet::new(),
             textures: HashSet::new(),
@@ -1637,6 +2085,11 @@ impl<G: SceneUploadCleanupGpu> SceneUploadResources<G> {
         for id in self.screen_shaders.drain() {
             if let Err(error) = gpu.destroy_screen_shader(id) {
                 log::error!("failed to release partially uploaded scene screen shader: {error}");
+            }
+        }
+        for id in self.color_luts.drain() {
+            if let Err(error) = gpu.destroy_color_lut(id) {
+                log::error!("failed to release partially uploaded scene color LUT: {error}");
             }
         }
         for id in self.ui_textures.drain() {
@@ -1737,12 +2190,13 @@ pub(crate) fn upload_scene(
     let mut material_dependencies = MaterialDependencyMap::new();
     let mut particle_texture_dependencies = HashSet::new();
     let material_assets = MaterialAssetView::from_scene(assets);
-    // Модели, которые анимирует хотя бы один объект сцены, загружаются со скином.
+    // Модели уровней объектов с `animator` загружаются со скином; мосту нужны только модели уровня 0.
     let animated = animated_model_paths(assets);
+    let skinned_paths = skinned_model_paths(assets);
 
     let result = (|| -> Result<GpuSceneTable, RenderError> {
         for (path, model) in &assets.models {
-            let skinned = animated.contains(path.as_str()) && model.skeleton.is_some();
+            let skinned = skinned_paths.contains(path.as_str()) && model.skeleton.is_some();
             let joint_count = model
                 .skeleton
                 .as_ref()
@@ -1757,6 +2211,7 @@ pub(crate) fn upload_scene(
                         normal: vertex.normal,
                         uv: vertex.uv,
                         color: [1.0; 3],
+                        tangent: vertex.tangent,
                     })
                     .collect::<Vec<_>>();
                 let mesh_id = match &mesh.skin {
@@ -1811,6 +2266,10 @@ pub(crate) fn upload_scene(
         created
             .screen_shaders
             .extend(table.screen_shaders.values().copied());
+        table.color_luts = upload_color_luts(renderer, &assets.color_luts);
+        created
+            .color_luts
+            .extend(table.color_luts.values().copied());
         for path in &animated {
             // Мосту нужны скелет и клипы; вершины остаются только в GPU-таблице.
             if let Some(model) = assets.models.get(*path) {
@@ -1844,14 +2303,39 @@ pub(crate) fn upload_scene(
                     .get(model_path)
                     .and_then(|model| model.skeleton.as_ref())
             {
-                // Экземпляр skinning на каждую часть уровня 0: выходные вершины живут отдельно.
-                let mut instances = Vec::with_capacity(levels[0].len());
-                for (mesh_id, _) in &levels[0] {
-                    let instance = renderer.create_skin_instance(*mesh_id)?;
-                    created.skins.insert(instance);
-                    instances.push(instance);
+                // Экземпляр skinning на каждую часть каждого уровня: выходные вершины живут
+                // отдельно. Уровень, скелет которого не переводится из палитры уровня 0,
+                // рисуется в bind pose.
+                let mut skins = Vec::with_capacity(levels.len());
+                for (level, ((level_path, _), meshes)) in
+                    object.levels.iter().zip(&levels).enumerate()
+                {
+                    let remap = if level == 0 {
+                        None
+                    } else {
+                        let remap = assets
+                            .models
+                            .get(level_path)
+                            .and_then(|model| model.skeleton.as_ref())
+                            .and_then(|lod| PaletteRemap::new(skeleton, lod));
+                        if remap.is_none() {
+                            log::warn!(
+                                "[animation] {level_path}: кости уровня LOD {level} не найдены в {model_path}; уровень рисуется без скиннинга"
+                            );
+                            skins.push(SkinLevel::default());
+                            continue;
+                        }
+                        remap.map(Arc::new)
+                    };
+                    let mut instances = Vec::with_capacity(meshes.len());
+                    for (mesh_id, _) in meshes {
+                        let instance = renderer.create_skin_instance(*mesh_id)?;
+                        created.skins.insert(instance);
+                        instances.push(instance);
+                    }
+                    skins.push(SkinLevel { instances, remap });
                 }
-                table.skin_instances.insert(*handle, instances);
+                table.skin_instances.insert(*handle, skins);
                 table
                     .joint_counts
                     .insert(*handle, skeleton.joints.len() as u32);
@@ -1952,6 +2436,18 @@ pub(crate) fn upload_scene(
     }
 }
 
+/// Пути моделей всех уровней LOD у объектов сцены с `animator`.
+fn skinned_model_paths(assets: &PreparedRenderAssets) -> HashSet<&str> {
+    assets
+        .objects
+        .iter()
+        .map(|(_, object)| object)
+        .filter(|object| object.animated)
+        .flat_map(|object| object.levels.iter())
+        .map(|(path, _)| path.as_str())
+        .collect()
+}
+
 /// Пути моделей уровня 0 у объектов сцены с `animator`.
 fn animated_model_paths(assets: &PreparedRenderAssets) -> HashSet<&str> {
     assets
@@ -1989,7 +2485,7 @@ fn particle_desc(
             ))?;
             Some(get_or_insert_gpu(
                 &mut texture_cache.scene,
-                (path.clone(), TextureColorSpace::Srgb),
+                (path.clone(), TextureColorSpace::Srgb, TextureRole::Color),
                 || {
                     renderer.create_texture_with_color_space(
                         data.width,
@@ -2003,73 +2499,6 @@ fn particle_desc(
         None => None,
     };
     Ok(particle_emitter_desc(&source.emitter, texture))
-}
-
-/// Переводит компонент сцены в описание эмиттера `engine-render`; проверка диапазонов — в engine-scene.
-pub(crate) fn particle_emitter_desc(
-    component: &ParticleEmitterComponent,
-    texture: Option<TextureId>,
-) -> ParticleEmitterDesc {
-    ParticleEmitterDesc {
-        capacity: component.capacity,
-        blend: match component.blend {
-            ParticleBlendMode::Additive => ParticleBlend::Additive,
-            ParticleBlendMode::Alpha => ParticleBlend::Alpha,
-        },
-        shape: match component.shape {
-            ParticleShapeComponent::Point {} => ParticleShape::Point,
-            ParticleShapeComponent::Sphere { radius } => ParticleShape::Sphere { radius },
-            ParticleShapeComponent::Cone { angle, radius } => ParticleShape::Cone { angle, radius },
-            ParticleShapeComponent::Box { half_extents } => ParticleShape::Box { half_extents },
-        },
-        rate: component.rate,
-        bursts: component
-            .bursts
-            .iter()
-            .map(|burst| ParticleBurst {
-                time: burst.time,
-                count: burst.count,
-            })
-            .collect(),
-        duration: component.duration,
-        looping: component.looping,
-        lifetime: component.lifetime,
-        speed: component.speed,
-        size: component.size,
-        rotation: component.rotation,
-        angular_velocity: component.angular_velocity,
-        gravity: component.gravity,
-        drag: component.drag,
-        color_over_life: component
-            .color_over_life
-            .iter()
-            .map(|key| ParticleColorKey {
-                time: key.time,
-                color: key.color,
-            })
-            .collect(),
-        size_over_life: component
-            .size_over_life
-            .iter()
-            .map(|key| ParticleSizeKey {
-                time: key.time,
-                size: key.size,
-            })
-            .collect(),
-        texture,
-        flipbook: ParticleFlipbook {
-            columns: component.flipbook.columns,
-            rows: component.flipbook.rows,
-            frames_per_second: component.flipbook.frames_per_second,
-        },
-        soft_distance: component.soft_distance,
-        collision: component.collision.map(|collision| ParticleCollision {
-            restitution: collision.restitution,
-            friction: collision.friction,
-            thickness: collision.thickness,
-        }),
-        seed: component.seed,
-    }
 }
 
 /// Уровни LOD объекта. Без замены материала и текстуры переиспользуются меши модели; иначе для
@@ -2177,6 +2606,7 @@ fn upload_resolved_material(
         renderer,
         resolved.base_color_texture.as_ref(),
         TextureColorSpace::Srgb,
+        TextureRole::Color,
         model_path,
         model,
         assets,
@@ -2186,6 +2616,7 @@ fn upload_resolved_material(
         renderer,
         resolved.metallic_roughness_texture.as_ref(),
         TextureColorSpace::Linear,
+        TextureRole::Color,
         model_path,
         model,
         assets,
@@ -2195,6 +2626,7 @@ fn upload_resolved_material(
         renderer,
         resolved.normal_texture.as_ref(),
         TextureColorSpace::Linear,
+        normal_texture_role(resolved),
         model_path,
         model,
         assets,
@@ -2204,6 +2636,7 @@ fn upload_resolved_material(
         renderer,
         resolved.emissive_texture.as_ref(),
         TextureColorSpace::Srgb,
+        TextureRole::Color,
         model_path,
         model,
         assets,
@@ -2213,6 +2646,7 @@ fn upload_resolved_material(
         renderer,
         resolved.occlusion_texture.as_ref(),
         TextureColorSpace::Linear,
+        TextureRole::Color,
         model_path,
         model,
         assets,
@@ -2221,7 +2655,7 @@ fn upload_resolved_material(
     let mut user_textures = [None; 8];
     for (slot, source) in resolved.user_texture_sources.iter().enumerate() {
         let Some(source) = source else { continue };
-        let key = (source.path.clone(), source.color_space);
+        let key = (source.path.clone(), source.color_space, TextureRole::Color);
         let data = assets.texture(&source.path).ok_or_else(|| {
             RenderError::InvalidTexture(format!(
                 "ресурсная текстура /{} отсутствует или не загружена",
@@ -2387,10 +2821,21 @@ fn upload_error_material(
     Ok(material)
 }
 
+/// Роль слота `normal_texture`: `Normal` только у встроенного Lit, пользовательский шейдер — `Color`.
+pub(crate) fn normal_texture_role(resolved: &ResolvedMaterial) -> TextureRole {
+    if resolved.shader_path.is_none() {
+        TextureRole::Normal
+    } else {
+        TextureRole::Color
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upload_material_texture(
     renderer: &mut Renderer,
     source: Option<&MaterialTextureSource>,
     color_space: TextureColorSpace,
+    role: TextureRole,
     model_path: &str,
     model: &Model,
     assets: MaterialAssetView<'_>,
@@ -2399,54 +2844,77 @@ fn upload_material_texture(
     let Some(source) = source else {
         return Ok(None);
     };
+    // Цепочка забирается только при создании GPU-текстуры (промах кэша).
     let texture_id = match source {
         MaterialTextureSource::Model(index) => {
-            let key = (model_path.to_owned(), *index, color_space);
+            let key = (model_path.to_owned(), *index, color_space, role);
             let texture = model.textures.get(*index).ok_or_else(|| {
                 RenderError::InvalidTexture(format!(
                     "модель {model_path:?} ссылается на отсутствующую текстуру {index}"
                 ))
             })?;
             get_or_insert_gpu(&mut texture_cache.model, key, || {
-                renderer.create_texture_with_color_space(
-                    texture.width,
-                    texture.height,
-                    &texture.rgba,
-                    color_space,
-                )
+                let chain = (role == TextureRole::Normal)
+                    .then(|| assets.normal_chain(model_path, source))
+                    .flatten();
+                create_material_texture(renderer, texture, color_space, role, chain)
             })?
         }
         MaterialTextureSource::Scene(path) => {
-            let key = (path.clone(), color_space);
+            let key = (path.clone(), color_space, role);
             let texture = assets.texture(path).ok_or({
                 RenderError::InvalidState("CPU-текстура отсутствует в таблице GPU-ресурсов")
             })?;
             get_or_insert_gpu(&mut texture_cache.scene, key, || {
-                renderer.create_texture_with_color_space(
-                    texture.width,
-                    texture.height,
-                    &texture.rgba,
-                    color_space,
-                )
+                let chain = (role == TextureRole::Normal)
+                    .then(|| assets.normal_chain(model_path, source))
+                    .flatten();
+                create_material_texture(renderer, texture, color_space, role, chain)
             })?
         }
     };
     Ok(Some(texture_id))
 }
 
+/// GPU-текстура материала: готовая mip-цепочка normal map загружается без вычислений, иначе
+/// цепочка строится здесь (путь для текстур без подготовленной цепочки).
+fn create_material_texture(
+    renderer: &mut Renderer,
+    texture: &TextureData,
+    color_space: TextureColorSpace,
+    role: TextureRole,
+    chain: Option<NormalMipChain>,
+) -> Result<TextureId, RenderError> {
+    match chain {
+        Some(chain) => renderer.create_texture_from_mip_chain(&chain),
+        None => renderer.create_texture_with_role(
+            texture.width,
+            texture.height,
+            &texture.rgba,
+            color_space,
+            role,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        GpuTextureCache, MaterialAssetView, MaterialTextureSource, PreparedMaterialAssets,
-        PreparedPrefabs, ScreenShaderGpu, get_or_insert_gpu, load_scene,
-        load_screen_shader_sources, material_cache_key, prepare_scene_with_model_loader,
-        resolve_material, resolve_material_asset, screen_shader_paths, upload_screen_shaders,
+        ColorLutGpu, CubeLut, GpuTextureCache, LoadError, MaterialAssetView, MaterialTextureSource,
+        NormalChains, PreparedMaterialAssets, PreparedPrefabs, PreparedScene, ScreenShaderGpu,
+        color_lut_paths, get_or_insert_gpu, load_color_luts, load_scene,
+        load_screen_shader_sources, material_cache_key, normal_texture_role,
+        prepare_scene_with_loaders_interruptible, prepare_scene_with_model_loader,
+        resolve_material, resolve_material_asset, screen_shader_paths, upload_color_luts,
+        upload_screen_shaders,
     };
-    use engine_assets::{Assets, Model, ModelAlphaMode, ModelMaterial};
+    use engine_assets::{Assets, Model, ModelAlphaMode, ModelMaterial, ModelMesh, TextureData};
     use engine_files::VirtualPath;
     use engine_physics::BodyKind;
     use engine_project::PhysicsSettings;
-    use engine_render::{AlphaMode, EnvironmentSource, RenderError, TextureColorSpace};
+    use engine_render::{
+        AlphaMode, EnvironmentSource, RenderError, TextureColorSpace, TextureRole,
+    };
     use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
     use engine_scene::{
         MaterialAlphaMode, MaterialAsset, MaterialOverride, PrefabTemplate, SceneDocument,
@@ -2458,10 +2926,11 @@ mod tests {
     };
     use std::cell::Cell;
     use std::collections::BTreeMap;
+    use std::collections::HashMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 
@@ -2568,6 +3037,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         assert!(prepared.render_assets.models.is_empty());
@@ -2590,6 +3060,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
 
@@ -2614,7 +3085,7 @@ id = "camera"
             "/scenes/main.rvescene",
             "/scenes/second.rvescene",
         ] {
-            let prepared = load_scene(&handle, &resources.assets, scene)
+            let prepared = load_scene(&handle, &resources.assets, scene, true)
                 .unwrap_or_else(|error| panic!("{scene}: {error}"));
             let geometry = prepared.physics_geometry();
             prepared
@@ -2622,7 +3093,8 @@ id = "camera"
                 .unwrap_or_else(|error| panic!("{scene}: {error}"));
         }
 
-        let prepared = load_scene(&handle, &resources.assets, "/scenes/physics.rvescene").unwrap();
+        let prepared =
+            load_scene(&handle, &resources.assets, "/scenes/physics.rvescene", true).unwrap();
         let resolved = |id: &str| {
             prepared
                 .world
@@ -2670,7 +3142,8 @@ id = "camera"
         ));
         let resources = LooseResources::new(assets);
         let handle = resources.system.handle();
-        let prepared = load_scene(&handle, &resources.assets, "/scenes/physics.rvescene").unwrap();
+        let prepared =
+            load_scene(&handle, &resources.assets, "/scenes/physics.rvescene", true).unwrap();
 
         for path in ["prefabs/bullet.rveprefab", "prefabs/bullet_hole.rveprefab"] {
             assert!(prepared.prefabs.templates.contains_key(path), "{path}");
@@ -2724,7 +3197,7 @@ id = "camera"
         let resources = LooseResources::new(&demo.join("Assets"));
         let handle = resources.system.handle();
         let mut prepared =
-            load_scene(&handle, &resources.assets, "/scenes/physics.rvescene").unwrap();
+            load_scene(&handle, &resources.assets, "/scenes/physics.rvescene", true).unwrap();
         let project = engine_project::ProjectSettings::parse(
             &fs::read_to_string(demo.join("project.rveproject")).unwrap(),
         )
@@ -2815,6 +3288,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .err()
         .unwrap();
@@ -2831,6 +3305,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .err()
         .unwrap();
@@ -2854,6 +3329,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         let blade = prepared.world.handle("spinner1.blade").unwrap();
@@ -2882,6 +3358,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         let EnvironmentSource::Equirect { width, height, rgb } = prepared
@@ -2917,6 +3394,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .err()
         .unwrap();
@@ -2932,6 +3410,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .err()
         .unwrap();
@@ -2960,6 +3439,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         assert!(
@@ -2990,6 +3470,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         let prefab_assets = PreparedMaterialAssets::default();
@@ -3014,6 +3495,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         let collider = prepared
@@ -3035,6 +3517,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .err()
         .unwrap();
@@ -3045,6 +3528,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .err()
         .unwrap();
@@ -3061,6 +3545,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .err()
         .unwrap();
@@ -3078,6 +3563,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .err()
         .unwrap();
@@ -3091,6 +3577,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .err()
         .unwrap();
@@ -3111,6 +3598,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         for id in ["camera", "second"] {
@@ -3127,6 +3615,95 @@ id = "camera"
     /// Сцена с двумя камерами, которые ссылаются на общий шейдер; `broken` и `missing` — плохие пути.
     fn screen_shader_scene() -> &'static str {
         "[[assets]]\npath = \"/fx/vhs.glsl\"\n[[assets]]\npath = \"/fx/broken.glsl\"\n[[assets]]\npath = \"/fx/missing.glsl\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\nactive = true\n[[objects.camera.screen_shaders]]\nshader = \"/fx/vhs.glsl\"\nstage = \"after_post\"\n[[objects.camera.screen_shaders]]\nshader = \"/fx/broken.glsl\"\nstage = \"before_post\"\n[[objects]]\nid = \"second\"\n[objects.camera]\n[[objects.camera.screen_shaders]]\nshader = \"/fx/vhs.glsl\"\nstage = \"after_post\"\n[[objects.camera.screen_shaders]]\nshader = \"/fx/missing.glsl\"\nstage = \"after_post\"\n"
+    }
+
+    /// Создание LUT без GPU: LUT стороны 3 отклоняется, остальные получают номер создания.
+    #[derive(Default)]
+    struct FakeLutGpu {
+        created: Vec<u32>,
+    }
+
+    impl ColorLutGpu for FakeLutGpu {
+        type Lut = usize;
+
+        fn create_color_lut(&mut self, lut: &CubeLut) -> Result<usize, RenderError> {
+            self.created.push(lut.size());
+            if lut.size() == 3 {
+                return Err(RenderError::InvalidConfig("тестовая ошибка LUT"));
+            }
+            Ok(self.created.len())
+        }
+    }
+
+    fn cube_source(size: u32) -> String {
+        let mut source = format!("LUT_3D_SIZE {size}\n");
+        for _ in 0..size.pow(3) {
+            source.push_str("0.5 0.5 0.5\n");
+        }
+        source
+    }
+
+    #[test]
+    fn color_luts_of_camera_post_processes_are_read_once_and_bad_luts_are_skipped() {
+        let project = TempProject::new();
+        let camera = |id: &str, post: &str| {
+            let active = id == "a";
+            format!(
+                "[[objects]]\nid = \"{id}\"\n[objects.camera]\nactive = {active}\npost_process = \"/post/{post}.postprocess\"\n"
+            )
+        };
+        let scene = format!(
+            "[[assets]]\npath = \"/post/film.postprocess\"\n[[assets]]\npath = \"/post/odd.postprocess\"\n[[assets]]\npath = \"/post/broken.postprocess\"\n[[assets]]\npath = \"/post/missing.postprocess\"\n{}{}{}{}{}",
+            camera("a", "film"),
+            camera("b", "film"),
+            camera("c", "odd"),
+            camera("d", "broken"),
+            camera("e", "missing"),
+        );
+        project.write("scene.rvescene", scene.as_bytes());
+        let post =
+            |lut: &str| format!("[color_grading]\nenabled = true\nlut = \"/luts/{lut}.cube\"\n");
+        project.write("post/film.postprocess", post("film").as_bytes());
+        project.write("post/odd.postprocess", post("odd").as_bytes());
+        project.write("post/broken.postprocess", post("broken").as_bytes());
+        project.write("post/missing.postprocess", post("missing").as_bytes());
+        project.write("luts/film.cube", cube_source(2).as_bytes());
+        project.write("luts/odd.cube", cube_source(3).as_bytes());
+        project.write("luts/broken.cube", b"LUT_1D_SIZE 2\n");
+        let resources = LooseResources::new(project.root());
+        let prepared = load_scene(
+            &resources.system.handle(),
+            &resources.assets,
+            "scene.rvescene",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            color_lut_paths(&prepared.world)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [
+                "luts/broken.cube",
+                "luts/film.cube",
+                "luts/missing.cube",
+                "luts/odd.cube"
+            ],
+            "пути всех камер без повторов"
+        );
+        let luts = load_color_luts(&resources.system.handle(), &prepared.world);
+        assert_eq!(
+            luts.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["luts/film.cube", "luts/odd.cube"],
+            "нечитаемая и неразборчивая LUT пропущены"
+        );
+        let mut gpu = FakeLutGpu::default();
+        let ids = upload_color_luts(&mut gpu, &luts);
+        assert_eq!(gpu.created.len(), 2, "каждый путь создаётся один раз");
+        assert!(ids.contains_key("luts/film.cube"));
+        assert!(
+            !ids.contains_key("luts/odd.cube"),
+            "ошибка GPU пропускает LUT"
+        );
     }
 
     /// Создание шейдеров без GPU: `broken` отклоняется, остальные получают номер создания.
@@ -3161,6 +3738,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -3210,6 +3788,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         for id in ["camera", "second"] {
@@ -3231,6 +3810,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         let handle = prepared.world.handle("camera").unwrap();
@@ -3253,6 +3833,7 @@ id = "camera"
                 &resources.system.handle(),
                 &resources.assets,
                 "scene.rvescene",
+                true,
             )
             .err()
             .unwrap();
@@ -3282,6 +3863,7 @@ id = "camera"
             world,
             PreparedPrefabs::default(),
             [0; 32],
+            true,
             |path| {
                 assert_eq!(path, "models/quad.fbx");
                 load_count.set(load_count.get() + 1);
@@ -3303,6 +3885,403 @@ id = "camera"
         );
     }
 
+    const INTERRUPTIBLE_ASSET_SCENE: &str = r#"
+[[assets]]
+path = "models/base.fbx"
+[[assets]]
+path = "models/lod.fbx"
+[[assets]]
+path = "textures/base.png"
+[[assets]]
+path = "textures/lod.png"
+[[objects]]
+id = "camera"
+[objects.camera]
+active = true
+[[objects]]
+id = "mesh"
+[objects.mesh_renderer]
+model = "models/base.fbx"
+texture = "textures/base.png"
+[objects.lod_group]
+[[objects.lod_group.levels]]
+model = "models/lod.fbx"
+texture = "textures/lod.png"
+distance = 10.0
+"#;
+
+    fn prepare_interruptible_asset_scene(
+        interrupted: &dyn Fn() -> bool,
+        load_model: impl FnMut(&str) -> Result<Model, String>,
+        load_texture: impl FnMut(&str) -> Result<TextureData, String>,
+    ) -> Result<PreparedScene, LoadError> {
+        let project = TempProject::new();
+        let resources = LooseResources::new(project.root());
+        let document = SceneDocument::parse("scene.rvescene", INTERRUPTIBLE_ASSET_SCENE).unwrap();
+        let world = World::from_document(&document).unwrap();
+        prepare_scene_with_loaders_interruptible(
+            &resources.system.handle(),
+            &resources.assets,
+            "scene.rvescene",
+            world,
+            PreparedPrefabs::default(),
+            [0; 32],
+            false,
+            interrupted,
+            load_model,
+            load_texture,
+        )
+    }
+
+    fn empty_model() -> Model {
+        Model {
+            meshes: Vec::new(),
+            textures: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn interrupted_scene_preparation_stops_before_loading_any_model() {
+        let model_loads = Cell::new(0);
+        let error = prepare_interruptible_asset_scene(
+            &|| true,
+            |_| {
+                model_loads.set(model_loads.get() + 1);
+                Ok(empty_model())
+            },
+            |_| unreachable!("texture load must not start"),
+        )
+        .err()
+        .unwrap();
+
+        assert!(matches!(error, LoadError::Interrupted));
+        assert_eq!(model_loads.get(), 0);
+    }
+
+    #[test]
+    fn interruption_after_a_model_stops_before_the_next_lod_model() {
+        let interrupted = AtomicBool::new(false);
+        let model_loads = Cell::new(0);
+        let error = prepare_interruptible_asset_scene(
+            &|| interrupted.load(Ordering::Relaxed),
+            |_| {
+                let count = model_loads.get() + 1;
+                model_loads.set(count);
+                if count == 1 {
+                    interrupted.store(true, Ordering::Relaxed);
+                }
+                Ok(empty_model())
+            },
+            |_| unreachable!("texture load must not start"),
+        )
+        .err()
+        .unwrap();
+
+        assert!(matches!(error, LoadError::Interrupted));
+        assert_eq!(model_loads.get(), 1);
+    }
+
+    #[test]
+    fn interruption_after_a_texture_stops_before_the_next_lod_texture() {
+        let interrupted = AtomicBool::new(false);
+        let model_loads = Cell::new(0);
+        let texture_loads = Cell::new(0);
+        let error = prepare_interruptible_asset_scene(
+            &|| interrupted.load(Ordering::Relaxed),
+            |_| {
+                model_loads.set(model_loads.get() + 1);
+                Ok(empty_model())
+            },
+            |_| {
+                texture_loads.set(texture_loads.get() + 1);
+                interrupted.store(true, Ordering::Relaxed);
+                Ok(rgba_texture(1, 1))
+            },
+        )
+        .err()
+        .unwrap();
+
+        assert!(matches!(error, LoadError::Interrupted));
+        assert_eq!(model_loads.get(), 2);
+        assert_eq!(texture_loads.get(), 1);
+    }
+
+    fn rgba_texture(width: u32, height: u32) -> TextureData {
+        TextureData {
+            width,
+            height,
+            rgba: vec![128; width as usize * height as usize * 4],
+        }
+    }
+
+    #[test]
+    fn normal_chains_cover_only_the_normal_slot_of_prepared_models() {
+        let project = TempProject::new();
+        let scene_text = format!(
+            "[[assets]]\npath = \"models/quad.fbx\"\n{CAMERA_SCENE}\n[[objects]]\nid = \"quad\"\n[objects.mesh_renderer]\nmodel = \"models/quad.fbx\"\n"
+        );
+        project.write("scene.rvescene", scene_text.as_bytes());
+        let resources = LooseResources::new(project.root());
+        let document = SceneDocument::parse("scene.rvescene", &scene_text).unwrap();
+        let world = World::from_document(&document).unwrap();
+        let prepared = prepare_scene_with_model_loader(
+            &resources.system.handle(),
+            &resources.assets,
+            "scene.rvescene",
+            world,
+            PreparedPrefabs::default(),
+            [0; 32],
+            true,
+            |_| {
+                Ok(Model {
+                    meshes: vec![ModelMesh {
+                        vertices: Vec::new(),
+                        indices: Vec::new(),
+                        skin: None,
+                        material: ModelMaterial {
+                            base_color_texture: Some(0),
+                            metallic_roughness_texture: Some(1),
+                            normal_texture: Some(2),
+                            ..ModelMaterial::default()
+                        },
+                    }],
+                    textures: vec![rgba_texture(4, 4), rgba_texture(4, 4), rgba_texture(4, 4)],
+                    skeleton: None,
+                    animations: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        let chains = &prepared.render_assets.normal_chains;
+        let model = "models/quad.fbx";
+        assert!(
+            chains
+                .take(model, &MaterialTextureSource::Model(2))
+                .is_some()
+        );
+        assert!(
+            chains
+                .take(model, &MaterialTextureSource::Model(0))
+                .is_none()
+        );
+        assert!(
+            chains
+                .take(model, &MaterialTextureSource::Model(1))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn normal_chains_stay_empty_when_the_build_flag_is_off() {
+        let project = TempProject::new();
+        let scene_text = format!(
+            "[[assets]]\npath = \"models/quad.fbx\"\n{CAMERA_SCENE}\n[[objects]]\nid = \"quad\"\n[objects.mesh_renderer]\nmodel = \"models/quad.fbx\"\n"
+        );
+        project.write("scene.rvescene", scene_text.as_bytes());
+        let resources = LooseResources::new(project.root());
+        let document = SceneDocument::parse("scene.rvescene", &scene_text).unwrap();
+        let world = World::from_document(&document).unwrap();
+        let prepared = prepare_scene_with_model_loader(
+            &resources.system.handle(),
+            &resources.assets,
+            "scene.rvescene",
+            world,
+            PreparedPrefabs::default(),
+            [0; 32],
+            false,
+            |_| {
+                Ok(Model {
+                    meshes: vec![ModelMesh {
+                        vertices: Vec::new(),
+                        indices: Vec::new(),
+                        skin: None,
+                        material: ModelMaterial {
+                            normal_texture: Some(2),
+                            ..ModelMaterial::default()
+                        },
+                    }],
+                    textures: vec![rgba_texture(4, 4), rgba_texture(4, 4), rgba_texture(4, 4)],
+                    skeleton: None,
+                    animations: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.render_assets.models.len(), 1);
+        assert!(
+            prepared
+                .render_assets
+                .normal_chains
+                .take("models/quad.fbx", &MaterialTextureSource::Model(2))
+                .is_none()
+        );
+    }
+
+    /// Одно-пиксельный RGBA PNG: текстура сцены читается с диска и декодируется.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0x60, 0xf8, 0x5f, 0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47, 0xba, 0x92, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    /// Готовит сцену проекта с пустой моделью; цепочки строятся, как в игровом клиенте.
+    fn prepare_candidate_scene(project: &TempProject, scene_text: &str) -> PreparedScene {
+        project.write("scene.rvescene", scene_text.as_bytes());
+        let resources = LooseResources::new(project.root());
+        let document = SceneDocument::parse("scene.rvescene", scene_text).unwrap();
+        let world = World::from_document(&document).unwrap();
+        prepare_scene_with_model_loader(
+            &resources.system.handle(),
+            &resources.assets,
+            "scene.rvescene",
+            world,
+            PreparedPrefabs::default(),
+            [0; 32],
+            true,
+            |_| {
+                Ok(Model {
+                    meshes: Vec::new(),
+                    textures: Vec::new(),
+                    skeleton: None,
+                    animations: Vec::new(),
+                })
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rvemat_without_shader_puts_its_normal_slot_among_the_chain_candidates() {
+        let project = TempProject::new();
+        project.write(
+            "materials/plain.rvemat",
+            b"[properties]\nnormal_texture = \"/textures/normal.png\"\n",
+        );
+        project.write("textures/normal.png", PNG_1X1);
+        let scene_text = format!("[[assets]]\npath = \"/materials/plain.rvemat\"\n{CAMERA_SCENE}");
+        let prepared = prepare_candidate_scene(&project, &scene_text);
+        assert!(
+            prepared
+                .render_assets
+                .normal_chains
+                .take(
+                    "",
+                    &MaterialTextureSource::Scene("textures/normal.png".to_owned())
+                )
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn rvemat_with_shader_keeps_its_slot_out_of_the_chain_candidates() {
+        let project = TempProject::new();
+        // Третья текстура шейдера занимает слот 2, который у встроенного Lit — normal map.
+        let shader = ShaderAsset::template("custom").replacen(
+            "\n---\n",
+            "\n[[properties]]\nname = \"mask\"\nlabel = \"Mask\"\ntype = \"texture\"\ncolor_space = \"linear\"\nfallback = \"white\"\n\n[[properties]]\nname = \"detail\"\nlabel = \"Detail\"\ntype = \"texture\"\ncolor_space = \"linear\"\nfallback = \"white\"\n\n---\n",
+            1,
+        );
+        let material = "shader = \"/shaders/custom.rveshader\"\n[properties]\ndetail = \"/textures/normal.png\"\n";
+        project.write("shaders/custom.rveshader", shader.as_bytes());
+        project.write("materials/custom.rvemat", material.as_bytes());
+        project.write("textures/normal.png", PNG_1X1);
+        let schema = ShaderAsset::parse("/shaders/custom.rveshader", &shader)
+            .unwrap()
+            .layout();
+        let resolved = MaterialAsset::parse("/materials/custom.rvemat", material)
+            .unwrap()
+            .resolve(&schema);
+        assert!(matches!(
+            resolved.textures.get(2),
+            Some(Some((path, _))) if path.as_str() == "textures/normal.png"
+        ));
+
+        let scene_text = format!(
+            "[[assets]]\npath = \"/materials/custom.rvemat\"\n[[assets]]\npath = \"/shaders/custom.rveshader\"\n{CAMERA_SCENE}"
+        );
+        let prepared = prepare_candidate_scene(&project, &scene_text);
+        assert!(
+            prepared
+                .render_assets
+                .shader_assets
+                .get("shaders/custom.rveshader")
+                .is_some_and(Result::is_ok)
+        );
+        assert!(
+            prepared
+                .render_assets
+                .normal_chains
+                .take(
+                    "",
+                    &MaterialTextureSource::Scene("textures/normal.png".to_owned())
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn material_override_normal_texture_is_a_chain_candidate() {
+        let project = TempProject::new();
+        project.write("textures/normal.png", PNG_1X1);
+        let scene_text = format!(
+            "[[assets]]\npath = \"/models/quad.fbx\"\n[[assets]]\npath = \"/textures/normal.png\"\n{CAMERA_SCENE}\n[[objects]]\nid = \"quad\"\n[objects.mesh_renderer]\nmodel = \"models/quad.fbx\"\n[objects.mesh_renderer.material]\nnormal_texture = \"/textures/normal.png\"\n"
+        );
+        let prepared = prepare_candidate_scene(&project, &scene_text);
+        assert!(
+            prepared
+                .render_assets
+                .normal_chains
+                .take(
+                    "",
+                    &MaterialTextureSource::Scene("textures/normal.png".to_owned())
+                )
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn normal_chain_build_skips_broken_textures_and_honours_interruption() {
+        let textures = HashMap::from([
+            (
+                "tex/broken.png".to_owned(),
+                TextureData {
+                    width: 2,
+                    height: 2,
+                    rgba: vec![0; 3],
+                },
+            ),
+            ("tex/normal.png".to_owned(), rgba_texture(2, 2)),
+        ]);
+        let paths = std::collections::BTreeSet::from([
+            "tex/broken.png".to_owned(),
+            "tex/normal.png".to_owned(),
+        ]);
+        let chains =
+            NormalChains::build(true, &HashMap::new(), &textures, &paths, &|| false).unwrap();
+        let scene = |path: &str| MaterialTextureSource::Scene(path.to_owned());
+        assert!(chains.take("", &scene("tex/broken.png")).is_none());
+        assert!(chains.take("", &scene("tex/normal.png")).is_some());
+        assert!(NormalChains::build(true, &HashMap::new(), &textures, &paths, &|| true).is_none());
+        let disabled =
+            NormalChains::build(false, &HashMap::new(), &textures, &paths, &|| true).unwrap();
+        assert!(disabled.take("", &scene("tex/normal.png")).is_none());
+    }
+
+    #[test]
+    fn normal_chain_is_handed_out_once_and_later_requests_fall_back() {
+        let textures = HashMap::from([("tex/normal.png".to_owned(), rgba_texture(2, 2))]);
+        let paths = std::collections::BTreeSet::from(["tex/normal.png".to_owned()]);
+        let chains =
+            NormalChains::build(true, &HashMap::new(), &textures, &paths, &|| false).unwrap();
+        let scene = MaterialTextureSource::Scene("tex/normal.png".to_owned());
+        assert!(chains.take("", &scene).is_some());
+        assert!(chains.take("", &scene).is_none());
+    }
+
     #[test]
     fn lod_models_load_once_and_keep_document_level_order() {
         let project = TempProject::new();
@@ -3321,6 +4300,7 @@ id = "camera"
             world,
             PreparedPrefabs::default(),
             [0; 32],
+            true,
             |path| {
                 loaded_paths.push(path.to_owned());
                 Ok(Model {
@@ -3546,6 +4526,20 @@ id = "camera"
     }
 
     #[test]
+    fn normal_slot_role_is_normal_only_for_builtin_lit() {
+        let model = ModelMaterial {
+            normal_texture: Some(0),
+            ..ModelMaterial::default()
+        };
+        let builtin = resolve_material(&model, None, None);
+        assert_eq!(normal_texture_role(&builtin), TextureRole::Normal);
+
+        let mut shaded = builtin.clone();
+        shaded.shader_path = Some("/shaders/water.rveshader".to_owned());
+        assert_eq!(normal_texture_role(&shaded), TextureRole::Color);
+    }
+
+    #[test]
     fn material_cache_key_matches_equal_inputs_and_separates_model_textures_and_shaders() {
         let model = ModelMaterial {
             base_color_texture: Some(0),
@@ -3568,11 +4562,41 @@ id = "camera"
     }
 
     #[test]
+    fn gpu_texture_cache_keeps_normal_and_color_roles_of_one_png_apart() {
+        let mut cache = GpuTextureCache::<u32>::default();
+        let uploads = Cell::new(0_u32);
+        let key = |role| {
+            (
+                "textures/normal.png".to_owned(),
+                TextureColorSpace::Linear,
+                role,
+            )
+        };
+        let color = get_or_insert_gpu(&mut cache.scene, key(TextureRole::Color), || {
+            uploads.set(uploads.get() + 1);
+            Ok(uploads.get())
+        })
+        .unwrap();
+        let normal = get_or_insert_gpu(&mut cache.scene, key(TextureRole::Normal), || {
+            uploads.set(uploads.get() + 1);
+            Ok(uploads.get())
+        })
+        .unwrap();
+        assert_ne!(color, normal);
+        assert_eq!(uploads.get(), 2);
+    }
+
+    #[test]
     fn gpu_texture_cache_reuses_uploads_per_source_and_color_space() {
         let mut cache = GpuTextureCache::<u32>::default();
         let uploads = Cell::new(0_u32);
 
-        let model_srgb_key = ("models/a.fbx".to_owned(), 0, TextureColorSpace::Srgb);
+        let model_srgb_key = (
+            "models/a.fbx".to_owned(),
+            0,
+            TextureColorSpace::Srgb,
+            TextureRole::Color,
+        );
         let model_srgb = get_or_insert_gpu(&mut cache.model, model_srgb_key.clone(), || {
             uploads.set(uploads.get() + 1);
             Ok(uploads.get())
@@ -3585,7 +4609,12 @@ id = "camera"
         .unwrap();
         let model_linear = get_or_insert_gpu(
             &mut cache.model,
-            ("models/a.fbx".to_owned(), 0, TextureColorSpace::Linear),
+            (
+                "models/a.fbx".to_owned(),
+                0,
+                TextureColorSpace::Linear,
+                TextureRole::Color,
+            ),
             || {
                 uploads.set(uploads.get() + 1);
                 Ok(uploads.get())
@@ -3595,7 +4624,11 @@ id = "camera"
         assert_eq!(model_srgb, model_srgb_reused);
         assert_ne!(model_srgb, model_linear);
 
-        let scene_srgb_key = ("textures/shared.png".to_owned(), TextureColorSpace::Srgb);
+        let scene_srgb_key = (
+            "textures/shared.png".to_owned(),
+            TextureColorSpace::Srgb,
+            TextureRole::Color,
+        );
         let scene_srgb = get_or_insert_gpu(&mut cache.scene, scene_srgb_key.clone(), || {
             uploads.set(uploads.get() + 1);
             Ok(uploads.get())
@@ -3608,7 +4641,11 @@ id = "camera"
         .unwrap();
         let scene_linear = get_or_insert_gpu(
             &mut cache.scene,
-            ("textures/shared.png".to_owned(), TextureColorSpace::Linear),
+            (
+                "textures/shared.png".to_owned(),
+                TextureColorSpace::Linear,
+                TextureRole::Color,
+            ),
             || {
                 uploads.set(uploads.get() + 1);
                 Ok(uploads.get())
@@ -3638,6 +4675,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
 
@@ -3680,6 +4718,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         assert!(
@@ -3713,6 +4752,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .err()
         .unwrap();
@@ -3738,6 +4778,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         let path = "prefabs/sky.rveprefab";
@@ -3803,6 +4844,7 @@ id = "camera"
             &resources.system.handle(),
             &resources.assets,
             "scene.rvescene",
+            true,
         )
         .unwrap();
         let EnvironmentSource::Equirect { width, height, rgb } = prepared
@@ -3855,6 +4897,7 @@ id = "camera"
             world,
             prefabs,
             [0; 32],
+            true,
             |path| {
                 loaded_paths.borrow_mut().push(path.to_owned());
                 Ok(Model {
@@ -3907,6 +4950,7 @@ id = "camera"
             world,
             prefabs,
             [0; 32],
+            true,
             |_| {
                 Ok(Model {
                     meshes: Vec::new(),
@@ -3921,105 +4965,6 @@ id = "camera"
         assert!(prepared.render_assets.clips.is_empty());
         let levels = &prepared.render_assets.prefabs[prefab_path];
         assert!(!levels[0].as_ref().unwrap().animated);
-    }
-}
-
-#[cfg(test)]
-mod particle_mapping_tests {
-    use super::particle_emitter_desc;
-    use engine_render::{
-        MAX_ADDITIVE_PARTICLE_CAPACITY as RENDER_ADDITIVE,
-        MAX_ALPHA_PARTICLE_CAPACITY as RENDER_ALPHA, ParticleBlend, ParticleShape,
-    };
-    use engine_scene::{
-        MAX_ADDITIVE_PARTICLE_CAPACITY as SCENE_ADDITIVE,
-        MAX_ALPHA_PARTICLE_CAPACITY as SCENE_ALPHA, ParticleBlendMode, ParticleBurstComponent,
-        ParticleCollisionComponent, ParticleColorKeyComponent, ParticleEmitterComponent,
-        ParticleShapeComponent,
-    };
-
-    #[test]
-    fn capacity_limits_match_between_scene_and_render() {
-        assert_eq!(SCENE_ADDITIVE, RENDER_ADDITIVE);
-        assert_eq!(SCENE_ALPHA, RENDER_ALPHA);
-    }
-
-    #[test]
-    fn component_maps_every_field_into_render_description() {
-        let component = ParticleEmitterComponent {
-            capacity: 1024,
-            blend: ParticleBlendMode::Alpha,
-            shape: ParticleShapeComponent::Cone {
-                angle: 0.3,
-                radius: 0.5,
-            },
-            rate: 45.0,
-            bursts: vec![ParticleBurstComponent {
-                time: 0.2,
-                count: 9,
-            }],
-            duration: 2.0,
-            looping: false,
-            lifetime: [1.0, 3.0],
-            speed: [0.5, 1.5],
-            size: [0.2, 0.4],
-            rotation: [0.0, 1.0],
-            angular_velocity: [-1.0, 1.0],
-            gravity: [0.0, -9.8, 0.0],
-            drag: 0.25,
-            color_over_life: vec![ParticleColorKeyComponent {
-                time: 0.0,
-                color: [1.0, 0.5, 0.0, 1.0],
-            }],
-            size_over_life: Vec::new(),
-            texture: None,
-            flipbook: engine_scene::ParticleFlipbookComponent {
-                columns: 4,
-                rows: 2,
-                frames_per_second: 6.0,
-            },
-            soft_distance: 0.75,
-            collision: Some(ParticleCollisionComponent {
-                restitution: 0.3,
-                friction: 0.1,
-                thickness: 0.05,
-            }),
-            seed: 42,
-        };
-        let texture = None;
-        let desc = particle_emitter_desc(&component, texture);
-        assert_eq!(desc.capacity, 1024);
-        assert_eq!(desc.blend, ParticleBlend::Alpha);
-        assert_eq!(
-            desc.shape,
-            ParticleShape::Cone {
-                angle: 0.3,
-                radius: 0.5
-            }
-        );
-        assert_eq!(desc.bursts.len(), 1);
-        assert_eq!(desc.bursts[0].count, 9);
-        assert!(!desc.looping);
-        assert_eq!(desc.lifetime, [1.0, 3.0]);
-        assert_eq!(desc.color_over_life[0].color, [1.0, 0.5, 0.0, 1.0]);
-        assert_eq!(desc.flipbook.columns, 4);
-        assert_eq!(desc.flipbook.frames_per_second, 6.0);
-        assert_eq!(desc.soft_distance, 0.75);
-        assert_eq!(
-            desc.collision.map(|collision| collision.restitution),
-            Some(0.3)
-        );
-        assert_eq!(desc.seed, 42);
-        assert_eq!(desc.texture, texture);
-    }
-
-    #[test]
-    fn point_shape_without_texture_maps_to_procedural_point() {
-        let desc = particle_emitter_desc(&ParticleEmitterComponent::default(), None);
-        assert_eq!(desc.shape, ParticleShape::Point);
-        assert_eq!(desc.blend, ParticleBlend::Additive);
-        assert!(desc.collision.is_none());
-        assert!(desc.texture.is_none());
     }
 }
 
@@ -4167,7 +5112,7 @@ mod material_resource_ownership_tests {
 mod scene_upload_rollback_tests {
     use super::{
         GpuTextureCache, SceneUploadCleanupGpu, SceneUploadResources, TextureColorSpace,
-        remove_new_cached_textures, restore_shader_cache, rollback_scene_upload,
+        TextureRole, remove_new_cached_textures, restore_shader_cache, rollback_scene_upload,
     };
     use std::collections::{HashMap, HashSet};
 
@@ -4178,6 +5123,7 @@ mod scene_upload_rollback_tests {
         ErrorMaterial,
         Skin,
         ScreenShader,
+        ColorLut,
         Particle,
         UiTexture,
         Texture,
@@ -4224,6 +5170,7 @@ mod scene_upload_rollback_tests {
         type Material = usize;
         type Skin = usize;
         type ScreenShader = usize;
+        type ColorLut = usize;
         type Particle = usize;
         type UiTexture = usize;
         type Texture = usize;
@@ -4240,6 +5187,9 @@ mod scene_upload_rollback_tests {
         }
         fn destroy_screen_shader(&mut self, id: usize) -> Result<(), String> {
             self.release(Kind::ScreenShader, id)
+        }
+        fn destroy_color_lut(&mut self, id: usize) -> Result<(), String> {
+            self.release(Kind::ColorLut, id)
         }
         fn destroy_particle(&mut self, id: usize) -> Result<(), String> {
             self.release(Kind::Particle, id)
@@ -4265,6 +5215,7 @@ mod scene_upload_rollback_tests {
             Kind::SurfaceShader,
             Kind::UiTexture,
             Kind::ScreenShader,
+            Kind::ColorLut,
             Kind::Skin,
             Kind::Particle,
         ];
@@ -4282,9 +5233,15 @@ mod scene_upload_rollback_tests {
             let original_textures = HashSet::from([1]);
             let original_shader_paths = HashSet::from(["old.glsl".to_owned()]);
             let mut texture_cache = GpuTextureCache::<usize>::default();
-            texture_cache
-                .model
-                .insert(("old.png".to_owned(), 0, TextureColorSpace::Srgb), 1);
+            texture_cache.model.insert(
+                (
+                    "old.png".to_owned(),
+                    0,
+                    TextureColorSpace::Srgb,
+                    TextureRole::Color,
+                ),
+                1,
+            );
             let mut shader_cache = HashMap::from([("old.glsl".to_owned(), Ok(1))]);
             let mut material_cache = HashMap::new();
             let original_error_material = Some(1);
@@ -4310,9 +5267,14 @@ mod scene_upload_rollback_tests {
                         error_material = Some(id);
                     }
                     Kind::Texture => {
-                        texture_cache
-                            .scene
-                            .insert(("new.png".to_owned(), TextureColorSpace::Srgb), id);
+                        texture_cache.scene.insert(
+                            (
+                                "new.png".to_owned(),
+                                TextureColorSpace::Srgb,
+                                TextureRole::Color,
+                            ),
+                            id,
+                        );
                     }
                     Kind::SurfaceShader => {
                         shader_cache.insert("new.glsl".to_owned(), Ok(id));
@@ -4322,6 +5284,9 @@ mod scene_upload_rollback_tests {
                     }
                     Kind::ScreenShader => {
                         resources.screen_shaders.insert(id);
+                    }
+                    Kind::ColorLut => {
+                        resources.color_luts.insert(id);
                     }
                     Kind::Particle => {
                         resources.particles.insert(id);
@@ -4371,15 +5336,31 @@ mod scene_upload_rollback_tests {
     #[test]
     fn failed_upload_restores_texture_and_shader_cache_entries() {
         let mut textures = GpuTextureCache::<usize>::default();
-        textures
-            .model
-            .insert(("model.png".to_owned(), 0, TextureColorSpace::Srgb), 1);
-        textures
-            .scene
-            .insert(("scene.png".to_owned(), TextureColorSpace::Linear), 2);
-        textures
-            .scene
-            .insert(("new.png".to_owned(), TextureColorSpace::Srgb), 3);
+        textures.model.insert(
+            (
+                "model.png".to_owned(),
+                0,
+                TextureColorSpace::Srgb,
+                TextureRole::Color,
+            ),
+            1,
+        );
+        textures.scene.insert(
+            (
+                "scene.png".to_owned(),
+                TextureColorSpace::Linear,
+                TextureRole::Color,
+            ),
+            2,
+        );
+        textures.scene.insert(
+            (
+                "new.png".to_owned(),
+                TextureColorSpace::Srgb,
+                TextureRole::Color,
+            ),
+            3,
+        );
         assert_eq!(
             remove_new_cached_textures(&mut textures, &HashSet::from([1, 2])),
             HashSet::from([3])

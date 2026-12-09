@@ -10,7 +10,7 @@ use engine_files::VirtualPath;
 use engine_scene::ComponentKind as ScriptComponentKind;
 use engine_scene::document::MaterialOverride;
 use engine_scene::{
-    AntiAliasing, AudioGroup, AudioRolloff, AudioSourceComponent, CameraComponent,
+    AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff, AudioSourceComponent, CameraComponent,
     CharacterControllerComponent, ColliderComponent, ColliderShape, EnvironmentComponent,
     HeavyScript, LAYER_COUNT, LodGroup, LodLevel, MAX_LOD_LEVELS, MaterialAlphaMode, NetAuthority,
     NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
@@ -1577,6 +1577,53 @@ fn show_animator(
             ui.data_mut(|data| data.insert_temp(input_id, input));
 
             ui.separator();
+            ui.label("Markers");
+            ui.horizontal(|ui| {
+                ui.label("Marker min weight");
+                response |= ui.add(
+                    egui::DragValue::new(&mut value.marker_min_weight)
+                        .speed(0.01)
+                        .range(0.0..=1.0),
+                );
+            });
+            let mut remove_marker = None;
+            for (marker_index, marker) in value.markers.iter_mut().enumerate() {
+                ui.push_id(("animation_marker", marker_index), |ui| {
+                    egui::Grid::new("animation_marker_fields")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label("Clip");
+                            response |= ui.text_edit_singleline(&mut marker.clip);
+                            ui.end_row();
+                            ui.label("Name");
+                            response |= ui.text_edit_singleline(&mut marker.name);
+                            ui.end_row();
+                            ui.label("Time");
+                            ui.horizontal(|ui| {
+                                response |= ui.add(
+                                    egui::DragValue::new(&mut marker.time)
+                                        .speed(0.01)
+                                        .range(0.0..=f32::MAX),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    remove_marker = Some(marker_index);
+                                }
+                            });
+                            ui.end_row();
+                        });
+                });
+            }
+            if let Some(index) = remove_marker {
+                value.markers.remove(index);
+                response.mark_changed();
+            }
+            if ui.button("Add marker").clicked() {
+                let marker = new_animation_marker(&value);
+                value.markers.push(marker);
+                response.mark_changed();
+            }
+
+            ui.separator();
             ui.label("Blend trees");
             let mut remove_tree = None;
             for (tree_index, tree) in value.blend_trees.iter_mut().enumerate() {
@@ -1651,6 +1698,40 @@ fn show_animator(
         state.edit_scene(|scene| scene.remove_animator(id));
     }
     run_menu_action(state, id, ComponentKind::Animator, action);
+}
+
+fn new_animation_marker(animator: &engine_scene::AnimatorComponent) -> AnimationMarker {
+    let clip = animator
+        .default_motion
+        .as_deref()
+        .and_then(|motion| {
+            animator
+                .blend_trees
+                .iter()
+                .find(|tree| tree.name == motion)
+                .map(|tree| tree.points.first().map(|point| point.clip.clone()))
+                .unwrap_or_else(|| Some(motion.to_owned()))
+        })
+        .or_else(|| {
+            animator
+                .clips
+                .first()
+                .map(|clip| engine_scene::animation::clip_stem(clip).to_owned())
+        })
+        .unwrap_or_else(|| "clip".to_owned());
+    let mut index = 1;
+    let name = loop {
+        let name = format!("marker{index}");
+        if !animator.markers.iter().any(|marker| marker.name == name) {
+            break name;
+        }
+        index += 1;
+    };
+    AnimationMarker {
+        clip,
+        name,
+        time: 0.0,
+    }
 }
 
 /// Превью аниматора выбранного объекта: проигрывание, выбор движения, перемотка и параметры
@@ -1823,6 +1904,19 @@ fn show_audio_source(
                     ui.label("Force mono");
                     let force_mono = ui.checkbox(&mut value.force_mono, "");
                     ui.end_row();
+                    ui.label("Stream").on_hover_text(
+                        "Декодировать клип по частям при воспроизведении: длинная музыка не \
+                         держится в памяти целиком",
+                    );
+                    let stream = ui.checkbox(&mut value.stream, "");
+                    ui.end_row();
+                    ui.label("Fade in, s");
+                    let fade_in = ui.add(
+                        egui::DragValue::new(&mut value.fade_in)
+                            .speed(0.05)
+                            .range(0.0..=engine_scene::MAX_AUDIO_FADE),
+                    );
+                    ui.end_row();
                     ui.label("Min distance");
                     let min = ui.add(
                         egui::DragValue::new(&mut value.min_distance)
@@ -1845,6 +1939,8 @@ fn show_audio_source(
                         | rolloff
                         | pitch
                         | force_mono
+                        | stream
+                        | fade_in
                         | min
                         | max;
                     commit(state, id, "audio_source", &response, |object| {
@@ -1913,7 +2009,13 @@ fn show_network_identity(
                         })
                         .response;
                     ui.end_row();
+                    ui.label("Always relevant");
+                    let always = ui.checkbox(&mut value.always_relevant, "");
+                    ui.end_row();
                     commit(state, id, "network_identity", &authority, |object| {
+                        object.network_identity = Some(value);
+                    });
+                    commit(state, id, "network_identity", &always, |object| {
                         object.network_identity = Some(value);
                     });
                 });
@@ -2100,6 +2202,10 @@ fn show_particle_emitter(
                 .show(ui, |ui| {
                     let mut value = emitter.clone();
                     let mut responses = Vec::new();
+                    // Добавление и удаление элементов списков — отдельная запись истории;
+                    // выбор в палитре объединяется, пока нажата кнопка мыши.
+                    let mut discrete = false;
+                    let mut picked = false;
                     ui.label("Blend");
                     responses.push(
                         egui::ComboBox::from_id_salt("particle_blend")
@@ -2149,13 +2255,51 @@ fn show_particle_emitter(
                         ui.add(
                             egui::DragValue::new(&mut value.duration)
                                 .speed(0.05)
-                                .range(0.001..=f32::MAX),
+                                .range(particle_duration_min(&value.bursts)..=f32::MAX),
                         ),
                     );
                     ui.end_row();
                     ui.label("Loop");
                     responses.push(ui.checkbox(&mut value.looping, ""));
                     ui.end_row();
+                    ui.label("Bursts");
+                    if ui.small_button("+").on_hover_text("Add burst").clicked() {
+                        add_particle_burst(&mut value);
+                        discrete = true;
+                    }
+                    ui.end_row();
+                    let burst_time_max = particle_burst_time_max(value.duration);
+                    let mut removed_burst = None;
+                    for (index, burst) in value.bursts.iter_mut().enumerate() {
+                        ui.label(format!("  #{}", index + 1));
+                        ui.horizontal(|ui| {
+                            responses.push(
+                                ui.add(
+                                    egui::DragValue::new(&mut burst.time)
+                                        .speed(0.01)
+                                        .range(0.0..=burst_time_max)
+                                        .prefix("t "),
+                                )
+                                .on_hover_text("Time in cycle, s"),
+                            );
+                            responses.push(
+                                ui.add(
+                                    egui::DragValue::new(&mut burst.count)
+                                        .range(1..=u32::MAX)
+                                        .prefix("× "),
+                                )
+                                .on_hover_text("Particle count"),
+                            );
+                            if ui.small_button("×").on_hover_text("Remove burst").clicked() {
+                                removed_burst = Some(index);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if let Some(index) = removed_burst {
+                        value.bursts.remove(index);
+                        discrete = true;
+                    }
                     responses.push(range_row(ui, "Lifetime", &mut value.lifetime, 0.05));
                     responses.push(range_row(ui, "Speed", &mut value.speed, 0.05));
                     responses.push(range_row(ui, "Size", &mut value.size, 0.01));
@@ -2166,6 +2310,68 @@ fn show_particle_emitter(
                         &mut value.angular_velocity,
                         0.05,
                     ));
+                    ui.label("Color over life");
+                    if ui
+                        .add_enabled(
+                            value.color_over_life.len() < engine_scene::MAX_PARTICLE_CURVE_KEYS,
+                            egui::Button::new("+").small(),
+                        )
+                        .on_hover_text("Add color key")
+                        .clicked()
+                        && add_particle_color_key(&mut value.color_over_life)
+                    {
+                        discrete = true;
+                    }
+                    ui.end_row();
+                    let mut removed_key = None;
+                    for index in 0..value.color_over_life.len() {
+                        let time_range =
+                            particle_color_key_time_range(&value.color_over_life, index);
+                        let key = &mut value.color_over_life[index];
+                        ui.label(format!("  #{}", index + 1));
+                        ui.horizontal(|ui| {
+                            responses.push(
+                                ui.add(
+                                    egui::DragValue::new(&mut key.time)
+                                        .speed(0.01)
+                                        .range(time_range)
+                                        .prefix("t "),
+                                )
+                                .on_hover_text("Normalized lifetime, 0..1"),
+                            );
+                            // Палитра получает копию: она не показывает HDR-значения выше 1.
+                            let mut shown = key.color;
+                            if ui.color_edit_button_rgba_unmultiplied(&mut shown).changed() {
+                                key.color = clamp_particle_color(shown);
+                                picked = true;
+                            }
+                            let [red, green, blue, alpha] = &mut key.color;
+                            for channel in [red, green, blue] {
+                                responses.push(
+                                    ui.add(
+                                        egui::DragValue::new(channel)
+                                            .speed(0.01)
+                                            .range(0.0..=f32::MAX),
+                                    ),
+                                );
+                            }
+                            responses.push(
+                                ui.add(egui::DragValue::new(alpha).speed(0.01).range(0.0..=1.0)),
+                            );
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Remove color key")
+                                .clicked()
+                            {
+                                removed_key = Some(index);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if let Some(index) = removed_key {
+                        value.color_over_life.remove(index);
+                        discrete = true;
+                    }
                     ui.label("Gravity");
                     ui.horizontal(|ui| {
                         for axis in &mut value.gravity {
@@ -2306,9 +2512,15 @@ fn show_particle_emitter(
                         .into_iter()
                         .reduce(|left, right| left | right)
                         .expect("particle emitter has fields");
-                    commit(state, id, "particle_emitter", &response, |object| {
+                    let apply = |object: &mut SceneObject| {
                         object.particle_emitter = Some(value.clone());
-                    });
+                    };
+                    if discrete {
+                        commit_list_change(state, id, apply);
+                    } else {
+                        commit_picker(state, ui, id, "particle_emitter", picked, apply);
+                        commit(state, id, "particle_emitter", &response, apply);
+                    }
                 });
         },
     );
@@ -2334,6 +2546,119 @@ fn show_particle_emitter(
         state.edit_scene(|scene| scene.remove_particle_emitter(id));
     }
     run_menu_action(state, id, ComponentKind::ParticleEmitter, action);
+}
+
+/// Применяет добавление или удаление элемента отдельной записью истории: правка без ключа
+/// объединения не сливается с предыдущим перетаскиванием и завершает его.
+fn commit_list_change(state: &mut EditorState, id: &str, change: impl FnOnce(&mut SceneObject)) {
+    state.edit_scene(|scene| {
+        scene.edit_object(id, None, |object| {
+            change(object);
+            Ok(())
+        })
+    });
+}
+
+/// Наименьшая длительность цикла, при которой все выбросы остаются внутри него (`time < duration`).
+fn particle_duration_min(bursts: &[engine_scene::ParticleBurstComponent]) -> f32 {
+    bursts
+        .iter()
+        .map(|burst| burst.time.next_up())
+        .fold(0.001, f32::max)
+}
+
+/// Наибольшее время выброса: engine-scene требует `time < duration`.
+fn particle_burst_time_max(duration: f32) -> f32 {
+    duration.next_down().max(0.0)
+}
+
+/// Новый выброс в начале цикла.
+fn add_particle_burst(emitter: &mut engine_scene::ParticleEmitterComponent) {
+    emitter.bursts.push(engine_scene::ParticleBurstComponent {
+        time: 0.0,
+        count: 10,
+    });
+}
+
+/// Допустимое время ключа `index`: строго между соседями и внутри [0, 1].
+fn particle_color_key_time_range(
+    keys: &[engine_scene::ParticleColorKeyComponent],
+    index: usize,
+) -> std::ops::RangeInclusive<f32> {
+    let low = index
+        .checked_sub(1)
+        .map_or(0.0, |previous| keys[previous].time.next_up());
+    let high = keys
+        .get(index + 1)
+        .map_or(1.0, |next| next.time.next_down());
+    low..=high
+}
+
+/// Добавляет ключ цвета в самый широкий промежуток кривой: на край [0, 1] с цветом
+/// ближайшего ключа или в середину между ключами с их средним цветом. Пустая кривая получает
+/// белый непрозрачный ключ в 0. Возвращает `false`, если ключей уже максимум.
+fn add_particle_color_key(keys: &mut Vec<engine_scene::ParticleColorKeyComponent>) -> bool {
+    if keys.len() >= engine_scene::MAX_PARTICLE_CURVE_KEYS {
+        return false;
+    }
+    let (Some(first), Some(last)) = (keys.first().copied(), keys.last().copied()) else {
+        keys.push(engine_scene::ParticleColorKeyComponent {
+            time: 0.0,
+            color: [1.0; 4],
+        });
+        return true;
+    };
+    // (ширина промежутка, позиция вставки, ключ)
+    let mut best = (
+        first.time,
+        0,
+        engine_scene::ParticleColorKeyComponent {
+            time: 0.0,
+            color: first.color,
+        },
+    );
+    for (index, pair) in keys.windows(2).enumerate() {
+        let width = pair[1].time - pair[0].time;
+        if width > best.0 {
+            let mut color = [0.0; 4];
+            for (channel, value) in color.iter_mut().enumerate() {
+                *value = (pair[0].color[channel] + pair[1].color[channel]) * 0.5;
+            }
+            best = (
+                width,
+                index + 1,
+                engine_scene::ParticleColorKeyComponent {
+                    time: (pair[0].time + pair[1].time) * 0.5,
+                    color,
+                },
+            );
+        }
+    }
+    if 1.0 - last.time > best.0 {
+        best = (
+            1.0 - last.time,
+            keys.len(),
+            engine_scene::ParticleColorKeyComponent {
+                time: 1.0,
+                color: last.color,
+            },
+        );
+    }
+    // У проверенной кривой из ≤ 3 ключей в [0, 1] самый широкий промежуток не уже 1/3,
+    // поэтому новый ключ строго отделён от соседей.
+    let (_, index, key) = best;
+    keys.insert(index, key);
+    true
+}
+
+/// Цвет из палитры в пределах engine-scene: каналы не отрицательные, альфа в [0, 1].
+fn clamp_particle_color([red, green, blue, alpha]: [f32; 4]) -> [f32; 4] {
+    [
+        red.max(0.0),
+        green.max(0.0),
+        blue.max(0.0),
+        alpha.clamp(0.0, 1.0),
+    ]
 }
 
 /// Строка диапазона `[min, max]` в сетке инспектора.
@@ -4338,14 +4663,22 @@ fn show_post_process_editor(ui: &mut egui::Ui, state: &mut EditorState, path: &V
     let draft_id = egui::Id::new(("post_process_draft", path.as_str()));
     let mut draft = ui
         .data(|data| data.get_temp::<engine_scene::PostProcessSettings>(draft_id))
-        .unwrap_or(cached);
+        .unwrap_or_else(|| cached.clone());
     let mut save = false;
     let mut revert = false;
+    // `.cube` не выделены в отдельный AssetKind: LUT ищутся среди прочих файлов по расширению.
+    let mut lut_options = vec![NO_LUT.to_owned()];
+    lut_options.extend(
+        state
+            .assets_of_kind(AssetKind::Other)
+            .into_iter()
+            .filter(|path| path.ends_with(".cube")),
+    );
     egui::CollapsingHeader::new("Post Process")
         .id_salt(draft_id)
         .default_open(false)
         .show(ui, |ui| {
-            post_process_sections(ui, &mut draft);
+            post_process_sections(ui, &mut draft, &lut_options);
             ui.horizontal(|ui| {
                 save = ui
                     .add_enabled(draft != cached, egui::Button::new("Save"))
@@ -4366,8 +4699,16 @@ fn show_post_process_editor(ui: &mut egui::Ui, state: &mut EditorState, path: &V
     }
 }
 
-/// Все секции эффектов; поля связаны с полями `PostProcessSettings`.
-fn post_process_sections(ui: &mut egui::Ui, post: &mut engine_scene::PostProcessSettings) {
+/// Пункт выбора LUT, означающий цветокоррекцию без LUT.
+const NO_LUT: &str = "None";
+
+/// Все секции эффектов; поля связаны с полями `PostProcessSettings`. `lut_options` — `None` и
+/// пути `.cube` проекта.
+fn post_process_sections(
+    ui: &mut egui::Ui,
+    post: &mut engine_scene::PostProcessSettings,
+    lut_options: &[String],
+) {
     use engine_scene::{AmbientOcclusionQuality, ExposureMode, Tonemapper};
     egui::CollapsingHeader::new("Exposure")
         .id_salt("pp_exposure")
@@ -4510,6 +4851,19 @@ fn post_process_sections(ui: &mut egui::Ui, post: &mut engine_scene::PostProcess
             drag_rgb(ui, "Lift", &mut post.color_grading.lift, -1.0..=1.0);
             drag_rgb(ui, "Gamma", &mut post.color_grading.gamma, 0.001..=4.0);
             drag_rgb(ui, "Gain", &mut post.color_grading.gain, 0.0..=4.0);
+            ui.horizontal(|ui| {
+                ui.label("LUT");
+                let current = post.color_grading.lut.as_deref().unwrap_or(NO_LUT);
+                if let Some(chosen) = asset_picker(ui, "pp_grading_lut", current, lut_options) {
+                    post.color_grading.lut = (chosen != NO_LUT).then_some(chosen);
+                }
+            });
+            drag_f32(
+                ui,
+                "LUT intensity",
+                &mut post.color_grading.lut_intensity,
+                0.0..=1.0,
+            );
         });
     egui::CollapsingHeader::new("Vignette")
         .id_salt("pp_vignette")
@@ -4616,4 +4970,552 @@ fn drag_rgb(
             );
         }
     });
+}
+
+#[cfg(test)]
+mod particle_emitter_tests {
+    use super::*;
+    use crate::scene_edit::{EditorScene, NewObject};
+    use engine_scene::{
+        MAX_PARTICLE_CURVE_KEYS, ParticleBurstComponent, ParticleColorKeyComponent,
+        ParticleEmitterComponent,
+    };
+
+    fn key(time: f32, color: [f32; 4]) -> ParticleColorKeyComponent {
+        ParticleColorKeyComponent { time, color }
+    }
+
+    fn state_with_emitter() -> (EditorState, String) {
+        let mut state = EditorState::new(None);
+        state.scene = Some(EditorScene::new_untitled().unwrap());
+        let id = state
+            .edit_scene(|scene| scene.create_object(&NewObject::Empty, None))
+            .unwrap();
+        state
+            .edit_scene(|scene| {
+                scene.set_component(
+                    &id,
+                    Component::ParticleEmitter(ParticleEmitterComponent::default()),
+                )
+            })
+            .unwrap();
+        (state, id)
+    }
+
+    fn emitter(state: &EditorState, id: &str) -> ParticleEmitterComponent {
+        state
+            .scene
+            .as_ref()
+            .unwrap()
+            .object(id)
+            .unwrap()
+            .particle_emitter
+            .clone()
+            .unwrap()
+    }
+
+    /// Правка через путь инспектора: копия компонента меняется и записывается целиком.
+    fn edit_emitter(
+        state: &mut EditorState,
+        id: &str,
+        coalesce: Option<&str>,
+        change: impl FnOnce(&mut ParticleEmitterComponent),
+    ) -> Result<(), String> {
+        let mut value = emitter(state, id);
+        change(&mut value);
+        state
+            .scene
+            .as_mut()
+            .unwrap()
+            .edit_object(id, coalesce, |object| {
+                object.particle_emitter = Some(value);
+                Ok(())
+            })
+    }
+
+    #[test]
+    fn color_keys_fill_the_widest_gap_up_to_the_scene_limit() {
+        let mut keys = Vec::new();
+        assert!(add_particle_color_key(&mut keys));
+        assert_eq!(keys, [key(0.0, [1.0; 4])]);
+        keys[0].color = [2.0, 0.0, 0.0, 1.0];
+        assert!(add_particle_color_key(&mut keys));
+        assert_eq!(
+            keys[1],
+            key(1.0, [2.0, 0.0, 0.0, 1.0]),
+            "edge copies the nearest key"
+        );
+        keys[1].color = [0.0, 0.0, 2.0, 0.0];
+        assert!(add_particle_color_key(&mut keys));
+        assert_eq!(
+            keys[1],
+            key(0.5, [1.0, 0.0, 1.0, 0.5]),
+            "middle averages neighbours"
+        );
+        assert!(add_particle_color_key(&mut keys));
+        assert_eq!(keys.len(), MAX_PARTICLE_CURVE_KEYS);
+        assert_eq!(keys[1].time, 0.25);
+
+        let full = keys.clone();
+        assert!(!add_particle_color_key(&mut keys));
+        assert_eq!(keys, full, "a full curve is left unchanged");
+    }
+
+    #[test]
+    fn color_key_is_added_before_the_first_key_when_that_gap_is_widest() {
+        let mut keys = vec![key(0.75, [0.5; 4])];
+        assert!(add_particle_color_key(&mut keys));
+        assert_eq!(keys, [key(0.0, [0.5; 4]), key(0.75, [0.5; 4])]);
+    }
+
+    #[test]
+    fn color_key_time_range_stays_strictly_between_neighbours() {
+        let keys = [key(0.0, [1.0; 4]), key(0.4, [1.0; 4]), key(0.6, [1.0; 4])];
+        assert_eq!(
+            particle_color_key_time_range(&keys, 0),
+            0.0..=0.4_f32.next_down()
+        );
+        let middle = particle_color_key_time_range(&keys, 1);
+        assert!(*middle.start() > 0.0 && *middle.end() < 0.6);
+        assert_eq!(
+            particle_color_key_time_range(&keys, 2),
+            0.4_f32.next_up()..=1.0
+        );
+    }
+
+    #[test]
+    fn burst_and_duration_bounds_keep_bursts_inside_the_cycle() {
+        assert!(particle_burst_time_max(2.0) < 2.0);
+        assert_eq!(particle_burst_time_max(0.0), 0.0);
+        let bursts = [ParticleBurstComponent {
+            time: 1.5,
+            count: 1,
+        }];
+        assert!(particle_duration_min(&bursts) > 1.5);
+        assert_eq!(particle_duration_min(&[]), 0.001);
+        assert_eq!(
+            clamp_particle_color([-1.0, 3.0, 0.5, 1.5]),
+            [0.0, 3.0, 0.5, 1.0]
+        );
+    }
+
+    #[test]
+    fn widget_bounds_produce_values_the_scene_accepts() {
+        let (mut state, id) = state_with_emitter();
+        edit_emitter(&mut state, &id, None, |value| {
+            value.duration = 2.0;
+            add_particle_burst(value);
+            value.bursts[0].time = particle_burst_time_max(value.duration);
+            for _ in 0..MAX_PARTICLE_CURVE_KEYS {
+                assert!(add_particle_color_key(&mut value.color_over_life));
+            }
+            let range = particle_color_key_time_range(&value.color_over_life, 1);
+            value.color_over_life[1].time = *range.end();
+            value.color_over_life[2].color = clamp_particle_color([5.0, -1.0, 0.0, 2.0]);
+        })
+        .expect("bounded widget values pass engine-scene validation");
+        let bursts = emitter(&state, &id).bursts;
+        edit_emitter(&mut state, &id, None, |value| {
+            value.duration = particle_duration_min(&bursts);
+        })
+        .expect("the shortest allowed duration keeps the burst inside the cycle");
+    }
+
+    #[test]
+    fn invalid_burst_and_color_edits_are_rejected_without_changing_the_scene() {
+        let (mut state, id) = state_with_emitter();
+        let before = emitter(&state, &id);
+        let duration = before.duration;
+        type Edit = Box<dyn FnOnce(&mut ParticleEmitterComponent)>;
+        let cases: [Edit; 4] = [
+            Box::new(move |value| {
+                value.bursts.push(ParticleBurstComponent {
+                    time: duration,
+                    count: 1,
+                })
+            }),
+            Box::new(|value| {
+                value.bursts.push(ParticleBurstComponent {
+                    time: 0.0,
+                    count: 0,
+                })
+            }),
+            Box::new(|value| {
+                value.color_over_life = (0..=MAX_PARTICLE_CURVE_KEYS)
+                    .map(|index| key(index as f32 * 0.2, [1.0; 4]))
+                    .collect()
+            }),
+            Box::new(|value| value.color_over_life = vec![key(0.5, [1.0; 4]), key(0.5, [1.0; 4])]),
+        ];
+        for case in cases {
+            assert!(edit_emitter(&mut state, &id, None, case).is_err());
+            assert_eq!(emitter(&state, &id), before);
+        }
+        assert!(
+            edit_emitter(&mut state, &id, None, |value| {
+                value.duration = 0.5;
+            })
+            .is_ok()
+        );
+        let shortened = emitter(&state, &id);
+        assert!(
+            edit_emitter(&mut state, &id, None, |value| {
+                value.bursts.push(ParticleBurstComponent {
+                    time: 0.4,
+                    count: 1,
+                });
+                value.duration = 0.4;
+            })
+            .is_err(),
+            "shortening the cycle below a burst is rejected"
+        );
+        assert_eq!(emitter(&state, &id), shortened);
+    }
+
+    #[test]
+    fn inspector_draws_bursts_and_color_keys_without_editing_the_scene() {
+        let (mut state, id) = state_with_emitter();
+        edit_emitter(&mut state, &id, None, |value| {
+            add_particle_burst(value);
+            assert!(add_particle_color_key(&mut value.color_over_life));
+            assert!(add_particle_color_key(&mut value.color_over_life));
+        })
+        .unwrap();
+        let before = emitter(&state, &id);
+        let revision = state.scene.as_ref().unwrap().revision();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 1200.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                show_particle_emitter(ui, &mut state, &id, &before);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(emitter(&state, &id), before);
+        assert_eq!(state.scene.as_ref().unwrap().revision(), revision);
+    }
+
+    #[test]
+    fn burst_and_color_key_edits_undo_and_redo_one_step_each() {
+        let (mut state, id) = state_with_emitter();
+        let initial = emitter(&state, &id);
+
+        commit_list_change(&mut state, &id, |object| {
+            add_particle_burst(object.particle_emitter.as_mut().unwrap());
+        });
+        let added = emitter(&state, &id);
+        assert_eq!(added.bursts.len(), 1);
+        // Перетаскивание объединяется в одну запись, но не с добавлением.
+        let drag = format!("{id}/particle_emitter");
+        for count in [20, 30] {
+            edit_emitter(&mut state, &id, Some(&drag), |value| {
+                value.bursts[0].count = count;
+            })
+            .unwrap();
+        }
+        state.scene.as_mut().unwrap().end_continuous_edit();
+        commit_list_change(&mut state, &id, |object| {
+            let emitter = object.particle_emitter.as_mut().unwrap();
+            assert!(add_particle_color_key(&mut emitter.color_over_life));
+            assert!(add_particle_color_key(&mut emitter.color_over_life));
+        });
+        let with_keys = emitter(&state, &id);
+        assert_eq!(with_keys.bursts[0].count, 30);
+        assert_eq!(with_keys.color_over_life.len(), 2);
+        commit_list_change(&mut state, &id, |object| {
+            object
+                .particle_emitter
+                .as_mut()
+                .unwrap()
+                .color_over_life
+                .remove(0);
+        });
+        assert_eq!(emitter(&state, &id).color_over_life, [key(1.0, [1.0; 4])]);
+
+        let scene = state.scene.as_mut().unwrap();
+        assert!(scene.undo());
+        assert_eq!(
+            emitter(&state, &id),
+            with_keys,
+            "undo restores the removed key"
+        );
+        let scene = state.scene.as_mut().unwrap();
+        assert!(scene.undo());
+        assert_eq!(emitter(&state, &id).color_over_life, []);
+        assert_eq!(emitter(&state, &id).bursts[0].count, 30);
+        let scene = state.scene.as_mut().unwrap();
+        assert!(scene.undo());
+        assert_eq!(emitter(&state, &id), added, "the whole drag is one step");
+        let scene = state.scene.as_mut().unwrap();
+        assert!(scene.undo());
+        assert_eq!(emitter(&state, &id), initial);
+
+        for _ in 0..3 {
+            assert!(state.scene.as_mut().unwrap().redo());
+        }
+        assert_eq!(emitter(&state, &id), with_keys);
+        assert!(state.scene.as_mut().unwrap().redo());
+        assert_eq!(emitter(&state, &id).color_over_life, [key(1.0, [1.0; 4])]);
+    }
+}
+
+#[cfg(test)]
+mod animation_marker_tests {
+    use super::*;
+    use crate::scene_edit::{EditorScene, NewObject};
+    use egui::{Event, PointerButton, RawInput, Rect, pos2, vec2};
+
+    fn marker(name: &str) -> AnimationMarker {
+        AnimationMarker {
+            clip: "Walk".to_owned(),
+            name: name.to_owned(),
+            time: 0.25,
+        }
+    }
+
+    fn render_animator(
+        ctx: &egui::Context,
+        state: &mut EditorState,
+        id: &str,
+        width: f32,
+        time: f64,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        let animator = state
+            .scene
+            .as_ref()
+            .unwrap()
+            .object(id)
+            .unwrap()
+            .animator
+            .clone()
+            .unwrap();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 700.0))),
+            time: Some(time),
+            events,
+            ..RawInput::default()
+        };
+        ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| show_animator(ui, state, id, &animator));
+        })
+    }
+
+    fn text_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.rect.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("text {label:?} not found in animator UI"))
+    }
+
+    fn text_rects(output: &egui::FullOutput, value: &str) -> Vec<Rect> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == value => {
+                    Some(Rect::from_min_size(text.pos, text.galley.rect.size()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn click_add_marker(
+        ctx: &egui::Context,
+        state: &mut EditorState,
+        id: &str,
+        position: egui::Pos2,
+    ) {
+        let mut time = 1.0;
+        for events in [
+            vec![Event::PointerMoved(position)],
+            vec![Event::PointerButton {
+                pos: position,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![Event::PointerButton {
+                pos: position,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            Vec::new(),
+        ] {
+            let mut output = render_animator(ctx, state, id, 900.0, time, events);
+            output.textures_delta.clear();
+            time += 0.1;
+        }
+    }
+
+    #[test]
+    fn new_marker_uses_default_motion_then_first_clip_and_first_free_name() {
+        let animator = engine_scene::AnimatorComponent {
+            default_motion: Some("Jump".to_owned()),
+            clips: vec![VirtualPath::parse("anims/walk.fbx").unwrap()],
+            markers: vec![marker("marker1"), marker("marker3")],
+            ..engine_scene::AnimatorComponent::new()
+        };
+        assert_eq!(
+            new_animation_marker(&animator),
+            AnimationMarker {
+                clip: "Jump".to_owned(),
+                name: "marker2".to_owned(),
+                time: 0.0,
+            }
+        );
+
+        let animator = engine_scene::AnimatorComponent {
+            clips: vec![VirtualPath::parse("anims/walk.fbx").unwrap()],
+            ..engine_scene::AnimatorComponent::new()
+        };
+        assert_eq!(new_animation_marker(&animator).clip, "walk");
+        assert_eq!(
+            new_animation_marker(&engine_scene::AnimatorComponent::new()).clip,
+            "clip"
+        );
+
+        let animator = engine_scene::AnimatorComponent {
+            default_motion: Some("locomotion".to_owned()),
+            clips: vec![VirtualPath::parse("anims/walk.fbx").unwrap()],
+            blend_trees: vec![engine_scene::animation::BlendTree {
+                name: "locomotion".to_owned(),
+                parameter: "speed".to_owned(),
+                points: vec![
+                    engine_scene::animation::BlendTreePoint {
+                        clip: "walk".to_owned(),
+                        threshold: 0.0,
+                    },
+                    engine_scene::animation::BlendTreePoint {
+                        clip: "run".to_owned(),
+                        threshold: 1.0,
+                    },
+                ],
+            }],
+            ..engine_scene::AnimatorComponent::new()
+        };
+        assert_eq!(new_animation_marker(&animator).clip, "walk");
+    }
+
+    #[test]
+    fn marker_fields_and_remove_button_fit_a_350_pixel_inspector() {
+        let mut state = EditorState::new(None);
+        state.scene = Some(EditorScene::new_untitled().unwrap());
+        let id = state
+            .scene
+            .as_mut()
+            .unwrap()
+            .create_object(
+                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                None,
+            )
+            .unwrap();
+        let animator = engine_scene::AnimatorComponent {
+            clips: vec![VirtualPath::parse("anims/walk.fbx").unwrap()],
+            markers: vec![marker("marker1")],
+            ..engine_scene::AnimatorComponent::new()
+        };
+        state
+            .scene
+            .as_mut()
+            .unwrap()
+            .set_component(&id, Component::Animator(animator))
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        let mut output = render_animator(&ctx, &mut state, &id, 350.0, 0.0, Vec::new());
+        for value in ["Clip", "Walk", "Name", "marker1", "Time", "×"] {
+            let rects = text_rects(&output, value);
+            assert!(!rects.is_empty(), "marker UI text {value:?} is visible");
+            assert!(
+                rects
+                    .iter()
+                    .all(|rect| rect.left() >= 0.0 && rect.right() <= 350.0),
+                "marker UI text {value:?} stays inside the 350 px panel: {rects:?}"
+            );
+        }
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn add_marker_form_creates_valid_marker_and_undo_restores_the_list() {
+        let mut state = EditorState::new(None);
+        state.scene = Some(EditorScene::new_untitled().unwrap());
+        let id = state
+            .scene
+            .as_mut()
+            .unwrap()
+            .create_object(
+                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                None,
+            )
+            .unwrap();
+        let original = engine_scene::AnimatorComponent {
+            clips: vec![VirtualPath::parse("anims/walk.fbx").unwrap()],
+            markers: vec![marker("marker1")],
+            ..engine_scene::AnimatorComponent::new()
+        };
+        state
+            .scene
+            .as_mut()
+            .unwrap()
+            .set_component(&id, Component::Animator(original.clone()))
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        let mut output = render_animator(&ctx, &mut state, &id, 900.0, 0.0, Vec::new());
+        let position = text_position(&output, "Add marker");
+        output.textures_delta.clear();
+        click_add_marker(&ctx, &mut state, &id, position);
+
+        let added = state
+            .scene
+            .as_ref()
+            .unwrap()
+            .object(&id)
+            .unwrap()
+            .animator
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            added.markers,
+            [
+                marker("marker1"),
+                AnimationMarker {
+                    clip: "walk".to_owned(),
+                    name: "marker2".to_owned(),
+                    time: 0.0,
+                }
+            ]
+        );
+        assert!(state.scene.as_mut().unwrap().undo());
+        assert_eq!(
+            state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object(&id)
+                .unwrap()
+                .animator
+                .as_ref()
+                .unwrap(),
+            &original
+        );
+    }
 }

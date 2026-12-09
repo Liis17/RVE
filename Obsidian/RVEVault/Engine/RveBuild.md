@@ -2,8 +2,8 @@
 
 `tools/rve-build` собирает игровой релиз из каталога проекта или запускает его в
 dev-режиме. Инструмент является внешним crate workspace и зависит от
-`engine-project`, `engine-scene`, `engine-assets`, `engine-resources`, `engine-pak`,
-`engine-files`, `engine-script` и `rve-sdk`. Форматы настроек проекта описаны в [[Engine/EngineProject]].
+`engine-project`, `engine-scene`, `engine-assets`, `engine-render`, `engine-resources`,
+`engine-pak`, `engine-files`, `engine-gui`, `engine-script`, `blake3` и `rve-sdk`. Форматы настроек проекта описаны в [[Engine/EngineProject]].
 Подробности runtime layout проекта и релиза находятся в
 [[Engine/EngineRuntime]], формат сцены — в [[Engine/EngineScene]], а формат архива и
 реестр — в [[Engine/EnginePak]].
@@ -23,16 +23,27 @@ New Project при PATH только с системными каталогам�
 публикуется как обычный GitHub Release `sdk-<полный SHA>` с отметкой latest; повторный
 запуск заменяет asset того же релиза. Проверка не запускает GUI или GPU.
 
-`rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server]` читает
+`rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server] [--compression none|lz4|zstd]` читает
 `project.rveproject` и `bootstrap.rves`, открывает `<project>/Assets` через
 `ResourceSystem` в `SourceMode::Loose`, затем проверяет каждую включённую сцену с
 помощью `SceneDocument`. Выключенные сцены не открываются. В сборку попадают файлы
 включённых сцен, их `[[assets]]`, внешние PNG-зависимости FBX через
-`Assets::model_dependencies` и заданный `BootstrapConfig.app_icon`. Каждый объявленный
-asset `.camerasettings` проверяется как UTF-8/TOML с диапазонами настроек до сборки; asset `.postprocess` проверяется тем же парсером `PostProcessSettings`; `.rvephysmat` проверяется так же и пакуется вместе со сценой, которая на него ссылается. Asset `.glsl` проверяется `compile_screen_shader` для обеих стадий тем же кодом, что и renderer; ошибка отклоняет сборку с путём файла и номером строки ([[Engine/EngineScreenShaders]]).
+`Assets::model_dependencies`, заданный `BootstrapConfig.app_icon` и таблицы строк `[localization].tables` проекта; каждая таблица должна быть обычным файлом Assets и разбираться `StringTable::parse` ([[Engine/EngineGui#Локализация]]), иначе ошибка проекта с кодом 2. Каждый объявленный
+asset `.camerasettings` проверяется как UTF-8/TOML с диапазонами настроек до сборки; asset `.postprocess` проверяется тем же парсером `PostProcessSettings`, а его LUT `color_grading.lut` становится зависимостью того же владельца и архива и проверяется `CubeLut::parse`; `.rvephysmat` проверяется так же и пакуется вместе со сценой, которая на него ссылается. Asset `.glsl` проверяется `compile_screen_shader` для обеих стадий тем же кодом, что и renderer; ошибка отклоняет сборку с путём файла и номером строки ([[Engine/EngineScreenShaders]]).
 Иконка должна
 иметь расширение `.png` и успешно загружаться через `Assets::load_texture`.
 Неиспользуемые файлы каталога Assets не копируются.
+
+Перед упаковкой `build` преобразует каждый включённый FBX в [[Glossary#Готовая модель|готовую модель]] и помещает её в архив под прежним виртуальным путём `.fbx`; назначение архива и внешние PNG-зависимости остаются прежними. FBX читается один раз, а этот снимок одновременно хешируется и преобразуется. Предел 256 МиБ применяется к готовому артефакту при кодировании и декодировании; размер исходного FBX в `Assets::new` этим лимитом не ограничен.
+
+Дисковый кеш готовых моделей лежит в `<project>/.rve/model-cache/<2 hex>/<64 hex>.rvemodel`. Ключ BLAKE3 включает схему кеша, версию формата и revision конвертера (`engine-assets`, закреплённые `ufbx` и `bevy_mikktspace`), виртуальный путь и байты FBX. Запись содержит схему, ключ, длину и BLAKE3 результата; перед использованием её проверяет декодер. Повреждённая или чужая запись отклоняется, модель конвертируется заново, а запись заменяется атомарно. Ошибка чтения или записи кеша печатает предупреждение и продолжает сборку. После успешной упаковки удаляются временные файлы кеша старше часа, затем старейшие записи удаляются, если общий размер превышает 1 ГиБ.
+
+`prepare_project_for_build` выбирает режим сборки: конвертирует FBX, пишет кеш и оставляет проверенные байты во временном каталоге до упаковки. `prepare_project_for_check` и `prepare_project_traced` для `check` и `explain` читают кеш без записи; при промахе FBX преобразуется в памяти. Зависимости готовой модели извлекаются из этого же снимка через `Assets::model_dependencies_from_bytes`. `prepare_project` для `run` и `scripts` оставляет обычный путь `Assets::model_dependencies`: он проверяет FBX-зависимости, не конвертируя модели и не создавая кеш. Подробности загрузчика — в [[Engine/EngineAssets]].
+
+`--compression` задаёт кодек всех архивов релиза: `none`, `lz4` или `zstd`. Уровень zstd и
+размер чанка берутся из `BuildCompression::default()` engine-pak, поэтому без флага сборка
+идёт zstd, как и раньше. Повтор флага, отсутствие значения или неизвестный кодек — ошибка CLI
+с кодом 2. Кодек передаётся в `build_archive_set`, и `stat` архива возвращает его для файлов.
 
 Environment `.hdr` включается в архив как обычный объявленный asset из раскрытой
 сцены. Это также покрывает HDR, добавленный вложенным prefab; builder не декодирует
@@ -81,9 +92,14 @@ Object/component refs проверяются на существующую це�
 
 `build_project_archives` сериализует `ProjectSettings::to_toml`, `PrefabCatalogFile::to_toml`
 и `ArchiveSetRegistry::to_toml` во временный каталог, передаёт generated files вместе
-с проверенными исходными файлами как `BuildFileInput` в `build_archive_set`. Архивы
+с проверенными исходными файлами как `BuildFileInput` в `build_archive_set_with_cache`. Архивы
 собираются во временном sibling-каталоге output, затем публикуются атомарно без
-замены существующего каталога. `base.rvepak` содержит сцены, иконку,
+замены существующего каталога. Кеш сжатых блоков `build` хранится в каталоге сборки
+проекта `<project>/.rve/pak-cache` (`pak_cache_dir`); повторная сборка без изменений не
+вызывает кодер, изменённый ресурс пересжимается, а смена `--compression` даёт другие ключи
+([[Engine/EnginePak]]). После успешной упаковки кеш ограничивается `DEFAULT_BLOCK_CACHE_MAX_BYTES`.
+Кеш — только ускорение: недоступный каталог или ошибка ограничения размера печатают
+предупреждение на stderr, и сборка продолжается. `base.rvepak` содержит сцены, иконку,
 `/rve/project.toml`, `/rve/assets.toml` и `/rve/prefabs.toml`. Список тяжёлых префабов
 пишется всегда, даже пустым (`prefabs = []`), поэтому runtime читает один формат. Путь
 `/rve/prefabs.toml` зарезервирован: `Assets` не может его содержать. Runtime получает bootstrap из
@@ -95,7 +111,10 @@ Object/component refs проверяются на существующую це�
 `Assets/` в `Contents/Resources`, `Contents/Info.plist` генерирует
 `platform::info_plist` (`CFBundleIdentifier` = `rve.game.<id>` с заменой `_` на `-`,
 версия из `ProjectSettings.version`). Бандл нужен, чтобы запуск из Finder не открывал
-Terminal. Бандл не подписывается, `.icns` из AppIcon не создаётся.
+Terminal. Бандл не подписывается, `.icns` из AppIcon не создаётся. Монитор падений
+`rve-crash-monitor` кладётся в `Contents/MacOS` рядом с игроком; на Windows он лежит рядом с
+`rve-player.exe`. Если монитора нет (SDK собран до его появления), релиз собирается без minidump и
+с предупреждением на stderr, не ошибкой. Порядок и причины — [[Engine/EngineRuntime]], раздел «Отчёты о падении».
 
 Если Windows-проект задаёт `runtime.fsr_library`, builder проверяет, что loader DLL и
 соседний `amd_fidelityfx_upscaler_vk.dll` находятся внутри каталога проекта, и
@@ -104,16 +123,58 @@ Terminal. Бандл не подписывается, `.icns` из AppIcon не 
 входного проекта с кодом 2.
 
 Если Windows-проект задаёт `runtime.dlss_library`, builder проверяет, что
-`nvngx_dlss.dll` находится внутри проекта, собирает checkout player с feature `dlss`
+`nvngx_dlss.dll` находится внутри проекта, собирает checkout player с feature `rve-player/dlss`
 и копирует runtime DLL в `Engine/`. Для player build требуется `RVE_DLSS_SDK` с
 официальным Windows x64 SDK и `nvsdk_ngx_s.lib`; NGX binaries репозиторий не содержит.
 Dev-player использует библиотеку из проекта. При сборке SDK команда включает DLSS,
 только если `RVE_DLSS_SDK` задан, и записывает `dlss_enabled` в `rve-sdk.toml`;
 `run`/`build` с проектом, требующим DLSS, отклоняют SDK player без этой feature.
 
+## Проверка без сборки
+
+`rve-build check <project-dir>` выполняет тот же разбор проекта, что и `build`
+(`prepare_project_for_check`): включённые FBX преобразуются либо проверяются как готовые модели через кеш в режиме чтения. Внешние зависимости получают из результата `Assets::model_dependencies_from_bytes`. Затем проверяются назначения и реестр архивов (`validate_project_archives`):
+зарезервированные пути `/rve/project.toml`, `/rve/assets.toml` и `/rve/prefabs.toml`,
+имя исполняемого файла. Проверяются сцены, префабы и их ресурсы, lite-скрипты с их схемой
+и `params`, ссылки объектов и ресурсов, а также наличие `heavy_scripts` при heavy-ссылках.
+Команда не вызывает Cargo, не собирает архивы и не пишет файлы. При успехе печатает число
+включённых сцен, ресурсов и архивов, код 0. Первая ошибка выводится как `rve-build: <сообщение>`:
+код 2 — ошибка проекта, код 1 — операционная. Отсутствующий ресурс называет виртуальный путь.
+
+Не проверяются:
+- имена и `params` heavy-скриптов — для них нужна собранная cdylib; их проверяют `build`,
+  `run` и `scripts`;
+- Windows-только DLL FSR/DLSS и размер ICO-иконки — их проверяет `build`;
+- наличие player и Vulkan SDK — их проверяют `build` и `run`.
+
+## Объяснение назначения
+
+`rve-build explain <project-dir> <virtual-path>` выполняет тот же разбор проекта, что и
+`build`, с трассировкой (`prepare_project_traced`) и печатает архив ресурса, причину выбора
+архива и по одной кратчайшей цепочке ссылок от каждого корня, из которого ресурс достижим.
+Корни: включённые сцены, записи `prefabs.rveprefabs`, AppIcon из `bootstrap.rves`, Lua-мигратор
+сохранений `[save] migration` (цепочка `project.rveproject → <путь> ([save] migration)`) и таблицы строк `[localization]` (`project.rveproject → /путь ([localization] язык)`). Путь
+разбирается как виртуальный, с ведущим `/` или без; ошибка разбора — код 2 на этапе CLI.
+Ресурс, которого нет в сборке, — ошибка проекта с кодом 2. Команда не пишет файлы и не меняет кеш готовых моделей.
+
+Ссылки трёх видов: объявлен в `[[assets]]` документа, экземпляр префаба и зависимость
+ресурса (текстура FBX, shader или текстура материала, текстура шейдера по умолчанию, LUT
+цветокоррекции, картинка или шрифт UI). Обход идёт только по рёбрам того контекста
+раскрытия, в котором документ раскрыт. Поэтому файл сцены, объявленный в `[[assets]]`
+другой сцены, и префаб, который тяжёлый префаб объявил, но не раскрыл, остаются листьями
+для этого корня.
+
+Причина повторяет ветку назначения, а не вычисляется отдельно. Файл включённой сцены,
+AppIcon, мигратор сохранений и таблица строк — `base`. Мигратор не достижим из сцен, поэтому `prepare_project`
+читает его отдельно: отсутствующий или не-UTF-8 файл — ошибка проекта с кодом 2. Явный архив указывает, где он задан: `[[assets]]` сцены, `[[assets]]`
+префаба (сцена переопределяет префаб) или запись `prefabs.rveprefabs`. Разные явные архивы
+тяжёлых префабов дают `shared` со списком назначений без повторов и с источником каждого.
+Ресурс, используемый одной сценой, — `scene-<stem>`; используемый несколькими сценами или
+ни одной — `shared`.
+
 ## Материалы и Surface shaders
 
-tools/rve-build/src/project.rs валидирует каждый используемый .rvemat, затем рекурсивно включает его .rveshader и текстуры из properties в ресурсный набор сцены. Эти dependencies получают archive owner по тем же правилам, что и остальные использованные файлы. .rveshader разбирается и проверяется как формат engine-scene; GLSL body не компилируется в builder, потому что rve-build не зависит от engine-render. Ошибки TOML, schema material или отсутствующие dependencies — ошибка проекта с кодом 2. Ошибка GLSL появляется в editor/runtime и использует magenta Lit fallback; формат и ограничение compile-time см. [[Engine/EngineMaterials]].
+tools/rve-build/src/project.rs валидирует каждый используемый .rvemat, затем рекурсивно включает его .rveshader и текстуры из properties в ресурсный набор сцены. Эти dependencies получают archive owner по тем же правилам, что и остальные использованные файлы. .rveshader разбирается и проверяется как формат engine-scene; GLSL body Surface shader в builder не компилируется (компилируются только экранные шейдеры `.glsl`). Ошибки TOML, schema material или отсутствующие dependencies — ошибка проекта с кодом 2. Ошибка GLSL появляется в editor/runtime и использует magenta Lit fallback; формат и ограничение compile-time см. [[Engine/EngineMaterials]].
 
 ## Назначение архивов
 
@@ -122,12 +183,12 @@ tools/rve-build/src/project.rs валидирует каждый использ�
   общий для нескольких сцен — `shared`.
 - Внешняя текстура FBX без явного назначения следует множеству сцен, использующих
   её модели.
-- Файлы сцен, AppIcon и generated project/registry/prefab-list TOML находятся в `base`.
+- Файлы сцен, AppIcon, таблицы строк и generated project/registry/prefab-list TOML находятся в `base`.
 - Явный `archive` записи `prefabs.rveprefabs` относится к файлу тяжёлого префаба и его
   зависимостям и приоритетнее правил сцены. Конфликт с другим явным назначением того же
   ассета — ошибка проекта.
 - Разные явные назначения одного ресурса, имена архивов с различием только
-  регистра, недопустимое имя `scene-<stem>` и назначение AppIcon вне `base` приводят
+  регистра, недопустимое имя `scene-<stem>` и назначение AppIcon или таблицы строк вне `base` приводят
   к ошибке проекта.
 - В `build_archive_set` порядок — `base`, затем `shared` при наличии, затем другие
   архивы по имени. Это задаёт владельца межархивной dedup-ссылки.
@@ -137,19 +198,19 @@ tools/rve-build/src/project.rs валидирует каждый использ�
 `rve-build` не генерирует отдельный player crate. Режим определяется наличием
 `rve-sdk.toml` рядом с исполняемым файлом `rve-build`.
 
-Без маркера используется checkout-режим. Distribution flavor собирает пакет
-`rve-player` командой `cargo build --release --locked -p rve-player
---no-default-features` и задаёт `CARGO_TARGET_DIR=<checkout>/build/player`; dev flavor
-собирает default features в `build/player-dev`. Для Windows-проекта с
-`runtime.dlss_library` добавляется `--features dlss`, а `RVE_DLSS_SDK` должен
+Без маркера используется checkout-режим. Distribution flavor собирает пакеты
+`rve-player` и `rve-crash-monitor` одним вызовом `cargo build --release --locked -p rve-player -p rve-crash-monitor
+--no-default-features --features rve-player/crash-dumps,rve-crash-monitor/server` и задаёт `CARGO_TARGET_DIR=<checkout>/build/player`; dev flavor
+собирает default features (включая `crash-dumps`) вместе с монитором в `build/player-dev`. Для Windows-проекта с
+`runtime.dlss_library` в тот же список features добавляется `rve-player/dlss`, а `RVE_DLSS_SDK` должен
 указывать на SDK root с `nvsdk_ngx_s.lib`. Путь к исполняемому файлу берётся из
 Cargo `compiler-artifact`; вывод сообщает `rebuilt` или `up to date` по полю `fresh`
 этого артефакта.
 
-Выделенный сервер `rve-server` собирается тем же механизмом командой `cargo build --release --locked -p rve-server --no-default-features` в `build/server`. Сборка без dev-console и DLSS; при сборке SDK он копируется как соседний executable `rve-server` (`rve-server.exe` на Windows).
+Выделенный checkout-сервер `rve-server` собирается командой `cargo build --release --locked -p rve-server -p rve-crash-monitor --no-default-features --features rve-server/crash-dumps,rve-crash-monitor/server` в `build/server`, без dev-console, DLSS и FBX. SDK-сборка сервера дополнительно включает `rve-server/fbx`, чтобы `rve-server --project` в SDK мог читать FBX. В SDK сервер копируется как соседний executable `rve-server` (`rve-server.exe` на Windows), монитор — рядом с ним.
 
 С маркером используется SDK-режим: `rve-sdk.toml` разбирается как TOML и содержит
-`engine_version`, `abi_version`, `target` и `dlss_enabled`. Последнее поле по
+`engine_version`, `abi_version`, `target`, `dlss_enabled` и `prebuilt_model_version`. `dlss_enabled` по
 умолчанию false для старых SDK и отражает DLSS feature prebuilt player. Маркер
 распространяемого SDK должен
 указывать текущий `RVE_SCRIPT_ABI_VERSION`; player принимает heavy-script ABI версии
@@ -157,7 +218,7 @@ Cargo `compiler-artifact`; вывод сообщает `rebuilt` или `up to d
 таблицей скриптов предыдущей версии. `target` должен совпадать с парой `ARCH-OS`, например
 `x86_64-windows` или `aarch64-macos`. Команды `run` и `build` выбирают соответственно
 соседний `rve-player-dev[.exe]` и `rve-player[.exe]`. Отсутствующий player,
-ошибка TOML, несовпадение ABI или платформы завершают команду операционной ошибкой.
+ошибка TOML, несовпадение ABI, платформы или версии готовой модели завершают команду операционной ошибкой. `sdk` записывает текущую версию формата; SDK player без поля версии или с другой версией нельзя использовать для `build`. Сообщение называет версию формата, которую читает SDK player, и версию, требуемую `rve-build`. `run` не проверяет эту версию, потому что dev-player читает FBX.
 SDK-режим не обращается к `CARGO_MANIFEST_DIR` и исходникам checkout.
 
 `rve-build sdk --output <dir> (--rust-toolchain <dir> | --no-rust-toolchain)
@@ -167,11 +228,11 @@ SDK-режим не обращается к `CARGO_MANIFEST_DIR` и исходн
 содержать `bin/cargo` и `bin/rustc` (на Windows `.exe`) и целиком копируется в
 `toolchain/`. `--no-rust-toolchain` предназначен для CI и пакетов без autobuild.
 
-Команда пересобирает release editor, builder, оба player и `rve-server`; distribution player без
+Команда пересобирает release editor, builder, оба player, `rve-server` и монитор падений (SDK-сборка монитора идёт отдельным вызовом, `rve-crash-monitor` кладётся рядом с игроком); distribution player без
 console. Пути executable берутся из Cargo JSON. Кэши изолированы в `build/sdk-player`
 и `build/sdk-tools`. На Windows каждому Cargo build передаётся явный target вместе
 с `-C target-feature=+crt-static`, поэтому флаг не затрагивает host proc macros.
-SDK содержит пять executable (builder, editor, `rve-player`, `rve-player-dev` и `rve-server`), marker, гостевой `rve-sdk/Cargo.toml` и `src/**`.
+SDK содержит шесть executable (builder, editor, `rve-player`, `rve-player-dev`, `rve-server` и `rve-crash-monitor`), marker, гостевой `rve-sdk/Cargo.toml` и `src/**`.
 На macOS они находятся в `RVE Editor.app/Contents/MacOS`, Vulkan loader/MoltenVK
 и ICD — в `Contents/Resources/Engine`. Публикация атомарная без замены output.
 
@@ -222,7 +283,7 @@ developer console из checkout `build/player-dev` или `rve-player-dev[.exe]`
 <library>]`, затем передаёт пользовательские аргументы. Если скриптов нет, `--scripts`
 не добавляется. На Windows player остаётся GUI executable без терминального окна;
 dev-вариант показывает developer console внутри окна. Cargo-команда
-`cargo run -p rve-player` использует default feature и включает её.
+`cargo run -p rve-player` использует default feature и включает её. Монитор падений в этой раскладке не собирается: нужна отдельная `cargo build -p rve-crash-monitor`, иначе игра пишет предупреждение `[crash]` и работает без дампов.
 
 Команда `build` собирает release cdylib и checkout distribution-player без developer
 console либо использует соседний distribution player из SDK, затем копирует
@@ -273,8 +334,9 @@ MoltenVK (Apache-2.0).
 сцена, поэтому она лежит в `shared`. F6 (`SceneCycle`) переключает `physics` и `second`; корневой `scene-tour-guide` с `keep_on_load` переносит Lua и Rust ScriptRef демонстрацию между ними, а `second` раскрывает экземпляр `satellite.rveprefab`. CI собирает проект без графического запуска; фактический Vulkan runtime
 требует совместимое устройство.
 
-Исходники: `tools/rve-build/src/main.rs`, `cli.rs`, `error.rs`, `project.rs`,
-`archives.rs`, `player.rs`, `sdk.rs`, `ico.rs`, `platform.rs`, `temporary.rs`.
+Исходники: `tools/rve-build/src/main.rs`, `cli.rs`, `error.rs`, `project.rs`, `models.rs`,
+`archives.rs`, `check.rs`, `explain.rs`, `trace.rs`, `player.rs`, `sdk.rs`, `ico.rs`,
+`platform.rs`, `temporary.rs`.
 
 В SDK-режиме на macOS Build Player берёт Vulkan из bundled `Contents/Resources/Engine`;
 явный `--vulkan-sdk` сохраняет приоритет. Windows SDK принимает только toolchain

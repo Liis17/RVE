@@ -1,7 +1,13 @@
+mod benchmark;
 mod content;
 mod debug_overlay;
+mod physics;
 mod scene;
 
+use benchmark::{
+    BenchmarkOptions, BenchmarkRecorder, DEFAULT_WARMUP_FRAMES, MAX_MEASURED_FRAMES, Observation,
+    RunSettings, validate_output_path,
+};
 use content::Content;
 use debug_overlay::DebugOverlay;
 use engine_assets::{ASSETS_DIR, AssetError, Assets, ModelAlphaMode};
@@ -9,19 +15,20 @@ use engine_core::Time;
 use engine_files::VirtualPath;
 use engine_project::{BootstrapConfig, BootstrapPresentMode, BootstrapReflexMode};
 use engine_render::{
-    AlphaMode, AntiAliasing as RenderAntiAliasing, DebugView, DrawCommand, DrawStats,
+    AlphaMode, AntiAliasing as RenderAntiAliasing, ColorLutId, DebugView, DrawCommand, DrawStats,
     EnvironmentId, EnvironmentSource, Exposure, Frame, FrameCamera, FrameEnvironment, FrameProfile,
     FrameStatus, LatencyHandle, LatencyMarker, LowLatencyMode, Material, MaterialId, MeshId,
     ParticleBlend, ParticleCollision, ParticleEmitterDesc, ParticleEmitterFrame, ParticleShape,
     PostProcess, ProceduralSky, Renderer, RendererConfig, TextureColorSpace, TextureId,
-    Tonemapper as RenderTonemapper, ViewSettings,
+    TextureRole, Tonemapper as RenderTonemapper, ViewSettings,
 };
 use engine_resources::{ResourceConfig, ResourceHandle, ResourceSystem};
 use engine_scene::{
-    AntiAliasing, CameraSettings, PostProcessSettings, Tonemapper, resolve_post_process,
+    AntiAliasing, CameraSettings, CubeLut, PostProcessSettings, Tonemapper, resolve_post_process,
 };
 use engine_window::{PhysicalSize, Window, WindowConfig, WindowHandler, run};
 use glam::{Mat4, Vec3};
+use physics::{StepStats, StressPhysics};
 use scene::Scene;
 use std::collections::HashMap;
 use std::env;
@@ -32,7 +39,7 @@ use std::time::{Duration, Instant};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress] [--model /путь.fbx] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-overlay]";
+const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress] [--model /путь.fbx] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
 const RESIZE_SIZE: PhysicalSize<u32> = PhysicalSize::new(960, 540);
 const RESTORE_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 720);
 
@@ -50,6 +57,7 @@ struct Options {
     environment: Option<EnvironmentMode>,
     /// Показывать панель FPS, памяти и загрузки CPU/GPU.
     debug_overlay: bool,
+    benchmark: Option<BenchmarkOptions>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,6 +82,8 @@ where
     let mut texture = None;
     let mut environment = None;
     let mut debug_overlay = false;
+    let mut benchmark_json = None;
+    let mut warmup_frames = None;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--frames" => {
@@ -216,6 +226,27 @@ where
                     EnvironmentMode::Hdr(path.as_str().to_owned())
                 });
             }
+            "--benchmark-json" => {
+                if benchmark_json.is_some() {
+                    return Err("флаг --benchmark-json указан повторно".to_owned());
+                }
+                benchmark_json =
+                    Some(args.next().ok_or_else(|| {
+                        "после --benchmark-json требуется путь к файлу".to_owned()
+                    })?);
+            }
+            "--warmup-frames" => {
+                if warmup_frames.is_some() {
+                    return Err("флаг --warmup-frames указан повторно".to_owned());
+                }
+                let value = args
+                    .next()
+                    .ok_or_else(|| "после --warmup-frames требуется N".to_owned())?;
+                let value = value.parse::<u64>().map_err(|_| {
+                    "значение --warmup-frames должно быть неотрицательным целым u64".to_owned()
+                })?;
+                warmup_frames = Some(value);
+            }
             _ => return Err(format!("неизвестный аргумент: {argument}")),
         }
     }
@@ -225,6 +256,33 @@ where
     if resize_test && frames.is_some_and(|count| count < 120) {
         return Err("с --resize-test значение --frames должно быть не меньше 120".to_owned());
     }
+    let benchmark = match (benchmark_json, warmup_frames) {
+        (None, Some(_)) => return Err("--warmup-frames требует --benchmark-json".to_owned()),
+        (None, None) => None,
+        (Some(path), warmup) => {
+            let Some(frames) = frames else {
+                return Err("--benchmark-json требует --frames".to_owned());
+            };
+            if resize_test {
+                return Err("--benchmark-json нельзя сочетать с --resize-test".to_owned());
+            }
+            let warmup_frames = warmup.unwrap_or(DEFAULT_WARMUP_FRAMES);
+            if warmup_frames >= frames {
+                return Err(format!(
+                    "--frames ({frames}) должен быть больше --warmup-frames ({warmup_frames}, по умолчанию {DEFAULT_WARMUP_FRAMES})"
+                ));
+            }
+            if frames - warmup_frames > MAX_MEASURED_FRAMES {
+                return Err(format!(
+                    "--benchmark-json поддерживает не более {MAX_MEASURED_FRAMES} измеряемых кадров"
+                ));
+            }
+            Some(BenchmarkOptions {
+                path,
+                warmup_frames,
+            })
+        }
+    };
     Ok(Options {
         frames,
         render_scale,
@@ -236,6 +294,7 @@ where
         texture,
         environment,
         debug_overlay,
+        benchmark,
     })
 }
 
@@ -259,9 +318,30 @@ fn load_post_process(
         .map_err(|error| error.to_string())
 }
 
+/// Читает 3D LUT `.cube`, на которую ссылается цветокоррекция постобработки; `None` без LUT.
+fn load_color_lut(
+    post: &PostProcessSettings,
+    resources: &ResourceHandle,
+) -> Result<Option<CubeLut>, String> {
+    let Some(path) = post.color_grading.lut_path() else {
+        return Ok(None);
+    };
+    let bytes = resources
+        .read_all(format!("/{path}"))
+        .map_err(|error| format!("/{path}: {error}"))?
+        .wait()
+        .map_err(|error| format!("/{path}: {error}"))?;
+    let source = String::from_utf8(bytes)
+        .map_err(|error| format!("/{path}: файл должен быть UTF-8: {error}"))?;
+    CubeLut::parse(format!("/{path}"), &source)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
 /// Переводит постобработку в настройки renderer; выключенные exposure и tonemapping дают
 /// тождественные значения. Совпадает с маппингом runtime (`render_post_process`).
-fn render_post_process(post: &PostProcessSettings) -> PostProcess {
+/// `lut` — LUT, созданная renderer для `color_grading.lut`.
+fn render_post_process(post: &PostProcessSettings, lut: Option<ColorLutId>) -> PostProcess {
     let exposure = if post.exposure.enabled {
         Exposure {
             mode: match post.exposure.mode {
@@ -288,7 +368,7 @@ fn render_post_process(post: &PostProcessSettings) -> PostProcess {
     } else {
         RenderTonemapper::None
     };
-    let (bloom, ao, grading) = (post.bloom, post.ambient_occlusion, post.color_grading);
+    let (bloom, ao, grading) = (post.bloom, post.ambient_occlusion, &post.color_grading);
     let (vignette, aberration, grain) = (post.vignette, post.chromatic_aberration, post.film_grain);
     let (dof, motion) = (post.depth_of_field, post.motion_blur);
     PostProcess {
@@ -328,6 +408,8 @@ fn render_post_process(post: &PostProcessSettings) -> PostProcess {
             lift: grading.lift,
             gamma: grading.gamma,
             gain: grading.gain,
+            lut,
+            lut_intensity: grading.lut_intensity,
         },
         vignette: engine_render::Vignette {
             enabled: vignette.enabled,
@@ -501,6 +583,9 @@ struct Sandbox {
     camera_settings: CameraSettings,
     /// Постобработка камеры, разрешённая из `--post-process` или устаревшего `[color]`.
     post_process: PostProcessSettings,
+    /// LUT цветокоррекции, прочитанная при запуске; загружается в renderer в `init`.
+    color_lut_source: Option<CubeLut>,
+    color_lut: Option<ColorLutId>,
     present_mode: Option<BootstrapPresentMode>,
     reflex: Option<BootstrapReflexMode>,
     /// Reflex-handle renderer; `None`, если Reflex выключен или не поддержан.
@@ -521,6 +606,10 @@ struct Sandbox {
     debug_overlay: Option<DebugOverlay>,
     particle_emitters: Vec<ParticleEmitterFrame>,
     profile_summary: ProfileSummary,
+    /// Замеры `--benchmark-json`; создаются после появления renderer.
+    benchmark: Option<BenchmarkRecorder>,
+    /// Физика сцены `stress`; `None` для остальных сцен.
+    stress: Option<StressPhysics>,
     failure: Option<String>,
 }
 
@@ -531,6 +620,8 @@ struct ProfileSummary {
     prepare: Duration,
     record: Duration,
     last_draws: DrawStats,
+    /// Шаги физики и число бодрствующих тел в конце прогона; `None` без физики.
+    physics: Option<(StepStats, usize)>,
 }
 
 impl ProfileSummary {
@@ -548,7 +639,7 @@ impl ProfileSummary {
         }
         let average_ms = |total: Duration| total.as_secs_f64() * 1000.0 / f64::from(self.frames);
         let draws = self.last_draws;
-        Some(format!(
+        let mut line = format!(
             "profile: {} frames, renderer CPU avg prepare {:.3} ms, record {:.3} ms; last frame draws scene {} (culled {}), shadow {} (culled {})",
             self.frames,
             average_ms(self.prepare),
@@ -557,7 +648,16 @@ impl ProfileSummary {
             draws.scene_culled,
             draws.shadow_draw_calls,
             draws.shadow_culled,
-        ))
+        );
+        if let Some((stats, awake)) = self.physics {
+            line.push_str(&format!(
+                "; physics step avg {:.3} ms (max {:.3} ms, {} steps), awake {awake}",
+                stats.avg_ms(),
+                stats.max_ms(),
+                stats.steps,
+            ));
+        }
+        Some(line)
     }
 }
 
@@ -581,6 +681,8 @@ impl Sandbox {
             environment: None,
             camera_settings,
             post_process: PostProcessSettings::default(),
+            color_lut_source: None,
+            color_lut: None,
             present_mode,
             reflex: None,
             latency: None,
@@ -598,6 +700,8 @@ impl Sandbox {
             debug_overlay: None,
             particle_emitters: Vec::new(),
             profile_summary: ProfileSummary::default(),
+            benchmark: None,
+            stress: None,
             failure: None,
         }
     }
@@ -693,6 +797,7 @@ impl Sandbox {
                         &mut texture_cache,
                         index,
                         TextureColorSpace::Srgb,
+                        TextureRole::Color,
                     )
                 })
                 .transpose()?;
@@ -706,6 +811,7 @@ impl Sandbox {
                         &mut texture_cache,
                         index,
                         TextureColorSpace::Linear,
+                        TextureRole::Color,
                     )
                 })
                 .transpose()?;
@@ -719,6 +825,7 @@ impl Sandbox {
                         &mut texture_cache,
                         index,
                         TextureColorSpace::Linear,
+                        TextureRole::Normal,
                     )
                 })
                 .transpose()?;
@@ -732,6 +839,7 @@ impl Sandbox {
                         &mut texture_cache,
                         index,
                         TextureColorSpace::Srgb,
+                        TextureRole::Color,
                     )
                 })
                 .transpose()?;
@@ -745,6 +853,7 @@ impl Sandbox {
                         &mut texture_cache,
                         index,
                         TextureColorSpace::Linear,
+                        TextureRole::Color,
                     )
                 })
                 .transpose()?;
@@ -823,13 +932,14 @@ impl WindowHandler for Sandbox {
                 let api_major = (capabilities.api_version >> 22) & 0x7f;
                 let api_minor = (capabilities.api_version >> 12) & 0x3ff;
                 println!(
-                    "GPU: {} (vendor 0x{:04x}), Vulkan {}.{}, discrete: {}, tessellation: {}",
+                    "GPU: {} (vendor 0x{:04x}), Vulkan {}.{}, discrete: {}, tessellation: {}, transfer queue: {}",
                     capabilities.device_name,
                     capabilities.vendor_id,
                     api_major,
                     api_minor,
                     capabilities.discrete,
-                    capabilities.tessellation_shader
+                    capabilities.tessellation_shader,
+                    capabilities.transfer_queue
                 );
                 if self.content.motion == Scene::Particles {
                     match create_particle_emitters(&mut renderer) {
@@ -853,10 +963,27 @@ impl WindowHandler for Sandbox {
                         }
                     }
                 }
+                if let Some(lut) = &self.color_lut_source {
+                    match renderer.create_color_lut(lut.size(), lut.texels()) {
+                        Ok(id) => self.color_lut = Some(id),
+                        Err(error) => {
+                            self.failure = Some(format!("ошибка создания LUT: {error}"));
+                            return false;
+                        }
+                    }
+                }
                 if self.options.debug_overlay {
                     self.debug_overlay = Some(DebugOverlay::new(
                         &renderer.capabilities().device_name,
                         Instant::now(),
+                    ));
+                }
+                if let Some(benchmark) = self.options.benchmark.as_ref() {
+                    self.benchmark = Some(BenchmarkRecorder::new(
+                        self.options.frames.unwrap_or(0),
+                        benchmark.warmup_frames,
+                        renderer.capabilities(),
+                        self.reflex,
                     ));
                 }
                 self.renderer = Some(renderer);
@@ -890,15 +1017,32 @@ impl WindowHandler for Sandbox {
             self.failure = Some("рендерер отсутствует".to_owned());
             return false;
         };
-        let models = self
-            .content
-            .models(elapsed)
-            .zip(
-                self.content
-                    .models(self.previous_elapsed.unwrap_or(elapsed)),
-            )
-            .map(|(model, previous)| (model.to_cols_array_2d(), previous.to_cols_array_2d()))
-            .collect::<Vec<_>>();
+        let models = match self.stress.as_ref() {
+            // Копии `stress` берут позы физики; `model` сохраняет подгонку модели (fit).
+            Some(stress) => {
+                let model = self.content.model(elapsed);
+                let (current, previous) = stress.frame_transforms();
+                current
+                    .iter()
+                    .zip(previous)
+                    .map(|(current, previous)| {
+                        (
+                            (*current * model).to_cols_array_2d(),
+                            (*previous * model).to_cols_array_2d(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+            None => self
+                .content
+                .models(elapsed)
+                .zip(
+                    self.content
+                        .models(self.previous_elapsed.unwrap_or(elapsed)),
+                )
+                .map(|(model, previous)| (model.to_cols_array_2d(), previous.to_cols_array_2d()))
+                .collect::<Vec<_>>(),
+        };
         let identity = [(
             glam::Mat4::IDENTITY.to_cols_array_2d(),
             glam::Mat4::IDENTITY.to_cols_array_2d(),
@@ -926,17 +1070,8 @@ impl WindowHandler for Sandbox {
             })
             .collect::<Vec<_>>();
         let gpu_time = renderer.take_gpu_frame_time();
-        let frame_profile = renderer.take_frame_profile();
-        if let Some(profile) = &frame_profile {
-            self.profile_summary.add(profile);
-        }
         let overlay = match self.debug_overlay.as_mut() {
-            Some(overlay) => {
-                if let Some(profile) = &frame_profile {
-                    overlay.record_frame_profile(profile);
-                }
-                overlay.update(Instant::now(), gpu_time)
-            }
+            Some(overlay) => overlay.update(Instant::now(), gpu_time),
             None => &[],
         };
         let shadow_cascades = self.content.shadow_cascades(
@@ -1003,7 +1138,7 @@ impl WindowHandler for Sandbox {
             debug_view: DebugView::Lit,
             view: ViewSettings {
                 render_scale: self.camera_settings.render.render_scale,
-                post: render_post_process(&self.post_process),
+                post: render_post_process(&self.post_process, self.color_lut),
                 screen_shaders: engine_render::ScreenShaders::default(),
                 anti_aliasing: match self.camera_settings.render.anti_aliasing {
                     AntiAliasing::Fxaa => RenderAntiAliasing::Fxaa,
@@ -1018,7 +1153,46 @@ impl WindowHandler for Sandbox {
             particle_step,
         };
         renderer.set_latency_frame(frame_id);
-        match renderer.render_frame(&frame) {
+        let status = renderer.render_frame(&frame);
+        // Профиль относится к только что отправленному вызову: берём его после render_frame.
+        let frame_profile = renderer.take_frame_profile();
+        if let Some(profile) = &frame_profile {
+            self.profile_summary.add(profile);
+            if let Some(overlay) = self.debug_overlay.as_mut() {
+                overlay.record_frame_profile(profile);
+            }
+        }
+        if let Some(benchmark) = self.benchmark.as_mut() {
+            benchmark.observe(Observation {
+                presented: matches!(status, Ok(FrameStatus::Presented)),
+                now: Instant::now(),
+                size: (self.size.width, self.size.height),
+                present_mode: renderer.present_mode(),
+                profile: frame_profile,
+            });
+        }
+        // Физика шагает после каждой презентации, включая последнюю, и ждёт следующей.
+        if physics_advances(&status)
+            && let Some(stress) = self.stress.as_mut()
+        {
+            match stress.advance_after_presentation() {
+                Ok(step) => {
+                    if stress.take_truncation_warning() {
+                        eprintln!(
+                            "предупреждение: broadphase физики остановился на пределе сравнений; новые контакты появляются с задержкой"
+                        );
+                    }
+                    if let Some(benchmark) = self.benchmark.as_mut() {
+                        benchmark.observe_physics_step(step);
+                    }
+                }
+                Err(error) => {
+                    self.failure = Some(format!("ошибка физики: {error}"));
+                    return false;
+                }
+            }
+        }
+        match status {
             Ok(FrameStatus::Presented) => {
                 self.previous_skipped = false;
                 self.previous_elapsed = Some(elapsed);
@@ -1060,10 +1234,7 @@ impl WindowHandler for Sandbox {
 
     fn update(&mut self, window: &Window) -> bool {
         self.advance_resize_test(window);
-        if self.failure.is_some() {
-            return false;
-        }
-        true
+        self.failure.is_none()
     }
 
     fn exiting(&mut self) {
@@ -1074,24 +1245,35 @@ impl WindowHandler for Sandbox {
 fn upload_content_texture(
     renderer: &mut Renderer,
     textures: &[engine_assets::TextureData],
-    cache: &mut HashMap<(usize, TextureColorSpace), TextureId>,
+    cache: &mut HashMap<(usize, TextureColorSpace, TextureRole), TextureId>,
     index: usize,
     color_space: TextureColorSpace,
+    role: TextureRole,
 ) -> Result<TextureId, String> {
-    if let Some(&texture_id) = cache.get(&(index, color_space)) {
+    if let Some(&texture_id) = cache.get(&(index, color_space, role)) {
         return Ok(texture_id);
     }
     let texture = textures
         .get(index)
         .ok_or_else(|| format!("материал ссылается на отсутствующую текстуру {index}"))?;
     let texture_id = renderer
-        .create_texture_with_color_space(texture.width, texture.height, &texture.rgba, color_space)
+        .create_texture_with_role(
+            texture.width,
+            texture.height,
+            &texture.rgba,
+            color_space,
+            role,
+        )
         .map_err(|error| format!("ошибка создания текстуры: {error}"))?;
-    cache.insert((index, color_space), texture_id);
+    cache.insert((index, color_space, role), texture_id);
     Ok(texture_id)
 }
 
 fn main() -> ExitCode {
+    // Ctrl+C в терминале не закрывает движок; выход — закрытием окна или по --frames.
+    if let Err(error) = engine_platform::ignore_console_interrupt() {
+        eprintln!("Не удалось отключить Ctrl+C: {error}");
+    }
     with_executable_directory(std::env::current_exe(), |exe_dir| {
         // SAFETY: called before parsing, resource startup, or any other thread creation.
         unsafe { engine_platform::prepare_vulkan_environment(exe_dir) };
@@ -1122,6 +1304,12 @@ fn main_after_vulkan_environment() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(benchmark) = options.benchmark.as_ref()
+        && let Err(error) = validate_output_path(Path::new(&benchmark.path))
+    {
+        eprintln!("Ошибка --benchmark-json: {error}");
+        return ExitCode::from(2);
+    }
     let bootstrap = match BootstrapConfig::load("bootstrap.rves") {
         Ok(config) => config,
         Err(error) => {
@@ -1181,6 +1369,24 @@ fn main_after_vulkan_environment() -> ExitCode {
         }
     };
     let post_process = resolve_post_process(&camera_settings, post_file.as_ref());
+    let color_lut_source = match load_color_lut(&post_process, &resources.handle()) {
+        Ok(lut) => lut,
+        Err(error) => {
+            eprintln!("Ошибка LUT: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let stress = if content.motion == Scene::Stress {
+        match StressPhysics::new(&content.copies) {
+            Ok(physics) => Some(physics),
+            Err(error) => {
+                eprintln!("Ошибка физики: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
     let mut app = Sandbox::new(
         options,
         content,
@@ -1191,7 +1397,9 @@ fn main_after_vulkan_environment() -> ExitCode {
         pipeline_cache,
     );
     app.post_process = post_process;
+    app.color_lut_source = color_lut_source;
     app.reflex = reflex;
+    app.stress = stress;
     let run_result = run(config, &mut app);
     let failure = app.take_failure();
     let mut exit_code = match (run_result, failure) {
@@ -1205,9 +1413,29 @@ fn main_after_vulkan_environment() -> ExitCode {
         }
         (Ok(()), None) => 0,
     };
+    app.profile_summary.physics = app
+        .stress
+        .as_ref()
+        .map(|stress| (stress.stats(), stress.awake()));
     if let Some(line) = app.profile_summary.line() {
         println!("{line}");
     }
+    let benchmark = app.options.benchmark.clone().map(|options| {
+        let settings = RunSettings {
+            scene: app.options.scene,
+            model: app.options.model.clone(),
+            texture: app.options.texture.clone(),
+            environment: app.options.environment.as_ref().map(|mode| match mode {
+                EnvironmentMode::Procedural => "procedural".to_owned(),
+                EnvironmentMode::Hdr(path) => path.clone(),
+            }),
+            camera_settings: app.options.camera_settings.clone(),
+            post_process: app.options.post_process.clone(),
+            render_scale: app.camera_settings.render.render_scale,
+            debug_overlay: app.options.debug_overlay,
+        };
+        (PathBuf::from(options.path), app.benchmark.take(), settings)
+    });
     app.save_pipeline_cache();
     drop(app);
     if let Err(error) = resources.shutdown() {
@@ -1216,17 +1444,33 @@ fn main_after_vulkan_environment() -> ExitCode {
             exit_code = 1;
         }
     }
+    if let Some((path, recorder, settings)) = benchmark.filter(|_| exit_code == 0) {
+        let result = match recorder {
+            Some(recorder) => benchmark::finish_and_write(recorder, settings, &path),
+            None => Err("бенчмарк прерван: измерения не начались".to_owned()),
+        };
+        if let Err(error) = result {
+            eprintln!("{error}");
+            exit_code = 1;
+        }
+    }
     ExitCode::from(exit_code)
+}
+
+/// Мир `stress` шагает только после презентации кадра: пропущенный кадр и сбой рендера шага не делают.
+fn physics_advances<E>(status: &Result<FrameStatus, E>) -> bool {
+    matches!(status, Ok(FrameStatus::Presented))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         CameraSettings, Content, EnvironmentMode, Options, ProfileSummary, RESIZE_SIZE,
-        RESTORE_SIZE, Sandbox, Scene, parse_args, with_executable_directory,
+        RESTORE_SIZE, Sandbox, Scene, StepStats, parse_args, physics_advances,
+        with_executable_directory,
     };
     use engine_assets::Assets;
-    use engine_render::{DrawStats, FrameProfile};
+    use engine_render::{DrawStats, FrameProfile, FrameStatus};
     use engine_resources::{ResourceConfig, ResourceSystem};
     use std::time::Duration;
 
@@ -1270,6 +1514,26 @@ mod tests {
     }
 
     #[test]
+    fn profile_line_appends_physics_step_time_and_awake_count_only_when_present() {
+        let mut summary = ProfileSummary {
+            frames: 1,
+            ..ProfileSummary::default()
+        };
+        let without = summary.line();
+        summary.physics = Some((
+            StepStats {
+                steps: 2,
+                total: Duration::from_millis(6),
+                max: Duration::from_millis(4),
+            },
+            5,
+        ));
+        let with = summary.line().expect("профиль есть");
+        assert!(with.starts_with(without.as_deref().expect("профиль есть")));
+        assert!(with.ends_with("; physics step avg 3.000 ms (max 4.000 ms, 2 steps), awake 5"));
+    }
+
+    #[test]
     fn missing_current_exe_skips_vulkan_environment_preparation() {
         let mut prepared = false;
         with_executable_directory(Err(std::io::Error::other("current_exe failed")), |_| {
@@ -1298,6 +1562,38 @@ mod tests {
         let content = super::load_content(&options, &assets).unwrap();
         assert!(!content.meshes.is_empty());
         resources.shutdown().unwrap();
+    }
+
+    #[test]
+    fn color_lut_is_read_from_the_postprocess_reference_and_errors_name_the_file() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("rve-sandbox-lut-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(root.join("luts")).unwrap();
+        let identity = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        std::fs::write(root.join("luts/id.cube"), identity).unwrap();
+        std::fs::write(root.join("luts/bad.cube"), "LUT_1D_SIZE 2\n").unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: root.clone(),
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let handle = resources.handle();
+        let mut post = engine_scene::PostProcessSettings::default();
+        assert_eq!(super::load_color_lut(&post, &handle).unwrap(), None);
+        post.color_grading.lut = Some("/luts/id.cube".to_owned());
+        let lut = super::load_color_lut(&post, &handle).unwrap().unwrap();
+        assert_eq!(lut.size(), 2);
+        post.color_grading.lut = Some("/luts/bad.cube".to_owned());
+        let error = super::load_color_lut(&post, &handle).unwrap_err();
+        assert!(error.contains("/luts/bad.cube"), "{error}");
+        post.color_grading.lut = Some("/luts/missing.cube".to_owned());
+        assert!(super::load_color_lut(&post, &handle).is_err());
+        resources.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1377,6 +1673,7 @@ mod tests {
             texture: None,
             environment: None,
             debug_overlay: false,
+            benchmark: None,
         });
         sandbox.report_resize(RESIZE_SIZE.width, RESIZE_SIZE.height);
         sandbox.report_resize(RESTORE_SIZE.width, RESTORE_SIZE.height);
@@ -1409,6 +1706,13 @@ mod tests {
         sandbox.report_resize(RESTORE_SIZE.width, RESTORE_SIZE.height);
         assert!(!sandbox.resize_test.initial_resized);
         assert!(!sandbox.resize_test.restore_size);
+    }
+
+    #[test]
+    fn physics_steps_only_after_a_presented_frame() {
+        assert!(physics_advances::<()>(&Ok(FrameStatus::Presented)));
+        assert!(!physics_advances::<()>(&Ok(FrameStatus::Skipped)));
+        assert!(!physics_advances::<()>(&Err(())));
     }
 
     #[test]
@@ -1541,5 +1845,105 @@ mod tests {
         assert_eq!(options.model, None);
         assert_eq!(options.texture, None);
         assert!(!options.debug_overlay);
+        assert_eq!(options.benchmark, None);
+    }
+
+    #[test]
+    fn benchmark_json_uses_default_warmup_and_accepts_zero_warmup() {
+        let options = parse_args(["--frames", "300", "--benchmark-json", "bench.json"])
+            .expect("valid benchmark arguments");
+        let benchmark = options.benchmark.expect("benchmark enabled");
+        assert_eq!(benchmark.path, "bench.json");
+        assert_eq!(benchmark.warmup_frames, 60);
+
+        let options = parse_args([
+            "--frames",
+            "10",
+            "--benchmark-json",
+            "bench.json",
+            "--warmup-frames",
+            "0",
+        ])
+        .expect("zero warmup is valid");
+        assert_eq!(options.benchmark.expect("enabled").warmup_frames, 0);
+    }
+
+    #[test]
+    fn benchmark_json_accepts_the_measured_frame_limit_exactly() {
+        let options = parse_args(["--frames", "100060", "--benchmark-json", "bench.json"])
+            .expect("100000 measured frames after default warmup are valid");
+        assert_eq!(options.frames, Some(100_060));
+    }
+
+    #[test]
+    fn rejects_invalid_benchmark_combinations_with_clear_errors() {
+        let cases: [(&[&str], &str); 9] = [
+            (&["--benchmark-json", "b.json"], "требует --frames"),
+            (
+                &["--frames", "300", "--warmup-frames", "5"],
+                "требует --benchmark-json",
+            ),
+            (
+                &["--frames", "60", "--benchmark-json", "b.json"],
+                "по умолчанию 60",
+            ),
+            (
+                &[
+                    "--frames",
+                    "10",
+                    "--benchmark-json",
+                    "b.json",
+                    "--warmup-frames",
+                    "10",
+                ],
+                "--frames (10)",
+            ),
+            (
+                &[
+                    "--frames",
+                    "120",
+                    "--benchmark-json",
+                    "b.json",
+                    "--resize-test",
+                ],
+                "--resize-test",
+            ),
+            (
+                &["--frames", "100061", "--benchmark-json", "b.json"],
+                "не более 100000",
+            ),
+            (
+                &["--frames", "300", "--benchmark-json"],
+                "после --benchmark-json требуется путь",
+            ),
+            (
+                &[
+                    "--frames",
+                    "300",
+                    "--benchmark-json",
+                    "b.json",
+                    "--warmup-frames",
+                    "x",
+                ],
+                "--warmup-frames должно быть",
+            ),
+            (
+                &[
+                    "--frames",
+                    "300",
+                    "--benchmark-json",
+                    "a.json",
+                    "--benchmark-json",
+                    "b.json",
+                ],
+                "указан повторно",
+            ),
+        ];
+        for (arguments, expected) in cases {
+            let error = parse_args(arguments.iter().copied())
+                .err()
+                .expect("invalid combination");
+            assert!(error.contains(expected), "{arguments:?}: {error}");
+        }
     }
 }

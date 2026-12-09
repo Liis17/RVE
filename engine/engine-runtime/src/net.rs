@@ -89,10 +89,13 @@ pub(crate) fn prepare(
             protocol_id: engine_network::protocol_id(&project.id, &project.version),
             scene_hash,
             timeout: Duration::from_millis(u64::from(settings.timeout_ms)),
+            position_step: settings.position_step,
         },
         bridge: BridgeConfig {
             mode,
             tick_hz: settings.tick_hz,
+            position_step: settings.position_step,
+            interest_radius: settings.interest_radius,
         },
     })
 }
@@ -103,6 +106,12 @@ fn password(args: &NetworkArgs) -> Result<Option<Password>, String> {
         let bytes = std::fs::read(path)
             .map_err(|error| format!("файл пароля {}: {error}", path.display()))?;
         return password_from_bytes(bytes, "файл пароля").map(Some);
+    }
+    if let Some(password) = &args.editor_password {
+        if password.is_empty() {
+            return Ok(None);
+        }
+        return password_from_bytes(password.as_bytes().to_vec(), "пароль редактора").map(Some);
     }
     match std::env::var_os(PASSWORD_ENV) {
         Some(value) => password_from_bytes(value.into_encoded_bytes(), PASSWORD_ENV).map(Some),
@@ -498,7 +507,12 @@ return Script
             // Мост подключается до старта скриптов, как в `pipeline.rs`: `on_start` видит режим сети.
             let bridge = NetworkBridge::attach(
                 link,
-                BridgeConfig { mode, tick_hz: 30 },
+                BridgeConfig {
+                    mode,
+                    tick_hz: 30,
+                    position_step: 0.01,
+                    interest_radius: 0.0,
+                },
                 &mut world,
                 &mut ScriptNetSink::new(&mut scripts),
                 base,

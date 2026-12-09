@@ -153,6 +153,7 @@ fn cube() -> Arc<Model> {
                     position,
                     normal: [0.0, 1.0, 0.0],
                     uv: [0.0, 0.0],
+                    tangent: [0.0; 4],
                 })
                 .to_vec(),
             indices: vec![
@@ -656,7 +657,12 @@ fn recovery_prompt_offers_restore_and_blocks_escape() {
     harness.scene_mut().select(Some("camera"));
     harness.state.recovery_prompt = Some(crate::state::RecoveryPrompt {
         scene: None,
-        contents: String::new(),
+        copies: vec![crate::state::RecoveryCopy {
+            contents: String::new(),
+            saved_at: std::time::SystemTime::now(),
+            restore_error: None,
+        }],
+        errors: Vec::new(),
     });
     harness.press(egui::Key::Escape, Modifiers::NONE);
     assert_eq!(harness.scene().selection(), Some("camera"));
@@ -667,24 +673,97 @@ fn recovery_prompt_offers_restore_and_blocks_escape() {
         let state = &mut harness.state;
         let mut output = harness.ctx.run_ui(input, |ui| show(ui, state, &mut dock));
         output.textures_delta.clear();
+        output.shapes
     };
+    // Окно получает размер на втором кадре: надписи первого кадра могут отсутствовать.
     frame(&mut harness, Vec::new());
-    // Кнопки окна находятся просмотром середины экрана; Restore стоит левее Discard.
-    'search: for y in (330..440).step_by(6) {
-        for x in (480..800).step_by(16) {
-            let at = pos2(x as f32, y as f32);
-            frame(&mut harness, vec![Event::PointerMoved(at)]);
-            frame(&mut harness, vec![button(at, PointerButton::Primary, true)]);
-            frame(
-                &mut harness,
-                vec![button(at, PointerButton::Primary, false)],
-            );
-            if !harness.state.actions.is_empty() {
-                break 'search;
-            }
-        }
-    }
-    assert_eq!(harness.state.actions, [Action::RestoreAutosave]);
+    let shapes = frame(&mut harness, Vec::new());
+    let at = find_text(&shapes, "Restore").expect("Restore is shown");
+    frame(&mut harness, vec![Event::PointerMoved(at)]);
+    frame(&mut harness, vec![button(at, PointerButton::Primary, true)]);
+    frame(
+        &mut harness,
+        vec![button(at, PointerButton::Primary, false)],
+    );
+    assert_eq!(harness.state.actions, [Action::RestoreAutosave(0)]);
+}
+
+#[test]
+fn recovery_prompt_offers_a_restore_for_each_copy_and_shows_its_failure() {
+    let mut harness = Harness::new();
+    let copy = |contents: &str, restore_error: Option<&str>| crate::state::RecoveryCopy {
+        contents: contents.to_owned(),
+        saved_at: std::time::SystemTime::now(),
+        restore_error: restore_error.map(str::to_owned),
+    };
+    harness.state.recovery_prompt = Some(crate::state::RecoveryPrompt {
+        scene: None,
+        copies: vec![
+            copy("newest", Some("строка 1: ошибка разбора")),
+            copy("older", None),
+        ],
+        errors: Vec::new(),
+    });
+
+    let mut dock = default_layout();
+    let mut frame = |harness: &mut Harness, events: Vec<Event>| {
+        let input = harness.input(events);
+        let state = &mut harness.state;
+        let mut output = harness.ctx.run_ui(input, |ui| show(ui, state, &mut dock));
+        output.textures_delta.clear();
+        output.shapes
+    };
+    // Окно получает размер на втором кадре: надписи первого кадра могут отсутствовать.
+    frame(&mut harness, Vec::new());
+    let shapes = frame(&mut harness, Vec::new());
+    assert!(find_text(&shapes, "Последняя").is_some());
+    assert!(find_text(&shapes, "Предыдущая").is_some());
+    assert!(find_text(&shapes, "строка 1: ошибка разбора").is_some());
+
+    let restores = find_all_text(&shapes, "Restore");
+    assert_eq!(restores.len(), 2);
+    let at = restores[1];
+    frame(&mut harness, vec![Event::PointerMoved(at)]);
+    frame(&mut harness, vec![button(at, PointerButton::Primary, true)]);
+    frame(
+        &mut harness,
+        vec![button(at, PointerButton::Primary, false)],
+    );
+    assert_eq!(harness.state.actions, [Action::RestoreAutosave(1)]);
+}
+
+#[test]
+fn recovery_prompt_shows_read_errors_without_restore_and_keep_emits_keep() {
+    let mut harness = Harness::new();
+    let error = "/project/.rve/editor/autosave/~untitled.autosave: Is a directory (os error 21)";
+    harness.state.recovery_prompt = Some(crate::state::RecoveryPrompt {
+        scene: None,
+        copies: Vec::new(),
+        errors: vec![error.to_owned()],
+    });
+
+    let mut dock = default_layout();
+    let mut frame = |harness: &mut Harness, events: Vec<Event>| {
+        let input = harness.input(events);
+        let state = &mut harness.state;
+        let mut output = harness.ctx.run_ui(input, |ui| show(ui, state, &mut dock));
+        output.textures_delta.clear();
+        output.shapes
+    };
+    // Окно получает размер на втором кадре: надписи первого кадра могут отсутствовать.
+    frame(&mut harness, Vec::new());
+    let shapes = frame(&mut harness, Vec::new());
+    assert!(find_text(&shapes, error).is_some(), "read error is shown");
+    assert!(find_text(&shapes, "Restore").is_none());
+
+    let at = find_text(&shapes, "Keep").expect("Keep is shown");
+    frame(&mut harness, vec![Event::PointerMoved(at)]);
+    frame(&mut harness, vec![button(at, PointerButton::Primary, true)]);
+    frame(
+        &mut harness,
+        vec![button(at, PointerButton::Primary, false)],
+    );
+    assert_eq!(harness.state.actions, [Action::KeepAutosave]);
 }
 
 #[test]
@@ -807,7 +886,8 @@ fn shortcuts_do_not_edit_the_scene_behind_a_modal() {
     harness.scene_mut().select(Some("camera"));
     harness.state.recovery_prompt = Some(crate::state::RecoveryPrompt {
         scene: None,
-        contents: String::new(),
+        copies: Vec::new(),
+        errors: Vec::new(),
     });
     harness.press(egui::Key::D, Modifiers::COMMAND);
     harness.press(egui::Key::Delete, Modifiers::NONE);
@@ -960,18 +1040,29 @@ fn scene_and_game_views_keep_independent_debug_modes() {
 
 /// Центр первой надписи `text` среди фигур кадра.
 fn find_text(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<Pos2> {
-    fn visit(shape: &egui::Shape, text: &str) -> Option<Pos2> {
+    find_all_text(shapes, text).into_iter().next()
+}
+
+/// Центры всех надписей `text` среди фигур кадра, в порядке отрисовки.
+fn find_all_text(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<Pos2> {
+    fn visit(shape: &egui::Shape, text: &str, found: &mut Vec<Pos2>) {
         match shape {
             egui::Shape::Text(shape) if shape.galley.text() == text => {
-                Some(shape.pos + shape.galley.rect.center().to_vec2())
+                found.push(shape.pos + shape.galley.rect.center().to_vec2());
             }
-            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| visit(shape, text)),
-            _ => None,
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    visit(shape, text, found);
+                }
+            }
+            _ => {}
         }
     }
-    shapes
-        .iter()
-        .find_map(|clipped| visit(&clipped.shape, text))
+    let mut found = Vec::new();
+    for clipped in shapes {
+        visit(&clipped.shape, text, &mut found);
+    }
+    found
 }
 
 #[test]
@@ -2323,4 +2414,129 @@ fn create_menu_opens_material_and_shader_items_without_a_second_create_level() {
     assert_eq!(count("Create"), 1, "{labels:?}");
     assert_eq!(count("Material"), 1, "{labels:?}");
     assert_eq!(count("Shader"), 1, "{labels:?}");
+}
+
+#[test]
+fn renaming_a_folder_in_project_updates_references_in_files_and_the_open_scene() {
+    let fixture =
+        ProjectFixture::new("# каталог\n[[prefabs]]\npath = \"/prefabs/crate.rveprefab\"\n");
+    fixture.write_asset("prefabs/crate.rveprefab", "[[objects]]\nid = \"root\"\n");
+    let scene_text = "# Главная сцена\n[[assets]]\npath = \"/prefabs/crate.rveprefab\"\n\n\
+                      [[instances]]\nid = \"crate\" # ящик\nprefab = \"/prefabs/crate.rveprefab\"\n\n\
+                      [[objects]]\nid = \"cam\"\n[objects.camera]\n";
+    fixture.write_asset("scenes/main.rvescene", scene_text);
+    let mut harness = Harness::new();
+    let project = OpenProject::open(&fixture.0).unwrap();
+    let loader = project.prefab_loader();
+    harness.state.project = Some(project);
+    harness.state.scene = Some(
+        EditorScene::parse(
+            VirtualPath::parse("scenes/main.rvescene").unwrap(),
+            scene_text,
+            loader,
+        )
+        .unwrap(),
+    );
+
+    let references = project_panel::find_references(&mut harness.state, "prefabs");
+    let mut files = references
+        .files
+        .iter()
+        .map(|reference| (reference.source.to_string(), reference.count))
+        .collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            ("Assets/scenes/main.rvescene".to_owned(), 2),
+            ("prefabs.rveprefabs".to_owned(), 1),
+        ]
+    );
+    assert!(references.unsaved.is_empty());
+    harness.state.project_dialog = Some(project_panel::ProjectDialog::Rename {
+        path: "prefabs".to_owned(),
+        name: "heavy".to_owned(),
+        references,
+        update_references: true,
+    });
+    let input = harness.input(vec![key(egui::Key::Enter)]);
+    let state = &mut harness.state;
+    let mut output = harness.ctx.run_ui(input, |ui| {
+        project_panel::show_dialog(ui.ctx(), state);
+    });
+    output.textures_delta.clear();
+
+    let read = |path: &str| std::fs::read_to_string(fixture.0.join(path)).unwrap();
+    assert_eq!(
+        read("Assets/scenes/main.rvescene"),
+        scene_text.replace("/prefabs/", "/heavy/"),
+        "комментарии и форматирование сохраняются"
+    );
+    assert_eq!(
+        read("prefabs.rveprefabs"),
+        "# каталог\n[[prefabs]]\npath = \"/heavy/crate.rveprefab\"\n"
+    );
+    let scene = harness.scene();
+    assert!(!scene.is_dirty(), "сохранённая сцена переписана и на диске");
+    assert_eq!(
+        scene.document().instances[0].prefab.as_str(),
+        "heavy/crate.rveprefab"
+    );
+    assert!(
+        scene
+            .view()
+            .objects
+            .iter()
+            .any(|object| object.id == "crate")
+    );
+    assert!(harness.scene_mut().undo(), "обновление ссылок — шаг undo");
+}
+
+const CAMERA_SCENE: &str = "[[objects]]\nid = \"cam\"\n[objects.camera]\n";
+
+#[test]
+fn deleting_a_referenced_file_lists_unsaved_references_and_rename_without_update_moves_the_scene() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("models/a.fbx", "fbx");
+    fixture.write_asset("scenes/main.rvescene", CAMERA_SCENE);
+    let mut harness = Harness::new();
+    let project = OpenProject::open(&fixture.0).unwrap();
+    let loader = project.prefab_loader();
+    harness.state.project = Some(project);
+    let mut scene = EditorScene::parse(
+        VirtualPath::parse("scenes/main.rvescene").unwrap(),
+        CAMERA_SCENE,
+        loader,
+    )
+    .unwrap();
+    scene
+        .create_object(
+            &NewObject::Mesh(VirtualPath::parse("/models/a.fbx").unwrap(), [0.0; 3]),
+            None,
+        )
+        .unwrap();
+    harness.state.scene = Some(scene);
+
+    let references = project_panel::find_references(&mut harness.state, "models/a.fbx");
+    assert!(references.files.is_empty());
+    assert_eq!(references.unsaved, ["Assets/scenes/main.rvescene"]);
+
+    // Переименование папки со сценой без обновления ссылок всё равно переносит путь сцены.
+    harness.state.project_dialog = Some(project_panel::ProjectDialog::Rename {
+        path: "scenes".to_owned(),
+        name: "levels".to_owned(),
+        references: project_panel::AssetReferences::default(),
+        update_references: false,
+    });
+    let input = harness.input(vec![key(egui::Key::Enter)]);
+    let state = &mut harness.state;
+    let mut output = harness.ctx.run_ui(input, |ui| {
+        project_panel::show_dialog(ui.ctx(), state);
+    });
+    output.textures_delta.clear();
+    assert_eq!(
+        harness.scene().path().map(VirtualPath::as_str),
+        Some("levels/main.rvescene")
+    );
+    assert!(harness.scene().is_dirty());
 }

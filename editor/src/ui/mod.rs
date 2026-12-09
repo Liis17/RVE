@@ -19,6 +19,7 @@ pub mod toolbar;
 #[cfg(test)]
 mod tests;
 
+use crate::autosave::age_text;
 use crate::layout::{EditorTabs, Tab};
 use crate::state::{Action, AssetDrag, EditorState};
 use egui_dock::{DockArea, DockState, Style};
@@ -105,6 +106,7 @@ pub fn show_with_mcp(
     show_unsaved_prompt(ui.ctx(), state);
     show_apply_prompt(ui.ctx(), state);
     show_recovery_prompt(ui.ctx(), state);
+    show_external_scene_prompt(ui.ctx(), state);
     project_panel::show_dialog(ui.ctx(), state);
     crate::ui_editor::pending_dialog(ui.ctx(), state);
     show_new_project_dialog(ui.ctx(), state);
@@ -166,6 +168,34 @@ fn show_new_project_dialog(ctx: &egui::Context, state: &mut EditorState) {
     }
 }
 
+fn show_external_scene_prompt(ctx: &egui::Context, state: &mut EditorState) {
+    if state.external_scene_prompt.is_none() {
+        return;
+    }
+    let name = state
+        .scene
+        .as_ref()
+        .and_then(|scene| scene.path())
+        .map_or_else(String::new, |path| format!("/{}", path.as_str()));
+    egui::Modal::new(egui::Id::new("external_scene_change")).show(ctx, |ui| {
+        ui.set_max_width(380.0);
+        ui.heading("Scene changed on disk");
+        ui.label(format!(
+            "Файл {name} изменён вне редактора, а в сцене есть несохранённые правки."
+        ));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Reload from disk").clicked() {
+                state.resolve_external_scene(true);
+            }
+            if ui.button("Keep my changes").clicked() {
+                state.resolve_external_scene(false);
+            }
+        });
+        ui.label("Reload отбрасывает правки (их можно вернуть Undo); Keep — следующее сохранение перезапишет файл.");
+    });
+}
+
 fn show_recovery_prompt(ctx: &egui::Context, state: &mut EditorState) {
     let Some(prompt) = &state.recovery_prompt else {
         return;
@@ -175,22 +205,53 @@ fn show_recovery_prompt(ctx: &egui::Context, state: &mut EditorState) {
         .as_ref()
         .map_or("untitled", |path| path.as_str())
         .to_owned();
+    // Действие выбирается в замыкании и ставится в очередь после него: окно держит ссылку на состояние.
+    let mut action = None;
     egui::Modal::new(egui::Id::new("recover_autosave")).show(ctx, |ui| {
         ui.set_max_width(380.0);
         ui.heading("Autosave found");
-        ui.label(format!(
-            "Найдены несохранённые изменения {name} от прошлого сеанса. Восстановить их?"
-        ));
+        if prompt.copies.is_empty() {
+            ui.label(format!("Копию {name} не удалось прочитать."));
+        } else {
+            ui.label(format!(
+                "Найдены несохранённые изменения {name} от прошлого сеанса. Восстановить их?"
+            ));
+        }
+        ui.add_space(8.0);
+        let now = std::time::SystemTime::now();
+        for (index, copy) in prompt.copies.iter().enumerate() {
+            let title = if index == 0 {
+                "Последняя"
+            } else {
+                "Предыдущая"
+            };
+            ui.horizontal(|ui| {
+                ui.label(title);
+                ui.label(age_text(copy.saved_at, now));
+                if ui.button("Restore").clicked() {
+                    action = Some(Action::RestoreAutosave(index));
+                }
+            });
+            if let Some(error) = &copy.restore_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        }
+        for error in &prompt.errors {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Restore").clicked() {
-                state.action(Action::RestoreAutosave);
-            }
             if ui.button("Discard").clicked() {
-                state.action(Action::DiscardAutosave);
+                action = Some(Action::DiscardAutosave);
+            }
+            if ui.button("Keep").clicked() {
+                action = Some(Action::KeepAutosave);
             }
         });
     });
+    if let Some(action) = action {
+        state.action(action);
+    }
 }
 
 fn show_status_bar(ui: &mut egui::Ui, state: &EditorState) {

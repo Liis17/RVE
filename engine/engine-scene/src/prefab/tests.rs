@@ -982,7 +982,7 @@ fn animator_prefab_override_replaces_the_whole_component_and_checks_its_clips() 
     let library = Library::new(&[("prefabs/hero.rveprefab", prefab)]);
     let assets = "[[assets]]\npath = \"/prefabs/hero.rveprefab\"\n[[assets]]\npath = \"/models/hero.fbx\"\n[[assets]]\npath = \"/anims/run.fbx\"\n[[assets]]\npath = \"/anims/jump.fbx\"\n";
     let overridden = format!(
-        "{assets}{CAMERA}[[instances]]\nid = \"h\"\nprefab = \"/prefabs/hero.rveprefab\"\n[[instances.overrides]]\ntarget = \"hero\"\nanimator = {{ looping = false, clips = [\"/anims/jump.fbx\"] }}\n"
+        "{assets}{CAMERA}[[instances]]\nid = \"h\"\nprefab = \"/prefabs/hero.rveprefab\"\n[[instances.overrides]]\ntarget = \"hero\"\nanimator = {{ looping = false, clips = [\"/anims/jump.fbx\"], marker_min_weight = 0.75, markers = [{{ clip = \"jump\", name = \"Impact\", time = 0.25 }}] }}\n"
     );
     let expanded = library.expand(&scene(&overridden)).unwrap().document;
     let animator = object(&expanded, "h").animator.clone().unwrap();
@@ -992,6 +992,9 @@ fn animator_prefab_override_replaces_the_whole_component_and_checks_its_clips() 
         "замена не сохраняет унаследованную скорость"
     );
     assert_eq!(animator.clips[0].as_str(), "anims/jump.fbx");
+    assert_eq!(animator.marker_min_weight, 0.75);
+    assert_eq!(animator.markers.len(), 1);
+    assert_eq!(animator.markers[0].name, "Impact");
 
     let inherited = format!(
         "{assets}{CAMERA}[[instances]]\nid = \"h\"\nprefab = \"/prefabs/hero.rveprefab\"\n"
@@ -1012,6 +1015,12 @@ fn animator_prefab_override_replaces_the_whole_component_and_checks_its_clips() 
     );
     let error = other.expand(&scene(&bad)).unwrap_err();
     assert!(error.message.contains("animator"), "{error}");
+
+    let bad_marker = format!(
+        "{assets}{CAMERA}[[instances]]\nid = \"h\"\nprefab = \"/prefabs/hero.rveprefab\"\n[[instances.overrides]]\ntarget = \"hero\"\nanimator = {{ markers = [{{ clip = \"run\", name = \"bad-name\", time = 0.25 }}] }}\n"
+    );
+    let error = SceneDocument::parse("scene.rvescene", &bad_marker).unwrap_err();
+    assert!(error.message.contains("идентификатор"), "{error}");
 }
 
 fn load_template(library: &Library, path: &str) -> Result<PrefabTemplate, SceneError> {
@@ -1325,4 +1334,34 @@ fn camera_screen_shader_overrides_are_validated_like_the_camera() {
     let undeclared = "{ shader = \"/fx/missing.glsl\", stage = \"after_post\" }";
     let error = SceneDocument::parse("scene.rvescene", &override_camera(undeclared)).unwrap_err();
     assert!(error.message.contains("/fx/missing.glsl"), "{error}");
+}
+
+#[test]
+fn always_relevant_survives_prefab_expansion_with_and_without_override() {
+    let prefab = "[[objects]]\nid = \"beacon\"\n[objects.network_identity]\nauthority = \"owner\"\nalways_relevant = true\n[objects.network_transform]\n";
+    let library = Library::new(&[("prefabs/beacon.rveprefab", prefab)]);
+    let assets = "[[assets]]\npath = \"/prefabs/beacon.rveprefab\"\n";
+
+    let inherited = format!(
+        "{assets}{CAMERA}[[instances]]\nid = \"lamp\"\nprefab = \"/prefabs/beacon.rveprefab\"\n"
+    );
+    let kept = library.expand(&scene(&inherited)).unwrap().document;
+    assert!(
+        object(&kept, "lamp")
+            .network_identity
+            .is_some_and(|identity| identity.always_relevant),
+        "флаг из префаба наследуется"
+    );
+
+    // Override заменяет identity целиком: флаг нужно указать, иначе он сбросится.
+    let overridden = format!(
+        "{assets}{CAMERA}[[instances]]\nid = \"lamp\"\nprefab = \"/prefabs/beacon.rveprefab\"\n[[instances.overrides]]\ntarget = \"beacon\"\nnetwork_identity = {{ authority = \"server\", always_relevant = true }}\n"
+    );
+    let replaced = library.expand(&scene(&overridden)).unwrap().document;
+    assert!(
+        object(&replaced, "lamp")
+            .network_identity
+            .is_some_and(|identity| identity.always_relevant),
+        "флаг, заданный в override, сохраняется"
+    );
 }

@@ -1,6 +1,7 @@
 //! C-compatible types shared by an RVE host and a game script library.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Oldest script ABI version accepted by the host.
 pub const RVE_SCRIPT_ABI_MIN_VERSION: u32 = 3;
@@ -27,7 +28,11 @@ pub const RVE_SCRIPT_ABI_MIN_VERSION: u32 = 3;
 /// nullable `set_property` callback after the v20 descriptor tail.
 /// Version 23 appends the nullable application-quit callback after the v22 host tail.
 /// Version 24 appends window and file dialog callbacks after the v23 quit callback.
-pub const RVE_SCRIPT_ABI_VERSION: u32 = 24;
+/// Version 25 appends the nullable `interrupt` flag after the v24 file dialog callbacks.
+/// Version 26 appends audio fade, group effect and streaming callbacks after the v25 interrupt flag.
+/// Version 27 appends the UI language callbacks after the v26 audio tail.
+/// Version 28 appends the nullable animation-marker callback after the v22 descriptor tail.
+pub const RVE_SCRIPT_ABI_VERSION: u32 = 28;
 
 /// Validate an external property write before any `Script::set_property` hook runs.
 pub const RVE_PROPERTY_PHASE_VALIDATE: u32 = 0;
@@ -744,6 +749,42 @@ pub struct RveParams {
     /// Number of parameter entries.
     pub len: usize,
 }
+
+/// Layout version of [`RveSaveMigration`]. It is independent of [`RVE_SCRIPT_ABI_VERSION`]: the
+/// save migration entry point is a separate optional export and does not change `RveHost`.
+pub const RVE_SAVE_MIGRATION_ABI_VERSION: u32 = 1;
+
+/// Writes one migrated save entry. Returns `false` when the host rejects the key or value.
+pub type RveSaveMigrationSetFn =
+    unsafe extern "C" fn(ctx: *mut c_void, key: RveStr, value: *const RveValue) -> bool;
+/// Reports why the migration step failed.
+pub type RveSaveMigrationErrorFn = unsafe extern "C" fn(ctx: *mut c_void, message: RveStr);
+
+/// One save migration step from `from_version` to `from_version + 1`.
+///
+/// `values` and every buffer reachable from it are valid only during the call. Object values carry
+/// handles that are meaningful only inside this migration: they can be copied to the output but
+/// not used with `RveHost`. The guest writes the complete migrated set through `set`; keys it
+/// does not write are removed.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RveSaveMigration {
+    /// [`RVE_SAVE_MIGRATION_ABI_VERSION`] of this layout.
+    pub abi_version: u32,
+    /// Save schema version of `values`.
+    pub from_version: u32,
+    /// Save values at `from_version`.
+    pub values: RveParams,
+    /// Host context for `set` and `error`.
+    pub ctx: *mut c_void,
+    /// Adds one entry to the migrated values.
+    pub set: RveSaveMigrationSetFn,
+    /// Records an error message for a failed step.
+    pub error: RveSaveMigrationErrorFn,
+}
+
+/// Optional `rve_save_migrate` export of a game library; returns [`RveStatus`] as a `u32`.
+pub type RveSaveMigrateFn = unsafe extern "C" fn(migration: *const RveSaveMigration) -> u32;
 
 /// Result of a guest callback.
 #[repr(u32)]
@@ -1711,6 +1752,11 @@ pub type RveUiSetImageFn =
     unsafe extern "C" fn(ctx: *mut c_void, canvas: u64, element: u32, path: RveStr) -> u32;
 /// Moves focus to a focusable element.
 pub type RveUiFocusFn = unsafe extern "C" fn(ctx: *mut c_void, canvas: u64, element: u32) -> u32;
+/// Writes the current UI language as a call-scoped string value; `false` without project string
+/// tables. Appended in ABI v27.
+pub type RveUiLanguageFn = unsafe extern "C" fn(ctx: *mut c_void, out: *mut RveValue) -> bool;
+/// Switches the UI language of every canvas; returns an `RVE_UI_*` status. Appended in ABI v27.
+pub type RveUiSetLanguageFn = unsafe extern "C" fn(ctx: *mut c_void, language: RveStr) -> u32;
 /// Guest `on_ui_event` callback.
 pub type RveUiEventFn = unsafe extern "C" fn(
     instance: *mut c_void,
@@ -1966,7 +2012,102 @@ pub struct RveHost {
     pub file_dialog_open: Option<RveFileDialogOpenFn>,
     /// Reads a file dialog result by id. Appended in ABI v24.
     pub file_dialog_poll: Option<RveFileDialogPollFn>,
+    /// Host request to abandon the running callback, read atomically by the guest: one byte, zero
+    /// while the callback may continue. Null when the host never interrupts. Appended in ABI v25.
+    pub interrupt: *const AtomicBool,
+    /// Stops an object's audio source voice with a fade in seconds. Appended in ABI v26.
+    pub audio_stop_source_fade: Option<RveAudioObjectFadeFn>,
+    /// Stops a clip voice with a fade in seconds. Appended in ABI v26.
+    pub audio_stop_voice_fade: Option<RveAudioVoiceFadeFn>,
+    /// Sets one audio group's filters and reverb. Appended in ABI v26.
+    pub audio_set_group_effects: Option<RveAudioGroupEffectsFn>,
+    /// `audio_play_clip_ex` with streaming and fade-in options. Appended in ABI v26.
+    pub audio_play_clip_playback: Option<RveAudioPlayClipPlaybackFn>,
+    /// Reads an audio source's streaming and fade-in settings. Appended in ABI v26.
+    pub audio_get_source_playback: Option<RveAudioGetPlaybackFn>,
+    /// Writes an audio source's streaming and fade-in settings. Appended in ABI v26.
+    pub audio_set_source_playback: Option<RveAudioSetPlaybackFn>,
+    /// Reads the current UI language. Appended in ABI v27.
+    pub ui_language: Option<RveUiLanguageFn>,
+    /// Switches the UI language. Appended in ABI v27.
+    pub ui_set_language: Option<RveUiSetLanguageFn>,
 }
+
+impl RveHost {
+    /// Whether the host asked the running callback to stop (ABI v25). Crate-private: the field
+    /// is public, so a safe public method could dereference an arbitrary pointer.
+    pub(crate) fn is_interrupted(&self) -> bool {
+        // SAFETY: a non-null flag stays valid for the whole callback per the ABI contract.
+        !self.interrupt.is_null() && unsafe { (*self.interrupt).load(Ordering::Acquire) }
+    }
+
+    /// Context pointer for a host callback. Panics once the host interrupted the callback, so a
+    /// script stuck in a loop that calls the engine unwinds to its guarded entry point.
+    pub(crate) fn call_ctx(&self) -> *mut c_void {
+        if self.is_interrupted() {
+            panic!("{RVE_INTERRUPTED_MESSAGE}");
+        }
+        self.ctx
+    }
+}
+
+/// Panic message of a guest callback abandoned through [`RveHost::interrupt`].
+pub const RVE_INTERRUPTED_MESSAGE: &str = "script interrupted by the host";
+
+/// Streaming and fade-in settings of an audio source or clip. Appended in ABI v26.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RveAudioPlayback {
+    /// Decodes the clip in parts while it plays instead of loading it whole.
+    pub stream: bool,
+    /// Fade-in in seconds, `0..=MAX_AUDIO_FADE`; zero starts at full volume.
+    pub fade_in: f32,
+}
+
+/// Reverb of an audio group bus; every field is in `0..=1`. Appended in ABI v26.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RveAudioReverb {
+    pub room_size: f32,
+    pub damping: f32,
+    /// Share of the processed signal; the dry signal stays at full volume.
+    pub wet: f32,
+}
+
+/// Filters and reverb of an audio group bus. A zero cutoff disables its filter; other cutoffs
+/// are in `10..=22000` Hz. Appended in ABI v26.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RveAudioGroupEffects {
+    pub lowpass_hz: f32,
+    pub highpass_hz: f32,
+    pub has_reverb: bool,
+    pub reverb: RveAudioReverb,
+}
+
+/// Stops an object's audio voice with a fade; returns `RveStatus` as a `u32`. Appended in ABI v26.
+pub type RveAudioObjectFadeFn =
+    unsafe extern "C" fn(ctx: *mut c_void, object: u64, fade: f32) -> u32;
+/// Stops a voice with a fade; returns `RveStatus` as a `u32`. Appended in ABI v26.
+pub type RveAudioVoiceFadeFn = unsafe extern "C" fn(ctx: *mut c_void, voice: u64, fade: f32) -> u32;
+/// Sets a group's effects; returns `RveStatus` as a `u32`. Appended in ABI v26.
+pub type RveAudioGroupEffectsFn =
+    unsafe extern "C" fn(ctx: *mut c_void, group: u32, effects: *const RveAudioGroupEffects) -> u32;
+/// Starts a clip like `audio_play_clip_ex` with playback options and writes its voice id.
+/// Appended in ABI v26.
+pub type RveAudioPlayClipPlaybackFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    path: RveStr,
+    params: *const RveAudioPlayExParams,
+    playback: *const RveAudioPlayback,
+    out_voice: *mut u64,
+) -> u32;
+/// Reads an audio source's playback settings; `false` without an audio source. Appended in v26.
+pub type RveAudioGetPlaybackFn =
+    unsafe extern "C" fn(ctx: *mut c_void, object: u64, out: *mut RveAudioPlayback) -> bool;
+/// Writes an audio source's playback settings; `false` when rejected. Appended in ABI v26.
+pub type RveAudioSetPlaybackFn =
+    unsafe extern "C" fn(ctx: *mut c_void, object: u64, value: *const RveAudioPlayback) -> bool;
 
 /// One extension filter of [`RveFileDialog`]; extensions are given without a dot. Appended in
 /// ABI v24.
@@ -2312,6 +2453,23 @@ pub type RveSetPropertyFn = unsafe extern "C" fn(
     value: *const RveValue,
     phase: u32,
 ) -> RveStatus;
+/// Named animation marker delivered to a guest script for one callback.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RveAnimationMarker {
+    /// Marker name.
+    pub marker: RveStr,
+    /// Motion that crossed the marker.
+    pub motion: RveStr,
+    /// Clip containing the marker.
+    pub clip: RveStr,
+}
+/// Guest callback appended to the script descriptor in ABI v28.
+pub type RveAnimationMarkerFn = unsafe extern "C" fn(
+    instance: *mut c_void,
+    host: *const RveHost,
+    event: *const RveAnimationMarker,
+) -> RveStatus;
 /// Changes the transactional time scale for the current script callback.
 pub type RveSetTimeScaleFn = unsafe extern "C" fn(ctx: *mut c_void, scale: f32) -> bool;
 /// Schedules a script-owned timer. A zero repeat interval denotes a one-shot timer.
@@ -2583,9 +2741,9 @@ pub struct RveScriptDescV20 {
     pub on_timer: Option<RveTimerFn>,
 }
 
-/// Current script descriptor (ABI v22): the v20 layout plus the nullable property-write callback.
+/// Script descriptor layout shared by ABI versions 22 through 27.
 #[repr(C)]
-pub struct RveScriptDesc {
+pub struct RveScriptDescV22 {
     pub name: RveStr,
     pub create: RveCreateFn,
     pub start: RveStartFn,
@@ -2607,6 +2765,33 @@ pub struct RveScriptDesc {
     /// Applies a declared property written by another script before this instance's next
     /// callback. Appended in ABI v22; modules that predate it never receive writes.
     pub set_property: Option<RveSetPropertyFn>,
+}
+
+/// Current script descriptor (ABI v28): the v22 layout plus the animation-marker callback.
+#[repr(C)]
+pub struct RveScriptDesc {
+    pub name: RveStr,
+    pub create: RveCreateFn,
+    pub start: RveStartFn,
+    pub update: RveUpdateFn,
+    pub message: RveMessageFn,
+    pub destroy: RveDestroyFn,
+    pub drop: RveDropFn,
+    pub params: *const RveParamDesc,
+    pub param_count: usize,
+    pub command: Option<RveCommandFn>,
+    pub collision: Option<RveCollisionFn>,
+    pub net_event: Option<RveNetEventFn>,
+    pub ui_event: Option<RveUiEventFn>,
+    pub on_enable: Option<RveStartFn>,
+    pub on_disable: Option<RveStartFn>,
+    pub on_fixed_update: Option<RveUpdateFn>,
+    pub on_late_update: Option<RveUpdateFn>,
+    pub on_timer: Option<RveTimerFn>,
+    /// Applies a declared property written by another script; appended in ABI v22.
+    pub set_property: Option<RveSetPropertyFn>,
+    /// Receives a named animation marker; appended in ABI v28.
+    pub animation_marker: Option<RveAnimationMarkerFn>,
 }
 
 /// Parameter kind: boolean.
@@ -2715,6 +2900,7 @@ unsafe impl Sync for RveScriptDescV15 {}
 unsafe impl Sync for RveScriptDescV16 {}
 unsafe impl Sync for RveScriptDescV17 {}
 unsafe impl Sync for RveScriptDescV19 {}
+unsafe impl Sync for RveScriptDescV22 {}
 unsafe impl Sync for RveScriptDesc {}
 unsafe impl Sync for RveModule {}
 
@@ -2846,7 +3032,7 @@ mod tests {
 
     #[test]
     fn post_process_settings_are_c_layout_and_appended_to_host_in_v12() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 24);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
         assert_eq!(RVE_EXPOSURE_MODE_AUTO, 1);
         assert_eq!(RVE_AO_QUALITY_HIGH, 2);
         assert_eq!(std::mem::align_of::<RvePostProcessSettings>(), 4);
@@ -2900,7 +3086,7 @@ mod tests {
     fn runtime_physics_callbacks_follow_the_hierarchy_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 24);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
         assert_eq!(RVE_TRIGGER_STAY, 4);
         assert_eq!(
             offset_of!(RveHost, physics_get_collider),
@@ -2927,7 +3113,7 @@ mod tests {
     fn abi20_clock_and_script_callbacks_append_to_the_v19_prefixes() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 24);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(size_of::<super::RveScriptTime>(), 40);
         assert_eq!(align_of::<super::RveScriptTime>(), 8);
@@ -2982,9 +3168,18 @@ mod tests {
             offset_of!(super::RveScriptDesc, on_timer) + size_of::<Option<super::RveTimerFn>>()
         );
         assert_eq!(
-            size_of::<super::RveScriptDesc>(),
-            offset_of!(super::RveScriptDesc, set_property)
+            size_of::<super::RveScriptDescV22>(),
+            offset_of!(super::RveScriptDescV22, set_property)
                 + size_of::<Option<super::RveSetPropertyFn>>()
+        );
+        assert_eq!(
+            offset_of!(super::RveScriptDesc, animation_marker),
+            size_of::<super::RveScriptDescV22>()
+        );
+        assert_eq!(
+            size_of::<super::RveScriptDesc>(),
+            offset_of!(super::RveScriptDesc, animation_marker)
+                + size_of::<Option<super::RveAnimationMarkerFn>>()
         );
         assert_eq!(
             size_of::<super::RveScriptDescV20>(),
@@ -2996,7 +3191,7 @@ mod tests {
     fn abi21_callbacks_append_after_the_abi20_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 24);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
         assert_eq!(
             offset_of!(super::RveHost, save_set),
             offset_of!(super::RveHost, save_get) + size_of::<Option<super::RveSaveGetFn>>()
@@ -3067,7 +3262,7 @@ mod tests {
     fn abi23_app_quit_callback_appends_after_the_scene_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 24);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(
             offset_of!(super::RveHost, app_quit),
@@ -3084,7 +3279,7 @@ mod tests {
     fn abi24_window_and_dialog_callbacks_append_after_the_abi23_quit_callback() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 24);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveWindowFullscreenFn>>(), pointer);
         assert_eq!(
@@ -3103,13 +3298,71 @@ mod tests {
             offset_of!(super::RveHost, file_dialog_poll),
             offset_of!(super::RveHost, file_dialog_open) + pointer
         );
-        assert_eq!(
-            size_of::<super::RveHost>(),
-            offset_of!(super::RveHost, file_dialog_poll) + pointer
-        );
         assert_eq!(offset_of!(super::RveFileDialog, title), pointer);
         assert_eq!(size_of::<super::RveFileDialog>(), pointer * 9);
         assert_eq!(size_of::<super::RveFileDialogFilter>(), pointer * 4);
         assert_eq!(super::RVE_FILE_DIALOG_PICK_FOLDER, 3);
+    }
+
+    #[test]
+    fn abi25_interrupt_flag_appends_after_the_abi24_dialog_callbacks() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        let pointer = size_of::<usize>();
+        assert_eq!(
+            offset_of!(super::RveHost, interrupt),
+            offset_of!(super::RveHost, file_dialog_poll) + pointer
+        );
+        assert_eq!(
+            offset_of!(super::RveHost, audio_stop_source_fade),
+            offset_of!(super::RveHost, interrupt) + pointer
+        );
+    }
+
+    #[test]
+    fn abi26_audio_callbacks_append_after_the_abi25_interrupt_flag() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        let pointer = size_of::<usize>();
+        let tail = [
+            offset_of!(super::RveHost, audio_stop_source_fade),
+            offset_of!(super::RveHost, audio_stop_voice_fade),
+            offset_of!(super::RveHost, audio_set_group_effects),
+            offset_of!(super::RveHost, audio_play_clip_playback),
+            offset_of!(super::RveHost, audio_get_source_playback),
+            offset_of!(super::RveHost, audio_set_source_playback),
+        ];
+        assert_eq!(tail[0], offset_of!(super::RveHost, interrupt) + pointer);
+        for pair in tail.windows(2) {
+            assert_eq!(pair[1], pair[0] + pointer);
+        }
+        assert_eq!(offset_of!(super::RveHost, ui_language), tail[5] + pointer);
+        assert_eq!(size_of::<super::RveAudioPlayback>(), 8);
+        assert_eq!(offset_of!(super::RveAudioPlayback, fade_in), 4);
+        assert_eq!(size_of::<super::RveAudioGroupEffects>(), 24);
+        assert_eq!(offset_of!(super::RveAudioGroupEffects, reverb), 12);
+    }
+
+    #[test]
+    fn abi27_ui_language_callbacks_append_after_the_abi26_audio_tail() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        let pointer = size_of::<usize>();
+        assert_eq!(size_of::<Option<super::RveUiLanguageFn>>(), pointer);
+        assert_eq!(
+            offset_of!(super::RveHost, ui_language),
+            offset_of!(super::RveHost, audio_set_source_playback) + pointer
+        );
+        assert_eq!(
+            offset_of!(super::RveHost, ui_set_language),
+            offset_of!(super::RveHost, ui_language) + pointer
+        );
+        assert_eq!(
+            size_of::<super::RveHost>(),
+            offset_of!(super::RveHost, ui_set_language) + pointer
+        );
     }
 }

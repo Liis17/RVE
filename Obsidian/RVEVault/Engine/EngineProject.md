@@ -13,7 +13,7 @@ Parent: [[Index]]
 | Файл | Значимые символы | Роль |
 |---|---|---|
 | `engine/engine-project/src/bootstrap.rs` | `BootstrapConfig::{parse, load}` | Формат начальных настроек, значения по умолчанию и проверки |
-| `engine/engine-project/src/project_settings.rs` | `ProjectSettings`, `ProjectScene`, `ProjectRequirements`, `RuntimeSettings`, `PhysicsSettings`, `NetworkSettings` | TOML-схема проекта, валидация, стартовая сцена и сериализация |
+| `engine/engine-project/src/project_settings.rs` | `ProjectSettings`, `ProjectScene`, `ProjectRequirements`, `RuntimeSettings`, `PhysicsSettings`, `NetworkSettings`, `LocalizationSettings` | TOML-схема проекта, валидация, стартовая сцена и сериализация |
 | `engine/engine-project/src/input_settings.rs` | `InputSettings`, `InputAction` | Схема игровых действий, проверка физических имён вводов и ограничений |
 | `engine/engine-project/src/prefab_catalog.rs` | `PrefabCatalogFile`, `PrefabCatalogEntry`, `PREFAB_CATALOG_FILE_NAME`, `PREFAB_CATALOG_RELEASE_PATH` | Список тяжёлых префабов проекта: разбор, проверка, сериализация |
 | `engine/engine-project/src/lib.rs` | публичные реэкспорты | API крейта |
@@ -83,9 +83,25 @@ max_substeps = 8
 
 Секция `[audio]` необязательна. `mono_output = true` сводит весь звуковой вывод к моно в runtime и Play; значение по умолчанию (`false`) не сериализуется. Тип `AudioSettings` (`engine-project`) передаётся в `AudioConfig.mono_output` при запуске движка.
 
+### Локализация
+
+Необязательная секция `[localization]` (`LocalizationSettings`, `deny_unknown_fields`) перечисляет таблицы строк игрового UI ([[Engine/EngineGui#Локализация]]):
+
+```toml
+[localization]
+default_language = "en"
+tables = { en = "/locales/en.toml", ru = "/locales/ru.toml" }
+```
+
+`tables` — непустая карта «код языка → виртуальный путь в Assets»; код соответствует `[A-Za-z0-9_-]{1,32}`, путь проходит `VirtualPath::parse`, один файл не может принадлежать двум языкам. `default_language` обязателен и должен быть ключом `tables`: это язык при запуске и запасной язык для отсутствующих строк. Без секции поле равно `None` и не сериализуется, а ключи UI показываются как есть. Таблицы читает runtime при старте и Play редактора (`engine_script::load_localization`), `rve-build` проверяет их и кладёт в `base` ([[Engine/RveBuild]]).
+
+### Сохранения `[save]`
+
+Необязательная секция `SaveSettings`: `version` — версия схемы сохранений игры (u32, по умолчанию 0), `migration` — virtual path Lua-мигратора (`.lua`). Неизвестные поля отклоняются; секция по умолчанию не сериализуется. `SaveSettings::migration_path` возвращает канонический путь. Runtime и Play читают мигратор как ресурс и передают версию в `engine_script::SaveSchema`; ошибка чтения мигратора в runtime — код 2. Миграция описана в [[Engine/EngineScript]], упаковка мигратора — в [[Engine/RveBuild]].
+
 ### Сеть `[network]`
 
-Необязательная секция `NetworkSettings`. `enabled` (по умолчанию `false`) разрешает сетевые флаги player и сервера; без него флаги дают код 2. `port` — порт сервера по умолчанию, `1..=65535`, по умолчанию `7777`. `max_clients` — `1..=64`, по умолчанию `8`. `tick_hz` — частота сетевого тика и серверных меток, `1..=240`, по умолчанию `30`. `timeout_ms` — молчание пира до разрыва соединения, `1000..=120000`, по умолчанию `10000`.
+Необязательная секция `NetworkSettings`. `enabled` (по умолчанию `false`) разрешает сетевые флаги player и сервера; без него флаги дают код 2. `port` — порт сервера по умолчанию, `1..=65535`, по умолчанию `7777`. `max_clients` — `1..=64`, по умолчанию `8`. `tick_hz` — частота сетевого тика и серверных меток, `1..=240`, по умолчанию `30`. `timeout_ms` — молчание пира до разрыва соединения, `1000..=120000`, по умолчанию `10000`. `position_step` — шаг квантования позиции в сети, `0.00001..=1.0` (нечисловые и бесконечные значения отклоняются), по умолчанию `0.01`. Шаг должен совпасть у сервера и клиента: иначе рукопожатие отказывает. Ошибка позиции на проводе не больше половины шага. Секция целиком не пишется, пока все её значения по умолчанию; если она записана, `position_step` сохраняется явно. `interest_radius` — радиус значимости spawn-поддеревьев, конечное число не меньше нуля, по умолчанию `0` (фильтр выключен). Значимость описана в [[Engine/EngineNetwork]].
 
 Секреты в секцию не входят: неизвестные поля отклоняются (`deny_unknown_fields`), а пароль и ключ сервера задаются флагами и переменной окружения ([[Engine/EngineNetwork]]). При значениях по умолчанию секция не сериализуется, поэтому проекты без сети не меняются. Round-trip через `to_toml` сохраняет секцию, потому что `rve-build` переписывает `project.toml` в релиз.
 

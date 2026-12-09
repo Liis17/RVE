@@ -27,13 +27,15 @@ use std::sync::Arc;
 
 mod components;
 mod hierarchy;
+mod lod;
 
 pub use components::{
     MAX_PARTICLE_BURST, MeshMaterialParams, ParticleCommand, directional_light_problem,
     environment_intensity_problem, lod_distances_problem, mesh_material_problem,
     point_light_problem, procedural_sky_problem, spot_light_problem,
 };
-pub use hierarchy::ObjectEdit;
+pub use hierarchy::{ObjectEdit, quat_from_yxz_degrees, yxz_degrees_from_quat};
+pub use lod::{LOD_REFERENCE_FOV, LodSelector};
 
 /// Наибольшее поколение слота. Слот, поколение которого исчерпано, больше не переиспользуется.
 pub const MAX_GENERATION: u32 = i32::MAX as u32;
@@ -415,6 +417,12 @@ pub struct World {
     topological_order: Vec<usize>,
     world_matrices: Vec<Mat4>,
     world_rotations: Vec<Quat>,
+    /// Метка «локальная трансформация или родитель изменились, кеш не пересчитан» по плотным
+    /// индексам, параллельно `world_matrices`. Объект пересчитывается, если он помечен или его
+    /// родитель пересчитан в этом проходе.
+    dirty: Vec<bool>,
+    /// Есть хотя бы одна метка; при `false` пересчёт выходит сразу.
+    any_dirty: bool,
     active_camera: ObjectHandle,
     last_valid_camera: Option<(Camera, CameraSettings)>,
     last_valid_light: LightState,
@@ -518,6 +526,8 @@ impl World {
             spawned_material_paths: HashMap::new(),
             world_matrices,
             world_rotations,
+            dirty: vec![false; object_count],
+            any_dirty: false,
             active_camera: objects[active_index].handle,
             objects,
             indices_by_id,
@@ -710,6 +720,8 @@ impl World {
                 .push(previous.last_valid_local_lights[source_index]);
             self.world_matrices.push(Mat4::IDENTITY);
             self.world_rotations.push(Quat::IDENTITY);
+            self.dirty.push(true);
+            self.any_dirty = true;
             if let Some(paths) = previous.spawned_material_paths.get(&object.handle) {
                 self.spawned_material_paths
                     .insert(object.handle, Arc::clone(paths));
@@ -860,6 +872,9 @@ impl World {
             self.objects.push(adopted);
             self.world_matrices.push(scene.world_matrices[index]);
             self.world_rotations.push(scene.world_rotations[index]);
+            // Кеш сцены мог содержать отложенные правки, поэтому вставленные объекты помечаются.
+            self.dirty.push(true);
+            self.any_dirty = true;
             self.last_valid_local_lights
                 .push(LastValidLocalLights::default());
         }
@@ -891,6 +906,7 @@ impl World {
         let index = self.live_index_or_error(handle)?;
         self.reject_static(index)?;
         self.objects[index].transform = transform;
+        self.mark_dirty(index);
         Ok(())
     }
 
@@ -957,22 +973,13 @@ impl World {
         object.transform.position = position;
         object.transform.rotation_deg =
             Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI);
+        self.mark_dirty(index);
         self.recalculate_world_matrices();
         Ok(())
     }
 
     pub fn world_matrix(&self, handle: ObjectHandle) -> Option<Mat4> {
         self.world_matrices.get(self.dense(handle)?).copied()
-    }
-
-    /// Выбирает уровень по расстоянию до мировой позиции объекта.
-    pub fn lod_level(&self, handle: ObjectHandle, eye: Vec3) -> Option<usize> {
-        let index = self.dense(handle)?;
-        let Some(group) = &self.objects[index].lod_group else {
-            return Some(0);
-        };
-        let position = self.world_matrices[index].w_axis.truncate();
-        group.level_for_distance(eye.distance(position))
     }
 
     /// Камера объекта по текущим мировым матрицам; `None`, если камеры нет или базис невалиден.
@@ -1337,8 +1344,37 @@ impl World {
         Ok(())
     }
 
-    /// Пересчитывает мировые матрицы в порядке от родителя к потомкам.
+    /// Пересчитывает мировые матрицы и вращения помеченных объектов и их потомков. После вызова
+    /// кеш [`World::world_matrix`] и [`World::world_rotation`] совпадает с полным пересчётом.
+    /// При чистом мире ничего не делает.
     pub fn recalculate_world_matrices(&mut self) {
+        if !self.any_dirty {
+            return;
+        }
+        for position in 0..self.topological_order.len() {
+            let index = self.topological_order[position];
+            let parent = self.parent_index(index);
+            // Родитель стоит раньше в порядке топологии: его метка уже означает «пересчитан в
+            // этом проходе», потому что метка ставится только при пересчёте.
+            let parent_recomputed = parent.is_some_and(|parent| self.dirty[parent]);
+            if self.dirty[index] || parent_recomputed {
+                self.update_world_transform(index, parent);
+                self.dirty[index] = true;
+            }
+        }
+        self.dirty.fill(false);
+        self.any_dirty = false;
+    }
+
+    /// Помечает объект, у которого изменились локальная трансформация или родитель.
+    fn mark_dirty(&mut self, index: usize) {
+        self.dirty[index] = true;
+        self.any_dirty = true;
+    }
+
+    /// Полный безусловный пересчёт: эталон для проверки инкрементального пересчёта.
+    #[cfg(test)]
+    fn recalculate_all_for_test(&mut self) {
         for position in 0..self.topological_order.len() {
             let index = self.topological_order[position];
             let parent = self.parent_index(index);
@@ -1355,6 +1391,7 @@ impl World {
 
     /// Пересчитывает мировую матрицу и вращение объекта; родитель уже должен быть пересчитан.
     fn update_world_transform(&mut self, index: usize, parent: Option<usize>) {
+        record_transform_update();
         let transform = self.objects[index].transform;
         let local = transform.matrix();
         self.world_matrices[index] = compose_world_matrix(local, parent, &self.world_matrices);
@@ -1505,7 +1542,7 @@ impl World {
 
         let post_process = self
             .object(self.active_camera)
-            .and_then(|object| object.post_process)
+            .and_then(|object| object.post_process.clone())
             .unwrap_or_default();
         let screen_shaders = self
             .object(self.active_camera)
@@ -1772,6 +1809,7 @@ impl World {
             self.objects.push(spawned);
             self.world_matrices.push(Mat4::IDENTITY);
             self.world_rotations.push(Quat::IDENTITY);
+            self.dirty.push(false);
             self.last_valid_local_lights
                 .push(LastValidLocalLights::default());
             self.indices_by_id.insert(ids[local].clone(), handle);
@@ -1890,6 +1928,8 @@ impl World {
         retain_unmarked(&mut self.objects, &removed);
         retain_unmarked(&mut self.world_matrices, &removed);
         retain_unmarked(&mut self.world_rotations, &removed);
+        retain_unmarked(&mut self.dirty, &removed);
+        self.any_dirty = self.dirty.contains(&true);
         retain_unmarked(&mut self.last_valid_local_lights, &removed);
         let order = self
             .topological_order
@@ -1960,6 +2000,26 @@ fn spawned_ids(root_id: &str, template: &PrefabTemplate) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TRANSFORM_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Считает пересчёты мировой матрицы одного объекта; в обычной сборке ничего не делает.
+#[cfg(test)]
+fn record_transform_update() {
+    TRANSFORM_UPDATES.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+fn record_transform_update() {}
+
+/// Возвращает число пересчётов с прошлого вызова и обнуляет счётчик текущего потока.
+#[cfg(test)]
+fn take_transform_updates() -> usize {
+    TRANSFORM_UPDATES.with(|count| count.replace(0))
 }
 
 /// Убирает элементы с отмеченными индексами, сохраняя порядок остальных.
@@ -2122,6 +2182,8 @@ mod spawn_tests;
 
 #[cfg(test)]
 mod component_tests;
+#[cfg(test)]
+mod dirty_tests;
 #[cfg(test)]
 mod hierarchy_tests;
 #[cfg(test)]
@@ -2319,9 +2381,56 @@ parent="rig"
         let world = World::from_document(&parse(&scene)).unwrap();
         let mesh = world.handle("mesh").unwrap();
         let camera = world.handle("camera").unwrap();
-        assert_eq!(world.lod_level(mesh, Vec3::ZERO), Some(1));
-        assert_eq!(world.lod_level(mesh, Vec3::new(10.0, 0.0, 4.0)), Some(0));
-        assert_eq!(world.lod_level(camera, Vec3::ZERO), Some(0));
+        let fov = crate::LOD_REFERENCE_FOV;
+        let mut selector = crate::LodSelector::default();
+        assert_eq!(selector.select(&world, mesh, Vec3::ZERO, fov), Some(1));
+        let mut selector = crate::LodSelector::default();
+        assert_eq!(
+            selector.select(&world, mesh, Vec3::new(10.0, 0.0, 4.0), fov),
+            Some(0)
+        );
+        assert_eq!(selector.select(&world, camera, Vec3::ZERO, fov), Some(0));
+    }
+
+    #[test]
+    fn lod_distance_accounts_for_world_scale_and_field_of_view() {
+        let scene = format!(
+            "[[assets]]\npath=\"/base.fbx\"\n{CAMERA_SCENE}\n[[objects]]\nid=\"root\"\n[objects.transform]\nscale=[2.0,2.0,2.0]\n[[objects]]\nid=\"mesh\"\nparent=\"root\"\n[objects.transform]\nposition=[0.0,0.0,5.0]\nscale=[1.0,2.0,1.0]\n[objects.mesh_renderer]\nmodel=\"/base.fbx\"\n"
+        );
+        let world = World::from_document(&parse(&scene)).unwrap();
+        let mesh = world.handle("mesh").unwrap();
+        let fov = crate::LOD_REFERENCE_FOV;
+        // Позиция (0,0,10), наибольший мировой масштаб 4: метрика 40 / 4.
+        let eye = Vec3::new(0.0, 0.0, 50.0);
+        assert!((world.lod_distance(mesh, eye, fov).unwrap() - 10.0).abs() < 1e-4);
+        // Узкий угол обзора увеличивает объект на экране и уменьшает метрику.
+        let narrow = 2.0 * ((0.5 * fov).tan() * 0.5).atan();
+        assert!((world.lod_distance(mesh, eye, narrow).unwrap() - 5.0).abs() < 1e-4);
+        // Некорректный угол не учитывается.
+        assert!((world.lod_distance(mesh, eye, 0.0).unwrap() - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lod_selector_keeps_coarse_level_inside_hysteresis_and_forgets_unselected_objects() {
+        let scene = format!(
+            "[[assets]]\npath=\"/base.fbx\"\n[[assets]]\npath=\"/lod.fbx\"\n{CAMERA_SCENE}\n[[objects]]\nid=\"mesh\"\n[objects.mesh_renderer]\nmodel=\"/base.fbx\"\n[objects.lod_group]\n[[objects.lod_group.levels]]\nmodel=\"/lod.fbx\"\ndistance=10.0\n"
+        );
+        let world = World::from_document(&parse(&scene)).unwrap();
+        let mesh = world.handle("mesh").unwrap();
+        let fov = crate::LOD_REFERENCE_FOV;
+        let at = |distance: f32| Vec3::new(0.0, 0.0, distance);
+        let mut selector = crate::LodSelector::default();
+        assert_eq!(selector.select(&world, mesh, at(10.5), fov), Some(1));
+        selector.finish_frame();
+        assert_eq!(selector.select(&world, mesh, at(9.5), fov), Some(1));
+        selector.finish_frame();
+        assert_eq!(selector.select(&world, mesh, at(8.5), fov), Some(0));
+        selector.finish_frame();
+        assert_eq!(selector.select(&world, mesh, at(10.5), fov), Some(1));
+        selector.finish_frame();
+        // Кадр без выбора объекта сбрасывает его историю.
+        selector.finish_frame();
+        assert_eq!(selector.select(&world, mesh, at(9.5), fov), Some(0));
     }
 
     #[test]
@@ -2618,7 +2727,7 @@ id="mesh"
         let mut graded = crate::PostProcessSettings::default();
         graded.bloom.enabled = true;
         graded.bloom.intensity = 2.0;
-        world.set_post_process(main, graded).unwrap();
+        world.set_post_process(main, graded.clone()).unwrap();
         assert_eq!(world.post_process(main), Some(&graded));
         assert_eq!(
             world.post_process(second),

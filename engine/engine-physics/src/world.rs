@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use glam::{Mat3, Quat, Vec3};
 
-use crate::broad::sweep_and_prune_pairable;
+use crate::broad::{BroadItem, BroadPhase, BroadPhaseOutput, CandidatePair};
 use crate::material::PhysicsMaterial;
 use crate::narrow::{ManifoldCache, PairKey, collide};
-use crate::query::{QueryCollider, QueryColliderDesc, QueryError, QuerySnapshot};
+use crate::query::{ColliderTree, QueryCollider, QueryColliderDesc, QueryError, QuerySnapshot};
 use crate::{Aabb, BroadPhaseError, ContactManifold, GeometryError, NarrowphaseError, Pose, Shape};
 
 /// Число слоёв столкновений; слой тела — индекс в диапазоне `0..PHYSICS_LAYER_COUNT`.
@@ -20,6 +21,11 @@ pub(crate) const POSITIONAL_SLOP: f32 = 0.005;
 pub(crate) const POSITIONAL_CORRECTION: f32 = 0.2;
 pub(crate) const RESTITUTION_THRESHOLD: f32 = 1.0;
 const WAKE_SPEED_SQUARED: f32 = 1.0e-6;
+
+fn default_solver_threads() -> NonZeroUsize {
+    let count = std::thread::available_parallelism().map_or(1, |available| available.get().min(4));
+    NonZeroUsize::new(count).expect("solver thread count is nonzero")
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BodyHandle(pub u64);
@@ -414,16 +420,6 @@ impl Body {
         rotation * self.inverse_inertia_local * rotation.transpose()
     }
 
-    pub(crate) fn velocity_at(&self, point: Vec3) -> Vec3 {
-        if self.character_controller {
-            return Vec3::ZERO;
-        }
-        self.linear_velocity
-            + self
-                .angular_velocity
-                .cross(point - self.center_of_mass_world())
-    }
-
     pub(crate) fn apply_impulse(&mut self, point: Vec3, impulse: Vec3) {
         if self.kind != BodyKind::Dynamic {
             return;
@@ -532,8 +528,22 @@ pub struct PhysicsWorld {
     manifolds: ManifoldCache,
     next_body_id: u64,
     skipped_pairs: usize,
+    /// Персистентный порядок broadphase между шагами.
+    broad: BroadPhase,
+    /// Число refresh'ей с обрезкой broadphase с начала текущего `advance_step*`.
+    broadphase_truncations: usize,
+    /// Broadphase обрезан и предупреждение уже записано; выхода из деградации ещё не было.
+    broadphase_degraded: bool,
     /// Маска слоёв для каждого слоя; по умолчанию все пары разрешены.
     collision_matrix: [u32; PHYSICS_LAYER_COUNT],
+    /// BVH static-коллайдеров последнего снимка запросов; `query_snapshot` переиспользует его,
+    /// пока static-коллайдеры не менялись. `Mutex`, потому что снимок строится по `&self`.
+    query_static_tree: Mutex<Option<Arc<ColliderTree>>>,
+    solver_threads: NonZeroUsize,
+    #[cfg(test)]
+    test_parallel_min_constraints: usize,
+    #[cfg(test)]
+    parallel_solver_runs: usize,
 }
 
 impl Default for PhysicsWorld {
@@ -554,8 +564,28 @@ impl PhysicsWorld {
             manifolds: ManifoldCache::default(),
             next_body_id: 1,
             skipped_pairs: 0,
+            broad: BroadPhase::default(),
+            broadphase_truncations: 0,
+            broadphase_degraded: false,
             collision_matrix: [u32::MAX; PHYSICS_LAYER_COUNT],
+            query_static_tree: Mutex::new(None),
+            solver_threads: default_solver_threads(),
+            #[cfg(test)]
+            test_parallel_min_constraints: crate::solver::PARALLEL_MIN_CONSTRAINTS,
+            #[cfg(test)]
+            parallel_solver_runs: 0,
         })
+    }
+
+    /// Сохраняет число потоков островного решателя; за шаг используется не более 64 потоков и не
+    /// больше числа островов с ограничениями.
+    pub fn set_solver_threads(&mut self, threads: NonZeroUsize) {
+        self.solver_threads = threads;
+    }
+
+    /// Возвращает число потоков, настроенное для островного решателя.
+    pub fn solver_threads(&self) -> NonZeroUsize {
+        self.solver_threads
     }
 
     /// Задаёт маски слоёв до вставки тел; пары, запрещённые матрицей, не создаются.
@@ -673,12 +703,19 @@ impl PhysicsWorld {
             .filter(|(_, pair)| pair.kind == PairKind::Trigger)
             .map(|(key, _)| (BodyHandle(key.first), BodyHandle(key.second)))
             .collect();
-        Ok(Arc::new(QuerySnapshot::from_colliders(
+        let mut cached_static = self
+            .query_static_tree
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let snapshot = QuerySnapshot::from_colliders(
             colliders,
             trigger_pairs,
             self.gravity,
             self.collision_matrix,
-        )?))
+            cached_static.as_ref(),
+        )?;
+        *cached_static = Some(Arc::clone(snapshot.static_tree()));
+        Ok(Arc::new(snapshot))
     }
 
     pub fn body_velocity(&self, handle: BodyHandle) -> Option<Vec3> {
@@ -702,6 +739,16 @@ impl PhysicsWorld {
         self.step_substep(dt, 1)
     }
 
+    fn islands_for_step(&self) -> Vec<crate::island::Island> {
+        crate::island::build(
+            self.bodies
+                .values()
+                .filter(|body| body.kind == BodyKind::Dynamic)
+                .map(|body| body.handle),
+            &self.active_pairs,
+        )
+    }
+
     fn step_substep(
         &mut self,
         dt: f32,
@@ -714,16 +761,37 @@ impl PhysicsWorld {
             body.advance_kinematic(dt, remaining_substeps);
         }
         let events = self.refresh_pairs()?;
-        crate::solver::solve(
+        if !self
+            .bodies
+            .values()
+            .any(|body| body.kind == BodyKind::Dynamic && !body.sleeping)
+        {
+            return Ok(events);
+        }
+        let islands = self.islands_for_step();
+        #[cfg(test)]
+        let parallel_min_constraints = self.test_parallel_min_constraints;
+        #[cfg(not(test))]
+        let parallel_min_constraints = crate::solver::PARALLEL_MIN_CONSTRAINTS;
+        let ran_parallel = crate::solver::solve(
             &mut self.bodies,
             &mut self.active_pairs,
             &mut self.manifolds,
+            &islands,
+            self.solver_threads,
+            parallel_min_constraints,
         );
+        #[cfg(test)]
+        if ran_parallel {
+            self.parallel_solver_runs += 1;
+        }
+        #[cfg(not(test))]
+        let _ = ran_parallel;
         for body in self.bodies.values_mut() {
             body.integrate_position(dt);
         }
         crate::solver::correct_positions(&mut self.bodies, &self.active_pairs);
-        self.update_sleep(dt);
+        self.update_sleep(dt, &islands);
         Ok(events)
     }
 
@@ -764,8 +832,7 @@ impl PhysicsWorld {
     fn refresh_pairs(&mut self) -> Result<Vec<PhysicsEvent>, PhysicsWorldError> {
         self.wake_sleepers_under_changed_statics()?;
         let mut proxies = Vec::new();
-        let mut bounds = Vec::new();
-        let mut paired = Vec::new();
+        let mut items = Vec::new();
         let mut frozen = HashSet::new();
         for body in self.bodies.values_mut() {
             if !body.collider.enabled {
@@ -783,8 +850,11 @@ impl PhysicsWorld {
             if !is_paired {
                 frozen.insert(body.handle);
             }
-            paired.push(is_paired);
-            bounds.push(aabb);
+            items.push(BroadItem {
+                key: body.handle.0,
+                bounds: aabb,
+                paired: is_paired,
+            });
             proxies.push((
                 body.handle,
                 body.collider.clone(),
@@ -798,12 +868,39 @@ impl PhysicsWorld {
         }
         // Неактивные тела не двигались и не менялись, поэтому их пары переносятся как есть.
         // Пары с активным телом пересчитываются broadphase и narrowphase.
-        let candidates = sweep_and_prune_pairable(&bounds, |index| paired[index])?;
+        let output = self.broad.update(&items)?;
+        self.note_broadphase(&output, items.len());
         let mut current = BTreeMap::new();
         for (key, pair) in &self.active_pairs {
             if frozen.contains(&BodyHandle(key.first)) && frozen.contains(&BodyHandle(key.second)) {
                 current.insert(*key, pair.clone());
             }
+        }
+        // Пары, которые обрезанный sweep не сравнил, не переносятся вслепую: narrowphase проверяет
+        // их заново, поэтому разошедшиеся пары дают Exit, а пересекающиеся сохраняются.
+        let truncated = output.cut.is_some();
+        let mut recheck = Vec::new();
+        if truncated {
+            let index_of = |handle: u64| items.binary_search_by_key(&handle, |item| item.key).ok();
+            for key in self.active_pairs.keys() {
+                if frozen.contains(&BodyHandle(key.first))
+                    && frozen.contains(&BodyHandle(key.second))
+                {
+                    continue;
+                }
+                let (Some(first), Some(second)) = (index_of(key.first), index_of(key.second))
+                else {
+                    continue;
+                };
+                if !output.pair_compared(first, second) {
+                    recheck.push(CandidatePair { first, second });
+                }
+            }
+        }
+        let mut candidates = output.pairs;
+        if truncated {
+            candidates.extend(recheck);
+            candidates.sort_by_key(|pair| (pair.first, pair.second));
         }
         for candidate in candidates {
             let (handle_a, collider_a, kind_a, pose_a, layer_a) = &proxies[candidate.first];
@@ -866,6 +963,28 @@ impl PhysicsWorld {
             .collect();
         self.manifolds.retain(&contact_keys);
         Ok(events)
+    }
+
+    /// Учитывает обрезку broadphase: предупреждение пишется один раз при входе в деградацию и
+    /// одно сообщение при выходе из неё. Счётчик попадает в `StepResult.broadphase_truncated`.
+    fn note_broadphase(&mut self, output: &BroadPhaseOutput, bodies: usize) {
+        match output.cut {
+            Some(cut) => {
+                self.broadphase_truncations += 1;
+                if !self.broadphase_degraded {
+                    self.broadphase_degraded = true;
+                    log::warn!(
+                        "physics broadphase stopped at sweep position {cut} of {bodies} bodies after {} comparisons; new contacts in the tail appear late",
+                        output.comparisons
+                    );
+                }
+            }
+            None if self.broadphase_degraded => {
+                self.broadphase_degraded = false;
+                log::info!("physics broadphase restored: all body pairs are compared again");
+            }
+            None => {}
+        }
     }
 
     fn wake_contact_pair(&mut self, first: BodyHandle, second: BodyHandle) {
@@ -1152,7 +1271,7 @@ impl PhysicsWorld {
 
     /// Засыпание островами: остров — компонента контактов между динамическими телами. Он засыпает
     /// целиком, когда каждое тело успокоилось и ни одно не касается движущегося kinematic.
-    fn update_sleep(&mut self, dt: f32) {
+    fn update_sleep(&mut self, dt: f32, islands: &[crate::island::Island]) {
         for body in self.bodies.values_mut() {
             if body.kind != BodyKind::Dynamic || body.sleeping {
                 continue;
@@ -1166,7 +1285,6 @@ impl PhysicsWorld {
             }
         }
 
-        let graph = self.dynamic_contact_graph();
         let mut held_awake = HashSet::new();
         for (key, pair) in &self.active_pairs {
             if pair.kind != PairKind::Collision {
@@ -1184,29 +1302,13 @@ impl PhysicsWorld {
             }
         }
 
-        let starts: Vec<BodyHandle> = self
-            .bodies
-            .values()
-            .filter(|body| body.kind == BodyKind::Dynamic && !body.sleeping)
-            .map(|body| body.handle)
-            .collect();
-        let mut visited = HashSet::new();
-        for start in starts {
-            if !visited.insert(start) {
+        for island in islands {
+            if !island.has_awake_body(|handle| {
+                self.bodies.get(&handle).is_some_and(|body| !body.sleeping)
+            }) {
                 continue;
             }
-            let mut island = vec![start];
-            let mut index = 0;
-            while index < island.len() {
-                let current = island[index];
-                index += 1;
-                for neighbor in graph.get(&current).into_iter().flatten() {
-                    if visited.insert(*neighbor) {
-                        island.push(*neighbor);
-                    }
-                }
-            }
-            let ready = island.iter().all(|handle| {
+            let ready = island.bodies.iter().all(|handle| {
                 !held_awake.contains(handle)
                     && self
                         .bodies
@@ -1214,8 +1316,8 @@ impl PhysicsWorld {
                         .is_some_and(|body| body.sleep_time >= SLEEP_DELAY_SECONDS)
             });
             if ready {
-                for handle in island {
-                    if let Some(body) = self.bodies.get_mut(&handle) {
+                for handle in &island.bodies {
+                    if let Some(body) = self.bodies.get_mut(handle) {
                         body.sleeping = true;
                         body.linear_velocity = Vec3::ZERO;
                         body.angular_velocity = Vec3::ZERO;
@@ -1261,6 +1363,9 @@ pub struct StepResult {
     pub skipped_pairs: usize,
     /// Collider and body-property commands the solver rejected; their bodies kept old values.
     pub skipped_commands: usize,
+    /// Refresh'и пар в этом вызове, где broadphase остановился на пределе сравнений. Новые пары
+    /// в хвосте sweep появляются позже, а прежние проверяются narrowphase заново.
+    pub broadphase_truncated: usize,
 }
 
 /// Fixed-step accumulator shared by physics and script update scheduling.
@@ -1371,6 +1476,7 @@ impl StepDriver {
             events: Vec::new(),
             skipped_pairs: 0,
             skipped_commands: 0,
+            broadphase_truncated: 0,
         }
     }
 
@@ -1393,6 +1499,7 @@ impl StepDriver {
     ) -> Result<StepResult, PhysicsWorldError> {
         validate_nonnegative_dt(dt)?;
         self.world.skipped_pairs = 0;
+        self.world.broadphase_truncations = 0;
         let mut events = Vec::new();
         for change in changes {
             match change {
@@ -1444,6 +1551,7 @@ impl StepDriver {
             events,
             skipped_pairs: self.world.skipped_pairs,
             skipped_commands,
+            broadphase_truncated: self.world.broadphase_truncations,
         })
     }
 }
@@ -1522,6 +1630,7 @@ mod tests {
         PhysicsEvent, PhysicsWorld, PhysicsWorldError, SLEEP_ANGULAR_SPEED, SLEEP_LINEAR_SPEED,
         StepDriver,
     };
+    use crate::broad::MAX_BROADPHASE_COMPARISONS;
     use crate::{Hull, PhysicsMaterial, Pose, Shape, TriMesh};
     use glam::{Quat, Vec3};
     use std::sync::Arc;
@@ -2971,6 +3080,15 @@ mod tests {
     fn all_sleeping_world_reports_no_poses_and_keeps_pairs_and_events() {
         let (mut driver, _) = sleeping_stack_driver();
         let pairs = driver.world().active_pair_count();
+        let islands = driver.world().islands_for_step();
+        assert_eq!(islands.len(), 1);
+        assert!(!islands[0].has_awake_body(|handle| {
+            driver
+                .world()
+                .bodies
+                .get(&handle)
+                .is_some_and(|body| !body.sleeping)
+        }));
         let result = driver.advance_step(1.0 / 60.0, []).unwrap();
         assert_eq!(result.substeps, 1);
         assert!(result.poses.is_empty(), "{:?}", result.poses);
@@ -3478,6 +3596,144 @@ mod tests {
         assert!(peak_spin < SLEEP_ANGULAR_SPEED, "peak spin {peak_spin}");
         assert!(peak_drift < 1.0e-3, "horizontal drift {peak_drift}");
     }
+
+    /// Перехват записей лога одного потока: параллельные тесты не попадают в счёт.
+    struct Capture;
+
+    static RECORDS: std::sync::Mutex<Vec<(std::thread::ThreadId, log::Level, String)>> =
+        std::sync::Mutex::new(Vec::new());
+    static CAPTURE: Capture = Capture;
+
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Info
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                RECORDS.lock().unwrap().push((
+                    std::thread::current().id(),
+                    record.level(),
+                    record.args().to_string(),
+                ));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Логгер ставится до первой записи теста: записи, сделанные без него, не перехватываются.
+    fn install_capture() {
+        let _ = log::set_logger(&CAPTURE);
+        log::set_max_level(log::LevelFilter::Info);
+    }
+
+    fn records_on_this_thread(level: log::Level) -> Vec<String> {
+        let current = std::thread::current().id();
+        RECORDS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(thread, record_level, _)| *thread == current && *record_level == level)
+            .map(|(_, _, text)| text.clone())
+            .collect()
+    }
+
+    /// Динамические боксы в ряд по X с перекрытием: все пары пересекаются. Sweep по X обрабатывает
+    /// тела по порядку, поэтому при лимите 3 последнее тело оказывается в хвосте.
+    fn overlapping_row(count: usize) -> (PhysicsWorld, Vec<BodyHandle>) {
+        let mut world = PhysicsWorld::default();
+        let mut handles = Vec::new();
+        for index in 0..count {
+            let pose = Pose::new(Vec3::new(index as f32 * 0.2, 5.0, 0.0), Quat::IDENTITY).unwrap();
+            handles.push(
+                world
+                    .insert_body(BodyDesc::dynamic(box_shape(0.5), pose, 1.0))
+                    .unwrap(),
+            );
+        }
+        (world, handles)
+    }
+
+    #[test]
+    fn truncated_tail_pairs_are_rechecked_and_kept_while_they_still_overlap() {
+        let (mut world, _) = overlapping_row(4);
+        world.refresh_pairs().unwrap();
+        assert_eq!(world.active_pair_count(), 6);
+
+        world.broad.comparison_limit = 3;
+        for _ in 0..2 {
+            assert!(world.refresh_pairs().unwrap().is_empty());
+        }
+        assert_eq!(world.active_pair_count(), 6);
+    }
+
+    #[test]
+    fn diverged_tail_pairs_exit_once_and_stay_gone_under_truncation() {
+        let (mut world, handles) = overlapping_row(4);
+        world.refresh_pairs().unwrap();
+        world.broad.comparison_limit = 3;
+        let tail = world.bodies.get_mut(&handles[3]).unwrap();
+        tail.pose.position.y = 7.0;
+        tail.mark_pose_changed();
+
+        let events = world.refresh_pairs().unwrap();
+        let exits: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event, PhysicsEvent::CollisionExit { .. }))
+            .collect();
+        assert_eq!(
+            exits.len(),
+            3,
+            "каждая разошедшаяся пара даёт ровно один Exit"
+        );
+        assert!(exits.iter().all(|event| matches!(
+            event,
+            PhysicsEvent::CollisionExit { second, .. } if *second == handles[3]
+        )));
+        assert!(world.refresh_pairs().unwrap().is_empty());
+        assert_eq!(world.active_pair_count(), 3);
+    }
+
+    #[test]
+    fn sleeping_body_pair_in_the_truncated_tail_is_kept_without_exit() {
+        let (mut world, handles) = overlapping_row(4);
+        world.refresh_pairs().unwrap();
+        world.bodies.get_mut(&handles[3]).unwrap().sleeping = true;
+        world.broad.comparison_limit = 3;
+        assert!(world.refresh_pairs().unwrap().is_empty());
+        assert_eq!(world.active_pair_count(), 6);
+    }
+
+    #[test]
+    fn dense_cluster_step_completes_and_reports_truncated_refreshes() {
+        let (mut world, _) = overlapping_row(6);
+        world.broad.comparison_limit = 3;
+        let mut driver = StepDriver::new(world, 60, 4).unwrap();
+        let result = driver
+            .advance_step(1.0 / 60.0, Vec::<PhysicsCommand>::new())
+            .unwrap();
+        assert_eq!(result.substeps, 1);
+        // Предварительный refresh и refresh одного подшага.
+        assert_eq!(result.broadphase_truncated, 2);
+    }
+
+    #[test]
+    fn degradation_warns_once_on_entry_and_logs_once_on_recovery() {
+        install_capture();
+        let (mut world, _) = overlapping_row(4);
+        world.broad.comparison_limit = 3;
+        world.refresh_pairs().unwrap();
+        world.refresh_pairs().unwrap();
+        assert_eq!(records_on_this_thread(log::Level::Warn).len(), 1);
+        assert!(records_on_this_thread(log::Level::Info).is_empty());
+
+        world.broad.comparison_limit = MAX_BROADPHASE_COMPARISONS;
+        world.refresh_pairs().unwrap();
+        world.refresh_pairs().unwrap();
+        assert_eq!(records_on_this_thread(log::Level::Warn).len(), 1);
+        assert_eq!(records_on_this_thread(log::Level::Info).len(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -3927,5 +4183,902 @@ mod script_physics_tests {
             .body_state(ball)
             .unwrap();
         assert_eq!(state.body_kind, BodyKind::Static);
+    }
+}
+
+#[cfg(test)]
+mod parallel_solver_tests {
+    use super::*;
+    use crate::material::PhysicsMaterial;
+    use crate::query::QueryFilter;
+    use crate::ray::Ray;
+    use glam::Quat;
+    use std::num::NonZeroUsize;
+
+    const TEST_PARALLEL_MIN_CONSTRAINTS: usize = crate::solver::PARALLEL_MIN_CONSTRAINTS;
+
+    fn configure(world: &mut PhysicsWorld, threads: usize, threshold: usize) {
+        world.set_solver_threads(NonZeroUsize::new(threads).unwrap());
+        world.test_parallel_min_constraints = threshold;
+    }
+
+    fn bits3(value: Vec3) -> [u32; 3] {
+        value.to_array().map(f32::to_bits)
+    }
+
+    fn assert_pose_bits(first: Pose, second: Pose) {
+        assert_eq!(bits3(first.position), bits3(second.position));
+        assert_eq!(
+            first.rotation.to_array().map(f32::to_bits),
+            second.rotation.to_array().map(f32::to_bits)
+        );
+    }
+
+    fn assert_events_bits(first: &[PhysicsEvent], second: &[PhysicsEvent]) {
+        assert_eq!(first.len(), second.len());
+        for (first, second) in first.iter().zip(second) {
+            match (first, second) {
+                (
+                    PhysicsEvent::CollisionEnter {
+                        first: first_a,
+                        second: first_b,
+                        point: first_point,
+                        normal: first_normal,
+                    },
+                    PhysicsEvent::CollisionEnter {
+                        first: second_a,
+                        second: second_b,
+                        point: second_point,
+                        normal: second_normal,
+                    },
+                ) => {
+                    assert_eq!((first_a, first_b), (second_a, second_b));
+                    assert_eq!(bits3(*first_point), bits3(*second_point));
+                    assert_eq!(bits3(*first_normal), bits3(*second_normal));
+                }
+                (
+                    PhysicsEvent::CollisionExit {
+                        first: first_a,
+                        second: first_b,
+                    },
+                    PhysicsEvent::CollisionExit {
+                        first: second_a,
+                        second: second_b,
+                    },
+                )
+                | (
+                    PhysicsEvent::TriggerEnter {
+                        first: first_a,
+                        second: first_b,
+                    },
+                    PhysicsEvent::TriggerEnter {
+                        first: second_a,
+                        second: second_b,
+                    },
+                )
+                | (
+                    PhysicsEvent::TriggerExit {
+                        first: first_a,
+                        second: first_b,
+                    },
+                    PhysicsEvent::TriggerExit {
+                        first: second_a,
+                        second: second_b,
+                    },
+                ) => assert_eq!((first_a, first_b), (second_a, second_b)),
+                _ => panic!("event kinds differ: {first:?} != {second:?}"),
+            }
+        }
+    }
+
+    fn assert_step_bits(first: &StepResult, second: &StepResult) {
+        assert_eq!(first.substeps, second.substeps);
+        assert_eq!(first.skipped_pairs, second.skipped_pairs);
+        assert_eq!(first.skipped_commands, second.skipped_commands);
+        assert_eq!(first.broadphase_truncated, second.broadphase_truncated);
+        assert_eq!(first.poses.len(), second.poses.len());
+        for ((first_handle, first_pose), (second_handle, second_pose)) in
+            first.poses.iter().zip(&second.poses)
+        {
+            assert_eq!(first_handle, second_handle);
+            assert_pose_bits(*first_pose, *second_pose);
+        }
+        assert_events_bits(&first.events, &second.events);
+    }
+
+    fn assert_world_bits(first: &PhysicsWorld, second: &PhysicsWorld) {
+        assert_eq!(
+            first.bodies.keys().collect::<Vec<_>>(),
+            second.bodies.keys().collect::<Vec<_>>()
+        );
+        for (handle, first_body) in &first.bodies {
+            let second_body = &second.bodies[handle];
+            assert_pose_bits(first_body.pose, second_body.pose);
+            assert_eq!(
+                bits3(first_body.linear_velocity),
+                bits3(second_body.linear_velocity)
+            );
+            assert_eq!(
+                bits3(first_body.angular_velocity),
+                bits3(second_body.angular_velocity)
+            );
+            assert_eq!(first_body.sleeping, second_body.sleeping);
+            assert_eq!(
+                first_body.sleep_time.to_bits(),
+                second_body.sleep_time.to_bits()
+            );
+        }
+        assert_eq!(
+            first.active_pairs.keys().collect::<Vec<_>>(),
+            second.active_pairs.keys().collect::<Vec<_>>()
+        );
+        for (key, first_pair) in &first.active_pairs {
+            let second_pair = &second.active_pairs[key];
+            assert_eq!(first_pair.kind, second_pair.kind);
+            match (&first_pair.manifold, &second_pair.manifold) {
+                (Some(first), Some(second)) => {
+                    assert_eq!(bits3(first.normal), bits3(second.normal));
+                    assert_eq!(first.contacts.len(), second.contacts.len());
+                    for (first, second) in first.contacts.iter().zip(&second.contacts) {
+                        assert_eq!(bits3(first.point_a), bits3(second.point_a));
+                        assert_eq!(bits3(first.point_b), bits3(second.point_b));
+                        assert_eq!(bits3(first.position), bits3(second.position));
+                        assert_eq!(first.penetration.to_bits(), second.penetration.to_bits());
+                        assert_eq!(first.feature_id, second.feature_id);
+                        assert_eq!(
+                            first.normal_impulse.to_bits(),
+                            second.normal_impulse.to_bits()
+                        );
+                        assert_eq!(bits3(first.tangent_impulse), bits3(second.tangent_impulse));
+                        assert_eq!(first.sliding, second.sliding);
+                    }
+                }
+                (None, None) => {}
+                _ => panic!("manifold presence differs for {key:?}"),
+            }
+        }
+    }
+
+    fn assert_snapshots_bits(first: &PhysicsWorld, second: &PhysicsWorld) {
+        let handles: Vec<_> = first.bodies.keys().copied().collect();
+        let first = first.query_snapshot().unwrap();
+        let second = second.query_snapshot().unwrap();
+        for handle in handles {
+            let first_state = first.body_state(handle).unwrap();
+            let second_state = second.body_state(handle).unwrap();
+            assert_pose_bits(first_state.pose, second_state.pose);
+            assert_eq!(first_state.enabled, second_state.enabled);
+            assert_eq!(first_state.trigger, second_state.trigger);
+            assert_eq!(first_state.body_kind, second_state.body_kind);
+            assert_eq!(
+                bits3(first_state.body_velocity),
+                bits3(second_state.body_velocity)
+            );
+            assert_eq!(first_state.mass.to_bits(), second_state.mass.to_bits());
+        }
+        let ray = Ray::new(Vec3::new(0.0, 20.0, 0.0), -Vec3::Y, 50.0).unwrap();
+        let first_hit = first.raycast(&ray, QueryFilter::default()).unwrap();
+        let second_hit = second.raycast(&ray, QueryFilter::default()).unwrap();
+        match (first_hit, second_hit) {
+            (Some(first), Some(second)) => {
+                assert_eq!(first.body, second.body);
+                assert_eq!(bits3(first.point), bits3(second.point));
+                assert_eq!(bits3(first.normal), bits3(second.normal));
+                assert_eq!(first.distance.to_bits(), second.distance.to_bits());
+                assert_eq!(first.fraction.to_bits(), second.fraction.to_bits());
+            }
+            (None, None) => {}
+            _ => panic!("query snapshot raycast results differ"),
+        }
+    }
+
+    fn add_floor(world: &mut PhysicsWorld, half_extents: Vec3) {
+        world
+            .insert_body(BodyDesc::static_collider(
+                Shape::cuboid(half_extents).unwrap(),
+                Pose::new(Vec3::new(0.0, -half_extents.y, 0.0), Quat::IDENTITY).unwrap(),
+            ))
+            .unwrap();
+    }
+
+    fn grid_driver(threads: usize, threshold: usize) -> StepDriver {
+        let mut world = PhysicsWorld::default();
+        add_floor(&mut world, Vec3::new(8.0, 0.5, 8.0));
+        for row in 0..10 {
+            for column in 0..10 {
+                world
+                    .insert_body(BodyDesc::dynamic(
+                        Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                        Pose::new(
+                            Vec3::new(column as f32 * 1.2 - 5.4, 0.45, row as f32 * 1.2 - 5.4),
+                            Quat::IDENTITY,
+                        )
+                        .unwrap(),
+                        1.0,
+                    ))
+                    .unwrap();
+            }
+        }
+        configure(&mut world, threads, threshold);
+        StepDriver::new(world, 60, 8).unwrap()
+    }
+
+    fn composite_driver(
+        threads: usize,
+        threshold: usize,
+    ) -> (StepDriver, BodyHandle, Vec<BodyHandle>) {
+        let mut world = PhysicsWorld::default();
+        add_floor(&mut world, Vec3::new(24.0, 0.5, 24.0));
+        let mut dynamics = Vec::new();
+        for (x, y, z) in [
+            (-8.0, 0.5, 0.0),
+            (-8.0, 1.5, 0.0),
+            (8.0, 0.5, 0.0),
+            (8.0, 1.5, 0.0),
+            (0.8, 0.5, 4.0),
+        ] {
+            let mut collider = ColliderDesc::new(Shape::cuboid(Vec3::splat(0.5)).unwrap());
+            collider.material = PhysicsMaterial {
+                static_friction: 0.7,
+                dynamic_friction: 0.2,
+                bounciness: 0.35,
+                ..PhysicsMaterial::from_friction_restitution(0.5, 0.0)
+            };
+            dynamics.push(
+                world
+                    .insert_body(BodyDesc::new(
+                        BodyKind::Dynamic,
+                        Pose::new(Vec3::new(x, y, z), Quat::IDENTITY).unwrap(),
+                        collider,
+                    ))
+                    .unwrap(),
+            );
+        }
+        let pusher = world
+            .insert_body(BodyDesc::new(
+                BodyKind::Kinematic,
+                Pose::new(Vec3::new(0.0, 0.5, 4.0), Quat::IDENTITY).unwrap(),
+                ColliderDesc::new(Shape::cuboid(Vec3::splat(0.5)).unwrap()),
+            ))
+            .unwrap();
+        let mut character = BodyDesc::new(
+            BodyKind::Kinematic,
+            Pose::new(Vec3::new(-2.0, 0.8, 5.0), Quat::IDENTITY).unwrap(),
+            ColliderDesc::new(Shape::capsule(0.4, 1.0).unwrap()),
+        );
+        character.character_controller = true;
+        world.insert_body(character).unwrap();
+        dynamics.push(
+            world
+                .insert_body(BodyDesc::dynamic(
+                    Shape::sphere(0.45).unwrap(),
+                    Pose::new(Vec3::new(-1.55, 0.8, 5.0), Quat::IDENTITY).unwrap(),
+                    1.0,
+                ))
+                .unwrap(),
+        );
+        configure(&mut world, threads, threshold);
+        (StepDriver::new(world, 60, 8).unwrap(), pusher, dynamics)
+    }
+
+    fn truncated_driver(threads: usize, threshold: usize) -> (StepDriver, PairKey) {
+        let mut world = PhysicsWorld::default();
+        add_floor(&mut world, Vec3::new(10.0, 0.5, 5.0));
+        let mut boxes = Vec::new();
+        for x in [-4.0, -3.2, 4.0, 4.8] {
+            boxes.push(
+                world
+                    .insert_body(BodyDesc::dynamic(
+                        Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                        Pose::new(Vec3::new(x, 0.45, 0.0), Quat::IDENTITY).unwrap(),
+                        1.0,
+                    ))
+                    .unwrap(),
+            );
+        }
+        world.refresh_pairs().unwrap();
+        let tail = PairKey::new(boxes[2].0, boxes[3].0);
+        assert!(world.active_pairs.contains_key(&tail));
+        world.broad.comparison_limit = 1;
+        configure(&mut world, threads, threshold);
+        (StepDriver::new(world, 60, 8).unwrap(), tail)
+    }
+
+    fn compare_steps(
+        baseline: &mut StepDriver,
+        candidate: &mut StepDriver,
+        steps: usize,
+        pusher: Option<BodyHandle>,
+        initial_impulses: &[BodyHandle],
+    ) {
+        for frame in 0..steps {
+            let mut commands = Vec::new();
+            if frame == 0 {
+                for (index, handle) in initial_impulses.iter().enumerate() {
+                    commands.push(PhysicsCommand::AddImpulse {
+                        body: *handle,
+                        impulse: if index == 0 {
+                            Vec3::new(0.0, 0.0, 1.5)
+                        } else {
+                            Vec3::new(0.0, -1.5, 0.0)
+                        },
+                        point: None,
+                    });
+                }
+            }
+            if let Some(pusher) = pusher {
+                commands.push(PhysicsCommand::KinematicTarget {
+                    body: pusher,
+                    pose: Pose::new(Vec3::new(frame as f32 * 0.002, 0.5, 4.0), Quat::IDENTITY)
+                        .unwrap(),
+                });
+            }
+            let baseline_result = baseline.advance_step(1.0 / 60.0, commands.clone()).unwrap();
+            let candidate_result = candidate.advance_step(1.0 / 60.0, commands).unwrap();
+            assert_step_bits(&baseline_result, &candidate_result);
+            assert_world_bits(baseline.world(), candidate.world());
+        }
+        assert_snapshots_bits(baseline.world(), candidate.world());
+    }
+
+    fn active_island_count(world: &PhysicsWorld) -> usize {
+        crate::island::build(
+            world
+                .bodies
+                .values()
+                .filter(|body| body.kind == BodyKind::Dynamic)
+                .map(|body| body.handle),
+            &world.active_pairs,
+        )
+        .iter()
+        .filter(|island| !island.pairs.is_empty())
+        .count()
+    }
+
+    #[test]
+    fn default_solver_thread_count_is_bounded_and_setting_is_observed() {
+        let mut world = PhysicsWorld::default();
+        assert!((1..=4).contains(&world.solver_threads().get()));
+        for threads in [1, 2, 4, 7] {
+            world.set_solver_threads(NonZeroUsize::new(threads).unwrap());
+            assert_eq!(world.solver_threads().get(), threads);
+        }
+    }
+
+    #[test]
+    fn very_large_thread_setting_matches_one_thread_across_many_islands() {
+        let mut baseline = grid_driver(1, 0);
+        let mut candidate = grid_driver(10_000, 0);
+        assert_eq!(candidate.world().solver_threads().get(), 10_000);
+
+        compare_steps(&mut baseline, &mut candidate, 1, None, &[]);
+
+        assert!(active_island_count(candidate.world()) > crate::solver::MAX_SOLVER_THREADS);
+        assert!(candidate.world().parallel_solver_runs > 0);
+    }
+
+    #[test]
+    fn one_two_four_and_seven_threads_match_across_contact_scenes() {
+        for threshold in [0, TEST_PARALLEL_MIN_CONSTRAINTS] {
+            for threads in [2, 4, 7] {
+                let mut baseline = grid_driver(1, threshold);
+                let mut candidate = grid_driver(threads, threshold);
+                compare_steps(&mut baseline, &mut candidate, 5, None, &[]);
+                assert!(candidate.world().active_pair_count() >= 100);
+                assert!(active_island_count(candidate.world()) >= 2);
+                assert!(candidate.world().parallel_solver_runs > 0);
+
+                let (mut baseline, pusher, bodies) = composite_driver(1, threshold);
+                let (mut candidate, candidate_pusher, candidate_bodies) =
+                    composite_driver(threads, threshold);
+                assert_eq!(pusher, candidate_pusher);
+                assert_eq!(bodies, candidate_bodies);
+                compare_steps(
+                    &mut baseline,
+                    &mut candidate,
+                    12,
+                    Some(pusher),
+                    &[bodies[4], bodies[1]],
+                );
+                assert!(candidate.world().active_pairs.values().any(|pair| {
+                    pair.manifold.as_ref().is_some_and(|manifold| {
+                        manifold.contacts.iter().any(|contact| contact.sliding)
+                    })
+                }));
+                if threshold == 0 {
+                    assert!(candidate.world().parallel_solver_runs > 0);
+                }
+
+                let (mut baseline, baseline_tail) = truncated_driver(1, threshold);
+                let (mut candidate, candidate_tail) = truncated_driver(threads, threshold);
+                assert_eq!(baseline_tail, candidate_tail);
+                for _ in 0..5 {
+                    let baseline_result = baseline.advance_step(1.0 / 60.0, []).unwrap();
+                    let candidate_result = candidate.advance_step(1.0 / 60.0, []).unwrap();
+                    assert!(baseline_result.broadphase_truncated > 0);
+                    assert!(candidate_result.broadphase_truncated > 0);
+                    assert_step_bits(&baseline_result, &candidate_result);
+                    assert_world_bits(baseline.world(), candidate.world());
+                }
+                assert_snapshots_bits(baseline.world(), candidate.world());
+                if threshold == 0 {
+                    assert!(candidate.world().parallel_solver_runs > 0);
+                }
+                assert!(candidate.world().active_pairs.contains_key(&candidate_tail));
+                assert!(active_island_count(candidate.world()) >= 2);
+            }
+        }
+    }
+
+    fn deep_stacks_driver(threads: usize, threshold: usize) -> StepDriver {
+        let mut world = PhysicsWorld::default();
+        add_floor(&mut world, Vec3::new(30.0, 0.5, 8.0));
+        for x in [-10.0, 10.0] {
+            for index in 0..40 {
+                world
+                    .insert_body(BodyDesc::dynamic(
+                        Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                        Pose::new(Vec3::new(x, 0.45 + index as f32 * 0.9, 0.0), Quat::IDENTITY)
+                            .unwrap(),
+                        1.0,
+                    ))
+                    .unwrap();
+            }
+        }
+        configure(&mut world, threads, threshold);
+        StepDriver::new(world, 60, 8).unwrap()
+    }
+
+    #[test]
+    fn more_threads_than_large_contact_islands_are_supported() {
+        let mut baseline = deep_stacks_driver(1, TEST_PARALLEL_MIN_CONSTRAINTS);
+        let mut candidate = deep_stacks_driver(7, TEST_PARALLEL_MIN_CONSTRAINTS);
+        compare_steps(&mut baseline, &mut candidate, 4, None, &[]);
+        assert_eq!(active_island_count(candidate.world()), 2);
+        assert!(candidate.world().parallel_solver_runs > 0);
+    }
+
+    fn sleeping_stack(threads: usize, threshold: usize) -> (StepDriver, Vec<BodyHandle>) {
+        let mut world = PhysicsWorld::default();
+        add_floor(&mut world, Vec3::new(8.0, 0.5, 8.0));
+        let mut bodies = Vec::new();
+        for index in 0..4 {
+            bodies.push(
+                world
+                    .insert_body(BodyDesc::dynamic(
+                        Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                        Pose::new(
+                            Vec3::new(0.0, 0.45 + index as f32 * 0.9, 0.0),
+                            Quat::IDENTITY,
+                        )
+                        .unwrap(),
+                        1.0,
+                    ))
+                    .unwrap(),
+            );
+        }
+        configure(&mut world, threads, threshold);
+        (StepDriver::new(world, 60, 8).unwrap(), bodies)
+    }
+
+    type ManifoldImpulses = (PairKey, Vec<u32>, Vec<[u32; 3]>, Vec<bool>);
+
+    fn manifold_impulses(world: &PhysicsWorld) -> Vec<ManifoldImpulses> {
+        world
+            .active_pairs
+            .iter()
+            .filter_map(|(key, pair)| {
+                pair.manifold.as_ref().map(|manifold| {
+                    (
+                        *key,
+                        manifold
+                            .contacts
+                            .iter()
+                            .map(|contact| contact.normal_impulse.to_bits())
+                            .collect(),
+                        manifold
+                            .contacts
+                            .iter()
+                            .map(|contact| bits3(contact.tangent_impulse))
+                            .collect(),
+                        manifold
+                            .contacts
+                            .iter()
+                            .map(|contact| contact.sliding)
+                            .collect(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn manifold_impulses_for_bodies(
+        world: &PhysicsWorld,
+        bodies: &[BodyHandle],
+    ) -> Vec<ManifoldImpulses> {
+        manifold_impulses(world)
+            .into_iter()
+            .filter(|(key, _, _, _)| {
+                bodies.contains(&BodyHandle(key.first)) || bodies.contains(&BodyHandle(key.second))
+            })
+            .collect()
+    }
+
+    type BodyMotion = (BodyHandle, Pose, Vec3, Vec3, bool, u32);
+
+    fn body_motion(world: &PhysicsWorld, bodies: &[BodyHandle]) -> Vec<BodyMotion> {
+        bodies
+            .iter()
+            .map(|handle| {
+                let body = &world.bodies[handle];
+                (
+                    *handle,
+                    body.pose,
+                    body.linear_velocity,
+                    body.angular_velocity,
+                    body.sleeping,
+                    body.sleep_time.to_bits(),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_body_motion_bits(world: &PhysicsWorld, expected: &[BodyMotion]) {
+        for (handle, pose, linear_velocity, angular_velocity, sleeping, sleep_time) in expected {
+            let body = &world.bodies[handle];
+            assert_pose_bits(*pose, body.pose);
+            assert_eq!(bits3(*linear_velocity), bits3(body.linear_velocity));
+            assert_eq!(bits3(*angular_velocity), bits3(body.angular_velocity));
+            assert_eq!(*sleeping, body.sleeping);
+            assert_eq!(*sleep_time, body.sleep_time.to_bits());
+        }
+    }
+
+    fn sleeping_with_two_awake_islands(
+        threads: usize,
+        threshold: usize,
+    ) -> (StepDriver, Vec<BodyHandle>, [BodyHandle; 2]) {
+        let mut world = PhysicsWorld::default();
+        add_floor(&mut world, Vec3::new(30.0, 0.5, 8.0));
+        let mut sleeping_bodies = Vec::new();
+        for index in 0..4 {
+            sleeping_bodies.push(
+                world
+                    .insert_body(BodyDesc::dynamic(
+                        Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                        Pose::new(
+                            Vec3::new(-10.0, 0.45 + index as f32 * 0.9, 0.0),
+                            Quat::IDENTITY,
+                        )
+                        .unwrap(),
+                        1.0,
+                    ))
+                    .unwrap(),
+            );
+        }
+        let awake_bodies = [0.0_f32, 10.0].map(|x| {
+            world
+                .insert_body(BodyDesc::dynamic(
+                    Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                    Pose::new(Vec3::new(x, 0.45, 0.0), Quat::IDENTITY).unwrap(),
+                    1.0,
+                ))
+                .unwrap()
+        });
+        configure(&mut world, threads, threshold);
+        let mut driver = StepDriver::new(world, 60, 8).unwrap();
+        for _ in 0..240 {
+            driver.advance_step(1.0 / 60.0, []).unwrap();
+            if sleeping_bodies
+                .iter()
+                .all(|handle| driver.world().body_is_sleeping(*handle) == Some(true))
+            {
+                break;
+            }
+        }
+        assert!(
+            sleeping_bodies
+                .iter()
+                .all(|handle| driver.world().body_is_sleeping(*handle) == Some(true))
+        );
+        assert!(
+            awake_bodies
+                .iter()
+                .all(|handle| driver.world().body_is_sleeping(*handle) == Some(true))
+        );
+
+        driver
+            .advance_step(
+                1.0 / 60.0,
+                awake_bodies.map(|body| PhysicsCommand::AddImpulse {
+                    body,
+                    impulse: Vec3::X * 0.01,
+                    point: None,
+                }),
+            )
+            .unwrap();
+        assert!(
+            awake_bodies
+                .iter()
+                .all(|handle| driver.world().body_is_sleeping(*handle) == Some(false))
+        );
+        (driver, sleeping_bodies, awake_bodies)
+    }
+
+    #[test]
+    fn sleeping_islands_are_skipped_and_impulse_wakes_the_whole_stack_identically() {
+        for threads in [2, 4, 7] {
+            let (mut baseline, baseline_bodies) = sleeping_stack(1, TEST_PARALLEL_MIN_CONSTRAINTS);
+            let (mut candidate, candidate_bodies) =
+                sleeping_stack(threads, TEST_PARALLEL_MIN_CONSTRAINTS);
+            assert_eq!(baseline_bodies, candidate_bodies);
+            for _ in 0..240 {
+                let baseline_result = baseline.advance_step(1.0 / 60.0, []).unwrap();
+                let candidate_result = candidate.advance_step(1.0 / 60.0, []).unwrap();
+                assert_step_bits(&baseline_result, &candidate_result);
+                assert_world_bits(baseline.world(), candidate.world());
+            }
+            assert!(
+                baseline_bodies
+                    .iter()
+                    .all(|handle| baseline.world().body_is_sleeping(*handle) == Some(true))
+            );
+            assert!(
+                candidate_bodies
+                    .iter()
+                    .all(|handle| candidate.world().body_is_sleeping(*handle) == Some(true))
+            );
+            assert_eq!(candidate.world().parallel_solver_runs, 0);
+            let old_impulses = manifold_impulses(candidate.world());
+            let baseline_result = baseline.advance_step(1.0 / 60.0, []).unwrap();
+            let candidate_result = candidate.advance_step(1.0 / 60.0, []).unwrap();
+            assert_step_bits(&baseline_result, &candidate_result);
+            assert_world_bits(baseline.world(), candidate.world());
+            assert_eq!(manifold_impulses(candidate.world()), old_impulses);
+
+            let command = PhysicsCommand::AddImpulse {
+                body: candidate_bodies[3],
+                impulse: Vec3::Y * 0.5,
+                point: None,
+            };
+            let baseline_result = baseline
+                .advance_step(
+                    1.0 / 60.0,
+                    [PhysicsCommand::AddImpulse {
+                        body: baseline_bodies[3],
+                        impulse: Vec3::Y * 0.5,
+                        point: None,
+                    }],
+                )
+                .unwrap();
+            let candidate_result = candidate.advance_step(1.0 / 60.0, [command]).unwrap();
+            assert_step_bits(&baseline_result, &candidate_result);
+            assert_world_bits(baseline.world(), candidate.world());
+            assert!(
+                candidate_bodies
+                    .iter()
+                    .all(|handle| candidate.world().body_is_sleeping(*handle) == Some(false))
+            );
+            assert_ne!(manifold_impulses(candidate.world()), old_impulses);
+        }
+    }
+
+    #[test]
+    fn parallel_awake_islands_leave_sleeping_island_untouched_and_wake_it_as_one() {
+        for threads in [2, 4, 7] {
+            let (mut baseline, baseline_sleeping, baseline_awake) =
+                sleeping_with_two_awake_islands(1, 0);
+            let (mut candidate, candidate_sleeping, candidate_awake) =
+                sleeping_with_two_awake_islands(threads, 0);
+            assert_eq!(baseline_sleeping, candidate_sleeping);
+            assert_eq!(baseline_awake, candidate_awake);
+            assert_eq!(active_island_count(candidate.world()), 3);
+            assert!(candidate.world().parallel_solver_runs > 0);
+
+            let sleeping_motion = body_motion(candidate.world(), &candidate_sleeping);
+            let sleeping_impulses =
+                manifold_impulses_for_bodies(candidate.world(), &candidate_sleeping);
+            let parallel_runs = candidate.world().parallel_solver_runs;
+            for _ in 0..8 {
+                let baseline_result = baseline.advance_step(1.0 / 60.0, []).unwrap();
+                let candidate_result = candidate.advance_step(1.0 / 60.0, []).unwrap();
+                assert_step_bits(&baseline_result, &candidate_result);
+                assert_world_bits(baseline.world(), candidate.world());
+                assert_body_motion_bits(candidate.world(), &sleeping_motion);
+                assert_eq!(
+                    manifold_impulses_for_bodies(candidate.world(), &candidate_sleeping),
+                    sleeping_impulses
+                );
+            }
+            assert!(candidate.world().parallel_solver_runs > parallel_runs);
+
+            let baseline_result = baseline
+                .advance_step(
+                    1.0 / 60.0,
+                    [PhysicsCommand::AddImpulse {
+                        body: baseline_sleeping[3],
+                        impulse: Vec3::Y * 0.5,
+                        point: None,
+                    }],
+                )
+                .unwrap();
+            let candidate_result = candidate
+                .advance_step(
+                    1.0 / 60.0,
+                    [PhysicsCommand::AddImpulse {
+                        body: candidate_sleeping[3],
+                        impulse: Vec3::Y * 0.5,
+                        point: None,
+                    }],
+                )
+                .unwrap();
+            assert_step_bits(&baseline_result, &candidate_result);
+            assert_world_bits(baseline.world(), candidate.world());
+            assert!(
+                candidate_sleeping
+                    .iter()
+                    .all(|handle| candidate.world().body_is_sleeping(*handle) == Some(false))
+            );
+            assert!(candidate.world().parallel_solver_runs > parallel_runs + 8);
+        }
+    }
+
+    fn mixed_sleeping_world(
+        threads: usize,
+        threshold: usize,
+    ) -> (PhysicsWorld, BodyHandle, BodyHandle) {
+        let mut world = PhysicsWorld::default();
+        let first = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                Pose::new(Vec3::new(-10.0, 0.0, 0.0), Quat::IDENTITY).unwrap(),
+                1.0,
+            ))
+            .unwrap();
+        let second = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                Pose::new(Vec3::new(10.0, 0.0, 0.0), Quat::IDENTITY).unwrap(),
+                1.0,
+            ))
+            .unwrap();
+        let kinematic = world
+            .insert_body(BodyDesc::new(
+                BodyKind::Kinematic,
+                Pose::new(Vec3::new(-30.0, 0.0, 0.0), Quat::IDENTITY).unwrap(),
+                ColliderDesc::new(Shape::cuboid(Vec3::splat(0.5)).unwrap()),
+            ))
+            .unwrap();
+        for x in [20.0, 20.8] {
+            world
+                .insert_body(BodyDesc::dynamic(
+                    Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                    Pose::new(Vec3::new(x, 0.0, 0.0), Quat::IDENTITY).unwrap(),
+                    1.0,
+                ))
+                .unwrap();
+        }
+        world.refresh_pairs().unwrap();
+        for (handle, position) in [(first, Vec3::ZERO), (second, Vec3::new(0.8, 0.0, 0.0))] {
+            let body = world.bodies.get_mut(&handle).unwrap();
+            body.pose.position = position;
+            body.sleeping = true;
+            body.sleep_time = SLEEP_DELAY_SECONDS;
+            body.linear_velocity = Vec3::ZERO;
+            body.angular_velocity = Vec3::ZERO;
+            body.mark_pose_changed();
+        }
+        world
+            .apply_command(
+                PhysicsCommand::KinematicTarget {
+                    body: kinematic,
+                    pose: Pose::new(Vec3::new(-0.7, 0.0, 0.0), Quat::IDENTITY).unwrap(),
+                },
+                1.0 / 60.0,
+            )
+            .unwrap();
+        configure(&mut world, threads, threshold);
+        (world, first, second)
+    }
+
+    #[test]
+    fn mixed_awake_sleeping_islands_match_and_wake_as_one_after_impulse() {
+        for threshold in [0, TEST_PARALLEL_MIN_CONSTRAINTS] {
+            for threads in [2, 4, 7] {
+                let (mut baseline, awake, sleeping) = mixed_sleeping_world(1, threshold);
+                let (mut candidate, candidate_awake, candidate_sleeping) =
+                    mixed_sleeping_world(threads, threshold);
+                assert_eq!((awake, sleeping), (candidate_awake, candidate_sleeping));
+                let baseline_events = baseline.step_fixed(1.0 / 60.0).unwrap();
+                let candidate_events = candidate.step_fixed(1.0 / 60.0).unwrap();
+                assert_events_bits(&baseline_events, &candidate_events);
+                assert_world_bits(&baseline, &candidate);
+                if threshold == 0 {
+                    assert!(candidate.parallel_solver_runs > 0);
+                }
+                assert_eq!(candidate.body_is_sleeping(candidate_awake), Some(false));
+                assert_eq!(candidate.body_is_sleeping(candidate_sleeping), Some(true));
+                let mixed_pair = PairKey::new(candidate_awake.0, candidate_sleeping.0);
+                assert!(
+                    candidate
+                        .active_pairs
+                        .get(&mixed_pair)
+                        .and_then(|pair| pair.manifold.as_ref())
+                        .is_some()
+                );
+                assert!(
+                    crate::island::build(
+                        candidate
+                            .bodies
+                            .values()
+                            .filter(|body| body.kind == BodyKind::Dynamic)
+                            .map(|body| body.handle),
+                        &candidate.active_pairs,
+                    )
+                    .iter()
+                    .any(|island| island.bodies.contains(&candidate_awake)
+                        && island.bodies.contains(&candidate_sleeping))
+                );
+
+                let mut baseline = StepDriver::new(baseline, 60, 8).unwrap();
+                let mut candidate = StepDriver::new(candidate, 60, 8).unwrap();
+                compare_steps(&mut baseline, &mut candidate, 1, None, &[]);
+                let baseline_result = baseline
+                    .advance_step(
+                        1.0 / 60.0,
+                        [PhysicsCommand::AddImpulse {
+                            body: sleeping,
+                            impulse: Vec3::Y * 0.5,
+                            point: None,
+                        }],
+                    )
+                    .unwrap();
+                let candidate_result = candidate
+                    .advance_step(
+                        1.0 / 60.0,
+                        [PhysicsCommand::AddImpulse {
+                            body: candidate_sleeping,
+                            impulse: Vec3::Y * 0.5,
+                            point: None,
+                        }],
+                    )
+                    .unwrap();
+                assert_step_bits(&baseline_result, &candidate_result);
+                assert_world_bits(baseline.world(), candidate.world());
+                assert_eq!(
+                    candidate.world().body_is_sleeping(candidate_awake),
+                    Some(false)
+                );
+                assert_eq!(
+                    candidate.world().body_is_sleeping(candidate_sleeping),
+                    Some(false)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_threshold_keeps_a_small_scene_on_the_calling_thread() {
+        let mut world = PhysicsWorld::default();
+        add_floor(&mut world, Vec3::new(8.0, 0.5, 8.0));
+        for index in 0..16 {
+            world
+                .insert_body(BodyDesc::dynamic(
+                    Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                    Pose::new(
+                        Vec3::new(index as f32 * 1.2 - 9.0, 0.45, 0.0),
+                        Quat::IDENTITY,
+                    )
+                    .unwrap(),
+                    1.0,
+                ))
+                .unwrap();
+        }
+        configure(&mut world, 4, TEST_PARALLEL_MIN_CONSTRAINTS);
+        let mut driver = StepDriver::new(world, 60, 8).unwrap();
+        for _ in 0..6 {
+            driver.advance_step(1.0 / 60.0, []).unwrap();
+        }
+        assert_eq!(driver.world().parallel_solver_runs, 0);
     }
 }

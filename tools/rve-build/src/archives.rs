@@ -1,31 +1,79 @@
 use crate::error::BuildError;
+use crate::models::{MODEL_CACHE_LIMIT_BYTES, ModelPreparationMode, prune_model_cache};
 use crate::project::ProjectBuild;
 use crate::temporary::TempDir;
 use engine_files::VirtualPath;
 use engine_pak::{
-    ArchiveSetRegistry, BuildCompression, BuildFileInput, BuildOptions, ProgrammaticArchive,
-    build_archive_set,
+    ArchiveSetRegistry, BlockCache, BuildCompression, BuildFileInput, BuildOptions,
+    DEFAULT_BLOCK_CACHE_MAX_BYTES, ProgrammaticArchive, build_archive_set,
+    build_archive_set_with_cache,
 };
 use engine_project::PREFAB_CATALOG_RELEASE_PATH;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-pub(crate) fn build_project_archives(
+/// Генерируемые файлы релиза в `base`: `/rve/project.toml`, `/rve/assets.toml`, `/rve/prefabs.toml`.
+fn reserved_paths() -> [VirtualPath; 3] {
+    [
+        VirtualPath::parse("/rve/project.toml").expect("constant path"),
+        VirtualPath::parse("/rve/assets.toml").expect("constant path"),
+        VirtualPath::parse(PREFAB_CATALOG_RELEASE_PATH).expect("constant path"),
+    ]
+}
+
+/// Проверяет назначения и реестр архивов без записи файлов: зарезервированные пути нельзя
+/// назначить ресурсу, а реестр должен собираться из назначений проекта.
+pub(crate) fn validate_project_archives(
     project: &ProjectBuild,
-    output: &Path,
 ) -> Result<ArchiveSetRegistry, BuildError> {
-    let project_settings_path = VirtualPath::parse("/rve/project.toml").expect("constant path");
-    let registry_path = VirtualPath::parse("/rve/assets.toml").expect("constant path");
-    let prefabs_path = VirtualPath::parse(PREFAB_CATALOG_RELEASE_PATH).expect("constant path");
-    if [&project_settings_path, &registry_path, &prefabs_path]
+    let reserved = reserved_paths();
+    if reserved
         .iter()
-        .any(|path| project.assignments.contains_key(*path))
+        .any(|path| project.assignments.contains_key(path))
     {
         return Err(BuildError::input(
             "Assets не может содержать зарезервированные /rve/project.toml, /rve/assets.toml или /rve/prefabs.toml",
         ));
     }
+
+    let mut registry_paths = project.assignments.clone();
+    for path in reserved {
+        registry_paths.insert(path, "base".to_owned());
+    }
+    ArchiveSetRegistry::new(project.archives.clone(), registry_paths)
+        .map_err(|error| BuildError::input(format!("ошибка реестра ресурсов: {error}")))
+}
+
+/// Каталог кеша сжатых блоков RVEPAK внутри каталога сборки проекта.
+pub(crate) fn pak_cache_dir(project_dir: &Path) -> PathBuf {
+    project_dir.join(".rve").join("pak-cache")
+}
+
+/// Открывает кеш сжатых блоков проекта. Кеш только ускоряет повторную упаковку, поэтому
+/// ошибка открытия — предупреждение на stderr, и сборка идёт без кеша.
+pub(crate) fn open_pak_cache(project_dir: &Path) -> Option<BlockCache> {
+    let directory = pak_cache_dir(project_dir);
+    match BlockCache::open(&directory, DEFAULT_BLOCK_CACHE_MAX_BYTES) {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            eprintln!(
+                "предупреждение: кеш сжатых блоков {} недоступен, архивы сжимаются заново: {error}",
+                directory.display()
+            );
+            None
+        }
+    }
+}
+
+pub(crate) fn build_project_archives(
+    project: &ProjectBuild,
+    output: &Path,
+    compression: BuildCompression,
+    cache: Option<&mut BlockCache>,
+) -> Result<ArchiveSetRegistry, BuildError> {
+    let registry = validate_project_archives(project)?;
+    let [project_settings_path, registry_path, prefabs_path] = reserved_paths();
 
     let generated = TempDir::create(&std::env::temp_dir(), "rve-build-generated")?;
     let generated_rve = generated.path().join("rve");
@@ -40,12 +88,6 @@ pub(crate) fn build_project_archives(
         .settings
         .to_toml()
         .map_err(|error| BuildError::input(format!("не удалось сериализовать проект: {error}")))?;
-    let mut registry_paths = project.assignments.clone();
-    registry_paths.insert(project_settings_path.clone(), "base".to_owned());
-    registry_paths.insert(registry_path.clone(), "base".to_owned());
-    registry_paths.insert(prefabs_path.clone(), "base".to_owned());
-    let registry = ArchiveSetRegistry::new(project.archives.clone(), registry_paths)
-        .map_err(|error| BuildError::input(format!("ошибка реестра ресурсов: {error}")))?;
     let registry_toml = registry
         .to_toml()
         .map_err(|error| BuildError::input(format!("ошибка реестра ресурсов: {error}")))?;
@@ -125,25 +167,55 @@ pub(crate) fn build_project_archives(
             }
         })
         .collect();
-    build_archive_set(
-        archives,
-        output,
-        BuildCompression::default(),
-        BuildOptions::default(),
-    )
-    .map_err(|error| BuildError::operational(format!("не удалось собрать архивы: {error}")))?;
+    let built = match cache {
+        Some(cache) => {
+            let built = build_archive_set_with_cache(
+                archives,
+                output,
+                compression,
+                BuildOptions::default(),
+                cache,
+            );
+            if built.is_ok()
+                && let Err(error) = cache.prune()
+            {
+                eprintln!(
+                    "предупреждение: не удалось ограничить размер кеша {}: {error}",
+                    cache.root().display()
+                );
+            }
+            built
+        }
+        None => build_archive_set(archives, output, compression, BuildOptions::default()),
+    };
+    built
+        .map_err(|error| BuildError::operational(format!("не удалось собрать архивы: {error}")))?;
+
+    if project.model_preparation_mode == ModelPreparationMode::Build
+        && let Err(error) = prune_model_cache(&project.project_dir, MODEL_CACHE_LIMIT_BYTES)
+    {
+        eprintln!(
+            "предупреждение: не удалось ограничить размер кеша готовых моделей {}: {error}",
+            project.project_dir.join(".rve/model-cache").display()
+        );
+    }
 
     Ok(registry)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::build_project_archives;
     use crate::player::validate_staged_archives;
-    use crate::project::prepare_project;
+    use crate::project::prepare_project_for_build as prepare_project;
     use crate::temporary::TempDir;
+    use engine_assets::{Assets, is_prebuilt_model};
     use engine_files::VirtualPath;
-    use engine_pak::{Archive, ArchiveCatalog, ArchiveLimits, ArchiveSetRegistry, CatalogLimits};
+    use engine_pak::{
+        Archive, ArchiveCatalog, ArchiveLimits, ArchiveSetRegistry, BuildCompression,
+        CatalogLimits, Codec,
+    };
+    use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
     use png::{BitDepth, ColorType, Encoder};
     use std::collections::BTreeMap;
     use std::fs;
@@ -197,7 +269,7 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         fs::write(path, fbx).unwrap();
     }
 
-    pub(super) fn create_demo_like_project(root: &Path) {
+    pub(crate) fn create_demo_like_project(root: &Path) {
         let assets = root.join("Assets");
         for path in [
             "scenes",
@@ -302,7 +374,9 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         create_demo_like_project(project_root.path());
         let project = prepare_project(project_root.path()).unwrap();
         let archives_dir = project_root.path().join("out-assets");
-        let registry = build_project_archives(&project, &archives_dir).unwrap();
+        let registry =
+            build_project_archives(&project, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
         validate_staged_archives(&archives_dir).unwrap();
 
         assert_eq!(
@@ -360,6 +434,107 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     }
 
     #[test]
+    fn distribution_archive_contains_ready_model_at_its_original_path() {
+        let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-ready-model").unwrap();
+        create_demo_like_project(project_root.path());
+        let source_assets = Assets::new(project_root.path().join("Assets"));
+        let expected = source_assets.load_model("/models/shared.fbx").unwrap();
+        let expected_dependencies = source_assets
+            .model_dependencies("/models/shared.fbx")
+            .unwrap();
+        let project = prepare_project(project_root.path()).unwrap();
+        let archives_dir = project_root.path().join("out-assets");
+        let registry =
+            build_project_archives(&project, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
+
+        let shared = Archive::open_file(archives_dir.join("shared.rvepak")).unwrap();
+        let packed = shared
+            .read_all(&VirtualPath::parse("/models/shared.fbx").unwrap())
+            .unwrap();
+        assert!(is_prebuilt_model(&packed));
+        assert_eq!(
+            registry.assets()[&VirtualPath::parse("/models/shared.fbx").unwrap()],
+            "shared"
+        );
+
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: archives_dir,
+            source_mode: SourceMode::Registry,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let runtime_assets = Assets::with_resources(resources.handle());
+        assert_eq!(
+            runtime_assets.load_model("/models/shared.fbx").unwrap(),
+            expected
+        );
+        assert_eq!(
+            runtime_assets
+                .model_dependencies("/models/shared.fbx")
+                .unwrap(),
+            expected_dependencies
+        );
+        resources.shutdown().unwrap();
+    }
+
+    /// Добавляет `[localization]` с таблицами `en` и `ru` в проект и пишет их файлы.
+    fn attach_localization(project: &Path, ru: Option<&str>) {
+        let settings = project.join("project.rveproject");
+        let mut source = fs::read_to_string(&settings).unwrap();
+        source.push_str("[localization]\ndefault_language = \"en\"\ntables = { en = \"/locales/en.toml\", ru = \"/locales/ru.toml\" }\n");
+        fs::write(&settings, source).unwrap();
+        let locales = project.join("Assets/locales");
+        fs::create_dir_all(&locales).unwrap();
+        fs::write(locales.join("en.toml"), "[menu]\nstart = \"Start\"\n").unwrap();
+        if let Some(ru) = ru {
+            fs::write(locales.join("ru.toml"), ru).unwrap();
+        }
+    }
+
+    #[test]
+    fn string_tables_are_validated_and_packed_into_base() {
+        let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-strings").unwrap();
+        create_demo_like_project(project_root.path());
+        attach_localization(project_root.path(), Some("menu.start = \"Начать\"\n"));
+        let project = prepare_project(project_root.path()).unwrap();
+        let archives_dir = project_root.path().join("out-assets");
+        let registry =
+            build_project_archives(&project, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
+        let assignments = file_assignments(&registry);
+        assert_eq!(assignments["/locales/en.toml"], "base");
+        assert_eq!(assignments["/locales/ru.toml"], "base");
+        let base = Archive::open_file(archives_dir.join("base.rvepak")).unwrap();
+        let settings = base
+            .read_all(&VirtualPath::parse("/rve/project.toml").unwrap())
+            .unwrap();
+        assert!(
+            String::from_utf8(settings)
+                .unwrap()
+                .contains("[localization]"),
+            "релиз сохраняет секцию проекта"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_string_table() {
+        for (name, ru) in [("missing", None), ("invalid", Some("menu.start = 1\n"))] {
+            let project_root =
+                TempDir::create(&std::env::temp_dir(), &format!("rve-build-strings-{name}"))
+                    .unwrap();
+            create_demo_like_project(project_root.path());
+            attach_localization(project_root.path(), ru);
+            let error = prepare_project(project_root.path()).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{name}: {error}");
+            assert!(
+                error.to_string().contains("/locales/ru.toml"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_camera_settings_during_project_preparation() {
         let project_root =
             TempDir::create(&std::env::temp_dir(), "rve-build-camera-settings").unwrap();
@@ -376,16 +551,10 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         assert!(error.to_string().contains("0 и 180"));
     }
 
-    #[test]
-    fn rejects_invalid_postprocess_during_project_preparation() {
-        let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-postprocess").unwrap();
-        create_demo_like_project(project_root.path());
-        let assets = project_root.path().join("Assets");
-        fs::write(
-            assets.join("cameras/post.postprocess"),
-            "[bloom]\nenabled = true\nintensity = -1.0\n",
-        )
-        .unwrap();
+    /// Записывает `/cameras/post.postprocess` и подключает его к камере главной сцены.
+    fn attach_post_process(project: &Path, post: &str) {
+        let assets = project.join("Assets");
+        fs::write(assets.join("cameras/post.postprocess"), post).unwrap();
         let scene = assets.join("scenes/main.rvescene");
         let source = fs::read_to_string(&scene).unwrap();
         let patched = source
@@ -404,12 +573,153 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
             "fixture scene must reference the post process file"
         );
         fs::write(&scene, patched).unwrap();
+    }
+
+    const LUT_POST: &str = "[color_grading]\nenabled = true\nlut = \"/luts/film.cube\"\n";
+
+    #[test]
+    fn packs_the_color_lut_of_a_postprocess_with_its_owner() {
+        let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-lut").unwrap();
+        create_demo_like_project(project_root.path());
+        attach_post_process(project_root.path(), LUT_POST);
+        let luts = project_root.path().join("Assets/luts");
+        fs::create_dir_all(&luts).unwrap();
+        fs::write(
+            luts.join("film.cube"),
+            "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+        )
+        .unwrap();
+        fs::write(luts.join("unused.cube"), "LUT_3D_SIZE 2\n").unwrap();
+        let project = prepare_project(project_root.path()).unwrap();
+        let archives_dir = project_root.path().join("out-assets");
+        let registry =
+            build_project_archives(&project, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
+        let assignments = file_assignments(&registry);
+        assert_eq!(
+            assignments["/luts/film.cube"],
+            assignments["/cameras/post.postprocess"]
+        );
+        assert!(!assignments.contains_key("/luts/unused.cube"));
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_color_lut_during_project_preparation() {
+        for (name, contents) in [("missing", None), ("invalid", Some("LUT_1D_SIZE 2\n"))] {
+            let project_root =
+                TempDir::create(&std::env::temp_dir(), &format!("rve-build-lut-{name}")).unwrap();
+            create_demo_like_project(project_root.path());
+            attach_post_process(project_root.path(), LUT_POST);
+            if let Some(contents) = contents {
+                let luts = project_root.path().join("Assets/luts");
+                fs::create_dir_all(&luts).unwrap();
+                fs::write(luts.join("film.cube"), contents).unwrap();
+            }
+            let error = prepare_project(project_root.path()).unwrap_err();
+            assert!(
+                error.to_string().contains("/luts/film.cube"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_postprocess_during_project_preparation() {
+        let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-postprocess").unwrap();
+        create_demo_like_project(project_root.path());
+        attach_post_process(
+            project_root.path(),
+            "[bloom]\nenabled = true\nintensity = -1.0\n",
+        );
         let error = prepare_project(project_root.path()).unwrap_err();
         assert!(
             error.to_string().contains("/cameras/post.postprocess"),
             "{error}"
         );
         assert!(error.to_string().contains("intensity"), "{error}");
+    }
+    #[test]
+    fn compression_profile_sets_the_codec_of_every_packed_file() {
+        for codec in [Codec::None, Codec::Lz4, Codec::Zstd] {
+            let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-codec").unwrap();
+            create_demo_like_project(project_root.path());
+            let project = prepare_project(project_root.path()).unwrap();
+            let archives_dir = project_root.path().join("out-assets");
+            let compression = BuildCompression {
+                codec,
+                ..BuildCompression::default()
+            };
+            build_project_archives(&project, &archives_dir, compression, None).unwrap();
+
+            for (archive, path) in [
+                ("base", "/rve/project.toml"),
+                ("base", "/icons/app.png"),
+                ("shared", "/textures/shared.png"),
+                ("scene-main", "/textures/main-only.png"),
+            ] {
+                let packed =
+                    Archive::open_file(archives_dir.join(format!("{archive}.rvepak"))).unwrap();
+                let stat = packed.stat(&VirtualPath::parse(path).unwrap()).unwrap();
+                assert_eq!(stat.codec, codec, "{archive}: {path}");
+            }
+        }
+    }
+
+    fn read_archives(directory: &Path) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, fs::read(path).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repeated_build_takes_every_block_from_the_project_cache() {
+        let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-pak-cache").unwrap();
+        create_demo_like_project(project_root.path());
+        let project = prepare_project(project_root.path()).unwrap();
+        let cache_dir = super::pak_cache_dir(&project.project_dir);
+        assert!(cache_dir.starts_with(project.project_dir.join(".rve")));
+
+        let uncached_dir = project_root.path().join("out-uncached");
+        build_project_archives(&project, &uncached_dir, BuildCompression::default(), None).unwrap();
+        let mut outputs = Vec::new();
+        for build in 0..2 {
+            let mut cache = super::open_pak_cache(&project.project_dir).unwrap();
+            let archives_dir = project_root.path().join(format!("out-{build}"));
+            build_project_archives(
+                &project,
+                &archives_dir,
+                BuildCompression::default(),
+                Some(&mut cache),
+            )
+            .unwrap();
+            validate_staged_archives(&archives_dir).unwrap();
+            outputs.push((read_archives(&archives_dir), cache.stats()));
+        }
+        let uncached = read_archives(&uncached_dir);
+        let (cold, cold_stats) = &outputs[0];
+        let (warm, warm_stats) = &outputs[1];
+        assert!(cold_stats.misses > 0);
+        assert_eq!(warm_stats.misses, 0, "{warm_stats:?}");
+        assert_eq!(warm_stats.hits, cold_stats.misses + cold_stats.hits);
+        assert_eq!(cold, &uncached);
+        assert_eq!(warm, &uncached);
+    }
+
+    #[test]
+    fn unavailable_project_cache_falls_back_to_an_uncached_build() {
+        let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-pak-cache").unwrap();
+        fs::create_dir_all(project_root.path().join(".rve")).unwrap();
+        fs::write(
+            super::pak_cache_dir(project_root.path()),
+            b"not a directory",
+        )
+        .unwrap();
+        assert!(super::open_pak_cache(project_root.path()).is_none());
     }
 }
 
@@ -466,7 +776,7 @@ mod prefab_list_tests {
     use crate::project::prepare_project;
     use crate::temporary::TempDir;
     use engine_files::VirtualPath;
-    use engine_pak::Archive;
+    use engine_pak::{Archive, BuildCompression};
     use engine_project::PrefabCatalogFile;
     use std::fs;
     use std::path::Path;
@@ -519,7 +829,9 @@ mod prefab_list_tests {
         );
         let build = prepare_project(root.path()).unwrap();
         let archives_dir = root.path().join("out-assets");
-        let registry = build_project_archives(&build, &archives_dir).unwrap();
+        let registry =
+            build_project_archives(&build, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
 
         let text = base_text(&archives_dir, "/rve/prefabs.toml");
         assert_eq!(PrefabCatalogFile::parse(&text).unwrap(), build.prefabs);
@@ -533,7 +845,7 @@ mod prefab_list_tests {
         project(root.path(), None);
         let build = prepare_project(root.path()).unwrap();
         let archives_dir = root.path().join("out-assets");
-        build_project_archives(&build, &archives_dir).unwrap();
+        build_project_archives(&build, &archives_dir, BuildCompression::default(), None).unwrap();
 
         let text = base_text(&archives_dir, "/rve/prefabs.toml");
         assert!(PrefabCatalogFile::parse(&text).unwrap().prefabs.is_empty());
@@ -550,7 +862,13 @@ mod prefab_list_tests {
         )
         .unwrap();
         let build = prepare_project(root.path()).unwrap();
-        let error = build_project_archives(&build, &root.path().join("out-assets")).unwrap_err();
+        let error = build_project_archives(
+            &build,
+            &root.path().join("out-assets"),
+            BuildCompression::default(),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.exit_code(), 2);
         assert!(error.to_string().contains("/rve/prefabs.toml"), "{error}");
     }

@@ -1,6 +1,6 @@
 [package]
 name = "rve-editor"
-version = "0.29.0"
+version = "0.43.0"
 edition.workspace = true
 license.workspace = true
 
@@ -11,11 +11,13 @@ path = "src/main.rs"
 [dependencies]
 egui.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
 engine-gui = { path = "../engine/engine-gui" }
 egui-winit.workspace = true
 egui_dock = { workspace = true, features = ["serde"] }
 winit.workspace = true
 engine-console = { path = "../engine/engine-console" }
+rve-play-ipc = { path = "../engine/rve-play-ipc" }
 engine-animation = { path = "../engine/engine-animation" }
 engine-core = { path = "../engine/engine-core" }
 engine-assets = { path = "../engine/engine-assets" }
@@ -30,6 +32,7 @@ engine-project = { path = "../engine/engine-project" }
 engine-render = { path = "../engine/engine-render" }
 engine-resources = { path = "../engine/engine-resources" }
 engine-scene = { path = "../engine/engine-scene" }
+engine-scene-render = { path = "../engine/engine-scene-render" }
 engine-script = { path = "../engine/engine-script" }
 engine-window = { path = "../engine/engine-window" }
 engine-mcp = { path = "../engine/engine-mcp" }
@@ -38,12 +41,14 @@ glam.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+blake3.workspace = true
 png.workspace = true
 flume.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
 rve-sdk = { path = "../engine/rve-sdk" }
+base64.workspace = true
 
 [build-dependencies]
 # Растеризация иконок из IconsPack на этапе сборки; в рантайм-бинарь не попадает.
