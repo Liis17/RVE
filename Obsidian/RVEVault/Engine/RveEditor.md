@@ -32,6 +32,7 @@ Parent: [[Index]]
 | `editor/src/play_process.rs` | `PlayProcess`, `PlayMachine`, `PlayEvent`, `PlayerLaunch`, `player_program`, `player_args` | Play в отдельном процессе `rve-player --editor-ipc`: поиск бинаря, аргументы, протокол stdin/stdout, машина состояний с таймаутами и завершение дерева процессов |
 | `editor/src/project.rs` | `OpenProject` | Настройки проекта и ресурсы в режиме loose; сохранение назначенных `.camerasettings` и `.postprocess`; создание, сохранение и загрузка `.rvephysmat` для Play |
 | `editor/src/new_project.rs` | `create_project` | Встроенный starter template и атомарное создание нового проекта |
+| `editor/src/project_repair.rs` | `inspect`, `RepairStep`, `ProjectRepairDialog` | Восстановление проекта при открытии: недостающие части для запуска и сборки из шаблона |
 | `editor/src/previews.rs` | `PreviewCache` | Фоновое декодирование PNG/Radiance HDR, tone mapping HDR thumbnails и LRU-кэш UI-текстур |
 | editor/src/materials.rs | MaterialLibrary | Кэш parsed .rvemat/.rveshader, file revisions, shader generations и transactional reload |
 | editor/src/ui/asset_inspector.rs, editor/src/ui/material_preview.rs | material/shader inspector и Material Preview tab | Редактирование свойств, open in system editor и preview controls для plane/cube/sphere |
@@ -337,6 +338,12 @@ Rename и Delete в Project (`ui/project_panel.rs`) при открытии ди
 
 File → New Project… принимает имя проекта и родительскую папку, выбранную через системный picker. Папка сохраняет введённое имя; отдельный `ProjectSettings.id` нормализуется. Существующая папка не перезаписывается, итоговый путь показан в диалоге. Генератор записывает встроенные UTF-8 шаблоны и модель cube из sibling staging-каталога, затем публикует папку атомарным no-replace rename. После генерации `OpenProjectAt` идёт через обычную проверку несохранённых изменений. `project.rveproject` задаёт `heavy_scripts = "Scripts"` и включённую `/scenes/main.rvescene`; шаблон содержит камеру, directional light, FBX cube, Lua Jump с Inspector-параметрами height/duration и Rust Orbit cdylib со схемой radius/height/speed. `.rve/` исключена в шаблонном `.gitignore`.
 
+
+## Восстановление проекта
+
+Открытие из UI (File → Open Project, недавние проекты, `--project`) сначала вызывает `project_repair::inspect`. Он проверяет только то, без чего игра не запускается или не собирается: каталог `Assets` (без него `OpenProject::open` падает), `bootstrap.rves` (его требует `rve-build`) и крейт heavy-скриптов, если хоть одна `.rvescene` или `.rveprefab` в Assets использует Rust-скрипты. Если `heavy_scripts` не задан, создаётся `Scripts` из шаблона New Project и ключ добавляется в `project.rveproject` через `toml_edit` с сохранением комментариев; если задан, но в каталоге нет `Cargo.toml`, крейт создаётся по этому пути, а путь к SDK учитывает глубину каталога. Существующие файлы не перезаписываются; сцены, камеры и прочие ресурсы шаблона не восстанавливаются. Неисправимое (каталог `Scripts` без `Cargo.toml`, скрипты, которых нет в шаблоне крейта) показывается предупреждением; без `project.rveproject` восстановления нет.
+
+При найденных шагах проект не открывается сразу: модальное окно перечисляет проблемы и предлагает Repair, Open without repair или Cancel. Repair выполняет по одному шагу за кадр с прогресс-баром, затем открывает проект и, пока идёт автоматическая сборка скриптов, показывает её этапом прогресса; ошибка шага или сборки остаётся в окне до Close. MCP `open_project` проект не проверяет и не восстанавливает.
 ## Build Player
 
 File → Build Player… собирает релиз через [[Engine/RveBuild]] командой `rve-build build <project> --output <папка>/<id проекта>`; File → Build Player with Server… и MCP-аргумент `with_server` у `build_player` добавляют `--with-server`. `rve-build` запускается дочерним процессом, а не библиотекой: он ищет player рядом со своим exe, загружает cdylib скриптов в свой процесс, а паника сборки не должна ронять редактор.

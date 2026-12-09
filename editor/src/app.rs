@@ -402,6 +402,84 @@ impl EditorApp {
         true
     }
 
+    /// Открывает проект из UI. Если ему не хватает частей для запуска и сборки, вместо открытия
+    /// показывает окно восстановления.
+    fn request_open_project(&mut self, dir: &Path) -> Result<(), String> {
+        match crate::project_repair::inspect(dir) {
+            Ok(plan) if !plan.steps.is_empty() => {
+                self.state.project_repair = Some(crate::project_repair::ProjectRepairDialog::new(
+                    dir.to_owned(),
+                    plan,
+                ));
+                Ok(())
+            }
+            Ok(plan) => {
+                self.open_project(dir, true)?;
+                for warning in plan.warnings {
+                    self.state.log.push(LogLevel::Warn, warning);
+                }
+                Ok(())
+            }
+            Err(_) => self.open_project(dir, true),
+        }
+    }
+
+    /// Выполняет следующий шаг восстановления проекта; `true` — нужен ещё кадр.
+    fn project_repair_tick(&mut self) -> bool {
+        use crate::project_repair::RepairPhase;
+        let Some(dialog) = &mut self.state.project_repair else {
+            return false;
+        };
+        match dialog.phase {
+            RepairPhase::Running { done } if done < dialog.plan.steps.len() => {
+                dialog.phase = match dialog.plan.steps[done].apply(&dialog.dir) {
+                    Ok(()) => RepairPhase::Running { done: done + 1 },
+                    Err(error) => RepairPhase::Failed(error),
+                };
+                true
+            }
+            RepairPhase::Running { .. } => {
+                let dir = dialog.dir.clone();
+                let warnings = dialog.plan.warnings.clone();
+                let result = self.open_project(&dir, true);
+                for warning in warnings {
+                    self.state.log.push(LogLevel::Warn, warning);
+                }
+                let phase = match result {
+                    Err(error) => Some(RepairPhase::Failed(error)),
+                    Ok(()) if self.state.scripts_job.is_some() => {
+                        Some(RepairPhase::BuildingScripts)
+                    }
+                    Ok(()) => None,
+                };
+                self.set_project_repair_phase(phase);
+                true
+            }
+            RepairPhase::BuildingScripts if self.state.scripts_job.is_none() => {
+                let phase = (self.state.build_succeeded == Some(false)).then(|| {
+                    RepairPhase::Failed(
+                        "Сборка Rust-скриптов не удалась; подробности в консоли".to_owned(),
+                    )
+                });
+                self.set_project_repair_phase(phase);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `None` закрывает окно восстановления.
+    fn set_project_repair_phase(&mut self, phase: Option<crate::project_repair::RepairPhase>) {
+        match phase {
+            Some(phase) => {
+                if let Some(dialog) = &mut self.state.project_repair {
+                    dialog.phase = phase;
+                }
+            }
+            None => self.state.project_repair = None,
+        }
+    }
+
     fn open_project(&mut self, dir: &Path, build_scripts: bool) -> Result<(), String> {
         let project = OpenProject::open(dir)?;
         self.cancel_project_jobs();
@@ -1222,13 +1300,13 @@ impl EditorApp {
             }
             Action::OpenProject => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder()
-                    && let Err(error) = self.open_project(&dir, true)
+                    && let Err(error) = self.request_open_project(&dir)
                 {
                     self.state.log.error(error);
                 }
             }
             Action::OpenProjectAt(dir) => {
-                if let Err(error) = self.open_project(&dir, true) {
+                if let Err(error) = self.request_open_project(&dir) {
                     self.state.log.error(error);
                 }
             }
@@ -2041,6 +2119,22 @@ impl EditorApp {
                 Action::RestoreAutosave(index) => self.restore_autosave(index),
                 Action::DiscardAutosave => self.discard_autosave(),
                 Action::KeepAutosave => self.state.recovery_prompt = None,
+                Action::RepairProject => {
+                    if let Some(dialog) = &mut self.state.project_repair {
+                        dialog.phase = crate::project_repair::RepairPhase::Running { done: 0 };
+                    }
+                }
+                Action::OpenProjectUnrepaired => {
+                    if let Some(dialog) = self.state.project_repair.take() {
+                        if let Err(error) = self.open_project(&dialog.dir, true) {
+                            self.state.log.error(error);
+                        }
+                        for warning in dialog.plan.warnings {
+                            self.state.log.push(LogLevel::Warn, warning);
+                        }
+                    }
+                }
+                Action::CloseProjectRepair => self.state.project_repair = None,
                 Action::SaveThen(then) => {
                     if self.save(false) {
                         match self.state.save_project_prefabs() {
@@ -3149,7 +3243,7 @@ impl WindowHandler for EditorApp {
             .log
             .info(format!("RVE Editor {}", crate::VERSION));
         if let Some(project) = self.initial_project.take()
-            && let Err(error) = self.open_project(&project, true)
+            && let Err(error) = self.request_open_project(&project)
         {
             self.state.log.error(error);
         }
@@ -3329,6 +3423,7 @@ impl WindowHandler for EditorApp {
         let previews_pending = self.state.previews.has_pending();
         let build_output = self.poll_build();
         let scripts_output = self.poll_scripts_build();
+        let repair_pending = self.project_repair_tick();
         let play_output = self.poll_play_process(now);
         let background_pending = self.background_pending();
         if let Some(deadline) = self.repaint_at
@@ -3339,6 +3434,7 @@ impl WindowHandler for EditorApp {
         } else if previews_pending
             || build_output
             || scripts_output
+            || repair_pending
             || play_output
             || background_pending
         {
@@ -3537,6 +3633,69 @@ fn numpad_command(code: KeyCode, ctrl: bool) -> Option<ViewCommand> {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
+
+    /// Проект без `bootstrap.rves`: окно восстановления, затем Repair или открытие без изменений.
+    fn project_without_bootstrap(name: &str) -> PathBuf {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rve-editor-repair-{name}-{id}"));
+        std::fs::create_dir_all(root.join("Assets/scenes")).unwrap();
+        std::fs::write(
+            root.join("project.rveproject"),
+            "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Assets/scenes/start.rvescene"),
+            "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn opening_a_broken_project_repairs_it_from_the_dialog() {
+        let root = project_without_bootstrap("repair");
+        let mut app = EditorApp::new(None, None, None, false);
+        app.request_open_project(&root).unwrap();
+        assert!(app.state.project.is_none());
+        let dialog = app.state.project_repair.as_ref().unwrap();
+        assert_eq!(dialog.phase, crate::project_repair::RepairPhase::Confirm);
+        assert_eq!(dialog.plan.steps.len(), 1);
+        assert!(!root.join("bootstrap.rves").exists());
+
+        app.state.action(Action::RepairProject);
+        app.run_actions();
+        let mut ticks = 0;
+        while app.project_repair_tick() {
+            ticks += 1;
+            assert!(ticks < 10, "восстановление не завершилось");
+        }
+
+        assert!(app.state.project_repair.is_none());
+        assert!(app.state.project.is_some());
+        assert!(root.join("bootstrap.rves").is_file());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_without_repair_keeps_the_project_files() {
+        let root = project_without_bootstrap("skip");
+        let mut app = EditorApp::new(None, None, None, false);
+        app.request_open_project(&root).unwrap();
+
+        app.state.action(Action::OpenProjectUnrepaired);
+        app.run_actions();
+
+        assert!(app.state.project_repair.is_none());
+        assert!(app.state.project.is_some());
+        assert!(!root.join("bootstrap.rves").exists());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn play_save_schema_reads_the_lua_migration_from_project_resources() {

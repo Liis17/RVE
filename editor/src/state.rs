@@ -87,6 +87,12 @@ pub enum Action {
     DiscardAutosave,
     /// Закрыть окно восстановления, оставив копии на диске.
     KeepAutosave,
+    /// Восстановить проект из окна восстановления и открыть его.
+    RepairProject,
+    /// Открыть проект из окна восстановления, ничего не меняя.
+    OpenProjectUnrepaired,
+    /// Закрыть окно восстановления проекта.
+    CloseProjectRepair,
 }
 
 /// Найденное при открытии сцены автосохранение.
@@ -249,6 +255,8 @@ pub struct EditorState {
     pub actions: Vec<Action>,
     pub unsaved_prompt: Option<UnsavedPrompt>,
     pub recovery_prompt: Option<RecoveryPrompt>,
+    /// Окно восстановления открываемого проекта.
+    pub project_repair: Option<crate::project_repair::ProjectRepairDialog>,
     /// Файл открытой сцены изменён вне редактора при несохранённых правках: текст файла,
     /// ожидающий решения пользователя.
     pub external_scene_prompt: Option<String>,
@@ -375,6 +383,7 @@ impl EditorState {
             actions: Vec::new(),
             unsaved_prompt: None,
             recovery_prompt: None,
+            project_repair: None,
             external_scene_prompt: None,
             scene_file_check_pending: false,
             asset_tree: Vec::new(),

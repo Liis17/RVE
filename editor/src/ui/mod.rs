@@ -106,6 +106,7 @@ pub fn show_with_mcp(
     show_unsaved_prompt(ui.ctx(), state);
     show_apply_prompt(ui.ctx(), state);
     show_recovery_prompt(ui.ctx(), state);
+    show_project_repair(ui.ctx(), state);
     show_external_scene_prompt(ui.ctx(), state);
     project_panel::show_dialog(ui.ctx(), state);
     crate::ui_editor::pending_dialog(ui.ctx(), state);
@@ -195,6 +196,79 @@ fn show_external_scene_prompt(ctx: &egui::Context, state: &mut EditorState) {
         });
         ui.label("Reload отбрасывает правки (их можно вернуть Undo); Keep — следующее сохранение перезапишет файл.");
     });
+}
+
+fn show_project_repair(ctx: &egui::Context, state: &mut EditorState) {
+    use crate::project_repair::RepairPhase;
+    let Some(dialog) = &state.project_repair else {
+        return;
+    };
+    let mut action = None;
+    egui::Modal::new(egui::Id::new("project_repair")).show(ctx, |ui| {
+        ui.set_max_width(440.0);
+        ui.heading("Project needs repair");
+        ui.label(format!(
+            "В проекте {} не хватает частей, без которых игра не запустится или не соберётся.",
+            dialog.dir.display()
+        ));
+        ui.add_space(6.0);
+        for step in &dialog.plan.steps {
+            ui.label(format!("• {}", step.describe()));
+        }
+        for warning in &dialog.plan.warnings {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
+        }
+        ui.add_space(8.0);
+        match &dialog.phase {
+            RepairPhase::Confirm => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Недостающие файлы будут созданы из шаблона нового проекта; существующие файлы не изменяются.",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Repair").clicked() {
+                        action = Some(Action::RepairProject);
+                    }
+                    if ui.button("Open without repair").clicked() {
+                        action = Some(Action::OpenProjectUnrepaired);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(Action::CloseProjectRepair);
+                    }
+                });
+            }
+            RepairPhase::Running { done } => {
+                let text = dialog
+                    .plan
+                    .steps
+                    .get(*done)
+                    .map_or_else(|| "Открытие проекта".to_owned(), |step| step.describe());
+                ui.add(
+                    egui::ProgressBar::new(dialog.progress())
+                        .text(text)
+                        .animate(true),
+                );
+            }
+            RepairPhase::BuildingScripts => {
+                ui.add(
+                    egui::ProgressBar::new(dialog.progress())
+                        .text("Сборка Rust-скриптов")
+                        .animate(true),
+                );
+            }
+            RepairPhase::Failed(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    action = Some(Action::CloseProjectRepair);
+                }
+            }
+        }
+    });
+    if let Some(action) = action {
+        state.action(action);
+    }
 }
 
 fn show_recovery_prompt(ctx: &egui::Context, state: &mut EditorState) {

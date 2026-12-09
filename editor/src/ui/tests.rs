@@ -806,6 +806,49 @@ fn recovery_prompt_shows_read_errors_without_restore_and_keep_emits_keep() {
 }
 
 #[test]
+fn project_repair_lists_problems_offers_repair_and_then_shows_progress() {
+    use crate::project_repair::{ProjectRepairDialog, RepairPhase, RepairPlan, RepairStep};
+    let mut harness = Harness::new();
+    harness.state.project_repair = Some(ProjectRepairDialog::new(
+        "broken".into(),
+        RepairPlan {
+            steps: vec![RepairStep::CreateBootstrap {
+                title: "Game".to_owned(),
+            }],
+            warnings: vec!["предупреждение восстановления".to_owned()],
+        },
+    ));
+
+    let mut dock = default_layout();
+    let mut frame = |harness: &mut Harness, events: Vec<Event>| {
+        let input = harness.input(events);
+        let state = &mut harness.state;
+        let mut output = harness.ctx.run_ui(input, |ui| show(ui, state, &mut dock));
+        output.textures_delta.clear();
+        output.shapes
+    };
+    // Окно получает размер на втором кадре: надписи первого кадра могут отсутствовать.
+    frame(&mut harness, Vec::new());
+    let shapes = frame(&mut harness, Vec::new());
+    assert!(find_text(&shapes, "• Создать bootstrap.rves").is_some());
+    assert!(find_text(&shapes, "предупреждение восстановления").is_some());
+    assert!(find_text(&shapes, "Open without repair").is_some());
+    let at = find_text(&shapes, "Repair").expect("Repair is shown");
+    frame(&mut harness, vec![Event::PointerMoved(at)]);
+    frame(&mut harness, vec![button(at, PointerButton::Primary, true)]);
+    frame(
+        &mut harness,
+        vec![button(at, PointerButton::Primary, false)],
+    );
+    assert_eq!(harness.state.actions, [Action::RepairProject]);
+
+    harness.state.project_repair.as_mut().unwrap().phase = RepairPhase::Running { done: 0 };
+    let shapes = frame(&mut harness, Vec::new());
+    assert!(find_text(&shapes, "Создать bootstrap.rves").is_some());
+    assert!(find_text(&shapes, "Repair").is_none());
+}
+
+#[test]
 fn status_bar_summarises_the_scene_and_play_frame_rate() {
     let mut harness = Harness::new();
     assert_eq!(scene_status(&harness.state, 0.02), "untitled  |  2 objects");
