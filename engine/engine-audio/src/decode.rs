@@ -22,6 +22,8 @@ pub struct Clip {
     pub sample_rate: u32,
     pub channels: u16,
     pub samples: Vec<f32>,
+    /// Пиковая громкость каждого 10-миллисекундного участка, в шаге 0,5 дБ.
+    pub envelope: Vec<u8>,
 }
 
 impl Clip {
@@ -32,7 +34,7 @@ impl Clip {
 
     /// Размер сэмплов в памяти; используется для бюджета кеша.
     pub fn bytes(&self) -> usize {
-        self.samples.len() * std::mem::size_of::<f32>()
+        self.samples.len() * std::mem::size_of::<f32>() + self.envelope.len()
     }
 }
 
@@ -66,6 +68,9 @@ impl std::error::Error for DecodeError {}
 /// Декодирует клип по расширению файла (`wav` или `ogg`, без учёта регистра).
 /// `cancel` проверяется между пакетами Ogg; WAV разбирается за один проход.
 pub fn decode(extension: &str, bytes: &[u8], cancel: &AtomicBool) -> Result<Clip, DecodeError> {
+    if crate::prepared::is_prepared_audio(bytes) {
+        return crate::prepared::decode(bytes);
+    }
     match extension.to_ascii_lowercase().as_str() {
         "wav" => decode_wav(bytes),
         "ogg" => decode_ogg(bytes, cancel),
@@ -91,6 +96,16 @@ pub(crate) struct WavFormat {
 
 /// Разбирает RIFF/WAVE: PCM 8/16/24/32 бит и float32, включая WAVE_FORMAT_EXTENSIBLE.
 pub fn decode_wav(bytes: &[u8]) -> Result<Clip, DecodeError> {
+    let wav = parse_wav(bytes)?;
+    read_data(wav.data, wav.format)
+}
+
+pub(crate) struct WavFile<'a> {
+    pub(crate) format: WavFormat,
+    pub(crate) data: &'a [u8],
+}
+
+pub(crate) fn parse_wav(bytes: &[u8]) -> Result<WavFile<'_>, DecodeError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(corrupt("нет заголовка RIFF/WAVE"));
     }
@@ -113,7 +128,10 @@ pub fn decode_wav(bytes: &[u8]) -> Result<Clip, DecodeError> {
                     "data заявлено {size} байт, в файле {available}"
                 )));
             }
-            return read_data(&bytes[body..body + size], format);
+            return Ok(WavFile {
+                format,
+                data: &bytes[body..body + size],
+            });
         }
         position = body
             .checked_add(size)
@@ -172,13 +190,26 @@ fn read_data(data: &[u8], format: WavFormat) -> Result<Clip, DecodeError> {
         });
     }
     let mut out = Vec::with_capacity(samples);
-    for chunk in data.chunks_exact(format.bytes_per_sample) {
-        out.push(convert(chunk, format.samples)?);
+    let channels = usize::from(format.channels);
+    let mut envelope = EnvelopeBuilder::new(
+        format.sample_rate,
+        format.channels,
+        (samples / channels) as u64,
+    )?;
+    for frame in data.chunks_exact(frame_bytes) {
+        let mut frame_samples = [0.0; 2];
+        for (channel, chunk) in frame.chunks_exact(format.bytes_per_sample).enumerate() {
+            let sample = convert(chunk, format.samples)?;
+            out.push(sample);
+            frame_samples[channel] = sample;
+        }
+        envelope.add_frame(&frame_samples[..channels])?;
     }
     Ok(Clip {
         sample_rate: format.sample_rate,
         channels: format.channels,
         samples: out,
+        envelope: envelope.finish()?,
     })
 }
 
@@ -248,11 +279,190 @@ pub fn decode_ogg(bytes: &[u8], cancel: &AtomicBool) -> Result<Clip, DecodeError
     }
     // Буфер рос по пакетам и мог получить запас ёмкости; клип в кеше держит его весь век.
     out.shrink_to_fit();
+    let envelope = volume_envelope(&out, sample_rate, channels)?;
     Ok(Clip {
         sample_rate,
         channels,
         samples: out,
+        envelope,
     })
+}
+
+pub(crate) struct EnvelopeBuilder {
+    sample_rate: u32,
+    channels: usize,
+    expected_frames: Option<u64>,
+    next_frame: u64,
+    current_bucket: u64,
+    current_peak: f32,
+    expected_buckets: Option<usize>,
+    envelope: Vec<u8>,
+}
+
+impl EnvelopeBuilder {
+    pub(crate) fn new(
+        sample_rate: u32,
+        channels: u16,
+        frame_count: u64,
+    ) -> Result<Self, DecodeError> {
+        Self::with_expected_frames(sample_rate, channels, Some(frame_count))
+    }
+
+    pub(crate) fn streaming(sample_rate: u32, channels: u16) -> Result<Self, DecodeError> {
+        Self::with_expected_frames(sample_rate, channels, None)
+    }
+
+    fn with_expected_frames(
+        sample_rate: u32,
+        channels: u16,
+        expected_frames: Option<u64>,
+    ) -> Result<Self, DecodeError> {
+        if sample_rate == 0 || !(1..=2).contains(&channels) {
+            return Err(corrupt("неверный формат огибающей"));
+        }
+        let expected_buckets = expected_frames
+            .map(|frames| envelope_bucket_count(frames, sample_rate))
+            .transpose()?;
+        if let Some(frames) = expected_frames {
+            let sample_count = frames
+                .checked_mul(u64::from(channels))
+                .ok_or_else(|| corrupt("число сэмплов переполняется"))?;
+            if sample_count > MAX_CLIP_SAMPLES as u64 {
+                return Err(DecodeError::TooLarge {
+                    samples: sample_count,
+                });
+            }
+        }
+        Ok(Self {
+            sample_rate,
+            channels: usize::from(channels),
+            expected_frames,
+            next_frame: 0,
+            current_bucket: 0,
+            current_peak: 0.0,
+            expected_buckets,
+            envelope: Vec::with_capacity(expected_buckets.unwrap_or(0)),
+        })
+    }
+
+    pub(crate) fn add_frame(&mut self, samples: &[f32]) -> Result<(), DecodeError> {
+        if samples.len() != self.channels
+            || self
+                .expected_frames
+                .is_some_and(|frames| self.next_frame >= frames)
+        {
+            return Err(corrupt("кадр огибающей не совпадает с форматом"));
+        }
+        let sample_count = self
+            .next_frame
+            .checked_add(1)
+            .and_then(|frames| frames.checked_mul(self.channels as u64))
+            .ok_or_else(|| corrupt("число сэмплов переполняется"))?;
+        if sample_count > MAX_CLIP_SAMPLES as u64 {
+            return Err(DecodeError::TooLarge {
+                samples: sample_count,
+            });
+        }
+        let bucket = self
+            .next_frame
+            .checked_mul(100)
+            .ok_or_else(|| corrupt("число участков огибающей переполняется"))?
+            / u64::from(self.sample_rate);
+        while self.current_bucket < bucket {
+            if self.envelope.len() >= MAX_CLIP_SAMPLES {
+                return Err(DecodeError::TooLarge {
+                    samples: self.envelope.len() as u64 + 1,
+                });
+            }
+            self.envelope.push(quantize_peak(self.current_peak));
+            self.current_bucket += 1;
+            self.current_peak = 0.0;
+        }
+        for sample in samples {
+            if !sample.is_finite() {
+                return Err(corrupt("нечисловой сэмпл при построении огибающей"));
+            }
+            self.current_peak = self.current_peak.max(sample.abs());
+        }
+        self.next_frame += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, DecodeError> {
+        if self
+            .expected_frames
+            .is_some_and(|frames| self.next_frame != frames)
+        {
+            return Err(corrupt("огибающая не покрывает весь клип"));
+        }
+        if self.next_frame > 0 {
+            if self.envelope.len() >= MAX_CLIP_SAMPLES {
+                return Err(DecodeError::TooLarge {
+                    samples: self.envelope.len() as u64 + 1,
+                });
+            }
+            self.envelope.push(quantize_peak(self.current_peak));
+        }
+        if self
+            .expected_buckets
+            .is_some_and(|buckets| self.envelope.len() != buckets)
+        {
+            return Err(corrupt("неверное число участков огибающей"));
+        }
+        Ok(self.envelope)
+    }
+}
+
+pub(crate) fn envelope_bucket_count(
+    frame_count: u64,
+    sample_rate: u32,
+) -> Result<usize, DecodeError> {
+    if sample_rate == 0 {
+        return Err(corrupt("частота дискретизации 0"));
+    }
+    let bucket_count = if frame_count == 0 {
+        0
+    } else {
+        (frame_count - 1)
+            .checked_mul(100)
+            .ok_or_else(|| corrupt("число участков огибающей переполняется"))?
+            / u64::from(sample_rate)
+            + 1
+    };
+    if bucket_count > MAX_CLIP_SAMPLES as u64 {
+        return Err(DecodeError::TooLarge {
+            samples: bucket_count,
+        });
+    }
+    usize::try_from(bucket_count).map_err(|_| corrupt("огибающая слишком велика"))
+}
+
+fn quantize_peak(peak: f32) -> u8 {
+    if peak == 0.0 {
+        return 0;
+    }
+    let decibels = (20.0 * peak.log10()).clamp(-127.5, 0.0);
+    ((decibels + 127.5) * 2.0).round() as u8
+}
+
+pub(crate) fn volume_envelope(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Vec<u8>, DecodeError> {
+    let channels_usize = usize::from(channels);
+    if channels_usize == 0 || !samples.len().is_multiple_of(channels_usize) {
+        return Err(corrupt("сэмплы не делятся на целое число кадров"));
+    }
+    let mut envelope = EnvelopeBuilder::new(
+        sample_rate,
+        channels,
+        (samples.len() / channels_usize) as u64,
+    )?;
+    for frame in samples.chunks_exact(channels_usize) {
+        envelope.add_frame(frame)?;
+    }
+    envelope.finish()
 }
 
 fn u32_le(bytes: &[u8], at: usize) -> u32 {

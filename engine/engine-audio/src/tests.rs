@@ -1,8 +1,16 @@
 use super::*;
+use crate::stream::StreamReader;
 use engine_scene::AudioGroup;
+use rtrb::RingBuffer;
+#[cfg(feature = "device")]
 use std::cell::RefCell;
+#[cfg(feature = "device")]
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::thread;
+use std::time::Duration;
+#[cfg(feature = "device")]
+use std::time::Instant;
 
 fn voice(id: u64) -> VoiceId {
     VoiceId::from_raw(id).expect("тестовый id ненулевой")
@@ -665,6 +673,7 @@ fn stop_on_a_full_queue_keeps_the_voice_and_its_lane() {
 }
 
 #[test]
+#[cfg(feature = "device")]
 fn barrier_returns_after_earlier_commands_have_reported_their_failures() {
     let (engine, handle) = AudioEngine::new(AudioConfig::default());
     let worker = thread::spawn(move || engine.run());
@@ -847,6 +856,7 @@ fn fade_out_and_group_effects_reach_the_mixer() {
 }
 
 /// Сколько `VoiceEnded` пришло на голос.
+#[cfg(feature = "device")]
 fn voice_ended_count(events: &[AudioEvent], voice_id: VoiceId) -> usize {
     events
         .iter()
@@ -854,6 +864,7 @@ fn voice_ended_count(events: &[AudioEvent], voice_id: VoiceId) -> usize {
         .count()
 }
 
+#[cfg(feature = "device")]
 fn failed_events(events: &[AudioEvent]) -> Vec<String> {
     events
         .iter()
@@ -865,6 +876,7 @@ fn failed_events(events: &[AudioEvent]) -> Vec<String> {
 }
 
 /// Открытое подставным `open` устройство: концы колец, которыми владеет тест, и сигналы callback-а.
+#[cfg(feature = "device")]
 struct FakeDevice {
     commands: Consumer<MixerCommand>,
     ended: Producer<VoiceId>,
@@ -873,6 +885,7 @@ struct FakeDevice {
 
 /// Поток `rve-audio` с подставным устройством. `script` задаёт исходы открытий по порядку;
 /// без записи в нём открытие удаётся. Время — смещения от `base`, сна нет.
+#[cfg(feature = "device")]
 struct Rig {
     h: Harness,
     device: Device<()>,
@@ -881,6 +894,7 @@ struct Rig {
     base: Instant,
 }
 
+#[cfg(feature = "device")]
 impl Rig {
     fn new(output: bool) -> Self {
         let mut h = Harness::new();
@@ -970,6 +984,7 @@ impl Rig {
     }
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_failed_start_reports_once_and_retries_a_quarter_second_later() {
     let mut r = Rig::new(true);
@@ -997,6 +1012,7 @@ fn a_failed_start_reports_once_and_retries_a_quarter_second_later() {
     );
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_loss_reports_once_and_reopens_at_once_when_the_stream_had_run() {
     let mut r = Rig::new(true);
@@ -1021,6 +1037,7 @@ fn a_loss_reports_once_and_reopens_at_once_when_the_stream_had_run() {
     );
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_stream_that_dies_before_its_first_callback_waits_longer_each_time() {
     let mut r = Rig::new(true);
@@ -1041,6 +1058,7 @@ fn a_stream_that_dies_before_its_first_callback_waits_longer_each_time() {
     assert_eq!(r.opened(), 3);
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn without_output_the_device_never_tries_to_open() {
     let mut r = Rig::new(false);
@@ -1052,6 +1070,7 @@ fn without_output_the_device_never_tries_to_open() {
     assert!(r.h.handle.poll_events().is_empty());
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_loss_is_handled_before_the_commands_of_the_same_wakeup() {
     let mut r = Rig::new(true);
@@ -1086,6 +1105,7 @@ fn a_loss_is_handled_before_the_commands_of_the_same_wakeup() {
     );
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_voice_in_the_mixer_ends_once_when_the_device_is_lost() {
     let mut r = Rig::new(true);
@@ -1108,6 +1128,7 @@ fn a_voice_in_the_mixer_ends_once_when_the_device_is_lost() {
     assert_eq!(r.opened(), 2, "открыто заново");
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_voice_the_old_ring_still_holds_ends_once() {
     let mut r = Rig::new(true);
@@ -1126,6 +1147,7 @@ fn a_voice_the_old_ring_still_holds_ends_once() {
     assert_eq!(voice_ended_count(&events, voice(1)), 1, "{events:?}");
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_voice_pushed_into_a_full_ring_ends_when_the_device_is_lost() {
     let mut r = Rig::new(true);
@@ -1160,6 +1182,7 @@ fn a_voice_pushed_into_a_full_ring_ends_when_the_device_is_lost() {
     assert_eq!(voice_ended_count(&events, voice(100)), 1, "{events:?}");
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_voice_that_has_no_device_ends_at_once_and_plays_after_the_reopen() {
     let mut r = Rig::new(true);
@@ -1194,6 +1217,7 @@ fn a_voice_that_has_no_device_ends_at_once_and_plays_after_the_reopen() {
     );
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_loaded_voice_waiting_for_its_clip_keeps_its_lane_and_plays_on_the_new_device() {
     let mut r = Rig::new(true);
@@ -1220,6 +1244,7 @@ fn a_loaded_voice_waiting_for_its_clip_keeps_its_lane_and_plays_on_the_new_devic
     );
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_stream_waiting_for_its_ring_survives_the_loss_and_starts_on_the_new_device() {
     let mut r = Rig::new(true);
@@ -1247,6 +1272,7 @@ fn a_stream_waiting_for_its_ring_survives_the_loss_and_starts_on_the_new_device(
     );
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn mixer_settings_are_restored_first_on_the_new_device() {
     let mut r = Rig::new(true);
@@ -1283,6 +1309,7 @@ fn mixer_settings_are_restored_first_on_the_new_device() {
     );
 }
 
+#[cfg(feature = "device")]
 #[test]
 fn a_loss_with_eviction_ends_both_voices_once_and_late_reports_are_ignored() {
     let mut h = Harness::new();

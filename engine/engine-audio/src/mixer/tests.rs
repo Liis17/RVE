@@ -8,6 +8,7 @@ fn clip(rate: u32, channels: u16, samples: Vec<f32>) -> Arc<Clip> {
         sample_rate: rate,
         channels,
         samples,
+        envelope: Vec::new(),
     })
 }
 

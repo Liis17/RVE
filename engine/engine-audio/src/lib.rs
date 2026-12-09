@@ -15,7 +15,9 @@ pub mod bridge;
 pub mod decode;
 mod effects;
 pub mod mixer;
+#[cfg(feature = "device")]
 pub mod output;
+pub mod prepared;
 pub mod stream;
 
 pub use bridge::AudioBridge;
@@ -25,25 +27,40 @@ pub use mixer::{Distances, PlayRequest, Rolloff};
 use decode::{MAX_CLIP_FILE_BYTES, decode};
 use engine_resources::{ResourceHandle, ResourceRequest};
 use engine_scene::{AudioGroup, AudioGroupEffects, VoiceId};
-use flume::{Receiver, Selector, Sender, TrySendError};
-use mixer::{MixerCommand, RETIRED_CAPACITY, Spatial, VOICE_SLOTS};
+#[cfg(feature = "device")]
+use flume::Selector;
+use flume::{Receiver, Sender, TrySendError};
+#[cfg(feature = "device")]
+use mixer::RETIRED_CAPACITY;
+use mixer::{MixerCommand, Spatial, VOICE_SLOTS};
+#[cfg(feature = "device")]
 use output::{Channels, Reconnect, Signals};
-use rtrb::{Consumer, Producer, PushError, RingBuffer};
+#[cfg(feature = "device")]
+use rtrb::{Consumer, RingBuffer};
+use rtrb::{Producer, PushError};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(feature = "device")]
 use std::thread;
+#[cfg(feature = "device")]
 use std::time::{Duration, Instant};
-use stream::{ByteSource, OpenSource, StreamEvent, StreamJob, StreamReader, stream_loop};
+#[cfg(feature = "device")]
+use stream::StreamReader;
+#[cfg(feature = "device")]
+use stream::stream_loop;
+use stream::{ByteSource, OpenSource, StreamEvent, StreamJob};
 
 /// Бюджет декодированных клипов в кеше (512 МБ).
 const CACHE_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 /// Ожидание команд, пока есть незавершённые чтения или микшер (опрос кольца завершённых голосов).
+#[cfg(feature = "device")]
 const READ_POLL: Duration = Duration::from_millis(10);
 /// Ожидание команд без чтений.
+#[cfg(feature = "device")]
 const IDLE_POLL: Duration = Duration::from_millis(500);
 const COMMAND_CAPACITY: usize = 1024;
 /// Кольцо команд микшера (поток `rve-audio` → callback).
@@ -419,6 +436,7 @@ impl AudioEngine {
     /// Блокирует поток до [`AudioHandle::shutdown`] или до освобождения всех хендлов.
     /// Ошибка открытия и потеря устройства не прерывают работу: звук выключается с предупреждением
     /// и открывается заново по расписанию [`Reconnect`].
+    #[cfg(feature = "device")]
     pub fn run(self) {
         let AudioEngine {
             config,
@@ -538,8 +556,17 @@ impl AudioEngine {
             let _ = streamer.join();
         }
     }
+
+    /// Сигнализирует, что движок собран без вывода на аудиоустройство.
+    #[cfg(not(feature = "device"))]
+    pub fn run(self) {
+        let _ = self.events_tx.send(AudioEvent::Failed(
+            "движок собран без feature device".to_owned(),
+        ));
+    }
 }
 
+#[cfg(feature = "device")]
 enum Incoming {
     Command(Result<Command, flume::RecvError>),
     Decoded(Result<Decoded, flume::RecvError>),
@@ -914,6 +941,7 @@ impl Core {
 
     /// Устройство потеряно: микшер и его очередь больше не действуют. Голоса, которые микшер
     /// не вернул, завершаются здесь. Ожидающие загрузки и стрима голоса сохраняются.
+    #[cfg(feature = "device")]
     fn device_lost(&mut self) {
         self.mixer = None;
         self.outbox.clear();
@@ -960,10 +988,12 @@ impl Core {
 }
 
 /// Открытие выходного устройства: получает концы колец и сигналы callback-а, возвращает владельца потока.
+#[cfg(feature = "device")]
 type OpenOutput<O> = Box<dyn FnMut(Channels, Signals) -> Result<O, String>>;
 
 /// Выходное устройство: открытие, потеря и повторные попытки. Открытие передаётся замыканием,
 /// поэтому тесты подменяют устройство, а время приходит аргументом.
+#[cfg(feature = "device")]
 struct Device<O> {
     /// `None`, если вывод отключён (`output: false`): попыток нет.
     open: Option<OpenOutput<O>>,
@@ -975,6 +1005,7 @@ struct Device<O> {
     events: Sender<AudioEvent>,
 }
 
+#[cfg(feature = "device")]
 struct Active<O> {
     output: O,
     signals: Signals,
@@ -982,6 +1013,7 @@ struct Active<O> {
     retired: Consumer<StreamReader>,
 }
 
+#[cfg(feature = "device")]
 impl<O> Device<O> {
     fn new(open: Option<OpenOutput<O>>, events: Sender<AudioEvent>, now: Instant) -> Self {
         let mut reconnect = Reconnect::default();
@@ -1096,6 +1128,7 @@ impl<O> Device<O> {
     }
 }
 
+#[cfg(feature = "device")]
 fn drain_rings(
     ended: &mut Consumer<VoiceId>,
     retired: &mut Consumer<StreamReader>,
