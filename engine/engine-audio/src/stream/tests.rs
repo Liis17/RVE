@@ -183,6 +183,68 @@ fn ogg_page_index_reads_the_header_and_lacing_table_in_one_range() {
     assert_eq!(reads.lock().unwrap().len(), ogg_page_ends(bytes).len());
 }
 
+#[test]
+fn stream_loop_seeks_an_open_ogg_without_reopening_the_source() {
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let open_count = Arc::clone(&opens);
+    let open: OpenSource = Box::new(move |_path: &str| {
+        open_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(memory(PAGED_OGG_FIXTURE.to_vec()))
+    });
+    let (jobs_tx, jobs_rx) = flume::unbounded();
+    let (events_tx, events_rx) = flume::unbounded();
+    let voice = VoiceId::from_raw(1).unwrap();
+    jobs_tx
+        .send(StreamJob::Open {
+            playback_id: PlaybackId(1),
+            voice,
+            path: "music/tone.ogg".into(),
+            looping: true,
+            start_frame: 0,
+        })
+        .unwrap();
+    jobs_tx
+        .send(StreamJob::Seek {
+            previous_playback_id: PlaybackId(1),
+            playback_id: PlaybackId(2),
+            voice,
+            path: "music/tone.ogg".into(),
+            start_frame: 20_000,
+        })
+        .unwrap();
+    drop(jobs_tx);
+
+    stream_loop(jobs_rx, events_tx, open, &AtomicBool::new(false));
+
+    assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let reference = decode_ogg_per_vorbis_spec(PAGED_OGG_FIXTURE);
+    let mut events = events_rx.try_iter();
+    let mut first = match events.next().unwrap() {
+        StreamEvent::Ready {
+            playback_id: PlaybackId(1),
+            reader,
+            ..
+        } => reader,
+        _ => panic!("ожидался Ready первой попытки"),
+    };
+    assert!(
+        matches!(first.pull(), Pull::Frame(frame) if frame == [reference.samples[0], reference.samples[1]])
+    );
+
+    let mut sought = match events.next().unwrap() {
+        StreamEvent::Ready {
+            playback_id: PlaybackId(2),
+            reader,
+            ..
+        } => reader,
+        _ => panic!("ожидался Ready после Seek"),
+    };
+    let sample = 20_000 * usize::from(reference.channels);
+    let expected = [reference.samples[sample], reference.samples[sample + 1]];
+    assert!(matches!(sought.pull(), Pull::Frame(frame) if frame == expected));
+    assert!(events.next().is_none());
+}
+
 fn ogg_with_continued_packet_and_following_packet() -> Vec<u8> {
     let mut reader = ogg::PacketReader::new(std::io::Cursor::new(CONTINUED_OGG_FIXTURE));
     let packets: Vec<_> = std::iter::from_fn(|| reader.read_packet().unwrap()).collect();
