@@ -11,7 +11,7 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use engine_physics::object_world_transform;
 use glam::{Mat4, Vec3};
 
-const AXIS_COLORS: [Color32; 3] = [
+pub(super) const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(230, 70, 70),
     Color32::from_rgb(90, 200, 90),
     Color32::from_rgb(80, 130, 240),

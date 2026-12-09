@@ -653,6 +653,58 @@ fn showing_the_inspector_keeps_hdr_light_colors_and_material_overrides_unchanged
     assert_eq!(harness.scene().document().to_toml().unwrap(), before);
 }
 
+/// Слайдеры показывают значения с округлением, но сам показ не должен округлять и записывать
+/// значения: угол конуса в радианах, размер солнца и fade in с «некруглыми» значениями.
+#[test]
+fn showing_slider_fields_keeps_unrounded_values_unchanged() {
+    let mut harness = Harness::new();
+    let scene = harness.scene_mut();
+    let emitter = scene.create_object(&NewObject::Empty, None).unwrap();
+    scene
+        .edit_object(&emitter, None, |object| {
+            object.particle_emitter = Some(engine_scene::ParticleEmitterComponent {
+                shape: engine_scene::ParticleShapeComponent::Cone {
+                    angle: 0.3,
+                    radius: 0.1,
+                },
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    // set_component объявляет клип в [[assets]] сцены.
+    scene
+        .set_component(
+            &emitter,
+            crate::scene_edit::Component::AudioSource(engine_scene::AudioSourceComponent {
+                fade_in: 0.123_456,
+                spatial_blend: 0.333_333,
+                ..engine_scene::AudioSourceComponent::with_clip(
+                    VirtualPath::parse("/audio/hum.wav").unwrap(),
+                )
+            }),
+        )
+        .unwrap();
+    let sky = scene.create_object(&NewObject::Environment, None).unwrap();
+    scene
+        .edit_object(&sky, None, |object| {
+            let environment = object.environment.as_mut().unwrap();
+            environment.procedural.as_mut().unwrap().sun_size_deg = 1.234_567;
+            Ok(())
+        })
+        .unwrap();
+    let before = harness.scene().document().to_toml().unwrap();
+    let revision = harness.scene().revision();
+    for selected in [emitter.as_str(), sky.as_str()] {
+        harness.scene_mut().select(Some(selected));
+        for _ in 0..2 {
+            harness.panel(Vec::new(), inspector::show);
+        }
+    }
+    assert_eq!(harness.scene().revision(), revision);
+    assert_eq!(harness.scene().document().to_toml().unwrap(), before);
+}
+
 #[test]
 fn start_screen_opens_an_existing_recent_project_and_skips_missing_ones() {
     let mut harness = Harness::new();
@@ -1496,7 +1548,7 @@ fn schema_field_shows_the_default_and_writes_the_key_only_after_an_edit() {
     inspector_frame(&mut harness, Vec::new());
     let texts = inspector_frame(&mut harness, Vec::new());
     position_of(&texts, "Speed");
-    let value = position_of(&texts, "30.00");
+    let value = position_of(&texts, "30");
     assert!(script_params(&harness).is_empty());
     assert!(texts.iter().all(|(text, _)| text != "Add"));
 
@@ -1527,6 +1579,43 @@ fn schema_field_shows_the_default_and_writes_the_key_only_after_an_edit() {
 }
 
 #[test]
+fn bounded_schema_field_is_a_slider_and_one_drag_is_one_undo_step() {
+    let mut harness = harness_with_script(Some(speed_schema()));
+    inspector_frame(&mut harness, Vec::new());
+    let texts = inspector_frame(&mut harness, Vec::new());
+    let label = position_of(&texts, "Speed");
+    let value = position_of(&texts, "30");
+    // Полоса слайдера лежит между меткой и полем значения: нажатие на ней сразу ставит значение
+    // по позиции, затем перетаскивание к правому краю полосы.
+    let track = Pos2::new(label.x + (value.x - label.x) * 0.5, value.y + 4.0);
+    let right = Pos2::new(value.x - 20.0, track.y);
+    inspector_frame(&mut harness, vec![Event::PointerMoved(track)]);
+    inspector_frame(
+        &mut harness,
+        vec![button(track, PointerButton::Primary, true)],
+    );
+    let pressed = match script_params(&harness).get("speed") {
+        Some(engine_scene::ParamValue::Float(speed)) => *speed,
+        other => panic!("{other:?}"),
+    };
+    assert!(pressed > 30.0, "{pressed}");
+    inspector_frame(&mut harness, vec![Event::PointerMoved(right)]);
+    inspector_frame(
+        &mut harness,
+        vec![button(right, PointerButton::Primary, false)],
+    );
+    let Some(engine_scene::ParamValue::Float(speed)) =
+        script_params(&harness).get("speed").cloned()
+    else {
+        panic!("speed was not written");
+    };
+    assert!(speed > pressed && speed <= 360.0, "{pressed} -> {speed}");
+
+    assert!(harness.scene_mut().undo());
+    assert!(script_params(&harness).is_empty());
+}
+
+#[test]
 fn reset_removes_the_key_and_returns_the_default() {
     let mut harness = harness_with_script(Some(speed_schema()));
     harness
@@ -1540,7 +1629,7 @@ fn reset_removes_the_key_and_returns_the_default() {
         .unwrap();
     inspector_frame(&mut harness, Vec::new());
     let texts = inspector_frame(&mut harness, Vec::new());
-    position_of(&texts, "90.00");
+    position_of(&texts, "90");
     inspector_click(&mut harness, position_of(&texts, "↺"));
     assert!(script_params(&harness).is_empty());
     assert!(harness.scene_mut().undo());
@@ -1569,7 +1658,7 @@ fn reset_uses_schema_default_when_prefab_base_has_the_parameter() {
 
     inspector_frame(&mut harness, Vec::new());
     let texts = inspector_frame(&mut harness, Vec::new());
-    position_of(&texts, "90.00");
+    position_of(&texts, "90");
     inspector_click(&mut harness, position_of(&texts, "↺"));
 
     let params = &harness.scene().object("params").unwrap().lite_scripts[0].params;
@@ -1647,7 +1736,7 @@ fn rust_script_parameters_use_the_library_schema() {
     inspector_frame(&mut harness, Vec::new());
     let texts = inspector_frame(&mut harness, Vec::new());
     position_of(&texts, "Bob speed");
-    position_of(&texts, "1.40");
+    position_of(&texts, "1.4");
 }
 
 fn hierarchy_frame(harness: &mut Harness, events: Vec<Event>) -> Vec<(String, Pos2)> {
