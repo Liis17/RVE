@@ -9,10 +9,12 @@
 //! callback не освобождает память. Поток стриминга держит свой конец, пока читатель жив.
 
 use crate::decode::{DecodeError, MAX_CLIP_SAMPLES, WavFormat, convert, parse_fmt};
-use crate::prepared::{self, Codec, PreparedAudioHeader, VorbisDecoder, VorbisPacketSource};
+use crate::prepared::{
+    self, Codec, PreparedAudioHeader, VorbisDecoder, VorbisPacketSource, VorbisPcmRange,
+    VorbisTimeline, read_ogg_packet, read_same_stream_packet,
+};
 use engine_scene::VoiceId;
 use flume::{Receiver, RecvTimeoutError, Sender};
-use lewton::audio;
 use ogg::PacketReader;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::fmt;
@@ -142,6 +144,13 @@ pub(crate) enum StreamJob {
         voice: VoiceId,
         path: String,
         looping: bool,
+        start_frame: u64,
+    },
+    Seek {
+        previous_playback_id: PlaybackId,
+        playback_id: PlaybackId,
+        voice: VoiceId,
+        path: String,
         start_frame: u64,
     },
 }
@@ -464,6 +473,8 @@ struct OggStream {
     sample_rate: u32,
     channels: u16,
     frames: u64,
+    start_offset: u64,
+    end_frame: u64,
     index: Vec<OggPacketIndex>,
     vorbis: VorbisDecoder,
     pending_skip: usize,
@@ -492,9 +503,8 @@ impl OggStream {
         let mut packet_number = 3usize;
         let mut index = Vec::new();
         let mut frames = 0u64;
-        let mut pre_skip = None;
-        let mut final_granule = None;
-        let mut last_packet_frames = 0u64;
+        let mut timeline = VorbisTimeline::new();
+        let mut vorbis = VorbisDecoder::new(ident, setup);
         let mut saw_end = false;
         while let Some(packet) = read_ogg_packet(&mut reader)? {
             if packet.stream_serial() != serial || packet.first_in_stream() {
@@ -508,17 +518,11 @@ impl OggStream {
             let location = *locations
                 .get(packet_number)
                 .ok_or_else(|| corrupt("индекс страниц Ogg не совпадает с пакетами"))?;
-            let count = audio::get_decoded_sample_count(&ident, &setup, &packet.data)
-                .map_err(|error| corrupt(&format!("пакет Vorbis: {error}")))?;
-            let packet_frames = if pre_skip.is_none() {
-                pre_skip = Some(count as u64);
-                0
-            } else {
-                count as u64
-            };
+            let (_, decoded) = vorbis.decode_packet(&packet.data, channels)?;
+            let packet_frames = decoded.first().map_or(0, Vec::len);
+            timeline.add_packet(&packet, packet_frames)?;
             if packet.last_in_stream() {
                 saw_end = true;
-                final_granule = Some(packet.absgp_page());
             }
             if index.len() > MAX_CLIP_SAMPLES / 32 {
                 return Err(DecodeError::TooLarge {
@@ -530,33 +534,19 @@ impl OggStream {
                 location,
             });
             frames = frames
-                .checked_add(packet_frames)
+                .checked_add(
+                    u64::try_from(packet_frames)
+                        .map_err(|_| corrupt("длина пакета Vorbis слишком велика"))?,
+                )
                 .ok_or_else(|| corrupt("число PCM-кадров Vorbis переполняется"))?;
-            last_packet_frames = packet_frames;
-            let samples = frames
-                .checked_mul(u64::from(channels))
-                .ok_or_else(|| corrupt("число PCM-сэмплов Vorbis переполняется"))?;
-            if samples > MAX_CLIP_SAMPLES as u64 {
-                return Err(DecodeError::TooLarge { samples });
-            }
+            prepared::checked_sample_count(frames, channels)?;
             packet_number += 1;
         }
         if !saw_end || packet_number != locations.len() {
             return Err(corrupt("Ogg не завершил логический поток"));
         }
-        let pre_skip = pre_skip.ok_or_else(|| corrupt("Ogg не содержит аудиопакетов"))?;
-        let granule = final_granule.ok_or_else(|| corrupt("нет конечной позиции Vorbis"))?;
-        let total_frames = granule
-            .checked_sub(pre_skip)
-            .ok_or_else(|| corrupt("позиция granule меньше стартового смещения Vorbis"))?;
-        if total_frames > frames
-            || frames - total_frames > pre_skip.saturating_add(last_packet_frames)
-        {
-            return Err(corrupt(
-                "конечная позиция granule не совпадает с индексом Vorbis",
-            ));
-        }
-        frames = total_frames;
+        let range = timeline.finish()?;
+        prepared::checked_sample_count(range.frames(), channels)?;
         reader
             .seek_bytes(SeekFrom::Start(0))
             .map_err(|error| corrupt(&format!("ogg: {error}")))?;
@@ -565,9 +555,11 @@ impl OggStream {
             serial,
             sample_rate,
             channels,
-            frames,
+            frames: range.frames(),
+            start_offset: range.start,
+            end_frame: range.end,
             index,
-            vorbis: VorbisDecoder::new(ident, setup),
+            vorbis,
             pending_skip: 0,
             position: 0,
         };
@@ -625,7 +617,7 @@ impl FrameDecoder for OggStream {
         let Some(entry) = self.index.get(index).copied() else {
             return Ok(false);
         };
-        if entry.frame_start >= self.frames {
+        if entry.frame_start >= self.end_frame {
             return Ok(false);
         }
         let packet = read_ogg_packet(&mut self.reader)?
@@ -638,30 +630,34 @@ impl FrameDecoder for OggStream {
         if decoded.len() != usize::from(self.channels) {
             return Err(corrupt("число каналов пакета не совпадает с заголовком"));
         }
-        let decoded_frames = decoded.first().map_or(0, Vec::len);
         let next_start = self
             .index
             .get(index + 1)
-            .map_or(self.frames, |next| next.frame_start.min(self.frames));
+            .map_or(self.end_frame, |next| next.frame_start.min(self.end_frame));
         let expected_frames = next_start - entry.frame_start;
         let last = self
             .index
             .get(index + 1)
-            .is_none_or(|next| next.frame_start >= self.frames);
+            .is_none_or(|next| next.frame_start >= self.end_frame);
         let expected_frames_usize = usize::try_from(expected_frames)
             .map_err(|_| corrupt("длина пакета Vorbis слишком велика"))?;
-        if decoded_frames < expected_frames_usize
-            || (!last && decoded_frames != expected_frames_usize)
-            || decoded_frames > nominal_frames
-        {
-            return Err(corrupt("длина пакета Vorbis не совпадает с индексом"));
+        let range = VorbisPcmRange {
+            start: self.start_offset,
+            end: self.end_frame,
+        };
+        let packet_range = prepared::validate_vorbis_packet(
+            &decoded,
+            nominal_frames,
+            expected_frames,
+            entry.frame_start,
+            range,
+            last,
+        )?;
+        for channel in &mut decoded {
+            channel.truncate(expected_frames_usize);
+            channel.truncate(packet_range.end);
         }
-        if last && decoded_frames > expected_frames_usize {
-            for channel in &mut decoded {
-                channel.truncate(expected_frames_usize);
-            }
-        }
-        let skip = self.pending_skip;
+        let skip = self.pending_skip.max(packet_range.start);
         if skip > decoded.first().map_or(0, Vec::len) {
             return Err(corrupt("смещение перемотки выходит за пакет Vorbis"));
         }
@@ -678,6 +674,9 @@ impl FrameDecoder for OggStream {
         if frame > self.frames {
             return Err(corrupt("позиция перемотки выходит за конец клипа"));
         }
+        let raw_frame = frame
+            .checked_add(self.start_offset)
+            .ok_or_else(|| corrupt("позиция перемотки Vorbis переполняется"))?;
         let next_packet = {
             let mut packets = OggPackets {
                 reader: &mut self.reader,
@@ -686,7 +685,7 @@ impl FrameDecoder for OggStream {
             };
             self.pending_skip =
                 self.vorbis
-                    .seek(frame, self.frames, self.index.len(), &mut packets)?;
+                    .seek(raw_frame, self.end_frame, self.index.len(), &mut packets)?;
             self.vorbis.next_packet
         };
         self.position = frame;
@@ -704,27 +703,6 @@ impl FrameDecoder for OggStream {
     }
 }
 
-fn read_ogg_packet<T: Read + Seek>(
-    reader: &mut PacketReader<T>,
-) -> Result<Option<ogg::Packet>, DecodeError> {
-    reader
-        .read_packet()
-        .map_err(|error| corrupt(&format!("ogg: {error}")))
-}
-
-fn read_same_stream_packet<T: Read + Seek>(
-    reader: &mut PacketReader<T>,
-    serial: u32,
-) -> Result<ogg::Packet, DecodeError> {
-    let packet = read_ogg_packet(reader)?.ok_or_else(|| corrupt("обрезанный заголовок Vorbis"))?;
-    if packet.stream_serial() != serial || packet.first_in_stream() {
-        return Err(corrupt(
-            "Ogg содержит несколько или цепочку логических потоков",
-        ));
-    }
-    Ok(packet)
-}
-
 fn scan_ogg_packet_locations(
     source: &mut dyn ByteSource,
 ) -> Result<Vec<OggPacketLocation>, DecodeError> {
@@ -738,7 +716,9 @@ fn scan_ogg_packet_locations(
         if size - position < 27 {
             return Err(corrupt("обрезанный заголовок страницы Ogg"));
         }
-        let header = read_exact_range(source, position..position + 27)?;
+        let header_table_end = position.saturating_add(27 + 255).min(size);
+        let header_table = read_exact_range(source, position..header_table_end)?;
+        let header = &header_table[..27];
         if &header[..4] != b"OggS" || header[4] != 0 || saw_end {
             return Err(corrupt("неверная страница Ogg"));
         }
@@ -752,18 +732,24 @@ fn scan_ogg_packet_locations(
             return Err(corrupt("неверная граница продолженного пакета Ogg"));
         }
         let segment_count = u64::from(header[26]);
-        let table_start = position + 27;
-        let table = read_exact_range(source, table_start..table_start + segment_count)?;
+        let table_end = 27 + segment_count as usize;
+        if table_end > header_table.len() {
+            return Err(corrupt("обрезана таблица сегментов страницы Ogg"));
+        }
+        let table = &header_table[27..table_end];
         let body_bytes = table.iter().map(|&length| u64::from(length)).sum::<u64>();
-        let page_end = table_start
+        let page_bytes = 27u64
             .checked_add(segment_count)
-            .and_then(|start| start.checked_add(body_bytes))
+            .and_then(|header| header.checked_add(body_bytes))
+            .ok_or_else(|| corrupt("размер страницы Ogg переполняется"))?;
+        let page_end = position
+            .checked_add(page_bytes)
             .ok_or_else(|| corrupt("размер страницы Ogg переполняется"))?;
         if page_end > size {
             return Err(corrupt("обрезанная страница Ogg"));
         }
         let mut packets_started = 0u32;
-        for &length in &table {
+        for &length in table {
             if open_packet.is_none() {
                 open_packet = Some(OggPacketLocation {
                     page_offset: position,
@@ -912,7 +898,10 @@ impl PreparedStream {
             let next_frame = if index + 1 < self.header.packet_count {
                 packets.packet_frame_start(index + 1)?
             } else {
-                self.header.frames
+                self.header
+                    .frames
+                    .checked_add(self.header.pre_skip)
+                    .ok_or_else(|| corrupt("конечная позиция Vorbis переполняется"))?
             };
             if next_frame < frame_start {
                 return Err(corrupt("индекс RVEAUDIO не упорядочен"));
@@ -928,24 +917,26 @@ impl PreparedStream {
         if decoded.len() != usize::from(self.header.channels) {
             return Err(corrupt("число каналов пакета не совпадает с заголовком"));
         }
-        let decoded_frames = decoded.first().map_or(0, Vec::len);
         let expected_frames = usize::try_from(next_frame - frame_start)
             .map_err(|_| corrupt("длина пакета Vorbis слишком велика"))?;
         let last = index + 1 == self.header.packet_count;
-        if decoded_frames < expected_frames
-            || (!last && decoded_frames != expected_frames)
-            || decoded_frames > nominal
-        {
-            return Err(corrupt(
-                "длина пакета Vorbis не совпадает с индексом RVEAUDIO",
-            ));
+        let range = prepared::VorbisPcmRange {
+            start: self.header.pre_skip,
+            end: self.header.frames + self.header.pre_skip,
+        };
+        let packet_range = prepared::validate_vorbis_packet(
+            &decoded,
+            nominal,
+            expected_frames as u64,
+            frame_start,
+            range,
+            last,
+        )?;
+        for channel in &mut decoded {
+            channel.truncate(expected_frames);
+            channel.truncate(packet_range.end);
         }
-        if last && decoded_frames > expected_frames {
-            for channel in &mut decoded {
-                channel.truncate(expected_frames);
-            }
-        }
-        let skip = self.pending_skip;
+        let skip = self.pending_skip.max(packet_range.start);
         if skip > decoded.first().map_or(0, Vec::len) {
             return Err(corrupt("смещение перемотки выходит за пакет Vorbis"));
         }
@@ -1027,12 +1018,16 @@ impl FrameDecoder for PreparedStream {
                 source: &mut *self.source,
                 header: &self.header,
             };
-            self.pending_skip = vorbis.seek(
-                frame,
-                self.header.frames,
-                self.header.packet_count,
-                &mut packets,
-            )?;
+            let raw_frame = frame
+                .checked_add(self.header.pre_skip)
+                .ok_or_else(|| corrupt("позиция перемотки Vorbis переполняется"))?;
+            let raw_end = self
+                .header
+                .frames
+                .checked_add(self.header.pre_skip)
+                .ok_or_else(|| corrupt("конечная позиция Vorbis переполняется"))?;
+            self.pending_skip =
+                vorbis.seek(raw_frame, raw_end, self.header.packet_count, &mut packets)?;
         }
         Ok(())
     }
@@ -1118,30 +1113,40 @@ fn probe_ogg(source: Box<dyn ByteSource>) -> Result<StreamMetadata, DecodeError>
         &comment_packet.data,
         &setup_packet.data,
     )?;
-    let first_audio = read_same_stream_packet(&mut reader, serial)?;
-    if first_audio.data.is_empty() {
-        return Err(corrupt("пустой пакет Vorbis"));
-    }
-    let pre_skip = audio::get_decoded_sample_count(&ident, &setup, &first_audio.data)
-        .map_err(|error| corrupt(&format!("пакет Vorbis: {error}")))? as u64;
+    let channels = u16::from(ident.audio_channels);
+    let sample_rate = ident.audio_sample_rate;
+    let mut decoder = VorbisDecoder::new(ident, setup);
+    let mut first_page_frames = 0u64;
+    let (first_page_granule, first_page_is_final) = loop {
+        let packet = read_same_stream_packet(&mut reader, serial)?;
+        if packet.data.is_empty() {
+            return Err(corrupt("пустой пакет Vorbis"));
+        }
+        let (_, decoded) = decoder.decode_packet(&packet.data, channels)?;
+        first_page_frames = first_page_frames
+            .checked_add(decoded.first().map_or(0, Vec::len) as u64)
+            .ok_or_else(|| corrupt("позиция PCM первой страницы переполняется"))?;
+        if packet.last_in_page() {
+            break (packet.absgp_page(), packet.last_in_stream());
+        }
+    };
     let mut source = reader.into_inner().source;
     let (last_serial, granule) = read_last_ogg_page(&mut *source)?;
     if last_serial != serial {
         return Err(corrupt("конечная страница Ogg относится к другому потоку"));
     }
-    let frames = granule
-        .checked_sub(pre_skip)
-        .ok_or_else(|| corrupt("позиция granule меньше стартового смещения Vorbis"))?;
-    let samples = frames
-        .checked_mul(u64::from(ident.audio_channels))
-        .ok_or_else(|| corrupt("число PCM-сэмплов Vorbis переполняется"))?;
-    if samples > MAX_CLIP_SAMPLES as u64 {
-        return Err(DecodeError::TooLarge { samples });
-    }
+    let range = VorbisPcmRange::new(
+        first_page_frames,
+        first_page_granule,
+        first_page_is_final,
+        granule,
+    )?;
+    let frames = range.frames();
+    prepared::checked_sample_count(frames, channels)?;
     Ok(StreamMetadata {
         frames,
-        sample_rate: ident.audio_sample_rate,
-        channels: u16::from(ident.audio_channels),
+        sample_rate,
+        channels,
         envelope: vec![u8::MAX],
     })
 }
@@ -1257,6 +1262,35 @@ impl Active {
         self.done = true;
         self.shared.finished.store(true, Ordering::Release);
     }
+
+    fn seek(
+        &mut self,
+        playback_id: PlaybackId,
+        start_frame: u64,
+    ) -> Result<StreamReader, DecodeError> {
+        self.decoder.seek(start_frame)?;
+        let (frames, consumer) = RingBuffer::new(
+            ((self.decoder.sample_rate() as f32 * BUFFER_SECONDS) as usize).max(MIN_BUFFER_FRAMES),
+        );
+        self.frames = frames;
+        self.shared = Arc::new(Shared {
+            finished: AtomicBool::new(false),
+        });
+        self.playback_id = playback_id;
+        self.pending.clear();
+        self.pending_at = 0;
+        self.since_rewind = 0;
+        self.done = false;
+        self.fill()?;
+        Ok(StreamReader {
+            frames: consumer,
+            shared: Arc::clone(&self.shared),
+            sample_rate: self.decoder.sample_rate(),
+            channels: self.decoder.channels(),
+            #[cfg(test)]
+            drop_counter: None,
+        })
+    }
 }
 
 /// Открывает стрим и заполняет его кольцо.
@@ -1322,6 +1356,7 @@ pub(crate) fn stream_loop(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let mut defer_refill = false;
         match jobs.recv_timeout(REFILL_PERIOD) {
             Ok(StreamJob::Probe {
                 playback_id,
@@ -1378,6 +1413,47 @@ pub(crate) fn stream_loop(
                         message,
                     },
                 };
+                defer_refill = matches!(&event, StreamEvent::Ready { .. });
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+            Ok(StreamJob::Seek {
+                previous_playback_id,
+                playback_id,
+                voice,
+                path,
+                start_frame,
+            }) => {
+                let event = match active.iter_mut().find(|stream| {
+                    stream.playback_id == previous_playback_id
+                        && stream.voice == voice
+                        && stream.path == path
+                }) {
+                    Some(stream) => match stream.seek(playback_id, start_frame) {
+                        Ok(reader) => StreamEvent::Ready {
+                            playback_id,
+                            voice,
+                            reader,
+                        },
+                        Err(error) => {
+                            stream.finish();
+                            StreamEvent::OpenFailed {
+                                playback_id,
+                                voice,
+                                path,
+                                message: error.to_string(),
+                            }
+                        }
+                    },
+                    None => StreamEvent::OpenFailed {
+                        playback_id,
+                        voice,
+                        path,
+                        message: "стрим для перемотки больше не активен".to_owned(),
+                    },
+                };
+                defer_refill = matches!(&event, StreamEvent::Ready { .. });
                 if events.send(event).is_err() {
                     break;
                 }
@@ -1385,7 +1461,9 @@ pub(crate) fn stream_loop(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        refill(&mut active, &events);
+        if !defer_refill {
+            refill(&mut active, &events);
+        }
     }
 }
 

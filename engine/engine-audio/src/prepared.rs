@@ -6,6 +6,7 @@ use crate::decode::{
 use lewton::{audio, header};
 use ogg::PacketReader;
 use std::io::Cursor;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 const MAGIC: &[u8; 8] = b"RVEAUDIO";
@@ -36,6 +37,157 @@ pub(crate) struct PacketIndex {
     pub frame_start: u64,
     pub payload_offset: u64,
     pub byte_len: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VorbisPcmRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl VorbisPcmRange {
+    pub(crate) fn new(
+        first_page_frames: u64,
+        first_page_granule: u64,
+        first_page_is_final: bool,
+        final_granule: u64,
+    ) -> Result<Self, DecodeError> {
+        let start = vorbis_start_offset(first_page_frames, first_page_granule, first_page_is_final)
+            .ok_or_else(|| corrupt("granule первой страницы превышает PCM-выход страницы"))?;
+        if final_granule < start {
+            return Err(corrupt(
+                "конечная позиция Vorbis меньше стартового смещения",
+            ));
+        }
+        Ok(Self {
+            start,
+            end: final_granule,
+        })
+    }
+
+    pub fn frames(self) -> u64 {
+        self.end - self.start
+    }
+
+    pub fn packet_range(self, frame_start: u64, decoded_frames: usize) -> Range<usize> {
+        let decoded_frames = decoded_frames as u64;
+        let start = self.start.saturating_sub(frame_start).min(decoded_frames);
+        let end = self.end.saturating_sub(frame_start).min(decoded_frames);
+        start as usize..end.max(start) as usize
+    }
+}
+
+fn vorbis_start_offset(first_page_frames: u64, granule: u64, is_final: bool) -> Option<u64> {
+    if is_final {
+        Some(0)
+    } else {
+        first_page_frames.checked_sub(granule)
+    }
+}
+
+pub(crate) fn validate_vorbis_packet(
+    decoded: &[Vec<f32>],
+    nominal_frames: usize,
+    expected_frames: u64,
+    frame_start: u64,
+    range: VorbisPcmRange,
+    last: bool,
+) -> Result<Range<usize>, DecodeError> {
+    let decoded_frames = decoded.first().map_or(0, Vec::len);
+    let expected = usize::try_from(expected_frames)
+        .map_err(|_| corrupt("длина пакета Vorbis слишком велика"))?;
+    if decoded
+        .iter()
+        .any(|channel| channel.len() != decoded_frames)
+        || decoded_frames < expected
+        || (!last && decoded_frames != expected)
+        || decoded_frames > nominal_frames
+    {
+        return Err(corrupt("длина пакета Vorbis не совпадает с индексом"));
+    }
+    Ok(range.packet_range(frame_start, expected.min(decoded_frames)))
+}
+
+pub(crate) struct VorbisTimeline {
+    raw_frames: u64,
+    first_page_frames: u64,
+    first_page: Option<(u64, bool)>,
+    final_granule: Option<u64>,
+}
+
+impl VorbisTimeline {
+    pub(crate) fn new() -> Self {
+        Self {
+            raw_frames: 0,
+            first_page_frames: 0,
+            first_page: None,
+            final_granule: None,
+        }
+    }
+
+    pub(crate) fn add_packet(
+        &mut self,
+        packet: &ogg::Packet,
+        decoded_frames: usize,
+    ) -> Result<(), DecodeError> {
+        let decoded_frames = decoded_frames as u64;
+        self.raw_frames = self
+            .raw_frames
+            .checked_add(decoded_frames)
+            .ok_or_else(|| corrupt("число PCM-кадров Vorbis переполняется"))?;
+        if self.first_page.is_none() {
+            self.first_page_frames = self
+                .first_page_frames
+                .checked_add(decoded_frames)
+                .ok_or_else(|| corrupt("позиция PCM первой страницы переполняется"))?;
+            if packet.last_in_page() {
+                self.first_page = Some((packet.absgp_page(), packet.last_in_stream()));
+            }
+        }
+        if packet.last_in_stream() {
+            self.final_granule = Some(packet.absgp_page());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<VorbisPcmRange, DecodeError> {
+        let (first_page_granule, first_page_is_final) = self
+            .first_page
+            .ok_or_else(|| corrupt("нет конечной позиции первой аудиостраницы Vorbis"))?;
+        let final_granule = self
+            .final_granule
+            .ok_or_else(|| corrupt("нет конечной позиции Vorbis"))?;
+        let range = VorbisPcmRange::new(
+            self.first_page_frames,
+            first_page_granule,
+            first_page_is_final,
+            final_granule,
+        )?;
+        if range.end > self.raw_frames {
+            return Err(corrupt(
+                "конечная позиция granule превышает декодированный Vorbis",
+            ));
+        }
+        Ok(range)
+    }
+
+    fn first_page_start_offset(&self) -> Result<u64, DecodeError> {
+        let (granule, is_final) = self
+            .first_page
+            .ok_or_else(|| corrupt("нет первой аудиостраницы Vorbis"))?;
+        vorbis_start_offset(self.first_page_frames, granule, is_final)
+            .ok_or_else(|| corrupt("granule первой страницы превышает PCM-выход страницы"))
+    }
+}
+
+pub(crate) fn checked_sample_count(frames: u64, channels: u16) -> Result<u64, DecodeError> {
+    let samples = frames
+        .checked_mul(u64::from(channels))
+        .ok_or(DecodeError::TooLarge { samples: u64::MAX })?;
+    if samples > MAX_CLIP_SAMPLES as u64 {
+        return Err(DecodeError::TooLarge { samples });
+    }
+    Ok(samples)
 }
 
 struct Container<'a> {
@@ -291,6 +443,88 @@ pub(crate) fn parse_vorbis_headers(
     Ok((ident, setup))
 }
 
+pub(crate) struct DecodedOggSamples {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub samples: Vec<f32>,
+    pub range: VorbisPcmRange,
+}
+
+pub(crate) fn decode_ogg_samples(
+    bytes: &[u8],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<DecodedOggSamples, DecodeError> {
+    let mut reader = PacketReader::new(Cursor::new(bytes));
+    let ident_packet =
+        read_ogg_packet(&mut reader)?.ok_or_else(|| corrupt("Ogg не содержит заголовка Vorbis"))?;
+    if !ident_packet.first_in_stream() {
+        return Err(corrupt("первый пакет Ogg не начинает логический поток"));
+    }
+    let serial = ident_packet.stream_serial();
+    let comment_packet = read_same_stream_packet(&mut reader, serial)?;
+    let setup_packet = read_same_stream_packet(&mut reader, serial)?;
+    let (ident, setup) =
+        parse_vorbis_headers(&ident_packet.data, &comment_packet.data, &setup_packet.data)?;
+    let channels = u16::from(ident.audio_channels);
+    let sample_rate = ident.audio_sample_rate;
+    let mut decoder = VorbisDecoder::new(ident, setup);
+    let mut timeline = VorbisTimeline::new();
+    let mut samples = Vec::new();
+    let mut frames = 0u64;
+    let mut saw_end = false;
+    while let Some(packet) = read_ogg_packet(&mut reader)? {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(DecodeError::Cancelled);
+        }
+        if packet.stream_serial() != serial || packet.first_in_stream() {
+            return Err(corrupt(
+                "Ogg содержит несколько или цепочку логических потоков",
+            ));
+        }
+        if saw_end || packet.data.is_empty() {
+            return Err(corrupt("пустой пакет или данные после конца Ogg"));
+        }
+        let (_, mut decoded) = decoder.decode_packet(&packet.data, channels)?;
+        let decoded_frames = decoded.first().map_or(0, Vec::len);
+        timeline.add_packet(&packet, decoded_frames)?;
+        let mut packet_frames = decoded_frames;
+        if packet.last_in_stream() {
+            saw_end = true;
+            let target = VorbisPcmRange {
+                start: 0,
+                end: packet.absgp_page(),
+            }
+            .packet_range(frames, decoded_frames)
+            .end;
+            for channel in &mut decoded {
+                channel.truncate(target);
+            }
+            packet_frames = decoded.first().map_or(0, Vec::len);
+        }
+        let next_frames = frames
+            .checked_add(packet_frames as u64)
+            .ok_or_else(|| corrupt("число PCM-кадров Vorbis переполняется"))?;
+        checked_sample_count(next_frames, channels)?;
+        for frame in 0..packet_frames {
+            for channel in &decoded {
+                samples.push(channel[frame]);
+            }
+        }
+        frames = next_frames;
+    }
+    if !saw_end {
+        return Err(corrupt("Ogg не завершил логический поток"));
+    }
+    let range = timeline.finish()?;
+    checked_sample_count(range.frames(), channels)?;
+    Ok(DecodedOggSamples {
+        channels,
+        sample_rate,
+        samples,
+        range,
+    })
+}
+
 impl<'a> PreparedAudioReader<'a> {
     pub fn new(bytes: &'a [u8]) -> Result<Self, DecodeError> {
         catch_unwind(AssertUnwindSafe(|| Self::new_inner(bytes)))
@@ -316,14 +550,16 @@ impl<'a> PreparedAudioReader<'a> {
         } else {
             None
         };
-        Ok(Self {
+        let mut reader = Self {
             container,
             position: 0,
             vorbis,
             pending: Vec::new(),
             pending_offset: 0,
             pending_skip: None,
-        })
+        };
+        reader.seek(0)?;
+        Ok(reader)
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -367,9 +603,17 @@ impl<'a> PreparedAudioReader<'a> {
         let mut packets = ContainerPackets {
             container: &self.container,
         };
+        let raw_frame = frame
+            .checked_add(self.container.pre_skip)
+            .ok_or_else(|| corrupt("позиция перемотки Vorbis переполняется"))?;
+        let raw_end = self
+            .container
+            .frames
+            .checked_add(self.container.pre_skip)
+            .ok_or_else(|| corrupt("конечная позиция Vorbis переполняется"))?;
         self.pending_skip = Some(decoder.seek(
-            frame,
-            self.container.frames,
+            raw_frame,
+            raw_end,
             self.container.packet_count,
             &mut packets,
         )?);
@@ -475,11 +719,19 @@ impl<'a> PreparedAudioReader<'a> {
             ));
         }
         let entry = self.index_entry(index)?;
-        let expected_frames = if index + 1 < self.container.packet_count {
-            self.index_entry(index + 1)?.frame_start - entry.frame_start
+        let raw_end = self
+            .container
+            .frames
+            .checked_add(self.container.pre_skip)
+            .ok_or_else(|| corrupt("конечная позиция Vorbis переполняется"))?;
+        let next_start = if index + 1 < self.container.packet_count {
+            self.index_entry(index + 1)?.frame_start
         } else {
-            self.container.frames - entry.frame_start
+            raw_end
         };
+        let expected_frames = next_start
+            .checked_sub(entry.frame_start)
+            .ok_or_else(|| corrupt("индекс пакетов Vorbis не упорядочен"))?;
         let expected_frames_usize = usize::try_from(expected_frames)
             .map_err(|_| corrupt("длина пакета Vorbis слишком велика"))?;
         let packet = self.packet_data(index)?;
@@ -490,26 +742,41 @@ impl<'a> PreparedAudioReader<'a> {
         let (nominal_frames, mut decoded) =
             decoder.decode_packet(packet, self.container.channels)?;
         let decoded_frames = decoded.first().map_or(0, Vec::len);
-        let decoded_frames_u64 = u64::try_from(decoded_frames)
-            .map_err(|_| corrupt("размер пакета Vorbis слишком велик"))?;
-        if decoded_frames_u64 < expected_frames
-            || (index + 1 < self.container.packet_count && decoded_frames_u64 != expected_frames)
-        {
-            return Err(corrupt("длина пакета Vorbis не совпадает с индексом"));
-        }
-        if index + 1 == self.container.packet_count && decoded_frames_u64 > expected_frames {
-            for channel in &mut decoded {
-                channel.truncate(expected_frames_usize);
-            }
+        let last = index + 1 == self.container.packet_count;
+        let range = VorbisPcmRange {
+            start: self.container.pre_skip,
+            end: raw_end,
+        };
+        let packet_range = validate_vorbis_packet(
+            &decoded,
+            nominal_frames,
+            expected_frames,
+            entry.frame_start,
+            range,
+            last,
+        )?;
+        for channel in &mut decoded {
+            channel.truncate(expected_frames_usize);
         }
         if decoder.previous.is_empty() || decoded_frames > nominal_frames {
             return Err(corrupt("неверное состояние перекрытия Vorbis"));
         }
         decoder.next_packet += 1;
         self.pending = decoded;
-        self.pending_offset = self.pending_skip.take().unwrap_or(0);
-        if self.pending_offset > self.pending.first().map_or(0, Vec::len) {
+        self.pending_offset = self
+            .pending_skip
+            .take()
+            .unwrap_or(0)
+            .max(packet_range.start);
+        if self.pending_offset > packet_range.end
+            || packet_range.end > self.pending.first().map_or(0, Vec::len)
+        {
             return Err(corrupt("смещение перемотки выходит за пакет Vorbis"));
+        }
+        if packet_range.end < self.pending.first().map_or(0, Vec::len) {
+            for channel in &mut self.pending {
+                channel.truncate(packet_range.end);
+            }
         }
         Ok(())
     }
@@ -653,10 +920,10 @@ fn encode_ogg(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
     let mut packet_payload = Vec::new();
     let mut envelope = EnvelopeBuilder::streaming(ident.audio_sample_rate, channels)?;
     let mut previous = audio::PreviousWindowRight::new();
-    let mut current_granule = None;
-    let mut pre_skip = 0u64;
+    let mut timeline = VorbisTimeline::new();
     let mut frames = 0u64;
-    let mut saw_audio_packet = false;
+    let mut first_page_samples = Vec::new();
+    let mut first_page_complete = false;
     let mut saw_end = false;
     while let Some(packet) = read_ogg_packet(&mut reader)? {
         if packet.stream_serial() != serial || packet.first_in_stream() {
@@ -670,43 +937,62 @@ fn encode_ogg(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
         if packet.data.is_empty() {
             return Err(corrupt("пустой пакет Vorbis"));
         }
-        let (nominal_frames, mut decoded) =
+        let (_, mut decoded) =
             decode_vorbis_packet(&ident, &setup_header, &packet.data, &mut previous, channels)?;
-        if !saw_audio_packet {
-            pre_skip = nominal_frames as u64;
-            saw_audio_packet = true;
-        }
-        let mut packet_frames = decoded.first().map_or(0, Vec::len);
+        let decoded_frames = decoded.first().map_or(0, Vec::len);
+        timeline.add_packet(&packet, decoded_frames)?;
+        let mut packet_frames = decoded_frames;
         if packet.last_in_stream() {
             saw_end = true;
-            if let Some(granule) = current_granule {
-                let target = packet.absgp_page().saturating_sub(granule);
-                let target = usize::try_from(target).unwrap_or(usize::MAX);
-                for channel in &mut decoded {
-                    channel.truncate(target);
-                }
-                packet_frames = decoded.first().map_or(0, Vec::len);
+            let target = VorbisPcmRange {
+                start: 0,
+                end: packet.absgp_page(),
             }
-        }
-        let added_samples = packet_frames
-            .checked_mul(usize::from(channels))
-            .and_then(|samples| usize::try_from(frames).ok()?.checked_add(samples))
-            .ok_or_else(|| corrupt("число PCM-сэмплов Vorbis переполняется"))?;
-        if added_samples > MAX_CLIP_SAMPLES {
-            return Err(DecodeError::TooLarge {
-                samples: added_samples as u64,
-            });
+            .packet_range(frames, decoded_frames)
+            .end;
+            for channel in &mut decoded {
+                channel.truncate(target);
+            }
+            packet_frames = decoded.first().map_or(0, Vec::len);
         }
         let next_frames = frames
             .checked_add(packet_frames as u64)
             .ok_or_else(|| corrupt("число PCM-кадров Vorbis переполняется"))?;
-        if channels == 1 {
-            for &sample in &decoded[0] {
-                envelope.add_frame(&[sample])?;
+        checked_sample_count(next_frames, channels)?;
+
+        if !first_page_complete {
+            for frame in 0..packet_frames {
+                for channel in &decoded {
+                    first_page_samples.push(channel[frame]);
+                }
+            }
+            if packet.last_in_page() {
+                first_page_complete = true;
+                let start_offset = timeline.first_page_start_offset()?;
+                let frame_count = first_page_samples.len() / usize::from(channels);
+                let skip = VorbisPcmRange {
+                    start: start_offset,
+                    end: u64::MAX,
+                }
+                .packet_range(0, frame_count)
+                .start;
+                for frame in first_page_samples
+                    .chunks_exact(usize::from(channels))
+                    .skip(skip)
+                {
+                    envelope.add_frame(frame)?;
+                }
+                first_page_samples.clear();
             }
         } else {
-            for (&left, &right) in decoded[0].iter().zip(&decoded[1]) {
-                envelope.add_frame(&[left, right])?;
+            if channels == 1 {
+                for sample in decoded[0].iter().take(packet_frames) {
+                    envelope.add_frame(std::slice::from_ref(sample))?;
+                }
+            } else {
+                for (&left, &right) in decoded[0].iter().zip(&decoded[1]).take(packet_frames) {
+                    envelope.add_frame(&[left, right])?;
+                }
             }
         }
 
@@ -737,18 +1023,12 @@ fn encode_ogg(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
         });
         packet_payload.extend_from_slice(&packet.data);
         frames = next_frames;
-
-        if packet.last_in_page() {
-            current_granule = Some(packet.absgp_page());
-        } else if let Some(granule) = current_granule.as_mut() {
-            *granule = granule
-                .checked_add(packet_frames as u64)
-                .ok_or_else(|| corrupt("позиция granule Vorbis переполняется"))?;
-        }
     }
     if !saw_end {
         return Err(corrupt("Ogg не завершил логический поток"));
     }
+    let range = timeline.finish()?;
+    checked_sample_count(range.frames(), channels)?;
     let mut payload = Vec::with_capacity(header_size + packet_payload.len());
     payload.extend_from_slice(&ident_bytes);
     payload.extend_from_slice(&comment_bytes);
@@ -760,8 +1040,8 @@ fn encode_ogg(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
             codec: Codec::Vorbis,
             channels,
             sample_rate: ident.audio_sample_rate,
-            frames,
-            pre_skip,
+            frames: range.frames(),
+            pre_skip: range.start,
             header_lengths: [ident_bytes.len(), comment_bytes.len(), setup_bytes.len()],
         },
         &envelope.finish()?,
@@ -770,7 +1050,7 @@ fn encode_ogg(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
     )
 }
 
-fn read_ogg_packet<T: std::io::Read + std::io::Seek>(
+pub(crate) fn read_ogg_packet<T: std::io::Read + std::io::Seek>(
     reader: &mut PacketReader<T>,
 ) -> Result<Option<ogg::Packet>, DecodeError> {
     reader
@@ -778,7 +1058,7 @@ fn read_ogg_packet<T: std::io::Read + std::io::Seek>(
         .map_err(|error| corrupt(&format!("Ogg: {error}")))
 }
 
-fn read_same_stream_packet<T: std::io::Read + std::io::Seek>(
+pub(crate) fn read_same_stream_packet<T: std::io::Read + std::io::Seek>(
     reader: &mut PacketReader<T>,
     serial: u32,
 ) -> Result<ogg::Packet, DecodeError> {
@@ -1126,14 +1406,7 @@ pub(crate) fn parse_prepared_header(
         return Err(corrupt("частота дискретизации RVEAUDIO равна 0"));
     }
     let frames = read_u64(bytes, 20)?;
-    let sample_count = frames
-        .checked_mul(u64::from(channels))
-        .ok_or_else(|| corrupt("число сэмплов RVEAUDIO переполняется"))?;
-    if sample_count > MAX_CLIP_SAMPLES as u64 {
-        return Err(DecodeError::TooLarge {
-            samples: sample_count,
-        });
-    }
+    let sample_count = checked_sample_count(frames, channels)?;
     let pre_skip = read_u64(bytes, 28)?;
     if pre_skip > MAX_CLIP_SAMPLES as u64 {
         return Err(corrupt("pre-skip RVEAUDIO превышает лимит"));
@@ -1256,6 +1529,10 @@ fn parse_container(bytes: &[u8]) -> Result<Container<'_>, DecodeError> {
         packet_data_start,
     };
     if header.codec == Codec::Vorbis {
+        let raw_end = header
+            .frames
+            .checked_add(header.pre_skip)
+            .ok_or_else(|| corrupt("конечная позиция Vorbis переполняется"))?;
         let mut expected_offset = 0u64;
         let mut previous_frame = 0u64;
         for index in 0..header.packet_count {
@@ -1267,7 +1544,7 @@ fn parse_container(bytes: &[u8]) -> Result<Container<'_>, DecodeError> {
             };
             if entry.byte_len == 0
                 || entry.payload_offset != expected_offset
-                || entry.frame_start > header.frames
+                || entry.frame_start > raw_end
                 || (index == 0 && entry.frame_start != 0)
                 || (index > 0 && entry.frame_start < previous_frame)
             {

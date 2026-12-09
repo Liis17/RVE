@@ -4,10 +4,8 @@
 //! для WAV размер проверяется по заголовку до аллокации, для Ogg — по мере декодирования.
 //! Сэмплы пишутся сразу в итоговый `Vec`; клип в кеше хранится за `Arc`, поэтому копии нет.
 
-use lewton::inside_ogg::OggStreamReader;
 use std::fmt;
-use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// Наибольший декодированный клип в сэмплах f32 (256 МБ).
 pub const MAX_CLIP_SAMPLES: usize = 64 * 1024 * 1024;
@@ -241,41 +239,29 @@ pub(crate) fn convert(chunk: &[u8], kind: WavSamples) -> Result<f32, DecodeError
 /// Декодирует Ogg Vorbis; пакеты добавляются по одному, лимит проверяется до роста буфера,
 /// отмена — между пакетами.
 pub fn decode_ogg(bytes: &[u8], cancel: &AtomicBool) -> Result<Clip, DecodeError> {
-    let mut reader = OggStreamReader::new(Cursor::new(bytes))
-        .map_err(|error| corrupt(&format!("ogg: {error}")))?;
-    let channels = u16::from(reader.ident_hdr.audio_channels);
-    let sample_rate = reader.ident_hdr.audio_sample_rate;
-    if !(1..=2).contains(&channels) {
-        return Err(DecodeError::Unsupported(format!(
-            "{channels} каналов; поддерживаются моно и стерео"
-        )));
-    }
-    let mut out: Vec<f32> = Vec::new();
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(DecodeError::Cancelled);
-        }
-        let packet = match reader.read_dec_packet_generic::<Vec<Vec<f32>>>() {
-            Ok(Some(packet)) => packet,
-            Ok(None) => break,
-            Err(error) => return Err(corrupt(&format!("ogg: {error}"))),
-        };
-        if packet.len() != usize::from(channels) {
-            return Err(corrupt("число каналов пакета не совпадает с заголовком"));
-        }
-        let frames = packet.first().map_or(0, Vec::len);
-        let added = frames * usize::from(channels);
-        if out.len() + added > MAX_CLIP_SAMPLES {
-            return Err(DecodeError::TooLarge {
-                samples: (out.len() + added) as u64,
-            });
-        }
-        out.reserve(added);
-        for frame in 0..frames {
-            for channel in &packet {
-                out.push(channel[frame]);
-            }
-        }
+    let decoded = crate::prepared::decode_ogg_samples(bytes, cancel)?;
+    let channels = decoded.channels;
+    let sample_rate = decoded.sample_rate;
+    let mut out = decoded.samples;
+    let channel_count = usize::from(channels);
+    let start = usize::try_from(decoded.range.start)
+        .ok()
+        .and_then(|frame| frame.checked_mul(channel_count))
+        .ok_or_else(|| corrupt("стартовое смещение Vorbis слишком велико"))?;
+    let end = usize::try_from(decoded.range.end)
+        .ok()
+        .and_then(|frame| frame.checked_mul(channel_count))
+        .filter(|&end| end <= out.len())
+        .ok_or_else(|| corrupt("конечная позиция Vorbis выходит за декодированный клип"))?;
+    let expected = usize::try_from(crate::prepared::checked_sample_count(
+        decoded.range.frames(),
+        channels,
+    )?)
+    .map_err(|_| corrupt("размер декодированного Vorbis слишком велик"))?;
+    out.copy_within(start..end, 0);
+    out.truncate(end - start);
+    if out.len() != expected {
+        return Err(corrupt("длина Vorbis не совпадает с granule range"));
     }
     // Буфер рос по пакетам и мог получить запас ёмкости; клип в кеше держит его весь век.
     out.shrink_to_fit();

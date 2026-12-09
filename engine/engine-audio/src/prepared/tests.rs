@@ -237,6 +237,28 @@ fn ogg_roundtrip_matches_the_existing_lewton_path_and_keeps_both_window_sizes() 
 }
 
 #[test]
+fn stereo_prepared_limit_counts_samples_in_both_channels() {
+    let frames = (MAX_CLIP_SAMPLES / 2 + 1) as u64;
+    let samples = frames * 2;
+    assert!(matches!(
+        checked_sample_count(frames, 2),
+        Err(DecodeError::TooLarge { samples: actual }) if actual == samples
+    ));
+
+    let mut header = vec![0; HEADER_BYTES];
+    header[..8].copy_from_slice(MAGIC);
+    header[8..12].copy_from_slice(&PREPARED_AUDIO_VERSION.to_le_bytes());
+    header[12] = CODEC_PCM_I16;
+    header[13] = 2;
+    header[16..20].copy_from_slice(&48_000u32.to_le_bytes());
+    header[20..28].copy_from_slice(&frames.to_le_bytes());
+    assert!(matches!(
+        parse_prepared_header(&header, HEADER_BYTES as u64),
+        Err(DecodeError::TooLarge { samples: actual }) if actual == samples
+    ));
+}
+
+#[test]
 fn seeking_each_packet_boundary_matches_full_decode_and_resets_after_eof() {
     let expected = decode::decode_ogg(OGG_FIXTURE, &live()).unwrap();
     assert_seeks_match(OGG_FIXTURE, &expected);

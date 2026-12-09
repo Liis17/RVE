@@ -1,11 +1,87 @@
 use super::*;
-use crate::decode::{decode_ogg, decode_wav};
+use crate::decode::{Clip, decode_ogg, decode_wav};
 use std::sync::Mutex;
 
 const OGG_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/tone_mono_22050.ogg");
 /// Стерео Ogg из трёх аудиостраниц: обрыв можно поставить на границе страницы после первого долива.
 const PAGED_OGG_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/tone_stereo_22050_2s.ogg");
 const CONTINUED_OGG_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/prepared_modes.ogg");
+
+struct SpecOgg {
+    samples: Vec<f32>,
+    sample_rate: u32,
+    channels: u16,
+    raw_frames: u64,
+    first_page_frames: u64,
+    first_page_granule: u64,
+    first_page_is_final: bool,
+    final_granule: u64,
+}
+
+fn decode_ogg_per_vorbis_spec(bytes: &[u8]) -> SpecOgg {
+    let mut packets = ogg::PacketReader::new(std::io::Cursor::new(bytes));
+    let ident_packet = packets.read_packet().unwrap().unwrap();
+    let ident = lewton::header::read_header_ident(&ident_packet.data).unwrap();
+    let _comment = packets.read_packet().unwrap().unwrap();
+    let setup_packet = packets.read_packet().unwrap().unwrap();
+    let setup = lewton::header::read_header_setup(
+        &setup_packet.data,
+        ident.audio_channels,
+        (ident.blocksize_0, ident.blocksize_1),
+    )
+    .unwrap();
+    let channels = u16::from(ident.audio_channels);
+    let mut previous = lewton::audio::PreviousWindowRight::new();
+    let mut samples = Vec::new();
+    let mut raw_frames = 0u64;
+    let mut first_page_frames = 0u64;
+    let mut first_page = None;
+    let mut final_granule = None;
+    while let Some(packet) = packets.read_packet().unwrap() {
+        let decoded = lewton::audio::read_audio_packet_generic::<Vec<Vec<f32>>>(
+            &ident,
+            &setup,
+            &packet.data,
+            &mut previous,
+        )
+        .unwrap();
+        let packet_frames = decoded.first().map_or(0, Vec::len) as u64;
+        for frame in 0..packet_frames as usize {
+            for channel in &decoded {
+                samples.push(channel[frame]);
+            }
+        }
+        raw_frames += packet_frames;
+        if first_page.is_none() {
+            first_page_frames += packet_frames;
+            if packet.last_in_page() {
+                first_page = Some((packet.absgp_page(), packet.last_in_stream()));
+            }
+        }
+        if packet.last_in_stream() {
+            final_granule = Some(packet.absgp_page());
+        }
+    }
+    let (first_page_granule, first_page_is_final) = first_page.unwrap();
+    let final_granule = final_granule.unwrap();
+    let start = if first_page_is_final {
+        0
+    } else {
+        first_page_frames - first_page_granule
+    };
+    samples.truncate(final_granule as usize * usize::from(channels));
+    samples.drain(..start as usize * usize::from(channels));
+    SpecOgg {
+        samples,
+        sample_rate: ident.audio_sample_rate,
+        channels,
+        raw_frames,
+        first_page_frames,
+        first_page_granule,
+        first_page_is_final,
+        final_granule,
+    }
+}
 
 /// Источник в памяти; `fail_after` ломает чтения начиная с указанного номера, `reads` считает их.
 struct Memory {
@@ -90,6 +166,21 @@ fn ogg_page_ends(bytes: &[u8]) -> Vec<usize> {
         ends.push(position);
     }
     ends
+}
+
+#[test]
+fn ogg_page_index_reads_the_header_and_lacing_table_in_one_range() {
+    let bytes = PAGED_OGG_FIXTURE;
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let mut source = Memory {
+        bytes: Arc::new(bytes.to_vec()),
+        reads: Arc::clone(&reads),
+        fail_after: None,
+    };
+
+    scan_ogg_packet_locations(&mut source).unwrap();
+
+    assert_eq!(reads.lock().unwrap().len(), ogg_page_ends(bytes).len());
 }
 
 fn ogg_with_continued_packet_and_following_packet() -> Vec<u8> {
@@ -366,6 +457,7 @@ fn empty_looping_clip_ends_instead_of_spinning() {
 #[test]
 fn ogg_stream_matches_a_full_decode_and_rewinds_when_looping() {
     let clip = decode_ogg(OGG_FIXTURE, &AtomicBool::new(false)).unwrap();
+    let reference = decode_ogg_per_vorbis_spec(OGG_FIXTURE);
     let metadata = probe_metadata("music/tone.ogg", memory(OGG_FIXTURE.to_vec())).unwrap();
     let (mut active, mut reader) = open_stream(
         &mut opener(OGG_FIXTURE.to_vec()),
@@ -381,13 +473,27 @@ fn ogg_stream_matches_a_full_decode_and_rewinds_when_looping() {
         }
         active.fill().unwrap();
     }
-    let expected: Vec<Frame> = clip
+    assert_eq!(reference.raw_frames, 11_136);
+    assert_eq!(reference.final_granule, 11_025);
+    assert!(reference.first_page_is_final);
+    assert_eq!(clip.sample_rate, reference.sample_rate);
+    assert_eq!(clip.channels, reference.channels);
+    assert_eq!(clip.samples, reference.samples);
+    let reference_frames = reference.samples.len() / usize::from(reference.channels);
+    assert_eq!(clip.frames(), 11_025);
+    assert_eq!(metadata.frames, reference_frames as u64);
+    let expected: Vec<Frame> = reference
         .samples
         .iter()
-        .take(metadata.frames as usize * usize::from(clip.channels))
         .map(|&value| [value, value])
         .collect();
     assert_eq!(frames, expected);
+
+    let prepared = prepared::encode("ogg", OGG_FIXTURE).unwrap();
+    assert_eq!(
+        prepared::decode(&prepared).unwrap().samples,
+        reference.samples
+    );
 
     let mut decoder = OggStream::open(memory(OGG_FIXTURE.to_vec())).unwrap();
     let mut first = Vec::new();
@@ -413,8 +519,25 @@ fn stream_offsets_match_full_decode_for_wav_source_ogg_and_prepared_audio() {
 
     let ogg = PAGED_OGG_FIXTURE;
     let ogg_clip = decode_ogg(ogg, &AtomicBool::new(false)).unwrap();
+    let ogg_reference = decode_ogg_per_vorbis_spec(ogg);
     let ogg_metadata = probe_metadata("music/offset.ogg", memory(ogg.to_vec())).unwrap();
-    let ogg_frames = clip_frames(&ogg_clip, ogg_metadata.frames as usize);
+    assert_eq!(
+        ogg_reference.first_page_frames,
+        ogg_reference.first_page_granule
+    );
+    assert!(!ogg_reference.first_page_is_final);
+    assert_eq!(ogg_reference.final_granule, 44_160);
+    assert_eq!(ogg_metadata.frames, 44_160);
+    assert_eq!(ogg_clip.samples, ogg_reference.samples);
+    let ogg_frames = clip_frames(
+        &Clip {
+            sample_rate: ogg_reference.sample_rate,
+            channels: ogg_reference.channels,
+            samples: ogg_reference.samples.clone(),
+            envelope: Vec::new(),
+        },
+        ogg_reference.samples.len() / usize::from(ogg_reference.channels),
+    );
     let ogg_index = OggStream::open(memory(ogg.to_vec())).unwrap().index;
     let offsets = selected_offsets(
         ogg_index.iter().map(|entry| entry.frame_start),
@@ -478,10 +601,9 @@ fn raw_ogg_seek_targets_a_packet_after_a_continuation_on_the_same_page() {
     let source_packets: Vec<_> =
         std::iter::from_fn(|| source_reader.read_packet().unwrap()).collect();
     let metadata = probe_metadata("music/continued.ogg", memory(bytes.clone())).unwrap();
-    let expected = clip_frames(
-        &decode_ogg(&bytes, &AtomicBool::new(false)).unwrap(),
-        metadata.frames as usize,
-    );
+    let expected_clip = decode_ogg(&bytes, &AtomicBool::new(false)).unwrap();
+    assert_eq!(metadata.frames, expected_clip.frames() as u64);
+    let expected = clip_frames(&expected_clip, expected_clip.frames());
     let stream = OggStream::open(memory(bytes.clone())).unwrap();
     let mut stream = stream;
     for index in 0..stream.index.len() {
@@ -541,10 +663,9 @@ fn stream_offset_loop_wraps_to_frame_zero() {
 
     let ogg = PAGED_OGG_FIXTURE;
     let metadata = probe_metadata("music/offset-loop.ogg", memory(ogg.to_vec())).unwrap();
-    let expected = clip_frames(
-        &decode_ogg(ogg, &AtomicBool::new(false)).unwrap(),
-        metadata.frames as usize,
-    );
+    let expected_clip = decode_ogg(ogg, &AtomicBool::new(false)).unwrap();
+    assert_eq!(metadata.frames, expected_clip.frames() as u64);
+    let expected = clip_frames(&expected_clip, expected_clip.frames());
     let start_frame = metadata.frames - 17;
     let job = StreamJob::Open {
         playback_id: PlaybackId(2),
@@ -582,7 +703,7 @@ fn metadata_probe_reports_frames_rate_and_channels_without_opening_a_ring() {
     assert_eq!(
         ogg_metadata,
         StreamMetadata {
-            frames: 10_769,
+            frames: 11_025,
             sample_rate: 22_050,
             channels: 1,
             envelope: vec![u8::MAX],
