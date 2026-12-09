@@ -80,6 +80,7 @@ pub fn file_icon(kind: AssetKind) -> Option<&'static str> {
         AssetKind::PostProcess => Some("camera-settings"),
         AssetKind::Material => Some("material"),
         AssetKind::Shader => Some("shader"),
+        AssetKind::Model => Some("3d-model"),
         _ => None,
     }
 }
@@ -100,7 +101,7 @@ pub const TOOL_ICONS: [&str; 6] = [
 /// Иконка в заголовке компонента Inspector; `None` — заголовок без иконки.
 pub fn component_icon(kind: ComponentKind) -> Option<&'static str> {
     match kind {
-        ComponentKind::Transform => Some("rve-gizmo"),
+        ComponentKind::Transform => Some("rve-gizmo-cube"),
         ComponentKind::Camera => Some("camera"),
         ComponentKind::MeshRenderer => Some("mesh-renderer"),
         ComponentKind::DirectionalLight => Some("directional-light"),
@@ -164,7 +165,7 @@ pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
     } else if spot_light.is_some() {
         Some("spot-light")
     } else if mesh_renderer.is_some() {
-        Some("cube")
+        Some("mesh-cube")
     } else if lod_group.is_none()
         && environment.is_none()
         && collider.is_none()
@@ -279,7 +280,10 @@ mod tests {
 
     #[test]
     fn component_and_file_icons_are_in_the_generated_list() {
-        assert_eq!(component_icon(ComponentKind::Transform), Some("rve-gizmo"));
+        assert_eq!(
+            component_icon(ComponentKind::Transform),
+            Some("rve-gizmo-cube")
+        );
         assert_eq!(component_icon(ComponentKind::Camera), Some("camera"));
         assert_eq!(
             component_icon(ComponentKind::MeshRenderer),
@@ -329,7 +333,7 @@ mod tests {
         assert_eq!(file_icon(AssetKind::Scene), Some("Folders/scene"));
         assert_eq!(file_icon(AssetKind::Prefab), Some("prefab"));
         assert_eq!(file_icon(AssetKind::Texture), Some("texture"));
-        assert_eq!(file_icon(AssetKind::Model), None);
+        assert_eq!(file_icon(AssetKind::Model), Some("3d-model"));
         assert_eq!(file_icon(AssetKind::Material), Some("material"));
         assert_eq!(file_icon(AssetKind::Shader), Some("shader"));
         let components = [
@@ -364,6 +368,7 @@ mod tests {
             .chain(file_icon(AssetKind::CameraSettings))
             .chain(file_icon(AssetKind::Material))
             .chain(file_icon(AssetKind::Shader))
+            .chain(file_icon(AssetKind::Model))
             .chain(object_icon(&SceneObject {
                 mesh_renderer: Some(mesh_renderer()),
                 ..SceneObject::default()
@@ -420,7 +425,7 @@ mod tests {
         let mut object = SceneObject::default();
         assert_eq!(object_icon(&object), Some("empty-object"));
         object.mesh_renderer = Some(mesh_renderer());
-        assert_eq!(object_icon(&object), Some("cube"));
+        assert_eq!(object_icon(&object), Some("mesh-cube"));
         object.spot_light = Some(Default::default());
         assert_eq!(object_icon(&object), Some("spot-light"));
         object.point_light = Some(Default::default());
