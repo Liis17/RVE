@@ -226,6 +226,7 @@ pub struct EditorApp {
     gpu: Option<GpuState>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
+    native_drag: crate::file_drag::NativeDrag,
     console_overlay: ConsoleOverlay,
     bridge: UiBridge,
     engine_log: Arc<Mutex<ConsoleBuffer>>,
@@ -280,6 +281,7 @@ impl EditorApp {
             gpu: None,
             egui_ctx: egui::Context::default(),
             egui_state: None,
+            native_drag: Default::default(),
             console_overlay: ConsoleOverlay::default(),
             bridge: UiBridge::default(),
             engine_log: Arc::new(Mutex::new(ConsoleBuffer::default())),
@@ -329,7 +331,9 @@ impl EditorApp {
         state.scroll_navigation = user.scroll_navigation;
         state.play_in_process = user.play_in_process;
         state.recent_projects = user.recent_projects.clone();
-        let preferences = Preferences::default();
+        state.external_editor.ide = user.ide.resolve(&crate::ide::detect());
+        let mut preferences = Preferences::default();
+        preferences.set_ide(user.ide.clone());
         Self {
             state,
             control_click: false,
@@ -346,6 +350,7 @@ impl EditorApp {
             gpu: None,
             egui_ctx: egui::Context::default(),
             egui_state: None,
+            native_drag: Default::default(),
             console_overlay: ConsoleOverlay::default(),
             bridge: UiBridge::default(),
             engine_log,
@@ -397,6 +402,84 @@ impl EditorApp {
             play.clear_input();
         }
         true
+    }
+
+    /// Открывает проект из UI. Если ему не хватает частей для запуска и сборки, вместо открытия
+    /// показывает окно восстановления.
+    fn request_open_project(&mut self, dir: &Path) -> Result<(), String> {
+        match crate::project_repair::inspect(dir) {
+            Ok(plan) if !plan.steps.is_empty() => {
+                self.state.project_repair = Some(crate::project_repair::ProjectRepairDialog::new(
+                    dir.to_owned(),
+                    plan,
+                ));
+                Ok(())
+            }
+            Ok(plan) => {
+                self.open_project(dir, true)?;
+                for warning in plan.warnings {
+                    self.state.log.push(LogLevel::Warn, warning);
+                }
+                Ok(())
+            }
+            Err(_) => self.open_project(dir, true),
+        }
+    }
+
+    /// Выполняет следующий шаг восстановления проекта; `true` — нужен ещё кадр.
+    fn project_repair_tick(&mut self) -> bool {
+        use crate::project_repair::RepairPhase;
+        let Some(dialog) = &mut self.state.project_repair else {
+            return false;
+        };
+        match dialog.phase {
+            RepairPhase::Running { done } if done < dialog.plan.steps.len() => {
+                dialog.phase = match dialog.plan.steps[done].apply(&dialog.dir) {
+                    Ok(()) => RepairPhase::Running { done: done + 1 },
+                    Err(error) => RepairPhase::Failed(error),
+                };
+                true
+            }
+            RepairPhase::Running { .. } => {
+                let dir = dialog.dir.clone();
+                let warnings = dialog.plan.warnings.clone();
+                let result = self.open_project(&dir, true);
+                for warning in warnings {
+                    self.state.log.push(LogLevel::Warn, warning);
+                }
+                let phase = match result {
+                    Err(error) => Some(RepairPhase::Failed(error)),
+                    Ok(()) if self.state.scripts_job.is_some() => {
+                        Some(RepairPhase::BuildingScripts)
+                    }
+                    Ok(()) => None,
+                };
+                self.set_project_repair_phase(phase);
+                true
+            }
+            RepairPhase::BuildingScripts if self.state.scripts_job.is_none() => {
+                let phase = (self.state.build_succeeded == Some(false)).then(|| {
+                    RepairPhase::Failed(
+                        "Сборка Rust-скриптов не удалась; подробности в консоли".to_owned(),
+                    )
+                });
+                self.set_project_repair_phase(phase);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `None` закрывает окно восстановления.
+    fn set_project_repair_phase(&mut self, phase: Option<crate::project_repair::RepairPhase>) {
+        match phase {
+            Some(phase) => {
+                if let Some(dialog) = &mut self.state.project_repair {
+                    dialog.phase = phase;
+                }
+            }
+            None => self.state.project_repair = None,
+        }
     }
 
     fn open_project(&mut self, dir: &Path, build_scripts: bool) -> Result<(), String> {
@@ -826,6 +909,16 @@ impl EditorApp {
         }
     }
 
+    /// Сохраняет редактор кода, выбранный во вкладке External Tools.
+    fn apply_ide_preference(&mut self) {
+        let Some(setting) = self.preferences.take_pending_ide() else {
+            return;
+        };
+        self.state.external_editor.ide = setting.resolve(&crate::ide::detect());
+        self.user_settings.ide = setting;
+        self.save_settings();
+    }
+
     fn apply_mcp_preferences(&mut self) {
         let Some(mut settings) = self.preferences.take_pending() else {
             return;
@@ -1219,13 +1312,13 @@ impl EditorApp {
             }
             Action::OpenProject => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder()
-                    && let Err(error) = self.open_project(&dir, true)
+                    && let Err(error) = self.request_open_project(&dir)
                 {
                     self.state.log.error(error);
                 }
             }
             Action::OpenProjectAt(dir) => {
-                if let Err(error) = self.open_project(&dir, true) {
+                if let Err(error) = self.request_open_project(&dir) {
                     self.state.log.error(error);
                 }
             }
@@ -2038,6 +2131,22 @@ impl EditorApp {
                 Action::RestoreAutosave(index) => self.restore_autosave(index),
                 Action::DiscardAutosave => self.discard_autosave(),
                 Action::KeepAutosave => self.state.recovery_prompt = None,
+                Action::RepairProject => {
+                    if let Some(dialog) = &mut self.state.project_repair {
+                        dialog.phase = crate::project_repair::RepairPhase::Running { done: 0 };
+                    }
+                }
+                Action::OpenProjectUnrepaired => {
+                    if let Some(dialog) = self.state.project_repair.take() {
+                        if let Err(error) = self.open_project(&dialog.dir, true) {
+                            self.state.log.error(error);
+                        }
+                        for warning in dialog.plan.warnings {
+                            self.state.log.push(LogLevel::Warn, warning);
+                        }
+                    }
+                }
+                Action::CloseProjectRepair => self.state.project_repair = None,
                 Action::SaveThen(then) => {
                     if self.save(false) {
                         match self.state.save_project_prefabs() {
@@ -2104,6 +2213,47 @@ impl EditorApp {
         }
     }
 
+    /// Передаёт перетаскивание Project системному файловому drag-and-drop.
+    fn export_file_drag(&mut self, window: &Window) {
+        let Some(payload) = egui::DragAndDrop::payload::<crate::state::AssetDrag>(&self.egui_ctx)
+        else {
+            return;
+        };
+        if self.native_drag.is_active() || self.state.project_files.drag_paths().is_empty() {
+            return;
+        }
+        let Some(egui_state) = &mut self.egui_state else {
+            return;
+        };
+        if !crate::file_drag::can_export(&self.egui_ctx, egui_state.egui_input()) {
+            return;
+        }
+        let Some(project) = &self.state.project else {
+            return;
+        };
+        let icon = ui::project_panel::drag_icon(&self.state.asset_tree, &payload.0);
+        let export = crate::file_drag::prepare(
+            &project.assets_dir,
+            self.state.project_files.drag_paths(),
+            icon,
+        );
+        self.state.project_files.cancel_drag();
+        crate::file_drag::release_pointer(&self.egui_ctx, egui_state.egui_input_mut());
+        let proxy = self.proxy.clone();
+        if let Err(error) = export.and_then(|export| {
+            self.native_drag.start(window, export, move || {
+                if let Some(proxy) = &proxy {
+                    proxy.wake();
+                }
+            })
+        }) {
+            self.state
+                .log
+                .error(format!("Не удалось перетащить файлы из редактора: {error}"));
+        }
+        window.request_redraw();
+    }
+
     /// Рисует кадр; ошибка renderer завершает приложение.
     fn draw_frame(&mut self, window: &Window) -> Result<(), RenderError> {
         self.drain_engine_log();
@@ -2146,6 +2296,13 @@ impl EditorApp {
             latency.marker(frame_id, LatencyMarker::SimulationStart);
         }
         let mut raw_input = egui_state.take_egui_input(window);
+        #[cfg(windows)]
+        if !raw_input.hovered_files.is_empty()
+            && let Some(position) =
+                crate::file_drag::external_hover_position(window, self.egui_ctx.pixels_per_point())
+        {
+            raw_input.events.push(egui::Event::PointerMoved(position));
+        }
         if cfg!(target_os = "macos") {
             crate::gestures::remap_control_click(&mut raw_input.events, &mut self.control_click);
         }
@@ -2603,8 +2760,8 @@ fn render_scene_frame(
         .as_ref()
         .and_then(capture::CaptureJob::offscreen_frame);
     let preview_asset = state
-        .inspected_asset
-        .clone()
+        .inspected_material()
+        .map(str::to_owned)
         .or_else(|| state.material_preview_asset.clone());
     let preview_primitive = state.material_preview_primitive;
     let preview_yaw = state.material_preview_yaw;
@@ -3098,7 +3255,7 @@ impl WindowHandler for EditorApp {
             .log
             .info(format!("RVE Editor {}", crate::VERSION));
         if let Some(project) = self.initial_project.take()
-            && let Err(error) = self.open_project(&project, true)
+            && let Err(error) = self.request_open_project(&project)
         {
             self.state.log.error(error);
         }
@@ -3163,6 +3320,28 @@ impl WindowHandler for EditorApp {
             self.state.view_commands.push(command);
             window.request_redraw();
         }
+        // Системный drag, вернувшийся в исходное окно, не должен импортировать собственные файлы.
+        if self.native_drag.is_active()
+            && matches!(
+                event,
+                WindowEvent::DroppedFile(_)
+                    | WindowEvent::HoveredFile(_)
+                    | WindowEvent::HoveredFileCancelled
+            )
+        {
+            return;
+        }
+        if !self.state.project_files.drag_paths().is_empty()
+            && matches!(
+                event,
+                WindowEvent::CursorLeft { .. } | WindowEvent::CursorMoved { .. }
+            )
+        {
+            let size = window.inner_size();
+            if crate::file_drag::leaves_window(event, [size.width, size.height]) {
+                self.export_file_drag(window);
+            }
+        }
         if let WindowEvent::DroppedFile(path) = event
             && self.state.project.is_some()
         {
@@ -3199,9 +3378,13 @@ impl WindowHandler for EditorApp {
     }
 
     fn update(&mut self, window: &Window) -> bool {
+        if self.native_drag.poll_finished() {
+            window.request_redraw();
+        }
         // Здесь, а не в кадре: при простое окно просыпается к сроку без перерисовки.
         let now = Instant::now();
         self.apply_mcp_preferences();
+        self.apply_ide_preference();
         let previous_mcp_status = self.mcp_host.status().clone();
         self.mcp_host.apply_settings(
             &self.user_settings.mcp,
@@ -3253,6 +3436,7 @@ impl WindowHandler for EditorApp {
         let previews_pending = self.state.previews.has_pending();
         let build_output = self.poll_build();
         let scripts_output = self.poll_scripts_build();
+        let repair_pending = self.project_repair_tick();
         let play_output = self.poll_play_process(now);
         let background_pending = self.background_pending();
         if let Some(deadline) = self.repaint_at
@@ -3263,6 +3447,7 @@ impl WindowHandler for EditorApp {
         } else if previews_pending
             || build_output
             || scripts_output
+            || repair_pending
             || play_output
             || background_pending
         {
@@ -3461,6 +3646,69 @@ fn numpad_command(code: KeyCode, ctrl: bool) -> Option<ViewCommand> {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
+
+    /// Проект без `bootstrap.rves`: окно восстановления, затем Repair или открытие без изменений.
+    fn project_without_bootstrap(name: &str) -> PathBuf {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rve-editor-repair-{name}-{id}"));
+        std::fs::create_dir_all(root.join("Assets/scenes")).unwrap();
+        std::fs::write(
+            root.join("project.rveproject"),
+            "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Assets/scenes/start.rvescene"),
+            "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn opening_a_broken_project_repairs_it_from_the_dialog() {
+        let root = project_without_bootstrap("repair");
+        let mut app = EditorApp::new(None, None, None, false);
+        app.request_open_project(&root).unwrap();
+        assert!(app.state.project.is_none());
+        let dialog = app.state.project_repair.as_ref().unwrap();
+        assert_eq!(dialog.phase, crate::project_repair::RepairPhase::Confirm);
+        assert_eq!(dialog.plan.steps.len(), 1);
+        assert!(!root.join("bootstrap.rves").exists());
+
+        app.state.action(Action::RepairProject);
+        app.run_actions();
+        let mut ticks = 0;
+        while app.project_repair_tick() {
+            ticks += 1;
+            assert!(ticks < 10, "восстановление не завершилось");
+        }
+
+        assert!(app.state.project_repair.is_none());
+        assert!(app.state.project.is_some());
+        assert!(root.join("bootstrap.rves").is_file());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_without_repair_keeps_the_project_files() {
+        let root = project_without_bootstrap("skip");
+        let mut app = EditorApp::new(None, None, None, false);
+        app.request_open_project(&root).unwrap();
+
+        app.state.action(Action::OpenProjectUnrepaired);
+        app.run_actions();
+
+        assert!(app.state.project_repair.is_none());
+        assert!(app.state.project.is_some());
+        assert!(!root.join("bootstrap.rves").exists());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn play_save_schema_reads_the_lua_migration_from_project_resources() {

@@ -1,24 +1,390 @@
-//! Inspector for `.rvemat` and `.rveshader` project assets.
+//! Inspector for files and folders selected in Project: materials and shaders, physics
+//! materials, camera settings, post-processing and a summary with actions for other assets.
 
 use crate::assets_fs::AssetKind;
+use crate::icons::{file_icon, folder_icon};
 use crate::materials::{material_to_toml_value, shader_schema, sorted_paths};
-use crate::state::EditorState;
+use crate::project::OpenProject;
+use crate::state::{Action, EditorState};
 use engine_files::VirtualPath;
 use engine_scene::{
-    MaterialAlphaMode, MaterialAsset, ShaderProperty, ShaderPropertyDefault, ShaderPropertyKind,
+    CameraSettings, CombineMode, MaterialAlphaMode, MaterialAsset, PhysicsMaterialSettings,
+    PostProcessSettings, ShaderProperty, ShaderPropertyDefault, ShaderPropertyKind,
 };
 use std::collections::BTreeSet;
 
+/// Файл настроек, открытый в Inspector: значения прочитаны с диска при выборе в Project.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssetEdit {
+    pub path: String,
+    /// Ошибка чтения или разбора показывается в Inspector вместо полей.
+    pub data: Result<AssetData, String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssetData {
+    /// Каждое изменение сразу записывается в файл.
+    PhysicsMaterial(PhysicsMaterialSettings),
+    /// Черновик записывается кнопкой Save, чтобы мир не пересобирался на каждом кадре drag.
+    CameraSettings {
+        saved: CameraSettings,
+        draft: CameraSettings,
+    },
+    PostProcess {
+        saved: PostProcessSettings,
+        draft: Box<PostProcessSettings>,
+    },
+}
+
+impl AssetEdit {
+    /// Читает файл настроек; для остальных видов ресурсов — `None`.
+    pub fn load(project: &OpenProject, path: &str) -> Option<Self> {
+        let kind = AssetKind::of(path);
+        if !matches!(
+            kind,
+            AssetKind::PhysicsMaterial | AssetKind::CameraSettings | AssetKind::PostProcess
+        ) {
+            return None;
+        }
+        let data = project.read_text(path).and_then(|source| match kind {
+            AssetKind::PhysicsMaterial => PhysicsMaterialSettings::parse(path, &source)
+                .map(AssetData::PhysicsMaterial)
+                .map_err(|error| error.to_string()),
+            AssetKind::CameraSettings => CameraSettings::parse(path, &source)
+                .map(|saved| AssetData::CameraSettings {
+                    saved,
+                    draft: saved,
+                })
+                .map_err(|error| error.to_string()),
+            _ => PostProcessSettings::parse(path, &source)
+                .map(|saved| AssetData::PostProcess {
+                    draft: Box::new(saved.clone()),
+                    saved,
+                })
+                .map_err(|error| error.to_string()),
+        });
+        Some(Self {
+            path: path.to_owned(),
+            data,
+        })
+    }
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    let is_dir = super::project_panel::find_folder(&state.asset_tree, path).is_some();
+    let kind = AssetKind::of(path);
     egui::ScrollArea::vertical()
         .auto_shrink(false)
-        .show(ui, |ui| match AssetKind::of(path) {
+        .show(ui, |ui| match kind {
+            _ if is_dir => show_folder(ui, state, path),
             AssetKind::Material => show_material(ui, state, path),
             AssetKind::Shader => show_shader(ui, state, path),
+            AssetKind::PhysicsMaterial | AssetKind::CameraSettings | AssetKind::PostProcess => {
+                asset_header(ui, state, path, kind);
+                show_settings(ui, state, path);
+            }
             _ => {
-                ui.label("Ассет не выбран");
+                asset_header(ui, state, path, kind);
+                show_file_actions(ui, state, path, kind);
             }
         });
+}
+
+/// Иконка, имя, вид и путь ресурса — общая шапка Inspector для файлов Project.
+fn asset_header(ui: &mut egui::Ui, state: &EditorState, path: &str, kind: AssetKind) {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ui.horizontal(|ui| {
+        if let Some(texture) = file_icon(kind).and_then(|icon| state.icons.get(icon)) {
+            let size = ui.spacing().interact_size.y * 1.5;
+            ui.image(egui::load::SizedTexture::new(
+                texture,
+                egui::vec2(size, size),
+            ));
+        }
+        ui.heading(name);
+    });
+    egui::Grid::new(("asset-header", path))
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Type");
+            ui.label(kind_title(kind));
+            ui.end_row();
+            ui.label("Path");
+            ui.label(format!("Assets/{path}"));
+            ui.end_row();
+        });
+    ui.separator();
+}
+
+/// Название вида ресурса в шапке Inspector.
+pub fn kind_title(kind: AssetKind) -> &'static str {
+    match kind {
+        AssetKind::Ui => "UI Canvas",
+        AssetKind::Scene => "Scene",
+        AssetKind::Prefab => "Prefab",
+        AssetKind::CameraSettings => "Camera Settings",
+        AssetKind::PostProcess => "Post Process",
+        AssetKind::ScreenShader => "Screen Shader",
+        AssetKind::PhysicsMaterial => "Physics Material",
+        AssetKind::Material => "Material",
+        AssetKind::Shader => "Shader",
+        AssetKind::Model => "Model",
+        AssetKind::Texture => "Texture",
+        AssetKind::Hdr => "HDR Texture",
+        AssetKind::Audio => "Audio Clip",
+        AssetKind::Script => "Lua Script",
+        AssetKind::Other => "File",
+    }
+}
+
+fn show_folder(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let count = super::project_panel::find_folder(&state.asset_tree, path).map_or(0, <[_]>::len);
+    ui.horizontal(|ui| {
+        if let Some(texture) = state.icons.get(folder_icon(name, count > 0)) {
+            let size = ui.spacing().interact_size.y * 1.5;
+            ui.image(egui::load::SizedTexture::new(
+                texture,
+                egui::vec2(size, size),
+            ));
+        }
+        ui.heading(name);
+    });
+    egui::Grid::new(("folder-header", path))
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Type");
+            ui.label("Folder");
+            ui.end_row();
+            ui.label("Path");
+            ui.label(format!("Assets/{path}"));
+            ui.end_row();
+            ui.label("Items");
+            ui.label(count.to_string());
+            ui.end_row();
+        });
+    ui.separator();
+    if ui.button("Open Folder").clicked() {
+        state.current_folder = path.to_owned();
+    }
+}
+
+/// Действия для ресурсов без собственных настроек и превью текстуры.
+fn show_file_actions(ui: &mut egui::Ui, state: &mut EditorState, path: &str, kind: AssetKind) {
+    match kind {
+        AssetKind::Scene | AssetKind::Prefab => {
+            if ui.button("Open").clicked() {
+                state.action(Action::OpenScene(Some(path.to_owned())));
+            }
+        }
+        AssetKind::Ui => {
+            if ui.button("Open in UI Editor").clicked() {
+                crate::ui_editor::open(state, path);
+            }
+        }
+        AssetKind::Script | AssetKind::ScreenShader => {
+            if ui.button("Open in Editor").clicked() {
+                open_external(state, path);
+            }
+        }
+        AssetKind::Texture | AssetKind::Hdr => {
+            let project = state.project.as_ref();
+            let texture = state.previews.get(path, || {
+                project.and_then(|project| project.assets_dir.resolve(path).ok())
+            });
+            if let Some(texture) = texture {
+                let side = ui.available_width().min(256.0);
+                ui.image(egui::load::SizedTexture::new(
+                    texture,
+                    egui::vec2(side, side),
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Поля `.rvephysmat`, `.camerasettings` и `.postprocess`; во время Play только для чтения.
+fn show_settings(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    if state
+        .asset_edit
+        .as_ref()
+        .is_none_or(|edit| edit.path != path)
+    {
+        state.asset_edit = state
+            .project
+            .as_ref()
+            .and_then(|project| AssetEdit::load(project, path));
+    }
+    let Some(mut edit) = state.asset_edit.take() else {
+        return;
+    };
+    let enabled = !state.is_playing();
+    match &mut edit.data {
+        Err(error) => {
+            ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+        }
+        Ok(AssetData::PhysicsMaterial(settings)) => {
+            let changed = ui
+                .add_enabled_ui(enabled, |ui| physics_material_fields(ui, settings))
+                .inner;
+            if changed
+                && let Some(project) = state.project.as_ref()
+                && let Ok(virtual_path) = VirtualPath::parse(path)
+                && let Err(error) = project.save_physics_material(&virtual_path, settings)
+            {
+                state.log.error(error);
+            }
+        }
+        Ok(AssetData::CameraSettings { saved, draft }) => {
+            ui.add_enabled_ui(enabled, |ui| camera_settings_fields(ui, path, draft));
+            if let Some(save) = save_revert(ui, enabled, draft != saved) {
+                if !save {
+                    *draft = *saved;
+                } else if let Ok(virtual_path) = VirtualPath::parse(path)
+                    && state.save_camera_settings(&virtual_path, *draft)
+                {
+                    *saved = *draft;
+                }
+            }
+        }
+        Ok(AssetData::PostProcess { saved, draft }) => {
+            let lut_options = super::inspector::lut_options(state);
+            ui.add_enabled_ui(enabled, |ui| {
+                super::inspector::post_process_sections(ui, draft, &lut_options);
+            });
+            if let Some(save) = save_revert(ui, enabled, **draft != *saved) {
+                if !save {
+                    **draft = saved.clone();
+                } else if let Ok(virtual_path) = VirtualPath::parse(path)
+                    && state.save_post_process(&virtual_path, (**draft).clone())
+                {
+                    *saved = (**draft).clone();
+                }
+            }
+        }
+    }
+    state.asset_edit = Some(edit);
+}
+
+/// Кнопки Save и Revert черновика; `Some(true)` — Save, `Some(false)` — Revert.
+fn save_revert(ui: &mut egui::Ui, enabled: bool, dirty: bool) -> Option<bool> {
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(enabled && dirty, egui::Button::new("Save"))
+            .clicked()
+        {
+            return Some(true);
+        }
+        ui.add_enabled(enabled && dirty, egui::Button::new("Revert"))
+            .clicked()
+            .then_some(false)
+    })
+    .inner
+}
+
+fn physics_material_fields(ui: &mut egui::Ui, settings: &mut PhysicsMaterialSettings) -> bool {
+    let mut changed = false;
+    egui::Grid::new("physics_material_fields")
+        .num_columns(2)
+        .show(ui, |ui| {
+            changed |= field_drag(
+                ui,
+                "Static Friction",
+                &mut settings.static_friction,
+                0.0..=f32::MAX,
+            );
+            changed |= field_drag(
+                ui,
+                "Dynamic Friction",
+                &mut settings.dynamic_friction,
+                0.0..=f32::MAX,
+            );
+            changed |= field_drag(ui, "Bounciness", &mut settings.bounciness, 0.0..=1.0);
+            changed |= combine_row(ui, "Friction Combine", &mut settings.friction_combine);
+            changed |= combine_row(ui, "Bounce Combine", &mut settings.bounce_combine);
+        });
+    changed
+}
+
+fn camera_settings_fields(ui: &mut egui::Ui, path: &str, settings: &mut CameraSettings) {
+    use super::inspector::{ANTI_ALIASING_OPTIONS, anti_aliasing_label};
+    egui::Grid::new(("camera_settings_fields", path))
+        .num_columns(2)
+        .show(ui, |ui| {
+            let projection = &mut settings.projection;
+            field_drag(ui, "Field of View", &mut projection.fov_deg, 1.0..=179.0);
+            // Диапазоны держат near < far, чтобы черновик всегда проходил проверку файла.
+            field_drag(
+                ui,
+                "Near",
+                &mut projection.near,
+                0.001..=projection.far - 0.001,
+            );
+            field_drag(
+                ui,
+                "Far",
+                &mut projection.far,
+                projection.near + 0.001..=f32::MAX,
+            );
+            let render = &mut settings.render;
+            field_drag(ui, "Render Scale", &mut render.render_scale, 0.1..=1.0);
+            ui.label("Clear Color");
+            ui.color_edit_button_rgb(&mut render.clear_color);
+            ui.end_row();
+            ui.label("Anti-Aliasing");
+            egui::ComboBox::from_id_salt(("camera_settings_aa", path))
+                .selected_text(anti_aliasing_label(render.anti_aliasing))
+                .show_ui(ui, |ui| {
+                    for (value, label) in ANTI_ALIASING_OPTIONS {
+                        ui.selectable_value(&mut render.anti_aliasing, value, label);
+                    }
+                });
+            ui.end_row();
+        });
+}
+
+fn field_drag(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    ui.label(label);
+    let changed = ui
+        .add(egui::DragValue::new(value).speed(0.01).range(range))
+        .changed();
+    ui.end_row();
+    changed
+}
+
+fn combine_row(ui: &mut egui::Ui, label: &str, mode: &mut CombineMode) -> bool {
+    ui.label(label);
+    let before = *mode;
+    egui::ComboBox::from_id_salt(label)
+        .selected_text(combine_label(*mode))
+        .show_ui(ui, |ui| {
+            for option in [
+                CombineMode::Average,
+                CombineMode::Minimum,
+                CombineMode::Multiply,
+                CombineMode::Maximum,
+            ] {
+                ui.selectable_value(mode, option, combine_label(option));
+            }
+        });
+    ui.end_row();
+    *mode != before
+}
+
+fn combine_label(mode: CombineMode) -> &'static str {
+    match mode {
+        CombineMode::Average => "Average",
+        CombineMode::Minimum => "Minimum",
+        CombineMode::Multiply => "Multiply",
+        CombineMode::Maximum => "Maximum",
+    }
 }
 
 fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {

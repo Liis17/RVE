@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Character Controller">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#97F3D1"/>
+      <stop offset="1" stop-color="#3BC99B"/>
+    </linearGradient>
+  </defs>
+  <g color="#64DDB6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M16 26V21a16 16 0 0 1 32 0v5 M16 39v4a16 16 0 0 0 32 0v-4" stroke="#64DDB6" stroke-width="3.3"/>
+    <circle cx="32" cy="19" r="4.5" fill="url(#tone)" stroke="none" stroke-width="3.2"/>
+    <path d="M32 27V36 M24 29 32 31 40 29 M25 46 32 36 39 46" stroke="#64DDB6" stroke-width="3.3"/>
+  </g>
+</svg>

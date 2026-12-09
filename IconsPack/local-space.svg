@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Local Space">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#91E8FF"/>
+      <stop offset="1" stop-color="#55C3ED"/>
+    </linearGradient>
+  </defs>
+  <g color="#68CFF3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 10 51 21 32 32 13 21Z M13 21 32 32V53L13 42Z M51 21 32 32V53L51 42Z" fill="url(#tone)" fill-opacity=".18"/>
+    <path d="M32 10 51 21 32 32 13 21Z M13 21V42L32 53 51 42V21 M32 32V53" stroke="#68CFF3" stroke-width="3.3"/>
+    <circle cx="32" cy="32" r="4.4" fill="url(#tone)" stroke="none" stroke-width="3.2"/>
+  </g>
+</svg>

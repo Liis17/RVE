@@ -470,22 +470,62 @@ fn show_play_network(ui: &mut egui::Ui, state: &mut EditorState, playing: bool) 
     });
 }
 
+/// Кнопка инструмента с иконкой из `IconsPack`; без загруженных иконок — только подпись.
+fn tool_button(
+    ui: &mut egui::Ui,
+    state: &EditorState,
+    icon: &str,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let image = state.icons.get(icon).map(|texture| {
+        let size = ui.spacing().interact_size.y - 4.0;
+        egui::Image::new(egui::load::SizedTexture::new(
+            texture,
+            egui::vec2(size, size),
+        ))
+    });
+    ui.add(egui::Button::opt_image_and_text(image, Some(label.into())).selected(selected))
+}
+
 fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
-    for (tool, label, tip) in [
-        (GizmoTool::Move, "Move", "Перемещение (W)"),
-        (GizmoTool::Rotate, "Rotate", "Вращение (E)"),
-        (GizmoTool::Scale, "Scale", "Масштаб (R)"),
+    let [
+        move_icon,
+        rotate_icon,
+        scale_icon,
+        world_icon,
+        local_icon,
+        snap_icon,
+    ] = crate::icons::TOOL_ICONS;
+    for (tool, icon, label, tip) in [
+        (GizmoTool::Move, move_icon, "Move", "Перемещение (W)"),
+        (GizmoTool::Rotate, rotate_icon, "Rotate", "Вращение (E)"),
+        (GizmoTool::Scale, scale_icon, "Scale", "Масштаб (R)"),
     ] {
-        ui.selectable_value(&mut state.tool, tool, label)
-            .on_hover_text(tip);
+        if tool_button(ui, state, icon, label, state.tool == tool)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            state.tool = tool;
+        }
     }
     ui.separator();
-    ui.selectable_value(&mut state.space, GizmoSpace::Global, "Global");
-    ui.selectable_value(&mut state.space, GizmoSpace::Local, "Local");
+    for (space, icon, label) in [
+        (GizmoSpace::Global, world_icon, "Global"),
+        (GizmoSpace::Local, local_icon, "Local"),
+    ] {
+        if tool_button(ui, state, icon, label, state.space == space).clicked() {
+            state.space = space;
+        }
+    }
     ui.separator();
+    if tool_button(ui, state, snap_icon, "Snap", state.snap.enabled)
+        .on_hover_text("Привязка к шагу; без неё действует при удержании Ctrl")
+        .clicked()
+    {
+        state.snap.enabled = !state.snap.enabled;
+    }
     let snap = &mut state.snap;
-    ui.toggle_value(&mut snap.enabled, "Snap")
-        .on_hover_text("Привязка к шагу; без неё действует при удержании Ctrl");
     ui.add(snap_step(&mut snap.move_step, "Move ", ""));
     ui.add(snap_step(&mut snap.rotate_step_deg, "Rotate ", "°"));
     ui.add(snap_step(&mut snap.scale_step, "Scale ", ""));

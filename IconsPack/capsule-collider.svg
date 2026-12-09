@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Capsule Collider">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#97F3D1"/>
+      <stop offset="1" stop-color="#3BC99B"/>
+    </linearGradient>
+  </defs>
+  <g color="#64DDB6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="19" y="8" width="26" height="48" rx="13" fill="url(#tone)" fill-opacity=".14" stroke="#64DDB6" stroke-width="3.4"/>
+    <path d="M20 23Q32 31 44 23 M20 41Q32 33 44 41" stroke="#64DDB6" stroke-width="2.6"/>
+  </g>
+</svg>

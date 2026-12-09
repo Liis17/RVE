@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Area Light">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFF2B0"/>
+      <stop offset="1" stop-color="#F4B927"/>
+    </linearGradient>
+  </defs>
+  <g color="#FFD54A" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M15 15H49V26H15Z" fill="url(#tone)" fill-opacity=".25"/>
+    <rect x="14" y="14" width="36" height="12" rx="3" fill="none" stroke="#FFD54A" stroke-width="3.2"/>
+    <path d="M18 33 12 46 M27 34 25 50 M37 34 39 50 M46 33 52 46" stroke="#FFD54A" stroke-width="3.3"/>
+  </g>
+</svg>

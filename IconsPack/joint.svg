@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Joint">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#97F3D1"/>
+      <stop offset="1" stop-color="#3BC99B"/>
+    </linearGradient>
+  </defs>
+  <g color="#64DDB6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M17 42 32 26 47 42" stroke="currentColor" stroke-width="4.2"/>
+    <circle cx="32" cy="25" r="7" fill="url(#tone)" stroke="currentColor" stroke-width="3.2"/>
+    <circle cx="15" cy="45" r="5" fill="url(#tone)" stroke="currentColor" stroke-width="3.2"/>
+    <circle cx="49" cy="45" r="5" fill="url(#tone)" stroke="currentColor" stroke-width="3.2"/>
+  </g>
+</svg>

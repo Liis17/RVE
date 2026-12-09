@@ -232,6 +232,45 @@ fn without_a_project_only_the_start_screen_is_available() {
 }
 
 #[test]
+fn narrow_project_tab_keeps_its_paint_inside_the_tab_body() {
+    use egui_dock::TabViewer;
+
+    let mut harness = Harness::new();
+    harness.state.asset_tree = vec![crate::assets_fs::AssetEntry {
+        name: "notes.txt".into(),
+        path: "notes.txt".into(),
+        is_dir: false,
+        children: Vec::new(),
+    }];
+    for width in [120.0, 240.0, 500.0, 240.0] {
+        let body = Rect::from_min_size(pos2(20.0, 100.0), vec2(width, 280.0));
+        for _ in 0..3 {
+            let input = harness.input(Vec::new());
+            let mut output = harness.ctx.run_ui(input, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+                child.set_clip_rect(body);
+                EditorTabs {
+                    state: &mut harness.state,
+                }
+                .ui(&mut child, &mut Tab::Project);
+            });
+            output.textures_delta.clear();
+            for shape in &output.shapes {
+                let painted = shape
+                    .shape
+                    .visual_bounding_rect()
+                    .intersect(shape.clip_rect);
+                assert!(
+                    painted.is_negative() || body.contains_rect(painted),
+                    "paint outside tab: {painted:?}, clip: {:?}",
+                    shape.clip_rect
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn clicking_a_hierarchy_row_selects_the_object() {
     let mut harness = Harness::new();
     for _ in 0..2 {
@@ -764,6 +803,49 @@ fn recovery_prompt_shows_read_errors_without_restore_and_keep_emits_keep() {
         vec![button(at, PointerButton::Primary, false)],
     );
     assert_eq!(harness.state.actions, [Action::KeepAutosave]);
+}
+
+#[test]
+fn project_repair_lists_problems_offers_repair_and_then_shows_progress() {
+    use crate::project_repair::{ProjectRepairDialog, RepairPhase, RepairPlan, RepairStep};
+    let mut harness = Harness::new();
+    harness.state.project_repair = Some(ProjectRepairDialog::new(
+        "broken".into(),
+        RepairPlan {
+            steps: vec![RepairStep::CreateBootstrap {
+                title: "Game".to_owned(),
+            }],
+            warnings: vec!["предупреждение восстановления".to_owned()],
+        },
+    ));
+
+    let mut dock = default_layout();
+    let mut frame = |harness: &mut Harness, events: Vec<Event>| {
+        let input = harness.input(events);
+        let state = &mut harness.state;
+        let mut output = harness.ctx.run_ui(input, |ui| show(ui, state, &mut dock));
+        output.textures_delta.clear();
+        output.shapes
+    };
+    // Окно получает размер на втором кадре: надписи первого кадра могут отсутствовать.
+    frame(&mut harness, Vec::new());
+    let shapes = frame(&mut harness, Vec::new());
+    assert!(find_text(&shapes, "• Создать bootstrap.rves").is_some());
+    assert!(find_text(&shapes, "предупреждение восстановления").is_some());
+    assert!(find_text(&shapes, "Open without repair").is_some());
+    let at = find_text(&shapes, "Repair").expect("Repair is shown");
+    frame(&mut harness, vec![Event::PointerMoved(at)]);
+    frame(&mut harness, vec![button(at, PointerButton::Primary, true)]);
+    frame(
+        &mut harness,
+        vec![button(at, PointerButton::Primary, false)],
+    );
+    assert_eq!(harness.state.actions, [Action::RepairProject]);
+
+    harness.state.project_repair.as_mut().unwrap().phase = RepairPhase::Running { done: 0 };
+    let shapes = frame(&mut harness, Vec::new());
+    assert!(find_text(&shapes, "Создать bootstrap.rves").is_some());
+    assert!(find_text(&shapes, "Repair").is_none());
 }
 
 #[test]
@@ -2262,6 +2344,93 @@ fn project_mouse_selection_supports_ctrl_shift_marquee_and_blank_click() {
 }
 
 #[test]
+fn project_drag_preview_follows_the_pointer_and_disappears_on_cancel() {
+    for tree_source in [false, true] {
+        let fixture = ProjectFixture::new("");
+        fixture.write_asset("a/file.txt", "a");
+        fixture.write_asset("b/file.txt", "b");
+        let mut h = Harness::new();
+        open_asset_fixture(&mut h, &fixture);
+        let labels = project_panel_frame(&mut h, Vec::new());
+        let a = if tree_source {
+            position_of(&labels, "a")
+        } else {
+            last_position_of(&labels, "a")
+        };
+        let b = if tree_source {
+            position_of(&labels, "b")
+        } else {
+            last_position_of(&labels, "b")
+        };
+        project_click_with(&mut h, a, Modifiers::NONE);
+        project_click_with(&mut h, b, Modifiers::CTRL);
+        project_panel_frame(&mut h, vec![Event::PointerMoved(a)]);
+        project_panel_frame(&mut h, vec![button(a, PointerButton::Primary, true)]);
+        let pointer = pos2(700.0, 400.0);
+        for _ in 0..2 {
+            project_panel_frame(&mut h, vec![Event::PointerMoved(pointer)]);
+        }
+        let labels = project_panel_frame(&mut h, Vec::new());
+        let preview = position_of(&labels, "2 items");
+        assert!(preview.x > pointer.x && preview.y > pointer.y);
+        assert!(last_position_of(&labels, "a").x > pointer.x);
+        let next_pointer = pointer + vec2(80.0, -100.0);
+        let labels = project_panel_frame(&mut h, vec![Event::PointerMoved(next_pointer)]);
+        let next_preview = position_of(&labels, "2 items");
+        assert!((next_preview - preview - (next_pointer - pointer)).length() < 1.0);
+        let labels = project_panel_frame(&mut h, vec![key(egui::Key::Escape)]);
+        assert!(!labels.iter().any(|(text, _)| text == "2 items"));
+        project_panel_frame(&mut h, vec![button(pointer, PointerButton::Primary, false)]);
+        assert!(fixture.0.join("Assets/a/file.txt").is_file());
+        assert!(fixture.0.join("Assets/b/file.txt").is_file());
+    }
+}
+
+#[test]
+fn external_drag_preview_names_the_folder_and_destination_and_clears_on_leave() {
+    let fixture = ProjectFixture::new("");
+    let folder = fixture.0.join("Incoming");
+    std::fs::create_dir(&folder).unwrap();
+    let file = fixture.0.join("incoming.txt");
+    std::fs::write(&file, "text").unwrap();
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let mut dock = default_layout();
+    for pointer in [pos2(450.0, 300.0), pos2(600.0, 350.0)] {
+        for frame in 0..2 {
+            let mut input = h.input(vec![Event::PointerMoved(pointer)]);
+            input.hovered_files = vec![
+                egui::HoveredFile {
+                    path: Some(folder.clone()),
+                    ..Default::default()
+                },
+                egui::HoveredFile {
+                    path: Some(file.clone()),
+                    ..Default::default()
+                },
+            ];
+            let mut output = h.ctx.run_ui(input, |ui| show(ui, &mut h.state, &mut dock));
+            output.textures_delta.clear();
+            let labels = texts(&output.shapes);
+            if frame == 1 {
+                position_of(&labels, "2 items");
+                let preview = position_of(&labels, "Incoming");
+                assert!(preview.x > pointer.x && preview.y > pointer.y);
+                position_of(&labels, "Copy into Assets");
+            }
+        }
+    }
+    let input = h.input(Vec::new());
+    let mut output = h.ctx.run_ui(input, |ui| show(ui, &mut h.state, &mut dock));
+    output.textures_delta.clear();
+    assert!(
+        !texts(&output.shapes)
+            .iter()
+            .any(|(text, _)| text == "Copy into Assets")
+    );
+}
+
+#[test]
 fn project_drags_move_the_selection_to_tree_and_grid_folders() {
     for tree_target in [true, false] {
         let fixture = ProjectFixture::new("");
@@ -2294,6 +2463,154 @@ fn project_drags_move_the_selection_to_tree_and_grid_folders() {
             h.state.project_files.paths,
             ["dest/a.txt".into(), "dest/b.txt".into()].into()
         );
+    }
+}
+
+#[test]
+fn project_toolbar_keeps_only_the_path_and_search() {
+    let fixture = ProjectFixture::new("");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let labels = project_panel_frame(&mut h, Vec::new());
+    for gone in [
+        "New UI Canvas",
+        "New Folder",
+        "New Physics Material",
+        "Create",
+        "Import…",
+        "Delete",
+        "Show in Explorer",
+        "Show in Finder",
+    ] {
+        assert!(!labels.iter().any(|(text, _)| text == gone), "{gone}");
+    }
+    position_of(&labels, "Assets");
+    position_of(&labels, "Search");
+}
+
+#[test]
+fn project_background_menu_creates_ui_canvas_and_offers_folder_actions() {
+    let fixture = ProjectFixture::new("");
+    std::fs::create_dir(fixture.0.join("Assets/ui")).unwrap();
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    h.state.current_folder = "ui".to_owned();
+    let labels = project_panel_frame(&mut h, Vec::new());
+    let blank = position_of(&labels, "Search") + vec2(0.0, 200.0);
+    for event in [
+        Event::PointerMoved(blank),
+        button(blank, PointerButton::Secondary, true),
+        button(blank, PointerButton::Secondary, false),
+    ] {
+        project_panel_frame(&mut h, vec![event]);
+    }
+    let labels = project_panel_frame(&mut h, Vec::new());
+    position_of(&labels, "Import…");
+    #[cfg(target_os = "macos")]
+    position_of(&labels, "Show in Finder");
+    #[cfg(not(target_os = "macos"))]
+    position_of(&labels, "Show in Explorer");
+    h.click(last_position_of(&labels, "Create"), project_panel::show);
+    let labels = project_panel_frame(&mut h, Vec::new());
+    h.click(position_of(&labels, "UI Canvas"), project_panel::show);
+    h.state.current_folder.clear();
+    let input = h.input(vec![key(egui::Key::Enter)]);
+    let state = &mut h.state;
+    let mut output = h
+        .ctx
+        .run_ui(input, |ui| project_panel::show_dialog(ui.ctx(), state));
+    output.textures_delta.clear();
+    assert!(fixture.0.join("Assets/ui/Canvas.rveui").is_file());
+}
+
+#[test]
+fn project_context_delete_snapshots_all_selected_items_for_the_trash_dialog() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("a.txt", "a");
+    fixture.write_asset("b.txt", "b");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let labels = project_panel_frame(&mut h, Vec::new());
+    let a = position_of(&labels, "a.txt");
+    project_click_with(&mut h, a, Modifiers::NONE);
+    project_click_with(&mut h, position_of(&labels, "b.txt"), Modifiers::CTRL);
+    for event in [
+        Event::PointerMoved(a),
+        button(a, PointerButton::Secondary, true),
+        button(a, PointerButton::Secondary, false),
+    ] {
+        project_panel_frame(&mut h, vec![event]);
+    }
+    let labels = project_panel_frame(&mut h, Vec::new());
+    h.click(last_position_of(&labels, "Delete"), project_panel::show);
+    let Some(project_panel::ProjectDialog::Delete { paths, .. }) = &h.state.project_dialog else {
+        panic!("no trash dialog");
+    };
+    assert_eq!(paths, &["a.txt", "b.txt"]);
+    // The first modal frame measures its Area before it can paint the contents.
+    let input = h.input(Vec::new());
+    let mut output = h.ctx.run_ui(input, |ui| {
+        project_panel::show_dialog(ui.ctx(), &mut h.state)
+    });
+    output.textures_delta.clear();
+    let input = h.input(Vec::new());
+    let mut output = h.ctx.run_ui(input, |ui| {
+        project_panel::show_dialog(ui.ctx(), &mut h.state)
+    });
+    output.textures_delta.clear();
+    assert!(
+        texts(&output.shapes)
+            .iter()
+            .any(|(text, _)| text.contains("системную корзину"))
+    );
+    let input = h.input(vec![key(egui::Key::Escape)]);
+    let mut output = h.ctx.run_ui(input, |ui| {
+        project_panel::show_dialog(ui.ctx(), &mut h.state)
+    });
+    output.textures_delta.clear();
+    assert!(h.state.project_dialog.is_none());
+    assert!(fixture.0.join("Assets/a.txt").exists());
+    assert!(fixture.0.join("Assets/b.txt").exists());
+}
+
+#[test]
+fn project_context_delete_uses_the_selection_only_when_the_clicked_item_is_selected() {
+    for clicked_selected in [true, false] {
+        let fixture = ProjectFixture::new("");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fixture.write_asset(name, name);
+        }
+        let mut h = Harness::new();
+        open_asset_fixture(&mut h, &fixture);
+        let labels = project_panel_frame(&mut h, Vec::new());
+        let a = position_of(&labels, "a.txt");
+        let b = position_of(&labels, "b.txt");
+        let clicked = if clicked_selected {
+            a
+        } else {
+            position_of(&labels, "c.txt")
+        };
+        project_click_with(&mut h, a, Modifiers::NONE);
+        project_click_with(&mut h, b, Modifiers::CTRL);
+        for event in [
+            Event::PointerMoved(clicked),
+            button(clicked, PointerButton::Secondary, true),
+            button(clicked, PointerButton::Secondary, false),
+        ] {
+            project_panel_frame(&mut h, vec![event]);
+        }
+        let labels = project_panel_frame(&mut h, Vec::new());
+        h.click(last_position_of(&labels, "Delete"), project_panel::show);
+        let Some(project_panel::ProjectDialog::Delete { paths, .. }) = &h.state.project_dialog
+        else {
+            panic!("no trash dialog");
+        };
+        let expected: Vec<String> = if clicked_selected {
+            vec!["a.txt".into(), "b.txt".into()]
+        } else {
+            vec!["c.txt".into()]
+        };
+        assert_eq!(paths, &expected);
     }
 }
 
@@ -2346,6 +2663,123 @@ fn clicking_material_opens_asset_inspector_and_shader_combo_lists_project_shader
     inspector_click(&mut harness, shader_combo);
     let choices = inspector_frame(&mut harness, Vec::new());
     position_of(&choices, "shaders/surface.rveshader");
+}
+
+#[test]
+fn physics_material_selected_in_project_is_edited_in_the_inspector() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset(
+        "physics/ice.rvephysmat",
+        &engine_scene::PhysicsMaterialSettings::default()
+            .to_toml()
+            .unwrap(),
+    );
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+    harness.state.current_folder = "physics".to_owned();
+
+    let assets = project_panel_frame(&mut harness, Vec::new());
+    harness.click(position_of(&assets, "ice.rvephysmat"), project_panel::show);
+    assert_eq!(
+        harness.state.inspected_asset.as_deref(),
+        Some("physics/ice.rvephysmat")
+    );
+    assert!(harness.state.inspected_material().is_none());
+    let assets = project_panel_frame(&mut harness, Vec::new());
+    assert!(!assets.iter().any(|(text, _)| text == "Static Friction"));
+
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    position_of(&inspector, "Physics Material");
+    position_of(&inspector, "Static Friction");
+    inspector_click(&mut harness, position_of(&inspector, "Average"));
+    let choices = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, last_position_of(&choices, "Maximum"));
+    let saved = std::fs::read_to_string(fixture.0.join("Assets/physics/ice.rvephysmat")).unwrap();
+    let saved = engine_scene::PhysicsMaterialSettings::parse("ice", &saved).unwrap();
+    assert_eq!(saved.friction_combine, engine_scene::CombineMode::Maximum);
+}
+
+#[test]
+fn camera_settings_selected_in_project_are_saved_from_the_inspector() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset(
+        "cameras/main.camerasettings",
+        &engine_scene::CameraSettings::default().to_toml().unwrap(),
+    );
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+    harness.state.inspected_asset = Some("cameras/main.camerasettings".to_owned());
+
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    position_of(&inspector, "Camera Settings");
+    position_of(&inspector, "Field of View");
+    inspector_click(&mut harness, position_of(&inspector, "FXAA"));
+    let choices = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, last_position_of(&choices, "TAA"));
+    let file = fixture.0.join("Assets/cameras/main.camerasettings");
+    let read = || {
+        engine_scene::CameraSettings::parse("main", &std::fs::read_to_string(&file).unwrap())
+            .unwrap()
+            .render
+            .anti_aliasing
+    };
+    assert_eq!(read(), engine_scene::AntiAliasing::Fxaa, "draft until Save");
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&inspector, "Save"));
+    assert_eq!(read(), engine_scene::AntiAliasing::Taa);
+}
+
+#[test]
+fn post_process_not_used_by_any_camera_opens_in_the_inspector() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset(
+        "cameras/look.postprocess",
+        &engine_scene::PostProcessSettings::default()
+            .to_toml()
+            .unwrap(),
+    );
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+    harness.state.inspected_asset = Some("cameras/look.postprocess".to_owned());
+
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    position_of(&inspector, "Post Process");
+    position_of(&inspector, "Exposure");
+    position_of(&inspector, "Save");
+}
+
+#[test]
+fn scenes_and_folders_selected_in_project_show_a_summary_in_the_inspector() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset(
+        "scenes/main.rvescene",
+        "[[objects]]\nid = \"cam\"\n[objects.camera]\n",
+    );
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+
+    let assets = project_panel_frame(&mut harness, Vec::new());
+    harness.click(last_position_of(&assets, "scenes"), project_panel::show);
+    assert_eq!(harness.state.inspected_asset.as_deref(), Some("scenes"));
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    position_of(&inspector, "Folder");
+    position_of(&inspector, "Items");
+
+    harness.state.current_folder = "scenes".to_owned();
+    let assets = project_panel_frame(&mut harness, Vec::new());
+    harness.click(position_of(&assets, "main.rvescene"), project_panel::show);
+    assert_eq!(
+        harness.state.inspected_asset.as_deref(),
+        Some("scenes/main.rvescene")
+    );
+    assert!(harness.state.inspected_material().is_none());
+    let inspector = inspector_frame(&mut harness, Vec::new());
+    position_of(&inspector, "Scene");
+    inspector_click(&mut harness, position_of(&inspector, "Open"));
+    assert!(harness.state.actions.iter().any(|action| matches!(
+        action,
+        Action::OpenScene(Some(path)) if path == "scenes/main.rvescene"
+    )));
 }
 
 #[test]
@@ -2705,4 +3139,156 @@ fn deleting_a_referenced_file_lists_unsaved_references_and_rename_without_update
         Some("levels/main.rvescene")
     );
     assert!(harness.scene().is_dirty());
+}
+
+fn preferences_frame(
+    harness: &mut Harness,
+    preferences: &mut preferences::Preferences,
+    context: &preferences::PreferencesContext,
+    events: Vec<Event>,
+) -> Vec<(String, Pos2)> {
+    let input = harness.input(events);
+    let status = crate::mcp::McpStatus::default();
+    let mut output = harness.ctx.run_ui(input, |ui| {
+        preferences::show(ui.ctx(), preferences, &status, context)
+    });
+    output.textures_delta.clear();
+    texts(&output.shapes)
+}
+
+fn preferences_click(
+    harness: &mut Harness,
+    preferences: &mut preferences::Preferences,
+    context: &preferences::PreferencesContext,
+    at: Pos2,
+) {
+    for events in [
+        vec![Event::PointerMoved(at)],
+        vec![button(at, PointerButton::Primary, true)],
+        vec![button(at, PointerButton::Primary, false)],
+        Vec::new(),
+    ] {
+        preferences_frame(harness, preferences, context, events);
+    }
+}
+
+#[test]
+fn preferences_tabs_choose_the_code_editor_and_show_versions() {
+    let mut harness = Harness::new();
+    let mut preferences = preferences::Preferences::default();
+    let context = preferences::PreferencesContext {
+        project_root: None,
+        cache_locked: false,
+    };
+    preferences.select_tab(preferences::PreferencesTab::Mcp);
+    let code = crate::ide::Ide {
+        name: "Visual Studio Code".into(),
+        path: std::path::PathBuf::from("C:/Code/Code.exe"),
+        opens_folder: true,
+    };
+    let zed = crate::ide::Ide {
+        name: "Zed".into(),
+        path: std::path::PathBuf::from("C:/Zed/Zed.exe"),
+        opens_folder: true,
+    };
+    preferences.set_detected_ides(vec![code, zed.clone()]);
+    preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    position_of(&labels, "MCP Server");
+
+    preferences_click(
+        &mut harness,
+        &mut preferences,
+        &context,
+        position_of(&labels, "External Tools"),
+    );
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    let combo = position_of(&labels, "Auto (Visual Studio Code)");
+    preferences_click(&mut harness, &mut preferences, &context, combo);
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    position_of(&labels, "System default");
+    preferences_click(
+        &mut harness,
+        &mut preferences,
+        &context,
+        last_position_of(&labels, "Zed"),
+    );
+    assert_eq!(
+        preferences.take_pending_ide(),
+        Some(crate::ide::IdeSetting::Program(zed))
+    );
+
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    preferences_click(
+        &mut harness,
+        &mut preferences,
+        &context,
+        position_of(&labels, "Cache"),
+    );
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    position_of(&labels, "Open a project to see its cache.");
+
+    preferences_click(
+        &mut harness,
+        &mut preferences,
+        &context,
+        position_of(&labels, "About"),
+    );
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    position_of(&labels, "rve-sdk");
+    position_of(&labels, "engine-render");
+    position_of(&labels, crate::VERSION);
+}
+
+#[test]
+fn preferences_cache_tab_blocks_clearing_while_the_project_is_busy() {
+    let fixture = ProjectFixture::new("");
+    let mut harness = Harness::new();
+    let mut preferences = preferences::Preferences::default();
+    preferences.select_tab(preferences::PreferencesTab::Cache);
+    let context = preferences::PreferencesContext {
+        project_root: Some(fixture.0.clone()),
+        cache_locked: true,
+    };
+    preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    position_of(&labels, "Rust scripts build (cargo target)");
+    position_of(
+        &labels,
+        "Stop Play and wait for builds to finish to clear the cache.",
+    );
+}
+
+#[test]
+fn toolbar_tool_buttons_switch_tool_space_and_snap() {
+    let mut harness = Harness::new();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/demo-game");
+    harness.state.project = Some(OpenProject::open(Path::new(dir)).unwrap());
+    let mut dock = default_layout();
+    let mut frame = |harness: &mut Harness, events: Vec<Event>| {
+        let input = harness.input(events);
+        let state = &mut harness.state;
+        let mut output = harness
+            .ctx
+            .run_ui(input, |ui| toolbar::show(ui, state, &mut dock));
+        output.textures_delta.clear();
+        output.shapes
+    };
+    let mut click = |harness: &mut Harness, text: &str| {
+        let shapes = frame(harness, Vec::new());
+        let at = find_text(&shapes, text).unwrap_or_else(|| panic!("{text} not shown"));
+        frame(harness, vec![Event::PointerMoved(at)]);
+        frame(harness, vec![button(at, PointerButton::Primary, true)]);
+        frame(harness, vec![button(at, PointerButton::Primary, false)]);
+    };
+    click(&mut harness, "Rotate");
+    assert_eq!(harness.state.tool, GizmoTool::Rotate);
+    click(&mut harness, "Local");
+    assert_eq!(
+        harness.state.space,
+        crate::viewport::gizmo::GizmoSpace::Local
+    );
+    let snap = harness.state.snap.enabled;
+    click(&mut harness, "Snap");
+    assert_eq!(harness.state.snap.enabled, !snap);
 }
