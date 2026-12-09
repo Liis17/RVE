@@ -8,7 +8,10 @@ use glam::{Mat3, Quat, Vec3};
 use crate::broad::{BroadItem, BroadPhase, BroadPhaseOutput, CandidatePair};
 use crate::material::PhysicsMaterial;
 use crate::narrow::{ManifoldCache, PairKey, collide};
-use crate::query::{ColliderTree, QueryCollider, QueryColliderDesc, QueryError, QuerySnapshot};
+use crate::query::{
+    ColliderTree, QueryCollider, QueryColliderDesc, QueryError, QuerySnapshot, cast_against,
+    expand_aabb,
+};
 use crate::{Aabb, BroadPhaseError, ContactManifold, GeometryError, NarrowphaseError, Pose, Shape};
 
 /// Число слоёв столкновений; слой тела — индекс в диапазоне `0..PHYSICS_LAYER_COUNT`.
@@ -21,6 +24,12 @@ pub(crate) const POSITIONAL_SLOP: f32 = 0.005;
 pub(crate) const POSITIONAL_CORRECTION: f32 = 0.2;
 pub(crate) const RESTITUTION_THRESHOLD: f32 = 1.0;
 const WAKE_SPEED_SQUARED: f32 = 1.0e-6;
+/// Подшаг включает CCD тела, когда его смещение больше этой доли наименьшего полуразмера
+/// локального AABB коллайдера: дальше контакт в конце подшага может оказаться за препятствием.
+const CCD_MOTION_FRACTION: f32 = 0.5;
+/// Зазор броска CCD; после попадания тело заходит в препятствие на `CCD_SKIN + POSITIONAL_SLOP / 2`,
+/// чтобы следующий подшаг построил контакт.
+const CCD_SKIN: f32 = 1.0e-3;
 
 fn default_solver_threads() -> NonZeroUsize {
     let count = std::thread::available_parallelism().map_or(1, |available| available.get().min(4));
@@ -367,6 +376,8 @@ pub(crate) struct Body {
     aabb: Option<Aabb>,
     /// Поза менялась с последнего отчёта `StepResult.poses`.
     pose_reported: bool,
+    /// Поза перед последним подшагом шага; начало отрезка интерполяции изображения.
+    interpolation_start: Pose,
     /// Поза или коллайдер менялись с последнего `refresh_pairs`.
     pending_refresh: bool,
 }
@@ -634,6 +645,7 @@ impl PhysicsWorld {
                 kinematic_target: None,
                 aabb: None,
                 pose_reported: true,
+                interpolation_start: pose,
                 pending_refresh: true,
             },
         );
@@ -787,12 +799,110 @@ impl PhysicsWorld {
         }
         #[cfg(not(test))]
         let _ = ran_parallel;
+        let fast_bodies = self.fast_bodies(dt);
         for body in self.bodies.values_mut() {
             body.integrate_position(dt);
         }
+        self.sweep_fast_bodies(fast_bodies);
         crate::solver::correct_positions(&mut self.bodies, &self.active_pairs);
         self.update_sleep(dt, &islands);
         Ok(events)
+    }
+
+    /// Бодрствующие dynamic-тела, которые за подшаг `dt` сместятся дальше порога CCD, и позы их
+    /// коллайдеров до интегрирования.
+    fn fast_bodies(&self, dt: f32) -> Vec<(BodyHandle, Pose)> {
+        self.bodies
+            .values()
+            .filter(|body| {
+                body.kind == BodyKind::Dynamic
+                    && !body.sleeping
+                    && body.collider.enabled
+                    && !body.collider.trigger
+            })
+            .filter(|body| {
+                let Ok(local) = body.collider.shape.aabb(Pose::IDENTITY) else {
+                    return false;
+                };
+                let threshold = CCD_MOTION_FRACTION * 0.5 * (local.max - local.min).min_element();
+                body.linear_velocity.length() * dt > threshold
+            })
+            .map(|body| (body.handle, body.collider_pose()))
+            .collect()
+    }
+
+    /// CCD быстрых тел: перенос коллайдера от позы до интегрирования к новой проверяется броском
+    /// против включённых static и kinematic не-триггеров, разрешённых матрицей слоёв. При попадании
+    /// тело останавливается чуть внутри препятствия; скорость не меняется, а контакт, события и
+    /// отскок даёт следующий подшаг. Препятствия, с которыми у тела уже есть пара, пропускаются:
+    /// контакт с ними решает солвер, а бросок вдоль опоры иначе остановил бы скольжение.
+    /// Численный сбой броска не фатален и считается в `skipped_pairs`.
+    fn sweep_fast_bodies(&mut self, fast_bodies: Vec<(BodyHandle, Pose)>) {
+        for (handle, start) in fast_bodies {
+            let Some(body) = self.bodies.get(&handle) else {
+                continue;
+            };
+            let end = body.collider_pose();
+            let cast_pose = Pose {
+                position: start.position,
+                rotation: end.rotation,
+            };
+            let displacement = end.position - start.position;
+            let shape = &body.collider.shape;
+            let Ok(sweep) = shape
+                .aabb(cast_pose)
+                .and_then(|start| Ok(start.union(shape.aabb(end)?)))
+                .and_then(|bounds| expand_aabb(bounds, CCD_SKIN))
+            else {
+                continue;
+            };
+            let mut closest: Option<(f32, Vec3)> = None;
+            for other in self.bodies.values() {
+                let obstacle = matches!(other.kind, BodyKind::Static | BodyKind::Kinematic)
+                    && other.collider.enabled
+                    && !other.collider.trigger
+                    && layers_collide(&self.collision_matrix, body.layer, other.layer)
+                    && !self
+                        .active_pairs
+                        .contains_key(&PairKey::new(handle.0, other.handle.0));
+                if !obstacle
+                    || !other
+                        .collider_aabb()
+                        .is_ok_and(|bounds| bounds.overlaps(sweep))
+                {
+                    continue;
+                }
+                match cast_against(
+                    shape,
+                    cast_pose,
+                    displacement,
+                    CCD_SKIN,
+                    &other.collider.shape,
+                    other.collider_pose(),
+                    sweep,
+                ) {
+                    Ok(Some((fraction, distance, _))) => {
+                        if closest.is_none_or(|(old, _)| fraction < old) {
+                            closest = Some((fraction, distance.normal));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => self.skipped_pairs += 1,
+                }
+            }
+            let Some((fraction, normal)) = closest else {
+                continue;
+            };
+            let collider_position = start.position
+                + displacement * fraction
+                + normal * (CCD_SKIN + 0.5 * POSITIONAL_SLOP);
+            let body = self
+                .bodies
+                .get_mut(&handle)
+                .expect("fast body is still present");
+            body.pose.position = collider_position - end.rotation * body.collider.offset;
+            body.mark_pose_changed();
+        }
     }
 
     /// Статик или неподвижный kinematic, который появился или сдвинулся, может оказаться под
@@ -1358,6 +1468,12 @@ pub struct StepResult {
     /// Позы тел, изменившихся с прошлого отчёта: движение, телепорт, вставка, коррекция.
     /// Спящие и неподвижные тела сюда не входят; полный набор отдаёт `StepDriver::initial_result`.
     pub poses: Vec<(BodyHandle, Pose)>,
+    /// Позы тел из `poses` перед последним подшагом, в том же порядке и той же длины. Отрезок
+    /// `previous_poses[i] → poses[i].1` интерполирует изображение; при нуле подшагов совпадает с `poses`.
+    pub previous_poses: Vec<Pose>,
+    /// Остаток аккумулятора после шага в долях fixed step, `0..=1`: положение изображения на
+    /// отрезке последнего подшага.
+    pub interpolation_alpha: f32,
     pub events: Vec<PhysicsEvent>,
     /// Pairs whose narrowphase hit a numeric limit during this step and were kept unresolved.
     pub skipped_pairs: usize,
@@ -1403,6 +1519,11 @@ impl FixedStepClock {
 
     pub fn accumulator(&self) -> f64 {
         self.accumulator
+    }
+
+    /// Остаток аккумулятора в долях fixed step, ограниченный `0..=1`.
+    pub fn interpolation_alpha(&self) -> f32 {
+        ((self.accumulator / self.fixed_dt as f64) as f32).clamp(0.0, 1.0)
     }
 
     /// Adds one frame delta and returns the same capped count used by [`StepDriver`].
@@ -1465,14 +1586,17 @@ impl StepDriver {
 
     /// Returns the unadvanced initial state without refreshing contact-pair events.
     pub fn initial_result(&self) -> StepResult {
+        let poses: Vec<_> = self
+            .world
+            .bodies
+            .values()
+            .map(|body| (body.handle, body.pose))
+            .collect();
         StepResult {
             substeps: 0,
-            poses: self
-                .world
-                .bodies
-                .values()
-                .map(|body| (body.handle, body.pose))
-                .collect(),
+            previous_poses: poses.iter().map(|&(_, pose)| pose).collect(),
+            poses,
+            interpolation_alpha: self.clock.interpolation_alpha(),
             events: Vec::new(),
             skipped_pairs: 0,
             skipped_commands: 0,
@@ -1532,22 +1656,36 @@ impl StepDriver {
         events.extend(self.world.refresh_pairs()?);
         let substeps = self.clock.advance(dt)?;
         for index in 0..substeps {
+            if index + 1 == substeps {
+                for body in self.world.bodies.values_mut() {
+                    body.interpolation_start = body.pose;
+                }
+            }
             events.extend(
                 self.world
                     .step_substep(self.clock.fixed_dt(), substeps - index)?,
             );
         }
         // Отчёт содержит только тела, чья поза изменилась с прошлого вызова.
+        // Без подшагов отрезок вырожден: телепорт и вставка не растягиваются по кадрам.
         let mut poses = Vec::new();
+        let mut previous_poses = Vec::new();
         for body in self.world.bodies.values_mut() {
             if body.pose_reported {
                 body.pose_reported = false;
                 poses.push((body.handle, body.pose));
+                previous_poses.push(if substeps == 0 {
+                    body.pose
+                } else {
+                    body.interpolation_start
+                });
             }
         }
         Ok(StepResult {
             substeps,
             poses,
+            previous_poses,
+            interpolation_alpha: self.clock.interpolation_alpha(),
             events,
             skipped_pairs: self.world.skipped_pairs,
             skipped_commands,
@@ -3733,6 +3871,186 @@ mod tests {
         world.refresh_pairs().unwrap();
         assert_eq!(records_on_this_thread(log::Level::Warn).len(), 1);
         assert_eq!(records_on_this_thread(log::Level::Info).len(), 1);
+    }
+
+    /// Пуля демо: сфера 0.05 м со скоростью 30 м/с против стены толщиной 0.1 м при 60 Гц.
+    /// Подшаг переносит пулю на 0.5 м: из `z = 0.75` она попадает в `z = 0.25` и `z = -0.25`,
+    /// ни разу не касаясь стены без CCD.
+    fn bullet_world(wall: BodyDesc) -> (StepDriver, BodyHandle) {
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        world.insert_body(wall).unwrap();
+        let bullet = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::sphere(0.05).unwrap(),
+                Pose::new(Vec3::new(0.0, 0.0, 0.75), Quat::IDENTITY).unwrap(),
+                0.05,
+            ))
+            .unwrap();
+        let mut driver = StepDriver::new(world, 60, 8).unwrap();
+        driver
+            .advance_step(
+                0.0,
+                [PhysicsCommand::SetVelocity {
+                    body: bullet,
+                    velocity: Vec3::new(0.0, 0.0, -30.0),
+                }],
+            )
+            .unwrap();
+        (driver, bullet)
+    }
+
+    fn thin_box_wall() -> BodyDesc {
+        BodyDesc::static_collider(
+            Shape::cuboid(Vec3::new(2.0, 2.0, 0.05)).unwrap(),
+            Pose::IDENTITY,
+        )
+    }
+
+    fn collision_enters(events: &[PhysicsEvent]) -> usize {
+        count_events(events, |event| {
+            matches!(event, PhysicsEvent::CollisionEnter { .. })
+        })
+    }
+
+    #[test]
+    fn fast_bullet_stops_at_thin_box_wall_with_one_collision_enter() {
+        let (mut driver, bullet) = bullet_world(thin_box_wall());
+        let events = run_steps(&mut driver, 30);
+        let z = driver.world().body_pose(bullet).unwrap().position.z;
+        assert!(z > 0.0, "bullet tunneled to z = {z}");
+        assert_eq!(collision_enters(&events), 1);
+    }
+
+    #[test]
+    fn fast_bullet_stops_at_thin_triangle_mesh_wall() {
+        let mesh = TriMesh::new(
+            vec![
+                Vec3::new(-2.0, -2.0, 0.0),
+                Vec3::new(2.0, -2.0, 0.0),
+                Vec3::new(2.0, 2.0, 0.0),
+                Vec3::new(-2.0, 2.0, 0.0),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        let wall = BodyDesc::static_collider(Shape::TriMesh(Arc::new(mesh)), Pose::IDENTITY);
+        let (mut driver, bullet) = bullet_world(wall);
+        let events = run_steps(&mut driver, 30);
+        let z = driver.world().body_pose(bullet).unwrap().position.z;
+        assert!(z > 0.0, "bullet tunneled to z = {z}");
+        assert_eq!(collision_enters(&events), 1);
+    }
+
+    #[test]
+    fn ccd_ignores_filtered_layers_and_triggers() {
+        let mut layered = thin_box_wall();
+        layered.layer = 1;
+        let mut trigger = thin_box_wall();
+        trigger.collider.trigger = true;
+        for (wall, filter_layers) in [(layered, true), (trigger, false)] {
+            let (mut driver, bullet) = bullet_world(wall);
+            if filter_layers {
+                let mut matrix = [u32::MAX; crate::PHYSICS_LAYER_COUNT];
+                matrix[0] &= !(1 << 1);
+                matrix[1] &= !1;
+                driver.world_mut().set_collision_matrix(matrix);
+            }
+            let events = run_steps(&mut driver, 30);
+            assert!(driver.world().body_pose(bullet).unwrap().position.z < -1.0);
+            assert_eq!(collision_enters(&events), 0);
+        }
+    }
+
+    #[test]
+    fn fast_body_sliding_on_its_floor_keeps_moving() {
+        let mut world = PhysicsWorld::default();
+        world.insert_body(floor_desc()).unwrap();
+        let ball = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::sphere(0.5).unwrap(),
+                Pose::new(Vec3::new(-4.0, 0.5, 0.0), Quat::IDENTITY).unwrap(),
+                1.0,
+            ))
+            .unwrap();
+        let mut driver = StepDriver::new(world, 60, 8).unwrap();
+        run_steps(&mut driver, 30);
+        driver
+            .advance_step(
+                0.0,
+                [PhysicsCommand::SetVelocity {
+                    body: ball,
+                    velocity: Vec3::new(30.0, 0.0, 0.0),
+                }],
+            )
+            .unwrap();
+        run_steps(&mut driver, 10);
+        let pose = driver.world().body_pose(ball).unwrap();
+        assert!(pose.position.x > 0.0, "{pose:?}");
+        assert!((pose.position.y - 0.5).abs() < 0.05, "{pose:?}");
+    }
+
+    fn reported_pair(result: &super::StepResult, body: BodyHandle) -> (Pose, Pose) {
+        let index = result
+            .poses
+            .iter()
+            .position(|&(handle, _)| handle == body)
+            .expect("body is reported");
+        assert_eq!(result.previous_poses.len(), result.poses.len());
+        (result.previous_poses[index], result.poses[index].1)
+    }
+
+    #[test]
+    fn step_reports_pose_before_last_substep_and_remainder_alpha() {
+        let (world, _, ball) = floor_world();
+        let mut driver = StepDriver::new(world, 60, 8).unwrap();
+        let (reference_world, _, _) = floor_world();
+        let mut reference = StepDriver::new(reference_world, 60, 8).unwrap();
+
+        let step = driver.advance_step(2.5 / 60.0, []).unwrap();
+        reference.advance_step(1.0 / 60.0, []).unwrap();
+
+        assert_eq!(step.substeps, 2);
+        let (previous, current) = reported_pair(&step, ball);
+        assert_eq!(previous, reference.world().body_pose(ball).unwrap());
+        assert_eq!(current, driver.world().body_pose(ball).unwrap());
+        assert!(current.position.y < previous.position.y);
+        assert!(
+            (step.interpolation_alpha - 0.5).abs() < 1e-3,
+            "{}",
+            step.interpolation_alpha
+        );
+    }
+
+    #[test]
+    fn step_without_substeps_reports_degenerate_segment_and_growing_alpha() {
+        let (world, _, ball) = floor_world();
+        let mut driver = StepDriver::new(world, 60, 8).unwrap();
+        let first = driver.advance_step(0.25 / 60.0, []).unwrap();
+        let teleported = Pose::new(Vec3::new(3.0, 4.0, 0.0), Quat::IDENTITY).unwrap();
+        let second = driver
+            .advance_step(
+                0.25 / 60.0,
+                [PhysicsCommand::Teleport {
+                    body: ball,
+                    pose: teleported,
+                }],
+            )
+            .unwrap();
+
+        assert_eq!((first.substeps, second.substeps), (0, 0));
+        assert!(second.interpolation_alpha > first.interpolation_alpha);
+        assert!((second.interpolation_alpha - 0.5).abs() < 1e-3);
+        assert_eq!(reported_pair(&second, ball), (teleported, teleported));
+    }
+
+    #[test]
+    fn initial_result_segments_are_degenerate() {
+        let (world, _, ball) = floor_world();
+        let driver = StepDriver::new(world, 60, 8).unwrap();
+        let initial = driver.initial_result();
+        let (previous, current) = reported_pair(&initial, ball);
+        assert_eq!(previous, current);
+        assert_eq!(initial.interpolation_alpha, 0.0);
     }
 }
 
