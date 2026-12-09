@@ -286,6 +286,10 @@ impl Harness {
             decode_tx,
             stream_tx: Some(stream_tx),
             streams: Vec::new(),
+            stream_playbacks: HashMap::new(),
+            stream_metadata: HashMap::new(),
+            stream_probes: HashSet::new(),
+            next_playback_id: 0,
         };
         Self {
             handle,
@@ -704,6 +708,23 @@ fn ready_reader() -> StreamReader {
     crate::stream::test_reader(&[[0.5; 2]; 16], 22_050, true).1
 }
 
+fn probed_metadata() -> StreamMetadata {
+    StreamMetadata {
+        frames: 16,
+        sample_rate: 22_050,
+        channels: 2,
+    }
+}
+
+fn answer_probe(h: &mut Harness, playback_id: PlaybackId, voice: VoiceId, path: &str) {
+    h.core.stream_event(StreamEvent::Probed {
+        playback_id,
+        voice,
+        path: path.to_owned(),
+        metadata: probed_metadata(),
+    });
+}
+
 #[test]
 fn stream_play_opens_a_stream_instead_of_reading_the_whole_clip() {
     let mut h = Harness::new();
@@ -713,16 +734,31 @@ fn stream_play_opens_a_stream_instead_of_reading_the_whole_clip() {
     h.step();
     assert_eq!(h.reads(), 0, "файл не читается целиком");
     let job = h.stream_jobs.try_recv().expect("задание потоку стриминга");
-    assert_eq!(
-        (job.voice, job.path.as_str(), job.looping),
-        (voice(1), "music/theme.ogg", true)
-    );
+    let playback_id = match job {
+        StreamJob::Probe {
+            playback_id,
+            voice: id,
+            path,
+        } => {
+            assert_eq!((id, path.as_str()), (voice(1), "music/theme.ogg"));
+            playback_id
+        }
+        other => panic!("ожидался запрос метаданных: {other:?}"),
+    };
     assert!(
         h.sent().is_empty(),
         "до заполнения кольца микшер голос не видит"
     );
 
+    answer_probe(&mut h, playback_id, voice(1), "music/theme.ogg");
+    assert!(matches!(
+        h.stream_jobs.try_recv(),
+        Ok(StreamJob::Open { playback_id: id, voice: v, looping: true, start_frame: 0, .. })
+            if id == playback_id && v == voice(1)
+    ));
+
     h.core.stream_event(StreamEvent::Ready {
+        playback_id,
         voice: voice(1),
         reader: ready_reader(),
     });
@@ -751,10 +787,66 @@ fn stop_before_the_stream_is_ready_ends_the_voice_and_drops_the_late_ring() {
     let _ = h.sent();
 
     h.core.stream_event(StreamEvent::Ready {
+        playback_id: PlaybackId(0),
         voice: voice(1),
         reader: ready_reader(),
     });
     assert!(h.sent().is_empty(), "поздний стрим не запускается");
+}
+
+#[test]
+fn late_stream_responses_from_an_old_playback_do_not_affect_reused_voice() {
+    let mut h = Harness::new();
+    h.handle
+        .play(voice(1), "music/theme.ogg", stream_request(false))
+        .unwrap();
+    h.step();
+    let old_id = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Probe { playback_id, .. } => playback_id,
+        _ => panic!("ожидался Probe старой попытки"),
+    };
+
+    h.handle.stop(voice(1)).unwrap();
+    h.step();
+    let _ = h.handle.poll_events();
+    let _ = h.sent();
+    h.handle
+        .play(voice(1), "music/theme.ogg", stream_request(false))
+        .unwrap();
+    h.step();
+    let new_id = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Probe { playback_id, .. } => playback_id,
+        _ => panic!("ожидался Probe новой попытки"),
+    };
+    assert_ne!(old_id, new_id);
+    assert_eq!(h.handle.lane_of(voice(1)), Some(0));
+
+    h.core.stream_event(StreamEvent::Ready {
+        playback_id: old_id,
+        voice: voice(1),
+        reader: ready_reader(),
+    });
+    h.core.stream_event(StreamEvent::OpenFailed {
+        playback_id: old_id,
+        voice: voice(1),
+        path: "music/theme.ogg".into(),
+        message: "late failure".into(),
+    });
+    assert_eq!(h.handle.lane_of(voice(1)), Some(0));
+    assert!(h.handle.poll_events().is_empty());
+    assert!(h.sent().is_empty());
+
+    answer_probe(&mut h, new_id, voice(1), "music/theme.ogg");
+    let _ = h.stream_jobs.try_recv().unwrap();
+    h.core.stream_event(StreamEvent::Ready {
+        playback_id: new_id,
+        voice: voice(1),
+        reader: ready_reader(),
+    });
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::PlayStream { voice: started, .. }] if *started == voice(1)
+    ));
 }
 
 #[test]
@@ -764,8 +856,12 @@ fn stream_that_fails_to_open_reports_once_and_later_plays_end_at_once() {
         .play(voice(1), "music/missing.ogg", stream_request(false))
         .unwrap();
     h.step();
-    let _ = h.stream_jobs.try_recv().unwrap();
+    let playback_id = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Probe { playback_id, .. } => playback_id,
+        other => panic!("ожидался Probe: {other:?}"),
+    };
     h.core.stream_event(StreamEvent::OpenFailed {
+        playback_id,
         voice: voice(1),
         path: "music/missing.ogg".into(),
         message: "нет файла".into(),
@@ -793,8 +889,20 @@ fn stream_broken_mid_play_reports_but_does_not_poison_the_clip() {
         .play(voice(1), "music/theme.ogg", stream_request(false))
         .unwrap();
     h.step();
+    let playback_id = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Probe { playback_id, .. } => playback_id,
+        other => panic!("ожидался Probe: {other:?}"),
+    };
+    answer_probe(&mut h, playback_id, voice(1), "music/theme.ogg");
     let _ = h.stream_jobs.try_recv().unwrap();
+    h.core.stream_event(StreamEvent::Ready {
+        playback_id,
+        voice: voice(1),
+        reader: ready_reader(),
+    });
     h.core.stream_event(StreamEvent::Broken {
+        playback_id,
+        voice: voice(1),
         path: "music/theme.ogg".into(),
         message: "чтение: диск недоступен".into(),
     });
@@ -814,7 +922,10 @@ fn stream_broken_mid_play_reports_but_does_not_poison_the_clip() {
         .unwrap();
     h.step();
     assert!(
-        h.stream_jobs.try_recv().is_ok(),
+        matches!(
+            h.stream_jobs.try_recv(),
+            Ok(StreamJob::Open { voice: id, start_frame: 0, .. }) if id == voice(2)
+        ),
         "клип можно запустить снова"
     );
 }
@@ -1253,7 +1364,12 @@ fn a_stream_waiting_for_its_ring_survives_the_loss_and_starts_on_the_new_device(
         .play(voice(1), "music/theme.ogg", stream_request(true))
         .unwrap();
     r.h.step();
-    let _ = r.h.stream_jobs.try_recv();
+    let playback_id = match r.h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Probe { playback_id, .. } => playback_id,
+        _ => panic!("ожидался Probe"),
+    };
+    answer_probe(&mut r.h, playback_id, voice(1), "music/theme.ogg");
+    let _ = r.h.stream_jobs.try_recv().unwrap();
 
     r.set_alive(0);
     r.poll_at(1);
@@ -1262,6 +1378,7 @@ fn a_stream_waiting_for_its_ring_survives_the_loss_and_starts_on_the_new_device(
     assert_eq!(voice_ended_count(&r.h.handle.poll_events(), voice(1)), 0);
 
     r.h.core.stream_event(StreamEvent::Ready {
+        playback_id,
         voice: voice(1),
         reader: ready_reader(),
     });

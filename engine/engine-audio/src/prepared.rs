@@ -25,17 +25,17 @@ pub const PREPARED_AUDIO_VERSION: u32 = 1;
 pub const MAX_PREPARED_AUDIO_BYTES: usize = MAX_CLIP_FILE_BYTES as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Codec {
+pub(crate) enum Codec {
     PcmI16,
     PcmF32,
     Vorbis,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PacketIndex {
-    frame_start: u64,
-    payload_offset: u64,
-    byte_len: u32,
+pub(crate) struct PacketIndex {
+    pub frame_start: u64,
+    pub payload_offset: u64,
+    pub byte_len: u32,
 }
 
 struct Container<'a> {
@@ -52,6 +52,58 @@ struct Container<'a> {
     packet_data_start: usize,
 }
 
+struct ContainerPackets<'a, 'b> {
+    container: &'a Container<'b>,
+}
+
+impl VorbisPacketSource for ContainerPackets<'_, '_> {
+    fn packet_frame_start(&mut self, index: usize) -> Result<u64, DecodeError> {
+        Ok(container_index_entry(self.container, index)?.frame_start)
+    }
+
+    fn packet_data(&mut self, index: usize) -> Result<Vec<u8>, DecodeError> {
+        let entry = container_index_entry(self.container, index)?;
+        let start = self
+            .container
+            .packet_data_start
+            .checked_add(
+                usize::try_from(entry.payload_offset)
+                    .map_err(|_| corrupt("смещение пакета Vorbis слишком велико"))?,
+            )
+            .ok_or_else(|| corrupt("смещение пакета Vorbis переполняется"))?;
+        let end = start
+            .checked_add(entry.byte_len as usize)
+            .ok_or_else(|| corrupt("размер пакета Vorbis переполняется"))?;
+        Ok(self
+            .container
+            .payload
+            .get(start..end)
+            .ok_or_else(|| corrupt("обрезанный пакет Vorbis"))?
+            .to_vec())
+    }
+}
+
+fn container_index_entry(
+    container: &Container<'_>,
+    index: usize,
+) -> Result<PacketIndex, DecodeError> {
+    if index >= container.packet_count {
+        return Err(corrupt("индекс Vorbis выходит за границы"));
+    }
+    let start = index
+        .checked_mul(INDEX_ENTRY_BYTES)
+        .ok_or_else(|| corrupt("смещение индекса Vorbis переполняется"))?;
+    let entry = container
+        .packet_index
+        .get(start..start + INDEX_ENTRY_BYTES)
+        .ok_or_else(|| corrupt("обрезанный индекс Vorbis"))?;
+    Ok(PacketIndex {
+        frame_start: read_u64(entry, 0)?,
+        payload_offset: read_u64(entry, 8)?,
+        byte_len: read_u32(entry, 16)?,
+    })
+}
+
 struct ContainerMetadata {
     codec: Codec,
     channels: u16,
@@ -59,6 +111,25 @@ struct ContainerMetadata {
     frames: u64,
     pre_skip: u64,
     header_lengths: [usize; 3],
+}
+
+pub(crate) struct PreparedAudioHeader {
+    pub codec: Codec,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub frames: u64,
+    pub pre_skip: u64,
+    pub packet_count: usize,
+    pub header_lengths: [usize; 3],
+    pub index_start: u64,
+    pub payload_start: u64,
+    pub payload_len: u64,
+    pub packet_data_start: u64,
+}
+
+pub(crate) trait VorbisPacketSource {
+    fn packet_frame_start(&mut self, index: usize) -> Result<u64, DecodeError>;
+    fn packet_data(&mut self, index: usize) -> Result<Vec<u8>, DecodeError>;
 }
 
 /// Проверяет magic независимо от расширения ресурса.
@@ -123,11 +194,101 @@ pub struct PreparedAudioReader<'a> {
     pending_skip: Option<usize>,
 }
 
-struct VorbisDecoder {
-    ident: header::IdentHeader,
-    setup: header::SetupHeader,
-    previous: audio::PreviousWindowRight,
-    next_packet: usize,
+pub(crate) struct VorbisDecoder {
+    pub ident: header::IdentHeader,
+    pub setup: header::SetupHeader,
+    pub previous: audio::PreviousWindowRight,
+    pub next_packet: usize,
+}
+
+impl VorbisDecoder {
+    pub(crate) fn new(ident: header::IdentHeader, setup: header::SetupHeader) -> Self {
+        Self {
+            ident,
+            setup,
+            previous: audio::PreviousWindowRight::new(),
+            next_packet: 0,
+        }
+    }
+
+    pub(crate) fn decode_packet(
+        &mut self,
+        packet: &[u8],
+        channels: u16,
+    ) -> Result<(usize, Vec<Vec<f32>>), DecodeError> {
+        decode_vorbis_packet(
+            &self.ident,
+            &self.setup,
+            packet,
+            &mut self.previous,
+            channels,
+        )
+    }
+
+    /// Позиционирует декодер на пакете кадра и восстанавливает состояние перекрытия.
+    pub(crate) fn seek(
+        &mut self,
+        frame: u64,
+        frames: u64,
+        packet_count: usize,
+        packets: &mut impl VorbisPacketSource,
+    ) -> Result<usize, DecodeError> {
+        if frame > frames {
+            return Err(corrupt("позиция перемотки выходит за конец клипа"));
+        }
+        self.previous = audio::PreviousWindowRight::new();
+        if frame == frames {
+            self.next_packet = packet_count;
+            return Ok(0);
+        }
+        let mut low = 0;
+        let mut high = packet_count;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if packets.packet_frame_start(middle)? <= frame {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let packet_index = low
+            .checked_sub(1)
+            .ok_or_else(|| corrupt("пакет Vorbis не покрывает начало клипа"))?;
+        let frame_start = packets.packet_frame_start(packet_index)?;
+        if packet_index > 0 {
+            let previous = packets.packet_data(packet_index - 1)?;
+            let _ = self.decode_packet(&previous, self.ident.audio_channels.into())?;
+        }
+        self.next_packet = packet_index;
+        usize::try_from(frame - frame_start).map_err(|_| corrupt("смещение кадра слишком велико"))
+    }
+}
+
+pub(crate) fn parse_vorbis_headers(
+    ident_bytes: &[u8],
+    comment_bytes: &[u8],
+    setup_bytes: &[u8],
+) -> Result<(header::IdentHeader, header::SetupHeader), DecodeError> {
+    let ident = header::read_header_ident(ident_bytes)
+        .map_err(|error| corrupt(&format!("заголовок Vorbis ident: {error}")))?;
+    let channels = u16::from(ident.audio_channels);
+    if !(1..=2).contains(&channels) {
+        return Err(DecodeError::Unsupported(format!(
+            "{channels} каналов; поддерживаются моно и стерео"
+        )));
+    }
+    if ident.audio_sample_rate == 0 {
+        return Err(corrupt("частота дискретизации Vorbis равна 0"));
+    }
+    validate_comment_header(comment_bytes)?;
+    preflight_vorbis_setup(setup_bytes)?;
+    let setup = header::read_header_setup(
+        setup_bytes,
+        ident.audio_channels,
+        (ident.blocksize_0, ident.blocksize_1),
+    )
+    .map_err(|error| corrupt(&format!("заголовок Vorbis setup: {error}")))?;
+    Ok((ident, setup))
 }
 
 impl<'a> PreparedAudioReader<'a> {
@@ -145,27 +306,13 @@ impl<'a> PreparedAudioReader<'a> {
             let comment_end = comment_start + comment_len;
             let comment_bytes = &container.payload[comment_start..comment_end];
             let setup_bytes = &container.payload[comment_end..comment_end + setup_len];
-            let ident = header::read_header_ident(ident_bytes)
-                .map_err(|error| corrupt(&format!("заголовок Vorbis ident: {error}")))?;
-            validate_comment_header(comment_bytes)?;
-            preflight_vorbis_setup(setup_bytes)?;
-            let setup = header::read_header_setup(
-                setup_bytes,
-                ident.audio_channels,
-                (ident.blocksize_0, ident.blocksize_1),
-            )
-            .map_err(|error| corrupt(&format!("заголовок Vorbis setup: {error}")))?;
+            let (ident, setup) = parse_vorbis_headers(ident_bytes, comment_bytes, setup_bytes)?;
             if u16::from(ident.audio_channels) != container.channels
                 || ident.audio_sample_rate != container.sample_rate
             {
                 return Err(corrupt("заголовки Vorbis не совпадают с метаданными"));
             }
-            Some(VorbisDecoder {
-                ident,
-                setup,
-                previous: audio::PreviousWindowRight::new(),
-                next_packet: 0,
-            })
+            Some(VorbisDecoder::new(ident, setup))
         } else {
             None
         };
@@ -213,40 +360,19 @@ impl<'a> PreparedAudioReader<'a> {
         if self.vorbis.is_none() {
             return Ok(());
         }
-        if frame == self.container.frames {
-            let decoder = self
-                .vorbis
-                .as_mut()
-                .ok_or_else(|| corrupt("нет декодера Vorbis"))?;
-            decoder.next_packet = self.container.packet_count;
-            return Ok(());
-        }
-        let packet_index = self.packet_before_or_at(frame)?;
-        let previous_packet = if packet_index > 0 {
-            Some(self.packet_data(packet_index - 1)?)
-        } else {
-            None
-        };
-        let entry = self.index_entry(packet_index)?;
         let decoder = self
             .vorbis
             .as_mut()
             .ok_or_else(|| corrupt("нет декодера Vorbis"))?;
-        decoder.previous = audio::PreviousWindowRight::new();
-        if let Some(packet) = previous_packet {
-            let _ = decode_vorbis_packet(
-                &decoder.ident,
-                &decoder.setup,
-                packet,
-                &mut decoder.previous,
-                self.container.channels,
-            )?;
-        }
-        decoder.next_packet = packet_index;
-        self.pending_skip = Some(
-            usize::try_from(frame - entry.frame_start)
-                .map_err(|_| corrupt("смещение кадра слишком велико"))?,
-        );
+        let mut packets = ContainerPackets {
+            container: &self.container,
+        };
+        self.pending_skip = Some(decoder.seek(
+            frame,
+            self.container.frames,
+            self.container.packet_count,
+            &mut packets,
+        )?);
         Ok(())
     }
 
@@ -361,13 +487,8 @@ impl<'a> PreparedAudioReader<'a> {
             .vorbis
             .as_mut()
             .ok_or_else(|| corrupt("нет декодера Vorbis"))?;
-        let (nominal_frames, mut decoded) = decode_vorbis_packet(
-            &decoder.ident,
-            &decoder.setup,
-            packet,
-            &mut decoder.previous,
-            self.container.channels,
-        )?;
+        let (nominal_frames, mut decoded) =
+            decoder.decode_packet(packet, self.container.channels)?;
         let decoded_frames = decoded.first().map_or(0, Vec::len);
         let decoded_frames_u64 = u64::try_from(decoded_frames)
             .map_err(|_| corrupt("размер пакета Vorbis слишком велик"))?;
@@ -393,38 +514,8 @@ impl<'a> PreparedAudioReader<'a> {
         Ok(())
     }
 
-    fn packet_before_or_at(&self, frame: u64) -> Result<usize, DecodeError> {
-        let mut low = 0;
-        let mut high = self.container.packet_count;
-        while low < high {
-            let middle = low + (high - low) / 2;
-            if self.index_entry(middle)?.frame_start <= frame {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        low.checked_sub(1)
-            .ok_or_else(|| corrupt("пакет Vorbis не покрывает начало клипа"))
-    }
-
     fn index_entry(&self, index: usize) -> Result<PacketIndex, DecodeError> {
-        if index >= self.container.packet_count {
-            return Err(corrupt("индекс Vorbis выходит за границы"));
-        }
-        let start = index
-            .checked_mul(INDEX_ENTRY_BYTES)
-            .ok_or_else(|| corrupt("смещение индекса Vorbis переполняется"))?;
-        let entry = self
-            .container
-            .packet_index
-            .get(start..start + INDEX_ENTRY_BYTES)
-            .ok_or_else(|| corrupt("обрезанный индекс Vorbis"))?;
-        Ok(PacketIndex {
-            frame_start: read_u64(entry, 0)?,
-            payload_offset: read_u64(entry, 8)?,
-            byte_len: read_u32(entry, 16)?,
-        })
+        container_index_entry(&self.container, index)
     }
 
     fn packet_data(&self, index: usize) -> Result<&'a [u8], DecodeError> {
@@ -1002,9 +1093,14 @@ fn write_container(
     Ok(output)
 }
 
-fn parse_container(bytes: &[u8]) -> Result<Container<'_>, DecodeError> {
-    if bytes.len() > MAX_PREPARED_AUDIO_BYTES {
-        return Err(too_large_file(bytes.len()));
+pub(crate) fn parse_prepared_header(
+    bytes: &[u8],
+    file_size: u64,
+) -> Result<PreparedAudioHeader, DecodeError> {
+    if file_size > MAX_PREPARED_AUDIO_BYTES as u64 {
+        return Err(too_large_file(
+            usize::try_from(file_size).unwrap_or(usize::MAX),
+        ));
     }
     if bytes.len() < HEADER_BYTES || !is_prepared_audio(bytes) {
         return Err(corrupt("нет заголовка RVEAUDIO"));
@@ -1044,10 +1140,11 @@ fn parse_container(bytes: &[u8]) -> Result<Container<'_>, DecodeError> {
     }
     let envelope_len = read_u32(bytes, 36)? as usize;
     let packet_count = read_u32(bytes, 40)? as usize;
-    let payload_len = usize::try_from(read_u64(bytes, 44)?)
-        .map_err(|_| corrupt("payload RVEAUDIO слишком велик"))?;
-    if payload_len > MAX_PREPARED_AUDIO_BYTES {
-        return Err(too_large_file(payload_len));
+    let payload_len = read_u64(bytes, 44)?;
+    if payload_len > MAX_PREPARED_AUDIO_BYTES as u64 {
+        return Err(too_large_file(
+            usize::try_from(payload_len).unwrap_or(usize::MAX),
+        ));
     }
     let header_lengths = [
         read_u32(bytes, 52)? as usize,
@@ -1064,32 +1161,29 @@ fn parse_container(bytes: &[u8]) -> Result<Container<'_>, DecodeError> {
     let index_len = packet_count
         .checked_mul(INDEX_ENTRY_BYTES)
         .ok_or_else(|| corrupt("размер индекса RVEAUDIO переполняется"))?;
-    let envelope_start = HEADER_BYTES;
-    let index_start = envelope_start
+    let index_start = HEADER_BYTES
         .checked_add(envelope_len)
         .ok_or_else(|| corrupt("смещение огибающей переполняется"))?;
     let payload_start = index_start
         .checked_add(index_len)
         .ok_or_else(|| corrupt("смещение индекса переполняется"))?;
-    let total = payload_start
-        .checked_add(payload_len)
+    let total = u64::try_from(payload_start)
+        .ok()
+        .and_then(|start| start.checked_add(payload_len))
         .ok_or_else(|| corrupt("общий размер RVEAUDIO переполняется"))?;
-    if total != bytes.len() {
+    if total != file_size {
         return Err(corrupt(
             "размер RVEAUDIO не совпадает с заголовком или есть хвостовые байты",
         ));
     }
-    let envelope = &bytes[envelope_start..index_start];
-    let packet_index = &bytes[index_start..payload_start];
-    let payload = &bytes[payload_start..total];
     let header_total = header_lengths
         .into_iter()
-        .try_fold(0usize, |total, length| total.checked_add(length))
+        .try_fold(0u64, |total, length| total.checked_add(length as u64))
         .ok_or_else(|| corrupt("размер заголовков Vorbis переполняется"))?;
     if codec == Codec::Vorbis {
         if header_total == 0
-            || header_total > MAX_VORBIS_HEADER_BYTES
-            || header_total > payload.len()
+            || header_total > MAX_VORBIS_HEADER_BYTES as u64
+            || header_total > payload_len
         {
             return Err(corrupt("неверный размер заголовков Vorbis"));
         }
@@ -1101,33 +1195,70 @@ fn parse_container(bytes: &[u8]) -> Result<Container<'_>, DecodeError> {
             return Err(corrupt("PCM содержит индекс, заголовки или pre-skip"));
         }
         let width = if codec == Codec::PcmI16 { 2 } else { 4 };
-        let expected_payload = usize::try_from(sample_count)
-            .ok()
-            .and_then(|samples| samples.checked_mul(width))
+        let expected_payload = sample_count
+            .checked_mul(width as u64)
             .ok_or_else(|| corrupt("размер PCM RVEAUDIO переполняется"))?;
-        if payload.len() != expected_payload {
+        if payload_len != expected_payload {
             return Err(corrupt("размер PCM payload не совпадает с длительностью"));
         }
     }
-    let packet_data_start = header_total;
-    let packet_data_len = payload.len() - packet_data_start;
-    let container = Container {
+    let payload_start = u64::try_from(payload_start)
+        .map_err(|_| corrupt("смещение payload RVEAUDIO слишком велико"))?;
+    let packet_data_start = payload_start
+        .checked_add(header_total)
+        .ok_or_else(|| corrupt("смещение пакетов Vorbis переполняется"))?;
+    Ok(PreparedAudioHeader {
         codec,
         channels,
         sample_rate,
         frames,
         pre_skip,
+        packet_count,
+        header_lengths,
+        index_start: u64::try_from(index_start)
+            .map_err(|_| corrupt("смещение индекса слишком велико"))?,
+        payload_start,
+        payload_len,
+        packet_data_start,
+    })
+}
+
+fn parse_container(bytes: &[u8]) -> Result<Container<'_>, DecodeError> {
+    let header = parse_prepared_header(bytes, bytes.len() as u64)?;
+    let envelope_start = HEADER_BYTES;
+    let index_start = usize::try_from(header.index_start)
+        .map_err(|_| corrupt("смещение индекса слишком велико"))?;
+    let payload_start = usize::try_from(header.payload_start)
+        .map_err(|_| corrupt("смещение payload слишком велико"))?;
+    let payload_end = payload_start
+        .checked_add(
+            usize::try_from(header.payload_len)
+                .map_err(|_| corrupt("размер payload слишком велик"))?,
+        )
+        .ok_or_else(|| corrupt("конец payload переполняется"))?;
+    let envelope = &bytes[envelope_start..index_start];
+    let packet_index = &bytes[index_start..payload_start];
+    let payload = &bytes[payload_start..payload_end];
+    let packet_data_start = usize::try_from(header.packet_data_start - header.payload_start)
+        .map_err(|_| corrupt("смещение пакетов Vorbis слишком велико"))?;
+    let packet_data_len = payload.len() - packet_data_start;
+    let container = Container {
+        codec: header.codec,
+        channels: header.channels,
+        sample_rate: header.sample_rate,
+        frames: header.frames,
+        pre_skip: header.pre_skip,
         envelope,
         packet_index,
         payload,
-        packet_count,
-        header_lengths,
+        packet_count: header.packet_count,
+        header_lengths: header.header_lengths,
         packet_data_start,
     };
-    if codec == Codec::Vorbis {
+    if header.codec == Codec::Vorbis {
         let mut expected_offset = 0u64;
         let mut previous_frame = 0u64;
-        for index in 0..packet_count {
+        for index in 0..header.packet_count {
             let start = index * INDEX_ENTRY_BYTES;
             let entry = PacketIndex {
                 frame_start: read_u64(packet_index, start)?,
@@ -1136,7 +1267,7 @@ fn parse_container(bytes: &[u8]) -> Result<Container<'_>, DecodeError> {
             };
             if entry.byte_len == 0
                 || entry.payload_offset != expected_offset
-                || entry.frame_start > frames
+                || entry.frame_start > header.frames
                 || (index == 0 && entry.frame_start != 0)
                 || (index > 0 && entry.frame_start < previous_frame)
             {
@@ -1185,6 +1316,17 @@ fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, DecodeError> {
     Ok(u64::from_le_bytes([
         value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
     ]))
+}
+
+pub(crate) fn parse_packet_index_entry(bytes: &[u8]) -> Result<PacketIndex, DecodeError> {
+    if bytes.len() != INDEX_ENTRY_BYTES {
+        return Err(corrupt("неверный размер записи индекса Vorbis"));
+    }
+    Ok(PacketIndex {
+        frame_start: read_u64(bytes, 0)?,
+        payload_offset: read_u64(bytes, 8)?,
+        byte_len: read_u32(bytes, 16)?,
+    })
 }
 
 #[cfg(test)]

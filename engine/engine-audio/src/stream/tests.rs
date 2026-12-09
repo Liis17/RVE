@@ -1,13 +1,11 @@
 use super::*;
 use crate::decode::{decode_ogg, decode_wav};
 use std::sync::Mutex;
-use std::time::Instant;
 
 const OGG_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/tone_mono_22050.ogg");
 /// Стерео Ogg из трёх аудиостраниц: обрыв можно поставить на границе страницы после первого долива.
 const PAGED_OGG_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/tone_stereo_22050_2s.ogg");
-/// Верхняя граница ожидания событий; в успешном пути ответ приходит за миллисекунды.
-const WAIT: Duration = Duration::from_secs(5);
+const CONTINUED_OGG_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/prepared_modes.ogg");
 
 /// Источник в памяти; `fail_after` ломает чтения начиная с указанного номера, `reads` считает их.
 struct Memory {
@@ -94,6 +92,73 @@ fn ogg_page_ends(bytes: &[u8]) -> Vec<usize> {
     ends
 }
 
+fn ogg_with_continued_packet_and_following_packet() -> Vec<u8> {
+    let mut reader = ogg::PacketReader::new(std::io::Cursor::new(CONTINUED_OGG_FIXTURE));
+    let packets: Vec<_> = std::iter::from_fn(|| reader.read_packet().unwrap()).collect();
+    let target = (3..packets.len())
+        .find(|&index| !packets[index].last_in_page() && !packets[index].last_in_stream())
+        .expect("fixture has an audio packet followed on its page");
+    let mut output = Vec::new();
+    {
+        let mut writer = ogg::PacketWriter::new(&mut output);
+        for (index, packet) in packets.into_iter().enumerate() {
+            let serial = packet.stream_serial();
+            let last_in_stream = packet.last_in_stream();
+            let last_in_page = packet.last_in_page();
+            let granule = packet.absgp_page();
+            let end = if last_in_stream {
+                ogg::PacketWriteEndInfo::EndStream
+            } else if last_in_page {
+                ogg::PacketWriteEndInfo::EndPage
+            } else {
+                ogg::PacketWriteEndInfo::NormalPacket
+            };
+            let mut data = packet.data;
+            if index == target {
+                data.resize(data.len() + 70_000, 0);
+            }
+            writer
+                .write_packet(data.into_boxed_slice(), serial, end, granule)
+                .unwrap();
+        }
+    }
+    output
+}
+
+fn continuation_page_with_following_packet(bytes: &[u8]) -> Option<u64> {
+    let mut position = 0;
+    while position + 27 <= bytes.len() {
+        let segments = usize::from(bytes[position + 26]);
+        let table_start = position + 27;
+        let body_start = table_start + segments;
+        if body_start > bytes.len() {
+            return None;
+        }
+        if bytes[position + 5] & 1 != 0 {
+            let mut packet_open = true;
+            let mut continued_packet_ended = false;
+            for &length in &bytes[table_start..body_start] {
+                if !packet_open {
+                    if continued_packet_ended {
+                        return Some(position as u64);
+                    }
+                    packet_open = true;
+                }
+                if length < 255 {
+                    packet_open = false;
+                    continued_packet_ended = true;
+                }
+            }
+        }
+        let body_bytes = bytes[table_start..body_start]
+            .iter()
+            .map(|&length| usize::from(length))
+            .sum::<usize>();
+        position = body_start + body_bytes;
+    }
+    None
+}
+
 /// 16-битный стерео WAV: левый канал — номер кадра, правый — с обратным знаком.
 fn stereo_wav(frames: usize, rate: u32) -> Vec<u8> {
     let data_len = (frames * 4) as u32;
@@ -131,11 +196,73 @@ fn drain(reader: &mut StreamReader) -> Vec<Frame> {
     .collect()
 }
 
-fn job(path: &str, looping: bool) -> StreamJob {
-    StreamJob {
+fn clip_frames(clip: &crate::decode::Clip, frames: usize) -> Vec<Frame> {
+    match clip.channels {
+        1 => clip
+            .samples
+            .iter()
+            .take(frames)
+            .map(|&sample| [sample, sample])
+            .collect(),
+        2 => clip
+            .samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(frames)
+            .map(|samples| [samples[0], samples[1]])
+            .collect(),
+        channels => panic!("неожиданное число каналов {channels}"),
+    }
+}
+
+fn stream_from(bytes: &[u8], path: &str, start_frame: u64, looping: bool) -> Vec<Frame> {
+    let job = StreamJob::Open {
+        playback_id: PlaybackId(1),
         voice: VoiceId::from_raw(1).unwrap(),
         path: path.into(),
         looping,
+        start_frame,
+    };
+    let (mut active, mut reader) = open_stream(&mut opener(bytes.to_vec()), &job).unwrap();
+    let mut frames = Vec::new();
+    loop {
+        frames.extend(drain(&mut reader));
+        match reader.pull() {
+            Pull::End => break,
+            Pull::Underrun => active.fill().unwrap(),
+            Pull::Frame(frame) => frames.push(frame),
+        }
+    }
+    frames
+}
+
+fn selected_offsets(packet_starts: impl IntoIterator<Item = u64>, frames: u64) -> Vec<u64> {
+    let mut starts: Vec<_> = packet_starts
+        .into_iter()
+        .filter(|&start| start < frames)
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let mut offsets = vec![0, frames - 1];
+    if let Some(&middle) = starts.get(starts.len() / 2) {
+        offsets.push(middle);
+    }
+    if let Some(&last) = starts.last() {
+        offsets.push(last);
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    offsets
+}
+
+fn job(path: &str, looping: bool) -> StreamJob {
+    StreamJob::Open {
+        playback_id: PlaybackId(1),
+        voice: VoiceId::from_raw(1).unwrap(),
+        path: path.into(),
+        looping,
+        start_frame: 0,
     }
 }
 
@@ -239,6 +366,7 @@ fn empty_looping_clip_ends_instead_of_spinning() {
 #[test]
 fn ogg_stream_matches_a_full_decode_and_rewinds_when_looping() {
     let clip = decode_ogg(OGG_FIXTURE, &AtomicBool::new(false)).unwrap();
+    let metadata = probe_metadata("music/tone.ogg", memory(OGG_FIXTURE.to_vec())).unwrap();
     let (mut active, mut reader) = open_stream(
         &mut opener(OGG_FIXTURE.to_vec()),
         &job("music/tone.ogg", false),
@@ -253,7 +381,12 @@ fn ogg_stream_matches_a_full_decode_and_rewinds_when_looping() {
         }
         active.fill().unwrap();
     }
-    let expected: Vec<Frame> = clip.samples.iter().map(|&value| [value, value]).collect();
+    let expected: Vec<Frame> = clip
+        .samples
+        .iter()
+        .take(metadata.frames as usize * usize::from(clip.channels))
+        .map(|&value| [value, value])
+        .collect();
     assert_eq!(frames, expected);
 
     let mut decoder = OggStream::open(memory(OGG_FIXTURE.to_vec())).unwrap();
@@ -263,6 +396,265 @@ fn ogg_stream_matches_a_full_decode_and_rewinds_when_looping() {
     let mut second = Vec::new();
     while decoder.decode(&mut second).unwrap() {}
     assert_eq!(first, second);
+}
+
+#[test]
+fn stream_offsets_match_full_decode_for_wav_source_ogg_and_prepared_audio() {
+    let wav = stereo_wav(5000, 22_050);
+    let wav_clip = decode_wav(&wav).unwrap();
+    let wav_frames = clip_frames(&wav_clip, wav_clip.frames());
+    for offset in [0, 1, 37, wav_frames.len() as u64 - 1] {
+        assert_eq!(
+            stream_from(&wav, "music/offset.wav", offset, false),
+            wav_frames[offset as usize..],
+            "WAV offset {offset}"
+        );
+    }
+
+    let ogg = PAGED_OGG_FIXTURE;
+    let ogg_clip = decode_ogg(ogg, &AtomicBool::new(false)).unwrap();
+    let ogg_metadata = probe_metadata("music/offset.ogg", memory(ogg.to_vec())).unwrap();
+    let ogg_frames = clip_frames(&ogg_clip, ogg_metadata.frames as usize);
+    let ogg_index = OggStream::open(memory(ogg.to_vec())).unwrap().index;
+    let offsets = selected_offsets(
+        ogg_index.iter().map(|entry| entry.frame_start),
+        ogg_metadata.frames,
+    );
+    let page_boundary = ogg_index
+        .windows(2)
+        .find(|pair| pair[0].location.page_offset != pair[1].location.page_offset)
+        .map(|pair| pair[1].frame_start)
+        .filter(|&frame| frame < ogg_metadata.frames)
+        .expect("fixture has an audio packet starting on a later page");
+    let mut offsets = offsets;
+    offsets.push(page_boundary);
+    offsets.sort_unstable();
+    offsets.dedup();
+    for offset in offsets {
+        assert_eq!(
+            stream_from(ogg, "music/offset.ogg", offset, false),
+            ogg_frames[offset as usize..],
+            "source Ogg offset {offset}"
+        );
+    }
+
+    let prepared_wav = prepared::encode("wav", &wav).unwrap();
+    let prepared_wav_clip = prepared::decode(&prepared_wav).unwrap();
+    let prepared_wav_frames = clip_frames(&prepared_wav_clip, prepared_wav_clip.frames());
+    for offset in [0, 1, 37, prepared_wav_frames.len() as u64 - 1] {
+        assert_eq!(
+            stream_from(&prepared_wav, "music/offset.rvaudio", offset, false),
+            prepared_wav_frames[offset as usize..],
+            "prepared PCM offset {offset}"
+        );
+    }
+
+    let prepared_ogg = prepared::encode("ogg", ogg).unwrap();
+    let prepared_ogg_clip = prepared::decode(&prepared_ogg).unwrap();
+    let prepared_ogg_frames = clip_frames(&prepared_ogg_clip, prepared_ogg_clip.frames());
+    let header =
+        prepared::parse_prepared_header(&prepared_ogg[..64], prepared_ogg.len() as u64).unwrap();
+    let packet_starts = (0..header.packet_count).map(|index| {
+        let start = header.index_start as usize + index * 20;
+        prepared::parse_packet_index_entry(&prepared_ogg[start..start + 20])
+            .unwrap()
+            .frame_start
+    });
+    for offset in selected_offsets(packet_starts, header.frames) {
+        assert_eq!(
+            stream_from(&prepared_ogg, "music/offset.rvaudio", offset, false),
+            prepared_ogg_frames[offset as usize..],
+            "prepared Vorbis offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn raw_ogg_seek_targets_a_packet_after_a_continuation_on_the_same_page() {
+    let bytes = ogg_with_continued_packet_and_following_packet();
+    let continued_page = continuation_page_with_following_packet(&bytes)
+        .expect("continued page has another packet after the continued one");
+    let mut source_reader = ogg::PacketReader::new(std::io::Cursor::new(&bytes));
+    let source_packets: Vec<_> =
+        std::iter::from_fn(|| source_reader.read_packet().unwrap()).collect();
+    let metadata = probe_metadata("music/continued.ogg", memory(bytes.clone())).unwrap();
+    let expected = clip_frames(
+        &decode_ogg(&bytes, &AtomicBool::new(false)).unwrap(),
+        metadata.frames as usize,
+    );
+    let stream = OggStream::open(memory(bytes.clone())).unwrap();
+    let mut stream = stream;
+    for index in 0..stream.index.len() {
+        let actual = {
+            let mut packets = OggPackets {
+                reader: &mut stream.reader,
+                serial: stream.serial,
+                index: &stream.index,
+            };
+            packets.packet_data(index).unwrap()
+        };
+        let entry = stream.index[index].location;
+        assert_eq!(
+            actual,
+            source_packets[index + 3].data,
+            "packet index {index}, page {}, skip {}, len {}, expected len {}",
+            entry.page_offset,
+            entry.skip_packets,
+            actual.len(),
+            source_packets[index + 3].data.len()
+        );
+    }
+    let packet = stream
+        .index
+        .iter()
+        .find(|entry| {
+            entry.location.page_offset == continued_page && entry.frame_start < metadata.frames
+        })
+        .expect("target follows a continued packet on the same page");
+    let start_frame = packet.frame_start;
+    assert_eq!(
+        stream_from(&bytes, "music/continued.ogg", start_frame, false),
+        expected[start_frame as usize..]
+    );
+}
+
+#[test]
+fn stream_offset_loop_wraps_to_frame_zero() {
+    let bytes = stereo_wav(100, 22_050);
+    let frames = clip_frames(&decode_wav(&bytes).unwrap(), 100);
+    let job = StreamJob::Open {
+        playback_id: PlaybackId(1),
+        voice: VoiceId::from_raw(1).unwrap(),
+        path: "music/offset-loop.wav".into(),
+        looping: true,
+        start_frame: 37,
+    };
+    let (_active, mut reader) = open_stream(&mut opener(bytes), &job).unwrap();
+    let first: Vec<_> = (0..64)
+        .map(|_| match reader.pull() {
+            Pull::Frame(frame) => frame,
+            state => panic!("ожидался кадр, получено {state:?}"),
+        })
+        .collect();
+    assert_eq!(first[..63], frames[37..]);
+    assert_eq!(first[63], frames[0]);
+
+    let ogg = PAGED_OGG_FIXTURE;
+    let metadata = probe_metadata("music/offset-loop.ogg", memory(ogg.to_vec())).unwrap();
+    let expected = clip_frames(
+        &decode_ogg(ogg, &AtomicBool::new(false)).unwrap(),
+        metadata.frames as usize,
+    );
+    let start_frame = metadata.frames - 17;
+    let job = StreamJob::Open {
+        playback_id: PlaybackId(2),
+        voice: VoiceId::from_raw(2).unwrap(),
+        path: "music/offset-loop.ogg".into(),
+        looping: true,
+        start_frame,
+    };
+    let (_active, mut reader) = open_stream(&mut opener(ogg.to_vec()), &job).unwrap();
+    let first: Vec<_> = (0..18)
+        .map(|_| match reader.pull() {
+            Pull::Frame(frame) => frame,
+            state => panic!("ожидался кадр, получено {state:?}"),
+        })
+        .collect();
+    assert_eq!(&first[..17], &expected[start_frame as usize..]);
+    assert_eq!(first[17], expected[0]);
+}
+
+#[test]
+fn metadata_probe_reports_frames_rate_and_channels_without_opening_a_ring() {
+    let wav = stereo_wav(1234, 44_100);
+    let wav_metadata = probe_metadata("music/metadata.wav", memory(wav.clone())).unwrap();
+    assert_eq!(
+        wav_metadata,
+        StreamMetadata {
+            frames: 1234,
+            sample_rate: 44_100,
+            channels: 2,
+        }
+    );
+
+    let ogg_metadata = probe_metadata("music/metadata.ogg", memory(OGG_FIXTURE.to_vec())).unwrap();
+    assert_eq!(
+        ogg_metadata,
+        StreamMetadata {
+            frames: 10_769,
+            sample_rate: 22_050,
+            channels: 1,
+        }
+    );
+
+    let prepared_pcm = prepared::encode("wav", &wav).unwrap();
+    let pcm_metadata =
+        probe_metadata("music/metadata.rvaudio", memory(prepared_pcm.clone())).unwrap();
+    assert_eq!(
+        pcm_metadata,
+        StreamMetadata {
+            frames: 1234,
+            sample_rate: 44_100,
+            channels: 2,
+        }
+    );
+    let prepared_vorbis = prepared::encode("ogg", OGG_FIXTURE).unwrap();
+    let vorbis_clip = prepared::decode(&prepared_vorbis).unwrap();
+    let vorbis_metadata =
+        probe_metadata("music/metadata.rvaudio", memory(prepared_vorbis)).unwrap();
+    assert_eq!(
+        vorbis_metadata,
+        StreamMetadata {
+            frames: vorbis_clip.frames() as u64,
+            sample_rate: vorbis_clip.sample_rate,
+            channels: vorbis_clip.channels,
+        }
+    );
+
+    let (jobs_tx, jobs_rx) = flume::unbounded();
+    let (events_tx, events_rx) = flume::unbounded();
+    let bytes = Arc::new(wav);
+    let open: OpenSource = Box::new(move |_path: &str| {
+        Ok(Box::new(Memory {
+            bytes: Arc::clone(&bytes),
+            reads: Arc::default(),
+            fail_after: None,
+        }) as Box<dyn ByteSource>)
+    });
+    jobs_tx
+        .send(StreamJob::Probe {
+            playback_id: PlaybackId(9),
+            voice: VoiceId::from_raw(9).unwrap(),
+            path: "music/metadata.wav".into(),
+        })
+        .unwrap();
+    drop(jobs_tx);
+    stream_loop(jobs_rx, events_tx, open, &AtomicBool::new(false));
+    let events: Vec<_> = events_rx.try_iter().collect();
+    assert!(matches!(
+        events.as_slice(),
+        [StreamEvent::Probed {
+            playback_id: PlaybackId(9),
+            metadata: StreamMetadata { frames: 1234, .. },
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn malformed_metadata_sources_return_errors_without_panicking() {
+    let invalid = [
+        ("broken.wav", b"RIFF".to_vec()),
+        ("broken.ogg", OGG_FIXTURE[..100].to_vec()),
+        ("broken.rvaudio", b"RVEAUDIO".to_vec()),
+    ];
+    for (path, bytes) in invalid {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            probe_metadata(path, memory(bytes))
+        }));
+        assert!(result.is_ok(), "{path} panicked");
+        assert!(result.unwrap().is_err(), "{path} unexpectedly probed");
+    }
 }
 
 #[test]
@@ -279,12 +671,12 @@ fn unreadable_or_corrupt_files_fail_to_open() {
 fn read_error_mid_stream_is_reported_and_the_voice_drains_then_ends() {
     let rate = 22_050;
     let bytes = Arc::new(stereo_wav(rate as usize * 4, rate));
-    // Заголовок (3 чтения) и первые диапазоны проходят, дальше диск отказывает.
+    // Заголовок и первый диапазон проходят; следующая порция чтения завершается ошибкой.
     let mut open: OpenSource = Box::new(move |_path: &str| {
         Ok(Box::new(Memory {
             bytes: Arc::clone(&bytes),
             reads: Arc::default(),
-            fail_after: Some(6),
+            fail_after: Some(5),
         }) as Box<dyn ByteSource>)
     });
     let (active, mut reader) = open_stream(&mut open, &job("music/broken.wav", false)).unwrap();
@@ -334,10 +726,12 @@ fn stream_loop_reports_ready_and_failed_opens_and_exits_when_jobs_close() {
     });
     jobs_tx.send(job("music/theme.wav", false)).unwrap();
     jobs_tx
-        .send(StreamJob {
+        .send(StreamJob::Open {
+            playback_id: PlaybackId(2),
             voice: VoiceId::from_raw(2).unwrap(),
             path: "music/missing.wav".into(),
             looping: false,
+            start_frame: 0,
         })
         .unwrap();
     drop(jobs_tx);
@@ -416,14 +810,11 @@ fn source_reader_asks_the_source_again_after_an_empty_answer() {
     );
 }
 
-/// Регрессия: Ogg, оборванный ровно на границе страницы после `Ready`, при заявленном размере
-/// больше фактического. Без проверки обрыва ogg принимает пустое чтение за конец потока и клип
-/// тихо заканчивается.
+/// Индексирование Ogg проверяет все страницы до ответа `Ready`.
 #[test]
-fn stream_loop_reports_a_file_cut_on_a_page_boundary_as_broken() {
-    let rate = 22_050;
+fn stream_loop_rejects_an_ogg_cut_on_a_page_boundary_before_ready() {
     let full = PAGED_OGG_FIXTURE;
-    // Конец второй аудиостраницы (21504 кадра): первый долив кольца (11025 кадров) не доходит до конца.
+    // Обрезаем после одной из аудиостраниц, сохраняя заявленный полный размер.
     let cut = ogg_page_ends(full)[2];
     assert!(cut < full.len(), "оборван не весь файл");
     let open: OpenSource =
@@ -431,43 +822,15 @@ fn stream_loop_reports_a_file_cut_on_a_page_boundary_as_broken() {
 
     let (jobs_tx, jobs_rx) = flume::unbounded();
     let (events_tx, events_rx) = flume::unbounded();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let worker = {
-        let cancel = Arc::clone(&cancel);
-        std::thread::spawn(move || stream_loop(jobs_rx, events_tx, open, &cancel))
-    };
     jobs_tx.send(job("music/tone.ogg", false)).unwrap();
-    let mut reader = match events_rx.recv_timeout(WAIT) {
-        Ok(StreamEvent::Ready { reader, .. }) => reader,
-        _ => panic!("клип должен открыться до обрыва"),
-    };
-
-    // Потребитель освобождает кольцо, поток стриминга доливает его и доходит до обрыва.
-    let deadline = Instant::now() + WAIT;
-    let mut frames = 0usize;
-    loop {
-        match reader.pull() {
-            Pull::Frame(_) => frames += 1,
-            Pull::Underrun => {
-                assert!(Instant::now() < deadline, "кольцо перестало доливаться");
-                std::thread::yield_now();
-            }
-            Pull::End => break,
-        }
-    }
-    let event = events_rx.recv_timeout(WAIT);
-    cancel.store(true, Ordering::Relaxed);
-    worker.join().unwrap();
-
-    assert!(
-        frames > (rate as f32 * BUFFER_SECONDS) as usize,
-        "обрыв должен прийти после первого долива, отдано {frames} кадров"
-    );
+    drop(jobs_tx);
+    stream_loop(jobs_rx, events_tx, open, &AtomicBool::new(false));
+    let event = events_rx.try_recv();
     assert!(
         matches!(
             &event,
-            Ok(StreamEvent::Broken { path, .. }) if path == "music/tone.ogg"
+            Ok(StreamEvent::OpenFailed { path, .. }) if path == "music/tone.ogg"
         ),
-        "обрыв на границе страницы должен быть Broken, а не тихим концом клипа"
+        "обрыв до окончания индекса должен дать OpenFailed"
     );
 }

@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 use stream::StreamReader;
 #[cfg(feature = "device")]
 use stream::stream_loop;
-use stream::{ByteSource, OpenSource, StreamEvent, StreamJob};
+use stream::{ByteSource, OpenSource, PlaybackId, StreamEvent, StreamJob, StreamMetadata};
 
 /// Бюджет декодированных клипов в кеше (512 МБ).
 const CACHE_LIMIT_BYTES: usize = 512 * 1024 * 1024;
@@ -500,6 +500,10 @@ impl AudioEngine {
             decode_tx,
             stream_tx: streamer.is_ok().then_some(stream_tx),
             streams: Vec::new(),
+            stream_playbacks: HashMap::new(),
+            stream_metadata: HashMap::new(),
+            stream_probes: HashSet::new(),
+            next_playback_id: 0,
         };
         let mut device = Device::new(open, events_tx, Instant::now());
         loop {
@@ -592,6 +596,7 @@ struct Pending {
     lane: usize,
     path: String,
     request: PlayRequest,
+    playback_id: Option<PlaybackId>,
 }
 
 /// Состояние потока `rve-audio`. Без устройства и потоков, поэтому тестируется напрямую.
@@ -618,6 +623,13 @@ struct Core {
     stream_tx: Option<Sender<StreamJob>>,
     /// Стрим-голоса, которые ждут заполнения кольца.
     streams: Vec<Pending>,
+    /// PlaybackId текущего стрима для каждой логической полосы.
+    stream_playbacks: HashMap<VoiceId, PlaybackId>,
+    /// Метаданные стримов, полученные отдельным запросом без кольца.
+    stream_metadata: HashMap<String, StreamMetadata>,
+    /// Запросы, которые ещё ждут ответа Probed.
+    stream_probes: HashSet<PlaybackId>,
+    next_playback_id: u64,
 }
 
 /// Настройки микшера, которые переживают смену устройства.
@@ -734,45 +746,101 @@ impl Core {
             lane,
             path: path.clone(),
             request,
+            playback_id: None,
         });
         self.ensure_loaded(&path);
     }
 
+    fn allocate_playback_id(&mut self) -> PlaybackId {
+        let id = PlaybackId(self.next_playback_id);
+        self.next_playback_id = self.next_playback_id.wrapping_add(1);
+        id
+    }
+
     /// Просит поток стриминга открыть клип; голос уйдёт микшеру, когда кольцо заполнится.
     fn play_stream(&mut self, voice: VoiceId, lane: usize, path: String, request: PlayRequest) {
+        let playback_id = self.allocate_playback_id();
         if self.mixer.is_none() || self.failed.contains(&path) {
             return self.voice_ended(voice);
         }
-        let job = StreamJob {
-            voice,
-            path: path.clone(),
-            looping: request.looping,
+        let use_probe = !self.stream_metadata.contains_key(&path);
+        let job = if use_probe {
+            self.stream_probes.insert(playback_id);
+            StreamJob::Probe {
+                playback_id,
+                voice,
+                path: path.clone(),
+            }
+        } else {
+            StreamJob::Open {
+                playback_id,
+                voice,
+                path: path.clone(),
+                looping: request.looping,
+                start_frame: 0,
+            }
         };
+        self.streams.push(Pending {
+            voice,
+            lane,
+            path: path.clone(),
+            request,
+            playback_id: Some(playback_id),
+        });
         let sent = self
             .stream_tx
             .as_ref()
             .is_some_and(|stream| stream.send(job).is_ok());
         if !sent {
-            self.voice_ended(voice);
-            return self.fail(&path, "поток стриминга не запущен");
+            self.stream_probes.remove(&playback_id);
+            self.fail(&path, "поток стриминга не запущен");
         }
-        self.streams.push(Pending {
-            voice,
-            lane,
-            path,
-            request,
-        });
     }
 
     /// Ответ потока стриминга: готовое кольцо уходит микшеру, ошибка завершает голоса клипа.
     fn stream_event(&mut self, event: StreamEvent) {
         match event {
-            StreamEvent::Ready { voice, reader } => {
-                let Some(index) = self
-                    .streams
-                    .iter()
-                    .position(|pending| pending.voice == voice)
-                else {
+            StreamEvent::Probed {
+                playback_id,
+                voice,
+                path,
+                metadata,
+            } => {
+                let Some(pending) = self.streams.iter().find(|pending| {
+                    pending.voice == voice
+                        && pending.playback_id == Some(playback_id)
+                        && pending.path == path
+                }) else {
+                    return;
+                };
+                if !self.stream_probes.remove(&playback_id) {
+                    return;
+                }
+                let looping = pending.request.looping;
+                self.stream_metadata.insert(path.clone(), metadata);
+                let job = StreamJob::Open {
+                    playback_id,
+                    voice,
+                    path: path.clone(),
+                    looping,
+                    start_frame: 0,
+                };
+                let sent = self
+                    .stream_tx
+                    .as_ref()
+                    .is_some_and(|stream| stream.send(job).is_ok());
+                if !sent {
+                    self.fail(&path, "поток стриминга не запущен");
+                }
+            }
+            StreamEvent::Ready {
+                playback_id,
+                voice,
+                reader,
+            } => {
+                let Some(index) = self.streams.iter().position(|pending| {
+                    pending.voice == voice && pending.playback_id == Some(playback_id)
+                }) else {
                     // Голос остановили, пока стрим открывался: кольцо освобождается здесь.
                     return;
                 };
@@ -780,6 +848,7 @@ impl Core {
                 if self.mixer.is_none() {
                     return self.voice_ended(voice);
                 }
+                self.stream_playbacks.insert(voice, playback_id);
                 self.in_mixer.insert(voice);
                 self.send_mixer(MixerCommand::PlayStream {
                     voice,
@@ -789,19 +858,38 @@ impl Core {
                 });
             }
             StreamEvent::OpenFailed {
+                playback_id,
                 voice,
                 path,
                 message,
             } => {
+                let waiting = self.streams.iter().any(|pending| {
+                    pending.voice == voice
+                        && pending.playback_id == Some(playback_id)
+                        && pending.path == path
+                });
+                if !waiting {
+                    return;
+                }
                 if self.failed.contains(&path) {
-                    self.cancel_pending(|pending| pending.voice == voice);
+                    self.cancel_pending(|pending| {
+                        pending.voice == voice && pending.playback_id == Some(playback_id)
+                    });
                 } else {
                     self.fail(&path, message);
                 }
             }
             // Сбой посреди воспроизведения может быть разовым (I/O): голос доигрывает кольцо,
             // а клип не помечается ошибочным, чтобы следующие запуски и ожидающие голоса жили.
-            StreamEvent::Broken { path, message } => {
+            StreamEvent::Broken {
+                playback_id,
+                voice,
+                path,
+                message,
+            } => {
+                if self.stream_playbacks.get(&voice) != Some(&playback_id) {
+                    return;
+                }
                 let message =
                     format!("аудиострим {path}: {message}; голос доиграет буфер и остановится");
                 log::warn!("{message}");
@@ -920,6 +1008,9 @@ impl Core {
             cancelled.extend(removed);
         }
         for pending in cancelled {
+            if let Some(playback_id) = pending.playback_id {
+                self.stream_probes.remove(&playback_id);
+            }
             self.voice_ended(pending.voice);
         }
     }
@@ -927,6 +1018,7 @@ impl Core {
     /// Освобождает слот голоса и сообщает о завершении. Вызывается один раз на голос: из микшера,
     /// при отмене ожидающего голоса или когда голос не может начать звучать.
     fn voice_ended(&mut self, voice: VoiceId) {
+        self.stream_playbacks.remove(&voice);
         self.release(voice);
         let _ = self.events.send(AudioEvent::VoiceEnded(voice));
     }

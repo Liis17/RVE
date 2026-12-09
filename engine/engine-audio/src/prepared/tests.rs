@@ -197,6 +197,17 @@ fn pcm_reader_seeks_to_each_frame() {
 }
 
 #[test]
+fn out_of_range_pcm_seek_keeps_the_previous_position() {
+    let source = wav(1, 1, 8_000, 16, &[0, 0, 0, 64, 0, 128]);
+    let expected = decode::decode_wav(&source).unwrap();
+    let encoded = encode("wav", &source).unwrap();
+    let mut reader = PreparedAudioReader::new(&encoded).unwrap();
+    reader.seek(1).unwrap();
+    assert!(reader.seek(4).is_err());
+    assert_eq!(reader.read_frames(1).unwrap(), expected.samples[1..2]);
+}
+
+#[test]
 fn ogg_roundtrip_matches_the_existing_lewton_path_and_keeps_both_window_sizes() {
     let expected = decode::decode_ogg(OGG_FIXTURE, &live()).unwrap();
     let encoded = encode("ogg", OGG_FIXTURE).unwrap();
