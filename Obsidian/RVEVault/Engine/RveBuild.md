@@ -10,18 +10,24 @@ dev-режиме. Инструмент является внешним crate wor
 
 ## Конвейер
 
-Автоматическая публикация Windows x64 SDK — job `release` в
-`.github/workflows/ci.yml`. Он стартует после общей проверки `CI` при push в `mommy`
-или ручном запуске из `mommy`. Отбор `.github/scripts/select_sdk_release.py` по графу
-зависимостей Cargo из `affected_packages.py` решает, нужна ли сборка: выпуск нужен при
-изменении `rve-editor`, `rve-build`, `rve-player`, `rve-sdk` или их зависимостей, общих
+Автоматическая публикация Windows x64 и macOS Apple Silicon SDK — матрица job
+`release` и общий job `publish` в `.github/workflows/ci.yml` после успешного `CI`
+при push или ручном запуске из `mommy`. Отбор
+`.github/scripts/select_sdk_release.py` по графу зависимостей Cargo из
+`affected_packages.py` решает, нужна ли сборка: выпуск нужен при изменении
+`rve-editor`, `rve-build`, `rve-player`, `rve-sdk` или их зависимостей, общих
 настроек сборки и файлов CI и скриптов выпуска. Документация, примеры и независимые
-инструменты пропускаются. SDK собирается MSVC с bundled GNU toolchain, затем
-`package_sdk_release.py` создаёт `sdk-verified.zip` с корнем `sdk-verified/`,
-распаковывает его во временный каталог и проверяет `scripts` и `build` на шаблоне
-New Project при PATH только с системными каталогами Windows. Успешный архив
-публикуется как обычный GitHub Release `sdk-<полный SHA>` с отметкой latest; повторный
-запуск заменяет asset того же релиза. Проверка не запускает GUI или GPU.
+инструменты пропускаются. Windows SDK собирается MSVC с bundled GNU toolchain;
+macOS SDK — с host stable toolchain и Vulkan runtime из Homebrew.
+`package_sdk_release.py` создаёт `rve-windows.zip` с корнем `sdk-verified/`
+или `rve-macos.zip` с корнем `RVE Editor.app/`. На macOS упаковка и распаковка
+через `ditto` сохраняют права исполняемых файлов и симлинки toolchain.
+Скрипт распаковывает архив во временный каталог и проверяет `scripts` и `build`
+на шаблоне New Project при PATH только с системными каталогами платформы.
+После успеха обеих платформ `publish` скачивает проверенные архивы и публикует
+оба в одном обычном GitHub Release `sdk-<полный SHA>` с отметкой latest;
+повторный запуск заменяет assets того же релиза. При падении одной платформы
+публикация не выполняется. Проверка не запускает GUI или GPU.
 
 `rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server] [--compression none|lz4|zstd]` читает
 `project.rveproject` и `bootstrap.rves`, открывает `<project>/Assets` через
