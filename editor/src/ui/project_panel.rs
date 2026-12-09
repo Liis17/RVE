@@ -94,42 +94,48 @@ pub enum ProjectDialog {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
-    ui.horizontal(|ui| {
-        if ui.button("New UI Canvas").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewUi {
-                name: "Canvas".into(),
+    // Keep the toolbar from expanding the tab's bounds used by the panels below.
+    egui::ScrollArea::horizontal()
+        .id_salt("project_toolbar")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("New UI Canvas").clicked() {
+                    state.project_dialog = Some(ProjectDialog::NewUi {
+                        name: "Canvas".into(),
+                    });
+                }
+                if ui.button("New Folder").clicked() {
+                    state.project_dialog = Some(ProjectDialog::NewFolder {
+                        folder: state.current_folder.clone(),
+                        name: String::new(),
+                    });
+                }
+                if ui.button("New Physics Material").clicked() {
+                    state.project_dialog = Some(ProjectDialog::NewPhysicsMaterial {
+                        folder: state.current_folder.clone(),
+                        name: "New Physics Material".to_owned(),
+                    });
+                }
+                create_menu(ui, state, state.current_folder.clone());
+                if ui.button("Import…").clicked() {
+                    state.action(Action::ImportDialog);
+                }
+                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.project_filter)
+                        .hint_text("Search")
+                        .desired_width(160.0),
+                );
+                ui.separator();
+                let folder = if state.current_folder.is_empty() {
+                    "Assets".to_owned()
+                } else {
+                    format!("Assets/{}", state.current_folder)
+                };
+                ui.label(folder);
             });
-        }
-        if ui.button("New Folder").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewFolder {
-                folder: state.current_folder.clone(),
-                name: String::new(),
-            });
-        }
-        if ui.button("New Physics Material").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewPhysicsMaterial {
-                folder: state.current_folder.clone(),
-                name: "New Physics Material".to_owned(),
-            });
-        }
-        create_menu(ui, state, state.current_folder.clone());
-        if ui.button("Import…").clicked() {
-            state.action(Action::ImportDialog);
-        }
-        ui.separator();
-        ui.add(
-            egui::TextEdit::singleline(&mut state.project_filter)
-                .hint_text("Search")
-                .desired_width(160.0),
-        );
-        ui.separator();
-        let folder = if state.current_folder.is_empty() {
-            "Assets".to_owned()
-        } else {
-            format!("Assets/{}", state.current_folder)
-        };
-        ui.label(folder);
-    });
+        });
     ui.separator();
     egui::Panel::left("project_tree")
         .default_size(180.0)

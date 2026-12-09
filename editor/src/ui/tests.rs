@@ -232,6 +232,45 @@ fn without_a_project_only_the_start_screen_is_available() {
 }
 
 #[test]
+fn narrow_project_tab_keeps_its_paint_inside_the_tab_body() {
+    use egui_dock::TabViewer;
+
+    let mut harness = Harness::new();
+    harness.state.asset_tree = vec![crate::assets_fs::AssetEntry {
+        name: "notes.txt".into(),
+        path: "notes.txt".into(),
+        is_dir: false,
+        children: Vec::new(),
+    }];
+    for width in [120.0, 240.0, 500.0, 240.0] {
+        let body = Rect::from_min_size(pos2(20.0, 100.0), vec2(width, 280.0));
+        for _ in 0..3 {
+            let input = harness.input(Vec::new());
+            let mut output = harness.ctx.run_ui(input, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+                child.set_clip_rect(body);
+                EditorTabs {
+                    state: &mut harness.state,
+                }
+                .ui(&mut child, &mut Tab::Project);
+            });
+            output.textures_delta.clear();
+            for shape in &output.shapes {
+                let painted = shape
+                    .shape
+                    .visual_bounding_rect()
+                    .intersect(shape.clip_rect);
+                assert!(
+                    painted.is_negative() || body.contains_rect(painted),
+                    "paint outside tab: {painted:?}, clip: {:?}",
+                    shape.clip_rect
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn clicking_a_hierarchy_row_selects_the_object() {
     let mut harness = Harness::new();
     for _ in 0..2 {
