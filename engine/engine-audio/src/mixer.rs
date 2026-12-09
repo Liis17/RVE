@@ -555,7 +555,12 @@ impl Mixer {
             {
                 self.retired_overflows += 1;
             }
-            panic!("пул возврата рассчитан на все активные и затухающие стримы");
+            std::mem::forget(reader);
+            debug_assert!(
+                false,
+                "пул возврата рассчитан на все активные и затухающие стримы"
+            );
+            return;
         };
         *slot = Some(RetiredStream {
             playback_id,

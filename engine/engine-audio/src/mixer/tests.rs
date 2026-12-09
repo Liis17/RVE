@@ -1039,6 +1039,34 @@ fn retired_rings_stay_queued_while_the_sink_is_full() {
 }
 
 #[test]
+fn retired_overflow_never_drops_a_reader_in_the_callback() {
+    let mut mixer = mixer();
+    for index in 0..RETIRED_CAPACITY {
+        let (_, reader) = crate::stream::test_reader(&[], RATE, true);
+        mixer.retired[index] = Some(RetiredStream {
+            playback_id: PlaybackId(index as u64),
+            reader,
+        });
+    }
+    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_, reader) =
+        crate::stream::test_reader_with_drop_counter(&[], RATE, true, Arc::clone(&drops));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mixer.retire_source(
+            PlaybackId(10_000),
+            Source::Stream {
+                reader,
+                window: [[0.0; 2]; 2],
+                fraction: 0.0,
+            },
+        );
+    }));
+    assert!(result.is_err(), "debug assertion catches pool exhaustion");
+    assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(mixer.retired_overflows(), 1);
+}
+
+#[test]
 fn hundreds_of_tail_replacements_survive_full_ended_and_retired_rings() {
     let mut mixer = mixer();
     let (mut ended_tx, mut ended_rx) = rtrb::RingBuffer::new(1);
