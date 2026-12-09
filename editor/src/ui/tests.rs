@@ -2467,19 +2467,82 @@ fn project_drags_move_the_selection_to_tree_and_grid_folders() {
 }
 
 #[test]
-fn project_delete_button_requires_selection_and_snapshots_all_selected_items() {
+fn project_toolbar_keeps_only_the_path_and_search() {
+    let fixture = ProjectFixture::new("");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let labels = project_panel_frame(&mut h, Vec::new());
+    for gone in [
+        "New UI Canvas",
+        "New Folder",
+        "New Physics Material",
+        "Create",
+        "Import…",
+        "Delete",
+        "Show in Explorer",
+        "Show in Finder",
+    ] {
+        assert!(!labels.iter().any(|(text, _)| text == gone), "{gone}");
+    }
+    position_of(&labels, "Assets");
+    position_of(&labels, "Search");
+}
+
+#[test]
+fn project_background_menu_creates_ui_canvas_and_offers_folder_actions() {
+    let fixture = ProjectFixture::new("");
+    std::fs::create_dir(fixture.0.join("Assets/ui")).unwrap();
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    h.state.current_folder = "ui".to_owned();
+    let labels = project_panel_frame(&mut h, Vec::new());
+    let blank = position_of(&labels, "Search") + vec2(0.0, 200.0);
+    for event in [
+        Event::PointerMoved(blank),
+        button(blank, PointerButton::Secondary, true),
+        button(blank, PointerButton::Secondary, false),
+    ] {
+        project_panel_frame(&mut h, vec![event]);
+    }
+    let labels = project_panel_frame(&mut h, Vec::new());
+    position_of(&labels, "Import…");
+    #[cfg(target_os = "macos")]
+    position_of(&labels, "Show in Finder");
+    #[cfg(not(target_os = "macos"))]
+    position_of(&labels, "Show in Explorer");
+    h.click(last_position_of(&labels, "Create"), project_panel::show);
+    let labels = project_panel_frame(&mut h, Vec::new());
+    h.click(position_of(&labels, "UI Canvas"), project_panel::show);
+    h.state.current_folder.clear();
+    let input = h.input(vec![key(egui::Key::Enter)]);
+    let state = &mut h.state;
+    let mut output = h
+        .ctx
+        .run_ui(input, |ui| project_panel::show_dialog(ui.ctx(), state));
+    output.textures_delta.clear();
+    assert!(fixture.0.join("Assets/ui/Canvas.rveui").is_file());
+}
+
+#[test]
+fn project_context_delete_snapshots_all_selected_items_for_the_trash_dialog() {
     let fixture = ProjectFixture::new("");
     fixture.write_asset("a.txt", "a");
     fixture.write_asset("b.txt", "b");
     let mut h = Harness::new();
     open_asset_fixture(&mut h, &fixture);
     let labels = project_panel_frame(&mut h, Vec::new());
-    h.click(position_of(&labels, "Delete"), project_panel::show);
-    assert!(h.state.project_dialog.is_none());
-    let labels = project_panel_frame(&mut h, Vec::new());
-    project_click_with(&mut h, position_of(&labels, "a.txt"), Modifiers::NONE);
+    let a = position_of(&labels, "a.txt");
+    project_click_with(&mut h, a, Modifiers::NONE);
     project_click_with(&mut h, position_of(&labels, "b.txt"), Modifiers::CTRL);
-    h.click(position_of(&labels, "Delete"), project_panel::show);
+    for event in [
+        Event::PointerMoved(a),
+        button(a, PointerButton::Secondary, true),
+        button(a, PointerButton::Secondary, false),
+    ] {
+        project_panel_frame(&mut h, vec![event]);
+    }
+    let labels = project_panel_frame(&mut h, Vec::new());
+    h.click(last_position_of(&labels, "Delete"), project_panel::show);
     let Some(project_panel::ProjectDialog::Delete { paths, .. }) = &h.state.project_dialog else {
         panic!("no trash dialog");
     };

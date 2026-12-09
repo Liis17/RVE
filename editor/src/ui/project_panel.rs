@@ -61,6 +61,7 @@ pub enum ProjectDialog {
         name: String,
     },
     NewUi {
+        folder: String,
         name: String,
     },
     Rename {
@@ -104,14 +105,14 @@ const FILE_MANAGER_BUTTON: &str = "Show in Finder";
 #[cfg(not(target_os = "macos"))]
 const FILE_MANAGER_BUTTON: &str = "Show in Explorer";
 
-fn open_current_folder(state: &mut EditorState) {
+fn open_folder(state: &mut EditorState, folder: &str) {
     let Some(project) = &state.project else {
         return;
     };
     let result = project
         .assets_dir
-        .resolve(&state.current_folder)
-        .map_err(|error| format!("{}: {error}", state.current_folder))
+        .resolve(folder)
+        .map_err(|error| format!("{folder}: {error}"))
         .and_then(|dir| crate::external_editor::open_in_file_manager(&dir));
     if let Err(error) = result {
         state.log.error(error);
@@ -119,68 +120,26 @@ fn open_current_folder(state: &mut EditorState) {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
-    // Keep the toolbar from expanding the tab's bounds used by the panels below.
-    egui::ScrollArea::horizontal()
-        .id_salt("project_toolbar")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("New UI Canvas").clicked() {
-                    state.project_dialog = Some(ProjectDialog::NewUi {
-                        name: "Canvas".into(),
-                    });
-                }
-                if ui.button("New Folder").clicked() {
-                    state.project_dialog = Some(ProjectDialog::NewFolder {
-                        folder: state.current_folder.clone(),
-                        name: String::new(),
-                    });
-                }
-                if ui.button("New Physics Material").clicked() {
-                    state.project_dialog = Some(ProjectDialog::NewPhysicsMaterial {
-                        folder: state.current_folder.clone(),
-                        name: "New Physics Material".to_owned(),
-                    });
-                }
-                create_menu(ui, state, state.current_folder.clone());
-                if ui.button("Import…").clicked() {
-                    state.action(Action::ImportDialog);
-                }
-                if ui
-                    .add_enabled(
-                        state.project.is_some() && !state.project_files.paths.is_empty(),
-                        egui::Button::new("Delete"),
-                    )
-                    .on_hover_text("Move selected files and folders to the system trash")
-                    .clicked()
-                {
-                    request_delete(state, state.project_files.paths.iter().cloned().collect());
-                }
-                if ui
-                    .add_enabled(
-                        state.project.is_some(),
-                        egui::Button::new(FILE_MANAGER_BUTTON),
-                    )
-                    .on_hover_text("Open the current folder in the system file manager")
-                    .clicked()
-                {
-                    open_current_folder(state);
-                }
-                ui.separator();
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.project_filter)
-                        .hint_text("Search")
-                        .desired_width(160.0),
-                );
-                ui.separator();
-                let folder = if state.current_folder.is_empty() {
-                    "Assets".to_owned()
-                } else {
-                    format!("Assets/{}", state.current_folder)
-                };
-                ui.label(folder);
+    // Создание, импорт и Show in Explorer — в контекстном меню; сверху только путь и поиск.
+    ui.horizontal(|ui| {
+        let folder = if state.current_folder.is_empty() {
+            "Assets".to_owned()
+        } else {
+            format!("Assets/{}", state.current_folder)
+        };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Узкая вкладка сжимает поиск, чтобы строка не выходила за её левый край.
+            let search_width = (ui.available_width() * 0.5).min(180.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.project_filter)
+                    .hint_text("Search")
+                    .desired_width(search_width),
+            );
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(folder).strong()).truncate());
             });
         });
+    });
     ui.separator();
     egui::Panel::left("project_tree")
         .default_size(180.0)
@@ -200,7 +159,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                     state.project_selection = None;
                 }
                 folder_drop(ui, state, &root_response, "");
-                root_response.context_menu(|ui| create_menu(ui, state, "".to_owned()));
+                root_response.context_menu(|ui| {
+                    create_menu(ui, state, String::new());
+                    folder_actions(ui, state, "");
+                });
                 let tree = std::mem::take(&mut state.asset_tree);
                 let mut rows = Vec::new();
                 folder_tree(ui, state, &tree, &mut rows);
@@ -293,6 +255,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 folder_drop(ui, state, &background, &state.current_folder.clone());
                 background.context_menu(|ui| {
                     create_menu(ui, state, state.current_folder.clone());
+                    folder_actions(ui, state, &state.current_folder.clone());
                 });
                 state.asset_tree = tree;
             });
@@ -492,7 +455,10 @@ fn folder_tree<'a>(
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
                 .show_header(ui, |ui| {
                     let response = folder_button(ui, state, &entry.name, has_children, selected);
-                    response.context_menu(|ui| create_menu(ui, state, entry.path.clone()));
+                    response.context_menu(|ui| {
+                        create_menu(ui, state, entry.path.clone());
+                        folder_actions(ui, state, &entry.path);
+                    });
                     rows.push((entry, response));
                 })
                 .body(|ui| folder_tree(ui, state, &entry.children, rows));
@@ -503,7 +469,10 @@ fn folder_tree<'a>(
                     folder_button(ui, state, &entry.name, has_children, selected)
                 })
                 .inner;
-            response.context_menu(|ui| create_menu(ui, state, entry.path.clone()));
+            response.context_menu(|ui| {
+                create_menu(ui, state, entry.path.clone());
+                folder_actions(ui, state, &entry.path);
+            });
             rows.push((entry, response));
         }
     }
@@ -764,7 +733,9 @@ fn tile(
     }
     entry_interaction(ui, state, entry, &response, ordered);
     response.context_menu(|ui| {
-        create_menu(ui, state, create_target(Some(entry), &state.current_folder));
+        let target = create_target(Some(entry), &state.current_folder);
+        create_menu(ui, state, target.clone());
+        folder_actions(ui, state, &target);
         ui.separator();
         if ui.button("Rename").clicked() {
             let references = find_references(state, &entry.path);
@@ -840,6 +811,31 @@ pub fn create_target(entry: Option<&AssetEntry>, current_folder: &str) -> String
 }
 
 /// Подменю «Create» с пунктами создания ресурсов в `folder`; используется и в шапке, и в контекстных меню.
+/// Пункты контекстного меню для папки `folder`: показать её в файловом менеджере ОС
+/// и импортировать в неё файлы.
+fn folder_actions(ui: &mut egui::Ui, state: &mut EditorState, folder: &str) {
+    if ui
+        .add_enabled(
+            state.project.is_some(),
+            egui::Button::new(FILE_MANAGER_BUTTON),
+        )
+        .on_hover_text("Open the folder in the system file manager")
+        .clicked()
+    {
+        open_folder(state, folder);
+        ui.close();
+    }
+    if ui
+        .add_enabled(state.project.is_some(), egui::Button::new("Import…"))
+        .clicked()
+    {
+        // Импорт кладёт файлы в текущую папку Project.
+        state.current_folder = folder.to_owned();
+        state.action(Action::ImportDialog);
+        ui.close();
+    }
+}
+
 pub(super) fn create_menu(ui: &mut egui::Ui, state: &mut EditorState, folder: String) {
     ui.menu_button("Create", |ui| {
         if ui.button("Folder").clicked() {
@@ -887,8 +883,15 @@ pub(super) fn create_menu(ui: &mut egui::Ui, state: &mut EditorState, folder: St
         }
         if ui.button("Shader").clicked() {
             state.project_dialog = Some(ProjectDialog::NewShader {
-                folder,
+                folder: folder.clone(),
                 name: "New Shader".to_owned(),
+            });
+            ui.close();
+        }
+        if ui.button("UI Canvas").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewUi {
+                folder,
+                name: "Canvas".into(),
             });
             ui.close();
         }
@@ -905,7 +908,7 @@ pub fn show_dialog(ctx: &egui::Context, state: &mut EditorState) {
     egui::Modal::new(egui::Id::new("project_dialog")).show(ctx, |ui| {
         ui.set_max_width(380.0);
         match &mut dialog {
-            ProjectDialog::NewUi { name } => {
+            ProjectDialog::NewUi { name, .. } => {
                 ui.heading("New UI Canvas");
                 ui.text_edit_singleline(name);
             }
@@ -998,17 +1001,14 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
     let Some(project) = state.project.as_ref() else {
         return;
     };
-    if let ProjectDialog::NewUi { name } = dialog {
+    if let ProjectDialog::NewUi { folder, name } = dialog {
         let name = if name.ends_with(".rveui") {
             name.clone()
         } else {
             format!("{name}.rveui")
         };
         let text = "[canvas]\nlayer = 0\n";
-        match project
-            .assets_dir
-            .create_file(&state.current_folder, &name, text)
-        {
+        match project.assets_dir.create_file(folder, &name, text) {
             Ok(path) => {
                 state.action(Action::RefreshTree);
                 crate::ui_editor::open(state, &path);
