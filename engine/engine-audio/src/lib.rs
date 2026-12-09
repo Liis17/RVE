@@ -578,7 +578,8 @@ struct LogicalVoice {
     status: VoiceStatus,
     want_real: bool,
     stop_seconds: Option<f32>,
-    first_start: bool,
+    stop_fade_sent: Option<f32>,
+    started_before: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -677,6 +678,7 @@ struct Core {
     stream_openings: HashMap<PlaybackId, OpeningStream>,
     ready_streams: VecDeque<ReadyStream>,
     next_playback_id: u64,
+    immediate_transitions: usize,
     clock: AudioClock,
     next_schedule: Instant,
 }
@@ -762,6 +764,7 @@ impl Core {
             stream_openings: HashMap::new(),
             ready_streams: VecDeque::new(),
             next_playback_id: 0,
+            immediate_transitions: 0,
             clock: AudioClock::new(now),
             next_schedule: now,
         }
@@ -847,7 +850,7 @@ impl Core {
                 emitter,
                 request,
                 started_at,
-                metadata,
+                metadata: metadata.clone(),
                 status: if ready {
                     VoiceStatus::Virtual
                 } else {
@@ -855,7 +858,8 @@ impl Core {
                 },
                 want_real: false,
                 stop_seconds: None,
-                first_start: false,
+                stop_fade_sent: None,
+                started_before: false,
             },
         );
         if self.failed.contains(&path) {
@@ -870,6 +874,9 @@ impl Core {
             && let Some(voice) = self.voices.get_mut(&voice)
         {
             voice.metadata = Some(metadata);
+        }
+        if ready {
+            self.try_start_immediately(voice);
         }
     }
 
@@ -943,6 +950,48 @@ impl Core {
         }
     }
 
+    fn seek_stream(
+        &mut self,
+        voice_id: VoiceId,
+        previous_playback_id: PlaybackId,
+        start_frame: u64,
+    ) -> bool {
+        let Some(voice) = self.voices.get(&voice_id) else {
+            return false;
+        };
+        let path = voice.path.clone();
+        let playback_id = self.allocate_playback_id();
+        let sent = self.stream_tx.as_ref().is_some_and(|stream| {
+            stream
+                .send(StreamJob::Seek {
+                    previous_playback_id,
+                    playback_id,
+                    voice: voice_id,
+                    path: path.clone(),
+                    start_frame,
+                })
+                .is_ok()
+        });
+        if sent {
+            self.stream_openings.insert(
+                playback_id,
+                OpeningStream {
+                    voice: voice_id,
+                    start_frame,
+                },
+            );
+            self.voices.get_mut(&voice_id).unwrap().status = VoiceStatus::Opening(playback_id);
+            true
+        } else {
+            let message =
+                format!("аудиострим {path}: поток стриминга не запущен; эта попытка завершена");
+            log::warn!("{message}");
+            let _ = self.events.send(AudioEvent::Failed(message));
+            self.terminal_voice(voice_id);
+            false
+        }
+    }
+
     fn stream_event(&mut self, event: StreamEvent) {
         match event {
             StreamEvent::Probed {
@@ -965,13 +1014,19 @@ impl Core {
                     envelope: Arc::from(metadata.envelope),
                 };
                 self.stream_metadata.insert(path.clone(), metadata.clone());
-                for voice in self.voices.values_mut().filter(|voice| {
-                    voice.path == path
+                let mut waiting = Vec::new();
+                for (&id, voice) in &mut self.voices {
+                    if voice.path == path
                         && voice.request.stream
                         && voice.status == VoiceStatus::Loading
-                }) {
-                    voice.metadata = Some(metadata.clone());
-                    voice.status = VoiceStatus::Virtual;
+                    {
+                        voice.metadata = Some(metadata.clone());
+                        voice.status = VoiceStatus::Virtual;
+                        waiting.push(id);
+                    }
+                }
+                for id in waiting {
+                    self.try_start_immediately(id);
                 }
             }
             StreamEvent::Ready {
@@ -991,6 +1046,7 @@ impl Core {
                     start_frame: opening.start_frame,
                     reader,
                 });
+                self.immediate_transitions = self.start_ready_streams(self.immediate_transitions);
             }
             StreamEvent::OpenFailed {
                 playback_id,
@@ -998,23 +1054,30 @@ impl Core {
                 path,
                 message,
             } => {
-                let probe = self.stream_probes.remove(&playback_id).is_some_and(
-                    |(expected_path, expected_voice)| {
-                        expected_path == path && expected_voice == voice
-                    },
-                );
-                let opening = self.stream_openings.remove(&playback_id);
-                if probe {
+                if let Some((expected_path, expected_voice)) =
+                    self.stream_probes.remove(&playback_id)
+                {
+                    if expected_path != path || expected_voice != voice {
+                        return;
+                    }
                     self.stream_probe_paths.remove(&path);
-                }
-                let active = self.voices.get(&voice).is_some_and(|entry| {
-                    entry.path == path
-                        && (probe || entry.status == VoiceStatus::Opening(playback_id))
-                });
-                if active {
                     self.fail(&path, message);
+                    return;
                 }
-                let _ = opening;
+                let Some(opening) = self.stream_openings.remove(&playback_id) else {
+                    return;
+                };
+                if opening.voice != voice
+                    || !self.voices.get(&voice).is_some_and(|entry| {
+                        entry.path == path && entry.status == VoiceStatus::Opening(playback_id)
+                    })
+                {
+                    return;
+                }
+                let message = format!("аудиострим {path}: {message}; эта попытка завершена");
+                log::warn!("{message}");
+                let _ = self.events.send(AudioEvent::Failed(message));
+                self.terminal_voice(voice);
             }
             StreamEvent::Broken {
                 playback_id,
@@ -1142,6 +1205,14 @@ impl Core {
         let Some(entry) = self.voices.remove(&voice) else {
             return;
         };
+        if let Some(playback_id) = entry.status.playback()
+            && self
+                .playbacks
+                .get(&playback_id)
+                .is_some_and(|playback| !playback.ended)
+        {
+            self.send_mixer(MixerCommand::Stop { playback_id });
+        }
         self.stream_openings
             .retain(|_, opening| opening.voice != voice);
         self.ready_streams.retain(|ready| ready.voice != voice);
@@ -1277,7 +1348,7 @@ impl Core {
                 if self
                     .voices
                     .get(&voice_id)
-                    .is_some_and(|voice| self.is_finished(voice))
+                    .is_some_and(|voice| voice.stop_seconds.is_some() || self.is_finished(voice))
                 {
                     self.terminal_voice(voice_id);
                 } else if let Some(voice) = self.voices.get_mut(&voice_id) {
@@ -1313,6 +1384,8 @@ impl Core {
             return;
         }
         self.next_schedule = now + SCHEDULE_PERIOD;
+        let mut transitions = self.immediate_transitions;
+        self.immediate_transitions = 0;
         self.finish_elapsed_voices();
         let listener = self
             .spatial
@@ -1352,19 +1425,22 @@ impl Core {
             voice.want_real = selected.contains(&id);
         }
 
-        let mut transitions = 0;
         let stopping: Vec<_> = self
             .voices
             .iter()
             .filter_map(|(&id, voice)| voice.stop_seconds.map(|_| id))
             .collect();
         for id in stopping {
-            if transitions >= MAX_TRANSITIONS_PER_TICK {
-                break;
-            }
             let Some(voice) = self.voices.get(&id) else {
                 continue;
             };
+            let seconds = voice.stop_seconds.unwrap_or(0.005);
+            if voice.stop_fade_sent.is_some_and(|sent| seconds >= sent) {
+                continue;
+            }
+            if seconds <= 0.005 && transitions >= MAX_TRANSITIONS_PER_TICK {
+                break;
+            }
             let Some(playback_id) = voice.status.playback() else {
                 continue;
             };
@@ -1372,7 +1448,6 @@ impl Core {
                 .playbacks
                 .get(&playback_id)
                 .is_some_and(|playback| playback.location == PlaybackLocation::Tail);
-            let seconds = voice.stop_seconds.unwrap_or(0.005);
             let command = if seconds <= 0.005 {
                 MixerCommand::Stop { playback_id }
             } else {
@@ -1384,11 +1459,14 @@ impl Core {
             self.send_mixer(command);
             if let Some(voice) = self.voices.get_mut(&id) {
                 voice.status = VoiceStatus::Stopping(playback_id);
+                voice.stop_fade_sent = Some(seconds);
             }
             if !is_tail && let Some(playback) = self.playbacks.get_mut(&playback_id) {
                 playback.location = PlaybackLocation::Stopping;
             }
-            transitions += 1;
+            if seconds <= 0.005 {
+                transitions += 1;
+            }
         }
 
         transitions = self.start_ready_streams(transitions);
@@ -1403,11 +1481,10 @@ impl Core {
             };
             let want_real = self.voices.get(&id).is_some_and(|voice| voice.want_real);
             match status {
-                VoiceStatus::Opening(playback_id) if !want_real => {
+                VoiceStatus::Opening(_) if !want_real => {
                     if let Some(voice) = self.voices.get_mut(&id) {
                         voice.status = VoiceStatus::Virtual;
                     }
-                    let _ = playback_id;
                 }
                 VoiceStatus::Real(playback_id) | VoiceStatus::Starting(playback_id)
                     if !want_real =>
@@ -1454,6 +1531,75 @@ impl Core {
         self.flush_mixer();
     }
 
+    fn try_start_immediately(&mut self, id: VoiceId) {
+        let Some(voice) = self.voices.get(&id) else {
+            return;
+        };
+        if voice.status != VoiceStatus::Virtual
+            || voice.stop_seconds.is_some()
+            || self
+                .voices
+                .values()
+                .any(|voice| voice.stop_seconds.is_some())
+        {
+            return;
+        }
+        let Some(metadata) = &voice.metadata else {
+            return;
+        };
+        let position = self.position_frames(voice);
+        let envelope = envelope_gain(&metadata.envelope, position, metadata.sample_rate);
+        let emitter = self.spatial.emitter(voice.emitter).unwrap_or([0.0; 3]);
+        let listener = self
+            .spatial
+            .listener()
+            .unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]));
+        let gain = audibility(
+            emitter,
+            listener,
+            voice.request.spatial,
+            voice.request.spatial_blend,
+            voice.request.rolloff,
+            voice.request.volume * self.settings.group_gain(voice.request.group) * envelope,
+        );
+        if select(&[Candidate {
+            voice: id,
+            gain,
+            current: false,
+        }])
+        .is_empty()
+            || self.mixer.is_none()
+            || self.mixer_voice_count() >= VOICE_SLOTS
+            || !self.has_playback_capacity()
+            || self.immediate_transitions >= MAX_TRANSITIONS_PER_TICK
+        {
+            return;
+        }
+        if voice.request.stream {
+            if self.stream_openings.len() >= MAX_STREAM_OPENS
+                || self
+                    .stream_openings
+                    .values()
+                    .any(|opening| opening.voice == id)
+            {
+                return;
+            }
+            if let Some(voice) = self.voices.get_mut(&id) {
+                voice.want_real = true;
+            }
+            self.ensure_stream_open(id, 0);
+        } else {
+            self.start_clip(id);
+        }
+        if self
+            .voices
+            .get(&id)
+            .is_some_and(|voice| voice.status != VoiceStatus::Virtual)
+        {
+            self.immediate_transitions += 1;
+        }
+    }
+
     fn start_ready_streams(&mut self, mut transitions: usize) -> usize {
         while transitions < MAX_TRANSITIONS_PER_TICK {
             let Some(ready) = self.ready_streams.pop_front() else {
@@ -1475,7 +1621,11 @@ impl Core {
                 break;
             }
             let current = self.position_frames(&self.voices[&ready.voice]);
-            if self.is_finished(&self.voices[&ready.voice]) {
+            let initial_zero_start = {
+                let voice = &self.voices[&ready.voice];
+                !voice.started_before && ready.start_frame == 0
+            };
+            if self.is_finished(&self.voices[&ready.voice]) && !initial_zero_start {
                 self.terminal_voice(ready.voice);
                 continue;
             }
@@ -1484,14 +1634,16 @@ impl Core {
                 .metadata
                 .as_ref()
                 .map_or(0, |metadata| metadata.frames);
-            let delta = if self.voices[&ready.voice].request.looping && duration > 0 {
+            let delta = if initial_zero_start {
+                0
+            } else if self.voices[&ready.voice].request.looping && duration > 0 {
                 ((current as u64 % duration) + duration - start % duration) % duration
             } else {
                 (current as u64).saturating_sub(start)
             };
             let mut ready = ready;
             if delta > 0 && !ready.reader.discard_frames(delta) {
-                self.ensure_stream_open(ready.voice, current as u64);
+                self.seek_stream(ready.voice, ready.playback_id, current as u64);
                 transitions += 1;
                 continue;
             }
@@ -1501,12 +1653,15 @@ impl Core {
                     .get_mut(&ready.voice)
                     .expect("голос проверен выше");
                 let mut request = voice.request;
-                request.fade_in = if voice.first_start {
+                request.fade_in = if voice.started_before {
                     0.005
                 } else {
                     request.fade_in
                 };
-                voice.first_start = true;
+                voice.started_before = true;
+                if initial_zero_start {
+                    voice.started_at = self.clock.elapsed;
+                }
                 voice.status = VoiceStatus::Starting(ready.playback_id);
                 (request, voice.emitter)
             };
@@ -1538,7 +1693,7 @@ impl Core {
         let path = voice.path.clone();
         let position = self.position_frames(voice);
         let mut request = voice.request;
-        request.fade_in = if voice.first_start {
+        request.fade_in = if voice.started_before {
             0.005
         } else {
             request.fade_in
@@ -1547,11 +1702,10 @@ impl Core {
         let Some(clip) = self.cache.get(&path).cloned() else {
             return;
         };
-        let _ = voice;
         let playback_id = self.allocate_playback_id();
         let start_frame = position.max(0.0).min(u64::MAX as f64) as u64;
         if let Some(voice) = self.voices.get_mut(&voice_id) {
-            voice.first_start = true;
+            voice.started_before = true;
             voice.status = VoiceStatus::Starting(playback_id);
         }
         self.playbacks.insert(
@@ -1585,13 +1739,10 @@ impl Core {
                 VoiceStatus::Virtual | VoiceStatus::Loading | VoiceStatus::Opening(_) => {
                     self.terminal_voice(id);
                 }
-                VoiceStatus::Real(_) | VoiceStatus::Starting(_) => {
-                    if let Some(voice) = self.voices.get_mut(&id) {
-                        voice.stop_seconds = Some(0.005);
-                        voice.want_real = false;
-                    }
-                }
-                VoiceStatus::Transition(_) | VoiceStatus::Stopping(_) => {}
+                VoiceStatus::Real(_)
+                | VoiceStatus::Starting(_)
+                | VoiceStatus::Transition(_)
+                | VoiceStatus::Stopping(_) => {}
             }
         }
     }

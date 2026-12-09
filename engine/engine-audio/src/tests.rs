@@ -749,6 +749,91 @@ fn stop_fade_during_virtualization_fades_the_tail_and_ends_once() {
 }
 
 #[test]
+fn stopping_during_virtualization_ends_when_the_tail_returns() {
+    let mut h = Harness::new();
+    h.cache_clip("loop.wav", 1_000_000, 48_000);
+    h.handle
+        .play(
+            voice(1),
+            "loop.wav",
+            PlayRequest {
+                spatial_blend: 1.0,
+                ..spatial_request(true)
+            },
+        )
+        .unwrap();
+    h.dispatch_commands();
+    h.core.tick(h.now);
+    let playback_id = match h.sent().as_slice() {
+        [MixerCommand::Play { playback_id, .. }] => *playback_id,
+        other => panic!("ожидался Play: {other:?}"),
+    };
+
+    h.handle.set_emitter(voice(1), [100.0, 0.0, 0.0]);
+    h.advance(SCHEDULE_PERIOD);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Virtualize { playback_id: sent }] if *sent == playback_id
+    ));
+    h.handle.stop_fade(voice(1), 10.0).unwrap();
+    h.dispatch_commands();
+
+    h.core
+        .playback_event(crate::mixer::PlaybackEvent::Ended(playback_id));
+    h.core.playback_retired(playback_id);
+    assert_eq!(h.handle.lane_of(voice(1)), None);
+    assert_eq!(
+        h.handle.poll_events(),
+        vec![AudioEvent::VoiceEnded(voice(1))]
+    );
+}
+
+#[test]
+fn cached_audible_clip_starts_during_play_command_at_frame_zero() {
+    let mut h = Harness::new();
+    h.cache_clip("ready.wav", 48_000, 48_000);
+    h.handle
+        .play(voice(1), "ready.wav", request(false))
+        .unwrap();
+    h.dispatch_commands();
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Play {
+            voice: started,
+            start_frame: 0,
+            ..
+        }] if *started == voice(1)
+    ));
+}
+
+#[test]
+fn real_one_shot_waits_for_the_mixer_end_event() {
+    let mut h = Harness::new();
+    h.cache_clip("short.wav", 4_800, 48_000);
+    h.handle
+        .play(voice(1), "short.wav", request(false))
+        .unwrap();
+    h.dispatch_commands();
+    h.core.tick(h.now);
+    let playback_id = match h.sent().as_slice() {
+        [MixerCommand::Play { playback_id, .. }] => *playback_id,
+        other => panic!("ожидался Play: {other:?}"),
+    };
+
+    h.advance(Duration::from_secs(1));
+    assert!(h.sent().is_empty(), "часы Core не останавливают real голос");
+    assert_eq!(
+        h.core.voices[&voice(1)].status,
+        VoiceStatus::Real(playback_id)
+    );
+
+    h.core
+        .playback_event(crate::mixer::PlaybackEvent::Ended(playback_id));
+    h.core.playback_retired(playback_id);
+    assert_eq!(h.handle.lane_of(voice(1)), None);
+}
+
+#[test]
 fn looping_voices_without_a_device_remain_virtual_and_alive() {
     let mut h = Harness::new();
     h.core.mixer = None;
@@ -782,6 +867,79 @@ fn transition_count(commands: &[MixerCommand]) -> usize {
             )
         })
         .count()
+}
+
+#[test]
+fn fading_voices_do_not_consume_transition_budget_or_repeat_fade_commands() {
+    let mut h = Harness::new();
+    h.cache_clip("loop.wav", 1_000_000, 48_000);
+    for id in 1..=9 {
+        h.handle.play(voice(id), "loop.wav", request(true)).unwrap();
+    }
+    h.dispatch_commands();
+    h.core.tick(h.now);
+    assert_eq!(
+        h.sent()
+            .iter()
+            .filter(|command| matches!(command, MixerCommand::Play { .. }))
+            .count(),
+        MAX_TRANSITIONS_PER_TICK
+    );
+
+    for id in 1..=8 {
+        h.handle.stop_fade(voice(id), 10.0).unwrap();
+    }
+    h.dispatch_commands();
+    h.advance(SCHEDULE_PERIOD);
+    let commands = h.sent();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(command, MixerCommand::FadeOut { .. }))
+            .count(),
+        8
+    );
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        MixerCommand::Play { voice: started, .. } if *started == voice(9)
+    )));
+
+    h.advance(SCHEDULE_PERIOD);
+    assert!(
+        h.sent()
+            .iter()
+            .all(|command| !matches!(command, MixerCommand::FadeOut { .. }))
+    );
+}
+
+#[test]
+fn a_new_stop_can_shorten_a_fade_without_repeating_it_each_tick() {
+    let mut h = Harness::new();
+    h.cache_clip("loop.wav", 1_000_000, 48_000);
+    h.handle.play(voice(1), "loop.wav", request(true)).unwrap();
+    h.dispatch_commands();
+    let playback_id = match h.sent().as_slice() {
+        [MixerCommand::Play { playback_id, .. }] => *playback_id,
+        other => panic!("ожидался Play: {other:?}"),
+    };
+
+    h.handle.stop_fade(voice(1), 10.0).unwrap();
+    h.dispatch_commands();
+    h.advance(SCHEDULE_PERIOD);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::FadeOut { playback_id: sent, seconds: 10.0 }] if *sent == playback_id
+    ));
+    h.advance(SCHEDULE_PERIOD);
+    assert!(h.sent().is_empty(), "одинаковый FadeOut не повторяется");
+
+    h.handle.stop(voice(1)).unwrap();
+    h.dispatch_commands();
+    h.advance(SCHEDULE_PERIOD);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Stop { playback_id: sent }] if *sent == playback_id
+    ));
 }
 
 #[test]
@@ -955,11 +1113,10 @@ fn returning_stream_uses_a_fresh_open_at_the_logical_frame() {
             envelope: vec![u8::MAX],
         },
     );
-    h.advance(SCHEDULE_PERIOD);
     let first_open = match h.stream_jobs.try_recv().unwrap() {
         StreamJob::Open {
             playback_id,
-            start_frame: 720,
+            start_frame: 0,
             ..
         } => playback_id,
         other => panic!("ожидался стартовый Open: {other:?}"),
@@ -967,16 +1124,15 @@ fn returning_stream_uses_a_fresh_open_at_the_logical_frame() {
     h.core.stream_event(StreamEvent::Ready {
         playback_id: first_open,
         voice: voice(1),
-        reader: indexed_reader(720, 20_000, 48_000),
+        reader: indexed_reader(0, 20_000, 48_000),
     });
-    h.advance(SCHEDULE_PERIOD);
     let first_playback = match h.sent().pop().unwrap() {
         MixerCommand::PlayStream {
             playback_id,
             mut stream,
             ..
         } => {
-            assert_eq!(stream.pull(), crate::stream::Pull::Frame([1_440.0; 2]));
+            assert_eq!(stream.pull(), crate::stream::Pull::Frame([0.0; 2]));
             playback_id
         }
         other => panic!("ожидался первый PlayStream: {other:?}"),
@@ -1002,7 +1158,7 @@ fn returning_stream_uses_a_fresh_open_at_the_logical_frame() {
     let resumed_open = match h.stream_jobs.try_recv().unwrap() {
         StreamJob::Open {
             playback_id,
-            start_frame: 6_240,
+            start_frame: 4_800,
             ..
         } => playback_id,
         other => panic!("ожидался новый Open с текущим кадром: {other:?}"),
@@ -1010,19 +1166,105 @@ fn returning_stream_uses_a_fresh_open_at_the_logical_frame() {
     h.core.stream_event(StreamEvent::Ready {
         playback_id: resumed_open,
         voice: voice(1),
-        reader: indexed_reader(6_240, 20_000, 48_000),
+        reader: indexed_reader(4_800, 20_000, 48_000),
     });
-    h.advance(SCHEDULE_PERIOD);
-    let expected_frame = h.core.position_frames(&h.core.voices[&voice(1)]).floor() as f32;
     match h.sent().pop().unwrap() {
         MixerCommand::PlayStream { mut stream, .. } => {
-            assert_eq!(
-                stream.pull(),
-                crate::stream::Pull::Frame([expected_frame; 2])
-            );
+            assert_eq!(stream.pull(), crate::stream::Pull::Frame([4_800.0; 2]));
         }
         other => panic!("ожидался возобновлённый PlayStream: {other:?}"),
     }
+}
+
+#[test]
+fn delayed_stream_ready_seeks_to_the_current_position_instead_of_reopening() {
+    let mut h = Harness::new();
+    let path = "music/loop.ogg";
+    h.core.stream_metadata.insert(
+        path.to_owned(),
+        VoiceMetadata {
+            frames: 480_000,
+            sample_rate: 48_000,
+            envelope: Arc::from([u8::MAX]),
+        },
+    );
+    h.handle.play(voice(1), path, stream_request(true)).unwrap();
+    h.dispatch_commands();
+    let first_open = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Open {
+            playback_id,
+            start_frame: 0,
+            ..
+        } => playback_id,
+        other => panic!("ожидался немедленный Open: {other:?}"),
+    };
+    h.core.stream_event(StreamEvent::Ready {
+        playback_id: first_open,
+        voice: voice(1),
+        reader: indexed_reader(0, 40_000, 48_000),
+    });
+    let first_playback = match h.sent().pop().unwrap() {
+        MixerCommand::PlayStream { playback_id, .. } => playback_id,
+        other => panic!("ожидался первый PlayStream: {other:?}"),
+    };
+
+    h.handle.set_voice_volume(voice(1), 0.0).unwrap();
+    h.dispatch_commands();
+    h.advance(SCHEDULE_PERIOD);
+    let commands = h.sent();
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [
+                MixerCommand::SetVoiceVolume { voice: changed, volume: 0.0 },
+                MixerCommand::Virtualize { playback_id },
+            ] if *changed == voice(1) && *playback_id == first_playback
+        ),
+        "{commands:?}"
+    );
+    h.core
+        .playback_event(crate::mixer::PlaybackEvent::Ended(first_playback));
+    h.core.playback_retired(first_playback);
+
+    h.handle.set_voice_volume(voice(1), 1.0).unwrap();
+    h.dispatch_commands();
+    h.advance(SCHEDULE_PERIOD);
+    let returning_open = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Open {
+            playback_id,
+            start_frame,
+            ..
+        } => (playback_id, start_frame),
+        other => panic!("ожидался Open возврата: {other:?}"),
+    };
+    h.advance(Duration::from_millis(600));
+    let current = h.core.position_frames(&h.core.voices[&voice(1)]).floor() as u64;
+    h.core.stream_event(StreamEvent::Ready {
+        playback_id: returning_open.0,
+        voice: voice(1),
+        reader: indexed_reader(returning_open.1 as usize, 20_000, 48_000),
+    });
+
+    let commands = h.sent();
+    assert!(
+        commands
+            .iter()
+            .all(|command| !matches!(command, MixerCommand::PlayStream { .. })),
+        "старый кольцевой буфер не запускается: {commands:?}"
+    );
+    assert!(matches!(
+        h.stream_jobs.try_recv(),
+        Ok(StreamJob::Seek {
+            previous_playback_id,
+            playback_id,
+            voice: id,
+            start_frame,
+            ..
+        }) if previous_playback_id == returning_open.0
+            && id == voice(1)
+            && start_frame == current
+            && playback_id != returning_open.0
+    ));
 }
 
 #[test]
@@ -1051,8 +1293,6 @@ fn core_opens_no_more_than_four_streams_per_scheduler_tick() {
 fn core_waits_for_a_retired_playback_slot_before_starting_another_attempt() {
     let mut h = Harness::new();
     h.cache_clip("loop.wav", 1_000_000, 48_000);
-    h.handle.play(voice(1), "loop.wav", request(true)).unwrap();
-    h.dispatch_commands();
     for id in 0..RETIRED_CAPACITY {
         h.core.playbacks.insert(
             PlaybackId(10_000 + id as u64),
@@ -1064,6 +1304,8 @@ fn core_waits_for_a_retired_playback_slot_before_starting_another_attempt() {
             },
         );
     }
+    h.handle.play(voice(1), "loop.wav", request(true)).unwrap();
+    h.dispatch_commands();
 
     h.core.tick(h.now);
     assert!(h.sent().is_empty());
@@ -1192,13 +1434,12 @@ fn stream_play_opens_a_stream_instead_of_reading_the_whole_clip() {
     );
 
     answer_probe(&mut h, playback_id, voice(1), "music/theme.ogg");
-    h.advance(SCHEDULE_PERIOD);
     let open_id = match h.stream_jobs.try_recv() {
         Ok(StreamJob::Open {
             playback_id: open_id,
             voice: id,
             looping: true,
-            start_frame: 330,
+            start_frame: 0,
             ..
         }) if open_id != playback_id && id == voice(1) => open_id,
         other => panic!("ожидалось открытие стрима: {other:?}"),
@@ -1209,7 +1450,6 @@ fn stream_play_opens_a_stream_instead_of_reading_the_whole_clip() {
         voice: voice(1),
         reader: ready_reader(),
     });
-    h.advance(SCHEDULE_PERIOD);
     assert!(matches!(
         h.sent().as_slice(),
         [MixerCommand::PlayStream { voice: started, emitter: 0, request, .. }]
@@ -1337,6 +1577,144 @@ fn stream_that_fails_to_open_reports_once_and_later_plays_end_at_once() {
 }
 
 #[test]
+fn probe_failure_ends_waiting_voices_even_if_the_probe_initiator_stopped() {
+    let mut h = Harness::new();
+    h.handle
+        .play(voice(1), "music/shared.ogg", stream_request(true))
+        .unwrap();
+    h.handle
+        .play(voice(2), "music/shared.ogg", stream_request(true))
+        .unwrap();
+    h.dispatch_commands();
+    let probe_id = match h.stream_jobs.try_recv().unwrap() {
+        StreamJob::Probe { playback_id, .. } => playback_id,
+        other => panic!("ожидался Probe: {other:?}"),
+    };
+
+    h.handle.stop(voice(1)).unwrap();
+    h.dispatch_commands();
+    let _ = h.handle.poll_events();
+    h.core.stream_event(StreamEvent::OpenFailed {
+        playback_id: probe_id,
+        voice: voice(1),
+        path: "music/shared.ogg".into(),
+        message: "нет файла".into(),
+    });
+
+    assert_eq!(h.handle.lane_of(voice(2)), None);
+    assert!(matches!(
+        h.handle.poll_events().as_slice(),
+        [AudioEvent::Failed(message), AudioEvent::VoiceEnded(id)]
+            if message.contains("нет файла") && *id == voice(2)
+    ));
+}
+
+#[test]
+fn failed_second_stream_open_does_not_poison_a_playing_same_path() {
+    let mut h = Harness::new();
+    let path = "music/shared.ogg";
+    h.core.stream_metadata.insert(
+        path.to_owned(),
+        VoiceMetadata {
+            frames: 480_000,
+            sample_rate: 48_000,
+            envelope: Arc::from([u8::MAX]),
+        },
+    );
+    h.handle.play(voice(1), path, stream_request(true)).unwrap();
+    h.dispatch_commands();
+    h.core.tick(h.now);
+    let first_open = match h.stream_jobs.try_iter().find_map(|job| match job {
+        StreamJob::Open {
+            playback_id,
+            voice: id,
+            ..
+        } if id == voice(1) => Some(playback_id),
+        _ => None,
+    }) {
+        Some(id) => id,
+        None => panic!("ожидался Open первого голоса"),
+    };
+    h.core.stream_event(StreamEvent::Ready {
+        playback_id: first_open,
+        voice: voice(1),
+        reader: indexed_reader(0, 40_000, 48_000),
+    });
+    h.advance(SCHEDULE_PERIOD);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::PlayStream { .. }]
+    ));
+
+    h.handle.play(voice(2), path, stream_request(true)).unwrap();
+    h.dispatch_commands();
+    h.advance(SCHEDULE_PERIOD);
+    let second_open = match h.stream_jobs.try_iter().find_map(|job| match job {
+        StreamJob::Open {
+            playback_id,
+            voice: id,
+            ..
+        } if id == voice(2) => Some(playback_id),
+        _ => None,
+    }) {
+        Some(id) => id,
+        None => panic!("ожидался Open второго голоса"),
+    };
+    h.core.stream_event(StreamEvent::OpenFailed {
+        playback_id: second_open,
+        voice: voice(2),
+        path: path.into(),
+        message: "ошибка чтения".into(),
+    });
+
+    assert_eq!(h.handle.lane_of(voice(1)), Some(0));
+    assert_eq!(h.handle.lane_of(voice(2)), None);
+    assert!(!h.core.failed.contains(path));
+    assert!(
+        h.handle
+            .poll_events()
+            .contains(&AudioEvent::VoiceEnded(voice(2)))
+    );
+}
+
+#[test]
+fn terminal_voice_sends_stop_to_a_live_mixer_attempt() {
+    let mut h = Harness::new();
+    let path = "music/shared.ogg";
+    h.core.stream_metadata.insert(
+        path.to_owned(),
+        VoiceMetadata {
+            frames: 480_000,
+            sample_rate: 48_000,
+            envelope: Arc::from([u8::MAX]),
+        },
+    );
+    h.handle.play(voice(1), path, stream_request(true)).unwrap();
+    h.dispatch_commands();
+    h.core.tick(h.now);
+    let playback_id = match h.stream_jobs.try_iter().find_map(|job| match job {
+        StreamJob::Open { playback_id, .. } => Some(playback_id),
+        _ => None,
+    }) {
+        Some(id) => id,
+        None => panic!("ожидался Open"),
+    };
+    h.core.stream_event(StreamEvent::Ready {
+        playback_id,
+        voice: voice(1),
+        reader: indexed_reader(0, 40_000, 48_000),
+    });
+    h.advance(SCHEDULE_PERIOD);
+    let _ = h.sent();
+
+    h.core.fail(path, "ошибка клипа");
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Stop { playback_id: sent }] if *sent == playback_id
+    ));
+}
+
+#[test]
 fn stream_broken_mid_play_reports_but_does_not_poison_the_clip() {
     let mut h = Harness::new();
     h.handle
@@ -1380,11 +1758,10 @@ fn stream_broken_mid_play_reports_but_does_not_poison_the_clip() {
         .play(voice(2), "music/theme.ogg", stream_request(false))
         .unwrap();
     h.step();
-    h.advance(SCHEDULE_PERIOD);
     assert!(
         matches!(
             h.stream_jobs.try_recv(),
-            Ok(StreamJob::Open { voice: id, start_frame: 330, .. }) if id == voice(2)
+            Ok(StreamJob::Open { voice: id, start_frame: 0, .. }) if id == voice(2)
         ),
         "клип можно запустить снова"
     );
