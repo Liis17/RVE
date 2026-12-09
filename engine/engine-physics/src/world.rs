@@ -367,6 +367,8 @@ pub(crate) struct Body {
     aabb: Option<Aabb>,
     /// Поза менялась с последнего отчёта `StepResult.poses`.
     pose_reported: bool,
+    /// Поза перед последним подшагом шага; начало отрезка интерполяции изображения.
+    interpolation_start: Pose,
     /// Поза или коллайдер менялись с последнего `refresh_pairs`.
     pending_refresh: bool,
 }
@@ -634,6 +636,7 @@ impl PhysicsWorld {
                 kinematic_target: None,
                 aabb: None,
                 pose_reported: true,
+                interpolation_start: pose,
                 pending_refresh: true,
             },
         );
@@ -1358,6 +1361,12 @@ pub struct StepResult {
     /// Позы тел, изменившихся с прошлого отчёта: движение, телепорт, вставка, коррекция.
     /// Спящие и неподвижные тела сюда не входят; полный набор отдаёт `StepDriver::initial_result`.
     pub poses: Vec<(BodyHandle, Pose)>,
+    /// Позы тел из `poses` перед последним подшагом, в том же порядке и той же длины. Отрезок
+    /// `previous_poses[i] → poses[i].1` интерполирует изображение; при нуле подшагов совпадает с `poses`.
+    pub previous_poses: Vec<Pose>,
+    /// Остаток аккумулятора после шага в долях fixed step, `0..=1`: положение изображения на
+    /// отрезке последнего подшага.
+    pub interpolation_alpha: f32,
     pub events: Vec<PhysicsEvent>,
     /// Pairs whose narrowphase hit a numeric limit during this step and were kept unresolved.
     pub skipped_pairs: usize,
@@ -1403,6 +1412,11 @@ impl FixedStepClock {
 
     pub fn accumulator(&self) -> f64 {
         self.accumulator
+    }
+
+    /// Остаток аккумулятора в долях fixed step, ограниченный `0..=1`.
+    pub fn interpolation_alpha(&self) -> f32 {
+        ((self.accumulator / self.fixed_dt as f64) as f32).clamp(0.0, 1.0)
     }
 
     /// Adds one frame delta and returns the same capped count used by [`StepDriver`].
@@ -1465,14 +1479,17 @@ impl StepDriver {
 
     /// Returns the unadvanced initial state without refreshing contact-pair events.
     pub fn initial_result(&self) -> StepResult {
+        let poses: Vec<_> = self
+            .world
+            .bodies
+            .values()
+            .map(|body| (body.handle, body.pose))
+            .collect();
         StepResult {
             substeps: 0,
-            poses: self
-                .world
-                .bodies
-                .values()
-                .map(|body| (body.handle, body.pose))
-                .collect(),
+            previous_poses: poses.iter().map(|&(_, pose)| pose).collect(),
+            poses,
+            interpolation_alpha: self.clock.interpolation_alpha(),
             events: Vec::new(),
             skipped_pairs: 0,
             skipped_commands: 0,
@@ -1532,22 +1549,36 @@ impl StepDriver {
         events.extend(self.world.refresh_pairs()?);
         let substeps = self.clock.advance(dt)?;
         for index in 0..substeps {
+            if index + 1 == substeps {
+                for body in self.world.bodies.values_mut() {
+                    body.interpolation_start = body.pose;
+                }
+            }
             events.extend(
                 self.world
                     .step_substep(self.clock.fixed_dt(), substeps - index)?,
             );
         }
         // Отчёт содержит только тела, чья поза изменилась с прошлого вызова.
+        // Без подшагов отрезок вырожден: телепорт и вставка не растягиваются по кадрам.
         let mut poses = Vec::new();
+        let mut previous_poses = Vec::new();
         for body in self.world.bodies.values_mut() {
             if body.pose_reported {
                 body.pose_reported = false;
                 poses.push((body.handle, body.pose));
+                previous_poses.push(if substeps == 0 {
+                    body.pose
+                } else {
+                    body.interpolation_start
+                });
             }
         }
         Ok(StepResult {
             substeps,
             poses,
+            previous_poses,
+            interpolation_alpha: self.clock.interpolation_alpha(),
             events,
             skipped_pairs: self.world.skipped_pairs,
             skipped_commands,
@@ -3733,6 +3764,70 @@ mod tests {
         world.refresh_pairs().unwrap();
         assert_eq!(records_on_this_thread(log::Level::Warn).len(), 1);
         assert_eq!(records_on_this_thread(log::Level::Info).len(), 1);
+    }
+
+    fn reported_pair(result: &super::StepResult, body: BodyHandle) -> (Pose, Pose) {
+        let index = result
+            .poses
+            .iter()
+            .position(|&(handle, _)| handle == body)
+            .expect("body is reported");
+        assert_eq!(result.previous_poses.len(), result.poses.len());
+        (result.previous_poses[index], result.poses[index].1)
+    }
+
+    #[test]
+    fn step_reports_pose_before_last_substep_and_remainder_alpha() {
+        let (world, _, ball) = floor_world();
+        let mut driver = StepDriver::new(world, 60, 8).unwrap();
+        let (reference_world, _, _) = floor_world();
+        let mut reference = StepDriver::new(reference_world, 60, 8).unwrap();
+
+        let step = driver.advance_step(2.5 / 60.0, []).unwrap();
+        reference.advance_step(1.0 / 60.0, []).unwrap();
+
+        assert_eq!(step.substeps, 2);
+        let (previous, current) = reported_pair(&step, ball);
+        assert_eq!(previous, reference.world().body_pose(ball).unwrap());
+        assert_eq!(current, driver.world().body_pose(ball).unwrap());
+        assert!(current.position.y < previous.position.y);
+        assert!(
+            (step.interpolation_alpha - 0.5).abs() < 1e-3,
+            "{}",
+            step.interpolation_alpha
+        );
+    }
+
+    #[test]
+    fn step_without_substeps_reports_degenerate_segment_and_growing_alpha() {
+        let (world, _, ball) = floor_world();
+        let mut driver = StepDriver::new(world, 60, 8).unwrap();
+        let first = driver.advance_step(0.25 / 60.0, []).unwrap();
+        let teleported = Pose::new(Vec3::new(3.0, 4.0, 0.0), Quat::IDENTITY).unwrap();
+        let second = driver
+            .advance_step(
+                0.25 / 60.0,
+                [PhysicsCommand::Teleport {
+                    body: ball,
+                    pose: teleported,
+                }],
+            )
+            .unwrap();
+
+        assert_eq!((first.substeps, second.substeps), (0, 0));
+        assert!(second.interpolation_alpha > first.interpolation_alpha);
+        assert!((second.interpolation_alpha - 0.5).abs() < 1e-3);
+        assert_eq!(reported_pair(&second, ball), (teleported, teleported));
+    }
+
+    #[test]
+    fn initial_result_segments_are_degenerate() {
+        let (world, _, ball) = floor_world();
+        let driver = StepDriver::new(world, 60, 8).unwrap();
+        let initial = driver.initial_result();
+        let (previous, current) = reported_pair(&initial, ball);
+        assert_eq!(previous, current);
+        assert_eq!(initial.interpolation_alpha, 0.0);
     }
 }
 
