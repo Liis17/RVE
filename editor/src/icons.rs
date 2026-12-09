@@ -72,6 +72,10 @@ pub fn folder_icon(name: &str, has_children: bool) -> &'static str {
 pub fn file_icon(kind: AssetKind) -> Option<&'static str> {
     match kind {
         AssetKind::Scene => Some("Folders/scene"),
+        AssetKind::Prefab => Some("prefab"),
+        AssetKind::Ui => Some("ui-canvas"),
+        AssetKind::Script => Some("script"),
+        AssetKind::Texture | AssetKind::Hdr => Some("texture"),
         AssetKind::CameraSettings => Some("camera-settings"),
         AssetKind::PostProcess => Some("camera-settings"),
         AssetKind::Material => Some("material"),
@@ -80,21 +84,38 @@ pub fn file_icon(kind: AssetKind) -> Option<&'static str> {
     }
 }
 
+/// Иконка заголовка Lua- и Rust-скрипта в Inspector.
+pub const SCRIPT_ICON: &str = "script";
+
+/// Иконки панели инструментов: Move, Rotate, Scale, Global, Local и Snap.
+pub const TOOL_ICONS: [&str; 6] = [
+    "move-tool",
+    "rotate-tool",
+    "scale-tool",
+    "world-space",
+    "local-space",
+    "grid-snap",
+];
+
 /// Иконка в заголовке компонента Inspector; `None` — заголовок без иконки.
 pub fn component_icon(kind: ComponentKind) -> Option<&'static str> {
     match kind {
         ComponentKind::Transform => Some("rve-gizmo"),
         ComponentKind::Camera => Some("camera"),
-        ComponentKind::MeshRenderer => Some("mesh"),
+        ComponentKind::MeshRenderer => Some("mesh-renderer"),
         ComponentKind::DirectionalLight => Some("directional-light"),
         ComponentKind::PointLight => Some("point-light"),
         ComponentKind::SpotLight => Some("spot-light"),
         ComponentKind::Collider => Some("collider"),
+        ComponentKind::RigidBody => Some("rigidbody"),
+        ComponentKind::CharacterController => Some("character-controller"),
         ComponentKind::AudioSource => Some("audio-component"),
+        ComponentKind::Animator => Some("animation-controller"),
+        ComponentKind::ParticleEmitter => Some("particle-system"),
         ComponentKind::NetworkIdentity => Some("network-identity"),
         ComponentKind::NetworkTransform => Some("network-transform"),
-        ComponentKind::UiCanvas => None,
-        _ => None,
+        ComponentKind::UiCanvas => Some("ui-canvas"),
+        ComponentKind::LodGroup | ComponentKind::Environment => None,
     }
 }
 
@@ -260,7 +281,10 @@ mod tests {
     fn component_and_file_icons_are_in_the_generated_list() {
         assert_eq!(component_icon(ComponentKind::Transform), Some("rve-gizmo"));
         assert_eq!(component_icon(ComponentKind::Camera), Some("camera"));
-        assert_eq!(component_icon(ComponentKind::MeshRenderer), Some("mesh"));
+        assert_eq!(
+            component_icon(ComponentKind::MeshRenderer),
+            Some("mesh-renderer")
+        );
         assert_eq!(
             component_icon(ComponentKind::DirectionalLight),
             Some("directional-light")
@@ -283,13 +307,29 @@ mod tests {
             component_icon(ComponentKind::NetworkTransform),
             Some("network-transform")
         );
-        assert_eq!(component_icon(ComponentKind::RigidBody), None);
+        assert_eq!(component_icon(ComponentKind::RigidBody), Some("rigidbody"));
+        assert_eq!(
+            component_icon(ComponentKind::CharacterController),
+            Some("character-controller")
+        );
+        assert_eq!(
+            component_icon(ComponentKind::Animator),
+            Some("animation-controller")
+        );
+        assert_eq!(
+            component_icon(ComponentKind::ParticleEmitter),
+            Some("particle-system")
+        );
+        assert_eq!(component_icon(ComponentKind::UiCanvas), Some("ui-canvas"));
+        assert_eq!(component_icon(ComponentKind::LodGroup), None);
         assert_eq!(
             file_icon(AssetKind::CameraSettings),
             Some("camera-settings")
         );
         assert_eq!(file_icon(AssetKind::Scene), Some("Folders/scene"));
-        assert_eq!(file_icon(AssetKind::Prefab), None);
+        assert_eq!(file_icon(AssetKind::Prefab), Some("prefab"));
+        assert_eq!(file_icon(AssetKind::Texture), Some("texture"));
+        assert_eq!(file_icon(AssetKind::Model), None);
         assert_eq!(file_icon(AssetKind::Material), Some("material"));
         assert_eq!(file_icon(AssetKind::Shader), Some("shader"));
         let components = [
@@ -305,6 +345,8 @@ mod tests {
             ComponentKind::RigidBody,
             ComponentKind::CharacterController,
             ComponentKind::AudioSource,
+            ComponentKind::Animator,
+            ComponentKind::ParticleEmitter,
             ComponentKind::NetworkIdentity,
             ComponentKind::NetworkTransform,
             ComponentKind::UiCanvas,
@@ -313,6 +355,12 @@ mod tests {
             .into_iter()
             .filter_map(component_icon)
             .chain(file_icon(AssetKind::Scene))
+            .chain(file_icon(AssetKind::Prefab))
+            .chain(file_icon(AssetKind::Ui))
+            .chain(file_icon(AssetKind::Script))
+            .chain(file_icon(AssetKind::Texture))
+            .chain(TOOL_ICONS)
+            .chain([SCRIPT_ICON])
             .chain(file_icon(AssetKind::CameraSettings))
             .chain(file_icon(AssetKind::Material))
             .chain(file_icon(AssetKind::Shader))

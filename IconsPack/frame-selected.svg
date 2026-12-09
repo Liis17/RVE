@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Frame Selected">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#91E8FF"/>
+      <stop offset="1" stop-color="#55C3ED"/>
+    </linearGradient>
+  </defs>
+  <g color="#68CFF3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 23V12H21 M43 12H54V23 M54 41V52H43 M21 52H10V41" stroke="#68CFF3" stroke-width="3.3"/>
+    <path d="M32 19 44 26 32 33 20 26Z" fill="#B6EDFB"/>
+    <path d="M20 26 32 33V47L20 40Z" fill="#68CEF0"/>
+    <path d="M44 26 32 33V47L44 40Z" fill="#47A9DF"/>
+  </g>
+</svg>

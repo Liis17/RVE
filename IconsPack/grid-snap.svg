@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Grid Snap">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#DCDDE0"/>
+      <stop offset="1" stop-color="#AEB0B5"/>
+    </linearGradient>
+  </defs>
+  <g color="#ADB6C1" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 24H36 M10 37H29 M10 50H30 M10 24V50 M23 24V50 M36 24V31" stroke="#ADB6C1" stroke-width="2.8"/>
+    <path d="M33 37 42 28A7 7 0 0 1 52 38L43 47 38 42 46 34 44 32 36 40Z" fill="#63D1EA"/>
+    <path d="M33 37 36 40 33 43 29 39Z M38 42 43 47 40 50 35 45Z" fill="#C4E1EB"/>
+  </g>
+</svg>

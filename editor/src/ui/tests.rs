@@ -3258,3 +3258,37 @@ fn preferences_cache_tab_blocks_clearing_while_the_project_is_busy() {
         "Stop Play and wait for builds to finish to clear the cache.",
     );
 }
+
+#[test]
+fn toolbar_tool_buttons_switch_tool_space_and_snap() {
+    let mut harness = Harness::new();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/demo-game");
+    harness.state.project = Some(OpenProject::open(Path::new(dir)).unwrap());
+    let mut dock = default_layout();
+    let mut frame = |harness: &mut Harness, events: Vec<Event>| {
+        let input = harness.input(events);
+        let state = &mut harness.state;
+        let mut output = harness
+            .ctx
+            .run_ui(input, |ui| toolbar::show(ui, state, &mut dock));
+        output.textures_delta.clear();
+        output.shapes
+    };
+    let mut click = |harness: &mut Harness, text: &str| {
+        let shapes = frame(harness, Vec::new());
+        let at = find_text(&shapes, text).unwrap_or_else(|| panic!("{text} not shown"));
+        frame(harness, vec![Event::PointerMoved(at)]);
+        frame(harness, vec![button(at, PointerButton::Primary, true)]);
+        frame(harness, vec![button(at, PointerButton::Primary, false)]);
+    };
+    click(&mut harness, "Rotate");
+    assert_eq!(harness.state.tool, GizmoTool::Rotate);
+    click(&mut harness, "Local");
+    assert_eq!(
+        harness.state.space,
+        crate::viewport::gizmo::GizmoSpace::Local
+    );
+    let snap = harness.state.snap.enabled;
+    click(&mut harness, "Snap");
+    assert_eq!(harness.state.snap.enabled, !snap);
+}

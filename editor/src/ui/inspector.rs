@@ -3393,7 +3393,7 @@ fn show_lite_script(
         ui,
         HeaderTitle {
             text: &title,
-            icon: None,
+            icon: state.icons.get(icons::SCRIPT_ICON),
         },
         (id, index),
         mark(state, id, field.clone()),
@@ -3477,7 +3477,7 @@ fn show_heavy_script(
         ui,
         HeaderTitle {
             text: &title,
-            icon: None,
+            icon: state.icons.get(icons::SCRIPT_ICON),
         },
         (id, index),
         mark(state, id, field.clone()),
