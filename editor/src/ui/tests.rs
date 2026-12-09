@@ -3140,3 +3140,121 @@ fn deleting_a_referenced_file_lists_unsaved_references_and_rename_without_update
     );
     assert!(harness.scene().is_dirty());
 }
+
+fn preferences_frame(
+    harness: &mut Harness,
+    preferences: &mut preferences::Preferences,
+    context: &preferences::PreferencesContext,
+    events: Vec<Event>,
+) -> Vec<(String, Pos2)> {
+    let input = harness.input(events);
+    let status = crate::mcp::McpStatus::default();
+    let mut output = harness.ctx.run_ui(input, |ui| {
+        preferences::show(ui.ctx(), preferences, &status, context)
+    });
+    output.textures_delta.clear();
+    texts(&output.shapes)
+}
+
+fn preferences_click(
+    harness: &mut Harness,
+    preferences: &mut preferences::Preferences,
+    context: &preferences::PreferencesContext,
+    at: Pos2,
+) {
+    for events in [
+        vec![Event::PointerMoved(at)],
+        vec![button(at, PointerButton::Primary, true)],
+        vec![button(at, PointerButton::Primary, false)],
+        Vec::new(),
+    ] {
+        preferences_frame(harness, preferences, context, events);
+    }
+}
+
+#[test]
+fn preferences_tabs_choose_the_code_editor_and_show_versions() {
+    let mut harness = Harness::new();
+    let mut preferences = preferences::Preferences::default();
+    let context = preferences::PreferencesContext {
+        project_root: None,
+        cache_locked: false,
+    };
+    preferences.select_tab(preferences::PreferencesTab::Mcp);
+    let code = crate::ide::Ide {
+        name: "Visual Studio Code".into(),
+        path: std::path::PathBuf::from("C:/Code/Code.exe"),
+        opens_folder: true,
+    };
+    let zed = crate::ide::Ide {
+        name: "Zed".into(),
+        path: std::path::PathBuf::from("C:/Zed/Zed.exe"),
+        opens_folder: true,
+    };
+    preferences.set_detected_ides(vec![code, zed.clone()]);
+    preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    position_of(&labels, "MCP Server");
+
+    preferences_click(
+        &mut harness,
+        &mut preferences,
+        &context,
+        position_of(&labels, "External Tools"),
+    );
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    let combo = position_of(&labels, "Auto (Visual Studio Code)");
+    preferences_click(&mut harness, &mut preferences, &context, combo);
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    position_of(&labels, "System default");
+    preferences_click(
+        &mut harness,
+        &mut preferences,
+        &context,
+        last_position_of(&labels, "Zed"),
+    );
+    assert_eq!(
+        preferences.take_pending_ide(),
+        Some(crate::ide::IdeSetting::Program(zed))
+    );
+
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    preferences_click(
+        &mut harness,
+        &mut preferences,
+        &context,
+        position_of(&labels, "Cache"),
+    );
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    position_of(&labels, "Open a project to see its cache.");
+
+    preferences_click(
+        &mut harness,
+        &mut preferences,
+        &context,
+        position_of(&labels, "About"),
+    );
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    position_of(&labels, "rve-sdk");
+    position_of(&labels, "engine-render");
+    position_of(&labels, crate::VERSION);
+}
+
+#[test]
+fn preferences_cache_tab_blocks_clearing_while_the_project_is_busy() {
+    let fixture = ProjectFixture::new("");
+    let mut harness = Harness::new();
+    let mut preferences = preferences::Preferences::default();
+    preferences.select_tab(preferences::PreferencesTab::Cache);
+    let context = preferences::PreferencesContext {
+        project_root: Some(fixture.0.clone()),
+        cache_locked: true,
+    };
+    preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    let labels = preferences_frame(&mut harness, &mut preferences, &context, Vec::new());
+    position_of(&labels, "Rust scripts build (cargo target)");
+    position_of(
+        &labels,
+        "Stop Play and wait for builds to finish to clear the cache.",
+    );
+}

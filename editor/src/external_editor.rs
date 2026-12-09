@@ -1,4 +1,5 @@
-//! Non-blocking launch of the platform's default text editor for source assets.
+//! Non-blocking launch of the chosen code editor ([`crate::ide`]) or the platform's default
+//! text editor for source assets.
 
 use crate::project::OpenProject;
 use std::ffi::OsString;
@@ -49,7 +50,7 @@ pub fn file_manager_spec(dir: &Path, platform: EditorPlatform) -> CommandSpec {
     }
 }
 
-fn host_platform() -> EditorPlatform {
+pub(crate) fn host_platform() -> EditorPlatform {
     if cfg!(target_os = "macos") {
         EditorPlatform::Macos
     } else if cfg!(target_os = "windows") {
@@ -96,6 +97,8 @@ fn exit_message(path: &Path, result: std::io::Result<ExitStatus>) -> Option<Stri
 pub struct ExternalEditor {
     sender: Option<Sender<String>>,
     receiver: Option<Receiver<String>>,
+    /// Редактор кода из Preferences; `None` — системный текстовый редактор.
+    pub ide: Option<crate::ide::Ide>,
 }
 
 impl ExternalEditor {
@@ -104,7 +107,17 @@ impl ExternalEditor {
             .assets_dir
             .resolve(asset_path)
             .map_err(|error| format!("{asset_path}: {error}"))?;
-        let child = text_editor_command(&path)
+        let mut command = match &self.ide {
+            Some(ide) => {
+                let (program, args) =
+                    crate::ide::ide_command(ide, host_platform(), &project.root, &path);
+                let mut command = Command::new(program);
+                command.args(args);
+                command
+            }
+            None => text_editor_command(&path),
+        };
+        let child = command
             .spawn()
             .map_err(|error| format!("{}: {error}", path.display()))?;
         self.wait_for(child, path);

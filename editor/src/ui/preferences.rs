@@ -1,18 +1,50 @@
+//! Окно Preferences: вкладки MCP, External Tools (редактор кода), Cache и About.
+
+use crate::ide::{Ide, IdeSetting};
 use crate::mcp::McpStatus;
+use crate::project_cache::{CacheJob, CacheReport, PROJECT_CACHES, format_size};
 use crate::settings::McpSettings;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PreferencesTab {
+    #[default]
+    Mcp,
+    ExternalTools,
+    Cache,
+    About,
+}
+
+/// Состояние редактора, нужное вкладкам Cache и About.
+pub struct PreferencesContext {
+    pub project_root: Option<PathBuf>,
+    /// Play, сборка или компиляция скриптов используют кеши: очистка недоступна.
+    pub cache_locked: bool,
+}
 
 #[derive(Default)]
 pub struct Preferences {
     open: bool,
+    tab: PreferencesTab,
     draft: McpSettings,
     pending: Option<McpSettings>,
     error: Option<String>,
+    /// Сохранённый выбор редактора кода и редакторы, найденные при открытии окна.
+    ide: IdeSetting,
+    detected_ides: Vec<Ide>,
+    pending_ide: Option<IdeSetting>,
+    cache_job: Option<CacheJob>,
+    /// Отчёт и проект, к которому он относится.
+    cache_report: Option<(PathBuf, CacheReport)>,
 }
 
 impl Preferences {
     pub fn open(&mut self, settings: &McpSettings) {
         self.draft = settings.clone();
         self.error = None;
+        self.detected_ides = crate::ide::detect();
+        self.cache_report = None;
         self.open = true;
     }
 
@@ -23,9 +55,35 @@ impl Preferences {
     pub fn applied(&mut self, settings: &McpSettings) {
         self.draft = settings.clone();
     }
+
+    /// Выбор редактора кода, изменённый во вкладке External Tools.
+    pub fn take_pending_ide(&mut self) -> Option<IdeSetting> {
+        self.pending_ide.take()
+    }
+
+    /// Текущий сохранённый выбор редактора кода.
+    pub fn set_ide(&mut self, setting: IdeSetting) {
+        self.ide = setting;
+    }
+
+    #[cfg(test)]
+    pub fn set_detected_ides(&mut self, ides: Vec<Ide>) {
+        self.detected_ides = ides;
+    }
+
+    #[cfg(test)]
+    pub fn select_tab(&mut self, tab: PreferencesTab) {
+        self.open = true;
+        self.tab = tab;
+    }
 }
 
-pub fn show(ctx: &egui::Context, preferences: &mut Preferences, status: &McpStatus) {
+pub fn show(
+    ctx: &egui::Context,
+    preferences: &mut Preferences,
+    status: &McpStatus,
+    context: &PreferencesContext,
+) {
     if !preferences.open {
         return;
     }
@@ -34,91 +92,318 @@ pub fn show(ctx: &egui::Context, preferences: &mut Preferences, status: &McpStat
         .id(egui::Id::new("editor_preferences"))
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.set_min_width(420.0);
-            ui.heading("MCP Server");
-            ui.checkbox(&mut preferences.draft.enabled, "Enable local MCP server");
+            ui.set_min_width(460.0);
             ui.horizontal(|ui| {
-                ui.label("Port");
-                ui.add(egui::DragValue::new(&mut preferences.draft.port).range(1024..=u16::MAX));
-            });
-            ui.label(format!("Status: {}", status.label()));
-
-            ui.horizontal(|ui| {
-                ui.label("Bearer token");
-                ui.add_sized(
-                    [ui.available_width() - 110.0, 24.0],
-                    egui::TextEdit::singleline(&mut preferences.draft.token)
-                        .password(true)
-                        .hint_text(if preferences.draft.token_hash.is_empty() {
-                            "not set"
-                        } else {
-                            "stored as hash"
-                        }),
-                );
-                if ui
-                    .add_enabled(preferences.draft.token_known(), egui::Button::new("Copy"))
-                    .clicked()
-                {
-                    ctx.copy_text(preferences.draft.token.clone());
+                for (tab, label) in [
+                    (PreferencesTab::Mcp, "MCP"),
+                    (PreferencesTab::ExternalTools, "External Tools"),
+                    (PreferencesTab::Cache, "Cache"),
+                    (PreferencesTab::About, "About"),
+                ] {
+                    ui.selectable_value(&mut preferences.tab, tab, label);
                 }
             });
-            if !preferences.draft.token_known() && !preferences.draft.token_hash.is_empty() {
-                ui.label(
-                    "Only a hash of the token is stored. Connected clients keep working; \
-                     press Regenerate to get a new token for another client.",
-                );
-            } else if preferences.draft.token_known() {
-                ui.label("The token is shown only until the editor restarts; copy it now.");
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Regenerate").clicked()
-                    && let Err(error) = preferences.draft.regenerate_token()
-                {
-                    preferences.error = Some(error);
-                }
-                if ui
-                    .add_enabled(
-                        preferences.draft.token_known(),
-                        egui::Button::new("Copy connection command"),
-                    )
-                    .clicked()
-                {
-                    ctx.copy_text(connection_command(&preferences.draft));
-                }
-            });
-
             ui.separator();
-            ui.label("Permissions");
-            ui.checkbox(&mut preferences.draft.permissions.edit_scene, "Edit scene");
-            ui.checkbox(&mut preferences.draft.permissions.assets, "Write assets");
-            if preferences.draft.permissions.assets {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    "Copies external files into the project; open_project can open any directory with project.rveproject.",
-                );
-            }
-            ui.checkbox(&mut preferences.draft.permissions.play, "Control Play");
-            ui.checkbox(&mut preferences.draft.permissions.build, "Build");
-            if preferences.draft.permissions.build {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    "Runs cargo for heavy scripts and writes player builds to any output_dir, even outside the project.",
-                );
-            }
-
-            if let Some(error) = &preferences.error {
-                ui.colored_label(egui::Color32::RED, error);
-            }
-            if ui.button("Apply").clicked() {
-                if preferences.draft.port < 1024 {
-                    preferences.error = Some("Port must be between 1024 and 65535".to_owned());
-                } else {
-                    preferences.pending = Some(preferences.draft.clone());
-                    preferences.error = None;
-                }
+            match preferences.tab {
+                PreferencesTab::Mcp => show_mcp(ui, preferences, status),
+                PreferencesTab::ExternalTools => show_external_tools(ui, preferences),
+                PreferencesTab::Cache => show_cache(ui, preferences, context),
+                PreferencesTab::About => show_about(ui),
             }
         });
     preferences.open = open;
+}
+
+fn ide_label(setting: &IdeSetting, detected: &[Ide]) -> String {
+    match setting {
+        IdeSetting::Auto => match detected.first() {
+            Some(ide) => format!("Auto ({})", ide.name),
+            None => "Auto (system default)".to_owned(),
+        },
+        IdeSetting::System => "System default".to_owned(),
+        IdeSetting::Program(ide) => ide.name.clone(),
+    }
+}
+
+fn show_external_tools(ui: &mut egui::Ui, preferences: &mut Preferences) {
+    ui.heading("Code Editor");
+    ui.label("Opens Lua scripts, shaders and materials from Open in Editor.");
+    let mut choice = preferences.ide.clone();
+    egui::ComboBox::from_id_salt("preferences_ide")
+        .width(ui.available_width().min(320.0))
+        .selected_text(ide_label(&choice, &preferences.detected_ides))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(
+                &mut choice,
+                IdeSetting::Auto,
+                ide_label(&IdeSetting::Auto, &preferences.detected_ides),
+            );
+            for ide in &preferences.detected_ides {
+                ui.selectable_value(&mut choice, IdeSetting::Program(ide.clone()), &ide.name);
+            }
+            ui.selectable_value(&mut choice, IdeSetting::System, "System default");
+        });
+    if let Some(ide) = choice.resolve(&preferences.detected_ides) {
+        ui.label(ide.path.display().to_string());
+    }
+    if preferences.detected_ides.is_empty() {
+        ui.label("No code editors found. Install Visual Studio Code or another editor.");
+    }
+    if choice != preferences.ide {
+        preferences.ide = choice.clone();
+        preferences.pending_ide = Some(choice);
+    }
+}
+
+fn show_cache(ui: &mut egui::Ui, preferences: &mut Preferences, context: &PreferencesContext) {
+    ui.heading("Project Cache");
+    let Some(root) = &context.project_root else {
+        ui.label("Open a project to see its cache.");
+        return;
+    };
+    ui.label(format!("{}", root.join(".rve").display()));
+    if let Some(job) = &preferences.cache_job
+        && let Some(report) = job.poll()
+    {
+        preferences.cache_job = None;
+        preferences.cache_report = Some((root.clone(), report));
+    }
+    let stale = preferences
+        .cache_report
+        .as_ref()
+        .is_none_or(|(report_root, _)| report_root != root);
+    if stale && preferences.cache_job.is_none() {
+        preferences.cache_job = Some(CacheJob::start(root.clone(), Vec::new()));
+    }
+    let busy = preferences.cache_job.is_some();
+    if busy {
+        // Поток не будит UI: опрашиваем, пока подсчёт идёт.
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+    let report = preferences
+        .cache_report
+        .as_ref()
+        .filter(|(report_root, _)| report_root == root)
+        .map(|(_, report)| report);
+    let can_clear = !busy && !context.cache_locked;
+    let mut clear = None;
+    egui::Grid::new("preferences_cache")
+        .num_columns(3)
+        .striped(true)
+        .show(ui, |ui| {
+            for (index, cache) in PROJECT_CACHES.iter().enumerate() {
+                ui.label(cache.label)
+                    .on_hover_text(format!(".rve/{}", cache.dir));
+                let size = report.and_then(|report| report.sizes.get(index).copied());
+                ui.label(size.map_or_else(|| "…".to_owned(), format_size));
+                if ui
+                    .add_enabled(
+                        can_clear && size.is_some_and(|size| size > 0),
+                        egui::Button::new("Clear"),
+                    )
+                    .clicked()
+                {
+                    clear = Some(vec![index]);
+                }
+                ui.end_row();
+            }
+        });
+    let total = report.map(|report| report.sizes.iter().sum::<u64>());
+    ui.horizontal(|ui| {
+        ui.strong(format!(
+            "Total: {}",
+            total.map_or_else(|| "…".to_owned(), format_size)
+        ));
+        if ui
+            .add_enabled(
+                can_clear && total.is_some_and(|total| total > 0),
+                egui::Button::new("Clear All"),
+            )
+            .clicked()
+        {
+            clear = Some((0..PROJECT_CACHES.len()).collect());
+        }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Refresh"))
+            .clicked()
+        {
+            preferences.cache_job = Some(CacheJob::start(root.clone(), Vec::new()));
+        }
+    });
+    if context.cache_locked {
+        ui.label("Stop Play and wait for builds to finish to clear the cache.");
+    } else {
+        ui.label("Caches are rebuilt on the next script compile or game build.");
+    }
+    if let Some(error) = report.and_then(|report| report.error.as_deref()) {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    if let Some(indices) = clear {
+        preferences.cache_job = Some(CacheJob::start(root.clone(), indices));
+    }
+}
+
+/// Версии редактора, SDK, ABI скриптов и крейтов движка в сборке редактора.
+pub fn engine_versions() -> Vec<(&'static str, String)> {
+    let mut versions = vec![
+        ("rve-editor", crate::VERSION.to_owned()),
+        ("rve-sdk", rve_sdk::VERSION.to_owned()),
+        (
+            "Script ABI",
+            format!(
+                "{} (supports {}–{})",
+                rve_sdk::abi::RVE_SCRIPT_ABI_VERSION,
+                rve_sdk::abi::RVE_SCRIPT_ABI_MIN_VERSION,
+                rve_sdk::abi::RVE_SCRIPT_ABI_VERSION
+            ),
+        ),
+    ];
+    versions.extend(
+        [
+            ("engine-core", engine_core::VERSION),
+            ("engine-window", engine_window::VERSION),
+            ("engine-render", engine_render::VERSION),
+            ("engine-platform", engine_platform::VERSION),
+            ("engine-scene", engine_scene::VERSION),
+            ("engine-scene-render", engine_scene_render::VERSION),
+            ("engine-assets", engine_assets::VERSION),
+            ("engine-resources", engine_resources::VERSION),
+            ("engine-project", engine_project::VERSION),
+            ("engine-script", engine_script::VERSION),
+            ("engine-physics", engine_physics::VERSION),
+            ("engine-animation", engine_animation::VERSION),
+            ("engine-audio", engine_audio::VERSION),
+            ("engine-input", engine_input::VERSION),
+            ("engine-network", engine_network::VERSION),
+            ("engine-gui", engine_gui::VERSION),
+            ("engine-ui", engine_ui::VERSION),
+            ("engine-console", engine_console::VERSION),
+            ("engine-mcp", engine_mcp::VERSION),
+            ("rve-play-ipc", rve_play_ipc::VERSION),
+        ]
+        .map(|(name, version)| (name, version.to_owned())),
+    );
+    versions
+}
+
+fn show_about(ui: &mut egui::Ui) {
+    ui.heading(format!("RVE Editor {}", crate::VERSION));
+    ui.label(format!(
+        "Platform: {} {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    let versions = engine_versions();
+    if ui.button("Copy versions").clicked() {
+        let text = versions
+            .iter()
+            .map(|(name, version)| format!("{name} {version}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ui.ctx().copy_text(text);
+    }
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .max_height(320.0)
+        .show(ui, |ui| {
+            egui::Grid::new("preferences_versions")
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    for (name, version) in versions {
+                        ui.label(name);
+                        ui.monospace(version);
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+fn show_mcp(ui: &mut egui::Ui, preferences: &mut Preferences, status: &McpStatus) {
+    let ctx = ui.ctx().clone();
+    let ctx = &ctx;
+    ui.heading("MCP Server");
+    ui.checkbox(&mut preferences.draft.enabled, "Enable local MCP server");
+    ui.horizontal(|ui| {
+        ui.label("Port");
+        ui.add(egui::DragValue::new(&mut preferences.draft.port).range(1024..=u16::MAX));
+    });
+    ui.label(format!("Status: {}", status.label()));
+
+    ui.horizontal(|ui| {
+        ui.label("Bearer token");
+        ui.add_sized(
+            [ui.available_width() - 110.0, 24.0],
+            egui::TextEdit::singleline(&mut preferences.draft.token)
+                .password(true)
+                .hint_text(if preferences.draft.token_hash.is_empty() {
+                    "not set"
+                } else {
+                    "stored as hash"
+                }),
+        );
+        if ui
+            .add_enabled(preferences.draft.token_known(), egui::Button::new("Copy"))
+            .clicked()
+        {
+            ctx.copy_text(preferences.draft.token.clone());
+        }
+    });
+    if !preferences.draft.token_known() && !preferences.draft.token_hash.is_empty() {
+        ui.label(
+            "Only a hash of the token is stored. Connected clients keep working; \
+             press Regenerate to get a new token for another client.",
+        );
+    } else if preferences.draft.token_known() {
+        ui.label("The token is shown only until the editor restarts; copy it now.");
+    }
+    ui.horizontal(|ui| {
+        if ui.button("Regenerate").clicked()
+            && let Err(error) = preferences.draft.regenerate_token()
+        {
+            preferences.error = Some(error);
+        }
+        if ui
+            .add_enabled(
+                preferences.draft.token_known(),
+                egui::Button::new("Copy connection command"),
+            )
+            .clicked()
+        {
+            ctx.copy_text(connection_command(&preferences.draft));
+        }
+    });
+
+    ui.separator();
+    ui.label("Permissions");
+    ui.checkbox(&mut preferences.draft.permissions.edit_scene, "Edit scene");
+    ui.checkbox(&mut preferences.draft.permissions.assets, "Write assets");
+    if preferences.draft.permissions.assets {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            "Copies external files into the project; open_project can open any directory with project.rveproject.",
+        );
+    }
+    ui.checkbox(&mut preferences.draft.permissions.play, "Control Play");
+    ui.checkbox(&mut preferences.draft.permissions.build, "Build");
+    if preferences.draft.permissions.build {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            "Runs cargo for heavy scripts and writes player builds to any output_dir, even outside the project.",
+        );
+    }
+
+    if let Some(error) = &preferences.error {
+        ui.colored_label(egui::Color32::RED, error);
+    }
+    if ui.button("Apply").clicked() {
+        if preferences.draft.port < 1024 {
+            preferences.error = Some("Port must be between 1024 and 65535".to_owned());
+        } else {
+            preferences.pending = Some(preferences.draft.clone());
+            preferences.error = None;
+        }
+    }
 }
 
 fn connection_command(settings: &McpSettings) -> String {

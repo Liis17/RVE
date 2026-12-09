@@ -111,7 +111,11 @@ pub fn show_with_mcp(
     project_panel::show_dialog(ui.ctx(), state);
     crate::ui_editor::pending_dialog(ui.ctx(), state);
     show_new_project_dialog(ui.ctx(), state);
-    preferences::show(ui.ctx(), preferences, mcp_status);
+    let context = preferences::PreferencesContext {
+        project_root: state.project.as_ref().map(|project| project.root.clone()),
+        cache_locked: state.is_playing() || state.scripts_job.is_some() || state.build.is_some(),
+    };
+    preferences::show(ui.ctx(), preferences, mcp_status, &context);
     project_panel::show_external_drag_preview(ui.ctx(), state);
     state.smart_zoom = false;
     state.text_focused_last_frame = ui.ctx().egui_wants_keyboard_input();

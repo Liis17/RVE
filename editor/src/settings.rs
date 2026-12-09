@@ -97,6 +97,8 @@ pub struct UserSettings {
     pub mcp: McpSettings,
     /// Play в отдельном процессе `rve-player`; `false` — встроенный Play.
     pub play_in_process: bool,
+    /// Редактор кода для «Open in Editor».
+    pub ide: crate::ide::IdeSetting,
 }
 
 impl UserSettings {
@@ -184,6 +186,7 @@ impl SettingsStore {
                 .unwrap_or_default(),
             layout: field(&value, "layout", &mut problems),
             play_in_process: field(&value, "play_in_process", &mut problems).unwrap_or_default(),
+            ide: field(&value, "ide", &mut problems).unwrap_or_default(),
             mcp: field(&value, "mcp", &mut problems)
                 .map(|mut mcp: McpSettings| {
                     mcp.hash_known_token();
@@ -212,6 +215,7 @@ impl SettingsStore {
             "scroll_navigation": settings.scroll_navigation,
             "mcp": settings.mcp,
             "play_in_process": settings.play_in_process,
+            "ide": settings.ide,
         });
         let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
         write_private(&self.file, text.as_bytes())
@@ -360,11 +364,13 @@ mod tests {
             recent_projects: vec![PathBuf::from("a"), PathBuf::from("b")],
             scroll_navigation: crate::gestures::ScrollNavigation::Trackpad,
             layout: Some(layout.clone()),
+            ide: crate::ide::IdeSetting::System,
             ..UserSettings::default()
         };
         store.save(&settings).unwrap();
         let (loaded, message) = store.load();
         assert_eq!(message, None);
+        assert_eq!(loaded.ide, crate::ide::IdeSetting::System);
         assert_eq!(loaded.recent_projects, settings.recent_projects);
         assert_eq!(loaded.scroll_navigation, settings.scroll_navigation);
         assert_eq!(tabs(&loaded.layout_or_default()), tabs(&layout));

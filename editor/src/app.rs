@@ -331,7 +331,9 @@ impl EditorApp {
         state.scroll_navigation = user.scroll_navigation;
         state.play_in_process = user.play_in_process;
         state.recent_projects = user.recent_projects.clone();
-        let preferences = Preferences::default();
+        state.external_editor.ide = user.ide.resolve(&crate::ide::detect());
+        let mut preferences = Preferences::default();
+        preferences.set_ide(user.ide.clone());
         Self {
             state,
             control_click: false,
@@ -905,6 +907,16 @@ impl EditorApp {
         if let Err(error) = result {
             self.state.log.push(LogLevel::Warn, error);
         }
+    }
+
+    /// Сохраняет редактор кода, выбранный во вкладке External Tools.
+    fn apply_ide_preference(&mut self) {
+        let Some(setting) = self.preferences.take_pending_ide() else {
+            return;
+        };
+        self.state.external_editor.ide = setting.resolve(&crate::ide::detect());
+        self.user_settings.ide = setting;
+        self.save_settings();
     }
 
     fn apply_mcp_preferences(&mut self) {
@@ -3372,6 +3384,7 @@ impl WindowHandler for EditorApp {
         // Здесь, а не в кадре: при простое окно просыпается к сроку без перерисовки.
         let now = Instant::now();
         self.apply_mcp_preferences();
+        self.apply_ide_preference();
         let previous_mcp_status = self.mcp_host.status().clone();
         self.mcp_host.apply_settings(
             &self.user_settings.mcp,
