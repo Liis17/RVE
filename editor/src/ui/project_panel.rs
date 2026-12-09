@@ -18,6 +18,15 @@ pub struct FileSelection {
 }
 
 impl FileSelection {
+    pub fn drag_paths(&self) -> &[String] {
+        &self.drag_paths
+    }
+
+    pub fn cancel_drag(&mut self) {
+        self.drag_paths.clear();
+        self.marquee = None;
+    }
+
     fn select(&mut self, path: &str, ordered: &[&str], toggle: bool, range: bool) {
         if range
             && let Some(anchor) = self
@@ -257,9 +266,157 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 state.asset_tree = tree;
             });
     });
-    if ui.input(|i| !i.pointer.primary_down()) {
+    show_drag_preview(ui.ctx(), state);
+    if !egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ui.ctx())
+        || ui.input(|i| !i.pointer.primary_down())
+    {
         state.project_files.drag_paths.clear();
     }
+}
+
+fn show_drag_preview(ctx: &egui::Context, state: &EditorState) {
+    let Some(payload) = egui::DragAndDrop::payload::<AssetDrag>(ctx) else {
+        return;
+    };
+    let Some(pointer) = ctx.input(|i| {
+        i.pointer
+            .interact_pos()
+            .filter(|_| i.pointer.primary_down())
+    }) else {
+        return;
+    };
+    if state.project_files.drag_paths.is_empty() {
+        return;
+    }
+    let name = payload.0.rsplit('/').next().unwrap_or(&payload.0);
+    let icon = drag_icon(&state.asset_tree, &payload.0);
+    show_drag_card(
+        ctx,
+        state,
+        pointer + egui::vec2(16.0, 16.0),
+        name,
+        icon,
+        state.project_files.drag_paths.len(),
+        "",
+    );
+}
+
+pub fn show_external_drag_preview(ctx: &egui::Context, state: &EditorState) {
+    let hovered = ctx.input(|i| i.raw.hovered_files.clone());
+    let cache_id = egui::Id::new("external_drag_folder");
+    if hovered.is_empty() {
+        ctx.data_mut(|data| data.remove::<(Option<std::path::PathBuf>, bool)>(cache_id));
+        return;
+    }
+    let Some(first) = hovered.first().filter(|_| state.project.is_some()) else {
+        return;
+    };
+    #[cfg(windows)]
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    let name = first
+        .path
+        .as_ref()
+        .map(|path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| "Files".into());
+    let cached = ctx.data_mut(|data| data.get_temp::<(Option<std::path::PathBuf>, bool)>(cache_id));
+    let is_folder = if let Some((path, is_folder)) = cached
+        && path == first.path
+    {
+        is_folder
+    } else {
+        let is_folder = first.path.as_ref().is_some_and(|path| path.is_dir());
+        ctx.data_mut(|data| data.insert_temp(cache_id, (first.path.clone(), is_folder)));
+        is_folder
+    };
+    let icon = if is_folder {
+        folder_icon(&name, true)
+    } else {
+        first
+            .path
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .and_then(|path| file_icon(AssetKind::of(path)))
+            .unwrap_or("file")
+    };
+    let pointer = ctx
+        .input(|i| i.pointer.hover_pos())
+        .filter(|pos| ctx.content_rect().contains(*pos));
+    let position = pointer.map_or_else(
+        || ctx.content_rect().center_top() + egui::vec2(-120.0, 64.0),
+        |pos| pos + egui::vec2(16.0, 16.0),
+    );
+    let folder = if state.current_folder.is_empty() {
+        "Assets".to_owned()
+    } else {
+        format!("Assets/{}", state.current_folder)
+    };
+    show_drag_card(
+        ctx,
+        state,
+        position,
+        &name,
+        icon,
+        hovered.len(),
+        &format!("Copy into {folder}"),
+    );
+}
+
+fn show_drag_card(
+    ctx: &egui::Context,
+    state: &EditorState,
+    position: egui::Pos2,
+    name: &str,
+    icon: &str,
+    count: usize,
+    caption: &str,
+) {
+    egui::Area::new(egui::Id::new("project_drag_preview"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(position)
+        .interactable(false)
+        .constrain(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(texture) = state.icons.get(icon) {
+                        ui.image((texture, egui::vec2(40.0, 40.0)));
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(name);
+                        if count > 1 {
+                            ui.label(format!("{count} items"));
+                        }
+                        if !caption.is_empty() {
+                            ui.label(caption);
+                        }
+                    });
+                });
+            });
+        });
+}
+
+pub fn drag_icon(tree: &[AssetEntry], path: &str) -> &'static str {
+    for entry in tree {
+        if entry.path == path {
+            return if entry.is_dir {
+                folder_icon(&entry.name, !entry.children.is_empty())
+            } else {
+                file_icon(AssetKind::of(path)).unwrap_or("file")
+            };
+        }
+        if path
+            .strip_prefix(&entry.path)
+            .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return drag_icon(&entry.children, path);
+        }
+    }
+    "file"
 }
 
 /// Иконка и подпись папки образуют единую область выбора и перетаскивания.

@@ -111,6 +111,7 @@ pub fn show_with_mcp(
     crate::ui_editor::pending_dialog(ui.ctx(), state);
     show_new_project_dialog(ui.ctx(), state);
     preferences::show(ui.ctx(), preferences, mcp_status);
+    project_panel::show_external_drag_preview(ui.ctx(), state);
     state.smart_zoom = false;
     state.text_focused_last_frame = ui.ctx().egui_wants_keyboard_input();
 }

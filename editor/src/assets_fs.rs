@@ -201,9 +201,13 @@ impl AssetsDir {
         }
     }
 
-    /// Копирует внешний файл в папку ресурсов; при совпадении имени добавляет номер.
+    /// Копирует внешний файл или папку в Assets; при совпадении имени добавляет номер.
     pub fn import(&self, source: &Path, folder: &str) -> io::Result<String> {
-        if !fs::metadata(source)?.is_file() {
+        let metadata = fs::metadata(source)?;
+        if metadata.is_dir() {
+            return self.import_directory(source, folder);
+        }
+        if !metadata.is_file() {
             return Err(invalid_input(format!(
                 "{} не является файлом",
                 source.display()
@@ -246,6 +250,86 @@ impl AssetsDir {
         }
         unreachable!("u32 номеров хватает для файлов одной папки")
     }
+
+    fn import_directory(&self, source: &Path, folder: &str) -> io::Result<String> {
+        let source = source.canonicalize()?;
+        let parent = self.resolve(folder)?.canonicalize()?;
+        let root = self.root.canonicalize()?;
+        if !parent.starts_with(&root) || parent.starts_with(&source) {
+            return Err(invalid_input(
+                "нельзя скопировать папку внутрь себя или за пределы Assets",
+            ));
+        }
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid_input("имя папки не в UTF-8"))?;
+        validate_name(name)?;
+        for number in 0_u32.. {
+            let candidate = if number == 0 {
+                name.to_owned()
+            } else {
+                format!("{name} ({number})")
+            };
+            // Absolute target is a newly created child of the verified Assets directory.
+            let target = parent.join(&candidate);
+            match fs::create_dir(&target) {
+                Ok(()) => {
+                    if let Err(error) = copy_directory(&source, &target) {
+                        if let Err(cleanup) = fs::remove_dir_all(&target) {
+                            return Err(io::Error::other(format!(
+                                "{error}; не удалось убрать {}: {cleanup}",
+                                target.display()
+                            )));
+                        }
+                        return Err(error);
+                    }
+                    return Ok(join(folder, &candidate));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("u32 номеров хватает для папок одного каталога")
+    }
+}
+
+fn copy_directory(source: &Path, target: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        #[cfg(windows)]
+        let is_link = {
+            use std::os::windows::fs::MetadataExt;
+            metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+        };
+        #[cfg(not(windows))]
+        let is_link = metadata.file_type().is_symlink();
+        if is_link {
+            return Err(invalid_input(format!(
+                "{}: импорт ссылок не поддерживается",
+                entry.path().display()
+            )));
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid_input("имя ресурса не в UTF-8"))?;
+        validate_name(&name)?;
+        let destination = target.join(name);
+        if metadata.is_dir() {
+            fs::create_dir(&destination)?;
+            copy_directory(&entry.path(), &destination)?;
+        } else if metadata.is_file() {
+            fs::copy(entry.path(), destination)?;
+        } else {
+            return Err(invalid_input(format!(
+                "{} не является файлом или папкой",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Путь, который получит `path` после переименования в `new_name` в той же папке.
@@ -511,10 +595,92 @@ mod tests {
     }
 
     #[test]
-    fn import_rejects_folders_and_missing_files() {
+    fn import_rejects_ancestor_folders_and_missing_files() {
         let temp = TempAssets::new();
         assert!(temp.assets.import(&temp.base, "").is_err());
         assert!(temp.assets.import(&temp.base.join("none.png"), "").is_err());
         assert!(temp.assets.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_copies_whole_folders_and_numbers_conflicts_without_losing_structure() {
+        let temp = TempAssets::new();
+        let source = temp.base.join("Incoming.folder");
+        fs::create_dir_all(source.join("nested/empty")).unwrap();
+        fs::write(source.join("nested/file.txt"), b"contents").unwrap();
+        temp.write("destination/keep.txt");
+        for expected in [
+            "destination/Incoming.folder",
+            "destination/Incoming.folder (1)",
+        ] {
+            assert_eq!(
+                temp.assets.import(&source, "destination").unwrap(),
+                expected
+            );
+            let target = temp.assets.root().join(expected);
+            assert_eq!(
+                fs::read(target.join("nested/file.txt")).unwrap(),
+                b"contents"
+            );
+            assert!(target.join("nested/empty").is_dir());
+        }
+        assert_eq!(
+            fs::read(source.join("nested/file.txt")).unwrap(),
+            b"contents"
+        );
+        assert!(source.join("nested/empty").is_dir());
+        assert_eq!(
+            fs::read(temp.assets.root().join("destination/keep.txt")).unwrap(),
+            b"data"
+        );
+    }
+
+    #[test]
+    fn folder_import_cannot_recurse_into_itself() {
+        let temp = TempAssets::new();
+        temp.write("folder/keep.txt");
+        assert!(temp.assets.import(temp.assets.root(), "").is_err());
+        assert!(
+            temp.assets
+                .import(&temp.assets.root().join("folder"), "folder")
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(temp.assets.root().join("folder/keep.txt")).unwrap(),
+            b"data"
+        );
+        assert!(!temp.assets.root().join("folder/folder").exists());
+    }
+
+    #[test]
+    fn folder_import_removes_its_partial_copy_when_a_nested_link_is_rejected() {
+        let temp = TempAssets::new();
+        let source = temp.base.join("Incoming");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("file.txt"), b"original").unwrap();
+        let link = source.join("linked");
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&source)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        assert!(temp.assets.import(&source, "").is_err());
+        assert!(!temp.assets.root().join("Incoming").exists());
+        assert_eq!(fs::read(source.join("file.txt")).unwrap(), b"original");
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
     }
 }

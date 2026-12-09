@@ -226,6 +226,7 @@ pub struct EditorApp {
     gpu: Option<GpuState>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
+    native_drag: crate::file_drag::NativeDrag,
     console_overlay: ConsoleOverlay,
     bridge: UiBridge,
     engine_log: Arc<Mutex<ConsoleBuffer>>,
@@ -280,6 +281,7 @@ impl EditorApp {
             gpu: None,
             egui_ctx: egui::Context::default(),
             egui_state: None,
+            native_drag: Default::default(),
             console_overlay: ConsoleOverlay::default(),
             bridge: UiBridge::default(),
             engine_log: Arc::new(Mutex::new(ConsoleBuffer::default())),
@@ -346,6 +348,7 @@ impl EditorApp {
             gpu: None,
             egui_ctx: egui::Context::default(),
             egui_state: None,
+            native_drag: Default::default(),
             console_overlay: ConsoleOverlay::default(),
             bridge: UiBridge::default(),
             engine_log,
@@ -2104,6 +2107,47 @@ impl EditorApp {
         }
     }
 
+    /// Передаёт перетаскивание Project системному файловому drag-and-drop.
+    fn export_file_drag(&mut self, window: &Window) {
+        let Some(payload) = egui::DragAndDrop::payload::<crate::state::AssetDrag>(&self.egui_ctx)
+        else {
+            return;
+        };
+        if self.native_drag.is_active() || self.state.project_files.drag_paths().is_empty() {
+            return;
+        }
+        let Some(egui_state) = &mut self.egui_state else {
+            return;
+        };
+        if !crate::file_drag::can_export(&self.egui_ctx, egui_state.egui_input()) {
+            return;
+        }
+        let Some(project) = &self.state.project else {
+            return;
+        };
+        let icon = ui::project_panel::drag_icon(&self.state.asset_tree, &payload.0);
+        let export = crate::file_drag::prepare(
+            &project.assets_dir,
+            self.state.project_files.drag_paths(),
+            icon,
+        );
+        self.state.project_files.cancel_drag();
+        crate::file_drag::release_pointer(&self.egui_ctx, egui_state.egui_input_mut());
+        let proxy = self.proxy.clone();
+        if let Err(error) = export.and_then(|export| {
+            self.native_drag.start(window, export, move || {
+                if let Some(proxy) = &proxy {
+                    proxy.wake();
+                }
+            })
+        }) {
+            self.state
+                .log
+                .error(format!("Не удалось перетащить файлы из редактора: {error}"));
+        }
+        window.request_redraw();
+    }
+
     /// Рисует кадр; ошибка renderer завершает приложение.
     fn draw_frame(&mut self, window: &Window) -> Result<(), RenderError> {
         self.drain_engine_log();
@@ -2146,6 +2190,13 @@ impl EditorApp {
             latency.marker(frame_id, LatencyMarker::SimulationStart);
         }
         let mut raw_input = egui_state.take_egui_input(window);
+        #[cfg(windows)]
+        if !raw_input.hovered_files.is_empty()
+            && let Some(position) =
+                crate::file_drag::external_hover_position(window, self.egui_ctx.pixels_per_point())
+        {
+            raw_input.events.push(egui::Event::PointerMoved(position));
+        }
         if cfg!(target_os = "macos") {
             crate::gestures::remap_control_click(&mut raw_input.events, &mut self.control_click);
         }
@@ -3163,6 +3214,28 @@ impl WindowHandler for EditorApp {
             self.state.view_commands.push(command);
             window.request_redraw();
         }
+        // Системный drag, вернувшийся в исходное окно, не должен импортировать собственные файлы.
+        if self.native_drag.is_active()
+            && matches!(
+                event,
+                WindowEvent::DroppedFile(_)
+                    | WindowEvent::HoveredFile(_)
+                    | WindowEvent::HoveredFileCancelled
+            )
+        {
+            return;
+        }
+        if !self.state.project_files.drag_paths().is_empty()
+            && matches!(
+                event,
+                WindowEvent::CursorLeft { .. } | WindowEvent::CursorMoved { .. }
+            )
+        {
+            let size = window.inner_size();
+            if crate::file_drag::leaves_window(event, [size.width, size.height]) {
+                self.export_file_drag(window);
+            }
+        }
         if let WindowEvent::DroppedFile(path) = event
             && self.state.project.is_some()
         {
@@ -3199,6 +3272,9 @@ impl WindowHandler for EditorApp {
     }
 
     fn update(&mut self, window: &Window) -> bool {
+        if self.native_drag.poll_finished() {
+            window.request_redraw();
+        }
         // Здесь, а не в кадре: при простое окно просыпается к сроку без перерисовки.
         let now = Instant::now();
         self.apply_mcp_preferences();

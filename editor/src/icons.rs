@@ -17,6 +17,44 @@ struct SourceIcon {
 
 static SOURCES: &[SourceIcon] = include!(concat!(env!("OUT_DIR"), "/icons_generated.rs"));
 
+/// PNG для системного drag-and-drop; исходники GPU содержат premultiplied RGBA.
+pub fn drag_preview_png(name: &str) -> Result<Vec<u8>, String> {
+    let source = SOURCES
+        .iter()
+        .find(|icon| icon.name == name)
+        .ok_or_else(|| format!("не найдена иконка {name}"))?;
+    const SIZE: u32 = 64;
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let index =
+                ((y * source.height / SIZE * source.width + x * source.width / SIZE) * 4) as usize;
+            let pixel = &source.rgba[index..index + 4];
+            let alpha = u32::from(pixel[3]);
+            for color in &pixel[..3] {
+                rgba.push(
+                    (u32::from(*color) * 255 + alpha / 2)
+                        .checked_div(alpha)
+                        .unwrap_or(0)
+                        .min(255) as u8,
+                );
+            }
+            rgba.push(pixel[3]);
+        }
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, SIZE, SIZE);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(bytes)
+}
+
 /// Иконка папки в плитке. `.git` и `settings` (без учёта регистра) имеют свои рисунки;
 /// остальные папки различаются только наличием содержимого.
 pub fn folder_icon(name: &str, has_children: bool) -> &'static str {
@@ -165,6 +203,25 @@ mod tests {
     use engine_files::VirtualPath;
     use engine_scene::MeshRenderer;
     use std::path::Path;
+
+    #[test]
+    fn native_drag_icons_are_visible_rgba_pngs_with_transparent_backgrounds() {
+        for name in ["file", "Folders/folder-files", "material"] {
+            let bytes = drag_preview_png(name).unwrap();
+            let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            let mut rgba = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut rgba).unwrap();
+            assert_eq!(
+                (info.width, info.height, info.color_type),
+                (64, 64, png::ColorType::Rgba)
+            );
+            assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 0));
+            assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 255));
+        }
+        assert!(drag_preview_png("not-an-icon").is_err());
+    }
 
     fn mesh_renderer() -> MeshRenderer {
         MeshRenderer {

@@ -2301,6 +2301,93 @@ fn project_mouse_selection_supports_ctrl_shift_marquee_and_blank_click() {
 }
 
 #[test]
+fn project_drag_preview_follows_the_pointer_and_disappears_on_cancel() {
+    for tree_source in [false, true] {
+        let fixture = ProjectFixture::new("");
+        fixture.write_asset("a/file.txt", "a");
+        fixture.write_asset("b/file.txt", "b");
+        let mut h = Harness::new();
+        open_asset_fixture(&mut h, &fixture);
+        let labels = project_panel_frame(&mut h, Vec::new());
+        let a = if tree_source {
+            position_of(&labels, "a")
+        } else {
+            last_position_of(&labels, "a")
+        };
+        let b = if tree_source {
+            position_of(&labels, "b")
+        } else {
+            last_position_of(&labels, "b")
+        };
+        project_click_with(&mut h, a, Modifiers::NONE);
+        project_click_with(&mut h, b, Modifiers::CTRL);
+        project_panel_frame(&mut h, vec![Event::PointerMoved(a)]);
+        project_panel_frame(&mut h, vec![button(a, PointerButton::Primary, true)]);
+        let pointer = pos2(700.0, 400.0);
+        for _ in 0..2 {
+            project_panel_frame(&mut h, vec![Event::PointerMoved(pointer)]);
+        }
+        let labels = project_panel_frame(&mut h, Vec::new());
+        let preview = position_of(&labels, "2 items");
+        assert!(preview.x > pointer.x && preview.y > pointer.y);
+        assert!(last_position_of(&labels, "a").x > pointer.x);
+        let next_pointer = pointer + vec2(80.0, -100.0);
+        let labels = project_panel_frame(&mut h, vec![Event::PointerMoved(next_pointer)]);
+        let next_preview = position_of(&labels, "2 items");
+        assert!((next_preview - preview - (next_pointer - pointer)).length() < 1.0);
+        let labels = project_panel_frame(&mut h, vec![key(egui::Key::Escape)]);
+        assert!(!labels.iter().any(|(text, _)| text == "2 items"));
+        project_panel_frame(&mut h, vec![button(pointer, PointerButton::Primary, false)]);
+        assert!(fixture.0.join("Assets/a/file.txt").is_file());
+        assert!(fixture.0.join("Assets/b/file.txt").is_file());
+    }
+}
+
+#[test]
+fn external_drag_preview_names_the_folder_and_destination_and_clears_on_leave() {
+    let fixture = ProjectFixture::new("");
+    let folder = fixture.0.join("Incoming");
+    std::fs::create_dir(&folder).unwrap();
+    let file = fixture.0.join("incoming.txt");
+    std::fs::write(&file, "text").unwrap();
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let mut dock = default_layout();
+    for pointer in [pos2(450.0, 300.0), pos2(600.0, 350.0)] {
+        for frame in 0..2 {
+            let mut input = h.input(vec![Event::PointerMoved(pointer)]);
+            input.hovered_files = vec![
+                egui::HoveredFile {
+                    path: Some(folder.clone()),
+                    ..Default::default()
+                },
+                egui::HoveredFile {
+                    path: Some(file.clone()),
+                    ..Default::default()
+                },
+            ];
+            let mut output = h.ctx.run_ui(input, |ui| show(ui, &mut h.state, &mut dock));
+            output.textures_delta.clear();
+            let labels = texts(&output.shapes);
+            if frame == 1 {
+                position_of(&labels, "2 items");
+                let preview = position_of(&labels, "Incoming");
+                assert!(preview.x > pointer.x && preview.y > pointer.y);
+                position_of(&labels, "Copy into Assets");
+            }
+        }
+    }
+    let input = h.input(Vec::new());
+    let mut output = h.ctx.run_ui(input, |ui| show(ui, &mut h.state, &mut dock));
+    output.textures_delta.clear();
+    assert!(
+        !texts(&output.shapes)
+            .iter()
+            .any(|(text, _)| text == "Copy into Assets")
+    );
+}
+
+#[test]
 fn project_drags_move_the_selection_to_tree_and_grid_folders() {
     for tree_target in [true, false] {
         let fixture = ProjectFixture::new("");

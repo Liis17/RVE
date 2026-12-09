@@ -11,6 +11,7 @@ mod build;
 mod cli;
 mod console;
 mod external_editor;
+mod file_drag;
 mod gestures;
 mod icons;
 mod input;
