@@ -3231,10 +3231,17 @@ fn lifecycle_descriptor_fields_follow_the_ui_event_in_abi_v17() {
 #[test]
 fn hierarchy_callbacks_are_appended_after_the_abi_v16_ui_tail() {
     use std::mem::{offset_of, size_of};
-    assert_eq!(crate::abi::RVE_COMPONENT_NAMES.last(), Some(&"audio_zone"));
+    assert_eq!(
+        crate::abi::RVE_COMPONENT_NAMES.last(),
+        Some(&"acoustic_probes")
+    );
     assert_eq!(
         crate::abi::RVE_COMPONENT_NAMES[crate::abi::RVE_COMPONENT_NAMES.len() - 2],
-        "ui_canvas"
+        "acoustic_shape"
+    );
+    assert_eq!(
+        crate::abi::RVE_COMPONENT_NAMES[crate::abi::RVE_COMPONENT_NAMES.len() - 3],
+        "audio_zone"
     );
     assert_eq!(
         offset_of!(RveHost, object_set_active),

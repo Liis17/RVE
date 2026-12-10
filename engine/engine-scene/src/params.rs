@@ -30,6 +30,8 @@ pub enum ComponentKind {
     NetworkTransform,
     UiCanvas,
     AudioZone,
+    AcousticShape,
+    AcousticProbes,
     Script(String),
 }
 
@@ -57,6 +59,8 @@ impl ComponentKind {
             "network_transform" => Self::NetworkTransform,
             "ui_canvas" => Self::UiCanvas,
             "audio_zone" => Self::AudioZone,
+            "acoustic_shape" => Self::AcousticShape,
+            "acoustic_probes" => Self::AcousticProbes,
             _ => return None,
         })
     }
@@ -81,6 +85,8 @@ impl ComponentKind {
             Self::NetworkTransform => "network_transform".to_owned(),
             Self::UiCanvas => "ui_canvas".to_owned(),
             Self::AudioZone => "audio_zone".to_owned(),
+            Self::AcousticShape => "acoustic_shape".to_owned(),
+            Self::AcousticProbes => "acoustic_probes".to_owned(),
             Self::Script(script) => format!("script:{script}"),
         }
     }
@@ -546,6 +552,17 @@ mod tests {
             assert_eq!(spec("value", kind, zero.clone()).coerce(&zero), Ok(zero));
         }
         assert_eq!(ParamKind::parse("double"), None);
+    }
+
+    #[test]
+    fn acoustic_component_kinds_round_trip_through_their_names() {
+        for (name, kind) in [
+            ("acoustic_shape", ComponentKind::AcousticShape),
+            ("acoustic_probes", ComponentKind::AcousticProbes),
+        ] {
+            assert_eq!(ComponentKind::parse(name), Some(kind.clone()));
+            assert_eq!(kind.name(), name);
+        }
     }
 
     #[test]

@@ -4632,6 +4632,8 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::CharacterController => object.character_controller.is_some(),
         ScriptComponentKind::AudioSource => object.audio_source.is_some(),
         ScriptComponentKind::AudioZone => object.audio_zone.is_some(),
+        ScriptComponentKind::AcousticShape => object.acoustic_shape.is_some(),
+        ScriptComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
         ScriptComponentKind::Animator => object.animator.is_some(),
         ScriptComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ScriptComponentKind::NetworkIdentity => object.network_identity.is_some(),

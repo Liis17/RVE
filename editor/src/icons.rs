@@ -148,6 +148,8 @@ pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
         character_controller,
         audio_source,
         audio_zone,
+        acoustic_shape,
+        acoustic_probes,
         animator,
 
         particle_emitter,
@@ -175,6 +177,8 @@ pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
         && character_controller.is_none()
         && audio_source.is_none()
         && audio_zone.is_none()
+        && acoustic_shape.is_none()
+        && acoustic_probes.is_none()
         && animator.is_none()
         && particle_emitter.is_none()
         && network_identity.is_none()

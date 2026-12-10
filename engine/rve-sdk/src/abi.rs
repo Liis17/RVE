@@ -42,7 +42,7 @@ pub const RVE_PROPERTY_PHASE_COMMIT: u32 = 1;
 
 /// Component names accepted by RveHost::object_has_component, in the order used by
 /// components() on the guest side.
-pub const RVE_COMPONENT_NAMES: [&str; 18] = [
+pub const RVE_COMPONENT_NAMES: [&str; 20] = [
     "transform",
     "camera",
     "mesh_renderer",
@@ -61,6 +61,8 @@ pub const RVE_COMPONENT_NAMES: [&str; 18] = [
     "network_transform",
     "ui_canvas",
     "audio_zone",
+    "acoustic_shape",
+    "acoustic_probes",
 ];
 /// Camera anti-aliasing code for [`RveCameraSettings::anti_aliasing`].
 pub const RVE_ANTI_ALIASING_FXAA: u32 = 0;

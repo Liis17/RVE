@@ -4,6 +4,10 @@
 //! `[[instances]]` вставляет раскрытое дерево префаба: корень получает id экземпляра,
 //! остальные объекты — `<экземпляр>.<id в префабе>`, у вложенных — `a.b.c`.
 
+use crate::acoustics::{
+    AcousticProbesComponent, AcousticShapeComponent, validate_acoustic_probes,
+    validate_acoustic_shape,
+};
 use crate::animation::{AnimatorComponent, validate_animator_fields};
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
@@ -87,6 +91,10 @@ pub struct PrefabOverride {
     pub audio_source: Option<AudioSourceComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_zone: Option<AudioZoneComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustic_shape: Option<AcousticShapeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustic_probes: Option<AcousticProbesComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
@@ -326,6 +334,20 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .as_mut()
             .ok_or("override audio_zone: у объекта нет audio_zone")?;
         *target = zone.clone();
+    }
+    if let Some(shape) = &change.acoustic_shape {
+        let target = object
+            .acoustic_shape
+            .as_mut()
+            .ok_or("override acoustic_shape: у объекта нет acoustic_shape")?;
+        *target = shape.clone();
+    }
+    if let Some(probes) = change.acoustic_probes {
+        let target = object
+            .acoustic_probes
+            .as_mut()
+            .ok_or("override acoustic_probes: у объекта нет acoustic_probes")?;
+        *target = probes;
     }
     if let Some(animator) = &change.animator {
         let target = object
@@ -786,6 +808,12 @@ pub(crate) fn validate_instances(
             }
             if let Some(zone) = &change.audio_zone {
                 validate_audio_zone(source, id, assets, zone)?;
+            }
+            if let Some(shape) = &change.acoustic_shape {
+                validate_acoustic_shape(source, id, assets, shape)?;
+            }
+            if let Some(probes) = &change.acoustic_probes {
+                validate_acoustic_probes(source, id, probes)?;
             }
             if let Some(animator) = &change.animator {
                 validate_animator_fields(source, id, assets, animator)?;

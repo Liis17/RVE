@@ -25,7 +25,7 @@ RVE — игровой движок на Rust с рабочим оконным �
 | [[Engine/EnginePhysics]] | Геометрия, столкновения, solver и fixed-step physics world |
 | [[Engine/EngineNav]] | CPU-конвейер запекания навигационной сетки и бюджет его heightfield-стадий |
 | [[Engine/EngineTerrain]] | CPU-модель тирейна, формат чанка v1, палитры слоёв, области и выборка поверхности |
-| [[Engine/EngineScene]] | Формат сцен `.rvescene`, runtime-граф `World` со spawn/despawn и CPU-переносом persistent roots, камеры, трансформации и свет |
+| [[Engine/EngineScene]] | Формат сцен `.rvescene`, runtime-граф `World`, префабы и физические, аудио- и акустические компоненты |
 | [[Engine/EnginePostProcess]] | Формат `.postprocess` и LUT `.cube`, разрешение с legacy `[color]`, порядок проходов экспозиции, bloom, GTAO и composite |
 | [[Engine/EngineScreenShaders]] | Пользовательские GLSL-шейдеры камеры: стадии `before_post`/`after_post`, prelude, проверка IR, гостевой API, Lua и редактор |
 | [[Engine/EngineScript]] | Lua host и ABI-загрузка Rust-скриптов, lifecycle, spawn/destroy и отмена Lua |

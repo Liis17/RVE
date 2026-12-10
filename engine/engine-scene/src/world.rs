@@ -1,6 +1,7 @@
 //! Runtime-данные сцены и подготовка кадра без зависимости от renderer.
 
 use crate::CameraSettings;
+use crate::acoustics::{AcousticProbesComponent, AcousticShapeComponent};
 use crate::animation::AnimatorComponent;
 use crate::audio::AudioSourceComponent;
 use crate::audio_zone::AudioZoneComponent;
@@ -270,6 +271,8 @@ pub struct WorldObject {
     pub character_controller: Option<CharacterControllerComponent>,
     pub audio_source: Option<AudioSourceComponent>,
     pub audio_zone: Option<AudioZoneComponent>,
+    pub acoustic_shape: Option<AcousticShapeComponent>,
+    pub acoustic_probes: Option<AcousticProbesComponent>,
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
     pub network_identity: Option<NetworkIdentityComponent>,
@@ -1000,6 +1003,16 @@ impl World {
     /// Звуковая зона объекта, если у него есть `audio_zone`.
     pub fn audio_zone(&self, handle: ObjectHandle) -> Option<&AudioZoneComponent> {
         self.object(handle)?.audio_zone.as_ref()
+    }
+
+    /// Acoustic shape of an object, if it has `acoustic_shape`.
+    pub fn acoustic_shape(&self, handle: ObjectHandle) -> Option<&AcousticShapeComponent> {
+        self.object(handle)?.acoustic_shape.as_ref()
+    }
+
+    /// Probe volume of an object, if it has `acoustic_probes`.
+    pub fn acoustic_probes(&self, handle: ObjectHandle) -> Option<&AcousticProbesComponent> {
+        self.object(handle)?.acoustic_probes.as_ref()
     }
 
     /// Аниматор объекта, если у него есть `animator`.
@@ -2072,6 +2085,8 @@ fn world_object(
         character_controller: object.character_controller,
         audio_source: object.audio_source.clone(),
         audio_zone: object.audio_zone.clone(),
+        acoustic_shape: object.acoustic_shape.clone(),
+        acoustic_probes: object.acoustic_probes,
         animator: object.animator.clone(),
         particle_emitter: object.particle_emitter.clone(),
         network_identity: object.network_identity,
