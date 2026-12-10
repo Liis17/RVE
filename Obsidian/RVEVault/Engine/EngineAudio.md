@@ -1,6 +1,10 @@
 # Engine Audio
 
-`engine/engine-audio` воспроизводит клипы `.wav` и `.ogg` из ресурсов проекта. Крейт не зависит от renderer и script runtime: микшер, декодеры и мост к сцене тестируются без устройства. `cpal` — опциональная зависимость feature `device`, включённой по умолчанию. Зависимости: `engine-scene` (типы компонента и запросов), `engine-resources` (чтение байт), `lewton`, `ogg`, `rtrb`, `flume`, `log`. Потребители: `engine-runtime` и `rve-editor`.
+`engine/engine-audio` воспроизводит клипы `.wav` и `.ogg` из ресурсов проекта. Крейт не зависит от renderer и script runtime: микшер, декодеры и мост к сцене тестируются без устройства. `cpal` — опциональная зависимость feature `device`, включённой по умолчанию. Зависимости: `engine-scene` (типы компонента и запросов), `engine-resources` (чтение байт), `lewton`, `ogg`, `rtrb`, `flume`, `log`, `libloading`, `sha2`. Потребители: `engine-runtime` и `rve-editor`.
+
+## Steam Audio
+
+Приватные модули steam::ffi и steam::loader содержат ручной ABI Steam Audio 4.8.1 и загрузчик по явному пути. SteamApi::load сверяет SHA-256 с официальной Windows x64 DLL или универсальной macOS dylib и проверяет требуемые символы; ошибка возвращается вызывающему коду, который должен один раз предупредить и продолжить без Steam Audio. На этом этапе загрузчик ещё не подключён к микшеру.
 
 ## Контракты
 

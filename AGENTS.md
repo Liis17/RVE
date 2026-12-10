@@ -103,7 +103,7 @@ Vault: `Obsidian/RVEVault` — актуальное описание устро�
   - engine-script (потребители engine-runtime, rve-editor и rve-build): engine-console, engine-files, engine-platform, engine-project, engine-gui, engine-physics, engine-scene, rve-sdk.
   - engine-gui (потребители engine-script, engine-ui, engine-runtime, rve-editor и rve-build): engine-files, epaint, serde, toml, skrifa.
   - engine-ui (потребители engine-runtime и rve-editor): engine-gui, engine-render, engine-core, engine-console; egui-мост включается feature `egui`.
-  - engine-audio (потребители engine-runtime и rve-editor): engine-resources, engine-scene, cpal (опционально, feature `device`), lewton, ogg, flume, rtrb, log.
+  - engine-audio (потребители engine-runtime и rve-editor): engine-resources, engine-scene, cpal (опционально, feature `device`), lewton, ogg, flume, rtrb, log, libloading, sha2.
   - engine-animation (потребители engine-runtime и rve-editor): engine-assets, engine-files, engine-scene, glam.
   - engine-network (потребители engine-runtime и rve-editor): engine-scene, blake3, chacha20poly1305, ed25519-dalek, x25519-dalek, getrandom, zeroize, engine-files, flume, glam, log. От скриптов, runtime, renderer и окна не зависит.
   - engine-input (потребители engine-runtime и rve-editor): gilrs, log, rve-sdk.

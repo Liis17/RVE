@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "engine-audio"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "cpal",
  "engine-files",
@@ -1120,9 +1120,11 @@ dependencies = [
  "engine-scene",
  "flume",
  "lewton",
+ "libloading 0.9.0",
  "log",
  "ogg",
  "rtrb",
+ "sha2",
  "toml",
 ]
 

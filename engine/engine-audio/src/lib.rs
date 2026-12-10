@@ -23,6 +23,7 @@ pub mod mixer;
 #[cfg(feature = "device")]
 pub mod output;
 pub mod prepared;
+mod steam;
 pub mod stream;
 pub mod virtual_voices;
 mod zones;
