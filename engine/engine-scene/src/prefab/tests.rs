@@ -1424,3 +1424,30 @@ fn acoustic_components_round_trip_through_prefab_overrides() {
     let error = SceneDocument::parse("scene.rvescene", &missing_asset).unwrap_err();
     assert!(error.message.contains("[[assets]]"), "{error}");
 }
+
+#[test]
+fn world_maps_objects_to_their_top_level_prefab_instance_root() {
+    let library = Library::new(&[("prefabs/door.rveprefab", DOOR)]);
+    let text = format!(
+        "{}[[instances]]\nid = \"door2\"\nprefab = \"/prefabs/door.rveprefab\"\n",
+        door_scene("")
+    );
+    let expanded = library.expand(&scene(&text)).unwrap().document;
+    let world = World::from_document(&expanded).unwrap();
+    let handle = |id: &str| world.handle(id).unwrap();
+
+    assert_eq!(world.prefab_instance(handle("room")), None);
+    assert_eq!(world.prefab_instance(handle("camera")), None);
+    assert_eq!(
+        world.prefab_instance(handle("door1")),
+        Some(handle("door1"))
+    );
+    assert_eq!(
+        world.prefab_instance(handle("door1.handle")),
+        Some(handle("door1"))
+    );
+    assert_eq!(
+        world.prefab_instance(handle("door2.handle")),
+        Some(handle("door2"))
+    );
+}

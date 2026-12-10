@@ -414,6 +414,8 @@ pub struct World {
     asset_paths: Vec<VirtualPath>,
     /// Material assets declared by each spawned prefab instance, shared by its objects.
     spawned_material_paths: HashMap<ObjectHandle, Arc<[VirtualPath]>>,
+    /// Object → root of its top-level prefab instance (document `[[instances]]` or a spawn).
+    prefab_instances: HashMap<ObjectHandle, ObjectHandle>,
     /// Слоты и поколения. Резервирование меняет их через `&self`.
     slots: RefCell<SlotTable>,
     objects: Vec<WorldObject>,
@@ -529,6 +531,13 @@ impl World {
                 .map(|asset| asset.path.clone())
                 .collect(),
             spawned_material_paths: HashMap::new(),
+            prefab_instances: document
+                .instance_roots
+                .iter()
+                .filter_map(|(object, root)| {
+                    Some((*indices_by_id.get(object)?, *indices_by_id.get(root)?))
+                })
+                .collect(),
             world_matrices,
             world_rotations,
             dirty: vec![false; object_count],
@@ -553,6 +562,13 @@ impl World {
 
     pub fn objects(&self) -> &[WorldObject] {
         &self.objects
+    }
+
+    /// Root of the top-level prefab instance that produced `object`: a document `[[instances]]`
+    /// entry or a runtime spawn. Objects of nested prefabs belong to their top-level instance;
+    /// own scene objects return `None`.
+    pub fn prefab_instance(&self, object: ObjectHandle) -> Option<ObjectHandle> {
+        self.prefab_instances.get(&object).copied()
     }
 
     pub fn handle(&self, id: &str) -> Option<ObjectHandle> {
@@ -731,6 +747,9 @@ impl World {
                 self.spawned_material_paths
                     .insert(object.handle, Arc::clone(paths));
             }
+            if let Some(&root) = previous.prefab_instances.get(&object.handle) {
+                self.prefab_instances.insert(object.handle, root);
+            }
             self.objects.push(object.clone());
             appended.push(object.handle);
         }
@@ -874,6 +893,13 @@ impl World {
                 .map(|parent| handles[parent]);
             self.indices_by_id
                 .insert(adopted.id.clone(), adopted.handle);
+            if let Some(root) = scene
+                .prefab_instances
+                .get(&object.handle)
+                .and_then(|root| scene.dense(*root))
+            {
+                self.prefab_instances.insert(adopted.handle, handles[root]);
+            }
             self.objects.push(adopted);
             self.world_matrices.push(scene.world_matrices[index]);
             self.world_rotations.push(scene.world_rotations[index]);
@@ -1808,6 +1834,8 @@ impl World {
             let handle = reserved[local];
             self.spawned_material_paths
                 .insert(handle, Arc::clone(&material_paths));
+            self.prefab_instances
+                .insert(handle, reserved[template.root]);
             let mut scene_object = object.clone();
             scene_object.id = ids[local].clone();
             remap_script_object_refs(&mut scene_object, &spawned_refs);
@@ -1917,6 +1945,7 @@ impl World {
             .collect::<Vec<_>>();
         for handle in &removed_handles {
             self.spawned_material_paths.remove(handle);
+            self.prefab_instances.remove(handle);
         }
         let mut new_index = vec![usize::MAX; removed.len()];
         let mut kept = 0;

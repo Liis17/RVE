@@ -231,6 +231,11 @@ fn expand_with(
         source_label: document.source_label.clone(),
         kind: document.kind,
         expanded: true,
+        instance_roots: flat
+            .origins
+            .iter()
+            .map(|(id, origin)| (id.clone(), origin.instance.clone()))
+            .collect(),
     };
     expanded.validate()?;
     Ok(Expansion {
@@ -520,6 +525,7 @@ impl PrefabTemplate {
             source_label: format!("/{}", path.as_str()),
             kind: DocumentKind::Prefab,
             expanded: false,
+            instance_roots: Default::default(),
         };
         let mut load = |child: &VirtualPath| -> Result<SceneDocument, SceneError> {
             let label = format!("/{}", child.as_str());
@@ -991,6 +997,7 @@ impl Expander<'_, '_> {
             source_label: document.source_label().to_owned(),
             kind: DocumentKind::Prefab,
             expanded: true,
+            instance_roots: Default::default(),
         };
         checked.validate()?;
         let root = checked

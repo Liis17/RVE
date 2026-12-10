@@ -884,3 +884,24 @@ fn static_prefab_spawns_only_under_a_static_parent_or_as_a_root() {
     let root = spawn(&mut world, &rock, SpawnOptions::default()).unwrap();
     assert_eq!(world.is_static(root[0]), Some(true));
 }
+
+#[test]
+fn spawned_objects_belong_to_their_own_instance_until_despawned() {
+    let mut world = world(CAMERA_SCENE);
+    let bullet = template(BULLET);
+    let first = spawn(&mut world, &bullet, SpawnOptions::default()).unwrap();
+    let second = spawn(&mut world, &bullet, SpawnOptions::default()).unwrap();
+    for handle in &first {
+        assert_eq!(world.prefab_instance(*handle), Some(first[0]));
+    }
+    for handle in &second {
+        assert_eq!(world.prefab_instance(*handle), Some(second[0]));
+    }
+    assert_eq!(world.prefab_instance(world.handle("camera").unwrap()), None);
+
+    world.despawn_many(&[first[0]]).unwrap();
+    for handle in &first {
+        assert_eq!(world.prefab_instance(*handle), None);
+    }
+    assert_eq!(world.prefab_instance(second[2]), Some(second[0]));
+}

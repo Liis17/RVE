@@ -75,6 +75,9 @@ pub struct SceneDocument {
     /// Результат [`crate::prefab::expand`]: id объектов могут содержать точки.
     #[serde(skip)]
     pub(crate) expanded: bool,
+    /// Id объекта раскрытого документа → id корня его экземпляра верхнего уровня.
+    #[serde(skip)]
+    pub(crate) instance_roots: std::collections::BTreeMap<String, String>,
 }
 
 /// Вид документа: сцена или префаб `.rveprefab`.
