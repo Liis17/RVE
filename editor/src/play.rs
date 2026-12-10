@@ -151,12 +151,17 @@ impl PlayPrefabs {
         let paths = world
             .asset_paths()
             .iter()
+            .chain(
+                self.templates
+                    .values()
+                    .flat_map(|template| template.assets().iter().map(|asset| &asset.path)),
+            )
             .filter(|path| {
                 Path::new(path.as_str())
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("rvesound"))
             })
-            .collect::<Vec<_>>();
+            .collect::<BTreeSet<_>>();
         if paths.is_empty() {
             return Ok(SoundEventCatalog::default());
         }
@@ -1913,7 +1918,7 @@ fn physics_error_event(message: String) -> ScriptEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_project::{InputAction, PhysicsSettings, PrefabCatalogEntry};
+    use engine_project::{InputAction, PhysicsSettings, PrefabCatalogEntry, PrefabCatalogFile};
     use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
     use engine_script::PrefabStatus;
     use std::path::PathBuf;
@@ -1978,6 +1983,50 @@ return Rotate
 
     fn document(source: &str) -> SceneDocument {
         SceneDocument::parse("scene", source).unwrap()
+    }
+
+    #[test]
+    fn sound_event_catalog_includes_assets_from_fast_prefabs() {
+        const SCENE: &str = "[[assets]]\npath = \"/prefabs/speaker.rveprefab\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n";
+        const PREFAB: &str = "[[assets]]\npath = \"/audio/step.rvesound\"\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/step.rvesound\"\n";
+        const EVENT: &str = "root = { clip = { path = \"/audio/step.wav\" } }";
+
+        static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "rve-play-sound-event-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("audio")).unwrap();
+        std::fs::write(root.join("audio/step.rvesound"), EVENT).unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: root.clone(),
+            source_mode: SourceMode::Loose,
+            worker_count: 1,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let document = document(SCENE);
+        let world = World::from_document(&document).unwrap();
+        let (prefabs, warnings) = PlayPrefabs::load(
+            &document,
+            &mut |path| match path {
+                "/prefabs/speaker.rveprefab" => Ok(PREFAB.to_owned()),
+                _ => Err(format!("нет ресурса {path}")),
+            },
+            &[],
+            &PrefabCatalogFile::default(),
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let catalog = prefabs
+            .with_resources(resources.handle())
+            .load_sound_events(&world)
+            .unwrap();
+        assert!(catalog.get("audio/step.rvesound").is_some());
+
+        resources.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn start(script: &str) -> Result<PlaySession, String> {
