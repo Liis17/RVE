@@ -11,8 +11,6 @@ const TERRAIN_CHUNK_EXTENT: u32 = 257;
 const TERRAIN_CHUNK_TABLE_ENTRY_SIZE: usize = size_of::<terrain::TerrainChunkGpu>();
 const TERRAIN_PATCH_ENTRY_SIZE: usize = 32;
 const TERRAIN_LAYER_PARAMS_HEADER_SIZE: usize = 16;
-type TerrainPatchGroups = [Vec<terrain::TerrainPatch>; 5];
-type TerrainPatchRanges = [(u32, u32); 5];
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
@@ -128,6 +126,11 @@ pub(crate) struct TerrainSystem {
     pub(crate) patch_vertices: Option<HostBuffer>,
     pub(crate) patch_indices: Option<HostBuffer>,
     pub(crate) index_ranges: [TerrainIndexRange; 5],
+    patch_records: Vec<Vec<TerrainPatchGpu>>,
+    used_resources: Vec<bool>,
+    selected_patches: Vec<terrain::TerrainPatch>,
+    visible_chunks: Vec<[i32; 2]>,
+    visible_patches: Vec<terrain::TerrainPatch>,
 }
 
 impl TerrainSystem {
@@ -171,6 +174,11 @@ impl Default for TerrainSystem {
                 first_index: 0,
                 index_count: 0,
             }; 5],
+            patch_records: Vec::new(),
+            used_resources: Vec::new(),
+            selected_patches: Vec::new(),
+            visible_chunks: Vec::new(),
+            visible_patches: Vec::new(),
         }
     }
 }
@@ -186,6 +194,7 @@ pub(crate) struct TerrainLayerInfo {
 
 pub(crate) struct TerrainChunk {
     heights_q: Vec<i32>,
+    height_ranges: terrain::TerrainHeightPyramid,
     palette: [u8; TERRAIN_PALETTE_SLOTS],
     base: i32,
     table: terrain::TerrainChunkGpu,
@@ -193,28 +202,27 @@ pub(crate) struct TerrainChunk {
 
 pub(crate) struct TerrainResource {
     // Descriptor sets must be freed before the images, samplers or buffers they reference.
-    pub(crate) descriptor_pool: OwnedDescriptorPool,
+    _descriptor_pool: OwnedDescriptorPool,
     pub(crate) descriptor_sets: Vec<vk::DescriptorSet>,
     pub(crate) chunk_heights: DeviceImage,
     pub(crate) chunk_normals: DeviceImage,
     pub(crate) chunk_weights_0: DeviceImage,
     pub(crate) chunk_weights_1: DeviceImage,
-    pub(crate) layer_albedo: DeviceImage,
-    pub(crate) layer_normals: DeviceImage,
-    pub(crate) layer_heights: DeviceImage,
-    pub(crate) material_sampler: OwnedTerrainSampler,
-    pub(crate) chunk_sampler: OwnedTerrainSampler,
-    pub(crate) layer_params: HostBuffer,
+    _layer_albedo: DeviceImage,
+    _layer_normals: DeviceImage,
+    _layer_heights: DeviceImage,
+    _material_sampler: OwnedTerrainSampler,
+    _chunk_sampler: OwnedTerrainSampler,
+    _layer_params: HostBuffer,
     pub(crate) chunk_tables: Vec<HostBuffer>,
     pub(crate) patch_tables: Vec<GrowingBuffer>,
-    pub(crate) chunk_capacity: u32,
+    chunk_table_bytes: Vec<u8>,
     pub(crate) cell_size: f32,
     pub(crate) height_step: f32,
     pub(crate) lod_base_distance: f32,
-    pub(crate) height_blend_depth: f32,
-    pub(crate) triplanar_threshold: f32,
     pub(crate) layers: Vec<TerrainLayerInfo>,
     pub(crate) chunks: BTreeMap<[i32; 2], TerrainChunk>,
+    chunk_coordinates: Vec<[i32; 2]>,
     pub(crate) slots: terrain::TerrainSlotPool,
     pub(crate) max_upload_serial: u64,
     pub(crate) last_read_frame_serial: u64,
@@ -329,90 +337,131 @@ fn patch_range_index(patch: terrain::TerrainPatch) -> usize {
     }
 }
 
-fn append_terrain_patch_records(
+fn terrain_patch_record(
     resource: &TerrainResource,
-    patches: &[terrain::TerrainPatch],
-    records: &mut Vec<TerrainPatchGpu>,
-) -> Result<(TerrainPatchRanges, TerrainPatchGroups), RenderError> {
-    let mut grouped: TerrainPatchGroups = std::array::from_fn(|_| Vec::new());
-    for patch in patches.iter().copied() {
-        grouped[patch_range_index(patch)].push(patch);
-    }
+    patch: terrain::TerrainPatch,
+) -> Result<TerrainPatchGpu, RenderError> {
+    let chunk_slot = resource
+        .slots
+        .active_slot(patch.coord)
+        .ok_or(RenderError::InvalidState("terrain chunk slot отсутствует"))?;
+    let (level, offset_x, offset_z) = match patch.kind {
+        terrain::TerrainPatchKind::Full => (i32::from(patch.level), 0, 0),
+        terrain::TerrainPatchKind::Quarter(quadrant) => (
+            i32::from(patch.level) | 256,
+            i32::from(quadrant & 1) * 8,
+            i32::from(quadrant >> 1) * 8,
+        ),
+    };
+    Ok(TerrainPatchGpu {
+        range: [patch.x0, patch.z0, patch.side as i32, level],
+        draw: [
+            chunk_slot,
+            patch.edge_modes,
+            offset_x as u32,
+            offset_z as u32,
+        ],
+    })
+}
+
+fn visible_patch_group_ranges(
+    visible_patches: &[terrain::TerrainPatch],
+    first_instance: usize,
+) -> Option<[(u32, u32); 5]> {
     let mut ranges = [(0, 0); 5];
-    for (index, group) in grouped.iter().enumerate() {
-        let first = u32::try_from(records.len()).map_err(|_| {
-            RenderError::InvalidConfig("terrain patch table exceeds u32 instance indexing")
-        })?;
-        for patch in group {
-            let chunk_slot = resource
-                .slots
-                .active_slot(patch.coord)
-                .ok_or(RenderError::InvalidState("terrain chunk slot отсутствует"))?;
-            let (level, offset_x, offset_z) = match patch.kind {
-                terrain::TerrainPatchKind::Full => (i32::from(patch.level), 0, 0),
-                terrain::TerrainPatchKind::Quarter(quadrant) => (
-                    i32::from(patch.level) | 256,
-                    i32::from(quadrant & 1) * 8,
-                    i32::from(quadrant >> 1) * 8,
-                ),
-            };
-            records.push(TerrainPatchGpu {
-                range: [patch.x0, patch.z0, patch.side as i32, level],
-                draw: [
-                    chunk_slot,
-                    patch.edge_modes,
-                    offset_x as u32,
-                    offset_z as u32,
-                ],
-            });
-        }
-        ranges[index] = (
-            first,
-            u32::try_from(group.len())
-                .map_err(|_| RenderError::InvalidConfig("terrain patch draw count exceeds u32"))?,
-        );
+    let mut next_instance = u32::try_from(first_instance).ok()?;
+    for (group, range) in ranges.iter_mut().enumerate() {
+        let count = u32::try_from(
+            visible_patches
+                .iter()
+                .filter(|patch| patch_range_index(**patch) == group)
+                .count(),
+        )
+        .ok()?;
+        *range = (next_instance, count);
+        next_instance = next_instance.checked_add(count)?;
     }
-    Ok((ranges, grouped))
+    Some(ranges)
 }
 
 fn append_visible_terrain_batches(
     draws: &mut Vec<TerrainDrawBatch>,
     descriptor_set: vk::DescriptorSet,
     index_ranges: &[TerrainIndexRange; 5],
-    table_ranges: &[(u32, u32); 5],
-    grouped_patches: &[Vec<terrain::TerrainPatch>; 5],
+    resource: &TerrainResource,
     visible_patches: &[terrain::TerrainPatch],
+    records: &mut Vec<TerrainPatchGpu>,
     push_constants: TerrainPushConstants,
-) {
-    let visible = visible_patches
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
-    for group_index in 0..grouped_patches.len() {
-        let group = &grouped_patches[group_index];
-        let mut run_start = None;
-        for index in 0..=group.len() {
-            let is_visible = group
-                .get(index)
-                .is_some_and(|patch| visible.contains(patch));
-            match (run_start, is_visible) {
-                (None, true) => run_start = Some(index),
-                (Some(start), false) => {
-                    let count = index - start;
-                    draws.push(TerrainDrawBatch {
-                        descriptor_set,
-                        first_index: index_ranges[group_index].first_index,
-                        index_count: index_ranges[group_index].index_count,
-                        first_instance: table_ranges[group_index].0 + start as u32,
-                        instance_count: count as u32,
-                        push_constants,
-                    });
-                    run_start = None;
-                }
-                _ => {}
+) -> Result<(), RenderError> {
+    let ranges = visible_patch_group_ranges(visible_patches, records.len()).ok_or(
+        RenderError::InvalidConfig("terrain patch table exceeds u32 instance indexing"),
+    )?;
+    for group_index in 0..ranges.len() {
+        let (first_instance, instance_count) = ranges[group_index];
+        for patch in visible_patches.iter().copied() {
+            if patch_range_index(patch) == group_index {
+                records.push(terrain_patch_record(resource, patch)?);
             }
         }
+        if instance_count > 0 {
+            draws.push(TerrainDrawBatch {
+                descriptor_set,
+                first_index: index_ranges[group_index].first_index,
+                index_count: index_ranges[group_index].index_count,
+                first_instance,
+                instance_count,
+                push_constants,
+            });
+        }
     }
+    Ok(())
+}
+
+/// Parameters of one pass (view, shadow cascade or local light) that are constant across patches.
+#[derive(Clone, Copy)]
+struct TerrainCullPass {
+    view: terrain::TerrainView,
+    frustum: Frustum,
+    descriptor_set: vk::DescriptorSet,
+    push_constants: TerrainPushConstants,
+}
+
+/// Scratch buffers reused by every pass of one terrain in one frame.
+struct TerrainCullScratch<'a> {
+    visible_chunks: &'a mut Vec<[i32; 2]>,
+    visible_patches: &'a mut Vec<terrain::TerrainPatch>,
+    records: &'a mut Vec<TerrainPatchGpu>,
+}
+
+fn append_culled_terrain_batches(
+    draws: &mut Vec<TerrainDrawBatch>,
+    pass: TerrainCullPass,
+    index_ranges: &[TerrainIndexRange; 5],
+    resource: &TerrainResource,
+    selected_patches: &[terrain::TerrainPatch],
+    scratch: TerrainCullScratch<'_>,
+) -> Result<(), RenderError> {
+    terrain::cull_terrain_patches(
+        &resource.chunk_coordinates,
+        selected_patches,
+        pass.frustum,
+        scratch.visible_chunks,
+        scratch.visible_patches,
+        |coord, patch| {
+            resource.chunks.get(&coord).and_then(|chunk| {
+                terrain::terrain_patch_bounds(&chunk.height_ranges, coord, patch, pass.view)
+            })
+        },
+    );
+    append_visible_terrain_batches(
+        draws,
+        pass.descriptor_set,
+        index_ranges,
+        resource,
+        scratch.visible_patches,
+        scratch.records,
+        pass.push_constants,
+    )
 }
 
 fn terrain_push_constants(
@@ -455,32 +504,54 @@ impl Renderer {
         sources: &[TerrainFrameSource<'_, '_>],
         frame_slot: usize,
     ) -> Result<Vec<TerrainViewDraws>, RenderError> {
-        let mut patch_records = vec![Vec::<TerrainPatchGpu>::new(); self.terrains.resources.len()];
-        let mut used_resources = vec![false; self.terrains.resources.len()];
+        let resource_count = self.terrains.resources.len();
+        self.terrains
+            .patch_records
+            .resize_with(resource_count, Vec::new);
+        for records in &mut self.terrains.patch_records {
+            records.clear();
+        }
+        self.terrains.used_resources.resize(resource_count, false);
+        self.terrains.used_resources.fill(false);
         let index_ranges = self.terrains.index_ranges;
         let mut output = Vec::with_capacity(sources.len());
         for source in sources {
             let mut view_draws = TerrainViewDraws::new(self)?;
+            view_draws
+                .directional_shadows
+                .resize_with(source.frame.shadow_cascades.len(), Vec::new);
+            view_draws
+                .local_shadows
+                .resize_with(source.local_shadow_matrices.len(), Vec::new);
             for terrain_frame in source.frame.terrains {
-                let resource = self.terrain_resource(terrain_frame.id)?;
-                used_resources[terrain_frame.id.0] = true;
-                view_draws
-                    .directional_shadows
-                    .resize_with(source.frame.shadow_cascades.len(), Vec::new);
-                view_draws
-                    .local_shadows
-                    .resize_with(source.local_shadow_matrices.len(), Vec::new);
+                let TerrainSystem {
+                    resources,
+                    patch_records,
+                    used_resources,
+                    selected_patches,
+                    visible_chunks,
+                    visible_patches,
+                    ..
+                } = &mut self.terrains;
+                let resource_index = terrain_frame.id.0;
+                let resource = resources
+                    .get(resource_index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| {
+                        RenderError::InvalidTerrain(
+                            "TerrainId does not belong to renderer".to_owned(),
+                        )
+                    })?;
+                used_resources[resource_index] = true;
                 if resource.chunks.is_empty() {
                     continue;
                 }
 
-                let height_chunks = resource
-                    .chunks
-                    .iter()
-                    .map(|(coord, chunk)| (*coord, chunk.heights_q.as_slice()))
-                    .collect::<Vec<_>>();
-                let height_above_terrain = terrain::terrain_height_under_camera_from_heights(
-                    &height_chunks,
+                let height_above_terrain = terrain::terrain_height_under_camera(
+                    resource
+                        .chunks
+                        .iter()
+                        .map(|(coord, chunk)| (*coord, chunk.heights_q.as_slice())),
                     source.frame.camera.position,
                     terrain_frame.origin,
                     resource.cell_size,
@@ -497,80 +568,91 @@ impl Renderer {
                     height_step: resource.height_step,
                     height_above_terrain,
                 };
-                let selected =
-                    terrain::prepare_terrain_patches_from_heights(&height_chunks, terrain_view);
-                if selected.is_empty() {
+                terrain::prepare_terrain_patches(
+                    &resource.chunk_coordinates,
+                    terrain_view,
+                    selected_patches,
+                );
+                if selected_patches.is_empty() {
                     continue;
                 }
-                let record_table = &mut patch_records[terrain_frame.id.0];
-                let (table_ranges, grouped) =
-                    append_terrain_patch_records(resource, &selected, record_table)?;
                 let descriptor_set = resource.descriptor_set(frame_slot);
                 let view_projection =
                     multiply_4x4(source.frame.camera.projection, source.frame.camera.view);
-                let visible = terrain::cull_terrain_patches_from_heights(
-                    &height_chunks,
-                    &selected,
-                    terrain_view,
-                    Frustum::from_view_projection_with_padding(
-                        view_projection,
-                        source.culling_padding,
-                    ),
-                );
-                append_visible_terrain_batches(
+                append_culled_terrain_batches(
                     &mut view_draws.scene,
-                    descriptor_set,
+                    TerrainCullPass {
+                        view: terrain_view,
+                        frustum: Frustum::from_view_projection_with_padding(
+                            view_projection,
+                            source.culling_padding,
+                        ),
+                        descriptor_set,
+                        push_constants: terrain_push_constants(
+                            terrain_frame.origin,
+                            resource,
+                            height_above_terrain,
+                            0,
+                        ),
+                    },
                     &index_ranges,
-                    &table_ranges,
-                    &grouped,
-                    &visible,
-                    terrain_push_constants(terrain_frame.origin, resource, height_above_terrain, 0),
-                );
+                    resource,
+                    selected_patches,
+                    TerrainCullScratch {
+                        visible_chunks: &mut *visible_chunks,
+                        visible_patches: &mut *visible_patches,
+                        records: &mut patch_records[resource_index],
+                    },
+                )?;
 
                 if terrain_frame.casts_shadow {
                     for (cascade, matrix) in source.frame.shadow_cascades.iter().enumerate() {
-                        let visible = terrain::cull_terrain_patches_from_heights(
-                            &height_chunks,
-                            &selected,
-                            terrain_view,
-                            Frustum::from_view_projection(*matrix),
-                        );
-                        append_visible_terrain_batches(
+                        append_culled_terrain_batches(
                             &mut view_draws.directional_shadows[cascade],
-                            descriptor_set,
+                            TerrainCullPass {
+                                view: terrain_view,
+                                frustum: Frustum::from_view_projection(*matrix),
+                                descriptor_set,
+                                push_constants: terrain_push_constants(
+                                    terrain_frame.origin,
+                                    resource,
+                                    height_above_terrain,
+                                    cascade,
+                                ),
+                            },
                             &index_ranges,
-                            &table_ranges,
-                            &grouped,
-                            &visible,
-                            terrain_push_constants(
-                                terrain_frame.origin,
-                                resource,
-                                height_above_terrain,
-                                cascade,
-                            ),
-                        );
+                            resource,
+                            selected_patches,
+                            TerrainCullScratch {
+                                visible_chunks: &mut *visible_chunks,
+                                visible_patches: &mut *visible_patches,
+                                records: &mut patch_records[resource_index],
+                            },
+                        )?;
                     }
                     for (layer, matrix) in source.local_shadow_matrices.iter().enumerate() {
-                        let visible = terrain::cull_terrain_patches_from_heights(
-                            &height_chunks,
-                            &selected,
-                            terrain_view,
-                            Frustum::from_view_projection(*matrix),
-                        );
-                        append_visible_terrain_batches(
+                        append_culled_terrain_batches(
                             &mut view_draws.local_shadows[layer],
-                            descriptor_set,
+                            TerrainCullPass {
+                                view: terrain_view,
+                                frustum: Frustum::from_view_projection(*matrix),
+                                descriptor_set,
+                                push_constants: terrain_push_constants(
+                                    terrain_frame.origin,
+                                    resource,
+                                    height_above_terrain,
+                                    layer,
+                                ),
+                            },
                             &index_ranges,
-                            &table_ranges,
-                            &grouped,
-                            &visible,
-                            terrain_push_constants(
-                                terrain_frame.origin,
-                                resource,
-                                height_above_terrain,
-                                layer,
-                            ),
-                        );
+                            resource,
+                            selected_patches,
+                            TerrainCullScratch {
+                                visible_chunks: &mut *visible_chunks,
+                                visible_patches: &mut *visible_patches,
+                                records: &mut patch_records[resource_index],
+                            },
+                        )?;
                     }
                 }
             }
@@ -586,20 +668,30 @@ impl Renderer {
                 .limits
                 .max_storage_buffer_range as usize
         };
-        for (resource_index, used) in used_resources.into_iter().enumerate() {
-            if !used {
+        let TerrainSystem {
+            resources,
+            patch_records,
+            used_resources,
+            ..
+        } = &mut self.terrains;
+        for resource_index in 0..used_resources.len() {
+            if !used_resources[resource_index] {
                 continue;
             }
-            let resource = self.terrain_resource_mut(TerrainId(resource_index))?;
-            let mut chunk_table =
-                vec![0; resource.chunk_capacity as usize * TERRAIN_CHUNK_TABLE_ENTRY_SIZE];
+            let resource = resources
+                .get_mut(resource_index)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| {
+                    RenderError::InvalidTerrain("TerrainId does not belong to renderer".to_owned())
+                })?;
+            resource.chunk_table_bytes.fill(0);
             for (coord, chunk) in &resource.chunks {
                 let record = resource.record_table(*coord, chunk)?;
                 let offset = record.layer as usize * TERRAIN_CHUNK_TABLE_ENTRY_SIZE;
-                chunk_table[offset..offset + TERRAIN_CHUNK_TABLE_ENTRY_SIZE]
+                resource.chunk_table_bytes[offset..offset + TERRAIN_CHUNK_TABLE_ENTRY_SIZE]
                     .copy_from_slice(bytemuck_bytes(std::slice::from_ref(&record)));
             }
-            resource.chunk_tables[frame_slot].write(&chunk_table)?;
+            resource.chunk_tables[frame_slot].write(&resource.chunk_table_bytes)?;
 
             let records = &patch_records[resource_index];
             if records.is_empty() {
@@ -864,7 +956,7 @@ impl Renderer {
                     tiling: layer.tiling,
                     roughness: layer.roughness,
                     variation: terrain_variation_code(layer.variation),
-                    padding: u32::from(layer.height),
+                    has_height: u32::from(layer.height),
                     mean_albedo: layer.mean_albedo,
                 },
             );
@@ -962,28 +1054,30 @@ impl Renderer {
             )?;
         }
         let resource = TerrainResource {
-            descriptor_pool,
+            _descriptor_pool: descriptor_pool,
             descriptor_sets,
             chunk_heights,
             chunk_normals,
             chunk_weights_0,
             chunk_weights_1,
-            layer_albedo,
-            layer_normals,
-            layer_heights,
-            material_sampler,
-            chunk_sampler,
-            layer_params,
+            _layer_albedo: layer_albedo,
+            _layer_normals: layer_normals,
+            _layer_heights: layer_heights,
+            _material_sampler: material_sampler,
+            _chunk_sampler: chunk_sampler,
+            _layer_params: layer_params,
             chunk_tables,
             patch_tables,
-            chunk_capacity: desc.chunk_capacity,
+            chunk_table_bytes: vec![
+                0;
+                desc.chunk_capacity as usize * TERRAIN_CHUNK_TABLE_ENTRY_SIZE
+            ],
             cell_size: desc.cell_size,
             height_step: desc.height_step as f32,
             lod_base_distance: desc.lod_base_distance,
-            height_blend_depth: desc.height_blend_depth,
-            triplanar_threshold: desc.triplanar_threshold,
             layers: layer_infos,
             chunks: BTreeMap::new(),
+            chunk_coordinates: Vec::new(),
             slots: terrain::TerrainSlotPool::new(desc.chunk_capacity),
             max_upload_serial: 0,
             last_read_frame_serial: 0,
@@ -1063,29 +1157,27 @@ impl Renderer {
             }
         }
         let layout = terrain::terrain_staging_layout();
-        let packed_bytes = layout
-            .chunk_stride
-            .checked_mul(chunks.len())
-            .ok_or_else(|| {
-                RenderError::InvalidTerrain("terrain group staging size overflows".to_owned())
-            })?;
         if chunks.is_empty() {
             return self.publish_terrain_removals(id, removals);
         }
-        let capacity =
-            upload_batch_capacity(packed_bytes, self.upload_alignment).ok_or_else(|| {
-                RenderError::InvalidTerrain("terrain group staging size overflows".to_owned())
-            })?;
-        let must_flush = self.pending_upload.as_ref().is_some_and(|batch| {
-            upload_flush_required(
-                batch.oversized,
-                batch.cursor,
-                batch.capacity,
-                packed_bytes,
-                self.upload_alignment,
-            )
-        });
-        if must_flush {
+        let (cursor, capacity, oversized) = self
+            .pending_upload
+            .as_ref()
+            .map_or((0, DEFAULT_UPLOAD_BATCH_CAPACITY, false), |batch| {
+                (batch.cursor, batch.capacity, batch.oversized)
+            });
+        let reservation = terrain::terrain_staging_reservation(
+            cursor,
+            capacity,
+            oversized,
+            chunks.len(),
+            self.upload_alignment,
+        )
+        .ok_or_else(|| {
+            RenderError::InvalidTerrain("terrain group staging size overflows".to_owned())
+        })?;
+        let packed_bytes = reservation.bytes;
+        if reservation.flush_before {
             self.flush_uploads()?;
         }
         if self.pending_upload.is_none() {
@@ -1099,8 +1191,8 @@ impl Renderer {
                 self.device()?,
                 self.physical_device,
                 self.upload_queues(),
-                capacity,
-                capacity > DEFAULT_UPLOAD_BATCH_CAPACITY,
+                reservation.capacity,
+                reservation.oversized,
                 serial,
             )?);
             self.next_upload_serial = next;
@@ -1134,6 +1226,10 @@ impl Renderer {
             let base = terrain::chunk_base(chunk.heights_q).ok_or_else(|| {
                 RenderError::InvalidTerrain("terrain chunk has no heights".to_owned())
             })?;
+            let height_ranges =
+                terrain::terrain_height_pyramid(chunk.heights_q).ok_or_else(|| {
+                    RenderError::InvalidTerrain("terrain chunk has no height ranges".to_owned())
+                })?;
             let normals =
                 terrain::terrain_normals(chunk.heights_q, cell_size, f64::from(height_step))?;
             pack_terrain_chunk(
@@ -1147,6 +1243,7 @@ impl Renderer {
                 *coord,
                 TerrainChunk {
                     heights_q: chunk.heights_q.to_vec(),
+                    height_ranges,
                     palette: chunk.palette,
                     base,
                     table: terrain::TerrainChunkGpu::default(),
@@ -1194,8 +1291,14 @@ impl Renderer {
         resource.max_upload_serial = resource.max_upload_serial.max(serial);
         for coord in removals {
             resource.chunks.remove(coord);
+            if let Ok(index) = resource.chunk_coordinates.binary_search(coord) {
+                resource.chunk_coordinates.remove(index);
+            }
         }
         for (coord, chunk) in records {
+            if let Err(index) = resource.chunk_coordinates.binary_search(&coord) {
+                resource.chunk_coordinates.insert(index, coord);
+            }
             resource.chunks.insert(coord, chunk);
         }
         Ok(())
@@ -1212,6 +1315,9 @@ impl Renderer {
             .remove_group(removals, terrain.last_read_frame_serial)?;
         for coord in removals {
             terrain.chunks.remove(coord);
+            if let Ok(index) = terrain.chunk_coordinates.binary_search(coord) {
+                terrain.chunk_coordinates.remove(index);
+            }
         }
         Ok(())
     }
@@ -1507,7 +1613,7 @@ fn terrain_image_binding(binding: u32) -> vk::DescriptorSetLayoutBinding<'static
         .descriptor_count(1)
         .stage_flags(
             vk::ShaderStageFlags::FRAGMENT
-                | if binding < 4 {
+                | if binding == 0 {
                     vk::ShaderStageFlags::VERTEX
                 } else {
                     vk::ShaderStageFlags::empty()
@@ -1875,5 +1981,106 @@ mod tests {
                 .all(|range| range.index_count == 8 * 8 * 6)
         );
         assert_eq!(indices[0..6], [0, 17, 18, 0, 18, 1]);
+    }
+
+    #[test]
+    fn visible_terrain_instances_are_contiguous_in_at_most_five_groups() {
+        let visible = [
+            terrain::TerrainPatch {
+                coord: [0, 0],
+                level: 2,
+                kind: terrain::TerrainPatchKind::Quarter(3),
+                x0: 192,
+                z0: 192,
+                side: 32,
+                edge_modes: 0,
+            },
+            terrain::TerrainPatch {
+                coord: [1, 0],
+                level: 4,
+                kind: terrain::TerrainPatchKind::Full,
+                x0: 256,
+                z0: 0,
+                side: 256,
+                edge_modes: 0,
+            },
+            terrain::TerrainPatch {
+                coord: [0, 0],
+                level: 1,
+                kind: terrain::TerrainPatchKind::Quarter(0),
+                x0: 0,
+                z0: 0,
+                side: 16,
+                edge_modes: 0,
+            },
+            terrain::TerrainPatch {
+                coord: [0, 0],
+                level: 2,
+                kind: terrain::TerrainPatchKind::Quarter(3),
+                x0: 224,
+                z0: 224,
+                side: 32,
+                edge_modes: 0,
+            },
+        ];
+        let ranges = visible_patch_group_ranges(&visible, 7).unwrap();
+        assert_eq!(ranges, [(7, 1), (8, 1), (9, 0), (9, 0), (9, 2)]);
+        assert!(ranges.iter().filter(|(_, count)| *count > 0).count() <= 5);
+        assert!(
+            ranges
+                .windows(2)
+                .all(|pair| pair[0].0 + pair[0].1 == pair[1].0)
+        );
+
+        let mut packed = Vec::new();
+        for (group, (_, count)) in ranges.iter().copied().enumerate() {
+            for patch in visible.iter().copied() {
+                if patch_range_index(patch) == group {
+                    packed.push(patch);
+                }
+            }
+            assert_eq!(packed.len(), ranges[group].0 as usize + count as usize - 7);
+        }
+        assert_eq!(packed.len(), visible.len());
+        for (group, (first, count)) in ranges.iter().copied().enumerate() {
+            assert!(
+                packed[(first - 7) as usize..(first + count - 7) as usize]
+                    .iter()
+                    .all(|patch| patch_range_index(*patch) == group)
+            );
+        }
+    }
+
+    #[test]
+    fn terrain_shader_uses_exact_morph_endpoints_and_fragment_normals() {
+        let vertex = include_str!("../shaders/terrain.vert");
+        let fragment = include_str!("../shaders/mesh.frag");
+        assert!(!vertex.contains("terrain_chunk_normals"));
+        assert!(vertex.contains("if (target_grid == grid)"));
+        assert!(vertex.contains("world_position = current_world;"));
+        assert!(vertex.contains("else if (morph >= 1.0)"));
+        assert!(vertex.contains("world_position = target_world;"));
+        assert!(fragment.contains(
+            "normal_position = in_terrain_local_position.xz / terrain_push.origin_cell_size.w"
+        ));
+        assert!(fragment.contains("vec2 encoded_normal = texture("));
+        assert!(fragment.contains("sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler)"));
+        assert!(
+            fragment
+                .contains("origin_fraction.x * projection_sign + projected.x / layer_data.tiling")
+        );
+        assert!(fragment.contains("origin_cell[axes.x] * int(projection_sign)"));
+        let normal_stages = terrain_image_binding(1).stage_flags;
+        assert!(normal_stages.contains(vk::ShaderStageFlags::FRAGMENT));
+        assert!(!normal_stages.contains(vk::ShaderStageFlags::VERTEX));
+
+        let off_branch = fragment
+            .split_once("if (layer_data.variation == 0u) {")
+            .expect("plain variation branch exists")
+            .1;
+        let plain_return = off_branch.find("return result;").unwrap();
+        let voronoi_search = off_branch.find("vec2 base = floor(coordinate);").unwrap();
+        assert!(plain_return < voronoi_search);
+        assert!(off_branch[..plain_return].contains("terrain_layer_albedo"));
     }
 }

@@ -17,6 +17,8 @@ pub(crate) fn color_lut_view(
 pub(crate) enum ImageShape {
     /// 2D-изображение или 2D-массив.
     Flat,
+    /// 2D-массив, включая массив из одного слоя.
+    Array,
     /// Cube-совместимое изображение из шести слоёв.
     Cube,
     /// 3D-изображение заданной глубины.
@@ -102,7 +104,7 @@ impl DeviceImage {
             usage,
             subresource_range,
             array_layers,
-            ImageShape::Flat,
+            ImageShape::Array,
             false,
         )
     }
@@ -224,7 +226,7 @@ impl DeviceImage {
         let cube_compatible = shape == ImageShape::Cube;
         let depth = match shape {
             ImageShape::Volume(depth) => depth,
-            ImageShape::Flat | ImageShape::Cube => 1,
+            ImageShape::Flat | ImageShape::Array | ImageShape::Cube => 1,
         };
         if array_layers == 0 {
             return Err(RenderError::InvalidConfig(
@@ -291,15 +293,7 @@ impl DeviceImage {
         unsafe { device.bind_image_memory(target.image, target.memory, 0) }?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(target.image)
-            .view_type(if cube_compatible {
-                vk::ImageViewType::CUBE
-            } else if depth > 1 {
-                vk::ImageViewType::TYPE_3D
-            } else if array_layers == 1 {
-                vk::ImageViewType::TYPE_2D
-            } else {
-                vk::ImageViewType::TYPE_2D_ARRAY
-            })
+            .view_type(image_view_type(shape, array_layers))
             .format(format)
             .components(vk::ComponentMapping::default())
             .subresource_range(subresource_range);
@@ -336,6 +330,16 @@ impl DeviceImage {
             }
         }
         Ok(target)
+    }
+}
+
+fn image_view_type(shape: ImageShape, array_layers: u32) -> vk::ImageViewType {
+    match shape {
+        ImageShape::Cube => vk::ImageViewType::CUBE,
+        ImageShape::Volume(_) => vk::ImageViewType::TYPE_3D,
+        ImageShape::Array => vk::ImageViewType::TYPE_2D_ARRAY,
+        ImageShape::Flat if array_layers == 1 => vk::ImageViewType::TYPE_2D,
+        ImageShape::Flat => vk::ImageViewType::TYPE_2D_ARRAY,
     }
 }
 
@@ -704,4 +708,21 @@ pub(crate) fn texture_format_reasons(
         })
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_array_view_stays_2d_array_with_one_layer() {
+        assert_eq!(
+            image_view_type(ImageShape::Array, 1),
+            vk::ImageViewType::TYPE_2D_ARRAY
+        );
+        assert_eq!(
+            image_view_type(ImageShape::Flat, 1),
+            vk::ImageViewType::TYPE_2D
+        );
+    }
 }

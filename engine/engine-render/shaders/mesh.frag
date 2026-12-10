@@ -512,18 +512,58 @@ TerrainLayerSurface terrain_layer_projection(
     if (projection_weight <= 0.0) return result;
 
     TerrainLayerGpu layer_data = terrain_layer_params.terrain_layers[layer];
-    ivec3 axes = projection == 0 ? ivec3(0, 1, 2)
-        : (projection == 1 ? ivec3(1, 2, 0) : ivec3(0, 2, 1));
+    ivec2 axes = projection == 0 ? ivec2(0, 1)
+        : (projection == 1 ? ivec2(2, 1) : ivec2(0, 2));
     vec4 tile_fraction = terrain_chunk_table.chunks[chunk_slot].tile_fraction[palette_slot];
     vec2 origin_fraction = vec2(tile_fraction[axes.x], tile_fraction[axes.y]);
     ivec3 origin_cell = terrain_chunk_table.chunks[chunk_slot].tile_cell_origin[palette_slot].xyz;
     vec2 projected = terrain_project(local_position, geometric_normal, projection);
     vec2 projected_dx = terrain_project(local_dx, geometric_normal, projection);
     vec2 projected_dy = terrain_project(local_dy, geometric_normal, projection);
-    vec2 coordinate = origin_fraction.xy + projected / layer_data.tiling;
+    float projection_sign = projection == 0
+        ? (geometric_normal.z < 0.0 ? 1.0 : -1.0)
+        : (projection == 1
+            ? (geometric_normal.x < 0.0 ? -1.0 : 1.0)
+            : (geometric_normal.y < 0.0 ? -1.0 : 1.0));
+    vec2 coordinate = vec2(
+        origin_fraction.x * projection_sign + projected.x / layer_data.tiling,
+        origin_fraction.y + projected.y / layer_data.tiling
+    );
+    ivec2 origin_hash = ivec2(
+        terrain_mod_period(origin_cell[axes.x] * int(projection_sign)),
+        terrain_mod_period(origin_cell[axes.y])
+    );
+    if (layer_data.variation == 0u) {
+        vec2 gradient_x = projected_dx / layer_data.tiling;
+        vec2 gradient_y = projected_dy / layer_data.tiling;
+        vec3 array_uv = vec3(coordinate, float(layer));
+        result.albedo = textureGrad(
+            sampler2DArray(terrain_layer_albedo, terrain_material_sampler),
+            array_uv, gradient_x, gradient_y
+        );
+        vec3 sampled_normal = textureGrad(
+            sampler2DArray(terrain_layer_normals, terrain_material_sampler),
+            array_uv, gradient_x, gradient_y
+        ).xyz * 2.0 - 1.0;
+        vec3 base_normal = terrain_unproject_normal(
+            geometric_normal, geometric_normal, projection
+        );
+        sampled_normal = terrain_whiteout_blend_normals(
+            base_normal, terrain_normalize3(sampled_normal)
+        );
+        result.normal = terrain_project_normal(
+            sampled_normal, geometric_normal, projection
+        );
+        result.height = layer_data.has_height != 0u
+            ? textureGrad(
+                sampler2DArray(terrain_layer_heights, terrain_material_sampler),
+                array_uv, gradient_x, gradient_y
+            ).r
+            : 0.5;
+        return result;
+    }
     vec2 base = floor(coordinate);
     vec2 fraction = coordinate - base;
-    ivec2 origin_hash = ivec2(origin_cell[axes.x], origin_cell[axes.y]);
     ivec2 base_cell = ivec2(base);
     vec2 points[9];
     vec2 offsets[9];
@@ -539,13 +579,12 @@ TerrainLayerSurface terrain_layer_projection(
                 terrain_mod_period(origin_hash.x + local_cell.x),
                 terrain_mod_period(origin_hash.y + local_cell.y)
             );
-            float jitter = layer_data.variation == 0u ? 0.0 : TERRAIN_JITTER;
             vec2 point = vec2(local_cell) + vec2(0.5)
                 + (vec2(terrain_cell_random(hash_cell, layer, projection, 0u),
-                        terrain_cell_random(hash_cell, layer, projection, 1u)) - vec2(0.5)) * jitter;
-            vec2 offset = layer_data.variation == 0u ? vec2(0.0)
-                : vec2(terrain_cell_random(hash_cell, layer, projection, 2u),
-                       terrain_cell_random(hash_cell, layer, projection, 3u));
+                        terrain_cell_random(hash_cell, layer, projection, 1u)) - vec2(0.5))
+                    * TERRAIN_JITTER;
+            vec2 offset = vec2(terrain_cell_random(hash_cell, layer, projection, 2u),
+                terrain_cell_random(hash_cell, layer, projection, 3u));
             rotations[candidate] = terrain_cell_rotation(hash_cell, layer, projection, layer_data.variation);
             points[candidate] = point;
             offsets[candidate] = offset;
@@ -625,7 +664,17 @@ Surface terrain_surface() {
     vec3 local_dx = dFdx(in_terrain_local_position);
     vec3 local_dy = dFdy(in_terrain_local_position);
     uint chunk_slot = in_terrain_chunk_slot;
-    vec3 geometric_normal = safe_normalize(in_normal, vec3(0.0, 1.0, 0.0));
+    vec2 normal_position = in_terrain_local_position.xz / terrain_push.origin_cell_size.w;
+    vec2 normal_uv = (normal_position + vec2(0.5)) / 257.0;
+    vec2 encoded_normal = texture(
+        sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler),
+        vec3(normal_uv, float(terrain_chunk_table.chunks[chunk_slot].layer))
+    ).rg;
+    float normal_y = sqrt(max(1.0 - dot(encoded_normal, encoded_normal), 0.0));
+    vec3 geometric_normal = safe_normalize(
+        vec3(encoded_normal.x, normal_y, encoded_normal.y),
+        vec3(0.0, 1.0, 0.0)
+    );
     vec2 weight_position = in_terrain_local_position.xz / terrain_push.origin_cell_size.w;
     vec2 weight_uv = (weight_position + vec2(0.5)) / 257.0;
     vec2 weight_dx = local_dx.xz / terrain_push.origin_cell_size.w / 257.0;

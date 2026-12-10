@@ -50,9 +50,7 @@ mod particle_gpu;
 mod particles;
 mod post;
 mod screen_shader;
-#[allow(dead_code)]
 mod terrain;
-#[allow(dead_code)]
 mod terrain_gpu;
 
 use ambient_occlusion::{AoPipelines, AoRecord, AoTarget, record_ambient_occlusion};

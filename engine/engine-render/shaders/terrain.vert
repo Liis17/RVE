@@ -94,7 +94,6 @@ struct TerrainChunkGpu {
 };
 
 layout(set = 1, binding = 0) uniform utexture2DArray terrain_chunk_heights;
-layout(set = 1, binding = 1) uniform texture2DArray terrain_chunk_normals;
 layout(set = 1, binding = 8) uniform sampler terrain_chunk_sampler;
 layout(set = 1, binding = 10, std430) readonly buffer TerrainChunkTable {
     TerrainChunkGpu chunks[];
@@ -187,7 +186,14 @@ void main() {
             morph = clamp((distance_to_camera - 0.7 * range) / (0.3 * range), 0.0, 1.0);
         }
     }
-    vec3 world_position = current_world + (target_world - current_world) * morph;
+    vec3 world_position;
+    if (target_grid == grid) {
+        world_position = current_world;
+    } else if (morph >= 1.0) {
+        world_position = target_world;
+    } else {
+        world_position = mix(current_world, target_world, morph);
+    }
     vec3 local_position = vec3(
         float(local_cell.x) * terrain_push.origin_cell_size.w,
         float(q - chunk_base) * terrain_push.height_lod_camera_shadow.x,
@@ -217,13 +223,7 @@ void main() {
     for (int cascade = 0; cascade < 4; ++cascade) {
         out_shadow_clip[cascade] = frame.shadow_view_projections[cascade] * vec4(world_position, 1.0);
     }
-    vec2 encoded_normal = texelFetch(
-        sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler),
-        ivec3(local_cell, int(terrain_chunk_table.chunks[chunk_slot].layer)),
-        0
-    ).rg;
-    float normal_y = sqrt(max(1.0 - dot(encoded_normal, encoded_normal), 0.0));
-    out_normal = normalize(vec3(encoded_normal.x, normal_y, encoded_normal.y));
+    out_normal = vec3(0.0, 1.0, 0.0);
     out_uv = vec2(local_position.x, local_position.z);
     out_color = vec3(1.0);
     out_world_position = world_position;
