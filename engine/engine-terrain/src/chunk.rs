@@ -154,31 +154,6 @@ impl TerrainChunk {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn updated_layer_weights(
-        &self,
-        updates: &[(usize, u8, u8)],
-    ) -> Result<Self, TerrainError> {
-        if updates
-            .iter()
-            .any(|(index, layer_id, _)| *index >= VERTEX_COUNT || *layer_id == u8::MAX)
-        {
-            return Err(TerrainError::InvalidRegion);
-        }
-        if updates.is_empty() {
-            return Ok(self.clone());
-        }
-
-        let mut updated_values = BTreeMap::<usize, BTreeMap<u8, u8>>::new();
-        for (index, layer_id, value) in updates {
-            updated_values.insert(
-                *index,
-                self.reweighted_layer_values(*index, *layer_id, *value)?,
-            );
-        }
-        self.updated_layer_values(&updated_values)
-    }
-
     pub(crate) fn reweighted_layer_values(
         &self,
         index: usize,
@@ -436,6 +411,7 @@ fn cell_offset(local_x: usize, local_z: usize) -> Option<usize> {
 mod tests {
     use super::{TERRAIN_PALETTE_SIZE, TerrainChunk, VERTEX_COUNT};
     use crate::{ChunkCoord, TerrainError};
+    use std::collections::BTreeMap;
 
     #[test]
     fn layer_weight_uses_largest_remainder_and_slot_order_for_ties() {
@@ -464,9 +440,9 @@ mod tests {
     fn freed_palette_slot_is_reused_in_the_same_atomic_operation() {
         let chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 4).unwrap();
         let updates = (0..VERTEX_COUNT)
-            .map(|index| (index, 9, u8::MAX))
-            .collect::<Vec<_>>();
-        let updated = chunk.updated_layer_weights(&updates).unwrap();
+            .map(|index| (index, BTreeMap::from([(9, u8::MAX)])))
+            .collect::<BTreeMap<_, _>>();
+        let updated = chunk.updated_layer_values(&updates).unwrap();
 
         assert_eq!(updated.palette()[0], 9);
         assert_eq!(updated.layer_weight(100, 100, 4), Some(0));

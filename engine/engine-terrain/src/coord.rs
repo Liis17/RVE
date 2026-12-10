@@ -15,23 +15,6 @@ impl ChunkCoord {
     pub const fn new(x: i32, z: i32) -> Self {
         Self { x, z }
     }
-
-    pub fn vertex_index(self, local_x: u16, local_z: u16) -> Option<(i64, i64)> {
-        if usize::from(local_x) > CHUNK_CELLS || usize::from(local_z) > CHUNK_CELLS {
-            return None;
-        }
-        Some((
-            i64::from(self.x) * CHUNK_CELLS as i64 + i64::from(local_x),
-            i64::from(self.z) * CHUNK_CELLS as i64 + i64::from(local_z),
-        ))
-    }
-
-    pub fn cell_index(self, local_x: u8, local_z: u8) -> (i64, i64) {
-        (
-            i64::from(self.x) * CHUNK_CELLS as i64 + i64::from(local_x),
-            i64::from(self.z) * CHUNK_CELLS as i64 + i64::from(local_z),
-        )
-    }
 }
 
 impl fmt::Display for ChunkCoord {

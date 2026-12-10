@@ -168,10 +168,12 @@ fn global_indices_use_euclidean_division_at_negative_and_i32_boundaries() {
     );
     assert_eq!(global_vertex_location(last_chunk_boundary + 1), None);
     assert_eq!(global_cell_location(last_chunk_boundary), None);
-    assert_eq!(
-        ChunkCoord::new(-1, i32::MAX).vertex_index(256, 0),
-        Some((0, i64::from(i32::MAX) * 256))
+    let last_chunk = ChunkCoord::new(-1, i32::MAX);
+    let last_vertex = (
+        i64::from(last_chunk.x) * 256 + 256,
+        i64::from(last_chunk.z) * 256,
     );
+    assert_eq!(last_vertex, (0, i64::from(i32::MAX) * 256));
 }
 
 #[test]
