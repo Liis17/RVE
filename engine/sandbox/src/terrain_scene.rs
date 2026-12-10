@@ -18,9 +18,6 @@ const GRID_SIDE: usize = (END_VERTEX - FIRST_VERTEX) as usize;
 const TEXTURE_SIZE: u32 = 64;
 const HEIGHT_BAND_VERTICES: usize = CHUNK_VERTICES + 2;
 const WEIGHT_VERTEX_COUNT: usize = CHUNK_VERTICES * CHUNK_VERTICES;
-const LAYER_PATCH_START: i64 = 16;
-const LAYER_PATCH_SIZE: i64 = 128;
-const LAYER_PATCH_FEATHER: f64 = 24.0;
 #[cfg(test)]
 const RENDERER_TERRAIN_CHUNK_CELLS: usize = 256;
 #[cfg(test)]
@@ -275,27 +272,22 @@ fn write_heights(terrain: &mut Terrain, revision: f64) -> Result<(), String> {
 }
 
 fn write_weights(terrain: &mut Terrain) -> Result<(), String> {
-    for coord in all_chunk_coordinates(terrain) {
-        let layer_id = showcase_layer_id(coord);
-        let min_x = i64::from(coord.x) * CHUNK_CELLS as i64 + LAYER_PATCH_START;
-        let min_z = i64::from(coord.z) * CHUNK_CELLS as i64 + LAYER_PATCH_START;
-        let mut values = Vec::with_capacity((LAYER_PATCH_SIZE * LAYER_PATCH_SIZE) as usize);
-        for z in min_z..min_z + LAYER_PATCH_SIZE {
-            for x in min_x..min_x + LAYER_PATCH_SIZE {
+    let regions = [
+        (1, -256, -256, 128, 128),
+        (2, -96, -96, 353, 449),
+        (3, 128, -256, 513, 128),
+        (4, -96, -96, 353, 449),
+    ];
+    for (layer_id, min_x, min_z, max_x, max_z) in regions {
+        let rect = GridRect::new(min_x, min_z, max_x, max_z);
+        let mut values = Vec::with_capacity(((max_x - min_x) * (max_z - min_z)) as usize);
+        for z in min_z..max_z {
+            for x in min_x..max_x {
                 values.push(layer_weight(x, z, layer_id));
             }
         }
         terrain
-            .write_layer_weights(
-                GridRect::new(
-                    min_x,
-                    min_z,
-                    min_x + LAYER_PATCH_SIZE,
-                    min_z + LAYER_PATCH_SIZE,
-                ),
-                layer_id,
-                &values,
-            )
+            .write_layer_weights(rect, layer_id, &values)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -304,13 +296,6 @@ fn write_weights(terrain: &mut Terrain) -> Result<(), String> {
 fn layer_weight(x: i64, z: i64, layer_id: u8) -> u8 {
     let world_x = x as f64 - 128.0;
     let world_z = z as f64 - 128.0;
-    let local_x = x.rem_euclid(CHUNK_CELLS as i64);
-    let local_z = z.rem_euclid(CHUNK_CELLS as i64);
-    let edge_distance = (local_x - LAYER_PATCH_START)
-        .min(local_z - LAYER_PATCH_START)
-        .min(LAYER_PATCH_START + LAYER_PATCH_SIZE - 1 - local_x)
-        .min(LAYER_PATCH_START + LAYER_PATCH_SIZE - 1 - local_z);
-    let feather = smoothstep(0.0, LAYER_PATCH_FEATHER, edge_distance as f64);
     let height = height_meters(x as f64, z as f64, 0.0);
     let slope_x = (height_meters(x as f64 + 1.0, z as f64, 0.0)
         - height_meters(x as f64 - 1.0, z as f64, 0.0))
@@ -319,25 +304,22 @@ fn layer_weight(x: i64, z: i64, layer_id: u8) -> u8 {
         - height_meters(x as f64, z as f64 - 1.0, 0.0))
         * 0.5;
     let slope = (slope_x * slope_x + slope_z * slope_z).sqrt();
-    let chunk_x = x.div_euclid(CHUNK_CELLS as i64) as i32;
-    let chunk_z = z.div_euclid(CHUNK_CELLS as i64) as i32;
-    let special = showcase_layer_id(ChunkCoord::new(chunk_x, chunk_z));
-    let special_weight: f64 = if special == layer_id { 0.28 } else { 0.0 };
-    let feature_weight = match layer_id {
-        1 => 0.0,
-        2 => smoothstep(0.24, 0.72, slope) * 0.72,
-        3 => {
-            let arrow_path = (world_z - (world_x * 0.22 + 16.0)).abs();
-            (1.0 - smoothstep(24.0, 54.0, arrow_path)) * 0.78
+    let coverage = match layer_id {
+        1 => {
+            let dx = (world_x + 225.0) / 176.0;
+            let dz = (world_z + 190.0) / 165.0;
+            1.0 - smoothstep(0.76, 1.08, (dx * dx + dz * dz).sqrt())
         }
-        4 => smoothstep(44.0, 74.0, height) * 0.82,
+        2 => smoothstep(0.24, 0.95, slope),
+        3 => {
+            let dx = (world_x - 225.0) / 178.0;
+            let dz = (world_z + 190.0) / 165.0;
+            1.0 - smoothstep(0.76, 1.08, (dx * dx + dz * dz).sqrt())
+        }
+        4 => smoothstep(58.0, 82.0, height),
         _ => 0.0,
     };
-    (special_weight.max(feature_weight) * feather * 205.0).round() as u8
-}
-
-fn showcase_layer_id(coord: ChunkCoord) -> u8 {
-    1 + (2 + coord.x * 3 + coord.z * 5).rem_euclid(4) as u8
+    (coverage * 225.0).round() as u8
 }
 
 pub(super) fn height_meters(global_x: f64, global_z: f64, revision: f64) -> f64 {
@@ -349,8 +331,8 @@ pub(super) fn height_meters(global_x: f64, global_z: f64, revision: f64) -> f64 
         + world_z * 0.03
         + 1.6 * (world_x / 58.0).sin() * (world_z / 63.0).cos();
     let base = 9.0 + (tilt - 9.0) * plateau_mix;
-    let seam_peak = gaussian(world_x + 128.0, world_z + 128.0, 58.0) * 64.0;
-    let rear_hill = gaussian(world_x + 128.0, world_z + 350.0, 44.0) * 48.0;
+    let seam_peak = gaussian(world_x + 128.0, world_z + 128.0, 44.0) * 110.0;
+    let rear_hill = gaussian(world_x + 128.0, world_z + 350.0, 42.0) * 72.0;
     let replacement = gaussian(world_x + 128.0, world_z + 128.0, 38.0) * revision;
     base + seam_peak + rear_hill + replacement
 }
@@ -360,6 +342,11 @@ fn gaussian(x: f64, z: f64, radius: f64) -> f64 {
 }
 
 fn smoothstep(start: f64, end: f64, value: f64) -> f64 {
+    let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn smoothstep_f32(start: f32, end: f32, value: f32) -> f32 {
     let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -455,12 +442,18 @@ fn make_layer(id: usize, variation: TerrainTileVariation) -> LayerPixels {
     let mut height = Vec::with_capacity(TEXTURE_SIZE as usize * TEXTURE_SIZE as usize);
     for y in 0..TEXTURE_SIZE as i32 {
         for x in 0..TEXTURE_SIZE as i32 {
+            let (patch_distance, patch_seed) = layer_blob(id, x, y);
+            let patch = 1.0 - smoothstep_f32(0.82, 1.12, patch_distance);
+            let core = 1.0 - smoothstep_f32(0.16, 0.76, patch_distance);
+            let grain = texture_random(id, x, y, 9) - 0.5;
+            let shade = 0.78 + patch * 0.30 + core * 0.16 + (patch_seed - 0.5) * 0.10;
             let height_value = layer_height(id, x, y);
-            let grain = ((x * 37 + y * 71 + id as i32 * 23).rem_euclid(19) - 9) as i16;
-            let arrow = id == 3 && arrow_pixel(x, y);
-            let color = if arrow { [236, 177, 48] } else { COLORS[id] };
-            for base in color {
-                albedo.push((i16::from(base) + grain).clamp(0, 255) as u8);
+            for base in COLORS[id] {
+                albedo.push(
+                    (f32::from(base) * (shade + grain * 0.10))
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                );
             }
             albedo.push(255);
             height.push(height_value);
@@ -492,28 +485,52 @@ fn make_layer(id: usize, variation: TerrainTileVariation) -> LayerPixels {
 }
 
 fn layer_height(id: usize, x: i32, y: i32) -> u8 {
-    let wave = match id {
-        0 => ((x as f32 * 0.61).sin() * (y as f32 * 0.39).cos() * 13.0) as i32,
-        1 => ((x / 8 + y / 8).rem_euclid(2) * 24) - 12,
-        2 => ((x * 7 + y * 11).rem_euclid(29) - 14) * 2,
-        3 => {
-            if arrow_pixel(
-                x.rem_euclid(TEXTURE_SIZE as i32),
-                y.rem_euclid(TEXTURE_SIZE as i32),
-            ) {
-                110
-            } else {
-                -24
-            }
-        }
-        _ => ((x as f32 * 0.27).sin() * 9.0) as i32,
-    };
-    (128 + wave).clamp(0, 255) as u8
+    let (distance, seed) = layer_blob(id, x, y);
+    let center = 1.0 - smoothstep_f32(0.24, 0.88, distance);
+    let rim = 1.0 - smoothstep_f32(0.82, 1.18, distance);
+    let amplitude = [18.0, 28.0, 42.0, 34.0, 24.0][id];
+    (128.0 + center * amplitude - rim * amplitude * 0.35 + (seed - 0.5) * 10.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
-fn arrow_pixel(x: i32, y: i32) -> bool {
-    let dx = (x - TEXTURE_SIZE as i32 / 2).abs();
-    ((20..=53).contains(&y) && dx <= 3) || ((8..25).contains(&y) && dx <= (24 - y) / 2)
+fn layer_blob(id: usize, x: i32, y: i32) -> (f32, f32) {
+    const CELL_SIZE: i32 = 16;
+    let cell_x = x.div_euclid(CELL_SIZE);
+    let cell_y = y.div_euclid(CELL_SIZE);
+    let mut nearest = f32::INFINITY;
+    let mut nearest_seed = 0.5;
+    for offset_y in -1..=1 {
+        for offset_x in -1..=1 {
+            let cx = cell_x + offset_x;
+            let cy = cell_y + offset_y;
+            let center_x = cx * CELL_SIZE + 3 + (texture_random(id, cx, cy, 0) * 10.0) as i32;
+            let center_y = cy * CELL_SIZE + 3 + (texture_random(id, cx, cy, 1) * 10.0) as i32;
+            let radius_x = 4.3 + texture_random(id, cx, cy, 2) * 2.2;
+            let radius_y = 3.7 + texture_random(id, cx, cy, 3) * 2.3;
+            let dx = (x - center_x) as f32 / radius_x;
+            let dy = (y - center_y) as f32 / radius_y;
+            let distance = (dx * dx + dy * dy).sqrt();
+            if distance < nearest {
+                nearest = distance;
+                nearest_seed = texture_random(id, cx, cy, 4);
+            }
+        }
+    }
+    (nearest, nearest_seed)
+}
+
+fn texture_random(id: usize, x: i32, y: i32, lane: u32) -> f32 {
+    let mut value = (x.rem_euclid(4) as u32).wrapping_mul(0x9e37_79b9)
+        ^ (y.rem_euclid(4) as u32).wrapping_mul(0x85eb_ca6b)
+        ^ (id as u32).wrapping_mul(0xc2b2_ae35)
+        ^ lane.wrapping_mul(0x27d4_eb2d);
+    value ^= value >> 16;
+    value = value.wrapping_mul(0x7feb_352d);
+    value ^= value >> 15;
+    value = value.wrapping_mul(0x846c_a68b);
+    value ^= value >> 16;
+    (value >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
 pub fn occlusion_cubes() -> Vec<glam::Mat4> {
@@ -539,8 +556,8 @@ pub fn occlusion_cubes() -> Vec<glam::Mat4> {
 mod tests {
     use super::{
         GRID_SIDE, HEIGHT_BAND_VERTICES, RENDERER_TERRAIN_BORDER, RENDERER_TERRAIN_CHUNK_CELLS,
-        RENDERER_TERRAIN_PALETTE_SLOTS, TerrainShowcase, TerrainTiling, all_chunk_coordinates,
-        convert_chunk, height_meters, make_layers, replacement_group,
+        RENDERER_TERRAIN_PALETTE_SLOTS, TEXTURE_SIZE, TerrainShowcase, TerrainTiling,
+        all_chunk_coordinates, convert_chunk, height_meters, make_layers, replacement_group,
     };
     use engine_render::{TerrainChunkData, TerrainTileVariation};
     use engine_terrain::{
@@ -552,6 +569,23 @@ mod tests {
         let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Grass", "terrain/grass.png")]);
         desc.chunks = coords.to_vec();
         desc
+    }
+
+    fn layer_weight_at(terrain: &Terrain, x: i64, z: i64, layer_id: u8) -> u8 {
+        let coord = ChunkCoord::new(
+            x.div_euclid(CHUNK_CELLS as i64) as i32,
+            z.div_euclid(CHUNK_CELLS as i64) as i32,
+        );
+        terrain
+            .chunk(coord)
+            .and_then(|chunk| {
+                chunk.layer_weight(
+                    x.rem_euclid(CHUNK_CELLS as i64) as usize,
+                    z.rem_euclid(CHUNK_CELLS as i64) as usize,
+                    layer_id,
+                )
+            })
+            .unwrap_or(0)
     }
 
     #[test]
@@ -646,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn procedural_heights_peak_at_a_seam_and_change_neighboring_chunk_bases() {
+    fn procedural_terrain_paints_five_large_regions_and_steep_slopes() {
         let at_seam = height_meters(0.0, 0.0, 0.0);
         assert!(at_seam > height_meters(64.0, 64.0, 0.0));
         let showcase = TerrainShowcase::new(TerrainTiling::Voronoi).unwrap();
@@ -676,8 +710,16 @@ mod tests {
                 .iter()
                 .all(|layer| layer.variation == TerrainTileVariation::Off)
         );
-        assert_eq!(super::layer_weight(16, 80, 3), 0);
-        assert!(super::layer_weight(80, 80, 3) > 0);
+        let terrain = &showcase.terrain;
+        assert!(layer_weight_at(terrain, 480, 400, 0) > 200);
+        assert!(layer_weight_at(terrain, -97, -62, 1) > 200);
+        let rock_weight = layer_weight_at(terrain, 70, 0, 2);
+        assert!(rock_weight > 200, "rock weight at (70, 0) = {rock_weight}");
+        assert!(layer_weight_at(terrain, 353, -62, 3) > 200);
+        assert!(layer_weight_at(terrain, 0, 0, 4) > 200);
+        let soil_edge = layer_weight_at(terrain, 60, -62, 1);
+        assert!((20..180).contains(&soil_edge));
+        assert_eq!(layer_weight_at(terrain, 110, -62, 1), 0);
 
         let left = showcase.terrain.chunk(ChunkCoord::new(-1, 0)).unwrap();
         let right = showcase.terrain.chunk(ChunkCoord::new(0, 0)).unwrap();
@@ -691,5 +733,36 @@ mod tests {
             let position = cube.w_axis.truncate();
             position.z > -128.0 && (position.x + 128.0).abs() < 48.0
         }));
+    }
+
+    #[test]
+    fn procedural_textures_have_medium_scale_patches() {
+        for layer in make_layers(TerrainTiling::Plain) {
+            let mut block_means = Vec::new();
+            for block_y in (0..TEXTURE_SIZE as usize).step_by(8) {
+                for block_x in (0..TEXTURE_SIZE as usize).step_by(8) {
+                    let mut luminance = 0.0;
+                    for y in block_y..block_y + 8 {
+                        for x in block_x..block_x + 8 {
+                            let offset = (y * TEXTURE_SIZE as usize + x) * 4;
+                            luminance += (f32::from(layer.albedo[offset])
+                                + f32::from(layer.albedo[offset + 1])
+                                + f32::from(layer.albedo[offset + 2]))
+                                / 3.0;
+                        }
+                    }
+                    block_means.push(luminance / 64.0);
+                }
+            }
+            let min = block_means.iter().copied().fold(f32::INFINITY, f32::min);
+            let max = block_means
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                max - min > 12.0,
+                "patch contrast was too low: {max} - {min}"
+            );
+        }
     }
 }
