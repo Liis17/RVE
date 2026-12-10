@@ -1,7 +1,8 @@
 use engine_files::VirtualPath;
 use engine_terrain::{
-    CHUNK_VERTICES, ChunkCoord, DEFAULT_CELL_SIZE, DEFAULT_HEIGHT_STEP, TerrainChunk, TerrainDesc,
-    TerrainError, TerrainFoliageType, TerrainLayer, global_cell_location, global_vertex_location,
+    CHUNK_VERTICES, ChunkCoord, DEFAULT_CELL_SIZE, DEFAULT_HEIGHT_STEP, Terrain, TerrainChunk,
+    TerrainDesc, TerrainError, TerrainFoliageType, TerrainLayer, global_cell_location,
+    global_vertex_location,
 };
 
 fn layer(id: u8) -> TerrainLayer {
@@ -99,6 +100,29 @@ fn manifest_rejects_invalid_numbers_duplicates_unknown_fields_and_limits() {
     ];
     assert!(matches!(
         duplicate.validate(),
+        Err(TerrainError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn manifest_rejects_non_finite_height_steps_and_layer_tiling() {
+    let mut invalid_height_step = TerrainDesc::new(vec![layer(0)]);
+    invalid_height_step.height_step = f64::NAN;
+    assert!(matches!(
+        invalid_height_step.validate(),
+        Err(TerrainError::InvalidManifest(_))
+    ));
+
+    invalid_height_step.height_step = f64::INFINITY;
+    assert!(matches!(
+        invalid_height_step.validate(),
+        Err(TerrainError::InvalidManifest(_))
+    ));
+
+    let mut invalid_tiling = TerrainDesc::new(vec![layer(0)]);
+    invalid_tiling.layers[0].tiling = [f64::NEG_INFINITY, 1.0];
+    assert!(matches!(
+        invalid_tiling.validate(),
         Err(TerrainError::InvalidManifest(_))
     ));
 }
@@ -209,4 +233,33 @@ fn chunk_height_rebase_and_range_errors_are_atomic() {
         Err(TerrainError::HeightSpanExceeded)
     ));
     assert_eq!(chunk, before);
+}
+
+#[test]
+fn from_parts_rejects_unknown_layer_and_foliage_ids() {
+    let coord = ChunkCoord::new(0, 0);
+    let mut desc = TerrainDesc::new(vec![layer(0)]);
+    desc.chunks = vec![coord];
+    desc.foliage_types = vec![TerrainFoliageType::new(7, "Reeds")];
+    let unknown_layer = TerrainChunk::new(coord, 9).unwrap();
+    assert_eq!(
+        Terrain::from_parts(desc.clone(), vec![unknown_layer]).unwrap_err(),
+        TerrainError::UnknownLayerId(9)
+    );
+
+    let mut unknown_foliage = TerrainChunk::new(coord, 0).unwrap();
+    unknown_foliage
+        .set_foliage(
+            0,
+            0,
+            engine_terrain::FoliageCell {
+                type_id: 8,
+                density: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        Terrain::from_parts(desc, vec![unknown_foliage]).unwrap_err(),
+        TerrainError::UnknownFoliageTypeId(8)
+    );
 }

@@ -59,6 +59,37 @@ fn new_terrain_uses_the_smallest_layer_and_from_parts_checks_manifest_and_seams(
 }
 
 #[test]
+fn from_parts_rejects_weight_and_diagonal_corner_seam_mismatches() {
+    let west = ChunkCoord::new(-1, 0);
+    let east = ChunkCoord::new(0, 0);
+    let mut west_chunk = TerrainChunk::new(west, 0).unwrap();
+    let east_chunk = TerrainChunk::new(east, 0).unwrap();
+    west_chunk.set_layer_weight(256, 100, 1, 64).unwrap();
+    assert_eq!(
+        Terrain::from_parts(descriptor(&[west, east], 2), vec![west_chunk, east_chunk])
+            .unwrap_err(),
+        TerrainError::SeamMismatch { a: west, b: east }
+    );
+
+    let diagonal = ChunkCoord::new(-1, -1);
+    let target = ChunkCoord::new(0, 0);
+    let mut diagonal_chunk = TerrainChunk::new(diagonal, 0).unwrap();
+    let target_chunk = TerrainChunk::new(target, 0).unwrap();
+    diagonal_chunk.set_height_q(256, 256, 1).unwrap();
+    assert_eq!(
+        Terrain::from_parts(
+            descriptor(&[diagonal, target], 1),
+            vec![diagonal_chunk, target_chunk]
+        )
+        .unwrap_err(),
+        TerrainError::SeamMismatch {
+            a: diagonal,
+            b: target
+        }
+    );
+}
+
+#[test]
 fn region_writes_update_all_two_and_four_chunk_vertex_copies() {
     let coords = [
         ChunkCoord::new(-1, -1),
@@ -207,14 +238,23 @@ fn add_chunk_copies_one_neighbor_edge_and_two_neighbors_corner() {
     let west = ChunkCoord::new(-1, 0);
     let mut one_neighbor = terrain(&[west], 2);
     let edge_heights = (0..=256).map(|z| 100 + z).collect::<Vec<_>>();
+    let edge_weights = (0..=256)
+        .map(|z| if z % 2 == 0 { 64 } else { 192 })
+        .collect::<Vec<_>>();
     one_neighbor
         .write_heights_q(rect(0, 0, 1, 257), &edge_heights)
         .unwrap();
+    one_neighbor
+        .write_layer_weights(rect(0, 0, 1, 257), 1, &edge_weights)
+        .unwrap();
     one_neighbor.add_chunk(ChunkCoord::new(0, 0)).unwrap();
     let grown = one_neighbor.chunk(ChunkCoord::new(0, 0)).unwrap();
+    let source = one_neighbor.chunk(west).unwrap();
     for z in 0..=256 {
         assert_eq!(grown.height_q(0, z), Some(100 + z as i64));
         assert_eq!(one_neighbor.height_q_at(0, z as i64), Some(100 + z as i64));
+        assert_eq!(grown.layer_weight(0, z, 0), source.layer_weight(256, z, 0));
+        assert_eq!(grown.layer_weight(0, z, 1), source.layer_weight(256, z, 1));
     }
 
     let west = ChunkCoord::new(-1, 0);
@@ -386,6 +426,19 @@ fn height_sampling_uses_the_specified_two_triangles_and_returns_face_normals() {
     assert!(terrain.normal_at(256.0, 256.0).is_some());
     assert_eq!(terrain.height_at(257.0, 100.0), None);
     assert_eq!(terrain.normal_at(257.0, 100.0), None);
+}
+
+#[test]
+fn sampling_on_the_diagonal_uses_h00_and_h11_when_they_differ() {
+    let mut terrain = terrain(&[ChunkCoord::new(0, 0)], 1);
+    terrain
+        .write_heights_q(rect(10, 10, 12, 12), &[2, 10, 20, 30])
+        .unwrap();
+
+    assert_eq!(
+        terrain.height_at(10.5, 10.5),
+        Some(16.0 * terrain.desc().height_step)
+    );
 }
 
 #[test]
