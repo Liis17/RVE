@@ -653,6 +653,49 @@ fn showing_the_inspector_keeps_hdr_light_colors_and_material_overrides_unchanged
     assert_eq!(harness.scene().document().to_toml().unwrap(), before);
 }
 
+#[test]
+fn changing_an_event_audio_source_to_a_clip_clears_event_parameters() {
+    let mut harness = Harness::new();
+    let mut audio = engine_scene::AudioSourceComponent::with_clip(
+        VirtualPath::parse("/audio/hit.rvesound").unwrap(),
+    );
+    audio.params.insert("impact".to_owned(), 0.5);
+    harness
+        .scene_mut()
+        .set_component("camera", crate::scene_edit::Component::AudioSource(audio))
+        .unwrap();
+    harness.scene_mut().select(Some("camera"));
+    harness.state.asset_tree = vec![crate::assets_fs::AssetEntry {
+        name: "audio".to_owned(),
+        path: "audio".to_owned(),
+        is_dir: true,
+        children: ["hit.rvesound", "new.wav"]
+            .into_iter()
+            .map(|name| crate::assets_fs::AssetEntry {
+                name: name.to_owned(),
+                path: format!("audio/{name}"),
+                is_dir: false,
+                children: Vec::new(),
+            })
+            .collect(),
+    }];
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "audio/hit.rvesound"));
+    let menu = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&menu, "audio/new.wav"));
+
+    let audio = harness
+        .scene()
+        .object("camera")
+        .unwrap()
+        .audio_source
+        .as_ref()
+        .unwrap();
+    assert_eq!(audio.clip.as_str(), "audio/new.wav");
+    assert!(audio.params.is_empty());
+}
+
 /// Слайдеры показывают значения с округлением, но сам показ не должен округлять и записывать
 /// значения: угол конуса в радианах, размер солнца и fade in с «некруглыми» значениями.
 #[test]

@@ -18,6 +18,7 @@ use engine_scene::{
     SceneObject, SceneTransform, SpotLightComponent,
 };
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     if let Some(path) = state.inspected_asset.clone() {
@@ -2031,15 +2032,15 @@ fn show_audio_source(
         && let Some(clip) = parse_path(state, &path)
     {
         // set_component объявляет клип в [[assets]] сцены; прямая правка этого не делает.
-        state.edit_scene(|scene| {
-            scene.set_component(
-                id,
-                Component::AudioSource(AudioSourceComponent {
-                    clip: clip.clone(),
-                    ..audio.clone()
-                }),
-            )
-        });
+        let mut updated = audio.clone();
+        updated.clip = clip;
+        if !Path::new(updated.clip.as_str())
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("rvesound"))
+        {
+            updated.params.clear();
+        }
+        state.edit_scene(|scene| scene.set_component(id, Component::AudioSource(updated)));
     }
     if action == HeaderAction::Revert {
         revert(state, id, field);
