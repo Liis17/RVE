@@ -1,0 +1,73 @@
+use std::fmt;
+
+pub const CHUNK_CELLS: usize = 256;
+pub const CHUNK_VERTICES: usize = CHUNK_CELLS + 1;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ChunkCoord {
+    pub x: i32,
+    pub z: i32,
+}
+
+impl ChunkCoord {
+    pub const fn new(x: i32, z: i32) -> Self {
+        Self { x, z }
+    }
+
+    pub fn vertex_index(self, local_x: u16, local_z: u16) -> Option<(i64, i64)> {
+        if usize::from(local_x) > CHUNK_CELLS || usize::from(local_z) > CHUNK_CELLS {
+            return None;
+        }
+        Some((
+            i64::from(self.x) * CHUNK_CELLS as i64 + i64::from(local_x),
+            i64::from(self.z) * CHUNK_CELLS as i64 + i64::from(local_z),
+        ))
+    }
+
+    pub fn cell_index(self, local_x: u8, local_z: u8) -> (i64, i64) {
+        (
+            i64::from(self.x) * CHUNK_CELLS as i64 + i64::from(local_x),
+            i64::from(self.z) * CHUNK_CELLS as i64 + i64::from(local_z),
+        )
+    }
+}
+
+impl fmt::Display for ChunkCoord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "({}, {})", self.x, self.z)
+    }
+}
+
+/// Maps a global vertex index to its canonical chunk and local vertex.
+/// A boundary vertex is represented by local coordinate 0 of the positive-side chunk.
+pub fn global_vertex_location(index: i64) -> Option<(i32, u16)> {
+    let chunk = index.div_euclid(CHUNK_CELLS as i64);
+    let local = index.rem_euclid(CHUNK_CELLS as i64);
+    Some((i32::try_from(chunk).ok()?, local as u16))
+}
+
+/// Maps a global cell index to its chunk and local cell.
+pub fn global_cell_location(index: i64) -> Option<(i32, u8)> {
+    let chunk = index.div_euclid(CHUNK_CELLS as i64);
+    let local = index.rem_euclid(CHUNK_CELLS as i64);
+    Some((i32::try_from(chunk).ok()?, local as u8))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GridRect {
+    pub min_x: i64,
+    pub min_z: i64,
+    pub max_x: i64,
+    pub max_z: i64,
+}
+
+impl GridRect {
+    pub const fn new(min_x: i64, min_z: i64, max_x: i64, max_z: i64) -> Self {
+        Self {
+            min_x,
+            min_z,
+            max_x,
+            max_z,
+        }
+    }
+}
