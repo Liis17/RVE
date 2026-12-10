@@ -7,11 +7,13 @@ pub const DEFAULT_CELL_SIZE: f64 = 1.0;
 pub const DEFAULT_HEIGHT_STEP: f64 = 1.0 / 64.0;
 pub const MAX_TERRAIN_LAYERS: usize = 32;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TerrainLayer {
     pub id: u8,
     pub name: String,
     pub albedo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal: Option<String>,
     pub tiling: [f64; 2],
 }
@@ -28,7 +30,8 @@ impl TerrainLayer {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TerrainFoliageType {
     pub id: u8,
     pub name: String,
@@ -43,13 +46,18 @@ impl TerrainFoliageType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TerrainDesc {
     pub version: u16,
+    #[serde(default = "default_cell_size")]
     pub cell_size: f64,
+    #[serde(default = "default_height_step")]
     pub height_step: f64,
     pub layers: Vec<TerrainLayer>,
+    #[serde(default)]
     pub foliage_types: Vec<TerrainFoliageType>,
+    #[serde(default, with = "chunk_coords")]
     pub chunks: Vec<ChunkCoord>,
 }
 
@@ -66,38 +74,18 @@ impl TerrainDesc {
     }
 
     pub fn from_toml(source: &str) -> Result<Self, TerrainError> {
-        let raw: TerrainDescToml = toml::from_str(source)
+        let desc: Self = toml::from_str(source)
             .map_err(|error| TerrainError::InvalidManifest(error.to_string()))?;
-        if raw.version != 1 {
-            return Err(TerrainError::UnsupportedVersion(raw.version));
+        if desc.version != 1 {
+            return Err(TerrainError::UnsupportedVersion(desc.version));
         }
-        let desc = Self {
-            version: raw.version,
-            cell_size: raw.cell_size,
-            height_step: raw.height_step,
-            layers: raw.layers,
-            foliage_types: raw.foliage_types,
-            chunks: raw
-                .chunks
-                .into_iter()
-                .map(|[x, z]| ChunkCoord { x, z })
-                .collect(),
-        };
         desc.validate()?;
         Ok(desc)
     }
 
     pub fn to_toml(&self) -> Result<String, TerrainError> {
         self.validate()?;
-        let raw = TerrainDescToml {
-            version: self.version,
-            cell_size: self.cell_size,
-            height_step: self.height_step,
-            layers: self.layers.clone(),
-            foliage_types: self.foliage_types.clone(),
-            chunks: self.chunks.iter().map(|coord| [coord.x, coord.z]).collect(),
-        };
-        toml::to_string(&raw).map_err(|error| TerrainError::InvalidManifest(error.to_string()))
+        toml::to_string(self).map_err(|error| TerrainError::InvalidManifest(error.to_string()))
     }
 
     pub fn validate(&self) -> Result<(), TerrainError> {
@@ -209,21 +197,6 @@ impl TerrainDesc {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TerrainDescToml {
-    version: u16,
-    #[serde(default = "default_cell_size")]
-    cell_size: f64,
-    #[serde(default = "default_height_step")]
-    height_step: f64,
-    layers: Vec<TerrainLayer>,
-    #[serde(default)]
-    foliage_types: Vec<TerrainFoliageType>,
-    #[serde(default)]
-    chunks: Vec<[i32; 2]>,
-}
-
 fn default_cell_size() -> f64 {
     DEFAULT_CELL_SIZE
 }
@@ -232,78 +205,30 @@ fn default_height_step() -> f64 {
     DEFAULT_HEIGHT_STEP
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TerrainLayerToml {
-    id: u8,
-    name: String,
-    albedo: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    normal: Option<String>,
-    tiling: [f64; 2],
-}
+mod chunk_coords {
+    use crate::ChunkCoord;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-impl<'de> Deserialize<'de> for TerrainLayer {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    pub(super) fn serialize<S>(coords: &[ChunkCoord], serializer: S) -> Result<S::Ok, S::Error>
     where
-        D: serde::Deserializer<'de>,
+        S: Serializer,
     {
-        let raw = TerrainLayerToml::deserialize(deserializer)?;
-        Ok(Self {
-            id: raw.id,
-            name: raw.name,
-            albedo: raw.albedo,
-            normal: raw.normal,
-            tiling: raw.tiling,
+        coords
+            .iter()
+            .map(|coord| [coord.x, coord.z])
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<ChunkCoord>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Vec::<[i32; 2]>::deserialize(deserializer).map(|coords| {
+            coords
+                .into_iter()
+                .map(|[x, z]| ChunkCoord::new(x, z))
+                .collect()
         })
-    }
-}
-
-impl Serialize for TerrainLayer {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        TerrainLayerToml {
-            id: self.id,
-            name: self.name.clone(),
-            albedo: self.albedo.clone(),
-            normal: self.normal.clone(),
-            tiling: self.tiling,
-        }
-        .serialize(serializer)
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TerrainFoliageTypeToml {
-    id: u8,
-    name: String,
-}
-
-impl<'de> Deserialize<'de> for TerrainFoliageType {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = TerrainFoliageTypeToml::deserialize(deserializer)?;
-        Ok(Self {
-            id: raw.id,
-            name: raw.name,
-        })
-    }
-}
-
-impl Serialize for TerrainFoliageType {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        TerrainFoliageTypeToml {
-            id: self.id,
-            name: self.name.clone(),
-        }
-        .serialize(serializer)
     }
 }
