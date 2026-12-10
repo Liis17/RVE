@@ -17,6 +17,7 @@ pub enum RenderError {
     InvalidMaterial(String),
     InvalidShader(String),
     InvalidEnvironment(String),
+    InvalidTerrain(String),
     ScreenShader(ScreenShaderError),
 }
 
@@ -44,6 +45,7 @@ impl fmt::Display for RenderError {
             Self::InvalidMaterial(message) => write!(f, "некорректный материал: {message}"),
             Self::InvalidShader(message) => write!(f, "некорректный surface shader: {message}"),
             Self::InvalidEnvironment(message) => write!(f, "некорректное окружение: {message}"),
+            Self::InvalidTerrain(message) => write!(f, "некорректный тирейн: {message}"),
         }
     }
 }

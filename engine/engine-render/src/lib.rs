@@ -50,6 +50,9 @@ mod particle_gpu;
 mod particles;
 mod post;
 mod screen_shader;
+// Terrain CPU logic is consumed by the terrain GPU and frame paths in the following phase steps.
+#[allow(dead_code)]
+mod terrain;
 
 use ambient_occlusion::{AoPipelines, AoRecord, AoTarget, record_ambient_occlusion};
 use bloom::{
@@ -82,6 +85,9 @@ pub use post::{
     ColorLutId, DepthOfField, Exposure, ExposureMode, FilmGrain, MotionBlur, PostProcess, Vignette,
 };
 use post::{COMPOSITE_PUSH_CONSTANTS_SIZE, OUTPUT_PUSH_CONSTANTS_SIZE, PostFrame};
+pub use terrain::{
+    TerrainChunkData, TerrainDesc, TerrainFrame, TerrainId, TerrainLayerDesc, TerrainTileVariation,
+};
 #[cfg(any(test, all(windows, feature = "dlss")))]
 mod dlss;
 #[allow(dead_code)]
