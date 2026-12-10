@@ -362,7 +362,8 @@ impl Terrain {
                 TerrainError::InvalidManifest("at least one layer is required".into())
             })?;
         let mut heights = vec![0.0_f64; CHUNK_VERTICES * CHUNK_VERTICES];
-        let mut weights = vec![default_weight_map(default_layer); CHUNK_VERTICES * CHUNK_VERTICES];
+        let mut weights = vec![BTreeMap::new(); CHUNK_VERTICES * CHUNK_VERTICES];
+        let mut source_vertices = vec![false; CHUNK_VERTICES * CHUNK_VERTICES];
         let mut has_west = false;
         let mut has_east = false;
         let mut has_south = false;
@@ -373,7 +374,14 @@ impl Terrain {
         {
             has_west = true;
             for z in 0..=CHUNK_CELLS {
-                copy_boundary_vertex(&mut heights, &mut weights, 0, z, neighbor, CHUNK_CELLS, z)?;
+                copy_boundary_vertex(
+                    &mut heights,
+                    &mut weights,
+                    &mut source_vertices,
+                    (0, z),
+                    neighbor,
+                    (CHUNK_CELLS, z),
+                )?;
             }
         }
         if let Some(x) = coord.x.checked_add(1)
@@ -381,7 +389,14 @@ impl Terrain {
         {
             has_east = true;
             for z in 0..=CHUNK_CELLS {
-                copy_boundary_vertex(&mut heights, &mut weights, CHUNK_CELLS, z, neighbor, 0, z)?;
+                copy_boundary_vertex(
+                    &mut heights,
+                    &mut weights,
+                    &mut source_vertices,
+                    (CHUNK_CELLS, z),
+                    neighbor,
+                    (0, z),
+                )?;
             }
         }
         if let Some(z) = coord.z.checked_sub(1)
@@ -389,7 +404,14 @@ impl Terrain {
         {
             has_south = true;
             for x in 0..=CHUNK_CELLS {
-                copy_boundary_vertex(&mut heights, &mut weights, x, 0, neighbor, x, CHUNK_CELLS)?;
+                copy_boundary_vertex(
+                    &mut heights,
+                    &mut weights,
+                    &mut source_vertices,
+                    (x, 0),
+                    neighbor,
+                    (x, CHUNK_CELLS),
+                )?;
             }
         }
         if let Some(z) = coord.z.checked_add(1)
@@ -397,7 +419,14 @@ impl Terrain {
         {
             has_north = true;
             for x in 0..=CHUNK_CELLS {
-                copy_boundary_vertex(&mut heights, &mut weights, x, CHUNK_CELLS, neighbor, x, 0)?;
+                copy_boundary_vertex(
+                    &mut heights,
+                    &mut weights,
+                    &mut source_vertices,
+                    (x, CHUNK_CELLS),
+                    neighbor,
+                    (x, 0),
+                )?;
             }
         }
 
@@ -413,8 +442,22 @@ impl Terrain {
             if let Some(neighbor) = self.chunks.get(&ChunkCoord::new(x, z)) {
                 let dest_x = if dx < 0 { 0 } else { CHUNK_CELLS };
                 let dest_z = if dz < 0 { 0 } else { CHUNK_CELLS };
-                copy_boundary_vertex(&mut heights, &mut weights, dest_x, dest_z, neighbor, sx, sz)?;
+                copy_boundary_vertex(
+                    &mut heights,
+                    &mut weights,
+                    &mut source_vertices,
+                    (dest_x, dest_z),
+                    neighbor,
+                    (sx, sz),
+                )?;
             }
+        }
+
+        let has_any_neighbor = source_vertices.iter().any(|source| *source);
+        if has_any_neighbor {
+            fill_missing_corners(&mut heights, &mut weights, &source_vertices);
+        } else {
+            weights.fill(default_weight_map(default_layer));
         }
 
         for i in 0..=CHUNK_CELLS {
@@ -426,13 +469,10 @@ impl Terrain {
                     heights[vertex_offset(0, CHUNK_CELLS)],
                     t,
                 );
-                weights[index] = normalized_weight_map(
-                    &lerp_weight_maps(
-                        &weights[vertex_offset(0, 0)],
-                        &weights[vertex_offset(0, CHUNK_CELLS)],
-                        t,
-                    ),
-                    default_layer,
+                weights[index] = nearest_corner_weights(
+                    &weights[vertex_offset(0, 0)],
+                    &weights[vertex_offset(0, CHUNK_CELLS)],
+                    t,
                 );
             }
             if !has_east {
@@ -442,13 +482,10 @@ impl Terrain {
                     heights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)],
                     t,
                 );
-                weights[index] = normalized_weight_map(
-                    &lerp_weight_maps(
-                        &weights[vertex_offset(CHUNK_CELLS, 0)],
-                        &weights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)],
-                        t,
-                    ),
-                    default_layer,
+                weights[index] = nearest_corner_weights(
+                    &weights[vertex_offset(CHUNK_CELLS, 0)],
+                    &weights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)],
+                    t,
                 );
             }
             if !has_south {
@@ -458,13 +495,10 @@ impl Terrain {
                     heights[vertex_offset(CHUNK_CELLS, 0)],
                     t,
                 );
-                weights[index] = normalized_weight_map(
-                    &lerp_weight_maps(
-                        &weights[vertex_offset(0, 0)],
-                        &weights[vertex_offset(CHUNK_CELLS, 0)],
-                        t,
-                    ),
-                    default_layer,
+                weights[index] = nearest_corner_weights(
+                    &weights[vertex_offset(0, 0)],
+                    &weights[vertex_offset(CHUNK_CELLS, 0)],
+                    t,
                 );
             }
             if !has_north {
@@ -474,13 +508,10 @@ impl Terrain {
                     heights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)],
                     t,
                 );
-                weights[index] = normalized_weight_map(
-                    &lerp_weight_maps(
-                        &weights[vertex_offset(0, CHUNK_CELLS)],
-                        &weights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)],
-                        t,
-                    ),
-                    default_layer,
+                weights[index] = nearest_corner_weights(
+                    &weights[vertex_offset(0, CHUNK_CELLS)],
+                    &weights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)],
+                    t,
                 );
             }
         }
@@ -853,18 +884,20 @@ fn vertex_offset(x: usize, z: usize) -> usize {
 fn copy_boundary_vertex(
     heights: &mut [f64],
     weights: &mut [BTreeMap<u8, f64>],
-    dest_x: usize,
-    dest_z: usize,
+    source_vertices: &mut [bool],
+    destination: (usize, usize),
     source: &TerrainChunk,
-    source_x: usize,
-    source_z: usize,
+    source_location: (usize, usize),
 ) -> Result<(), TerrainError> {
+    let (dest_x, dest_z) = destination;
+    let (source_x, source_z) = source_location;
     let height = source
         .height_q(source_x, source_z)
         .ok_or(TerrainError::InvalidRegion)?;
     let source_index = vertex_offset(source_x, source_z);
     let dest_index = vertex_offset(dest_x, dest_z);
     heights[dest_index] = height as f64;
+    source_vertices[dest_index] = true;
     let mut vertex_weights = BTreeMap::new();
     for (slot, layer_id) in source.palette.iter().enumerate() {
         let value = source.weights[source_index][slot];
@@ -876,36 +909,86 @@ fn copy_boundary_vertex(
     Ok(())
 }
 
+fn fill_missing_corners(
+    heights: &mut [f64],
+    weights: &mut [BTreeMap<u8, f64>],
+    source_vertices: &[bool],
+) {
+    const CORNERS: [(usize, usize); 4] = [
+        (0, 0),
+        (CHUNK_CELLS, 0),
+        (0, CHUNK_CELLS),
+        (CHUNK_CELLS, CHUNK_CELLS),
+    ];
+    const PERIMETER_LEN: usize = CHUNK_CELLS * 4;
+
+    let known_corners = CORNERS
+        .iter()
+        .copied()
+        .filter(|(x, z)| source_vertices[vertex_offset(*x, *z)])
+        .collect::<Vec<_>>();
+    let known_perimeter = (0..CHUNK_VERTICES)
+        .flat_map(|z| (0..CHUNK_VERTICES).map(move |x| (x, z)))
+        .filter(|(x, z)| {
+            (*x == 0 || *x == CHUNK_CELLS || *z == 0 || *z == CHUNK_CELLS)
+                && source_vertices[vertex_offset(*x, *z)]
+        })
+        .collect::<Vec<_>>();
+
+    for (dest_x, dest_z) in CORNERS {
+        let dest_index = vertex_offset(dest_x, dest_z);
+        if source_vertices[dest_index] {
+            continue;
+        }
+        let candidates = if known_corners.is_empty() {
+            &known_perimeter
+        } else {
+            &known_corners
+        };
+        let Some((source_x, source_z)) = candidates.iter().copied().min_by_key(|(x, z)| {
+            let source_perimeter = perimeter_index(*x, *z);
+            let dest_perimeter = perimeter_index(dest_x, dest_z);
+            let distance = source_perimeter.abs_diff(dest_perimeter);
+            (distance.min(PERIMETER_LEN - distance), source_perimeter)
+        }) else {
+            continue;
+        };
+        let source_index = vertex_offset(source_x, source_z);
+        heights[dest_index] = heights[source_index];
+        weights[dest_index] = weights[source_index].clone();
+    }
+}
+
+fn perimeter_index(x: usize, z: usize) -> usize {
+    if z == 0 {
+        x
+    } else if x == CHUNK_CELLS {
+        CHUNK_CELLS + z
+    } else if z == CHUNK_CELLS {
+        CHUNK_CELLS * 2 + (CHUNK_CELLS - x)
+    } else {
+        CHUNK_CELLS * 3 + (CHUNK_CELLS - z)
+    }
+}
+
+fn nearest_corner_weights(
+    start: &BTreeMap<u8, f64>,
+    end: &BTreeMap<u8, f64>,
+    amount: f64,
+) -> BTreeMap<u8, f64> {
+    if amount <= 0.5 {
+        start.clone()
+    } else {
+        end.clone()
+    }
+}
+
 fn default_weight_map(layer_id: u8) -> BTreeMap<u8, f64> {
     BTreeMap::from([(layer_id, 255.0)])
 }
 
 fn lerp(start: f64, end: f64, amount: f64) -> f64 {
     start * (1.0 - amount) + end * amount
-}
-
-fn lerp_weight_maps(
-    start: &BTreeMap<u8, f64>,
-    end: &BTreeMap<u8, f64>,
-    amount: f64,
-) -> BTreeMap<u8, f64> {
-    start
-        .keys()
-        .chain(end.keys())
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|layer_id| {
-            (
-                layer_id,
-                lerp(
-                    *start.get(&layer_id).unwrap_or(&0.0),
-                    *end.get(&layer_id).unwrap_or(&0.0),
-                    amount,
-                ),
-            )
-        })
-        .collect()
 }
 
 fn normalized_weight_map(values: &BTreeMap<u8, f64>, default_layer: u8) -> BTreeMap<u8, f64> {

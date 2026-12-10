@@ -221,6 +221,39 @@ fn add_chunk_copies_one_neighbor_edge_and_two_neighbors_corner() {
 }
 
 #[test]
+fn add_chunk_extends_a_single_west_neighbor_across_the_new_chunk() {
+    let west = ChunkCoord::new(-1, 0);
+    let mut west_chunk = TerrainChunk::new(west, 0).unwrap();
+    west_chunk
+        .replace_heights_q(&vec![128_000; 257 * 257])
+        .unwrap();
+    let mut terrain = Terrain::from_parts(descriptor(&[west], 1), vec![west_chunk]).unwrap();
+
+    terrain.add_chunk(ChunkCoord::new(0, 0)).unwrap();
+    let grown = terrain.chunk(ChunkCoord::new(0, 0)).unwrap();
+    for z in 0..=256 {
+        for x in 0..=256 {
+            assert_eq!(grown.height_q(x, z), Some(128_000));
+        }
+    }
+}
+
+#[test]
+fn add_chunk_extrapolates_a_diagonal_only_neighbor() {
+    let diagonal = ChunkCoord::new(-1, -1);
+    let mut terrain = terrain(&[diagonal], 1);
+    terrain.write_heights_q(rect(0, 0, 1, 1), &[9_000]).unwrap();
+
+    terrain.add_chunk(ChunkCoord::new(0, 0)).unwrap();
+    let grown = terrain.chunk(ChunkCoord::new(0, 0)).unwrap();
+    for z in 0..=256 {
+        for x in 0..=256 {
+            assert_eq!(grown.height_q(x, z), Some(9_000));
+        }
+    }
+}
+
+#[test]
 fn add_chunk_copies_all_four_edges_and_diagonal_corner_and_fills_coons_patch() {
     let coords = [
         ChunkCoord::new(-1, 0),
