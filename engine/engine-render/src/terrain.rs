@@ -575,7 +575,7 @@ pub(crate) struct TerrainView {
 }
 
 fn select_terrain_patches_for_coordinates(
-    coordinates: &[[i32; 2]],
+    coordinates: impl IntoIterator<Item = [i32; 2]>,
     view: TerrainView,
     leaves: &mut Vec<TerrainPatch>,
 ) {
@@ -592,7 +592,7 @@ fn select_terrain_patches_for_coordinates(
     }
     let h_cam = view.height_above_terrain.max(0.0);
     leaves.clear();
-    for coord in coordinates.iter().copied() {
+    for coord in coordinates {
         let x0 = coord[0] * TERRAIN_CHUNK_CELLS as i32;
         let z0 = coord[1] * TERRAIN_CHUNK_CELLS as i32;
         select_node(
@@ -764,7 +764,7 @@ pub(crate) fn assign_terrain_edge_modes(leaves: &mut [TerrainPatch]) {
 
 /// Selects, balances, and assigns edge modes using the production chunk coordinates.
 pub(crate) fn prepare_terrain_patches(
-    coordinates: &[[i32; 2]],
+    coordinates: impl IntoIterator<Item = [i32; 2]>,
     view: TerrainView,
     leaves: &mut Vec<TerrainPatch>,
 ) {
@@ -972,7 +972,7 @@ pub(crate) fn terrain_patch_bounds(
 
 /// Conservatively culls by cached chunk bounds first and cached leaf bounds second.
 pub(crate) fn cull_terrain_patches(
-    chunk_coordinates: &[[i32; 2]],
+    chunk_coordinates: impl IntoIterator<Item = [i32; 2]>,
     patches: &[TerrainPatch],
     frustum: Frustum,
     visible_chunks: &mut Vec<[i32; 2]>,
@@ -982,7 +982,7 @@ pub(crate) fn cull_terrain_patches(
     visible_chunks.clear();
     visible_patches.clear();
     let matrix = identity_matrix();
-    for coord in chunk_coordinates.iter().copied() {
+    for coord in chunk_coordinates {
         let root = TerrainPatch {
             coord,
             level: MAX_LOD,
@@ -1387,20 +1387,6 @@ pub(crate) fn terrain_cell_transform(
     }
 }
 
-/// Returns the variation a projection samples with under the quality setting.
-#[cfg(test)]
-pub(crate) fn terrain_projection_variation(
-    variation: TerrainTileVariation,
-    projections: TerrainVariationProjections,
-    projection: TerrainProjection,
-) -> TerrainTileVariation {
-    if projections == TerrainVariationProjections::TopOnly && projection != TerrainProjection::Xz {
-        TerrainTileVariation::Off
-    } else {
-        variation
-    }
-}
-
 /// Finds and weights the 3×3 neighboring cells for one projected coordinate.
 #[cfg(test)]
 pub(crate) fn terrain_voronoi_weights(
@@ -1411,9 +1397,10 @@ pub(crate) fn terrain_voronoi_weights(
     variation: TerrainTileVariation,
 ) -> Vec<TerrainCellWeight> {
     if variation == TerrainTileVariation::Off {
+        // Plain sampling reads the coordinate itself: uv = R·(c − p) + o with p = 0, o = 0, R = I.
         let base = [coordinate[0].floor() as i32, coordinate[1].floor() as i32];
-        let point = [base[0] as f32 + 0.5, base[1] as f32 + 0.5];
-        let delta = [coordinate[0] - point[0], coordinate[1] - point[1]];
+        let point = [0.0; 2];
+        let delta = coordinate;
         return vec![TerrainCellWeight {
             cell: [
                 (integer_origin[0] + base[0]).rem_euclid(TERRAIN_VORONOI_PERIOD),
@@ -2676,7 +2663,7 @@ mod tests {
             let mut view = terrain_view(camera, 1.0, 57.0);
             view.height_above_terrain = (camera[1] - 40.0).max(0.0);
             let mut leaves = Vec::new();
-            prepare_terrain_patches(&coords, view, &mut leaves);
+            prepare_terrain_patches(coords, view, &mut leaves);
             assert!(!leaves.is_empty());
             assert_leaf_coverage(&chunks, &leaves);
             assert!(max_neighbor_level_delta(&leaves) <= 1);
@@ -2732,8 +2719,8 @@ mod tests {
         let view = terrain_view([40.0, 20.0, 20.0], 1.0, 57.0);
         let mut first = Vec::new();
         let mut second = Vec::new();
-        prepare_terrain_patches(&coords, view, &mut first);
-        prepare_terrain_patches(&coords, view, &mut second);
+        prepare_terrain_patches(coords, view, &mut first);
+        prepare_terrain_patches(coords, view, &mut second);
         assert_eq!(first, second);
 
         let frustum = Frustum::from_view_projection([
@@ -2749,7 +2736,7 @@ mod tests {
         let mut visible_chunks = Vec::new();
         let mut visible = Vec::new();
         cull_terrain_patches(
-            &coords,
+            coords,
             &first,
             frustum,
             &mut visible_chunks,
@@ -2928,7 +2915,7 @@ mod tests {
             height_above_terrain: 8.0,
         };
         let mut leaves = Vec::new();
-        prepare_terrain_patches(&coords, view, &mut leaves);
+        prepare_terrain_patches(coords, view, &mut leaves);
         assert_leaf_coverage(&chunks, &leaves);
         for left in 0..leaves.len() {
             for right in left + 1..leaves.len() {
@@ -2974,7 +2961,7 @@ mod tests {
                 height_above_terrain: (camera[1] - height).max(0.0),
             };
             let mut leaves = Vec::new();
-            prepare_terrain_patches(&coordinates, view, &mut leaves);
+            prepare_terrain_patches(coordinates, view, &mut leaves);
             (view, leaves)
         };
         let (before_view, before) = make_view_and_leaves(35.999);
@@ -3678,49 +3665,40 @@ mod tests {
     }
 
     #[test]
-    fn terrain_top_only_projections_sample_side_planes_plainly() {
+    fn terrain_top_only_side_planes_sample_like_off_and_top_keeps_voronoi() {
+        // Under TopOnly the shader selects plain sampling for the xy and yz planes
+        // (terrain_params.w), so their result must equal the Off mirror: uv == coordinate.
+        // The xz plane keeps the Voronoi mirror. The selection itself exists only in GLSL.
         let origin = [255, 4];
-        let coordinates = (0..40).map(|i| [0.5 + 0.05 * i as f32, 1.0 + 0.03 * i as f32]);
-        let sample = |coordinate, variation, projection| {
-            terrain_voronoi_weights(coordinate, origin, 7, projection, variation)
-        };
         let mut top_blended = false;
-        for coordinate in coordinates {
+        for i in 0..40 {
+            let coordinate = [0.5 + 0.05 * i as f32, 1.0 + 0.03 * i as f32];
             for projection in [TerrainProjection::Xy, TerrainProjection::Yz] {
-                let effective = terrain_projection_variation(
-                    TerrainTileVariation::Free,
-                    TerrainVariationProjections::TopOnly,
+                let plain = terrain_voronoi_weights(
+                    coordinate,
+                    origin,
+                    7,
                     projection,
+                    TerrainTileVariation::Off,
                 );
-                assert_eq!(effective, TerrainTileVariation::Off);
-                assert_eq!(
-                    sample(coordinate, effective, projection),
-                    sample(coordinate, TerrainTileVariation::Off, projection)
+                assert_eq!(plain.len(), 1);
+                let uv = add2(
+                    rotate_uv(plain[0].rotation, sub2(coordinate, plain[0].point)),
+                    plain[0].offset,
                 );
+                assert_eq!(uv, coordinate);
             }
-            let top = terrain_projection_variation(
-                TerrainTileVariation::Free,
-                TerrainVariationProjections::TopOnly,
+            top_blended |= terrain_voronoi_weights(
+                coordinate,
+                origin,
+                7,
                 TerrainProjection::Xz,
-            );
-            assert_eq!(top, TerrainTileVariation::Free);
-            top_blended |= sample(coordinate, top, TerrainProjection::Xz).len() > 1;
+                TerrainTileVariation::Free,
+            )
+            .len()
+                > 1;
         }
         assert!(top_blended, "top projection must blend Voronoi cells");
-        for projection in [
-            TerrainProjection::Xy,
-            TerrainProjection::Yz,
-            TerrainProjection::Xz,
-        ] {
-            assert_eq!(
-                terrain_projection_variation(
-                    TerrainTileVariation::Free,
-                    TerrainVariationProjections::All,
-                    projection,
-                ),
-                TerrainTileVariation::Free
-            );
-        }
     }
 
     #[test]
@@ -3736,6 +3714,11 @@ mod tests {
         assert_eq!(cells[0].weight, 1.0);
         assert_eq!(cells[0].offset, [0.0; 2]);
         assert_eq!(cells[0].rotation, [[1.0, 0.0], [0.0, 1.0]]);
+        let uv = add2(
+            rotate_uv(cells[0].rotation, sub2([0.5, 1.0], cells[0].point)),
+            cells[0].offset,
+        );
+        assert_eq!(uv, [0.5, 1.0], "Off must sample the plain coordinate");
     }
 
     #[test]

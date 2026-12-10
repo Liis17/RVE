@@ -1173,10 +1173,15 @@ impl WindowHandler for Sandbox {
         if self.content.terrain_camera == TerrainCameraMode::Flyover
             && let Some(terrain) = self.terrain.as_mut()
             && let Some(renderer) = self.renderer.as_mut()
-            && let Err(error) = terrain.advance(renderer, elapsed)
         {
-            self.failure = Some(error);
-            return false;
+            match terrain.advance(renderer, elapsed) {
+                Ok(Some(cubes)) => self.content.copies = cubes,
+                Ok(None) => {}
+                Err(error) => {
+                    self.failure = Some(error);
+                    return false;
+                }
+            }
         }
         let scene_elapsed = self.content.terrain_camera.scene_time(elapsed);
         let capture_path = self.options.capture_path.clone();
@@ -1559,7 +1564,7 @@ fn main_after_vulkan_environment() -> ExitCode {
             Ok(terrain) => Some(terrain),
             Err(error) => {
                 eprintln!("Ошибка процедурного terrain: {error}");
-                return ExitCode::from(2);
+                return ExitCode::from(1);
             }
         }
     } else {

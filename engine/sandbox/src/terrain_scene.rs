@@ -18,16 +18,16 @@ const GRID_SIDE: usize = (END_VERTEX - FIRST_VERTEX) as usize;
 const TEXTURE_SIZE: u32 = 64;
 const HEIGHT_BAND_VERTICES: usize = CHUNK_VERTICES + 2;
 const WEIGHT_VERTEX_COUNT: usize = CHUNK_VERTICES * CHUNK_VERTICES;
-#[cfg(test)]
-const RENDERER_TERRAIN_CHUNK_CELLS: usize = 256;
-#[cfg(test)]
-const RENDERER_TERRAIN_BORDER: usize = 1;
-#[cfg(test)]
-const RENDERER_TERRAIN_PALETTE_SLOTS: usize = 8;
-const TERRAIN_RESOURCE_CHUNK_CAPACITY: u32 = 18;
+/// Worst case within one `advance` call: 9 initial + 9 replacement + 8 removal uploads = 26.
+const TERRAIN_RESOURCE_CHUNK_CAPACITY: u32 = 27;
 const TERRAIN_ORIGIN: [f32; 3] = [-128.0, 0.0, -128.0];
 const INITIAL_REPLACEMENT_SECONDS: f32 = 3.0;
 const CORNER_REMOVAL_SECONDS: f32 = 6.0;
+const REPLACEMENT_REVISION: f64 = 12.0;
+/// The replacement gaussian is centred on the global origin, so only these four chunks change.
+const REPLACED_CHUNKS: [[i32; 2]; 4] = [[-1, -1], [0, -1], [-1, 0], [0, 0]];
+/// Layer whose tiles carry a directional arrow; a 90° turn must be visible on it.
+const ARROW_LAYER: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TerrainTiling {
@@ -60,6 +60,12 @@ struct TerrainChunkUpload {
     heights_q: Vec<i32>,
     palette: [u8; TERRAIN_PALETTE_SIZE],
     weights: [Vec<u8>; 2],
+}
+
+/// One atomic renderer publication: optional chunk removal plus the replaced or added chunks.
+struct TerrainUpdate {
+    removed: Vec<[i32; 2]>,
+    uploads: Vec<TerrainChunkUpload>,
 }
 
 impl TerrainChunkUpload {
@@ -167,15 +173,35 @@ impl TerrainShowcase {
             .map_err(|error| format!("initial terrain upload failed: {error}"))
     }
 
-    pub fn advance(&mut self, renderer: &mut Renderer, elapsed: f32) -> Result<(), String> {
+    /// Applies the scripted replacement and corner removal that are due at `elapsed`.
+    ///
+    /// Returns the new occlusion cube transforms when the replacement was applied in this call.
+    pub fn advance(
+        &mut self,
+        renderer: &mut Renderer,
+        elapsed: f32,
+    ) -> Result<Option<Vec<glam::Mat4>>, String> {
         let id = self
             .resource
             .ok_or_else(|| "terrain resource is not initialized".to_owned())?;
+        let was_replaced = self.replaced;
+        for update in self.due_updates(elapsed)? {
+            publish_update(renderer, id, &update)?;
+        }
+        Ok((!was_replaced && self.replaced).then(|| self.occlusion_cubes()))
+    }
+
+    /// Changes the terrain state and returns the publications it needs, without touching the renderer.
+    fn due_updates(&mut self, elapsed: f32) -> Result<Vec<TerrainUpdate>, String> {
+        let mut updates = Vec::new();
         if !self.replaced && elapsed >= INITIAL_REPLACEMENT_SECONDS {
-            write_heights(&mut self.terrain, 12.0)?;
-            let center = ChunkCoord::new(0, 0);
-            let coordinates = replacement_group(&self.terrain, &[center]);
-            self.upload_replacements(renderer, id, &coordinates)?;
+            write_heights(&mut self.terrain, REPLACEMENT_REVISION)?;
+            let changed = REPLACED_CHUNKS.map(|[x, z]| ChunkCoord::new(x, z));
+            let coordinates = replacement_group(&self.terrain, &changed);
+            updates.push(TerrainUpdate {
+                removed: Vec::new(),
+                uploads: self.build_uploads(&coordinates)?,
+            });
             self.replaced = true;
         }
         if self.replaced && !self.removed_corner && elapsed >= CORNER_REMOVAL_SECONDS {
@@ -184,17 +210,22 @@ impl TerrainShowcase {
                 .remove_chunk(corner)
                 .map_err(|error| error.to_string())?;
             let coordinates = all_chunk_coordinates(&self.terrain);
-            let uploads = self.build_uploads(&coordinates)?;
-            let group = uploads
-                .iter()
-                .map(|upload| (upload.coordinate(), upload.renderer_data()))
-                .collect::<Vec<_>>();
-            renderer
-                .remove_terrain_chunks(id, &[[corner.x, corner.z]], &group)
-                .map_err(|error| format!("terrain corner removal failed: {error}"))?;
+            updates.push(TerrainUpdate {
+                removed: vec![[corner.x, corner.z]],
+                uploads: self.build_uploads(&coordinates)?,
+            });
             self.removed_corner = true;
         }
-        Ok(())
+        Ok(updates)
+    }
+
+    /// Cube transforms standing on the ground of the current revision.
+    pub fn occlusion_cubes(&self) -> Vec<glam::Mat4> {
+        cube_transforms(if self.replaced {
+            REPLACEMENT_REVISION
+        } else {
+            0.0
+        })
     }
 
     pub fn frame(&self) -> Option<TerrainFrame> {
@@ -214,27 +245,32 @@ impl TerrainShowcase {
         Ok(())
     }
 
-    fn upload_replacements(
-        &self,
-        renderer: &mut Renderer,
-        id: TerrainId,
-        coordinates: &[ChunkCoord],
-    ) -> Result<(), String> {
-        let uploads = self.build_uploads(coordinates)?;
-        let group = uploads
-            .iter()
-            .map(|upload| (upload.coordinate(), upload.renderer_data()))
-            .collect::<Vec<_>>();
-        renderer
-            .set_terrain_chunks(id, &group)
-            .map_err(|error| format!("terrain replacement failed: {error}"))
-    }
-
     fn build_uploads(&self, coordinates: &[ChunkCoord]) -> Result<Vec<TerrainChunkUpload>, String> {
         coordinates
             .iter()
             .map(|coord| convert_chunk(&self.terrain, *coord))
             .collect()
+    }
+}
+
+fn publish_update(
+    renderer: &mut Renderer,
+    id: TerrainId,
+    update: &TerrainUpdate,
+) -> Result<(), String> {
+    let group = update
+        .uploads
+        .iter()
+        .map(|upload| (upload.coordinate(), upload.renderer_data()))
+        .collect::<Vec<_>>();
+    if update.removed.is_empty() {
+        renderer
+            .set_terrain_chunks(id, &group)
+            .map_err(|error| format!("terrain replacement failed: {error}"))
+    } else {
+        renderer
+            .remove_terrain_chunks(id, &update.removed, &group)
+            .map_err(|error| format!("terrain corner removal failed: {error}"))
     }
 }
 
@@ -453,10 +489,15 @@ fn make_layer(id: usize, variation: TerrainTileVariation) -> LayerPixels {
             let core = 1.0 - smoothstep_f32(0.16, 0.76, patch_distance);
             let grain = texture_random(id, x, y, 9) - 0.5;
             let shade = 0.78 + patch * 0.30 + core * 0.16 + (patch_seed - 0.5) * 0.10;
+            let arrow_tint = if id == ARROW_LAYER && arrow_texel(x, y) {
+                1.6
+            } else {
+                1.0
+            };
             let height_value = layer_height(id, x, y);
             for base in COLORS[id] {
                 albedo.push(
-                    (f32::from(base) * (shade + grain * 0.10))
+                    (f32::from(base) * (shade * arrow_tint + grain * 0.10))
                         .round()
                         .clamp(0.0, 255.0) as u8,
                 );
@@ -490,7 +531,19 @@ fn make_layer(id: usize, variation: TerrainTileVariation) -> LayerPixels {
     }
 }
 
+/// Arrow pointing along +x in the middle of the tile. Rotating the tile by 90° changes the image.
+fn arrow_texel(x: i32, y: i32) -> bool {
+    let u = (x as f32 + 0.5) / TEXTURE_SIZE as f32;
+    let v = (y as f32 + 0.5) / TEXTURE_SIZE as f32;
+    let shaft = (v - 0.5).abs() < 0.09 && (0.12..0.6).contains(&u);
+    let head = (0.5..0.88).contains(&u) && (v - 0.5).abs() < (0.88 - u) * 0.6;
+    shaft || head
+}
+
 fn layer_height(id: usize, x: i32, y: i32) -> u8 {
+    if id == ARROW_LAYER {
+        return if arrow_texel(x, y) { 200 } else { 90 };
+    }
     let (distance, seed) = layer_blob(id, x, y);
     let center = 1.0 - smoothstep_f32(0.24, 0.88, distance);
     let rim = 1.0 - smoothstep_f32(0.82, 1.18, distance);
@@ -539,7 +592,12 @@ fn texture_random(id: usize, x: i32, y: i32, lane: u32) -> f32 {
     (value >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
+/// Cubes of the initial revision; `TerrainShowcase::occlusion_cubes` follows the replacement.
 pub fn occlusion_cubes() -> Vec<glam::Mat4> {
+    cube_transforms(0.0)
+}
+
+fn cube_transforms(revision: f64) -> Vec<glam::Mat4> {
     let mut cubes = Vec::with_capacity(96);
     for row in 0..8 {
         for column in 0..12 {
@@ -547,7 +605,7 @@ pub fn occlusion_cubes() -> Vec<glam::Mat4> {
             let global_z = 40.0 + row as f64 * 10.0;
             let world_x = global_x - 128.0;
             let world_z = global_z - 128.0;
-            let y = height_meters(global_x, global_z, 0.0) + 1.8;
+            let y = height_meters(global_x, global_z, revision) + 1.8;
             cubes.push(glam::Mat4::from_scale_rotation_translation(
                 glam::Vec3::splat(3.6),
                 glam::Quat::IDENTITY,
@@ -561,12 +619,12 @@ pub fn occlusion_cubes() -> Vec<glam::Mat4> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GRID_SIDE, HEIGHT_BAND_VERTICES, RENDERER_TERRAIN_BORDER, RENDERER_TERRAIN_CHUNK_CELLS,
-        RENDERER_TERRAIN_PALETTE_SLOTS, TEXTURE_SIZE, TerrainShowcase, TerrainTiling,
-        TerrainVariationProjections, all_chunk_coordinates, convert_chunk, height_meters,
-        make_layers, replacement_group,
+        ARROW_LAYER, CORNER_REMOVAL_SECONDS, HEIGHT_BAND_VERTICES, INITIAL_REPLACEMENT_SECONDS,
+        REPLACED_CHUNKS, REPLACEMENT_REVISION, TERRAIN_RESOURCE_CHUNK_CAPACITY, TEXTURE_SIZE,
+        TerrainShowcase, TerrainTiling, TerrainVariationProjections, all_chunk_coordinates,
+        convert_chunk, height_meters, make_layers, replacement_group,
     };
-    use engine_render::{TerrainChunkData, TerrainTileVariation};
+    use engine_render::TerrainTileVariation;
     use engine_terrain::{
         CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, GridRect, MAX_TERRAIN_LAYERS,
         TERRAIN_PALETTE_SIZE, Terrain, TerrainDesc, TerrainLayer,
@@ -597,19 +655,13 @@ mod tests {
 
     #[test]
     fn renderer_terrain_format_constants_match_engine_terrain() {
-        assert_eq!(RENDERER_TERRAIN_CHUNK_CELLS, CHUNK_CELLS);
-        assert_eq!(RENDERER_TERRAIN_BORDER, 1);
-        assert_eq!(RENDERER_TERRAIN_PALETTE_SLOTS, TERRAIN_PALETTE_SIZE);
-        assert_eq!(MAX_TERRAIN_LAYERS, 32);
-        assert_eq!(HEIGHT_BAND_VERTICES, CHUNK_VERTICES + 2);
-
-        // TerrainChunkData's public palette type encodes the renderer's fixed slot count.
-        let palette: [u8; TERRAIN_PALETTE_SIZE] = [u8::MAX; TERRAIN_PALETTE_SIZE];
-        let _data = TerrainChunkData {
-            heights_q: &[],
-            palette,
-            weights: [&[], &[]],
-        };
+        assert_eq!(engine_render::TERRAIN_CHUNK_CELLS, CHUNK_CELLS);
+        assert_eq!(engine_render::TERRAIN_PALETTE_SLOTS, TERRAIN_PALETTE_SIZE);
+        assert_eq!(engine_render::MAX_TERRAIN_LAYERS, MAX_TERRAIN_LAYERS);
+        assert_eq!(
+            engine_render::TERRAIN_BORDERED_VERTICES,
+            HEIGHT_BAND_VERTICES
+        );
         assert_eq!(CHUNK_VERTICES, CHUNK_CELLS + 1);
     }
 
@@ -652,8 +704,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut terrain = Terrain::new(descriptor(&neighbors)).unwrap();
         terrain.add_chunk(center).unwrap();
-        let replacement_heights =
-            vec![512_i64; GRID_SIDE.min(CHUNK_VERTICES) * GRID_SIDE.min(CHUNK_VERTICES)];
+        let replacement_heights = vec![512_i64; CHUNK_VERTICES * CHUNK_VERTICES];
         terrain
             .write_heights_q(
                 GridRect::new(0, 0, CHUNK_CELLS as i64 + 1, CHUNK_CELLS as i64 + 1),
@@ -772,5 +823,126 @@ mod tests {
                 "patch contrast was too low: {max} - {min}"
             );
         }
+    }
+
+    fn changed_by_replacement(chunk: [i32; 2]) -> bool {
+        let first_x = i64::from(chunk[0]) * CHUNK_CELLS as i64;
+        let first_z = i64::from(chunk[1]) * CHUNK_CELLS as i64;
+        (0..=CHUNK_CELLS as i64).any(|dz| {
+            (0..=CHUNK_CELLS as i64).any(|dx| {
+                let (x, z) = ((first_x + dx) as f64, (first_z + dz) as f64);
+                (height_meters(x, z, 0.0) - height_meters(x, z, REPLACEMENT_REVISION)).abs() > 1e-6
+            })
+        })
+    }
+
+    #[test]
+    fn replacement_seeds_are_exactly_the_chunks_whose_heights_change() {
+        let changed = (-1..=1)
+            .flat_map(|z| (-1..=1).map(move |x| [x, z]))
+            .filter(|chunk| changed_by_replacement(*chunk))
+            .collect::<Vec<_>>();
+        assert_eq!(changed, REPLACED_CHUNKS.to_vec());
+    }
+
+    #[test]
+    fn replacement_group_holds_every_changed_chunk_and_its_neighbors() {
+        let mut showcase =
+            TerrainShowcase::new(TerrainTiling::Voronoi, TerrainVariationProjections::All).unwrap();
+        let updates = showcase.due_updates(INITIAL_REPLACEMENT_SECONDS).unwrap();
+        let [replacement] = updates.as_slice() else {
+            panic!("expected one replacement publication");
+        };
+        let group = replacement
+            .uploads
+            .iter()
+            .map(|upload| [upload.coord.x, upload.coord.z])
+            .collect::<Vec<_>>();
+        assert_eq!(group.len(), 9);
+        for [x, z] in REPLACED_CHUNKS {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let neighbor = [x + dx, z + dz];
+                    let in_grid = neighbor.iter().all(|c| (-1..=1).contains(c));
+                    assert!(
+                        !in_grid || group.contains(&neighbor),
+                        "missing {neighbor:?} for changed chunk [{x}, {z}]"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_and_corner_removal_in_one_advance_fit_the_chunk_capacity() {
+        let mut showcase =
+            TerrainShowcase::new(TerrainTiling::Voronoi, TerrainVariationProjections::All).unwrap();
+        let initial = all_chunk_coordinates(&showcase.terrain).len();
+        // A slow frame or a minimised window can make both steps due in the same call.
+        let updates = showcase.due_updates(CORNER_REMOVAL_SECONDS + 1.0).unwrap();
+        assert_eq!(updates.len(), 2);
+        let uploads = updates
+            .iter()
+            .map(|update| update.uploads.len())
+            .sum::<usize>();
+        let needed = initial + uploads;
+        assert!(
+            needed <= TERRAIN_RESOURCE_CHUNK_CAPACITY as usize,
+            "{needed} layers needed without reclaiming, capacity {TERRAIN_RESOURCE_CHUNK_CAPACITY}"
+        );
+    }
+
+    #[test]
+    fn occlusion_cubes_stay_on_the_ground_after_the_replacement() {
+        let mut showcase =
+            TerrainShowcase::new(TerrainTiling::Voronoi, TerrainVariationProjections::All).unwrap();
+        let before = showcase.occlusion_cubes();
+        showcase.due_updates(INITIAL_REPLACEMENT_SECONDS).unwrap();
+        let after = showcase.occlusion_cubes();
+        assert_eq!(before.len(), after.len());
+        assert!(
+            before
+                .iter()
+                .zip(&after)
+                .any(|(old, new)| new.w_axis.y > old.w_axis.y + 1.0),
+            "replacement must raise some cube"
+        );
+        for cube in &after {
+            let position = cube.w_axis.truncate();
+            let ground = height_meters(
+                f64::from(position.x) + 128.0,
+                f64::from(position.z) + 128.0,
+                REPLACEMENT_REVISION,
+            ) as f32;
+            assert!((position.y - (ground + 1.8)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn arrow_layer_looks_different_after_a_quarter_turn() {
+        let layers = make_layers(TerrainTiling::Voronoi);
+        assert_eq!(
+            layers[ARROW_LAYER].variation,
+            TerrainTileVariation::QuarterTurns
+        );
+        let size = TEXTURE_SIZE as usize;
+        let albedo = &layers[ARROW_LAYER].albedo;
+        let mut difference = 0.0_f32;
+        for y in 0..size {
+            for x in 0..size {
+                let original = (y * size + x) * 4;
+                let rotated = (x * size + (size - 1 - y)) * 4;
+                for channel in 0..3 {
+                    difference += (f32::from(albedo[original + channel])
+                        - f32::from(albedo[rotated + channel]))
+                    .abs();
+                }
+            }
+        }
+        let mean = difference / (size * size * 3) as f32;
+        assert!(
+            mean > 5.0,
+            "quarter turn barely changes the arrow tile: {mean}"
+        );
     }
 }

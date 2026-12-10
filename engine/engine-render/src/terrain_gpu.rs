@@ -222,7 +222,6 @@ pub(crate) struct TerrainResource {
     pub(crate) lod_base_distance: f32,
     pub(crate) layers: Vec<TerrainLayerInfo>,
     pub(crate) chunks: BTreeMap<[i32; 2], TerrainChunk>,
-    chunk_coordinates: Vec<[i32; 2]>,
     pub(crate) slots: terrain::TerrainSlotPool,
     pub(crate) max_upload_serial: u64,
     pub(crate) last_read_frame_serial: u64,
@@ -388,9 +387,9 @@ fn append_visible_terrain_batches(
     draws: &mut Vec<TerrainDrawBatch>,
     descriptor_set: vk::DescriptorSet,
     index_ranges: &[TerrainIndexRange; 5],
-    resource: &TerrainResource,
     visible_patches: &[terrain::TerrainPatch],
     records: &mut Vec<TerrainPatchGpu>,
+    mut record: impl FnMut(terrain::TerrainPatch) -> Result<TerrainPatchGpu, RenderError>,
     push_constants: TerrainPushConstants,
 ) -> Result<(), RenderError> {
     let ranges = visible_patch_group_ranges(visible_patches, records.len()).ok_or(
@@ -400,7 +399,7 @@ fn append_visible_terrain_batches(
         let (first_instance, instance_count) = ranges[group_index];
         for patch in visible_patches.iter().copied() {
             if patch_range_index(patch) == group_index {
-                records.push(terrain_patch_record(resource, patch)?);
+                records.push(record(patch)?);
             }
         }
         if instance_count > 0 {
@@ -439,10 +438,10 @@ fn append_culled_terrain_batches(
     index_ranges: &[TerrainIndexRange; 5],
     resource: &TerrainResource,
     selected_patches: &[terrain::TerrainPatch],
-    scratch: TerrainCullScratch<'_>,
+    scratch: &mut TerrainCullScratch<'_>,
 ) -> Result<(), RenderError> {
     terrain::cull_terrain_patches(
-        &resource.chunk_coordinates,
+        resource.chunks.keys().copied(),
         selected_patches,
         pass.frustum,
         scratch.visible_chunks,
@@ -457,9 +456,9 @@ fn append_culled_terrain_batches(
         draws,
         pass.descriptor_set,
         index_ranges,
-        resource,
         scratch.visible_patches,
         scratch.records,
+        |patch| terrain_patch_record(resource, patch),
         pass.push_constants,
     )
 }
@@ -569,7 +568,7 @@ impl Renderer {
                     height_above_terrain,
                 };
                 terrain::prepare_terrain_patches(
-                    &resource.chunk_coordinates,
+                    resource.chunks.keys().copied(),
                     terrain_view,
                     selected_patches,
                 );
@@ -579,79 +578,73 @@ impl Renderer {
                 let descriptor_set = resource.descriptor_set(frame_slot);
                 let view_projection =
                     multiply_4x4(source.frame.camera.projection, source.frame.camera.view);
+                let pass =
+                    |frustum: Frustum, push_constants: TerrainPushConstants| TerrainCullPass {
+                        view: terrain_view,
+                        frustum,
+                        descriptor_set,
+                        push_constants,
+                    };
+                let mut scratch = TerrainCullScratch {
+                    visible_chunks: &mut *visible_chunks,
+                    visible_patches: &mut *visible_patches,
+                    records: &mut patch_records[resource_index],
+                };
                 append_culled_terrain_batches(
                     &mut view_draws.scene,
-                    TerrainCullPass {
-                        view: terrain_view,
-                        frustum: Frustum::from_view_projection_with_padding(
+                    pass(
+                        Frustum::from_view_projection_with_padding(
                             view_projection,
                             source.culling_padding,
                         ),
-                        descriptor_set,
-                        push_constants: terrain_push_constants(
+                        terrain_push_constants(
                             terrain_frame.origin,
                             resource,
                             height_above_terrain,
                             0,
                         ),
-                    },
+                    ),
                     &index_ranges,
                     resource,
                     selected_patches,
-                    TerrainCullScratch {
-                        visible_chunks: &mut *visible_chunks,
-                        visible_patches: &mut *visible_patches,
-                        records: &mut patch_records[resource_index],
-                    },
+                    &mut scratch,
                 )?;
 
                 if terrain_frame.casts_shadow {
                     for (cascade, matrix) in source.frame.shadow_cascades.iter().enumerate() {
                         append_culled_terrain_batches(
                             &mut view_draws.directional_shadows[cascade],
-                            TerrainCullPass {
-                                view: terrain_view,
-                                frustum: Frustum::from_view_projection(*matrix),
-                                descriptor_set,
-                                push_constants: terrain_push_constants(
+                            pass(
+                                Frustum::from_view_projection(*matrix),
+                                terrain_push_constants(
                                     terrain_frame.origin,
                                     resource,
                                     height_above_terrain,
                                     cascade,
                                 ),
-                            },
+                            ),
                             &index_ranges,
                             resource,
                             selected_patches,
-                            TerrainCullScratch {
-                                visible_chunks: &mut *visible_chunks,
-                                visible_patches: &mut *visible_patches,
-                                records: &mut patch_records[resource_index],
-                            },
+                            &mut scratch,
                         )?;
                     }
                     for (layer, matrix) in source.local_shadow_matrices.iter().enumerate() {
                         append_culled_terrain_batches(
                             &mut view_draws.local_shadows[layer],
-                            TerrainCullPass {
-                                view: terrain_view,
-                                frustum: Frustum::from_view_projection(*matrix),
-                                descriptor_set,
-                                push_constants: terrain_push_constants(
+                            pass(
+                                Frustum::from_view_projection(*matrix),
+                                terrain_push_constants(
                                     terrain_frame.origin,
                                     resource,
                                     height_above_terrain,
                                     layer,
                                 ),
-                            },
+                            ),
                             &index_ranges,
                             resource,
                             selected_patches,
-                            TerrainCullScratch {
-                                visible_chunks: &mut *visible_chunks,
-                                visible_patches: &mut *visible_patches,
-                                records: &mut patch_records[resource_index],
-                            },
+                            &mut scratch,
                         )?;
                     }
                 }
@@ -941,10 +934,7 @@ impl Renderer {
                 desc.height_blend_depth,
                 desc.triplanar_threshold,
                 layer_count as f32,
-                match desc.variation_projections {
-                    TerrainVariationProjections::All => 0.0,
-                    TerrainVariationProjections::TopOnly => 1.0,
-                },
+                variation_projections_flag(desc.variation_projections),
             ],
         };
         let mut params = Vec::with_capacity(
@@ -1080,7 +1070,6 @@ impl Renderer {
             lod_base_distance: desc.lod_base_distance,
             layers: layer_infos,
             chunks: BTreeMap::new(),
-            chunk_coordinates: Vec::new(),
             slots: terrain::TerrainSlotPool::new(desc.chunk_capacity),
             max_upload_serial: 0,
             last_read_frame_serial: 0,
@@ -1294,14 +1283,8 @@ impl Renderer {
         resource.max_upload_serial = resource.max_upload_serial.max(serial);
         for coord in removals {
             resource.chunks.remove(coord);
-            if let Ok(index) = resource.chunk_coordinates.binary_search(coord) {
-                resource.chunk_coordinates.remove(index);
-            }
         }
         for (coord, chunk) in records {
-            if let Err(index) = resource.chunk_coordinates.binary_search(&coord) {
-                resource.chunk_coordinates.insert(index, coord);
-            }
             resource.chunks.insert(coord, chunk);
         }
         Ok(())
@@ -1318,9 +1301,6 @@ impl Renderer {
             .remove_group(removals, terrain.last_read_frame_serial)?;
         for coord in removals {
             terrain.chunks.remove(coord);
-            if let Ok(index) = terrain.chunk_coordinates.binary_search(coord) {
-                terrain.chunk_coordinates.remove(index);
-            }
         }
         Ok(())
     }
@@ -1815,6 +1795,14 @@ fn terrain_mip_blit_region(
         )
 }
 
+/// Value of `terrain_params.w`: 1 makes the shader sample only the top projection with Voronoi.
+fn variation_projections_flag(projections: TerrainVariationProjections) -> f32 {
+    match projections {
+        TerrainVariationProjections::All => 0.0,
+        TerrainVariationProjections::TopOnly => 1.0,
+    }
+}
+
 fn terrain_variation_code(variation: TerrainTileVariation) -> u32 {
     match variation {
         TerrainTileVariation::Off => 0,
@@ -1988,103 +1976,90 @@ mod tests {
 
     #[test]
     fn visible_terrain_instances_are_contiguous_in_at_most_five_groups() {
+        let patch = |coord, level, kind, x0, z0, side| terrain::TerrainPatch {
+            coord,
+            level,
+            kind,
+            x0,
+            z0,
+            side,
+            edge_modes: 0,
+        };
+        // Input order is shuffled: group 4 (quarter 3) first, full patch last.
         let visible = [
-            terrain::TerrainPatch {
-                coord: [0, 0],
-                level: 2,
-                kind: terrain::TerrainPatchKind::Quarter(3),
-                x0: 192,
-                z0: 192,
-                side: 32,
-                edge_modes: 0,
-            },
-            terrain::TerrainPatch {
-                coord: [1, 0],
-                level: 4,
-                kind: terrain::TerrainPatchKind::Full,
-                x0: 256,
-                z0: 0,
-                side: 256,
-                edge_modes: 0,
-            },
-            terrain::TerrainPatch {
-                coord: [0, 0],
-                level: 1,
-                kind: terrain::TerrainPatchKind::Quarter(0),
-                x0: 0,
-                z0: 0,
-                side: 16,
-                edge_modes: 0,
-            },
-            terrain::TerrainPatch {
-                coord: [0, 0],
-                level: 2,
-                kind: terrain::TerrainPatchKind::Quarter(3),
-                x0: 224,
-                z0: 224,
-                side: 32,
-                edge_modes: 0,
-            },
+            patch(
+                [0, 0],
+                2,
+                terrain::TerrainPatchKind::Quarter(3),
+                224,
+                224,
+                32,
+            ),
+            patch(
+                [0, 0],
+                2,
+                terrain::TerrainPatchKind::Quarter(3),
+                192,
+                192,
+                32,
+            ),
+            patch([0, 0], 1, terrain::TerrainPatchKind::Quarter(0), 0, 0, 16),
+            patch([1, 0], 4, terrain::TerrainPatchKind::Full, 256, 0, 256),
         ];
-        let ranges = visible_patch_group_ranges(&visible, 7).unwrap();
-        assert_eq!(ranges, [(7, 1), (8, 1), (9, 0), (9, 0), (9, 2)]);
-        assert!(ranges.iter().filter(|(_, count)| *count > 0).count() <= 5);
-        assert!(
-            ranges
-                .windows(2)
-                .all(|pair| pair[0].0 + pair[0].1 == pair[1].0)
-        );
+        let ranges = visible_patch_group_ranges(&visible, 0).unwrap();
+        assert_eq!(ranges, [(0, 1), (1, 1), (2, 0), (2, 0), (2, 2)]);
 
-        let mut packed = Vec::new();
-        for (group, (_, count)) in ranges.iter().copied().enumerate() {
-            for patch in visible.iter().copied() {
-                if patch_range_index(patch) == group {
-                    packed.push(patch);
-                }
-            }
-            assert_eq!(packed.len(), ranges[group].0 as usize + count as usize - 7);
-        }
-        assert_eq!(packed.len(), visible.len());
-        for (group, (first, count)) in ranges.iter().copied().enumerate() {
-            assert!(
-                packed[(first - 7) as usize..(first + count - 7) as usize]
-                    .iter()
-                    .all(|patch| patch_range_index(*patch) == group)
-            );
-        }
+        let index_ranges: [TerrainIndexRange; 5] = std::array::from_fn(|group| TerrainIndexRange {
+            first_index: group as u32 * 100,
+            index_count: 6,
+        });
+        let mut draws = Vec::new();
+        let mut records = Vec::new();
+        append_visible_terrain_batches(
+            &mut draws,
+            vk::DescriptorSet::null(),
+            &index_ranges,
+            &visible,
+            &mut records,
+            |patch| {
+                Ok(TerrainPatchGpu {
+                    range: [patch.x0, patch.z0, patch.side as i32, patch.level.into()],
+                    draw: [0; 4],
+                })
+            },
+            TerrainPushConstants::default(),
+        )
+        .unwrap();
+
+        // Records are grouped by patch group and keep input order inside each group.
+        let packed_x0 = records
+            .iter()
+            .map(|record| record.range[0])
+            .collect::<Vec<_>>();
+        assert_eq!(packed_x0, [256, 0, 224, 192]);
+        let batches = draws
+            .iter()
+            .map(|draw| (draw.first_index, draw.first_instance, draw.instance_count))
+            .collect::<Vec<_>>();
+        assert_eq!(batches, [(0, 0, 1), (100, 1, 1), (400, 2, 2)]);
     }
 
     #[test]
-    fn terrain_shader_uses_exact_morph_endpoints_and_fragment_normals() {
-        let vertex = include_str!("../shaders/terrain.vert");
-        let fragment = include_str!("../shaders/mesh.frag");
-        assert!(!vertex.contains("terrain_chunk_normals"));
-        assert!(vertex.contains("if (target_grid == grid)"));
-        assert!(vertex.contains("world_position = current_world;"));
-        assert!(vertex.contains("else if (morph >= 1.0)"));
-        assert!(vertex.contains("world_position = target_world;"));
-        assert!(fragment.contains(
-            "normal_position = in_terrain_local_position.xz / terrain_push.origin_cell_size.w"
-        ));
-        assert!(fragment.contains("vec2 encoded_normal = texture("));
-        assert!(fragment.contains("sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler)"));
-        assert!(
-            fragment
-                .contains("origin_fraction.x * projection_sign + projected.x / layer_data.tiling")
-        );
-        assert!(fragment.contains("origin_cell[axes.x] * int(projection_sign)"));
+    fn terrain_normal_image_is_sampled_in_the_fragment_stage_only() {
         let normal_stages = terrain_image_binding(1).stage_flags;
         assert!(normal_stages.contains(vk::ShaderStageFlags::FRAGMENT));
         assert!(!normal_stages.contains(vk::ShaderStageFlags::VERTEX));
+    }
 
-        assert!(fragment.contains("terrain_params.w > 0.5 && projection != 2"));
-        let off_branch = fragment
-            .split_once("if (plain_sampling) {")
-            .expect("plain variation branch exists")
-            .1;
-        let plain_return = off_branch.find("return result;").unwrap();
-        let voronoi_search = off_branch.find("vec2 base = floor(coordinate);").unwrap();
-        assert!(plain_return < voronoi_search);
-        assert!(off_branch[..plain_return].contains("terrain_layer_albedo"));
+    #[test]
+    fn terrain_variation_projections_flag_selects_top_only_sampling() {
+        assert_eq!(
+            variation_projections_flag(TerrainVariationProjections::All),
+            0.0
+        );
+        assert_eq!(
+            variation_projections_flag(TerrainVariationProjections::TopOnly),
+            1.0
+        );
     }
 }

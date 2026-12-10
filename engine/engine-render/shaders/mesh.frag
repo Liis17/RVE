@@ -666,19 +666,18 @@ Surface terrain_surface() {
     vec3 local_dx = dFdx(in_terrain_local_position);
     vec3 local_dy = dFdy(in_terrain_local_position);
     uint chunk_slot = in_terrain_chunk_slot;
-    vec2 normal_position = in_terrain_local_position.xz / terrain_push.origin_cell_size.w;
-    vec2 normal_uv = (normal_position + vec2(0.5)) / 257.0;
-    vec2 encoded_normal = texture(
+    vec2 weight_position = in_terrain_local_position.xz / terrain_push.origin_cell_size.w;
+    vec2 weight_uv = (weight_position + vec2(0.5)) / 257.0;
+    vec2 encoded_normal = textureLod(
         sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler),
-        vec3(normal_uv, float(terrain_chunk_table.chunks[chunk_slot].layer))
+        vec3(weight_uv, float(terrain_chunk_table.chunks[chunk_slot].layer)),
+        0.0
     ).rg;
     float normal_y = sqrt(max(1.0 - dot(encoded_normal, encoded_normal), 0.0));
     vec3 geometric_normal = safe_normalize(
         vec3(encoded_normal.x, normal_y, encoded_normal.y),
         vec3(0.0, 1.0, 0.0)
     );
-    vec2 weight_position = in_terrain_local_position.xz / terrain_push.origin_cell_size.w;
-    vec2 weight_uv = (weight_position + vec2(0.5)) / 257.0;
     vec2 weight_dx = local_dx.xz / terrain_push.origin_cell_size.w / 257.0;
     vec2 weight_dy = local_dy.xz / terrain_push.origin_cell_size.w / 257.0;
     vec3 chunk_uv = vec3(weight_uv, float(terrain_chunk_table.chunks[chunk_slot].layer));
