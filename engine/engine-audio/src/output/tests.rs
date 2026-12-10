@@ -58,6 +58,7 @@ impl AcousticBackend for DropProbeBackend {
         _slot: usize,
         _spatializer: Spatializer,
         _direction: [f32; 3],
+        _direct: &crate::acoustic::DirectParams,
         _input: &[f32; ACOUSTIC_BLOCK_FRAMES],
         output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
     ) {
@@ -70,6 +71,7 @@ impl AcousticBackend for DropProbeBackend {
         previous: Spatializer,
         current: Spatializer,
         direction: [f32; 3],
+        direct: &crate::acoustic::DirectParams,
         inputs: (&[f32; ACOUSTIC_BLOCK_FRAMES], &[f32; ACOUSTIC_BLOCK_FRAMES]),
         outputs: (
             &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
@@ -78,8 +80,22 @@ impl AcousticBackend for DropProbeBackend {
     ) {
         let (previous_input, current_input) = inputs;
         let (previous_output, current_output) = outputs;
-        self.process_voice(slot, previous, direction, previous_input, previous_output);
-        self.process_voice(slot, current, direction, current_input, current_output);
+        self.process_voice(
+            slot,
+            previous,
+            direction,
+            direct,
+            previous_input,
+            previous_output,
+        );
+        self.process_voice(
+            slot,
+            current,
+            direction,
+            direct,
+            current_input,
+            current_output,
+        );
     }
 }
 

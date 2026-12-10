@@ -1,7 +1,7 @@
 use super::*;
 use crate::acoustic::{
-    ACOUSTIC_BLOCK_FRAMES, MAX_STEAM_AUDIO_VOICES, Spatializer, StatefulAcousticBackend,
-    StatefulAcousticEvent, TestAcousticBackend,
+    ACOUSTIC_BLOCK_FRAMES, DirectParams, MAX_STEAM_AUDIO_VOICES, Spatializer,
+    StatefulAcousticBackend, StatefulAcousticEvent, TestAcousticBackend,
 };
 use crate::stream::Frame;
 use rtrb::PushError;
@@ -1514,7 +1514,7 @@ fn spatializer_switch_does_not_jump_for_a_rear_source_at_half_blend() {
         .abs()
         .max((before[before.len() - 1] - after[1]).abs());
     assert!(jump < 0.01, "rear mode transition jumped by {jump}");
-    assert_eq!(probe.direct_applications(), direct_before + 1);
+    assert_eq!(probe.direct_applications(), direct_before + 2);
 }
 
 #[test]
@@ -1532,11 +1532,11 @@ fn previous_spatializer_keeps_processing_its_own_input_during_a_transition() {
         },
     );
     let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES * 3);
-    let steady_hrtf_input = probe.last_direct_input();
+    let steady_hrtf_input = probe.last_direct_input(Spatializer::Hrtf);
     mixer.apply(MixerCommand::SetSpatializer(Spatializer::Panning));
     let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
 
-    let previous_input = probe.last_direct_input();
+    let previous_input = probe.last_direct_input(Spatializer::Hrtf);
     assert!(
         (previous_input - steady_hrtf_input).abs() < 1e-6,
         "HRTF received {previous_input} during the transition instead of its own {steady_hrtf_input}"
@@ -1567,7 +1567,7 @@ fn spatializer_switch_does_not_jump_for_stereo_dry_at_half_blend() {
         .abs()
         .max((before[before.len() - 1] - after[1]).abs());
     assert!(jump < 0.01, "stereo dry transition jumped by {jump}");
-    assert_eq!(probe.direct_applications(), direct_before + 1);
+    assert_eq!(probe.direct_applications(), direct_before + 2);
 }
 
 #[test]
@@ -1854,7 +1854,7 @@ fn virtualized_voice_keeps_its_dsp_slot_until_its_fade_out_finishes() {
 }
 
 #[test]
-fn spatializer_switches_reset_the_incoming_effect_and_apply_direct_once() {
+fn spatializer_switches_reset_the_incoming_effect_and_apply_direct_per_mode() {
     let (mut mixer, probe) = stateful_acoustic_mixer(Spatializer::Hrtf);
     play(
         &mut mixer,
@@ -1883,7 +1883,7 @@ fn spatializer_switches_reset_the_incoming_effect_and_apply_direct_once() {
             event,
             StatefulAcousticEvent::ProcessPair(_, _, current, _) if *current == spatializer
         )));
-        assert_eq!(probe.direct_applications(), calls_before + 1);
+        assert_eq!(probe.direct_applications(), calls_before + 2);
         previous = current;
     }
 }
@@ -2110,4 +2110,55 @@ fn hundreds_of_tail_replacements_survive_full_ended_and_retired_rings() {
     assert_eq!(ids, (1..=(VOICE_SLOTS * 4) as u64).collect::<Vec<_>>());
     assert_eq!(mixer.ended_overflows(), 0);
     assert_eq!(mixer.retired_overflows(), 0);
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+#[test]
+fn occluded_spatializer_transition_filters_both_modes_without_a_level_jump() {
+    for (from, to) in [
+        (Spatializer::Hrtf, Spatializer::Panning),
+        (Spatializer::Panning, Spatializer::Hrtf),
+    ] {
+        let (mut mixer, _) = stateful_acoustic_mixer(from);
+        play(
+            &mut mixer,
+            1,
+            0,
+            clip(RATE, 1, vec![0.4; ACOUSTIC_BLOCK_FRAMES * 16]),
+            spatial_request(true),
+        );
+        let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+        mixer.voices[0].as_mut().unwrap().direct = DirectParams {
+            occlusion: 0.2,
+            transmission: [0.0; 3],
+            air_absorption: [1.0; 3],
+        };
+        let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES * 2);
+        let before = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+        mixer.apply(MixerCommand::SetSpatializer(to));
+        let during = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+        let after = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES * 2);
+
+        let occluded_before = rms(&before[before.len() - 64..]);
+        assert!(occluded_before > 0.0);
+        for (label, window) in [
+            ("transition end", &during[during.len() - 64..]),
+            ("after transition", &after[after.len() - 64..]),
+        ] {
+            let level = rms(window);
+            let mode_gain = |mode| if mode == Spatializer::Hrtf { 0.75 } else { 1.0 };
+            let expected = occluded_before * mode_gain(to) / mode_gain(from);
+            assert!(
+                (level - expected).abs() < expected * 0.1,
+                "{from:?}->{to:?} {label}: level {level}, expected about {expected}"
+            );
+        }
+        let jump = (before[before.len() - 2] - during[0])
+            .abs()
+            .max((before[before.len() - 1] - during[1]).abs());
+        assert!(jump < 0.01, "{from:?}->{to:?} jumped by {jump}");
+    }
 }

@@ -7,7 +7,8 @@
 //! через [`Mixer::drain_retired`]. Граница с потоком `rve-audio` — SPSC-кольца `rtrb`.
 
 use crate::acoustic::{
-    ACOUSTIC_BLOCK_FRAMES, ACOUSTIC_DSP_SLOTS, AcousticBackend, MAX_STEAM_AUDIO_VOICES, Spatializer,
+    ACOUSTIC_BLOCK_FRAMES, ACOUSTIC_DSP_SLOTS, AcousticBackend, DirectParams,
+    MAX_STEAM_AUDIO_VOICES, Spatializer,
 };
 use crate::decode::Clip;
 use crate::effects::Bus;
@@ -306,6 +307,8 @@ struct Voice {
     dsp_slot: usize,
     /// Whether this voice used the acoustic route in the previous rendered block.
     acoustic_selected: bool,
+    /// Latest direct-path simulation result accepted for this voice.
+    direct: DirectParams,
     /// Whether the voice has produced any output, so its first acoustic block has no route fade.
     has_rendered: bool,
     emitter_slot: usize,
@@ -754,6 +757,7 @@ impl Mixer {
             force_mono: request.force_mono,
             dsp_slot,
             acoustic_selected: false,
+            direct: DirectParams::NEUTRAL,
             has_rendered: false,
             emitter_slot: emitter,
             gain: 0.0,
@@ -1393,6 +1397,7 @@ fn mix_voice_acoustic(
             config.previous_spatializer,
             config.spatializer,
             direction,
+            &voice.direct,
             (previous_input, current_input),
             (&mut previous, &mut processed),
         );
@@ -1401,6 +1406,7 @@ fn mix_voice_acoustic(
             config.slot,
             config.spatializer,
             direction,
+            &voice.direct,
             current_input,
             &mut processed,
         );

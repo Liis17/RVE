@@ -1,6 +1,8 @@
 use super::ffi::*;
 use super::loader::SteamApi;
-use crate::acoustic::{ACOUSTIC_BLOCK_FRAMES, ACOUSTIC_DSP_SLOTS, AcousticBackend, Spatializer};
+use crate::acoustic::{
+    ACOUSTIC_BLOCK_FRAMES, ACOUSTIC_DSP_SLOTS, AcousticBackend, DirectParams, Spatializer,
+};
 use std::ptr;
 use std::sync::Arc;
 
@@ -8,7 +10,9 @@ pub(crate) struct SteamBackend {
     api: Arc<SteamApi>,
     context: IPLContext,
     hrtf: IPLHRTF,
-    direct_effects: [IPLDirectEffect; ACOUSTIC_DSP_SLOTS],
+    /// One direct effect per spatializer mode, so a mode transition filters both inputs with
+    /// the current parameters without mixing their histories.
+    direct_effects: [[IPLDirectEffect; ACOUSTIC_DSP_SLOTS]; 2],
     binaural_effects: [IPLBinauralEffect; ACOUSTIC_DSP_SLOTS],
     panning_effects: [IPLPanningEffect; ACOUSTIC_DSP_SLOTS],
     input: IPLAudioBuffer,
@@ -32,7 +36,7 @@ impl SteamBackend {
             api,
             context: ptr::null_mut(),
             hrtf: ptr::null_mut(),
-            direct_effects: [ptr::null_mut(); ACOUSTIC_DSP_SLOTS],
+            direct_effects: [[ptr::null_mut(); ACOUSTIC_DSP_SLOTS]; 2],
             binaural_effects: [ptr::null_mut(); ACOUSTIC_DSP_SLOTS],
             panning_effects: [ptr::null_mut(); ACOUSTIC_DSP_SLOTS],
             input: empty_buffer(),
@@ -105,16 +109,18 @@ impl SteamBackend {
             },
         };
         for slot in 0..ACOUSTIC_DSP_SLOTS {
-            let mut direct = direct_settings;
-            let status = unsafe {
-                (self.api.direct_effect_create)(
-                    self.context,
-                    &mut audio_settings,
-                    &mut direct,
-                    &mut self.direct_effects[slot],
-                )
-            };
-            check_status("iplDirectEffectCreate", status)?;
+            for mode in 0..2 {
+                let mut direct = direct_settings;
+                let status = unsafe {
+                    (self.api.direct_effect_create)(
+                        self.context,
+                        &mut audio_settings,
+                        &mut direct,
+                        &mut self.direct_effects[mode][slot],
+                    )
+                };
+                check_status("iplDirectEffectCreate", status)?;
+            }
 
             let mut binaural = binaural_settings;
             let status = unsafe {
@@ -141,27 +147,23 @@ impl SteamBackend {
         Ok(())
     }
 
-    fn apply_direct(&mut self, slot: usize, input: &[f32; ACOUSTIC_BLOCK_FRAMES]) {
+    fn apply_direct(
+        &mut self,
+        slot: usize,
+        spatializer: Spatializer,
+        params: &DirectParams,
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+    ) {
         unsafe {
             ptr::copy_nonoverlapping(input.as_ptr(), *self.input.data, ACOUSTIC_BLOCK_FRAMES);
         }
-        let mut direct_params = neutral_direct_params();
+        let mut direct_params = direct_effect_params(params);
         unsafe {
             (self.api.direct_effect_apply)(
-                self.direct_effects[slot],
+                self.direct_effects[spatializer as usize][slot],
                 &mut direct_params,
                 &mut self.input,
                 &mut self.direct_output,
-            );
-        }
-    }
-
-    fn set_direct_output(&mut self, input: &[f32; ACOUSTIC_BLOCK_FRAMES]) {
-        unsafe {
-            ptr::copy_nonoverlapping(
-                input.as_ptr(),
-                *self.direct_output.data,
-                ACOUSTIC_BLOCK_FRAMES,
             );
         }
     }
@@ -230,7 +232,7 @@ impl AcousticBackend for SteamBackend {
         }
         reset_slot_effects(
             slot,
-            self.direct_effects[slot],
+            [self.direct_effects[0][slot], self.direct_effects[1][slot]],
             self.binaural_effects[slot],
             self.panning_effects[slot],
             self.api.direct_effect_reset,
@@ -246,8 +248,10 @@ impl AcousticBackend for SteamBackend {
         reset_spatializer_effect(
             slot,
             spatializer,
+            self.direct_effects[spatializer as usize][slot],
             self.binaural_effects[slot],
             self.panning_effects[slot],
+            self.api.direct_effect_reset,
             self.api.binaural_effect_reset,
             self.api.panning_effect_reset,
         );
@@ -258,6 +262,7 @@ impl AcousticBackend for SteamBackend {
         slot: usize,
         spatializer: Spatializer,
         direction: [f32; 3],
+        direct: &DirectParams,
         input: &[f32; ACOUSTIC_BLOCK_FRAMES],
         output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
     ) {
@@ -265,7 +270,7 @@ impl AcousticBackend for SteamBackend {
             output.fill(0.0);
             return;
         }
-        self.apply_direct(slot, input);
+        self.apply_direct(slot, spatializer, direct, input);
         self.apply_spatializer(
             slot,
             spatializer,
@@ -284,6 +289,7 @@ impl AcousticBackend for SteamBackend {
         previous: Spatializer,
         current: Spatializer,
         direction: [f32; 3],
+        direct: &DirectParams,
         inputs: (&[f32; ACOUSTIC_BLOCK_FRAMES], &[f32; ACOUSTIC_BLOCK_FRAMES]),
         outputs: (
             &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
@@ -297,20 +303,42 @@ impl AcousticBackend for SteamBackend {
             current_output.fill(0.0);
             return;
         }
-        self.apply_direct(slot, previous_input);
         let direction = IPLVector3 {
             x: direction[0],
             y: direction[1],
             z: direction[2],
         };
+        self.apply_direct(slot, previous, direct, previous_input);
         self.apply_spatializer(slot, previous, direction, previous_output);
-        self.set_direct_output(current_input);
+        self.apply_direct(slot, current, direct, current_input);
         self.apply_spatializer(slot, current, direction, current_output);
     }
 }
 
 fn reset_slot_effects(
     slot: usize,
+    direct: [IPLDirectEffect; 2],
+    binaural: IPLBinauralEffect,
+    panning: IPLPanningEffect,
+    direct_reset: IplDirectEffectResetFn,
+    binaural_reset: IplBinauralEffectResetFn,
+    panning_reset: IplPanningEffectResetFn,
+) {
+    if slot >= ACOUSTIC_DSP_SLOTS {
+        return;
+    }
+    unsafe {
+        direct_reset(direct[0]);
+        direct_reset(direct[1]);
+        binaural_reset(binaural);
+        panning_reset(panning);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reset_spatializer_effect(
+    slot: usize,
+    spatializer: Spatializer,
     direct: IPLDirectEffect,
     binaural: IPLBinauralEffect,
     panning: IPLPanningEffect,
@@ -323,23 +351,6 @@ fn reset_slot_effects(
     }
     unsafe {
         direct_reset(direct);
-        binaural_reset(binaural);
-        panning_reset(panning);
-    }
-}
-
-fn reset_spatializer_effect(
-    slot: usize,
-    spatializer: Spatializer,
-    binaural: IPLBinauralEffect,
-    panning: IPLPanningEffect,
-    binaural_reset: IplBinauralEffectResetFn,
-    panning_reset: IplPanningEffectResetFn,
-) {
-    if slot >= ACOUSTIC_DSP_SLOTS {
-        return;
-    }
-    unsafe {
         match spatializer {
             Spatializer::Hrtf => binaural_reset(binaural),
             Spatializer::Panning => panning_reset(panning),
@@ -360,7 +371,7 @@ impl Drop for SteamBackend {
                     (self.api.binaural_effect_release)(effect);
                 }
             }
-            for effect in self.direct_effects.iter_mut().rev() {
+            for effect in self.direct_effects.iter_mut().flatten().rev() {
                 if !effect.is_null() {
                     (self.api.direct_effect_release)(effect);
                 }
@@ -392,18 +403,19 @@ fn empty_buffer() -> IPLAudioBuffer {
     }
 }
 
-fn neutral_direct_params() -> IPLDirectEffectParams {
+/// Distance attenuation stays in the mixer (event min/max/rolloff); Steam Audio applies the
+/// simulated air absorption, occlusion and frequency-dependent transmission.
+fn direct_effect_params(params: &DirectParams) -> IPLDirectEffectParams {
     IPLDirectEffectParams {
-        flags: IPL_DIRECTEFFECTFLAGS_APPLYDISTANCEATTENUATION
-            | IPL_DIRECTEFFECTFLAGS_APPLYAIRABSORPTION
+        flags: IPL_DIRECTEFFECTFLAGS_APPLYAIRABSORPTION
             | IPL_DIRECTEFFECTFLAGS_APPLYOCCLUSION
             | IPL_DIRECTEFFECTFLAGS_APPLYTRANSMISSION,
         transmission_type: IPL_TRANSMISSIONTYPE_FREQDEPENDENT,
         distance_attenuation: 1.0,
-        air_absorption: [1.0; IPL_NUM_BANDS],
+        air_absorption: params.air_absorption.map(|value| value.clamp(0.0, 1.0)),
         directivity: 1.0,
-        occlusion: 1.0,
-        transmission: [1.0; IPL_NUM_BANDS],
+        occlusion: params.occlusion.clamp(0.0, 1.0),
+        transmission: params.transmission.map(|value| value.clamp(0.0, 1.0)),
     }
 }
 
@@ -461,14 +473,14 @@ mod tests {
         PANNING_RESETS.store(0, Ordering::Relaxed);
         reset_slot_effects(
             0,
-            ptr::null_mut(),
+            [ptr::null_mut(); 2],
             ptr::null_mut(),
             ptr::null_mut(),
             record_direct_reset,
             record_binaural_reset,
             record_panning_reset,
         );
-        assert_eq!(DIRECT_RESETS.load(Ordering::Relaxed), 1);
+        assert_eq!(DIRECT_RESETS.load(Ordering::Relaxed), 2);
         assert_eq!(BINAURAL_RESETS.load(Ordering::Relaxed), 1);
         assert_eq!(PANNING_RESETS.load(Ordering::Relaxed), 1);
 
@@ -477,6 +489,8 @@ mod tests {
             Spatializer::Hrtf,
             ptr::null_mut(),
             ptr::null_mut(),
+            ptr::null_mut(),
+            record_direct_reset,
             record_binaural_reset,
             record_panning_reset,
         );
@@ -485,19 +499,21 @@ mod tests {
             Spatializer::Panning,
             ptr::null_mut(),
             ptr::null_mut(),
+            ptr::null_mut(),
+            record_direct_reset,
             record_binaural_reset,
             record_panning_reset,
         );
         reset_slot_effects(
             ACOUSTIC_DSP_SLOTS,
-            ptr::null_mut(),
+            [ptr::null_mut(); 2],
             ptr::null_mut(),
             ptr::null_mut(),
             record_direct_reset,
             record_binaural_reset,
             record_panning_reset,
         );
-        assert_eq!(DIRECT_RESETS.load(Ordering::Relaxed), 1);
+        assert_eq!(DIRECT_RESETS.load(Ordering::Relaxed), 4);
         assert_eq!(BINAURAL_RESETS.load(Ordering::Relaxed), 2);
         assert_eq!(PANNING_RESETS.load(Ordering::Relaxed), 2);
     }
@@ -517,9 +533,23 @@ mod tests {
         });
         let mut front = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
         let mut rear = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
-        backend.process_voice(0, Spatializer::Hrtf, [0.0, 0.0, -1.0], &input, &mut front);
+        backend.process_voice(
+            0,
+            Spatializer::Hrtf,
+            [0.0, 0.0, -1.0],
+            &DirectParams::NEUTRAL,
+            &input,
+            &mut front,
+        );
         backend.reset_effect(0, Spatializer::Hrtf);
-        backend.process_voice(0, Spatializer::Hrtf, [0.0, 0.0, 1.0], &input, &mut rear);
+        backend.process_voice(
+            0,
+            Spatializer::Hrtf,
+            [0.0, 0.0, 1.0],
+            &DirectParams::NEUTRAL,
+            &input,
+            &mut rear,
+        );
 
         let channel_energy = |samples: &[f32; ACOUSTIC_BLOCK_FRAMES * 2], channel: usize| {
             samples
@@ -555,7 +585,14 @@ mod tests {
         let mut backend = SteamBackend::new(api, 48_000, 1).unwrap();
         let input = std::array::from_fn(|frame| (TAU * 440.0 * frame as f32 / 48_000.0).sin());
         let mut output = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
-        backend.process_voice(0, Spatializer::Hrtf, [1.0, 0.0, 0.0], &input, &mut output);
+        backend.process_voice(
+            0,
+            Spatializer::Hrtf,
+            [1.0, 0.0, 0.0],
+            &DirectParams::NEUTRAL,
+            &input,
+            &mut output,
+        );
 
         let left = output
             .as_chunks::<2>()
