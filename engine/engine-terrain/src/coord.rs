@@ -5,6 +5,10 @@ pub const CHUNK_VERTICES: usize = CHUNK_CELLS + 1;
 const MAX_REGION_SIDE: usize = 4_096;
 const MAX_REGION_ELEMENTS: usize = 1_048_576;
 
+pub(crate) fn vertex_offset(x: usize, z: usize) -> usize {
+    z * CHUNK_VERTICES + x
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ChunkCoord {
     pub x: i32,

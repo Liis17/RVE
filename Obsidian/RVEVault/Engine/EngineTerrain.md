@@ -4,7 +4,7 @@ Parent: [[Index]]
 
 ## Назначение
 
-`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; текущих потребителей крейта нет. Версию `0.1.0` публикует `engine_terrain::VERSION`.
+`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; текущих потребителей крейта нет. Версию `0.1.1` публикует `engine_terrain::VERSION`.
 
 ## Источники
 

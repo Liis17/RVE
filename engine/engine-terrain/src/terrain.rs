@@ -1,4 +1,5 @@
 use crate::chunk::encode_quantized_heights;
+use crate::coord::vertex_offset;
 use crate::format::validate_storage;
 use crate::{
     CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, FoliageCell, GridRect, TerrainChunk, TerrainDesc,
@@ -389,68 +390,33 @@ impl Terrain {
         let mut heights = vec![0.0_f64; CHUNK_VERTICES * CHUNK_VERTICES];
         let mut weights = vec![BTreeMap::new(); CHUNK_VERTICES * CHUNK_VERTICES];
         let mut source_vertices = vec![false; CHUNK_VERTICES * CHUNK_VERTICES];
-        let mut has_west = false;
-        let mut has_east = false;
-        let mut has_south = false;
-        let mut has_north = false;
-
-        if let Some(x) = coord.x.checked_sub(1)
-            && let Some(neighbor) = self.chunks.get(&ChunkCoord::new(x, coord.z))
-        {
-            has_west = true;
-            for z in 0..=CHUNK_CELLS {
+        let mut has_sides = [false; 4];
+        for (side, dx, dz, vertical, dest_fixed, source_fixed) in [
+            (0, -1, 0, true, 0, CHUNK_CELLS),
+            (1, 1, 0, true, CHUNK_CELLS, 0),
+            (2, 0, -1, false, 0, CHUNK_CELLS),
+            (3, 0, 1, false, CHUNK_CELLS, 0),
+        ] {
+            let (Some(x), Some(z)) = (coord.x.checked_add(dx), coord.z.checked_add(dz)) else {
+                continue;
+            };
+            let Some(neighbor) = self.chunks.get(&ChunkCoord::new(x, z)) else {
+                continue;
+            };
+            has_sides[side] = true;
+            for along in 0..=CHUNK_CELLS {
+                let (destination, source) = if vertical {
+                    ((dest_fixed, along), (source_fixed, along))
+                } else {
+                    ((along, dest_fixed), (along, source_fixed))
+                };
                 copy_boundary_vertex(
                     &mut heights,
                     &mut weights,
                     &mut source_vertices,
-                    (0, z),
+                    destination,
                     neighbor,
-                    (CHUNK_CELLS, z),
-                )?;
-            }
-        }
-        if let Some(x) = coord.x.checked_add(1)
-            && let Some(neighbor) = self.chunks.get(&ChunkCoord::new(x, coord.z))
-        {
-            has_east = true;
-            for z in 0..=CHUNK_CELLS {
-                copy_boundary_vertex(
-                    &mut heights,
-                    &mut weights,
-                    &mut source_vertices,
-                    (CHUNK_CELLS, z),
-                    neighbor,
-                    (0, z),
-                )?;
-            }
-        }
-        if let Some(z) = coord.z.checked_sub(1)
-            && let Some(neighbor) = self.chunks.get(&ChunkCoord::new(coord.x, z))
-        {
-            has_south = true;
-            for x in 0..=CHUNK_CELLS {
-                copy_boundary_vertex(
-                    &mut heights,
-                    &mut weights,
-                    &mut source_vertices,
-                    (x, 0),
-                    neighbor,
-                    (x, CHUNK_CELLS),
-                )?;
-            }
-        }
-        if let Some(z) = coord.z.checked_add(1)
-            && let Some(neighbor) = self.chunks.get(&ChunkCoord::new(coord.x, z))
-        {
-            has_north = true;
-            for x in 0..=CHUNK_CELLS {
-                copy_boundary_vertex(
-                    &mut heights,
-                    &mut weights,
-                    &mut source_vertices,
-                    (x, CHUNK_CELLS),
-                    neighbor,
-                    (x, 0),
+                    source,
                 )?;
             }
         }
@@ -487,7 +453,7 @@ impl Terrain {
 
         for i in 0..=CHUNK_CELLS {
             let t = i as f64 / CHUNK_CELLS as f64;
-            if !has_west {
+            if !has_sides[0] {
                 let index = vertex_offset(0, i);
                 heights[index] = lerp(
                     heights[vertex_offset(0, 0)],
@@ -500,7 +466,7 @@ impl Terrain {
                     t,
                 );
             }
-            if !has_east {
+            if !has_sides[1] {
                 let index = vertex_offset(CHUNK_CELLS, i);
                 heights[index] = lerp(
                     heights[vertex_offset(CHUNK_CELLS, 0)],
@@ -513,7 +479,7 @@ impl Terrain {
                     t,
                 );
             }
-            if !has_south {
+            if !has_sides[2] {
                 let index = vertex_offset(i, 0);
                 heights[index] = lerp(
                     heights[vertex_offset(0, 0)],
@@ -526,7 +492,7 @@ impl Terrain {
                     t,
                 );
             }
-            if !has_north {
+            if !has_sides[3] {
                 let index = vertex_offset(i, CHUNK_CELLS);
                 heights[index] = lerp(
                     heights[vertex_offset(0, CHUNK_CELLS)],
@@ -908,10 +874,6 @@ fn triangle_height(heights: [i64; 4], fx: f64, fz: f64) -> f64 {
     } else {
         h00 * (1.0 - fz) + h01 * (fz - fx) + h11 * fx
     }
-}
-
-fn vertex_offset(x: usize, z: usize) -> usize {
-    z * CHUNK_VERTICES + x
 }
 
 fn copy_boundary_vertex(

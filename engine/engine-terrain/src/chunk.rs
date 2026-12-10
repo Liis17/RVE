@@ -1,3 +1,4 @@
+use crate::coord::vertex_offset;
 use crate::{CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, TerrainError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
@@ -61,12 +62,18 @@ impl TerrainChunk {
     }
 
     pub fn height_q(&self, local_x: usize, local_z: usize) -> Option<i64> {
-        let index = vertex_offset(local_x, local_z)?;
+        if local_x > CHUNK_CELLS || local_z > CHUNK_CELLS {
+            return None;
+        }
+        let index = vertex_offset(local_x, local_z);
         Some(i64::from(self.base) + i64::from(self.heights[index]))
     }
 
     pub fn layer_weight(&self, local_x: usize, local_z: usize, layer_id: u8) -> Option<u8> {
-        let index = vertex_offset(local_x, local_z)?;
+        if local_x > CHUNK_CELLS || local_z > CHUNK_CELLS {
+            return None;
+        }
+        let index = vertex_offset(local_x, local_z);
         Some(
             self.palette
                 .iter()
@@ -83,7 +90,10 @@ impl TerrainChunk {
         layer_id: u8,
         value: u8,
     ) -> Result<(), TerrainError> {
-        let index = vertex_offset(local_x, local_z).ok_or(TerrainError::InvalidRegion)?;
+        if local_x > CHUNK_CELLS || local_z > CHUNK_CELLS {
+            return Err(TerrainError::InvalidRegion);
+        }
+        let index = vertex_offset(local_x, local_z);
         let values = self.reweighted_layer_values(index, layer_id, value)?;
         self.update_layer_values_at(index, &values)?;
         Ok(())
@@ -100,7 +110,10 @@ impl TerrainChunk {
         local_z: usize,
         value: i64,
     ) -> Result<(), TerrainError> {
-        let index = vertex_offset(local_x, local_z).ok_or(TerrainError::InvalidRegion)?;
+        if local_x > CHUNK_CELLS || local_z > CHUNK_CELLS {
+            return Err(TerrainError::InvalidRegion);
+        }
+        let index = vertex_offset(local_x, local_z);
         if i32::try_from(value).is_err() {
             return Err(TerrainError::HeightOutOfRange);
         }
@@ -391,13 +404,6 @@ pub(crate) fn encode_quantized_heights(values: &[i64]) -> Result<(i32, Vec<u16>)
         .map(|value| u16::try_from(value - min).map_err(|_| TerrainError::HeightSpanExceeded))
         .collect::<Result<Vec<_>, _>>()?;
     Ok((base, heights))
-}
-
-fn vertex_offset(local_x: usize, local_z: usize) -> Option<usize> {
-    if local_x > CHUNK_CELLS || local_z > CHUNK_CELLS {
-        return None;
-    }
-    Some(local_z * CHUNK_VERTICES + local_x)
 }
 
 fn cell_offset(local_x: usize, local_z: usize) -> Option<usize> {
