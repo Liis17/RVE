@@ -1,5 +1,8 @@
+use crate::audio::AUDIO_CACHE_LIMIT_BYTES;
 use crate::error::BuildError;
-use crate::models::{MODEL_CACHE_LIMIT_BYTES, ModelPreparationMode, prune_model_cache};
+use crate::models::{
+    MODEL_CACHE_LIMIT_BYTES, ModelPreparationMode, prune_audio_cache, prune_model_cache,
+};
 use crate::project::ProjectBuild;
 use crate::temporary::TempDir;
 use engine_files::VirtualPath;
@@ -197,6 +200,14 @@ pub(crate) fn build_project_archives(
         eprintln!(
             "предупреждение: не удалось ограничить размер кеша готовых моделей {}: {error}",
             project.project_dir.join(".rve/model-cache").display()
+        );
+    }
+    if project.model_preparation_mode == ModelPreparationMode::Build
+        && let Err(error) = prune_audio_cache(&project.project_dir, AUDIO_CACHE_LIMIT_BYTES)
+    {
+        eprintln!(
+            "предупреждение: не удалось ограничить размер кеша готового звука {}: {error}",
+            project.project_dir.join(".rve/audio-cache").display()
         );
     }
 
