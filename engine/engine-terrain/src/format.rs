@@ -5,7 +5,6 @@ use std::io::Write;
 
 const MAGIC: &[u8; 4] = b"RVTC";
 const FORMAT_VERSION: u16 = 1;
-const MAX_ZSTD_WINDOW_LOG: u32 = 20;
 pub const CHUNK_HEADER_LEN: usize = 22;
 pub const CHUNK_UNCOMPRESSED_LEN: usize = 8 + VERTEX_COUNT * (2 + 8) + CELL_COUNT * 2;
 
@@ -86,11 +85,6 @@ impl TerrainChunk {
         let mut decoder = zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
             TerrainError::InvalidChunkFile("cannot create Zstandard decoder".into())
         })?;
-        decoder
-            .set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
-                MAX_ZSTD_WINDOW_LOG,
-            ))
-            .map_err(|_| TerrainError::InvalidChunkFile("Zstandard window exceeds limit".into()))?;
         let written = decoder
             .decompress(&mut decoded, compressed)
             .map_err(|_| TerrainError::InvalidChunkFile("Zstandard decompression failed".into()))?;
