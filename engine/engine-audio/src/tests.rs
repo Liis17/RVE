@@ -457,6 +457,155 @@ fn snapshots_override_effects_by_activation_order_and_restore_base_effects() {
 }
 
 #[test]
+fn mix_activated_after_loading_moves_to_the_end_of_effect_order() {
+    let mut h = Harness::new();
+    h.handle.push_mix("mixes/first.rvemix").unwrap();
+    h.handle.push_mix("mixes/second.rvemix").unwrap();
+    h.step();
+
+    h.core.loaded_mix(
+        "mixes/second.rvemix",
+        Arc::new(MixSnapshot::parse("[groups.music]\nlowpass_hz = 500.0\n").unwrap()),
+    );
+    h.core.loaded_mix(
+        "mixes/first.rvemix",
+        Arc::new(MixSnapshot::parse("[groups.music]\nlowpass_hz = 2000.0\n").unwrap()),
+    );
+
+    assert_eq!(
+        h.core
+            .effective_group_state(AudioGroup::Music)
+            .effects
+            .lowpass_hz,
+        2000.0
+    );
+}
+
+#[test]
+fn group_volume_update_during_long_snapshot_fade_preserves_effect_targets() {
+    let mut h = Harness::new();
+    let id = load_mix(
+        &mut h,
+        "mixes/slow.rvemix",
+        "fade_in = 5.0\n[groups.music]\nvolume_db = -6.0\nlowpass_hz = 800.0\nhighpass_hz = 100.0\n",
+    );
+    assert!(h.sent().iter().any(|command| matches!(
+        command,
+        MixerCommand::SetGroupState {
+            group: AudioGroup::Music,
+            fade_seconds,
+            ..
+        } if *fade_seconds == 5.0
+    )));
+
+    h.advance(Duration::from_secs(1));
+    h.handle.set_group_volume(AudioGroup::Music, 0.5).unwrap();
+    h.step();
+
+    assert!(h.sent().iter().any(|command| matches!(
+        command,
+        MixerCommand::SetGroupState {
+            group: AudioGroup::Music,
+            effects,
+            fade_seconds,
+            ..
+        } if *fade_seconds == 0.005
+            && effects.lowpass_hz == 800.0
+            && effects.highpass_hz == 100.0
+    )));
+    h.handle.pop_mix(id).unwrap();
+}
+
+#[test]
+fn group_settings_after_pop_use_the_snapshot_fade_targets() {
+    let mut h = Harness::new();
+    let base = AudioGroupEffects {
+        lowpass_hz: 1200.0,
+        ..AudioGroupEffects::default()
+    };
+    h.handle.set_group_effects(AudioGroup::Music, base).unwrap();
+    h.step();
+    let _ = h.sent();
+
+    let id = load_mix(
+        &mut h,
+        "mixes/room.rvemix",
+        "fade_out = 2.0\n[groups.music]\nlowpass_hz = 500.0\n",
+    );
+    let _ = h.sent();
+    h.handle.pop_mix(id).unwrap();
+    h.step();
+    assert!(h.sent().iter().any(|command| matches!(
+        command,
+        MixerCommand::SetGroupState {
+            group: AudioGroup::Music,
+            effects,
+            fade_seconds: 2.0,
+            ..
+        } if *effects == base
+    )));
+
+    h.handle.set_group_effects(AudioGroup::Music, base).unwrap();
+    h.handle.set_group_volume(AudioGroup::Music, 0.5).unwrap();
+    h.step();
+    let commands = h.sent();
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        MixerCommand::SetGroupEffects {
+            group: AudioGroup::Music,
+            effects,
+        } if *effects == base
+    )));
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        MixerCommand::SetGroupVolume {
+            group: AudioGroup::Music,
+            volume: 0.5,
+        }
+    )));
+}
+
+#[test]
+fn long_snapshot_fade_keeps_currently_loud_voices_selected() {
+    let mut h = Harness::new();
+    h.core.mixer = None;
+    for id in 1..=VOICE_SLOTS as u64 {
+        let path = format!("audio/music-{id}.wav");
+        h.cache_clip(&path, 4800, 48_000);
+        h.handle
+            .play(
+                voice(id),
+                &path,
+                PlayRequest {
+                    group: AudioGroup::Music,
+                    ..request(true)
+                },
+            )
+            .unwrap();
+    }
+    h.cache_clip("audio/effect.wav", 4800, 48_000);
+    h.handle
+        .play(
+            voice(VOICE_SLOTS as u64 + 1),
+            "audio/effect.wav",
+            request(true),
+        )
+        .unwrap();
+    h.step();
+    assert!(!h.core.voices[&voice(VOICE_SLOTS as u64 + 1)].want_real);
+
+    load_mix(
+        &mut h,
+        "mixes/slow-duck.rvemix",
+        "fade_in = 5.0\n[groups.music]\nvolume_db = -12.0\n",
+    );
+    h.advance(Duration::from_secs(1));
+
+    assert!(h.core.voices[&voice(VOICE_SLOTS as u64)].want_real);
+    assert!(!h.core.voices[&voice(VOICE_SLOTS as u64 + 1)].want_real);
+}
+
+#[test]
 fn zero_fade_mix_transitions_use_the_click_protection_floor() {
     let mut h = Harness::new();
     let id = load_mix(
@@ -647,6 +796,8 @@ fn device_reopen_restores_snapshot_state_without_a_ramp() {
         "/mixes/duck.rvemix",
         "fade_in = 2.0\n[groups.music]\nvolume_db = -12.0\nlowpass_hz = 800.0\n",
     );
+    h.handle.set_group_volume(AudioGroup::Effects, 0.5).unwrap();
+    h.step();
     let _ = h.sent();
     h.core.device_lost();
     let (producer, mut commands) = RingBuffer::new(MIXER_CAPACITY);
@@ -665,6 +816,23 @@ fn device_reopen_restores_snapshot_state_without_a_ramp() {
         )),
         "{restored:?}"
     );
+    assert!(restored.iter().any(|command| matches!(
+        command,
+        MixerCommand::SetGroupVolumeImmediate {
+            group: AudioGroup::Effects,
+            volume: 0.5,
+        }
+    )));
+}
+
+#[test]
+fn clearing_bridge_mixes_after_shutdown_is_silent() {
+    let (engine, handle) = AudioEngine::new(AudioConfig::default());
+    let worker = thread::spawn(move || engine.run());
+    handle.shutdown();
+    worker.join().unwrap();
+
+    assert_eq!(handle.clear_bridge_mixes(), Ok(()));
 }
 
 #[test]
@@ -3445,7 +3613,7 @@ fn mixer_settings_are_restored_first_on_the_new_device() {
             [
                 MixerCommand::SetPaused(true),
                 MixerCommand::SetMonoOutput(true),
-                MixerCommand::SetGroupVolume { group: AudioGroup::Music, volume },
+                MixerCommand::SetGroupVolumeImmediate { group: AudioGroup::Music, volume },
                 MixerCommand::SetGroupEffects { group: AudioGroup::Music, effects: restored_effects },
             ] if *volume == 0.5 && *restored_effects == effects
         ),

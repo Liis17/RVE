@@ -131,6 +131,7 @@ fn group_and_master_volumes_multiply_voice_volume() {
         group: AudioGroup::Master,
         volume: 0.5,
     });
+    render_mono(&mut mixer, 256);
     assert_eq!(mixer.group_gain(AudioGroup::Effects), 0.5);
     play(
         &mut mixer,
@@ -152,6 +153,119 @@ fn group_and_master_volumes_multiply_voice_volume() {
 }
 
 #[test]
+fn group_and_master_volume_changes_ramp_without_sample_jumps() {
+    for group in [AudioGroup::Effects, AudioGroup::Master] {
+        let mut mixer = mixer();
+        play(
+            &mut mixer,
+            1,
+            0,
+            clip(RATE, 1, vec![1.0; 1024]),
+            request(true),
+        );
+        let before = render_mono(&mut mixer, 512);
+        mixer.apply(MixerCommand::SetGroupVolume { group, volume: 0.0 });
+        let after = render_mono(&mut mixer, 512);
+
+        let boundary_delta = (after[0] - before[511]).abs();
+        let max_delta = after
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(boundary_delta, f32::max);
+        assert!(max_delta < 0.05, "{group:?} sample jump: {max_delta}");
+        assert!(after[400..].iter().all(|sample| sample.abs() < 1e-6));
+    }
+}
+
+#[test]
+fn set_group_volume_during_snapshot_fade_keeps_filter_and_reverb_ramps() {
+    let mut mixer = mixer();
+    let effects = AudioGroupEffects {
+        lowpass_hz: 800.0,
+        highpass_hz: 100.0,
+        reverb: Some(engine_scene::AudioReverb {
+            room_size: 0.7,
+            damping: 0.4,
+            wet: 0.8,
+        }),
+    };
+    mixer.apply(MixerCommand::SetGroupState {
+        group: AudioGroup::Music,
+        volume: 1.0,
+        effects,
+        fade_seconds: 5.0,
+    });
+    render_mono(&mut mixer, RATE as usize);
+
+    let index = group_index(AudioGroup::Music);
+    let remaining = mixer.buses[index].ramps_remaining();
+    assert!(remaining.0 > 0 && remaining.1 > 0 && remaining.2 > 0);
+
+    mixer.apply(MixerCommand::SetGroupState {
+        group: AudioGroup::Music,
+        volume: 0.5,
+        effects,
+        fade_seconds: 0.005,
+    });
+
+    assert_eq!(mixer.buses[index].ramps_remaining(), remaining);
+}
+
+#[test]
+fn reapplying_pop_mix_targets_keeps_the_fade_and_group_gain_ramp() {
+    let mut mixer = mixer();
+    let snapshot_effects = AudioGroupEffects {
+        lowpass_hz: 500.0,
+        highpass_hz: 300.0,
+        reverb: Some(engine_scene::AudioReverb {
+            room_size: 0.7,
+            damping: 0.4,
+            wet: 0.8,
+        }),
+    };
+    mixer.apply(MixerCommand::SetGroupState {
+        group: AudioGroup::Music,
+        volume: 0.2,
+        effects: snapshot_effects,
+        fade_seconds: 0.005,
+    });
+    render_mono(&mut mixer, 512);
+    mixer.apply(MixerCommand::SetGroupState {
+        group: AudioGroup::Music,
+        volume: 1.0,
+        effects: AudioGroupEffects::default(),
+        fade_seconds: 2.0,
+    });
+    render_mono(&mut mixer, RATE as usize / 2);
+
+    let index = group_index(AudioGroup::Music);
+    let remaining = (
+        mixer.group_gains[index].remaining,
+        mixer.buses[index].ramps_remaining(),
+    );
+    let current_gain = mixer.group_gains[index].current;
+    assert!(remaining.0 > 0 && remaining.1.0 > 0 && remaining.1.1 > 0 && remaining.1.2 > 0);
+
+    mixer.apply(MixerCommand::SetGroupEffects {
+        group: AudioGroup::Music,
+        effects: AudioGroupEffects::default(),
+    });
+    mixer.apply(MixerCommand::SetGroupVolume {
+        group: AudioGroup::Music,
+        volume: 1.0,
+    });
+
+    assert_eq!(
+        (
+            mixer.group_gains[index].remaining,
+            mixer.buses[index].ramps_remaining(),
+        ),
+        remaining
+    );
+    assert_eq!(mixer.group_gains[index].current, current_gain);
+}
+
+#[test]
 fn master_group_voices_reach_the_output() {
     let mut mixer = mixer();
     play(
@@ -166,6 +280,28 @@ fn master_group_voices_reach_the_output() {
     );
     let out = render_mono(&mut mixer, 512);
     assert!(out.iter().any(|sample| sample.abs() > 0.2));
+}
+
+#[test]
+fn master_group_volume_is_applied_once_to_master_voices() {
+    let mut mixer = mixer();
+    play(
+        &mut mixer,
+        1,
+        0,
+        clip(RATE, 1, vec![1.0; 2048]),
+        PlayRequest {
+            group: AudioGroup::Master,
+            ..request(true)
+        },
+    );
+    mixer.apply(MixerCommand::SetGroupVolume {
+        group: AudioGroup::Master,
+        volume: 0.5,
+    });
+
+    let out = render_mono(&mut mixer, 512);
+    assert!((out[400] - 0.5).abs() < 1e-5, "{}", out[400]);
 }
 
 #[test]

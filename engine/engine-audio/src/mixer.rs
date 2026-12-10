@@ -117,6 +117,11 @@ pub(crate) enum MixerCommand {
         group: AudioGroup,
         volume: f32,
     },
+    /// Восстанавливает громкость при открытии устройства без рампы.
+    SetGroupVolumeImmediate {
+        group: AudioGroup,
+        volume: f32,
+    },
     /// Меняет эффективную громкость и эффекты группы с рампой в сэмплах.
     SetGroupState {
         group: AudioGroup,
@@ -389,6 +394,9 @@ impl Default for GainRamp {
 
 impl GainRamp {
     fn set(&mut self, target: f32, frames: u32) {
+        if self.target == target {
+            return;
+        }
         self.target = target;
         self.remaining = frames;
         if frames == 0 {
@@ -524,6 +532,9 @@ impl Mixer {
                 }
             }
             MixerCommand::SetGroupVolume { group, volume } => {
+                self.group_gains[group_index(group)].set(volume, self.fade_frames);
+            }
+            MixerCommand::SetGroupVolumeImmediate { group, volume } => {
                 self.group_gains[group_index(group)].set(volume, 0);
             }
             MixerCommand::SetGroupState {
@@ -1117,7 +1128,7 @@ fn sanitize(value: f32) -> f32 {
     }
 }
 
-fn group_index(group: AudioGroup) -> usize {
+pub(crate) fn group_index(group: AudioGroup) -> usize {
     match group {
         AudioGroup::Master => 0,
         AudioGroup::Music => 1,

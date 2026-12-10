@@ -227,7 +227,7 @@ impl FilterRamp {
     }
 
     fn set(&mut self, kind: FilterKind, cutoff: f32, rate: u32, frames: u32) {
-        let enabled = cutoff > 0.0;
+        let enabled = cutoff.is_finite() && cutoff > 0.0;
         let transparent = match kind {
             FilterKind::LowPass => LOWPASS_TRANSPARENT_HZ,
             FilterKind::HighPass => HIGHPASS_TRANSPARENT_HZ,
@@ -243,10 +243,19 @@ impl FilterRamp {
             self.remaining = 0;
             return;
         }
-        self.target_hz = if enabled { cutoff } else { transparent };
-        self.target_mix = 1.0;
+        let target_hz = if enabled { cutoff } else { transparent };
+        let target_mix = if enabled { 1.0 } else { 0.0 };
+        let disable_after = !enabled;
+        if self.target_hz == target_hz
+            && self.target_mix == target_mix
+            && self.disable_after == disable_after
+        {
+            return;
+        }
+        self.target_hz = target_hz;
+        self.target_mix = target_mix;
         self.remaining = frames;
-        self.disable_after = !enabled;
+        self.disable_after = disable_after;
         if frames == 0 {
             self.current_hz = self.target_hz;
             if self.disable_after {
@@ -313,6 +322,11 @@ impl ReverbRamp {
     }
 
     fn set(&mut self, mut target: Option<AudioReverb>, frames: u32, reverb: &mut Reverb) {
+        if (target.is_none() && self.disable_after)
+            || (target.is_some() && !self.disable_after && target == self.target)
+        {
+            return;
+        }
         if self.current.is_none()
             && let Some(mut start) = target
         {
@@ -403,6 +417,15 @@ impl Bus {
             .set(FilterKind::HighPass, effects.highpass_hz, self.rate, frames);
         self.reverb_ramp
             .set(effects.reverb, frames, &mut self.reverb);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ramps_remaining(&self) -> (u32, u32, u32) {
+        (
+            self.lowpass.remaining,
+            self.highpass.remaining,
+            self.reverb_ramp.remaining,
+        )
     }
 
     /// Шина без эффектов пропускает сигнал без изменений.

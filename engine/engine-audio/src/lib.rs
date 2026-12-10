@@ -42,7 +42,7 @@ use flume::Selector;
 use flume::{Receiver, Sender, TrySendError};
 #[cfg(feature = "device")]
 use mixer::RetiredStream;
-use mixer::{MixerCommand, RETIRED_CAPACITY, Spatial, VOICE_SLOTS};
+use mixer::{MixerCommand, RETIRED_CAPACITY, Spatial, VOICE_SLOTS, group_index};
 #[cfg(feature = "device")]
 use output::{Channels, Reconnect, Signals};
 #[cfg(feature = "device")]
@@ -342,7 +342,10 @@ impl AudioHandle {
     }
 
     fn clear_bridge_mixes(&self) -> Result<(), AudioError> {
-        self.send(Command::ClearBridgeMixes)
+        match self.send(Command::ClearBridgeMixes) {
+            Err(AudioError::Stopped) => Ok(()),
+            result => result,
+        }
     }
 
     fn start(
@@ -756,6 +759,24 @@ struct EffectiveGroupState {
     effects: AudioGroupEffects,
 }
 
+#[derive(Clone, Copy)]
+struct GainTransition {
+    from: f32,
+    target: f32,
+    started_at: Duration,
+    duration: Duration,
+}
+
+impl GainTransition {
+    fn selection_gain_at(self, now: Duration) -> f32 {
+        let elapsed = now.saturating_sub(self.started_at);
+        if elapsed >= self.duration || self.duration.is_zero() {
+            return self.target;
+        }
+        self.from.max(self.target)
+    }
+}
+
 struct EventChild {
     parent: VoiceId,
     active: bool,
@@ -852,6 +873,7 @@ struct Core {
     mix_cache: HashMap<String, Arc<MixSnapshot>>,
     failed_mixes: HashMap<String, String>,
     active_mixes: Vec<ActiveMix>,
+    group_gain_transitions: [Option<GainTransition>; 4],
     random_state: u64,
     /// Логические голоса уже завершены, но слот излучателя ждёт последнего возврата callback-а.
     terminal_slots: HashMap<VoiceId, usize>,
@@ -906,7 +928,7 @@ impl MixerSettings {
         commands.extend(
             self.volumes
                 .iter()
-                .map(|&(group, volume)| MixerCommand::SetGroupVolume { group, volume }),
+                .map(|&(group, volume)| MixerCommand::SetGroupVolumeImmediate { group, volume }),
         );
         commands.extend(
             self.effects
@@ -1015,6 +1037,7 @@ impl Core {
             mix_cache: HashMap::new(),
             failed_mixes: HashMap::new(),
             active_mixes: Vec::new(),
+            group_gain_transitions: [None; 4],
             random_state: random_seed,
             terminal_slots: HashMap::new(),
             mixer: None,
@@ -1108,6 +1131,7 @@ impl Core {
                 let before = self.effective_group_states();
                 remember(&mut self.settings.volumes, group, volume);
                 if self.active_mixes.is_empty() {
+                    self.track_group_gain_transitions(before, self.effective_group_states(), 0.005);
                     self.send_mixer(MixerCommand::SetGroupVolume { group, volume });
                 } else {
                     self.send_group_state_changes(before, self.effective_group_states(), 0.005);
@@ -1141,12 +1165,19 @@ impl Core {
     }
 
     fn group_gain(&self, group: AudioGroup) -> f32 {
-        let master = self.effective_group_state(AudioGroup::Master).gain;
+        let master = self.group_gain_at_clock(AudioGroup::Master);
         if group == AudioGroup::Master {
             master
         } else {
-            master * self.effective_group_state(group).gain
+            master * self.group_gain_at_clock(group)
         }
+    }
+
+    fn group_gain_at_clock(&self, group: AudioGroup) -> f32 {
+        let target = self.effective_group_state(group).gain;
+        self.group_gain_transitions[group_index(group)].map_or(target, |transition| {
+            transition.selection_gain_at(self.clock.elapsed)
+        })
     }
 
     fn base_group_state(&self, group: AudioGroup) -> EffectiveGroupState {
@@ -1187,6 +1218,7 @@ impl Core {
         after: [EffectiveGroupState; 4],
         fade_seconds: f32,
     ) {
+        self.track_group_gain_transitions(before, after, fade_seconds);
         for (index, (old, next)) in before.into_iter().zip(after).enumerate() {
             if old != next {
                 self.send_mixer(MixerCommand::SetGroupState {
@@ -1196,6 +1228,33 @@ impl Core {
                     fade_seconds,
                 });
             }
+        }
+    }
+
+    fn track_group_gain_transitions(
+        &mut self,
+        before: [EffectiveGroupState; 4],
+        after: [EffectiveGroupState; 4],
+        fade_seconds: f32,
+    ) {
+        let duration = if fade_seconds.is_finite() && fade_seconds > 0.0 {
+            Duration::from_secs_f32(fade_seconds)
+        } else {
+            Duration::ZERO
+        };
+        for (index, (old, next)) in before.into_iter().zip(after).enumerate() {
+            if old.gain == next.gain {
+                continue;
+            }
+            let from = self.group_gain_transitions[index].map_or(old.gain, |transition| {
+                transition.selection_gain_at(self.clock.elapsed)
+            });
+            self.group_gain_transitions[index] = (!duration.is_zero()).then_some(GainTransition {
+                from,
+                target: next.gain,
+                started_at: self.clock.elapsed,
+                duration,
+            });
         }
     }
 
@@ -1338,14 +1397,20 @@ impl Core {
             .insert(path.to_owned(), Arc::clone(&snapshot));
         self.failed_mixes.remove(path);
         let before = self.effective_group_states();
-        let mut activated = false;
-        for active in &mut self.active_mixes {
-            if active.path == path && active.snapshot.is_none() {
+        let mut activated = Vec::new();
+        let mut index = 0;
+        while index < self.active_mixes.len() {
+            if self.active_mixes[index].path == path && self.active_mixes[index].snapshot.is_none()
+            {
+                let mut active = self.active_mixes.remove(index);
                 active.snapshot = Some(Arc::clone(&snapshot));
-                activated = true;
+                activated.push(active);
+            } else {
+                index += 1;
             }
         }
-        if activated {
+        if !activated.is_empty() {
+            self.active_mixes.extend(activated);
             let after = self.effective_group_states();
             self.send_group_state_changes(
                 before,
@@ -2110,6 +2175,7 @@ impl Core {
     fn device_lost(&mut self) {
         self.mixer = None;
         self.outbox.clear();
+        self.group_gain_transitions = [None; 4];
         self.ready_streams.clear();
         self.playbacks.clear();
         let voices: Vec<_> = self.voices.keys().copied().collect();
@@ -2138,6 +2204,7 @@ impl Core {
 
     fn device_opened(&mut self, mixer: Producer<MixerCommand>) {
         self.mixer = Some(mixer);
+        self.group_gain_transitions = [None; 4];
         for command in self.settings.commands() {
             self.send_mixer(command);
         }
