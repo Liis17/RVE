@@ -2625,6 +2625,21 @@ mod material_asset_tests {
     }
 
     #[test]
+    fn missing_audio_zone_loop_is_a_project_error() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-audio-zone-missing").unwrap();
+        project(root.path(), "");
+        write(
+            root.path(),
+            "scenes/main.rvescene",
+            "[[assets]]\npath = \"/audio/missing.wav\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"forest\"\n[objects.audio_zone]\nloop = \"/audio/missing.wav\"\n",
+        );
+
+        let error = prepare_project(root.path()).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("audio/missing.wav"), "{error}");
+    }
+
+    #[test]
     fn invalid_material_is_a_project_error() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-build-material").unwrap();
         project(root.path(), "");

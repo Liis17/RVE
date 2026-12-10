@@ -422,6 +422,13 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
             }
         }
         collected.extend(object.lite_scripts.iter().map(|script| script.path.clone()));
+        if let Some(audio) = &object.audio_source {
+            collected.push(audio.clip.clone());
+        }
+        if let Some(zone) = &object.audio_zone {
+            collected.extend(zone.loop_clip.iter().cloned());
+            collected.extend(zone.rules.iter().map(|rule| rule.event.clone()));
+        }
     }
     for instance in &document.instances {
         collected.push(instance.prefab.clone());
@@ -433,6 +440,13 @@ fn used_paths(document: &SceneDocument) -> HashSet<VirtualPath> {
                 if let Some(material) = &mesh.material {
                     collected.extend(material_paths(material));
                 }
+            }
+            if let Some(audio) = &change.audio_source {
+                collected.push(audio.clip.clone());
+            }
+            if let Some(zone) = &change.audio_zone {
+                collected.extend(zone.loop_clip.iter().cloned());
+                collected.extend(zone.rules.iter().map(|rule| rule.event.clone()));
             }
         }
     }
@@ -1127,11 +1141,15 @@ fn override_paths(change: &PrefabOverride) -> Vec<VirtualPath> {
 #[cfg(test)]
 mod tests {
     use super::super::{Component, ComponentKind, EditorScene, NewObject, PrefabLoader};
-    use super::{OverrideField, material_diff, material_paths, merge_material, merge_override};
+    use super::{
+        COMPONENTS, OverrideField, is_empty, material_diff, material_paths, merge_material,
+        merge_override, object_override, override_paths, used_paths,
+    };
     use engine_files::VirtualPath;
     use engine_scene::{
-        ColliderComponent, MaterialAlphaMode, MaterialOverride, ParamValue, PrefabOverride,
-        RigidBodyComponent, RigidBodyKind, SceneDocument, SceneError, SceneTransform, World,
+        AudioZoneComponent, AudioZoneRule, ColliderComponent, MaterialAlphaMode, MaterialOverride,
+        ParamValue, PrefabOverride, RigidBodyComponent, RigidBodyKind, SceneDocument, SceneError,
+        SceneTransform, World,
     };
     use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
@@ -1597,6 +1615,155 @@ mod tests {
                 ..engine_scene::AudioZoneComponent::default()
             })
         );
+    }
+
+    #[test]
+    fn moving_a_prefab_object_keeps_its_audio_zone_override() {
+        let prefab = "[[assets]]\npath = \"/audio/wind.ogg\"\n[[objects]]\nid = \"zone\"\n[objects.audio_zone]\nloop = \"/audio/wind.ogg\"\n";
+        let files = Files::with(&[("prefabs/zone.rveprefab", prefab)]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3]),
+                None,
+            )
+            .unwrap();
+
+        let mut zone = scene.object("zone").unwrap().audio_zone.clone().unwrap();
+        zone.margin = 4.0;
+        scene
+            .set_component("zone", Component::AudioZone(zone.clone()))
+            .unwrap();
+        let mut transform = scene.object("zone").unwrap().transform;
+        transform.position = [3.0, 2.0, 1.0];
+        scene.set_transform("zone", transform, None).unwrap();
+
+        let change = scene.object_override("zone").unwrap();
+        assert_eq!(change.audio_zone, Some(zone.clone()));
+        assert_eq!(
+            scene.instance("zone").unwrap().transform.unwrap().position,
+            [3.0, 2.0, 1.0]
+        );
+        let saved = scene.document().to_toml().unwrap();
+        let reopened = SceneDocument::parse("scenes/test.rvescene", &saved).unwrap();
+        assert_eq!(reopened.instances[0].overrides[0].audio_zone, Some(zone));
+    }
+
+    #[test]
+    fn audio_zone_override_is_merged_and_registers_all_asset_paths() {
+        let original = AudioZoneComponent {
+            loop_clip: Some(path("/audio/wind.ogg")),
+            ..AudioZoneComponent::default()
+        };
+        let replacement = AudioZoneComponent {
+            loop_clip: Some(path("/audio/rain.ogg")),
+            rules: vec![AudioZoneRule {
+                event: path("/audio/birds.rvesound"),
+                per_minute: 2.0,
+                burst: 1,
+                height: 0.0,
+            }],
+            ..AudioZoneComponent::default()
+        };
+        let mut base = PrefabOverride {
+            target: "zone".to_owned(),
+            audio_zone: Some(original),
+            ..PrefabOverride::default()
+        };
+        let outer = PrefabOverride {
+            target: "zone".to_owned(),
+            audio_zone: Some(replacement.clone()),
+            ..PrefabOverride::default()
+        };
+        merge_override(&mut base, &outer);
+        assert_eq!(base.audio_zone, Some(replacement));
+        assert!(!is_empty(&base));
+        assert_eq!(
+            override_paths(&base),
+            vec![path("/audio/rain.ogg"), path("/audio/birds.rvesound")]
+        );
+        assert!(is_empty(&PrefabOverride::default()));
+    }
+
+    #[test]
+    fn prefab_audio_zone_components_cannot_be_added_or_removed_by_override() {
+        let without =
+            SceneDocument::parse_prefab("/prefabs/plain.rveprefab", "[[objects]]\nid = \"item\"\n")
+                .unwrap()
+                .objects
+                .remove(0);
+        let with = SceneDocument::parse_prefab(
+            "/prefabs/zone.rveprefab",
+            "[[assets]]\npath = \"/audio/wind.ogg\"\n[[objects]]\nid = \"item\"\n[objects.audio_zone]\nloop = \"/audio/wind.ogg\"\n",
+        )
+        .unwrap()
+        .objects
+        .remove(0);
+        let mut added = without.clone();
+        added.audio_zone = Some(AudioZoneComponent::default());
+        assert_eq!(
+            object_override(&without, &added, "item").unwrap_err(),
+            COMPONENTS
+        );
+        assert_eq!(
+            object_override(&with, &without, "item").unwrap_err(),
+            COMPONENTS
+        );
+    }
+
+    #[test]
+    fn used_paths_includes_audio_source_zone_and_instance_override_assets() {
+        let document = SceneDocument::parse(
+            "scenes/audio.rvescene",
+            r#"
+[[assets]]
+path = "/prefabs/audio.rveprefab"
+[[assets]]
+path = "/audio/source.wav"
+[[assets]]
+path = "/audio/wind.ogg"
+[[assets]]
+path = "/audio/birds.rvesound"
+[[assets]]
+path = "/audio/override.wav"
+[[assets]]
+path = "/audio/rain.ogg"
+[[assets]]
+path = "/audio/frogs.rvesound"
+[[objects]]
+id = "speaker"
+[objects.audio_source]
+clip = "/audio/source.wav"
+[[objects]]
+id = "zone"
+[objects.audio_zone]
+loop = "/audio/wind.ogg"
+rules = [{ event = "/audio/birds.rvesound", per_minute = 2.0, burst = 1, height = 0.0 }]
+[[instances]]
+id = "audio"
+prefab = "/prefabs/audio.rveprefab"
+[[instances.overrides]]
+target = "zone"
+[instances.overrides.audio_source]
+clip = "/audio/override.wav"
+[instances.overrides.audio_zone]
+loop = "/audio/rain.ogg"
+rules = [{ event = "/audio/frogs.rvesound", per_minute = 2.0, burst = 1, height = 0.0 }]
+"#,
+        )
+        .unwrap();
+
+        let paths = used_paths(&document);
+        for expected in [
+            "/audio/source.wav",
+            "/audio/wind.ogg",
+            "/audio/birds.rvesound",
+            "/audio/override.wav",
+            "/audio/rain.ogg",
+            "/audio/frogs.rvesound",
+        ] {
+            assert!(paths.contains(&path(expected)), "missing {expected}");
+        }
     }
 
     #[test]

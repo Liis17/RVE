@@ -24,11 +24,17 @@ pub const SCRIPT_DISTANCES: Distances = Distances {
 
 const MAX_ZONE_ARRIVALS_PER_SYNC: usize = 256;
 const MAX_ZONE_VOICES_PER_SYNC: usize = 512;
+const MAX_ZONE_CATCH_UP_SECONDS: f64 = 1.0;
+const ZONE_EXIT_HYSTERESIS: f32 = 0.5;
+const ZONE_LOOP_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 struct ZoneState {
     component: AudioZoneComponent,
     loop_voice: Option<VoiceId>,
     loop_path: Option<String>,
+    loop_failed: bool,
+    loop_retry_at: Duration,
+    loop_no_voice_warned: bool,
     next_rule_events: Vec<Option<f64>>,
     was_active: bool,
 }
@@ -39,6 +45,9 @@ impl ZoneState {
             component: component.clone(),
             loop_voice: None,
             loop_path: None,
+            loop_failed: false,
+            loop_retry_at: Duration::ZERO,
+            loop_no_voice_warned: false,
             next_rule_events: vec![None; component.rules.len()],
             was_active: false,
         }
@@ -148,9 +157,7 @@ impl AudioBridge {
         );
         self.preload_clips(world);
         for state in self.zones.values_mut() {
-            state.was_active = false;
             state.next_rule_events.fill(None);
-            state.loop_path = None;
         }
         self.sync_zones(world, listener_position(world), self.zone_time);
     }
@@ -567,7 +574,7 @@ impl AudioBridge {
                 .or_insert_with(|| ZoneState::new(component));
             if state.component != *component {
                 let loop_voice = state.loop_voice;
-                let loop_path = state.loop_path.take();
+                let loop_path = state.loop_path.clone();
                 *state = ZoneState::new(component);
                 state.loop_voice = loop_voice;
                 state.loop_path = loop_path;
@@ -590,12 +597,20 @@ impl AudioBridge {
             } else {
                 None
             };
-            let zone_active = location.is_some_and(|(_, distance)| distance <= component.margin);
+            let exit_margin = if state.was_active {
+                component.margin + ZONE_EXIT_HYSTERESIS
+            } else {
+                component.margin
+            };
+            let zone_active = location.is_some_and(|(_, distance)| distance <= exit_margin);
             if zone_active {
                 let (emitter, _) = location.expect("active zone has a location");
                 let transform = transform.expect("active zone has a world matrix");
                 if !state.was_active {
                     state.next_rule_events.fill(None);
+                    state.loop_failed = false;
+                    state.loop_retry_at = Duration::ZERO;
+                    state.loop_no_voice_warned = false;
                 }
                 match (state.loop_voice, component.loop_clip.as_ref()) {
                     (Some(voice), Some(path))
@@ -604,10 +619,13 @@ impl AudioBridge {
                         move_emitters.push((voice, emitter));
                     }
                     (Some(voice), _) => stop.push((object.handle, voice)),
-                    (None, Some(path)) => {
+                    (None, Some(path))
+                        if !state.loop_failed && self.zone_time >= state.loop_retry_at =>
+                    {
                         start.push((object.handle, path.as_str().to_owned(), emitter));
                     }
                     (None, None) => {}
+                    (None, Some(_)) => {}
                 }
                 state.was_active = true;
 
@@ -617,6 +635,12 @@ impl AudioBridge {
                         continue;
                     }
                     if state.next_rule_events[index].is_none() {
+                        state.next_rule_events[index] =
+                            Some(now + self.zone_rng.exponential_delay(rule.per_minute));
+                    }
+                    if state.next_rule_events[index]
+                        .is_some_and(|next| now - next > MAX_ZONE_CATCH_UP_SECONDS)
+                    {
                         state.next_rule_events[index] =
                             Some(now + self.zone_rng.exponential_delay(rule.per_minute));
                     }
@@ -650,6 +674,9 @@ impl AudioBridge {
             } else {
                 state.was_active = false;
                 state.next_rule_events.fill(None);
+                state.loop_failed = false;
+                state.loop_retry_at = Duration::ZERO;
+                state.loop_no_voice_warned = false;
                 if let Some(voice) = state.loop_voice {
                     stop.push((object.handle, voice));
                 }
@@ -688,21 +715,36 @@ impl AudioBridge {
         }
         for (object, path, position) in start {
             let voice = VoiceId::allocate();
-            if self.play_zone_path(voice, &path, position, true, "запуск audio_zone.loop")
-                && let Some(state) = self.zones.get_mut(&object)
-            {
-                state.loop_voice = Some(voice);
-                state.loop_path = Some(path);
+            match self.play_zone_path(voice, &path, position, true) {
+                Ok(()) => {
+                    if let Some(state) = self.zones.get_mut(&object) {
+                        state.loop_voice = Some(voice);
+                        state.loop_path = Some(path);
+                        state.loop_retry_at = Duration::ZERO;
+                    }
+                }
+                Err(AudioError::NoFreeVoice) => {
+                    let warn = if let Some(state) = self.zones.get_mut(&object) {
+                        state.loop_retry_at = self.zone_time.saturating_add(ZONE_LOOP_RETRY_DELAY);
+                        if !state.loop_no_voice_warned {
+                            state.loop_no_voice_warned = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if warn {
+                        self.note(Err(AudioError::NoFreeVoice), "запуск audio_zone.loop");
+                    }
+                }
+                Err(error) => self.note(Err(error), "запуск audio_zone.loop"),
             }
         }
         for (path, position) in scatter {
-            self.play_zone_path(
-                VoiceId::allocate(),
-                &path,
-                position,
-                false,
-                "рассыпание звуковой зоны",
-            );
+            let result = self.play_zone_path(VoiceId::allocate(), &path, position, false);
+            self.note(result, "рассыпание звуковой зоны");
         }
     }
 
@@ -712,9 +754,8 @@ impl AudioBridge {
         path: &str,
         position: [f32; 3],
         looping: bool,
-        action: &str,
-    ) -> bool {
-        let result = if is_sound_event_path(path) {
+    ) -> Result<(), AudioError> {
+        if is_sound_event_path(path) {
             let event = self.sound_events.get_shared(path).map(|event| {
                 let mut event = (*event).clone();
                 event.looping = looping;
@@ -751,10 +792,7 @@ impl AudioBridge {
                 },
                 position,
             )
-        };
-        let accepted = result.is_ok();
-        self.note(result, action);
-        accepted
+        }
     }
 
     /// Последняя позиция излучателя, переданная звуковому потоку. Нужна отладке и тестам Play,
@@ -769,6 +807,13 @@ impl AudioBridge {
                 AudioEvent::VoiceEnded(voice) => {
                     self.sources.retain(|_, current| *current != voice);
                     self.followers.remove(&voice);
+                    for state in self.zones.values_mut() {
+                        if state.loop_voice == Some(voice) {
+                            state.loop_voice = None;
+                            state.loop_path = None;
+                            state.loop_failed = true;
+                        }
+                    }
                 }
                 // Поток звука уже записал ошибку в лог; здесь её только сохраняем для владельца.
                 AudioEvent::Failed(message) => self.keep_warning(message),

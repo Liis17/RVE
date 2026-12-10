@@ -272,7 +272,7 @@ pub(crate) fn scripts_thread(
         frame: frame_number,
     };
     if let Some(handle) = audio.as_ref() {
-        preload_prefab_sounds(handle, &prefabs.templates);
+        preload_prefab_sounds(handle, &prefabs.templates, &sound_events);
     }
     let mut published_cursor = None;
     set_initial_cursor(&mut scripts, &world, &cursor, &mut published_cursor);

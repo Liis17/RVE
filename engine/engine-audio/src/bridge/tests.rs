@@ -951,23 +951,191 @@ fn zone_rule_plays_the_loaded_sound_event_in_play() {
     rig.take();
     rig.bridge.sync_positions_at(&scene, Duration::ZERO);
     rig.take();
-    rig.bridge
-        .sync_positions_at(&scene, Duration::from_secs(30));
-
-    let commands = rig.take();
-    let Some(event) = commands.iter().find_map(|command| match command {
-        Command::PlayEvent {
-            path,
-            event: Some(event),
-            has_position,
-            ..
-        } if path == "audio/birds.rvesound" && *has_position => Some(event),
-        _ => None,
-    }) else {
-        panic!("zone rule must resolve its loaded event: {commands:?}");
+    let event = (1..=300).find_map(|tick| {
+        rig.bridge
+            .sync_positions_at(&scene, Duration::from_millis(tick * 100));
+        rig.take().into_iter().find_map(|command| match command {
+            Command::PlayEvent {
+                path,
+                event: Some(event),
+                has_position: true,
+                ..
+            } if path == "audio/birds.rvesound" => Some(event),
+            _ => None,
+        })
+    });
+    let Some(event) = event else {
+        panic!("zone rule must resolve its loaded event");
     };
     assert!(!event.looping, "a scatter event is one-shot");
     assert_eq!(event.spatial_blend, 1.0);
+}
+
+#[test]
+fn zone_loop_uses_exit_hysteresis_to_ignore_boundary_drift() {
+    let quiet = ZONE_SCENE.replace(
+        "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
+        "rules = []",
+    );
+    let scene = world(&quiet);
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    assert!(matches!(rig.take().as_slice(), [Command::Play { .. }]));
+
+    let drifted = world(&quiet.replace("position = [2.0, 0.0, 0.0]", "position = [2.4, 0.0, 0.0]"));
+    rig.bridge
+        .sync_positions_at(&drifted, Duration::from_millis(100));
+    assert!(rig.take().is_empty(), "small boundary drift keeps the loop");
+
+    let outside = world(&quiet.replace("position = [2.0, 0.0, 0.0]", "position = [2.6, 0.0, 0.0]"));
+    rig.bridge
+        .sync_positions_at(&outside, Duration::from_millis(200));
+    assert!(matches!(rig.take().as_slice(), [Command::Stop(_)]));
+}
+
+#[test]
+fn ended_zone_loop_is_not_restarted_until_the_listener_leaves() {
+    let quiet = ZONE_SCENE.replace(
+        "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
+        "rules = []",
+    );
+    let scene = world(&quiet);
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    let loop_voice = match rig.take().as_slice() {
+        [Command::Play { voice, .. }] => *voice,
+        other => panic!("ожидался loop зоны: {other:?}"),
+    };
+
+    rig.events.send(AudioEvent::VoiceEnded(loop_voice)).unwrap();
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_millis(100));
+    assert!(rig.take().is_empty());
+    let state = &rig.bridge.zones[&scene.handle("zone").unwrap()];
+    assert!(state.loop_failed);
+    assert_eq!(state.loop_voice, None);
+
+    let outside =
+        world(&quiet.replace("position = [0.0, 0.0, 0.0]", "position = [-2.0, 0.0, 0.0]"));
+    rig.bridge
+        .sync_positions_at(&outside, Duration::from_millis(200));
+    rig.take();
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_millis(300));
+    assert!(matches!(rig.take().as_slice(), [Command::Play { .. }]));
+}
+
+#[test]
+fn zone_rules_drop_long_clock_gaps_instead_of_replaying_old_arrivals() {
+    let scene = world(ZONE_SCENE);
+    let mut rig = Rig::new_with_seed(1);
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    rig.take();
+
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_secs(30));
+    let commands = rig.take();
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::PlayEvent { .. })),
+        "long pause must not replay old zone arrivals: {commands:?}"
+    );
+}
+
+#[test]
+fn zone_loop_retries_no_free_voice_after_backoff_and_warns_once() {
+    let quiet = ZONE_SCENE.replace(
+        "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
+        "rules = []",
+    );
+    let scene = world(&quiet);
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    for _ in 0..crate::MAX_VIRTUAL_VOICES {
+        rig.handle
+            .play(
+                VoiceId::allocate(),
+                "audio/fill.wav",
+                PlayRequest {
+                    group: AudioGroup::Ambient,
+                    volume: 1.0,
+                    looping: false,
+                    spatial: None,
+                    spatial_blend: 0.0,
+                    rolloff: Rolloff::Inverse,
+                    pitch: 1.0,
+                    force_mono: false,
+                    fade_in: 0.0,
+                    stream: false,
+                },
+            )
+            .unwrap();
+    }
+    rig.take();
+
+    let zone = scene.handle("zone").unwrap();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    assert_eq!(
+        rig.bridge.zones[&zone].loop_retry_at,
+        Duration::from_secs(1)
+    );
+    assert_eq!(rig.bridge.take_warnings().len(), 1);
+
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_millis(100));
+    assert_eq!(
+        rig.bridge.zones[&zone].loop_retry_at,
+        Duration::from_secs(1)
+    );
+    assert!(rig.bridge.take_warnings().is_empty());
+
+    rig.bridge.sync_positions_at(&scene, Duration::from_secs(1));
+    assert_eq!(
+        rig.bridge.zones[&zone].loop_retry_at,
+        Duration::from_secs(2)
+    );
+    assert!(rig.bridge.take_warnings().is_empty());
+}
+
+#[test]
+fn scene_replacement_keeps_an_unchanged_zone_loop() {
+    let quiet = ZONE_SCENE.replace(
+        "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
+        "rules = []",
+    );
+    let scene = world(&quiet);
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    let original = match rig.take().as_slice() {
+        [Command::Play { voice, .. }] => *voice,
+        other => panic!("ожидался loop зоны: {other:?}"),
+    };
+
+    let replacement = world(&quiet);
+    rig.bridge
+        .scene_replaced(&replacement, &SoundEventCatalog::default());
+    let commands = rig.take();
+    assert!(
+        !commands.iter().any(|command| matches!(
+            command,
+            Command::Stop(_) | Command::Play { .. } | Command::PlayEvent { .. }
+        )),
+        "unchanged zone loop {original:?} must survive replacement: {commands:?}"
+    );
+    assert_eq!(
+        rig.bridge.zones[&replacement.handle("zone").unwrap()].loop_voice,
+        Some(original)
+    );
 }
 
 #[test]

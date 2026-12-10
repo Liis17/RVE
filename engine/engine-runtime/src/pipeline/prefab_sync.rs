@@ -149,19 +149,103 @@ pub(crate) fn detach_objects<T>(
 pub(crate) fn preload_prefab_sounds(
     audio: &engine_audio::AudioHandle,
     templates: &BTreeMap<String, Arc<PrefabTemplate>>,
+    sound_events: &engine_scene::SoundEventCatalog,
 ) {
-    let mut clips = templates
-        .values()
-        .flat_map(|template| template.objects())
-        .filter_map(|object| object.audio_source.as_ref())
-        .map(|source| source.clip.as_str().to_owned())
-        .collect::<Vec<_>>();
-    clips.sort();
-    clips.dedup();
+    let clips = prefab_sound_paths(templates, sound_events);
     if clips.is_empty() {
         return;
     }
     if let Err(error) = audio.preload(clips) {
         log::warn!("предзагрузка звука префабов: {error}");
+    }
+}
+
+fn prefab_sound_paths(
+    templates: &BTreeMap<String, Arc<PrefabTemplate>>,
+    sound_events: &engine_scene::SoundEventCatalog,
+) -> Vec<String> {
+    let mut clips = templates
+        .values()
+        .flat_map(|template| template.objects())
+        .flat_map(|object| {
+            let mut paths = Vec::new();
+            if let Some(source) = object.audio_source.as_ref()
+                && !source.stream
+            {
+                append_prefab_audio_path(&mut paths, &source.clip, sound_events);
+            }
+            if let Some(zone) = object.audio_zone.as_ref() {
+                for path in zone
+                    .loop_clip
+                    .iter()
+                    .chain(zone.rules.iter().map(|rule| &rule.event))
+                {
+                    append_prefab_audio_path(&mut paths, path, sound_events);
+                }
+            }
+            paths
+        })
+        .collect::<Vec<_>>();
+    clips.sort();
+    clips.dedup();
+    clips
+}
+
+fn append_prefab_audio_path(
+    clips: &mut Vec<String>,
+    path: &engine_files::VirtualPath,
+    sound_events: &engine_scene::SoundEventCatalog,
+) {
+    if path
+        .as_str()
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("rvesound"))
+    {
+        if let Some(event) = sound_events
+            .get(path.as_str())
+            .filter(|event| !event.stream)
+        {
+            clips.extend(
+                event
+                    .clip_paths()
+                    .into_iter()
+                    .map(|clip| clip.as_str().to_owned()),
+            );
+        }
+    } else {
+        clips.push(path.as_str().to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefab_sound_paths;
+    use engine_files::VirtualPath;
+    use engine_scene::PrefabTemplate;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn prefab_sound_paths_include_zone_loop_and_event_clips() {
+        let text = "[[assets]]\npath = \"/audio/hum.wav\"\n[[assets]]\npath = \"/audio/wind.ogg\"\n[[assets]]\npath = \"/audio/birds.rvesound\"\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/hum.wav\"\n[[objects]]\nid = \"event_source\"\nparent = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/birds.rvesound\"\n[[objects]]\nid = \"zone\"\nparent = \"speaker\"\n[objects.audio_zone]\nloop = \"/audio/wind.ogg\"\nrules = [{ event = \"/audio/birds.rvesound\", per_minute = 2.0, burst = 1, height = 0.0 }]\n";
+        let path = VirtualPath::parse("/prefabs/audio.rveprefab").unwrap();
+        let template = Arc::new(PrefabTemplate::load(&path, &mut |_| Ok(text.to_owned())).unwrap());
+        let templates = BTreeMap::from([("audio".to_owned(), template)]);
+        let mut sound_events = engine_scene::SoundEventCatalog::default();
+        sound_events
+            .parse_and_insert(
+                "audio/birds.rvesound",
+                "group = \"ambient\"\nroot = { clip = { path = \"/audio/bird.wav\" } }",
+            )
+            .unwrap();
+
+        assert_eq!(
+            prefab_sound_paths(&templates, &sound_events),
+            [
+                "audio/bird.wav".to_owned(),
+                "audio/hum.wav".to_owned(),
+                "audio/wind.ogg".to_owned(),
+            ]
+        );
     }
 }
