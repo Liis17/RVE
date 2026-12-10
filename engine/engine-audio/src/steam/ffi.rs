@@ -36,21 +36,12 @@ opaque_handles!(
     IPLSource,
 );
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IPLbool {
-    IPL_FALSE = 0,
-    IPL_TRUE = 1,
-}
-
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IPLerror {
-    IPL_STATUS_SUCCESS = 0,
-    IPL_STATUS_FAILURE = 1,
-    IPL_STATUS_OUTOFMEMORY = 2,
-    IPL_STATUS_INITIALIZATION = 3,
-}
+pub const IPL_FALSE: i32 = 0;
+pub const IPL_TRUE: i32 = 1;
+pub const IPL_STATUS_SUCCESS: i32 = 0;
+pub const IPL_STATUS_FAILURE: i32 = 1;
+pub const IPL_STATUS_OUTOFMEMORY: i32 = 2;
+pub const IPL_STATUS_INITIALIZATION: i32 = 3;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,14 +58,10 @@ pub const IPL_SIMDLEVEL_NEON: IPLSIMDLevel = IPLSIMDLevel::IPL_SIMDLEVEL_SSE2;
 pub const IPL_CONTEXTFLAGS_VALIDATION: i32 = 1 << 0;
 pub const IPL_CONTEXTFLAGS_FORCE_32BIT: i32 = 0x7fff_ffff;
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IPLLogLevel {
-    IPL_LOGLEVEL_INFO = 0,
-    IPL_LOGLEVEL_WARNING = 1,
-    IPL_LOGLEVEL_ERROR = 2,
-    IPL_LOGLEVEL_DEBUG = 3,
-}
+pub const IPL_LOGLEVEL_INFO: i32 = 0;
+pub const IPL_LOGLEVEL_WARNING: i32 = 1;
+pub const IPL_LOGLEVEL_ERROR: i32 = 2;
+pub const IPL_LOGLEVEL_DEBUG: i32 = 3;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,12 +119,8 @@ pub enum IPLAmbisonicsType {
     IPL_AMBISONICSTYPE_FUMA = 2,
 }
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IPLAudioEffectState {
-    IPL_AUDIOEFFECTSTATE_TAILREMAINING = 0,
-    IPL_AUDIOEFFECTSTATE_TAILCOMPLETE = 1,
-}
+pub const IPL_AUDIOEFFECTSTATE_TAILREMAINING: i32 = 0;
+pub const IPL_AUDIOEFFECTSTATE_TAILCOMPLETE: i32 = 1;
 
 pub const IPL_DIRECTEFFECTFLAGS_APPLYDISTANCEATTENUATION: i32 = 1 << 0;
 pub const IPL_DIRECTEFFECTFLAGS_APPLYAIRABSORPTION: i32 = 1 << 1;
@@ -145,21 +128,13 @@ pub const IPL_DIRECTEFFECTFLAGS_APPLYDIRECTIVITY: i32 = 1 << 2;
 pub const IPL_DIRECTEFFECTFLAGS_APPLYOCCLUSION: i32 = 1 << 3;
 pub const IPL_DIRECTEFFECTFLAGS_APPLYTRANSMISSION: i32 = 1 << 4;
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IPLTransmissionType {
-    IPL_TRANSMISSIONTYPE_FREQINDEPENDENT = 0,
-    IPL_TRANSMISSIONTYPE_FREQDEPENDENT = 1,
-}
+pub const IPL_TRANSMISSIONTYPE_FREQINDEPENDENT: i32 = 0;
+pub const IPL_TRANSMISSIONTYPE_FREQDEPENDENT: i32 = 1;
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IPLReflectionEffectType {
-    IPL_REFLECTIONEFFECTTYPE_CONVOLUTION = 0,
-    IPL_REFLECTIONEFFECTTYPE_PARAMETRIC = 1,
-    IPL_REFLECTIONEFFECTTYPE_HYBRID = 2,
-    IPL_REFLECTIONEFFECTTYPE_TAN = 3,
-}
+pub const IPL_REFLECTIONEFFECTTYPE_CONVOLUTION: i32 = 0;
+pub const IPL_REFLECTIONEFFECTTYPE_PARAMETRIC: i32 = 1;
+pub const IPL_REFLECTIONEFFECTTYPE_HYBRID: i32 = 2;
+pub const IPL_REFLECTIONEFFECTTYPE_TAN: i32 = 3;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -219,7 +194,7 @@ pub enum IPLDeviationModelType {
 }
 
 pub type IPLProgressCallback = Option<unsafe extern "C" fn(f32, *mut c_void)>;
-pub type IPLLogFunction = Option<unsafe extern "C" fn(IPLLogLevel, *const c_char)>;
+pub type IPLLogFunction = Option<unsafe extern "C" fn(i32, *const c_char)>;
 pub type IPLAllocateFunction = Option<unsafe extern "C" fn(usize, usize) -> *mut c_void>;
 pub type IPLFreeFunction = Option<unsafe extern "C" fn(*mut c_void)>;
 
@@ -421,7 +396,7 @@ pub struct IPLAmbisonicsDecodeEffectParams {
     pub order: i32,
     pub hrtf: IPLHRTF,
     pub orientation: IPLCoordinateSpace3,
-    pub binaural: IPLbool,
+    pub binaural: i32,
 }
 
 #[repr(C)]
@@ -434,7 +409,7 @@ pub struct IPLDirectEffectSettings {
 #[derive(Clone, Copy)]
 pub struct IPLDirectEffectParams {
     pub flags: i32,
-    pub transmission_type: IPLTransmissionType,
+    pub transmission_type: i32,
     pub distance_attenuation: f32,
     pub air_absorption: [f32; IPL_NUM_BANDS],
     pub directivity: f32,
@@ -445,7 +420,7 @@ pub struct IPLDirectEffectParams {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct IPLReflectionEffectSettings {
-    pub reflection_type: IPLReflectionEffectType,
+    pub reflection_type: i32,
     pub ir_size: i32,
     pub num_channels: i32,
 }
@@ -453,7 +428,7 @@ pub struct IPLReflectionEffectSettings {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct IPLReflectionEffectParams {
-    pub reflection_type: IPLReflectionEffectType,
+    pub reflection_type: i32,
     pub ir: IPLReflectionEffectIR,
     pub reverb_times: [f32; IPL_NUM_BANDS],
     pub eq: [f32; IPL_NUM_BANDS],
@@ -508,7 +483,7 @@ pub type IPLAirAbsorptionCallback = Option<unsafe extern "C" fn(f32, i32, *mut c
 pub type IPLDirectivityCallback = Option<unsafe extern "C" fn(IPLVector3, *mut c_void) -> f32>;
 pub type IPLDeviationCallback = Option<unsafe extern "C" fn(f32, i32, *mut c_void) -> f32>;
 pub type IPLPathingVisualizationCallback =
-    Option<unsafe extern "C" fn(IPLVector3, IPLVector3, IPLbool, *mut c_void)>;
+    Option<unsafe extern "C" fn(IPLVector3, IPLVector3, i32, *mut c_void)>;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -517,7 +492,7 @@ pub struct IPLDistanceAttenuationModel {
     pub min_distance: f32,
     pub callback: IPLDistanceAttenuationCallback,
     pub user_data: *mut c_void,
-    pub dirty: IPLbool,
+    pub dirty: i32,
 }
 
 #[repr(C)]
@@ -527,7 +502,7 @@ pub struct IPLAirAbsorptionModel {
     pub coefficients: [f32; IPL_NUM_BANDS],
     pub callback: IPLAirAbsorptionCallback,
     pub user_data: *mut c_void,
-    pub dirty: IPLbool,
+    pub dirty: i32,
 }
 
 #[repr(C)]
@@ -552,7 +527,7 @@ pub struct IPLDeviationModel {
 pub struct IPLSimulationSettings {
     pub flags: i32,
     pub scene_type: IPLSceneType,
-    pub reflection_type: IPLReflectionEffectType,
+    pub reflection_type: i32,
     pub max_num_occlusion_samples: i32,
     pub max_num_rays: i32,
     pub num_diffuse_samples: i32,
@@ -590,15 +565,15 @@ pub struct IPLSimulationInputs {
     pub reverb_scale: [f32; IPL_NUM_BANDS],
     pub hybrid_reverb_transition_time: f32,
     pub hybrid_reverb_overlap_percent: f32,
-    pub baked: IPLbool,
+    pub baked: i32,
     pub baked_data_identifier: IPLBakedDataIdentifier,
     pub pathing_probes: IPLProbeBatch,
     pub vis_radius: f32,
     pub vis_threshold: f32,
     pub vis_range: f32,
     pub pathing_order: i32,
-    pub enable_validation: IPLbool,
-    pub find_alternate_paths: IPLbool,
+    pub enable_validation: i32,
+    pub find_alternate_paths: i32,
     pub num_transmission_rays: i32,
     pub deviation_model: *mut IPLDeviationModel,
 }
@@ -622,10 +597,10 @@ pub struct IPLPathEffectParams {
     pub eq_coeffs: [f32; IPL_NUM_BANDS],
     pub sh_coeffs: *mut f32,
     pub order: i32,
-    pub binaural: IPLbool,
+    pub binaural: i32,
     pub hrtf: IPLHRTF,
     pub listener: IPLCoordinateSpace3,
-    pub normalize_eq: IPLbool,
+    pub normalize_eq: i32,
 }
 
 #[repr(C)]
@@ -636,25 +611,24 @@ pub struct IPLSimulationOutputs {
     pub pathing: IPLPathEffectParams,
 }
 
-pub type IplContextCreateFn =
-    unsafe extern "C" fn(*mut IPLContextSettings, *mut IPLContext) -> IPLerror;
+pub type IplContextCreateFn = unsafe extern "C" fn(*mut IPLContextSettings, *mut IPLContext) -> i32;
 pub type IplContextReleaseFn = unsafe extern "C" fn(*mut IPLContext);
 pub type IplAudioBufferAllocateFn =
-    unsafe extern "C" fn(IPLContext, i32, i32, *mut IPLAudioBuffer) -> IPLerror;
+    unsafe extern "C" fn(IPLContext, i32, i32, *mut IPLAudioBuffer) -> i32;
 pub type IplAudioBufferFreeFn = unsafe extern "C" fn(IPLContext, *mut IPLAudioBuffer);
 pub type IplHrtfCreateFn = unsafe extern "C" fn(
     IPLContext,
     *mut IPLAudioSettings,
     *mut IPLHRTFSettings,
     *mut IPLHRTF,
-) -> IPLerror;
+) -> i32;
 pub type IplHrtfReleaseFn = unsafe extern "C" fn(*mut IPLHRTF);
 pub type IplBinauralEffectCreateFn = unsafe extern "C" fn(
     IPLContext,
     *mut IPLAudioSettings,
     *mut IPLBinauralEffectSettings,
     *mut IPLBinauralEffect,
-) -> IPLerror;
+) -> i32;
 pub type IplBinauralEffectReleaseFn = unsafe extern "C" fn(*mut IPLBinauralEffect);
 pub type IplBinauralEffectResetFn = unsafe extern "C" fn(IPLBinauralEffect);
 pub type IplBinauralEffectApplyFn = unsafe extern "C" fn(
@@ -662,13 +636,13 @@ pub type IplBinauralEffectApplyFn = unsafe extern "C" fn(
     *mut IPLBinauralEffectParams,
     *mut IPLAudioBuffer,
     *mut IPLAudioBuffer,
-) -> IPLAudioEffectState;
+) -> i32;
 pub type IplDirectEffectCreateFn = unsafe extern "C" fn(
     IPLContext,
     *mut IPLAudioSettings,
     *mut IPLDirectEffectSettings,
     *mut IPLDirectEffect,
-) -> IPLerror;
+) -> i32;
 pub type IplDirectEffectReleaseFn = unsafe extern "C" fn(*mut IPLDirectEffect);
 pub type IplDirectEffectResetFn = unsafe extern "C" fn(IPLDirectEffect);
 pub type IplDirectEffectApplyFn = unsafe extern "C" fn(
@@ -676,13 +650,13 @@ pub type IplDirectEffectApplyFn = unsafe extern "C" fn(
     *mut IPLDirectEffectParams,
     *mut IPLAudioBuffer,
     *mut IPLAudioBuffer,
-) -> IPLAudioEffectState;
+) -> i32;
 pub type IplPanningEffectCreateFn = unsafe extern "C" fn(
     IPLContext,
     *mut IPLAudioSettings,
     *mut IPLPanningEffectSettings,
     *mut IPLPanningEffect,
-) -> IPLerror;
+) -> i32;
 pub type IplPanningEffectReleaseFn = unsafe extern "C" fn(*mut IPLPanningEffect);
 pub type IplPanningEffectResetFn = unsafe extern "C" fn(IPLPanningEffect);
 pub type IplPanningEffectApplyFn = unsafe extern "C" fn(
@@ -690,13 +664,13 @@ pub type IplPanningEffectApplyFn = unsafe extern "C" fn(
     *mut IPLPanningEffectParams,
     *mut IPLAudioBuffer,
     *mut IPLAudioBuffer,
-) -> IPLAudioEffectState;
+) -> i32;
 pub type IplReflectionEffectCreateFn = unsafe extern "C" fn(
     IPLContext,
     *mut IPLAudioSettings,
     *mut IPLReflectionEffectSettings,
     *mut IPLReflectionEffect,
-) -> IPLerror;
+) -> i32;
 pub type IplReflectionEffectReleaseFn = unsafe extern "C" fn(*mut IPLReflectionEffect);
 pub type IplReflectionEffectResetFn = unsafe extern "C" fn(IPLReflectionEffect);
 pub type IplReflectionEffectApplyFn = unsafe extern "C" fn(
@@ -705,26 +679,26 @@ pub type IplReflectionEffectApplyFn = unsafe extern "C" fn(
     *mut IPLAudioBuffer,
     *mut IPLAudioBuffer,
     IPLReflectionMixer,
-) -> IPLAudioEffectState;
+) -> i32;
 pub type IplReflectionMixerCreateFn = unsafe extern "C" fn(
     IPLContext,
     *mut IPLAudioSettings,
     *mut IPLReflectionEffectSettings,
     *mut IPLReflectionMixer,
-) -> IPLerror;
+) -> i32;
 pub type IplReflectionMixerReleaseFn = unsafe extern "C" fn(*mut IPLReflectionMixer);
 pub type IplReflectionMixerResetFn = unsafe extern "C" fn(IPLReflectionMixer);
 pub type IplReflectionMixerApplyFn = unsafe extern "C" fn(
     IPLReflectionMixer,
     *mut IPLReflectionEffectParams,
     *mut IPLAudioBuffer,
-) -> IPLAudioEffectState;
+) -> i32;
 pub type IplAmbisonicsDecodeEffectCreateFn = unsafe extern "C" fn(
     IPLContext,
     *mut IPLAudioSettings,
     *mut IPLAmbisonicsDecodeEffectSettings,
     *mut IPLAmbisonicsDecodeEffect,
-) -> IPLerror;
+) -> i32;
 pub type IplAmbisonicsDecodeEffectReleaseFn = unsafe extern "C" fn(*mut IPLAmbisonicsDecodeEffect);
 pub type IplAmbisonicsDecodeEffectResetFn = unsafe extern "C" fn(IPLAmbisonicsDecodeEffect);
 pub type IplAmbisonicsDecodeEffectApplyFn = unsafe extern "C" fn(
@@ -732,18 +706,18 @@ pub type IplAmbisonicsDecodeEffectApplyFn = unsafe extern "C" fn(
     *mut IPLAmbisonicsDecodeEffectParams,
     *mut IPLAudioBuffer,
     *mut IPLAudioBuffer,
-) -> IPLAudioEffectState;
+) -> i32;
 pub type IplSceneCreateFn =
-    unsafe extern "C" fn(IPLContext, *mut IPLSceneSettings, *mut IPLScene) -> IPLerror;
+    unsafe extern "C" fn(IPLContext, *mut IPLSceneSettings, *mut IPLScene) -> i32;
 pub type IplSceneReleaseFn = unsafe extern "C" fn(*mut IPLScene);
 pub type IplSceneCommitFn = unsafe extern "C" fn(IPLScene);
 pub type IplStaticMeshCreateFn =
-    unsafe extern "C" fn(IPLScene, *mut IPLStaticMeshSettings, *mut IPLStaticMesh) -> IPLerror;
+    unsafe extern "C" fn(IPLScene, *mut IPLStaticMeshSettings, *mut IPLStaticMesh) -> i32;
 pub type IplStaticMeshReleaseFn = unsafe extern "C" fn(*mut IPLStaticMesh);
 pub type IplStaticMeshAddFn = unsafe extern "C" fn(IPLStaticMesh, IPLScene);
 pub type IplStaticMeshRemoveFn = unsafe extern "C" fn(IPLStaticMesh, IPLScene);
 pub type IplSimulatorCreateFn =
-    unsafe extern "C" fn(IPLContext, *mut IPLSimulationSettings, *mut IPLSimulator) -> IPLerror;
+    unsafe extern "C" fn(IPLContext, *mut IPLSimulationSettings, *mut IPLSimulator) -> i32;
 pub type IplSimulatorReleaseFn = unsafe extern "C" fn(*mut IPLSimulator);
 pub type IplSimulatorSetSceneFn = unsafe extern "C" fn(IPLSimulator, IPLScene);
 pub type IplSimulatorAddProbeBatchFn = unsafe extern "C" fn(IPLSimulator, IPLProbeBatch);
@@ -753,22 +727,22 @@ pub type IplSimulatorSetSharedInputsFn =
 pub type IplSimulatorCommitFn = unsafe extern "C" fn(IPLSimulator);
 pub type IplSimulatorRunFn = unsafe extern "C" fn(IPLSimulator);
 pub type IplSourceCreateFn =
-    unsafe extern "C" fn(IPLSimulator, *mut IPLSourceSettings, *mut IPLSource) -> IPLerror;
+    unsafe extern "C" fn(IPLSimulator, *mut IPLSourceSettings, *mut IPLSource) -> i32;
 pub type IplSourceReleaseFn = unsafe extern "C" fn(*mut IPLSource);
 pub type IplSourceAddFn = unsafe extern "C" fn(IPLSource, IPLSimulator);
 pub type IplSourceRemoveFn = unsafe extern "C" fn(IPLSource, IPLSimulator);
 pub type IplSourceSetInputsFn = unsafe extern "C" fn(IPLSource, i32, *mut IPLSimulationInputs);
 pub type IplSourceGetOutputsFn = unsafe extern "C" fn(IPLSource, i32, *mut IPLSimulationOutputs);
-pub type IplProbeArrayCreateFn = unsafe extern "C" fn(IPLContext, *mut IPLProbeArray) -> IPLerror;
+pub type IplProbeArrayCreateFn = unsafe extern "C" fn(IPLContext, *mut IPLProbeArray) -> i32;
 pub type IplProbeArrayReleaseFn = unsafe extern "C" fn(*mut IPLProbeArray);
 pub type IplProbeArrayGenerateProbesFn =
     unsafe extern "C" fn(IPLProbeArray, IPLScene, *mut IPLProbeGenerationParams);
 pub type IplProbeArrayGetNumProbesFn = unsafe extern "C" fn(IPLProbeArray) -> i32;
 pub type IplProbeArrayGetProbeFn = unsafe extern "C" fn(IPLProbeArray, i32) -> IPLSphere;
-pub type IplProbeBatchCreateFn = unsafe extern "C" fn(IPLContext, *mut IPLProbeBatch) -> IPLerror;
+pub type IplProbeBatchCreateFn = unsafe extern "C" fn(IPLContext, *mut IPLProbeBatch) -> i32;
 pub type IplProbeBatchReleaseFn = unsafe extern "C" fn(*mut IPLProbeBatch);
 pub type IplProbeBatchLoadFn =
-    unsafe extern "C" fn(IPLContext, IPLSerializedObject, *mut IPLProbeBatch) -> IPLerror;
+    unsafe extern "C" fn(IPLContext, IPLSerializedObject, *mut IPLProbeBatch) -> i32;
 pub type IplProbeBatchSaveFn = unsafe extern "C" fn(IPLProbeBatch, IPLSerializedObject);
 pub type IplProbeBatchGetNumProbesFn = unsafe extern "C" fn(IPLProbeBatch) -> i32;
 pub type IplProbeBatchAddProbeFn = unsafe extern "C" fn(IPLProbeBatch, IPLSphere);
@@ -794,7 +768,7 @@ pub type IplSerializedObjectCreateFn = unsafe extern "C" fn(
     IPLContext,
     *mut IPLSerializedObjectSettings,
     *mut IPLSerializedObject,
-) -> IPLerror;
+) -> i32;
 pub type IplSerializedObjectReleaseFn = unsafe extern "C" fn(*mut IPLSerializedObject);
 pub type IplSerializedObjectGetSizeFn = unsafe extern "C" fn(IPLSerializedObject) -> usize;
 pub type IplSerializedObjectGetDataFn = unsafe extern "C" fn(IPLSerializedObject) -> *mut u8;
@@ -1071,22 +1045,22 @@ mod tests {
     #[test]
     fn enum_values_match_phonon_4_8_1() {
         assert_eq!(STEAMAUDIO_VERSION, 0x0004_0801);
-        assert_eq!(IPLbool::IPL_FALSE as i32, 0);
-        assert_eq!(IPLbool::IPL_TRUE as i32, 1);
-        assert_eq!(IPLerror::IPL_STATUS_SUCCESS as i32, 0);
-        assert_eq!(IPLerror::IPL_STATUS_FAILURE as i32, 1);
-        assert_eq!(IPLerror::IPL_STATUS_OUTOFMEMORY as i32, 2);
-        assert_eq!(IPLerror::IPL_STATUS_INITIALIZATION as i32, 3);
+        assert_eq!(IPL_FALSE, 0);
+        assert_eq!(IPL_TRUE, 1);
+        assert_eq!(IPL_STATUS_SUCCESS, 0);
+        assert_eq!(IPL_STATUS_FAILURE, 1);
+        assert_eq!(IPL_STATUS_OUTOFMEMORY, 2);
+        assert_eq!(IPL_STATUS_INITIALIZATION, 3);
         assert_eq!(IPLSIMDLevel::IPL_SIMDLEVEL_SSE2 as i32, 0);
         assert_eq!(IPLSIMDLevel::IPL_SIMDLEVEL_SSE4 as i32, 1);
         assert_eq!(IPLSIMDLevel::IPL_SIMDLEVEL_AVX as i32, 2);
         assert_eq!(IPLSIMDLevel::IPL_SIMDLEVEL_AVX2 as i32, 3);
         assert_eq!(IPLSIMDLevel::IPL_SIMDLEVEL_AVX512 as i32, 4);
         assert_eq!(IPL_SIMDLEVEL_NEON as i32, 0);
-        assert_eq!(IPLLogLevel::IPL_LOGLEVEL_INFO as i32, 0);
-        assert_eq!(IPLLogLevel::IPL_LOGLEVEL_WARNING as i32, 1);
-        assert_eq!(IPLLogLevel::IPL_LOGLEVEL_ERROR as i32, 2);
-        assert_eq!(IPLLogLevel::IPL_LOGLEVEL_DEBUG as i32, 3);
+        assert_eq!(IPL_LOGLEVEL_INFO, 0);
+        assert_eq!(IPL_LOGLEVEL_WARNING, 1);
+        assert_eq!(IPL_LOGLEVEL_ERROR, 2);
+        assert_eq!(IPL_LOGLEVEL_DEBUG, 3);
         assert_eq!(IPL_CONTEXTFLAGS_VALIDATION, 1);
         assert_eq!(IPL_CONTEXTFLAGS_FORCE_32BIT, 0x7fff_ffff);
         assert_eq!(IPLSceneType::IPL_SCENETYPE_DEFAULT as i32, 0);
@@ -1125,43 +1099,19 @@ mod tests {
         assert_eq!(IPLAmbisonicsType::IPL_AMBISONICSTYPE_N3D as i32, 0);
         assert_eq!(IPLAmbisonicsType::IPL_AMBISONICSTYPE_SN3D as i32, 1);
         assert_eq!(IPLAmbisonicsType::IPL_AMBISONICSTYPE_FUMA as i32, 2);
-        assert_eq!(
-            IPLAudioEffectState::IPL_AUDIOEFFECTSTATE_TAILREMAINING as i32,
-            0
-        );
-        assert_eq!(
-            IPLAudioEffectState::IPL_AUDIOEFFECTSTATE_TAILCOMPLETE as i32,
-            1
-        );
+        assert_eq!(IPL_AUDIOEFFECTSTATE_TAILREMAINING, 0);
+        assert_eq!(IPL_AUDIOEFFECTSTATE_TAILCOMPLETE, 1);
         assert_eq!(IPL_DIRECTEFFECTFLAGS_APPLYDISTANCEATTENUATION, 1);
         assert_eq!(IPL_DIRECTEFFECTFLAGS_APPLYAIRABSORPTION, 2);
         assert_eq!(IPL_DIRECTEFFECTFLAGS_APPLYDIRECTIVITY, 4);
         assert_eq!(IPL_DIRECTEFFECTFLAGS_APPLYOCCLUSION, 8);
         assert_eq!(IPL_DIRECTEFFECTFLAGS_APPLYTRANSMISSION, 16);
-        assert_eq!(
-            IPLTransmissionType::IPL_TRANSMISSIONTYPE_FREQINDEPENDENT as i32,
-            0
-        );
-        assert_eq!(
-            IPLTransmissionType::IPL_TRANSMISSIONTYPE_FREQDEPENDENT as i32,
-            1
-        );
-        assert_eq!(
-            IPLReflectionEffectType::IPL_REFLECTIONEFFECTTYPE_CONVOLUTION as i32,
-            0
-        );
-        assert_eq!(
-            IPLReflectionEffectType::IPL_REFLECTIONEFFECTTYPE_PARAMETRIC as i32,
-            1
-        );
-        assert_eq!(
-            IPLReflectionEffectType::IPL_REFLECTIONEFFECTTYPE_HYBRID as i32,
-            2
-        );
-        assert_eq!(
-            IPLReflectionEffectType::IPL_REFLECTIONEFFECTTYPE_TAN as i32,
-            3
-        );
+        assert_eq!(IPL_TRANSMISSIONTYPE_FREQINDEPENDENT, 0);
+        assert_eq!(IPL_TRANSMISSIONTYPE_FREQDEPENDENT, 1);
+        assert_eq!(IPL_REFLECTIONEFFECTTYPE_CONVOLUTION, 0);
+        assert_eq!(IPL_REFLECTIONEFFECTTYPE_PARAMETRIC, 1);
+        assert_eq!(IPL_REFLECTIONEFFECTTYPE_HYBRID, 2);
+        assert_eq!(IPL_REFLECTIONEFFECTTYPE_TAN, 3);
         assert_eq!(
             IPLProbeGenerationType::IPL_PROBEGENERATIONTYPE_CENTROID as i32,
             0

@@ -99,20 +99,26 @@ impl SteamApi {
     }
 
     fn load_with_expected_sha256(path: &Path, expected_sha256: &str) -> Result<Self, String> {
-        let actual_sha256 = sha256_file(path)?;
+        let absolute_path = std::path::absolute(path).map_err(|error| {
+            format!(
+                "failed to resolve Steam Audio library {}: {error}",
+                path.display()
+            )
+        })?;
+        let actual_sha256 = sha256_file(&absolute_path)?;
         if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
             return Err(format!(
                 "Steam Audio library {} has SHA-256 {actual_sha256}; expected {expected_sha256}",
-                path.display()
+                absolute_path.display()
             ));
         }
 
         // SAFETY: the caller opts into loading a binary whose digest matches the SDK version
         // accepted by this module. All required entry points are checked before returning.
-        let library = unsafe { Library::new(path) }.map_err(|error| {
+        let library = unsafe { Library::new(&absolute_path) }.map_err(|error| {
             format!(
                 "failed to load Steam Audio library {}: {error}",
-                path.display()
+                absolute_path.display()
             )
         })?;
 
@@ -347,6 +353,41 @@ mod tests {
         ))
     }
 
+    #[cfg(target_os = "windows")]
+    fn system_library_path() -> PathBuf {
+        PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot is set"))
+            .join("System32")
+            .join("version.dll")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn system_library_path() -> PathBuf {
+        PathBuf::from("/usr/lib/libSystem.B.dylib")
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn copied_system_library(label: &str) -> (PathBuf, PathBuf) {
+        let filename = format!(
+            "rve-steam-audio-{label}-{}-{}.{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is after Unix epoch")
+                .as_nanos(),
+            if cfg!(target_os = "windows") {
+                "dll"
+            } else {
+                "dylib"
+            }
+        );
+        let relative_path = PathBuf::from(filename);
+        std::fs::copy(system_library_path(), &relative_path)
+            .expect("system library can be copied to the current directory");
+        let absolute_path = std::path::absolute(&relative_path)
+            .expect("relative system library path can be made absolute");
+        (relative_path, absolute_path)
+    }
+
     #[test]
     fn missing_library_returns_a_read_error() {
         let path = temporary_path("missing");
@@ -389,6 +430,40 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn relative_library_path_is_hashed_and_loaded_from_the_same_absolute_file() {
+        let (relative_path, absolute_path) = copied_system_library("relative");
+        let expected_sha256 = sha256_file(&absolute_path).expect("system library can be hashed");
+        assert!(!relative_path.is_absolute());
+
+        let result = SteamApi::load_with_expected_sha256(&relative_path, &expected_sha256);
+        let cleanup = std::fs::remove_file(&absolute_path);
+
+        let error = result
+            .err()
+            .expect("system library must load before its missing Steam Audio symbol is reported");
+        cleanup.expect("copied system library is removable");
+        assert!(error.contains("Steam Audio symbol iplContextCreate is unavailable"));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn missing_symbol_in_a_real_library_returns_an_error_without_panicking() {
+        let (relative_path, absolute_path) = copied_system_library("missing-symbol");
+        let expected_sha256 = sha256_file(&absolute_path).expect("system library can be hashed");
+
+        let result = SteamApi::load_with_expected_sha256(&absolute_path, &expected_sha256);
+        let cleanup = std::fs::remove_file(&absolute_path);
+
+        let error = result
+            .err()
+            .expect("system library must be rejected when a Steam Audio symbol is missing");
+        cleanup.expect("copied system library is removable");
+        assert!(error.contains("Steam Audio symbol iplContextCreate is unavailable"));
+        assert!(!relative_path.is_absolute());
+    }
+
+    #[test]
     #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
     fn steam_audio_4_8_1_context_hrtf_direct_and_binaural_smoke() {
         use std::f32::consts::TAU;
@@ -409,7 +484,7 @@ mod tests {
             flags: 0,
         };
         let status = unsafe { (api.context_create)(&mut context_settings, &mut context) };
-        assert_eq!(status, IPLerror::IPL_STATUS_SUCCESS);
+        assert_eq!(status, IPL_STATUS_SUCCESS);
         assert!(!context.is_null());
 
         let mut audio_settings = IPLAudioSettings {
@@ -428,7 +503,7 @@ mod tests {
         let status = unsafe {
             (api.hrtf_create)(context, &mut audio_settings, &mut hrtf_settings, &mut hrtf)
         };
-        assert_eq!(status, IPLerror::IPL_STATUS_SUCCESS);
+        assert_eq!(status, IPL_STATUS_SUCCESS);
         assert!(!hrtf.is_null());
 
         let mut direct = ptr::null_mut();
@@ -441,7 +516,7 @@ mod tests {
                 &mut direct,
             )
         };
-        assert_eq!(status, IPLerror::IPL_STATUS_SUCCESS);
+        assert_eq!(status, IPL_STATUS_SUCCESS);
         assert!(!direct.is_null());
 
         let mut binaural = ptr::null_mut();
@@ -454,7 +529,7 @@ mod tests {
                 &mut binaural,
             )
         };
-        assert_eq!(status, IPLerror::IPL_STATUS_SUCCESS);
+        assert_eq!(status, IPL_STATUS_SUCCESS);
         assert!(!binaural.is_null());
 
         let mut input = IPLAudioBuffer {
@@ -474,15 +549,15 @@ mod tests {
         };
         assert_eq!(
             unsafe { (api.audio_buffer_allocate)(context, 1, 256, &mut input) },
-            IPLerror::IPL_STATUS_SUCCESS
+            IPL_STATUS_SUCCESS
         );
         assert_eq!(
             unsafe { (api.audio_buffer_allocate)(context, 1, 256, &mut direct_output) },
-            IPLerror::IPL_STATUS_SUCCESS
+            IPL_STATUS_SUCCESS
         );
         assert_eq!(
             unsafe { (api.audio_buffer_allocate)(context, 2, 256, &mut binaural_output) },
-            IPLerror::IPL_STATUS_SUCCESS
+            IPL_STATUS_SUCCESS
         );
         assert!(!input.data.is_null());
         assert!(!direct_output.data.is_null());
@@ -495,7 +570,7 @@ mod tests {
 
         let mut direct_params = IPLDirectEffectParams {
             flags: IPL_DIRECTEFFECTFLAGS_APPLYDISTANCEATTENUATION,
-            transmission_type: IPLTransmissionType::IPL_TRANSMISSIONTYPE_FREQDEPENDENT,
+            transmission_type: IPL_TRANSMISSIONTYPE_FREQDEPENDENT,
             distance_attenuation: 1.0,
             air_absorption: [1.0; IPL_NUM_BANDS],
             directivity: 1.0,
@@ -508,8 +583,7 @@ mod tests {
         assert!(
             matches!(
                 direct_state,
-                IPLAudioEffectState::IPL_AUDIOEFFECTSTATE_TAILREMAINING
-                    | IPLAudioEffectState::IPL_AUDIOEFFECTSTATE_TAILCOMPLETE
+                IPL_AUDIOEFFECTSTATE_TAILREMAINING | IPL_AUDIOEFFECTSTATE_TAILCOMPLETE
             ),
             "unexpected direct effect state: {direct_state:?}"
         );
@@ -536,8 +610,7 @@ mod tests {
         assert!(
             matches!(
                 binaural_state,
-                IPLAudioEffectState::IPL_AUDIOEFFECTSTATE_TAILREMAINING
-                    | IPLAudioEffectState::IPL_AUDIOEFFECTSTATE_TAILCOMPLETE
+                IPL_AUDIOEFFECTSTATE_TAILREMAINING | IPL_AUDIOEFFECTSTATE_TAILCOMPLETE
             ),
             "unexpected binaural effect state: {binaural_state:?}"
         );
