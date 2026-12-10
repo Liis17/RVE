@@ -50,9 +50,10 @@ mod particle_gpu;
 mod particles;
 mod post;
 mod screen_shader;
-// Terrain CPU logic is consumed by the terrain GPU and frame paths in the following phase steps.
 #[allow(dead_code)]
 mod terrain;
+#[allow(dead_code)]
+mod terrain_gpu;
 
 use ambient_occlusion::{AoPipelines, AoRecord, AoTarget, record_ambient_occlusion};
 use bloom::{
@@ -88,6 +89,7 @@ use post::{COMPOSITE_PUSH_CONSTANTS_SIZE, OUTPUT_PUSH_CONSTANTS_SIZE, PostFrame}
 pub use terrain::{
     TerrainChunkData, TerrainDesc, TerrainFrame, TerrainId, TerrainLayerDesc, TerrainTileVariation,
 };
+use terrain_gpu::{TerrainResource, TerrainSystem};
 #[cfg(any(test, all(windows, feature = "dlss")))]
 mod dlss;
 #[allow(dead_code)]
@@ -167,6 +169,13 @@ const NO_GRAPHICS_COMPUTE_QUEUE_FAMILY_REASON: &str =
     "нет graphics queue family с поддержкой compute";
 const NO_GRAPHICS_PRESENT_QUEUE_FAMILY_REASON: &str = "нет общей graphics + present queue family";
 const MESH_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.vert.spv"));
+const TERRAIN_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv"));
+const TERRAIN_SHADOW_VERTEX_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/terrain.shadow.vert.spv"));
+const TERRAIN_LOCAL_SHADOW_VERTEX_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/terrain.shadow.local.vert.spv"));
+const TERRAIN_FRAGMENT_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.terrain.spv"));
 const CLUSTER_COMPUTE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cluster.comp.spv"));
 const SKIN_COMPUTE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/skin.comp.spv"));
 const MESH_OPAQUE_FRAGMENT_SHADER: &[u8] =
@@ -380,6 +389,7 @@ pub struct Renderer {
     captures: Vec<CaptureRecord>,
     next_capture_ticket: u64,
     particles: ParticleSystem,
+    terrains: TerrainSystem,
     frame_slot: usize,
     submission_generation: u64,
     swapchain_generation: u64,

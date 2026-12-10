@@ -83,6 +83,31 @@ impl DeviceImage {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_array_without_layer_views(
+        instance: &ash::Instance,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        subresource_range: vk::ImageSubresourceRange,
+        array_layers: u32,
+    ) -> Result<Self, RenderError> {
+        Self::new_with_layers_kind_views(
+            instance,
+            device,
+            physical_device,
+            extent,
+            format,
+            usage,
+            subresource_range,
+            array_layers,
+            ImageShape::Flat,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_layers(
         instance: &ash::Instance,
         device: &ash::Device,
@@ -169,6 +194,33 @@ impl DeviceImage {
         array_layers: u32,
         shape: ImageShape,
     ) -> Result<Self, RenderError> {
+        Self::new_with_layers_kind_views(
+            instance,
+            device,
+            physical_device,
+            extent,
+            format,
+            usage,
+            subresource_range,
+            array_layers,
+            shape,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_layers_kind_views(
+        instance: &ash::Instance,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        subresource_range: vk::ImageSubresourceRange,
+        array_layers: u32,
+        shape: ImageShape,
+        create_layer_views: bool,
+    ) -> Result<Self, RenderError> {
         let cube_compatible = shape == ImageShape::Cube;
         let depth = match shape {
             ImageShape::Volume(depth) => depth,
@@ -253,7 +305,7 @@ impl DeviceImage {
             .subresource_range(subresource_range);
         // SAFETY: image view range matches the image's concrete mip and array-layer counts.
         target.view = unsafe { device.create_image_view(&view_info, None) }?;
-        if array_layers > 1 {
+        if create_layer_views && array_layers > 1 {
             for layer in 0..array_layers {
                 let layer_view_info = vk::ImageViewCreateInfo::default()
                     .image(target.image)

@@ -229,6 +229,14 @@ pub(crate) fn validate_chunk_group(
     chunks: &[([i32; 2], TerrainChunkData<'_>)],
 ) -> Result<(), RenderError> {
     validate_terrain_desc(desc)?;
+    validate_chunk_group_parts(desc.layers.len(), desc.height_step as f32, chunks)
+}
+
+pub(crate) fn validate_chunk_group_parts(
+    layer_count: usize,
+    height_step: f32,
+    chunks: &[([i32; 2], TerrainChunkData<'_>)],
+) -> Result<(), RenderError> {
     let mut coordinates = Vec::with_capacity(chunks.len());
     for (coord, chunk) in chunks {
         if coordinates.contains(coord) {
@@ -237,13 +245,14 @@ pub(crate) fn validate_chunk_group(
             ));
         }
         coordinates.push(*coord);
-        validate_chunk(desc, *coord, chunk)?;
+        validate_chunk_parts(layer_count, height_step, *coord, chunk)?;
     }
     Ok(())
 }
 
-fn validate_chunk(
-    desc: &TerrainDesc<'_>,
+fn validate_chunk_parts(
+    layer_count: usize,
+    height_step: f32,
     coord: [i32; 2],
     chunk: &TerrainChunkData<'_>,
 ) -> Result<(), RenderError> {
@@ -273,7 +282,7 @@ fn validate_chunk(
         .filter(|layer| *layer != u8::MAX)
     {
         let layer = layer as usize;
-        if layer >= desc.layers.len() {
+        if layer >= layer_count {
             return Err(invalid_terrain(
                 "palette references a layer outside the description",
             ));
@@ -288,8 +297,7 @@ fn validate_chunk(
     if i64::from(max_q) - i64::from(min_q) > u16::MAX as i64 {
         return Err(invalid_terrain("chunk height span exceeds 65535 quanta"));
     }
-    let step = desc.height_step as f32;
-    if !(min_q as f32 * step).is_finite() || !(max_q as f32 * step).is_finite() {
+    if !(min_q as f32 * height_step).is_finite() || !(max_q as f32 * height_step).is_finite() {
         return Err(invalid_terrain(
             "quantized chunk height is not finite in f32",
         ));
@@ -311,6 +319,15 @@ fn validate_chunk(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn validate_chunk(
+    desc: &TerrainDesc<'_>,
+    coord: [i32; 2],
+    chunk: &TerrainChunkData<'_>,
+) -> Result<(), RenderError> {
+    validate_chunk_parts(desc.layers.len(), desc.height_step as f32, coord, chunk)
 }
 
 /// Returns the minimum height quantum, used as the per-chunk base.
@@ -1638,14 +1655,38 @@ impl TerrainSlotPool {
         upload_serial: u64,
         record_upload: impl FnOnce() -> Result<(), RenderError>,
     ) -> Result<(), RenderError> {
+        self.set_remove_group(
+            &[],
+            coordinates,
+            last_read_frame_serial,
+            upload_serial,
+            |_| record_upload(),
+        )
+    }
+
+    pub fn set_remove_group(
+        &mut self,
+        removals: &[[i32; 2]],
+        coordinates: &[[i32; 2]],
+        last_read_frame_serial: u64,
+        upload_serial: u64,
+        record_upload: impl FnOnce(&[u32]) -> Result<(), RenderError>,
+    ) -> Result<(), RenderError> {
+        validate_unique_coordinates(removals)?;
         validate_unique_coordinates(coordinates)?;
+        if removals
+            .iter()
+            .any(|coord| !self.active.contains_key(coord))
+        {
+            return Err(invalid_terrain("remove group references a missing chunk"));
+        }
         if self.free.len() < coordinates.len() {
             return Err(invalid_terrain("terrain chunk capacity exhausted"));
         }
         let reserved = (0..coordinates.len())
             .map(|_| self.free.pop().expect("capacity checked"))
             .collect::<Vec<_>>();
-        if let Err(error) = record_upload() {
+        if let Err(error) = record_upload(&reserved) {
             self.retired
                 .extend(reserved.into_iter().map(|slot| RetiredTerrainSlot {
                     slot,
@@ -1654,20 +1695,23 @@ impl TerrainSlotPool {
                 }));
             return Err(error);
         }
-        for (coord, slot) in coordinates.iter().copied().zip(reserved) {
-            if let Some(previous) = self.active.insert(
-                coord,
-                ActiveTerrainSlot {
-                    slot,
-                    upload_serial,
-                },
-            ) {
+        for coord in removals.iter().chain(coordinates) {
+            if let Some(previous) = self.active.remove(coord) {
                 self.retired.push(RetiredTerrainSlot {
                     slot: previous.slot,
                     frame_serial: last_read_frame_serial,
                     upload_serial: previous.upload_serial,
                 });
             }
+        }
+        for (coord, slot) in coordinates.iter().copied().zip(reserved) {
+            self.active.insert(
+                coord,
+                ActiveTerrainSlot {
+                    slot,
+                    upload_serial,
+                },
+            );
         }
         Ok(())
     }
@@ -1697,7 +1741,7 @@ impl TerrainSlotPool {
     }
 }
 
-fn validate_unique_coordinates(coordinates: &[[i32; 2]]) -> Result<(), RenderError> {
+pub(crate) fn validate_unique_coordinates(coordinates: &[[i32; 2]]) -> Result<(), RenderError> {
     for (index, coordinate) in coordinates.iter().enumerate() {
         if coordinates[..index].contains(coordinate) {
             return Err(invalid_terrain(
@@ -3386,6 +3430,35 @@ mod tests {
         assert_invalid_terrain(full.set_group(&[[2, 2], [2, 2]], 0, 2, || Ok(())));
         assert_invalid_terrain(full.remove_group(&[[0, 0], [1, 0]], 0));
         assert!(full.active_slot([0, 0]).is_some());
+    }
+
+    #[test]
+    fn terrain_remove_and_replacement_group_publishes_only_after_reserving_all_slots() {
+        let mut slots = TerrainSlotPool::new(4);
+        slots.set_group(&[[0, 0], [1, 0]], 0, 1, || Ok(())).unwrap();
+        let previous = slots.active_slot([0, 0]).unwrap();
+        let mut reserved = Vec::new();
+        slots
+            .set_remove_group(&[[0, 0]], &[[0, 0], [2, 0]], 3, 2, |layers| {
+                reserved.extend_from_slice(layers);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(slots.active_slot([0, 0]), Some(reserved[0]));
+        assert_eq!(slots.active_slot([2, 0]), Some(reserved[1]));
+        assert!(slots.active_slot([1, 0]).is_some());
+        assert!(!reserved.contains(&previous));
+        assert_eq!(slots.retired_count(), 1);
+
+        let before = slots.clone();
+        let mut upload_started = false;
+        assert_invalid_terrain(slots.set_remove_group(&[[9, 9]], &[], 4, 3, |_| {
+            upload_started = true;
+            Ok(())
+        }));
+        assert!(!upload_started);
+        assert_eq!(slots, before);
     }
 
     #[test]
