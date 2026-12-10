@@ -59,6 +59,8 @@ pub struct TerrainDesc<'a> {
     pub height_blend_depth: f32,
     /// Start of the smooth transition to top-only triplanar sampling.
     pub triplanar_threshold: f32,
+    /// Projections that apply Voronoi variation to layers with variation enabled.
+    pub variation_projections: TerrainVariationProjections,
     /// Texture dimensions and layer maps. Every layer uses the same dimensions.
     pub layers: &'a [TerrainLayerDesc<'a>],
 }
@@ -72,6 +74,7 @@ impl Default for TerrainDesc<'_> {
             lod_base_distance: 2.5 * std::f32::consts::SQRT_2 * PATCH_CELLS as f32,
             height_blend_depth: DEFAULT_TERRAIN_HEIGHT_BLEND_DEPTH,
             triplanar_threshold: DEFAULT_TERRAIN_TRIPLANAR_THRESHOLD,
+            variation_projections: TerrainVariationProjections::All,
             layers: &[],
         }
     }
@@ -108,6 +111,16 @@ pub enum TerrainTileVariation {
     /// Random offset and a free rotation.
     #[default]
     Free,
+}
+
+/// Projections that apply Voronoi variation to terrain layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerrainVariationProjections {
+    /// Voronoi variation in all three triplanar projections.
+    #[default]
+    All,
+    /// Voronoi variation only in the top (xz) projection; side projections tile plainly.
+    TopOnly,
 }
 
 /// Chunk heights and eight-slot weight maps supplied to the renderer.
@@ -1371,6 +1384,20 @@ pub(crate) fn terrain_cell_transform(
         point,
         offset,
         rotation,
+    }
+}
+
+/// Returns the variation a projection samples with under the quality setting.
+#[cfg(test)]
+pub(crate) fn terrain_projection_variation(
+    variation: TerrainTileVariation,
+    projections: TerrainVariationProjections,
+    projection: TerrainProjection,
+) -> TerrainTileVariation {
+    if projections == TerrainVariationProjections::TopOnly && projection != TerrainProjection::Xz {
+        TerrainTileVariation::Off
+    } else {
+        variation
     }
 }
 
@@ -3648,6 +3675,52 @@ mod tests {
         let whiteout = whiteout_blend_normals([0.0, 0.0, 1.0], [0.0, 0.6, 0.8]);
         assert!((whiteout[1] - 0.6).abs() < 1e-6);
         assert!((whiteout[2] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn terrain_top_only_projections_sample_side_planes_plainly() {
+        let origin = [255, 4];
+        let coordinates = (0..40).map(|i| [0.5 + 0.05 * i as f32, 1.0 + 0.03 * i as f32]);
+        let sample = |coordinate, variation, projection| {
+            terrain_voronoi_weights(coordinate, origin, 7, projection, variation)
+        };
+        let mut top_blended = false;
+        for coordinate in coordinates {
+            for projection in [TerrainProjection::Xy, TerrainProjection::Yz] {
+                let effective = terrain_projection_variation(
+                    TerrainTileVariation::Free,
+                    TerrainVariationProjections::TopOnly,
+                    projection,
+                );
+                assert_eq!(effective, TerrainTileVariation::Off);
+                assert_eq!(
+                    sample(coordinate, effective, projection),
+                    sample(coordinate, TerrainTileVariation::Off, projection)
+                );
+            }
+            let top = terrain_projection_variation(
+                TerrainTileVariation::Free,
+                TerrainVariationProjections::TopOnly,
+                TerrainProjection::Xz,
+            );
+            assert_eq!(top, TerrainTileVariation::Free);
+            top_blended |= sample(coordinate, top, TerrainProjection::Xz).len() > 1;
+        }
+        assert!(top_blended, "top projection must blend Voronoi cells");
+        for projection in [
+            TerrainProjection::Xy,
+            TerrainProjection::Yz,
+            TerrainProjection::Xz,
+        ] {
+            assert_eq!(
+                terrain_projection_variation(
+                    TerrainTileVariation::Free,
+                    TerrainVariationProjections::All,
+                    projection,
+                ),
+                TerrainTileVariation::Free
+            );
+        }
     }
 
     #[test]

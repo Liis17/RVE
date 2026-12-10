@@ -533,7 +533,9 @@ TerrainLayerSurface terrain_layer_projection(
         terrain_mod_period(origin_cell[axes.x] * int(projection_sign)),
         terrain_mod_period(origin_cell[axes.y])
     );
-    if (layer_data.variation == 0u) {
+    bool plain_sampling = layer_data.variation == 0u
+        || (terrain_layer_params.terrain_params.w > 0.5 && projection != 2);
+    if (plain_sampling) {
         vec2 gradient_x = projected_dx / layer_data.tiling;
         vec2 gradient_y = projected_dy / layer_data.tiling;
         vec3 array_uv = vec3(coordinate, float(layer));

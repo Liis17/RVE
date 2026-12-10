@@ -941,7 +941,10 @@ impl Renderer {
                 desc.height_blend_depth,
                 desc.triplanar_threshold,
                 layer_count as f32,
-                0.0,
+                match desc.variation_projections {
+                    TerrainVariationProjections::All => 0.0,
+                    TerrainVariationProjections::TopOnly => 1.0,
+                },
             ],
         };
         let mut params = Vec::with_capacity(
@@ -2074,8 +2077,9 @@ mod tests {
         assert!(normal_stages.contains(vk::ShaderStageFlags::FRAGMENT));
         assert!(!normal_stages.contains(vk::ShaderStageFlags::VERTEX));
 
+        assert!(fragment.contains("terrain_params.w > 0.5 && projection != 2"));
         let off_branch = fragment
-            .split_once("if (layer_data.variation == 0u) {")
+            .split_once("if (plain_sampling) {")
             .expect("plain variation branch exists")
             .1;
         let plain_return = off_branch.find("return result;").unwrap();

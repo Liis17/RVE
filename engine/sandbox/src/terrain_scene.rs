@@ -2,7 +2,7 @@
 
 use engine_render::{
     Renderer, TerrainChunkData, TerrainDesc as RenderTerrainDesc, TerrainFrame, TerrainId,
-    TerrainLayerDesc, TerrainTileVariation,
+    TerrainLayerDesc, TerrainTileVariation, TerrainVariationProjections,
 };
 use engine_terrain::{
     CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, DEFAULT_HEIGHT_STEP, GridRect, TERRAIN_PALETTE_SIZE,
@@ -79,13 +79,17 @@ impl TerrainChunkUpload {
 pub struct TerrainShowcase {
     terrain: Terrain,
     layers: Vec<LayerPixels>,
+    variation_projections: TerrainVariationProjections,
     resource: Option<TerrainId>,
     replaced: bool,
     removed_corner: bool,
 }
 
 impl TerrainShowcase {
-    pub fn new(tiling: TerrainTiling) -> Result<Self, String> {
+    pub fn new(
+        tiling: TerrainTiling,
+        variation_projections: TerrainVariationProjections,
+    ) -> Result<Self, String> {
         let layers = make_layers(tiling);
         let mut desc = TerrainDesc::new(
             (0..layers.len())
@@ -117,6 +121,7 @@ impl TerrainShowcase {
         Ok(Self {
             terrain,
             layers,
+            variation_projections,
             resource: None,
             replaced: false,
             removed_corner: false,
@@ -144,6 +149,7 @@ impl TerrainShowcase {
             lod_base_distance: 60.0,
             height_blend_depth: 0.2,
             triplanar_threshold: 0.68,
+            variation_projections: self.variation_projections,
             layers: &layer_descs,
         };
         let id = renderer
@@ -557,7 +563,8 @@ mod tests {
     use super::{
         GRID_SIDE, HEIGHT_BAND_VERTICES, RENDERER_TERRAIN_BORDER, RENDERER_TERRAIN_CHUNK_CELLS,
         RENDERER_TERRAIN_PALETTE_SLOTS, TEXTURE_SIZE, TerrainShowcase, TerrainTiling,
-        all_chunk_coordinates, convert_chunk, height_meters, make_layers, replacement_group,
+        TerrainVariationProjections, all_chunk_coordinates, convert_chunk, height_meters,
+        make_layers, replacement_group,
     };
     use engine_render::{TerrainChunkData, TerrainTileVariation};
     use engine_terrain::{
@@ -683,7 +690,8 @@ mod tests {
     fn procedural_terrain_paints_five_large_regions_and_steep_slopes() {
         let at_seam = height_meters(0.0, 0.0, 0.0);
         assert!(at_seam > height_meters(64.0, 64.0, 0.0));
-        let showcase = TerrainShowcase::new(TerrainTiling::Voronoi).unwrap();
+        let showcase =
+            TerrainShowcase::new(TerrainTiling::Voronoi, TerrainVariationProjections::All).unwrap();
         assert_eq!(showcase.layers.len(), 5);
         assert!(showcase.layers[0].height.is_none());
         assert!(

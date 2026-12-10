@@ -51,6 +51,13 @@ fn invalid_arguments_exit_with_code_two_and_usage_before_opening_a_window() {
         vec!["--scene", "cube", "--debug-view", "lit"],
         vec!["--scene", "terrain", "--terrain-tiling", "unknown"],
         vec!["--terrain-tiling", "plain"],
+        vec!["--terrain-variation-projections", "top"],
+        vec![
+            "--scene",
+            "terrain",
+            "--terrain-variation-projections",
+            "side",
+        ],
         vec!["--scene", "terrain", "--terrain-camera", "orbit"],
         vec!["--scene", "cube", "--terrain-camera", "flat"],
         vec!["--benchmark-json", "bench.json"],

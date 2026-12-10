@@ -86,6 +86,7 @@ pub use post::{
 use post::{COMPOSITE_PUSH_CONSTANTS_SIZE, OUTPUT_PUSH_CONSTANTS_SIZE, PostFrame};
 pub use terrain::{
     TerrainChunkData, TerrainDesc, TerrainFrame, TerrainId, TerrainLayerDesc, TerrainTileVariation,
+    TerrainVariationProjections,
 };
 use terrain_gpu::{
     TerrainDrawBatch, TerrainFrameSource, TerrainResource, TerrainSystem, TerrainViewDraws,

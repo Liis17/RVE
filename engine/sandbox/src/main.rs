@@ -20,8 +20,8 @@ use engine_render::{
     EnvironmentId, EnvironmentSource, Exposure, Frame, FrameCamera, FrameEnvironment, FrameProfile,
     FrameStatus, LatencyHandle, LatencyMarker, LowLatencyMode, Material, MaterialId, MeshId,
     ParticleBlend, ParticleCollision, ParticleEmitterDesc, ParticleEmitterFrame, ParticleShape,
-    PostProcess, ProceduralSky, Renderer, RendererConfig, TextureColorSpace, TextureId,
-    TextureRole, Tonemapper as RenderTonemapper, ViewSettings,
+    PostProcess, ProceduralSky, Renderer, RendererConfig, TerrainVariationProjections,
+    TextureColorSpace, TextureId, TextureRole, Tonemapper as RenderTonemapper, ViewSettings,
 };
 use engine_resources::{ResourceConfig, ResourceHandle, ResourceSystem};
 use engine_scene::{
@@ -43,7 +43,7 @@ use terrain_scene::{TerrainShowcase, TerrainTiling};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-camera flyover|flat|slope] [--capture /путь.png] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
+const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--capture /путь.png] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
 const RESIZE_SIZE: PhysicalSize<u32> = PhysicalSize::new(960, 540);
 const RESTORE_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 720);
 
@@ -64,6 +64,7 @@ struct Options {
     /// Альтернативный вид renderer; применяется к сцене terrain.
     debug_view: DebugView,
     terrain_tiling: TerrainTiling,
+    terrain_variation_projections: TerrainVariationProjections,
     terrain_camera: TerrainCameraMode,
     capture_path: Option<PathBuf>,
     benchmark: Option<BenchmarkOptions>,
@@ -93,6 +94,7 @@ where
     let mut debug_overlay = false;
     let mut debug_view = None;
     let mut terrain_tiling = None;
+    let mut terrain_variation_projections = None;
     let mut terrain_camera = None;
     let mut capture_path = None;
     let mut benchmark_json = None;
@@ -210,6 +212,23 @@ where
                         .ok_or_else(|| format!("неизвестный режим --terrain-tiling: {value}"))?,
                 );
             }
+            "--terrain-variation-projections" => {
+                if terrain_variation_projections.is_some() {
+                    return Err("флаг --terrain-variation-projections указан повторно".to_owned());
+                }
+                let value = args.next().ok_or_else(|| {
+                    "после --terrain-variation-projections требуется all или top".to_owned()
+                })?;
+                terrain_variation_projections = Some(match value.as_str() {
+                    "all" => TerrainVariationProjections::All,
+                    "top" => TerrainVariationProjections::TopOnly,
+                    _ => {
+                        return Err(format!(
+                            "неизвестный режим --terrain-variation-projections: {value}"
+                        ));
+                    }
+                });
+            }
             "--terrain-camera" => {
                 if terrain_camera.is_some() {
                     return Err("флаг --terrain-camera указан повторно".to_owned());
@@ -317,10 +336,13 @@ where
         return Err("--scene triangle нельзя сочетать с --model".to_owned());
     }
     if scene != Some(Scene::Terrain)
-        && (debug_view.is_some() || terrain_tiling.is_some() || terrain_camera.is_some())
+        && (debug_view.is_some()
+            || terrain_tiling.is_some()
+            || terrain_variation_projections.is_some()
+            || terrain_camera.is_some())
     {
         return Err(
-            "--debug-view, --terrain-tiling и --terrain-camera доступны только с --scene terrain"
+            "--debug-view, --terrain-tiling, --terrain-variation-projections и --terrain-camera доступны только с --scene terrain"
                 .to_owned(),
         );
     }
@@ -370,6 +392,7 @@ where
         debug_overlay,
         debug_view: debug_view.unwrap_or(DebugView::Lit),
         terrain_tiling: terrain_tiling.unwrap_or_default(),
+        terrain_variation_projections: terrain_variation_projections.unwrap_or_default(),
         terrain_camera: terrain_camera.unwrap_or_default(),
         capture_path,
         benchmark,
@@ -1529,7 +1552,10 @@ fn main_after_vulkan_environment() -> ExitCode {
         }
     };
     let terrain = if options.scene == Scene::Terrain {
-        match TerrainShowcase::new(options.terrain_tiling) {
+        match TerrainShowcase::new(
+            options.terrain_tiling,
+            options.terrain_variation_projections,
+        ) {
             Ok(terrain) => Some(terrain),
             Err(error) => {
                 eprintln!("Ошибка процедурного terrain: {error}");
@@ -1689,8 +1715,9 @@ fn physics_advances<E>(status: &Result<FrameStatus, E>) -> bool {
 mod tests {
     use super::{
         CameraSettings, Content, DebugView, EnvironmentMode, Options, ProfileSummary, RESIZE_SIZE,
-        RESTORE_SIZE, Sandbox, Scene, StepStats, TerrainCameraMode, TerrainTiling, parse_args,
-        physics_advances, validate_capture_path, with_executable_directory,
+        RESTORE_SIZE, Sandbox, Scene, StepStats, TerrainCameraMode, TerrainTiling,
+        TerrainVariationProjections, parse_args, physics_advances, validate_capture_path,
+        with_executable_directory,
     };
     use engine_assets::Assets;
     use engine_render::{DrawStats, FrameProfile, FrameStatus};
@@ -1921,6 +1948,7 @@ mod tests {
             debug_overlay: false,
             debug_view: DebugView::Lit,
             terrain_tiling: TerrainTiling::default(),
+            terrain_variation_projections: TerrainVariationProjections::default(),
             terrain_camera: TerrainCameraMode::default(),
             capture_path: None,
             benchmark: None,
@@ -2016,6 +2044,8 @@ mod tests {
             "lod",
             "--terrain-tiling",
             "plain",
+            "--terrain-variation-projections",
+            "top",
             "--terrain-camera",
             "slope",
             "--capture",
@@ -2025,6 +2055,10 @@ mod tests {
         assert_eq!(terrain.scene, Scene::Terrain);
         assert_eq!(terrain.debug_view, DebugView::LodLevels);
         assert_eq!(terrain.terrain_tiling, TerrainTiling::Plain);
+        assert_eq!(
+            terrain.terrain_variation_projections,
+            TerrainVariationProjections::TopOnly
+        );
         assert_eq!(terrain.terrain_camera, TerrainCameraMode::Slope);
         assert_eq!(
             terrain.capture_path.as_deref(),
@@ -2111,6 +2145,22 @@ mod tests {
             vec!["--debug-view", "lit"],
             vec!["--scene", "terrain", "--terrain-tiling"],
             vec!["--scene", "terrain", "--terrain-tiling", "noise"],
+            vec!["--scene", "terrain", "--terrain-variation-projections"],
+            vec![
+                "--scene",
+                "terrain",
+                "--terrain-variation-projections",
+                "side",
+            ],
+            vec![
+                "--scene",
+                "terrain",
+                "--terrain-variation-projections",
+                "all",
+                "--terrain-variation-projections",
+                "top",
+            ],
+            vec!["--scene", "cube", "--terrain-variation-projections", "top"],
             vec![
                 "--scene",
                 "terrain",
@@ -2163,6 +2213,10 @@ mod tests {
         assert_eq!(options.texture, None);
         assert_eq!(options.debug_view, DebugView::Lit);
         assert_eq!(options.terrain_tiling, TerrainTiling::Voronoi);
+        assert_eq!(
+            options.terrain_variation_projections,
+            TerrainVariationProjections::All
+        );
         assert_eq!(options.terrain_camera, TerrainCameraMode::Flyover);
         assert_eq!(options.capture_path, None);
         assert!(!options.debug_overlay);
