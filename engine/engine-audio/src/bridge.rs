@@ -10,7 +10,8 @@ use crate::{
 use engine_scene::world::ObjectHandle;
 use engine_scene::{
     AudioGroup, AudioRequest, AudioRolloff, AudioSourceComponent, AudioZoneComponent, ClipParams,
-    MixSnapshot, SOUND_EVENT_EXTENSION, SoundEvent, SoundEventCatalog, VoiceId, World,
+    MixSnapshot, PrefabTemplate, SOUND_EVENT_EXTENSION, SoundEvent, SoundEventCatalog, VoiceId,
+    World,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -160,6 +161,27 @@ impl AudioBridge {
             state.next_rule_events.fill(None);
         }
         self.sync_zones(world, listener_position(world), self.zone_time);
+    }
+
+    /// Registers and preloads sounds owned by a heavy prefab before its objects can spawn.
+    pub fn register_prefab_sounds(
+        &mut self,
+        template: &PrefabTemplate,
+        sound_events: &SoundEventCatalog,
+    ) {
+        self.sound_events.extend(sound_events);
+        self.declared.extend(
+            template
+                .assets()
+                .iter()
+                .map(|asset| asset.path.as_str().to_owned()),
+        );
+        let clips = prefab_clip_paths(template, &self.sound_events);
+        if !clips.is_empty()
+            && let Err(error) = self.handle.preload(clips)
+        {
+            log::warn!("предзагрузка звука тяжёлого префаба: {error}");
+        }
     }
 
     fn preload_clips(&self, world: &World) {
@@ -575,9 +597,11 @@ impl AudioBridge {
             if state.component != *component {
                 let loop_voice = state.loop_voice;
                 let loop_path = state.loop_path.clone();
+                let was_active = state.was_active;
                 *state = ZoneState::new(component);
                 state.loop_voice = loop_voice;
                 state.loop_path = loop_path;
+                state.was_active = was_active;
             }
 
             let transform = world.world_matrix(object.handle).map(|matrix| {
@@ -856,6 +880,49 @@ fn source_position(
         return None;
     }
     world_position(world, object)
+}
+
+fn prefab_clip_paths(template: &PrefabTemplate, sound_events: &SoundEventCatalog) -> Vec<String> {
+    let mut clips = template
+        .objects()
+        .iter()
+        .flat_map(|object| {
+            let mut paths = Vec::new();
+            if let Some(source) = object.audio_source.as_ref()
+                && !source.stream
+            {
+                append_prefab_audio_path(&mut paths, source.clip.as_str(), sound_events);
+            }
+            if let Some(zone) = object.audio_zone.as_ref() {
+                for path in zone
+                    .loop_clip
+                    .iter()
+                    .chain(zone.rules.iter().map(|rule| &rule.event))
+                {
+                    append_prefab_audio_path(&mut paths, path.as_str(), sound_events);
+                }
+            }
+            paths
+        })
+        .collect::<Vec<_>>();
+    clips.sort();
+    clips.dedup();
+    clips
+}
+
+fn append_prefab_audio_path(clips: &mut Vec<String>, path: &str, sound_events: &SoundEventCatalog) {
+    if is_sound_event_path(path) {
+        if let Some(event) = sound_events.get(path).filter(|event| !event.stream) {
+            clips.extend(
+                event
+                    .clip_paths()
+                    .into_iter()
+                    .map(|clip| clip.as_str().to_owned()),
+            );
+        }
+    } else {
+        clips.push(path.trim_start_matches('/').to_owned());
+    }
 }
 
 fn is_sound_event_path(path: &str) -> bool {

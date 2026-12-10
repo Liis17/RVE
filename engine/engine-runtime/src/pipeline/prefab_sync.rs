@@ -14,6 +14,7 @@ pub(crate) fn drain_prefab_replies(
     prefabs: &mut PrefabLoads,
     materials: &mut MaterialSync,
     ui_registry: &mut UiRegistry,
+    mut audio: Option<&mut engine_audio::AudioBridge>,
     scenes: &mut SceneSwitch,
 ) {
     while let Some(reply) = pending.pop_front() {
@@ -42,6 +43,7 @@ pub(crate) fn drain_prefab_replies(
                 }
                 let PrefabCpu {
                     template,
+                    sound_events,
                     sources,
                     geometry,
                     material_models,
@@ -56,12 +58,16 @@ pub(crate) fn drain_prefab_replies(
                         continue;
                     }
                 };
-                if let Err(error) = scripts.register_prefab(world, &token.path, template, &sources)
+                if let Err(error) =
+                    scripts.register_prefab(world, &token.path, Arc::clone(&template), &sources)
                 {
                     prefabs.forget(&token.path);
                     scripts.prefab_failed(world, &token.path, &error.to_string());
                     prefabs.release(token);
                     continue;
+                }
+                if let Some(audio) = audio.as_deref_mut() {
+                    audio.register_prefab_sounds(&template, &sound_events);
                 }
                 ui_registry.commit(scripts, ui_registration);
                 let geometry_paths = geometry.iter().map(|model| model.path.clone()).collect();

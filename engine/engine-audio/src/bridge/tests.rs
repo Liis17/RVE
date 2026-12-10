@@ -157,6 +157,38 @@ fn start_preloads_clips_and_plays_on_start_sources() {
 }
 
 #[test]
+fn heavy_prefab_registration_adds_events_and_preloads_component_clips() {
+    let path = engine_files::VirtualPath::parse("/prefabs/audio.rveprefab").unwrap();
+    let template = engine_scene::PrefabTemplate::load(&path, &mut |_| {
+        Ok("[[assets]]\npath = \"/audio/hum.wav\"\n[[assets]]\npath = \"/audio/wind.ogg\"\n[[assets]]\npath = \"/audio/birds.rvesound\"\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/hum.wav\"\n[[objects]]\nid = \"event_source\"\nparent = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/birds.rvesound\"\n[[objects]]\nid = \"zone\"\nparent = \"speaker\"\n[objects.audio_zone]\nloop = \"/audio/wind.ogg\"\nrules = [{ event = \"/audio/birds.rvesound\", per_minute = 2.0, burst = 1, height = 0.0 }]\n".to_owned())
+    })
+    .unwrap();
+    let mut events = SoundEventCatalog::default();
+    events
+        .parse_and_insert(
+            "audio/birds.rvesound",
+            "group = \"ambient\"\nroot = { clip = { path = \"/audio/bird.wav\" } }",
+        )
+        .unwrap();
+    let mut rig = Rig::new();
+
+    rig.bridge.register_prefab_sounds(&template, &events);
+
+    assert!(
+        rig.bridge
+            .sound_events
+            .get("audio/birds.rvesound")
+            .is_some()
+    );
+    assert!(rig.bridge.declared.contains("audio/birds.rvesound"));
+    assert!(matches!(
+        rig.take().as_slice(),
+        [Command::Preload(paths)]
+            if paths == &["audio/bird.wav".to_owned(), "audio/hum.wav".to_owned(), "audio/wind.ogg".to_owned()]
+    ));
+}
+
+#[test]
 fn scene_replaced_preloads_new_clips_and_keeps_persistent_sources_playing() {
     let mut rig = Rig::new();
     let before = world(SCENE);
@@ -1106,36 +1138,112 @@ fn zone_loop_retries_no_free_voice_after_backoff_and_warns_once() {
 }
 
 #[test]
-fn scene_replacement_keeps_an_unchanged_zone_loop() {
+fn scene_replacement_restarts_nonpersistent_zone_loops_and_keeps_persistent_ones() {
     let quiet = ZONE_SCENE.replace(
         "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
         "rules = []",
     );
-    let scene = world(&quiet);
+    let initial = format!(
+        "{quiet}\n[[assets]]\npath = \"/audio/keep.wav\"\n\
+         [[objects]]\nid = \"keep_zone\"\nkeep_on_load = true\n\
+         [objects.transform]\nposition = [2.0, 0.0, 0.0]\n\
+         [objects.audio_zone]\nshape = {{ kind = \"box\", half_extents = [1.0, 1.0, 1.0] }}\n\
+         margin = 1.0\nloop = \"/audio/keep.wav\"\nrules = []\n"
+    );
+    let mut scene = world(&initial);
+    let persistent_zone = scene.handle("keep_zone").unwrap();
     let mut rig = Rig::new();
     rig.bridge.start(&scene, &SoundEventCatalog::default());
     rig.take();
     rig.bridge.sync_positions_at(&scene, Duration::ZERO);
-    let original = match rig.take().as_slice() {
+    let started = rig.take();
+    let original = started
+        .iter()
+        .find_map(|command| match command {
+            Command::Play { voice, path, .. } if path == "audio/wind.wav" => Some(*voice),
+            _ => None,
+        })
+        .expect("ожидалась петля непостоянной зоны");
+    let persistent = started
+        .iter()
+        .find_map(|command| match command {
+            Command::Play { voice, path, .. } if path == "audio/keep.wav" => Some(*voice),
+            _ => None,
+        })
+        .expect("ожидалась петля сохраняемой зоны");
+
+    let next = world(&quiet);
+    scene.replace_nonpersistent(next).unwrap();
+    let replacement_zone = scene.handle("zone").unwrap();
+    assert_ne!(replacement_zone, scene.handle("keep_zone").unwrap());
+    assert_eq!(scene.handle("keep_zone"), Some(persistent_zone));
+    rig.bridge
+        .scene_replaced(&scene, &SoundEventCatalog::default());
+    let commands = rig.take();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Stop(voice) if *voice == original)),
+        "nonpersistent zone loop {original:?} must stop: {commands:?}"
+    );
+    let restarted = commands
+        .iter()
+        .find_map(|command| match command {
+            Command::Play { voice, path, .. } if path == "audio/wind.wav" => Some(*voice),
+            _ => None,
+        })
+        .expect("ожидался новый loop непостоянной зоны");
+    assert_ne!(restarted, original);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::Stop(voice) if *voice == persistent)),
+        "persistent zone loop must survive replacement: {commands:?}"
+    );
+    assert_eq!(
+        rig.bridge.zones[&replacement_zone].loop_voice,
+        Some(restarted)
+    );
+    assert_eq!(
+        rig.bridge.zones[&persistent_zone].loop_voice,
+        Some(persistent)
+    );
+}
+
+#[test]
+fn changing_zone_component_preserves_hysteresis_activation() {
+    let quiet = ZONE_SCENE.replace(
+        "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
+        "rules = []",
+    );
+    let mut scene = world(&quiet);
+    let zone = scene.handle("zone").unwrap();
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    let voice = match rig.take().as_slice() {
         [Command::Play { voice, .. }] => *voice,
         other => panic!("ожидался loop зоны: {other:?}"),
     };
 
-    let replacement = world(&quiet);
+    let mut transform = *scene.local_transform(zone).unwrap();
+    transform.position.x = 2.25;
+    scene.set_local_transform(zone, transform).unwrap();
+    scene.recalculate_world_matrices();
+    rig.bridge.zones.get_mut(&zone).unwrap().component.margin = 0.75;
+
     rig.bridge
-        .scene_replaced(&replacement, &SoundEventCatalog::default());
+        .sync_positions_at(&scene, Duration::from_millis(100));
     let commands = rig.take();
     assert!(
-        !commands.iter().any(|command| matches!(
-            command,
-            Command::Stop(_) | Command::Play { .. } | Command::PlayEvent { .. }
-        )),
-        "unchanged zone loop {original:?} must survive replacement: {commands:?}"
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::Stop(stopped) if *stopped == voice)),
+        "component update must keep the listener inside the active hysteresis band: {commands:?}"
     );
-    assert_eq!(
-        rig.bridge.zones[&replacement.handle("zone").unwrap()].loop_voice,
-        Some(original)
-    );
+    assert!(rig.bridge.zones[&zone].was_active);
+    assert_eq!(rig.bridge.zones[&zone].loop_voice, Some(voice));
 }
 
 #[test]

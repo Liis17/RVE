@@ -515,6 +515,7 @@ pub(crate) fn scripts_thread(
             &mut prefab_loads,
             &mut material_sync,
             &mut ui_registry,
+            audio.as_mut(),
             &mut scene_switch,
         );
         material_sync.apply_replies(&world, &mut gpu_scene, &material_resources, frame_number);

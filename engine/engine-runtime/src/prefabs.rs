@@ -23,7 +23,7 @@ use engine_render::{
 };
 use engine_resources::ResourceHandle;
 use engine_scene::ObjectHandle;
-use engine_scene::PrefabTemplate;
+use engine_scene::{MIX_SNAPSHOT_EXTENSION, PrefabTemplate, SoundEventCatalog};
 use flume::{Receiver, Sender};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
@@ -52,15 +52,29 @@ pub(crate) enum LoaderRequest {
 }
 
 /// CPU-часть готового префаба, которую получает scripts thread.
-#[derive(Debug)]
 pub(crate) struct PrefabCpu {
     pub template: Arc<PrefabTemplate>,
+    pub sound_events: SoundEventCatalog,
     pub sources: BTreeMap<String, String>,
     pub geometry: Vec<ModelGeometry>,
     /// CPU material sources by template object index, retained for runtime replacements.
     pub material_models: Vec<Option<ObjectModel>>,
     /// `.rveui` prefab document and its assets, registered with scripts and uploaded for the GPU.
     pub ui: PreparedUi,
+}
+
+impl Debug for PrefabCpu {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PrefabCpu")
+            .field("template", &self.template)
+            .field("sound_event_count", &self.sound_events.iter().count())
+            .field("sources", &self.sources)
+            .field("geometry", &self.geometry)
+            .field("material_models", &self.material_models)
+            .field("ui", &self.ui)
+            .finish()
+    }
 }
 
 /// Результат CPU-загрузки. Модели и текстуры нужны только render thread для GPU.
@@ -1121,6 +1135,7 @@ pub(crate) fn load_prefab(
     template
         .check_spawnable()
         .map_err(|error| LoadError::Failed(error.to_string()))?;
+    let sound_events = load_prefab_sound_events(resources, &template, &interrupted)?;
     let assets = Assets::with_resources(resources.clone());
     let prepared = prepare_template(
         resources,
@@ -1140,6 +1155,7 @@ pub(crate) fn load_prefab(
         token,
         cpu: PrefabCpu {
             template: Arc::new(template),
+            sound_events,
             sources: prepared.sources,
             geometry,
             material_models: Vec::new(),
@@ -1155,6 +1171,96 @@ pub(crate) fn load_prefab(
         levels: prepared.levels,
         particles: prepared.particles,
     })
+}
+
+fn load_prefab_sound_events(
+    resources: &ResourceHandle,
+    template: &PrefabTemplate,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<SoundEventCatalog, LoadError> {
+    let mut event_paths = template
+        .assets()
+        .iter()
+        .map(|asset| asset.path.clone())
+        .filter(|path| has_extension(path.as_str(), "rvesound"))
+        .collect::<std::collections::BTreeSet<_>>();
+    for object in template.objects() {
+        if let Some(source) = &object.audio_source
+            && has_extension(source.clip.as_str(), "rvesound")
+        {
+            event_paths.insert(source.clip.clone());
+        }
+        if let Some(zone) = &object.audio_zone {
+            event_paths.extend(
+                zone.loop_clip
+                    .iter()
+                    .chain(zone.rules.iter().map(|rule| &rule.event))
+                    .filter(|path| has_extension(path.as_str(), "rvesound"))
+                    .cloned(),
+            );
+        }
+    }
+
+    let mut sound_events = SoundEventCatalog::default();
+    for path in event_paths {
+        if interrupted() {
+            return Err(LoadError::Interrupted);
+        }
+        let label = format!("/{}", path.as_str());
+        let source = crate::scene::read_utf8(resources, &label).map_err(|error| {
+            if interrupted() {
+                LoadError::Interrupted
+            } else {
+                LoadError::Failed(error)
+            }
+        })?;
+        sound_events
+            .parse_and_insert(path.as_str(), &source)
+            .map_err(LoadError::Failed)?;
+    }
+
+    let mut mix_paths = template
+        .assets()
+        .iter()
+        .map(|asset| asset.path.clone())
+        .filter(|path| has_extension(path.as_str(), MIX_SNAPSHOT_EXTENSION))
+        .collect::<std::collections::BTreeSet<_>>();
+    for (_, event) in sound_events.iter() {
+        mix_paths.extend(
+            event
+                .dependencies()
+                .into_iter()
+                .filter(|path| has_extension(path.as_str(), MIX_SNAPSHOT_EXTENSION))
+                .cloned(),
+        );
+    }
+    for path in mix_paths {
+        if interrupted() {
+            return Err(LoadError::Interrupted);
+        }
+        let label = format!("/{}", path.as_str());
+        let source = match crate::scene::read_utf8(resources, &label) {
+            Ok(source) => source,
+            Err(_) if interrupted() => return Err(LoadError::Interrupted),
+            Err(error) => {
+                log::warn!("{error}");
+                sound_events.insert_mix_failure(path.as_str(), error);
+                continue;
+            }
+        };
+        if let Err(error) = sound_events.parse_mix_and_insert(path.as_str(), &source) {
+            log::warn!("{error}");
+            sound_events.insert_mix_failure(path.as_str(), error);
+        }
+    }
+    Ok(sound_events)
+}
+
+fn has_extension(path: &str, extension: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(extension))
 }
 
 /// Запускает поток `rve-prefabs`. Возвращает канал заявок и канал сигнала о завершении потока.
@@ -1318,7 +1424,58 @@ impl PrefabLoads {
 mod tests {
     use super::*;
     use engine_assets::{ModelAlphaMode, ModelMaterial, ModelMesh, ModelVertex};
+    use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
     use std::collections::BTreeSet;
+    use std::fs;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_AUDIO_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn heavy_prefab_catalog_loads_events_and_event_mix_dependencies() {
+        let id = NEXT_AUDIO_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rve-heavy-prefab-audio-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("audio")).unwrap();
+        fs::create_dir_all(root.join("mixes")).unwrap();
+        fs::write(
+            root.join("audio/birds.rvesound"),
+            "group = \"ambient\"\nmix = \"/mixes/birds.rvemix\"\nroot = { clip = { path = \"/audio/bird.wav\" } }",
+        )
+        .unwrap();
+        fs::write(root.join("mixes/birds.rvemix"), "fade_in = 0.25\n").unwrap();
+        fs::write(root.join("mixes/direct.rvemix"), "fade_out = 0.5\n").unwrap();
+        let mut system = ResourceSystem::start(ResourceConfig {
+            root: root.clone(),
+            source_mode: SourceMode::Loose,
+            worker_count: 1,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let path = VirtualPath::parse("/prefabs/audio.rveprefab").unwrap();
+        let source = "[[assets]]\npath = \"/audio/birds.rvesound\"\n[[assets]]\npath = \"/mixes/direct.rvemix\"\n[[assets]]\npath = \"/audio/wind.wav\"\n[[objects]]\nid = \"source\"\n[objects.audio_source]\nclip = \"/audio/birds.rvesound\"\n[[objects]]\nid = \"zone\"\nparent = \"source\"\n[objects.audio_zone]\nloop = \"/audio/wind.wav\"\nrules = [{ event = \"/audio/birds.rvesound\", per_minute = 2.0, burst = 1, height = 0.0 }]\n";
+        let template = PrefabTemplate::load(&path, &mut |_| Ok(source.to_owned())).unwrap();
+
+        let catalog = load_prefab_sound_events(&system.handle(), &template, &|| false).unwrap();
+
+        assert_eq!(
+            catalog
+                .get("audio/birds.rvesound")
+                .unwrap()
+                .clip_paths()
+                .into_iter()
+                .map(|path| path.as_str())
+                .collect::<Vec<_>>(),
+            ["audio/bird.wav"]
+        );
+        assert!(catalog.get_mix_shared("mixes/birds.rvemix").is_some());
+        assert!(catalog.get_mix_shared("mixes/direct.rvemix").is_some());
+
+        system.shutdown().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// Учёт GPU без Vulkan: id выдаются по порядку, неживые освобождения фиксируются.
     #[derive(Default)]
@@ -1490,6 +1647,7 @@ mod tests {
             cpu: PrefabCpu {
                 ui: Default::default(),
                 template: Arc::new(template),
+                sound_events: Default::default(),
                 sources: BTreeMap::new(),
                 geometry: Vec::new(),
                 material_models: Vec::new(),

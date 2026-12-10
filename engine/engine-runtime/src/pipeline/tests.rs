@@ -2253,6 +2253,7 @@ fn headless_reply_to_a_heavy_upload_materializes_the_spawn() {
         cpu: PrefabCpu {
             ui: Default::default(),
             template: prefab_template(BALL_PATH, BALL_PREFAB),
+            sound_events: Default::default(),
             sources: BTreeMap::new(),
             geometry: Vec::new(),
             material_models: Vec::new(),
@@ -5023,6 +5024,7 @@ fn heavy_ready(token: PrefabToken) -> PrefabReply {
         cpu: PrefabCpu {
             ui: Default::default(),
             template: prefab_template(BALL_PATH, BALL_PREFAB),
+            sound_events: Default::default(),
             sources: BTreeMap::new(),
             geometry: Vec::new(),
             material_models: Vec::new(),
@@ -5115,6 +5117,7 @@ impl HeavyHarness {
             &mut self.loads,
             &mut self.material,
             &mut crate::game_ui::UiRegistry::default(),
+            None,
             &mut crate::scene_switch::SceneSwitch::default(),
         );
     }
@@ -5459,6 +5462,7 @@ fn prefab_upload_completes_while_the_render_is_paused() {
         cpu: PrefabCpu {
             ui: Default::default(),
             template: prefab_template(BALL_PATH, BALL_PREFAB),
+            sound_events: Default::default(),
             sources: BTreeMap::new(),
             geometry: Vec::new(),
             material_models: Vec::new(),
