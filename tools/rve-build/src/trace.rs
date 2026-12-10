@@ -5,6 +5,7 @@ use crate::project::Owner;
 use engine_files::VirtualPath;
 use engine_scene::SceneDocument;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Вид ссылки от документа или ресурса к другому файлу.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +88,39 @@ impl BuildTrace {
         path: &VirtualPath,
         document: &SceneDocument,
     ) {
+        for object in &document.objects {
+            if let Some(source) = &object.audio_source {
+                let label = if extension(&source.clip) == Some("rvesound") {
+                    "audio_source → звуковое событие"
+                } else {
+                    "audio_source → клип"
+                };
+                self.push_edge(
+                    owner,
+                    path,
+                    source.clip.clone(),
+                    EdgeKind::Dependency(label),
+                );
+            }
+            if let Some(zone) = &object.audio_zone {
+                if let Some(loop_clip) = &zone.loop_clip {
+                    let label = if extension(loop_clip) == Some("rvesound") {
+                        "audio_zone.loop → звуковое событие"
+                    } else {
+                        "audio_zone.loop → клип"
+                    };
+                    self.push_edge(owner, path, loop_clip.clone(), EdgeKind::Dependency(label));
+                }
+                for rule in &zone.rules {
+                    self.push_edge(
+                        owner,
+                        path,
+                        rule.event.clone(),
+                        EdgeKind::Dependency("audio_zone.rules[] → звуковое событие"),
+                    );
+                }
+            }
+        }
         for asset in &document.assets {
             self.push_edge(owner, path, asset.path.clone(), EdgeKind::Declared);
             if let Some(archive) = &asset.archive {
@@ -154,5 +188,46 @@ impl BuildTrace {
         if !edges.contains(&edge) {
             edges.push(edge);
         }
+    }
+}
+
+fn extension(path: &VirtualPath) -> Option<&str> {
+    Path::new(path.as_str())
+        .extension()
+        .and_then(|extension| extension.to_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BuildTrace, Edge, EdgeKind};
+    use crate::project::Owner;
+    use engine_files::VirtualPath;
+    use engine_scene::SceneDocument;
+
+    #[test]
+    fn audio_components_add_explain_edges_to_events_and_clips() {
+        let scene = VirtualPath::parse("/main.rvescene").unwrap();
+        let owner = Owner::Scene(0);
+        let document = SceneDocument::parse(
+            "/main.rvescene",
+            "[[assets]]\npath = \"/audio/direct.wav\"\n[[assets]]\npath = \"/audio/event.rvesound\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/event.rvesound\"\n[[objects]]\nid = \"forest\"\n[objects.audio_zone]\nloop = \"/audio/direct.wav\"\nrules = [{ event = \"/audio/event.rvesound\", per_minute = 1.0, burst = 1, height = 0.0 }]\n",
+        )
+        .unwrap();
+        let mut trace = BuildTrace::default();
+        trace.record_document(&owner, &scene, &document);
+
+        let edges = trace.edges_from(&owner, &scene);
+        assert!(edges.contains(&Edge {
+            to: VirtualPath::parse("/audio/event.rvesound").unwrap(),
+            kind: EdgeKind::Dependency("audio_source → звуковое событие"),
+        }));
+        assert!(edges.contains(&Edge {
+            to: VirtualPath::parse("/audio/direct.wav").unwrap(),
+            kind: EdgeKind::Dependency("audio_zone.loop → клип"),
+        }));
+        assert!(edges.contains(&Edge {
+            to: VirtualPath::parse("/audio/event.rvesound").unwrap(),
+            kind: EdgeKind::Dependency("audio_zone.rules[] → звуковое событие"),
+        }));
     }
 }

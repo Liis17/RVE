@@ -1,3 +1,4 @@
+use crate::audio::AudioPreparer;
 use crate::error::BuildError;
 use crate::models::{ModelPreparationMode, ModelPreparer};
 use crate::temporary::TempDir;
@@ -45,6 +46,8 @@ pub(crate) struct ProjectBuild {
     pub(crate) heavy_scripts: Vec<HeavyScriptUse>,
     /// Keeps staged ready models alive until `build_project_archives` has consumed them.
     pub(crate) _prepared_model_temp: Option<Arc<TempDir>>,
+    /// Keeps staged ready audio files alive until `build_project_archives` has consumed them.
+    pub(crate) _prepared_audio_temp: Option<Arc<TempDir>>,
     pub(crate) model_preparation_mode: ModelPreparationMode,
 }
 
@@ -96,9 +99,14 @@ struct AssetSources<'a> {
     assets_dir: &'a Path,
 }
 
-struct AssetWalk<'trace, 'models> {
+struct AssetWalk<'trace, 'preparers> {
     trace: Option<&'trace mut BuildTrace>,
-    model_preparer: &'models mut ModelPreparer,
+    preparers: &'preparers mut AssetPreparers,
+}
+
+struct AssetPreparers {
+    models: ModelPreparer,
+    audio: AudioPreparer,
 }
 
 #[derive(Clone)]
@@ -214,7 +222,10 @@ fn prepare_with_resources(
         assets: &assets,
         assets_dir: &assets_dir,
     };
-    let mut model_preparer = ModelPreparer::new(&project_dir, model_mode);
+    let mut preparers = AssetPreparers {
+        models: ModelPreparer::new(&project_dir, model_mode),
+        audio: AudioPreparer::new(&project_dir, model_mode),
+    };
     let mut enabled_scenes = Vec::new();
     let mut heavy_scripts = Vec::new();
     let mut usages = BTreeMap::<VirtualPath, AssetUsage>::new();
@@ -315,19 +326,24 @@ fn prepare_with_resources(
                 &owner,
                 None,
                 trace.as_deref_mut(),
-                &mut model_preparer,
+                &mut preparers,
             )?;
         }
         for asset in scene_assets {
-            record_asset(
+            let result = record_asset(
                 &mut usages,
                 &sources,
                 &asset.path,
                 &owner,
                 None,
                 trace.as_deref_mut(),
-                &mut model_preparer,
-            )?;
+                &mut preparers,
+            );
+            if let Some(reference) = audio_component_reference(&document, &path, &asset.path) {
+                result.map_err(|error| BuildError::input(format!("{reference}: {error}")))?;
+            } else {
+                result?;
+            }
             if let Some(archive) = asset.archive {
                 add_explicit_archive(&mut usages, &asset.path, &owner, archive);
             }
@@ -367,7 +383,7 @@ fn prepare_with_resources(
                 &owner,
                 entry.archive.as_deref(),
                 trace.as_deref_mut(),
-                &mut model_preparer,
+                &mut preparers,
             )?;
             if let Some(archive) = &asset.archive {
                 add_explicit_archive(&mut usages, &asset.path, &owner, archive.clone());
@@ -427,7 +443,9 @@ fn prepare_with_resources(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|path| {
-            let source = if let Some(source) = model_preparer.file_for(path) {
+            let source = if let Some(source) = preparers.models.file_for(path) {
+                source.to_path_buf()
+            } else if let Some(source) = preparers.audio.file_for(path) {
                 source.to_path_buf()
             } else {
                 require_asset_file(&assets_dir, path)?
@@ -444,6 +462,8 @@ fn prepare_with_resources(
 
     validate_heavy_scripts_configured(&settings, &heavy_scripts)?;
 
+    let prepared_model_temp = preparers.models.into_temp_dir();
+    let prepared_audio_temp = preparers.audio.into_temp_dir();
     Ok(ProjectBuild {
         project_dir,
         bootstrap_path,
@@ -455,7 +475,8 @@ fn prepare_with_resources(
         #[cfg(windows)]
         icon,
         heavy_scripts,
-        _prepared_model_temp: model_preparer.into_temp_dir(),
+        _prepared_model_temp: prepared_model_temp,
+        _prepared_audio_temp: prepared_audio_temp,
         model_preparation_mode: model_mode,
     })
 }
@@ -561,12 +582,9 @@ fn record_asset(
     owner: &Owner,
     list_archive: Option<&str>,
     trace: Option<&mut BuildTrace>,
-    model_preparer: &mut ModelPreparer,
+    preparers: &mut AssetPreparers,
 ) -> Result<(), BuildError> {
-    let mut walk = AssetWalk {
-        trace,
-        model_preparer,
-    };
+    let mut walk = AssetWalk { trace, preparers };
     record_asset_recursive(
         usages,
         sources,
@@ -576,6 +594,38 @@ fn record_asset(
         &mut BTreeSet::new(),
         &mut walk,
     )
+}
+
+fn audio_component_reference(
+    document: &SceneDocument,
+    scene: &VirtualPath,
+    asset: &VirtualPath,
+) -> Option<String> {
+    for object in &document.objects {
+        if let Some(source) = &object.audio_source
+            && &source.clip == asset
+        {
+            return Some(format!(
+                "сцена /{scene} → объект {:?} → audio_source → /{asset}",
+                object.id
+            ));
+        }
+        if let Some(zone) = &object.audio_zone {
+            if zone.loop_clip.as_ref() == Some(asset) {
+                return Some(format!(
+                    "сцена /{scene} → объект {:?} → audio_zone.loop → /{asset}",
+                    object.id
+                ));
+            }
+            if zone.rules.iter().any(|rule| &rule.event == asset) {
+                return Some(format!(
+                    "сцена /{scene} → объект {:?} → audio_zone.rules[] → /{asset}",
+                    object.id
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Пишет зависимость `from → to` в трассу, если трассировка включена.
@@ -616,6 +666,18 @@ fn record_asset_recursive(
         .and_then(|request| request.wait())
         .map_err(|error| resource_error(&format!("ресурс /{path}"), error))?;
     require_asset_file(sources.assets_dir, path)?;
+
+    if walk.preparers.audio.converts_audio()
+        && (extension_is(path.as_str(), "wav") || extension_is(path.as_str(), "ogg"))
+    {
+        let asset_path = format!("/{path}");
+        let bytes = sources
+            .handle
+            .read_all(asset_path.clone())
+            .and_then(|request| request.wait())
+            .map_err(|error| resource_error(&format!("аудиофайл {asset_path}"), error))?;
+        walk.preparers.audio.prepare(path, &bytes)?;
+    }
 
     if extension_is(path.as_str(), "camerasettings") {
         let bytes = sources
@@ -745,7 +807,11 @@ fn record_asset_recursive(
                 owner,
                 path,
                 dependency,
-                "клип или микс звукового события",
+                if extension_is(dependency.as_str(), "rvemix") {
+                    "снимок звукового события"
+                } else {
+                    "клип звукового события"
+                },
             );
             record_asset_recursive(
                 usages,
@@ -755,7 +821,12 @@ fn record_asset_recursive(
                 list_archive,
                 visited,
                 walk,
-            )?;
+            )
+            .map_err(|error| {
+                BuildError::input(format!(
+                    "цепочка звуковой зависимости /{path} → /{dependency}: {error}"
+                ))
+            })?;
         }
     }
 
@@ -810,8 +881,8 @@ fn record_asset_recursive(
     }
 
     if extension_is(path.as_str(), "fbx") {
-        let dependencies = if walk.model_preparer.converts_models() {
-            if let Some(dependencies) = walk.model_preparer.dependencies_for(path) {
+        let dependencies = if walk.preparers.models.converts_models() {
+            if let Some(dependencies) = walk.preparers.models.dependencies_for(path) {
                 dependencies
             } else {
                 let asset_path = format!("/{path}");
@@ -821,13 +892,15 @@ fn record_asset_recursive(
                     .and_then(|request| request.wait())
                     .map_err(|error| resource_error(&format!("модель {asset_path}"), error))?;
                 let prepared = walk
-                    .model_preparer
+                    .preparers
+                    .models
                     .prepare(sources.assets, path, &fbx_bytes)?;
                 let dependencies = sources
                     .assets
                     .model_dependencies_from_bytes(&asset_path, &prepared)
                     .map_err(|error| asset_error(&format!("модель /{path}"), error))?;
-                walk.model_preparer
+                walk.preparers
+                    .models
                     .remember_dependencies(path, &dependencies);
                 dependencies
             }
@@ -2594,6 +2667,38 @@ mod material_asset_tests {
             assert!(build.files.contains_key(&path(asset)), "{asset}");
             assert_eq!(build.assignments[&path(asset)], "scene-main", "{asset}");
         }
+    }
+
+    #[test]
+    fn missing_sound_event_dependency_reports_the_reference_chain() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-sound-missing").unwrap();
+        project(root.path(), "");
+        write(
+            root.path(),
+            "scenes/main.rvescene",
+            "[[assets]]\npath = \"/audio/step.rvesound\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/step.rvesound\"\n",
+        );
+        write(
+            root.path(),
+            "audio/step.rvesound",
+            "root = { clip = { path = \"/audio/missing.ogg\" } }\n",
+        );
+
+        let error = prepare_project(root.path()).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let message = error.to_string();
+        assert!(
+            message.contains(
+                "сцена /scenes/main.rvescene → объект \"speaker\" → audio_source → /audio/step.rvesound"
+            ),
+            "{message}"
+        );
+        assert!(
+            message
+                .contains("цепочка звуковой зависимости /audio/step.rvesound → /audio/missing.ogg"),
+            "{message}"
+        );
+        assert!(message.contains("missing.ogg"), "{message}");
     }
 
     #[test]

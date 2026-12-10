@@ -1,4 +1,5 @@
 mod archives;
+mod audio;
 mod check;
 mod cli;
 mod error;

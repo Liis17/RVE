@@ -210,6 +210,7 @@ pub(crate) mod tests {
     use crate::project::prepare_project_for_build as prepare_project;
     use crate::temporary::TempDir;
     use engine_assets::{Assets, is_prebuilt_model};
+    use engine_audio::{decode::decode as decode_audio, prepared};
     use engine_files::VirtualPath;
     use engine_pak::{
         Archive, ArchiveCatalog, ArchiveLimits, ArchiveSetRegistry, BuildCompression,
@@ -220,6 +221,7 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
 
     fn write_png(path: &Path, width: u32, height: u32, rgba: [u8; 4]) {
         let mut bytes = Vec::new();
@@ -267,6 +269,88 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
             "; FBX 7.4.0 project file\nFBXHeaderExtension: {{ FBXHeaderVersion: 1003 FBXVersion: 7400 }}\nGlobalSettings: {{ Version: 1000 }}\nObjects: {{\n{objects}}}\nConnections: {{\n{connections}}}\n"
         );
         fs::write(path, fbx).unwrap();
+    }
+
+    fn wav_mono_16(samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&22_050_u32.to_le_bytes());
+        bytes.extend_from_slice(&44_100_u32.to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn ogg_crc(bytes: &[u8]) -> u32 {
+        let mut crc = 0_u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 == 0 {
+                    crc << 1
+                } else {
+                    (crc << 1) ^ 0x04c1_1db7
+                };
+            }
+        }
+        crc
+    }
+
+    fn rechecksum_ogg(bytes: &mut [u8]) {
+        let mut page_start = 0;
+        while page_start < bytes.len() {
+            assert_eq!(&bytes[page_start..page_start + 4], b"OggS");
+            let segment_count = usize::from(bytes[page_start + 26]);
+            let segment_table_end = page_start + 27 + segment_count;
+            let body_len = bytes[page_start + 27..segment_table_end]
+                .iter()
+                .map(|length| usize::from(*length))
+                .sum::<usize>();
+            let page_end = segment_table_end + body_len;
+            bytes[page_start + 22..page_start + 26].fill(0);
+            let crc = ogg_crc(&bytes[page_start..page_end]);
+            bytes[page_start + 22..page_start + 26].copy_from_slice(&crc.to_le_bytes());
+            page_start = page_end;
+        }
+    }
+
+    fn ogg_with_channels(source: &[u8], channels: u8) -> Vec<u8> {
+        let mut bytes = source.to_vec();
+        let ident = bytes
+            .windows(7)
+            .position(|window| window == b"\x01vorbis")
+            .unwrap();
+        bytes[ident + 11] = channels;
+        rechecksum_ogg(&mut bytes);
+        bytes
+    }
+
+    fn ogg_with_serial(source: &[u8], serial: u32) -> Vec<u8> {
+        let mut bytes = source.to_vec();
+        let mut page_start = 0;
+        while page_start < bytes.len() {
+            bytes[page_start + 14..page_start + 18].copy_from_slice(&serial.to_le_bytes());
+            let segment_count = usize::from(bytes[page_start + 26]);
+            let segment_table_end = page_start + 27 + segment_count;
+            let body_len = bytes[page_start + 27..segment_table_end]
+                .iter()
+                .map(|length| usize::from(*length))
+                .sum::<usize>();
+            page_start = segment_table_end + body_len;
+        }
+        rechecksum_ogg(&mut bytes);
+        bytes
     }
 
     pub(crate) fn create_demo_like_project(root: &Path) {
@@ -476,6 +560,164 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
             expected_dependencies
         );
         resources.shutdown().unwrap();
+    }
+
+    #[test]
+    fn distribution_archive_contains_prepared_audio_for_event_and_zone_at_original_paths() {
+        const OGG: &[u8] =
+            include_bytes!("../../../engine/engine-audio/tests/fixtures/tone_mono_22050.ogg");
+
+        let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-ready-audio").unwrap();
+        let assets = project_root.path().join("Assets");
+        fs::create_dir_all(assets.join("scenes")).unwrap();
+        fs::create_dir_all(assets.join("audio")).unwrap();
+        fs::write(
+            project_root.path().join("project.rveproject"),
+            "id = \"audio-test\"\nname = \"Audio Test\"\nversion = \"1\"\n[[scenes]]\npath = \"/scenes/main.rvescene\"\n",
+        )
+        .unwrap();
+        fs::write(project_root.path().join("bootstrap.rves"), "").unwrap();
+
+        let scene = "[[assets]]\npath = \"/audio/wind.wav\"\n[[assets]]\npath = \"/audio/birds.rvesound\"\n[[assets]]\npath = \"/audio/source.rvesound\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/source.rvesound\"\n[[objects]]\nid = \"forest\"\n[objects.audio_zone]\nloop = \"/audio/wind.wav\"\nrules = [{ event = \"/audio/birds.rvesound\", per_minute = 2.0, burst = 1, height = 0.0 }]\n";
+        fs::write(assets.join("scenes/main.rvescene"), scene).unwrap();
+        let event = "root = { clip = { path = \"/audio/birds.ogg\" } }\n";
+        fs::write(assets.join("audio/birds.rvesound"), event).unwrap();
+        fs::write(assets.join("audio/source.rvesound"), event).unwrap();
+        let wav = wav_mono_16(&[0, 8192, -4096, 16384]);
+        fs::write(assets.join("audio/wind.wav"), &wav).unwrap();
+        fs::write(assets.join("audio/birds.ogg"), OGG).unwrap();
+
+        let project = prepare_project(project_root.path()).unwrap();
+        let archives_dir = project_root.path().join("out-audio");
+        let registry =
+            build_project_archives(&project, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
+        let archive_name = &registry.assets()[&VirtualPath::parse("/audio/wind.wav").unwrap()];
+        assert_eq!(archive_name, "scene-main");
+        let archive =
+            Archive::open_file(archives_dir.join(format!("{archive_name}.rvepak"))).unwrap();
+
+        for (path, extension, source) in [
+            ("/audio/wind.wav", "wav", wav.as_slice()),
+            ("/audio/birds.ogg", "ogg", OGG),
+        ] {
+            let packed = archive
+                .read_all(&VirtualPath::parse(path).unwrap())
+                .unwrap();
+            assert!(packed.starts_with(b"RVEAUDIO"), "{path}");
+            let expected = decode_audio(extension, source, &AtomicBool::new(false)).unwrap();
+            assert_eq!(prepared::decode(&packed).unwrap(), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn one_audio_asset_cannot_be_assigned_to_two_scene_archives() {
+        const OGG: &[u8] =
+            include_bytes!("../../../engine/engine-audio/tests/fixtures/tone_mono_22050.ogg");
+
+        let project_root =
+            TempDir::create(&std::env::temp_dir(), "rve-build-audio-archives").unwrap();
+        let assets = project_root.path().join("Assets");
+        fs::create_dir_all(assets.join("scenes")).unwrap();
+        fs::create_dir_all(assets.join("audio")).unwrap();
+        fs::write(
+            project_root.path().join("project.rveproject"),
+            "id = \"audio-test\"\nname = \"Audio Test\"\nversion = \"1\"\n[[scenes]]\npath = \"/scenes/first.rvescene\"\n[[scenes]]\npath = \"/scenes/second.rvescene\"\n",
+        )
+        .unwrap();
+        fs::write(project_root.path().join("bootstrap.rves"), "").unwrap();
+        for (scene, archive) in [("first", "audio-one"), ("second", "audio-two")] {
+            fs::write(
+                assets.join(format!("scenes/{scene}.rvescene")),
+                format!(
+                    "[[assets]]\npath = \"/audio/shared.ogg\"\narchive = \"{archive}\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/shared.ogg\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        fs::write(assets.join("audio/shared.ogg"), OGG).unwrap();
+
+        let error = prepare_project(project_root.path()).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let message = error.to_string();
+        assert!(message.contains("/audio/shared.ogg"), "{message}");
+        assert!(message.contains("audio-one"), "{message}");
+        assert!(message.contains("audio-two"), "{message}");
+        assert!(message.contains("/scenes/first.rvescene"), "{message}");
+        assert!(message.contains("/scenes/second.rvescene"), "{message}");
+    }
+
+    #[test]
+    fn build_rejects_chained_ogg_with_a_project_error() {
+        const OGG: &[u8] =
+            include_bytes!("../../../engine/engine-audio/tests/fixtures/tone_mono_22050.ogg");
+
+        let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-chained-ogg").unwrap();
+        let assets = project_root.path().join("Assets");
+        fs::create_dir_all(assets.join("scenes")).unwrap();
+        fs::create_dir_all(assets.join("audio")).unwrap();
+        fs::write(
+            project_root.path().join("project.rveproject"),
+            "id = \"audio-test\"\nname = \"Audio Test\"\nversion = \"1\"\n[[scenes]]\npath = \"/scenes/main.rvescene\"\n",
+        )
+        .unwrap();
+        fs::write(project_root.path().join("bootstrap.rves"), "").unwrap();
+        fs::write(
+            assets.join("scenes/main.rvescene"),
+            "[[assets]]\npath = \"/audio/chained.ogg\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"forest\"\n[objects.audio_zone]\nloop = \"/audio/chained.ogg\"\n",
+        )
+        .unwrap();
+        let serial = u32::from_le_bytes(OGG[14..18].try_into().unwrap()).wrapping_add(1);
+        let second_stream = ogg_with_serial(OGG, serial);
+        let mut chained = OGG.to_vec();
+        chained.extend_from_slice(&second_stream);
+        fs::write(assets.join("audio/chained.ogg"), chained).unwrap();
+
+        let error = prepare_project(project_root.path()).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let message = error.to_string();
+        assert!(message.contains("/audio/chained.ogg"), "{message}");
+        assert!(
+            message.contains("Ogg содержит несколько или цепочку логических потоков"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn build_rejects_ogg_with_more_than_two_channels() {
+        const OGG: &[u8] =
+            include_bytes!("../../../engine/engine-audio/tests/fixtures/tone_mono_22050.ogg");
+
+        let project_root =
+            TempDir::create(&std::env::temp_dir(), "rve-build-multichannel-ogg").unwrap();
+        let assets = project_root.path().join("Assets");
+        fs::create_dir_all(assets.join("scenes")).unwrap();
+        fs::create_dir_all(assets.join("audio")).unwrap();
+        fs::write(
+            project_root.path().join("project.rveproject"),
+            "id = \"audio-test\"\nname = \"Audio Test\"\nversion = \"1\"\n[[scenes]]\npath = \"/scenes/main.rvescene\"\n",
+        )
+        .unwrap();
+        fs::write(project_root.path().join("bootstrap.rves"), "").unwrap();
+        fs::write(
+            assets.join("scenes/main.rvescene"),
+            "[[assets]]\npath = \"/audio/multichannel.ogg\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/multichannel.ogg\"\n",
+        )
+        .unwrap();
+        fs::write(
+            assets.join("audio/multichannel.ogg"),
+            ogg_with_channels(OGG, 3),
+        )
+        .unwrap();
+
+        let error = prepare_project(project_root.path()).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let message = error.to_string();
+        assert!(message.contains("/audio/multichannel.ogg"), "{message}");
+        assert!(
+            message.contains("3 каналов; поддерживаются моно и стерео"),
+            "{message}"
+        );
     }
 
     /// Добавляет `[localization]` с таблицами `en` и `ru` в проект и пишет их файлы.
