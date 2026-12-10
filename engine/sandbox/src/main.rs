@@ -640,7 +640,7 @@ impl ProfileSummary {
         let average_ms = |total: Duration| total.as_secs_f64() * 1000.0 / f64::from(self.frames);
         let draws = self.last_draws;
         let mut line = format!(
-            "profile: {} frames, renderer CPU avg prepare {:.3} ms, record {:.3} ms; last frame draws scene {} (culled {}), shadow {} (culled {})",
+            "profile: {} frames, renderer CPU avg prepare {:.3} ms, record {:.3} ms; last frame draws scene {} (culled {}), shadow {} (culled {}), terrain {} calls / {} patches",
             self.frames,
             average_ms(self.prepare),
             average_ms(self.record),
@@ -648,6 +648,8 @@ impl ProfileSummary {
             draws.scene_culled,
             draws.shadow_draw_calls,
             draws.shadow_culled,
+            draws.terrain_draw_calls,
+            draws.terrain_patches,
         );
         if let Some((stats, awake)) = self.physics {
             line.push_str(&format!(
@@ -1150,6 +1152,7 @@ impl WindowHandler for Sandbox {
             },
             reset_history: false,
             particles: &self.particle_emitters,
+            terrains: &[],
             particle_step,
         };
         renderer.set_latency_frame(frame_id);
@@ -1498,6 +1501,8 @@ mod tests {
                     scene_culled: 3,
                     shadow_draw_calls: 7,
                     shadow_culled: 1,
+                    terrain_draw_calls: 0,
+                    terrain_patches: 0,
                 },
                 ..FrameProfile::default()
             };
@@ -1508,7 +1513,7 @@ mod tests {
         assert_eq!(
             summary.line().as_deref(),
             Some(
-                "profile: 2 frames, renderer CPU avg prepare 0.000 ms, record 3.000 ms; last frame draws scene 12 (culled 3), shadow 7 (culled 1)"
+                "profile: 2 frames, renderer CPU avg prepare 0.000 ms, record 3.000 ms; last frame draws scene 12 (culled 3), shadow 7 (culled 1), terrain 0 calls / 0 patches"
             )
         );
     }

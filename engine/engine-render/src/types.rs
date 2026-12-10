@@ -325,6 +325,8 @@ pub struct Frame<'a> {
     pub particles: &'a [ParticleEmitterFrame],
     /// Шаг симуляции частиц в секундах; 0 — только отрисовка. Значения больше `MAX_PARTICLE_STEP` обрезаются.
     pub particle_step: f32,
+    /// Terrain instances rendered by this view.
+    pub terrains: &'a [TerrainFrame],
 }
 
 /// Настройки масштабирования и обработки цвета одного вида.

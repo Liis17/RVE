@@ -89,7 +89,9 @@ use post::{COMPOSITE_PUSH_CONSTANTS_SIZE, OUTPUT_PUSH_CONSTANTS_SIZE, PostFrame}
 pub use terrain::{
     TerrainChunkData, TerrainDesc, TerrainFrame, TerrainId, TerrainLayerDesc, TerrainTileVariation,
 };
-use terrain_gpu::{TerrainResource, TerrainSystem};
+use terrain_gpu::{
+    TerrainDrawBatch, TerrainFrameSource, TerrainResource, TerrainSystem, TerrainViewDraws,
+};
 #[cfg(any(test, all(windows, feature = "dlss")))]
 mod dlss;
 #[allow(dead_code)]
@@ -392,6 +394,7 @@ pub struct Renderer {
     terrains: TerrainSystem,
     frame_slot: usize,
     submission_generation: u64,
+    completed_frame_generation: u64,
     swapchain_generation: u64,
     #[cfg(windows)]
     fsr_api: Option<Arc<fsr::FfxApi>>,

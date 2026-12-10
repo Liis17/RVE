@@ -128,6 +128,23 @@ pub struct TerrainFrame {
     pub casts_shadow: bool,
 }
 
+pub(crate) fn validate_terrain_frames(
+    frames: &[TerrainFrame],
+    mut is_valid_id: impl FnMut(TerrainId) -> bool,
+) -> Result<(), RenderError> {
+    for frame in frames {
+        if !frame.origin.into_iter().all(f32::is_finite) {
+            return Err(RenderError::InvalidConfig("terrain origin must be finite"));
+        }
+        if !is_valid_id(frame.id) {
+            return Err(RenderError::InvalidConfig(
+                "TerrainId does not belong to renderer",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates the CPU-visible terrain descriptor before resource allocation.
 pub(crate) fn validate_terrain_desc(desc: &TerrainDesc<'_>) -> Result<(), RenderError> {
     if !desc.cell_size.is_finite() || desc.cell_size <= 0.0 {
@@ -479,6 +496,14 @@ pub(crate) fn select_terrain_patches(
     chunks: &[([i32; 2], TerrainChunkData<'_>)],
     view: TerrainView,
 ) -> Vec<TerrainPatch> {
+    let coordinates = chunks.iter().map(|(coord, _)| *coord).collect::<Vec<_>>();
+    select_terrain_patches_for_coordinates(&coordinates, view)
+}
+
+fn select_terrain_patches_for_coordinates(
+    coordinates: &[[i32; 2]],
+    view: TerrainView,
+) -> Vec<TerrainPatch> {
     if !view.camera.into_iter().all(f32::is_finite)
         || !view.origin.into_iter().all(f32::is_finite)
         || !view.cell_size.is_finite()
@@ -491,13 +516,13 @@ pub(crate) fn select_terrain_patches(
     }
     let h_cam = view.height_above_terrain.max(0.0);
     let mut leaves = Vec::new();
-    let mut ordered = chunks.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|(coord, _)| *coord);
-    for (coord, _) in ordered {
+    let mut ordered = coordinates.to_vec();
+    ordered.sort_unstable();
+    for coord in ordered {
         let x0 = coord[0] * TERRAIN_CHUNK_CELLS as i32;
         let z0 = coord[1] * TERRAIN_CHUNK_CELLS as i32;
         select_node(
-            *coord,
+            coord,
             [x0, z0],
             TERRAIN_CHUNK_CELLS as u32,
             MAX_LOD,
@@ -667,9 +692,20 @@ pub(crate) fn assign_terrain_edge_modes(leaves: &mut [TerrainPatch]) {
 /// Selects, balances, and assigns edge modes for one terrain view.
 pub(crate) fn prepare_terrain_patches(
     chunks: &[([i32; 2], TerrainChunkData<'_>)],
+    view: TerrainView,
+) -> Vec<TerrainPatch> {
+    let heights = chunks
+        .iter()
+        .map(|(coord, chunk)| (*coord, chunk.heights_q))
+        .collect::<Vec<_>>();
+    prepare_terrain_patches_from_heights(&heights, view)
+}
+
+pub(crate) fn prepare_terrain_patches_from_heights(
+    chunks: &[([i32; 2], &[i32])],
     mut view: TerrainView,
 ) -> Vec<TerrainPatch> {
-    if let Some(height) = terrain_height_under_camera(
+    if let Some(height) = terrain_height_under_camera_from_heights(
         chunks,
         view.camera,
         view.origin,
@@ -678,7 +714,8 @@ pub(crate) fn prepare_terrain_patches(
     ) {
         view.height_above_terrain = (view.camera[1] - height).max(0.0);
     }
-    let mut leaves = select_terrain_patches(chunks, view);
+    let coordinates = chunks.iter().map(|(coord, _)| *coord).collect::<Vec<_>>();
+    let mut leaves = select_terrain_patches_for_coordinates(&coordinates, view);
     balance_terrain_patches(&mut leaves);
     assign_terrain_edge_modes(&mut leaves);
     leaves
@@ -687,6 +724,20 @@ pub(crate) fn prepare_terrain_patches(
 /// Interpolates terrain below the camera or uses the nearest loaded vertex outside the terrain.
 pub(crate) fn terrain_height_under_camera(
     chunks: &[([i32; 2], TerrainChunkData<'_>)],
+    camera: [f32; 3],
+    origin: [f32; 3],
+    cell_size: f32,
+    height_step: f32,
+) -> Option<f32> {
+    let heights = chunks
+        .iter()
+        .map(|(coord, chunk)| (*coord, chunk.heights_q))
+        .collect::<Vec<_>>();
+    terrain_height_under_camera_from_heights(&heights, camera, origin, cell_size, height_step)
+}
+
+pub(crate) fn terrain_height_under_camera_from_heights(
+    chunks: &[([i32; 2], &[i32])],
     camera: [f32; 3],
     origin: [f32; 3],
     cell_size: f32,
@@ -703,8 +754,8 @@ pub(crate) fn terrain_height_under_camera(
     }
     let grid_x = (camera[0] - origin[0]) / cell_size;
     let grid_z = (camera[2] - origin[2]) / cell_size;
-    for (coord, chunk) in chunks {
-        if chunk.heights_q.len() != HEIGHT_VERTEX_COUNT {
+    for (coord, heights_q) in chunks {
+        if heights_q.len() != HEIGHT_VERTEX_COUNT {
             continue;
         }
         let chunk_x = coord[0] as f32 * TERRAIN_CHUNK_CELLS as f32;
@@ -720,9 +771,8 @@ pub(crate) fn terrain_height_under_camera(
         let cell_z = (local_z.floor() as usize).min(TERRAIN_CHUNK_CELLS - 1);
         let fx = local_x - cell_x as f32;
         let fz = local_z - cell_z as f32;
-        let q_at = |x: usize, z: usize| {
-            chunk.heights_q[(z + 1) * TERRAIN_BORDERED_VERTICES + x + 1] as f32
-        };
+        let q_at =
+            |x: usize, z: usize| heights_q[(z + 1) * TERRAIN_BORDERED_VERTICES + x + 1] as f32;
         let q00 = q_at(cell_x, cell_z);
         let q10 = q_at(cell_x + 1, cell_z);
         let q01 = q_at(cell_x, cell_z + 1);
@@ -736,8 +786,8 @@ pub(crate) fn terrain_height_under_camera(
     }
 
     let mut nearest = None;
-    for (coord, chunk) in chunks {
-        if chunk.heights_q.len() != HEIGHT_VERTEX_COUNT {
+    for (coord, heights_q) in chunks {
+        if heights_q.len() != HEIGHT_VERTEX_COUNT {
             continue;
         }
         let chunk_x = coord[0] * TERRAIN_CHUNK_CELLS as i32;
@@ -753,8 +803,8 @@ pub(crate) fn terrain_height_under_camera(
         let dx = x - camera[0];
         let dz = z - camera[2];
         let distance_sq = dx * dx + dz * dz;
-        let q = chunk.heights_q
-            [(local_z as usize + 1) * TERRAIN_BORDERED_VERTICES + local_x as usize + 1];
+        let q =
+            heights_q[(local_z as usize + 1) * TERRAIN_BORDERED_VERTICES + local_x as usize + 1];
         let candidate = (distance_sq, *coord, q);
         if nearest.is_none_or(|current: (f32, [i32; 2], i32)| {
             distance_sq.total_cmp(&current.0).is_lt()
@@ -893,8 +943,21 @@ pub(crate) fn cull_terrain_patches(
     view: TerrainView,
     frustum: Frustum,
 ) -> Vec<TerrainPatch> {
+    let heights = chunks
+        .iter()
+        .map(|(coord, chunk)| (*coord, chunk.heights_q))
+        .collect::<Vec<_>>();
+    cull_terrain_patches_from_heights(&heights, patches, view, frustum)
+}
+
+pub(crate) fn cull_terrain_patches_from_heights(
+    chunks: &[([i32; 2], &[i32])],
+    patches: &[TerrainPatch],
+    view: TerrainView,
+    frustum: Frustum,
+) -> Vec<TerrainPatch> {
     let mut visible_chunks = Vec::new();
-    for (coord, chunk) in chunks {
+    for (coord, heights_q) in chunks {
         let root = TerrainPatch {
             coord: *coord,
             level: MAX_LOD,
@@ -904,7 +967,7 @@ pub(crate) fn cull_terrain_patches(
             side: TERRAIN_CHUNK_CELLS as u32,
             edge_modes: 0,
         };
-        if terrain_patch_bounds(chunk.heights_q, root, view)
+        if terrain_patch_bounds(heights_q, root, view)
             .is_some_and(|bounds| frustum.intersects(identity_matrix(), bounds))
         {
             visible_chunks.push(*coord);
@@ -918,7 +981,7 @@ pub(crate) fn cull_terrain_patches(
             chunks
                 .iter()
                 .find(|(coord, _)| *coord == patch.coord)
-                .and_then(|(_, chunk)| terrain_patch_bounds(chunk.heights_q, *patch, view))
+                .and_then(|(_, heights_q)| terrain_patch_bounds(heights_q, *patch, view))
                 .is_some_and(|bounds| frustum.intersects(identity_matrix(), bounds))
         })
         .collect()
@@ -1841,6 +1904,27 @@ mod tests {
     const TEST_ALBEDO: [u8; 4] = [128, 128, 255, 255];
     const TEST_NORMAL: [u8; 4] = [128, 128, 255, 255];
     const TEST_HEIGHT: [u8; 1] = [128];
+
+    #[test]
+    fn terrain_frame_validation_checks_ids_and_finite_origins() {
+        let valid = [TerrainFrame {
+            id: TerrainId(1),
+            origin: [0.0, -2.0, 3.0],
+            casts_shadow: true,
+        }];
+        assert!(validate_terrain_frames(&valid, |id| id == TerrainId(1)).is_ok());
+        assert!(matches!(
+            validate_terrain_frames(&valid, |_| false),
+            Err(RenderError::InvalidConfig(_))
+        ));
+
+        let mut invalid_origin = valid;
+        invalid_origin[0].origin[1] = f32::NAN;
+        assert!(matches!(
+            validate_terrain_frames(&invalid_origin, |_| true),
+            Err(RenderError::InvalidConfig(_))
+        ));
+    }
 
     struct ChunkBuffers {
         heights: Vec<i32>,

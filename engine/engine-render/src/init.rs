@@ -129,6 +129,7 @@ impl Renderer {
             next_capture_ticket: 0,
             frame_slot: 0,
             submission_generation: 0,
+            completed_frame_generation: 0,
             swapchain_generation: 0,
             terrains: TerrainSystem::default(),
             #[cfg(windows)]

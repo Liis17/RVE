@@ -169,6 +169,7 @@ impl Renderer {
             timings,
             temporal_submissions,
             capture_submissions,
+            terrain_ids,
             shadow_layout,
             local_shadow_layout,
             skin,
@@ -304,6 +305,16 @@ impl Renderer {
             self.latency_marker(present_id, vk::LatencyMarkerNV::RENDERSUBMIT_END);
         }
         self.record_frame_submission(frame_slot);
+        for terrain_id in terrain_ids {
+            if let Some(terrain) = self
+                .terrains
+                .resources
+                .get_mut(terrain_id.0)
+                .and_then(Option::as_mut)
+            {
+                terrain.last_read_frame_serial = self.submission_generation;
+            }
+        }
         self.commit_skin(skin);
         self.shadow_layout = shadow_layout;
         self.local_shadow_layout = local_shadow_layout;
@@ -448,6 +459,24 @@ impl Renderer {
         self.submission_generation = self.submission_generation.saturating_add(1);
         self.frames[frame_slot].submission_generation = self.submission_generation;
     }
+
+    pub(crate) fn complete_frame_slot(&mut self, frame_slot: usize) {
+        let frame = &mut self.frames[frame_slot];
+        frame.completed_generation = frame.submission_generation;
+        let safe_generation = self
+            .frames
+            .iter()
+            .map(|frame| frame.completed_generation)
+            .min()
+            .unwrap_or(0);
+        self.completed_frame_generation = self.completed_frame_generation.max(safe_generation);
+        for terrain in self.terrains.resources.iter_mut().flatten() {
+            terrain.slots.reclaim(
+                self.completed_frame_generation,
+                self.completed_upload_serial,
+            );
+        }
+    }
 }
 
 pub(crate) enum SubmitAndPresentError {
@@ -472,6 +501,7 @@ pub(crate) struct AcquiredFrameSubmission<'a> {
     pub(crate) timings: &'a mut RenderCpuTimings,
     pub(crate) temporal_submissions: &'a [TemporalSubmission],
     pub(crate) capture_submissions: Vec<CaptureSubmission>,
+    pub(crate) terrain_ids: Vec<TerrainId>,
     pub(crate) shadow_layout: vk::ImageLayout,
     pub(crate) local_shadow_layout: vk::ImageLayout,
     /// План skinning вызова; состояние кольца фиксируется после отправки.
