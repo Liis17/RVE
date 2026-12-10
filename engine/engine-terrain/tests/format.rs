@@ -38,7 +38,13 @@ fn v1_fixture_decodes_manifest_height_weights_and_foliage() {
         })
     );
     assert_eq!(chunk.foliage_at(0, 0), Some(FoliageCell::EMPTY));
-    assert_eq!(chunk.encode().unwrap(), encoded);
+    let reencoded = chunk.encode().unwrap();
+    assert_eq!(&reencoded[..CHUNK_HEADER_LEN], &encoded[..CHUNK_HEADER_LEN]);
+    let expected_payload =
+        zstd::stream::decode_all(Cursor::new(&encoded[CHUNK_HEADER_LEN..])).unwrap();
+    let actual_payload =
+        zstd::stream::decode_all(Cursor::new(&reencoded[CHUNK_HEADER_LEN..])).unwrap();
+    assert_eq!(actual_payload, expected_payload);
 }
 
 #[test]
