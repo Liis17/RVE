@@ -5,13 +5,14 @@
 
 use crate::zones::{ZoneRng, closest_point_world as zone_closest_point_world, sample_point};
 use crate::{
-    AudioError, AudioEvent, AudioHandle, Distances, MixId as AudioMixId, PlayRequest, Rolloff,
+    AcousticShapeInstance, AudioError, AudioEvent, AudioHandle, Distances, MixId as AudioMixId,
+    PlayRequest, Rolloff,
 };
 use engine_scene::world::ObjectHandle;
 use engine_scene::{
     AudioGroup, AudioRequest, AudioRolloff, AudioSourceComponent, AudioZoneComponent, ClipParams,
     MixSnapshot, PrefabTemplate, SOUND_EVENT_EXTENSION, SoundEvent, SoundEventCatalog, VoiceId,
-    World,
+    World, acoustic_shape_problem,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -82,6 +83,8 @@ pub struct AudioBridge {
     /// Предупреждения для владельца моста (редактор показывает их в журнале). Копятся до
     /// `WARNING_LIMIT`, сверх лимита отбрасываются.
     warnings: Vec<String>,
+    /// Acoustic shapes last sent to the audio thread; a new snapshot is sent only on change.
+    acoustic_shapes: Vec<AcousticShapeInstance>,
 }
 
 /// Сколько предупреждений моста хранится до того, как их заберёт владелец.
@@ -114,6 +117,7 @@ impl AudioBridge {
             zone_time: Duration::ZERO,
             mixes: HashMap::new(),
             warnings: Vec::new(),
+            acoustic_shapes: Vec::new(),
         }
     }
 
@@ -572,7 +576,39 @@ impl AudioBridge {
             }
         }
         self.sync_zones(world, listener, elapsed);
+        self.sync_acoustic_shapes(world);
         self.flush_rejected();
+    }
+
+    /// Sends the active objects' acoustic shapes with world transforms when anything changed:
+    /// spawned, removed, (de)activated, moved or edited shapes.
+    fn sync_acoustic_shapes(&mut self, world: &World) {
+        let shapes = world
+            .objects()
+            .iter()
+            .filter_map(|object| {
+                let shape = object.acoustic_shape.as_ref()?;
+                if acoustic_shape_problem(shape).is_some()
+                    || world.active_in_hierarchy(object.handle) != Some(true)
+                {
+                    return None;
+                }
+                let transform = world.world_matrix(object.handle)?.to_cols_array();
+                transform
+                    .iter()
+                    .all(|value| value.is_finite())
+                    .then(|| AcousticShapeInstance {
+                        object: object.handle,
+                        instance: world.prefab_instance(object.handle),
+                        shape: shape.clone(),
+                        transform,
+                    })
+            })
+            .collect::<Vec<_>>();
+        if shapes != self.acoustic_shapes {
+            self.handle.set_acoustic_shapes(shapes.clone());
+            self.acoustic_shapes = shapes;
+        }
     }
 
     fn sync_zones(&mut self, world: &World, listener: Option<[f32; 3]>, elapsed: Duration) {
@@ -868,6 +904,9 @@ impl AudioBridge {
 
 impl Drop for AudioBridge {
     fn drop(&mut self) {
+        if !self.acoustic_shapes.is_empty() {
+            self.handle.set_acoustic_shapes(Vec::new());
+        }
         if let Err(error) = self.handle.clear_bridge_mixes() {
             log::warn!("сброс микс-снапшотов AudioBridge: {error}");
         }

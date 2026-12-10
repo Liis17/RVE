@@ -8,7 +8,7 @@
 
 use crate::acoustic::{
     ACOUSTIC_BLOCK_FRAMES, ACOUSTIC_DSP_SLOTS, AcousticBackend, DirectParams,
-    MAX_STEAM_AUDIO_VOICES, Spatializer,
+    MAX_STEAM_AUDIO_VOICES, ReverbIr, Spatializer,
 };
 use crate::decode::Clip;
 use crate::effects::Bus;
@@ -16,7 +16,7 @@ use crate::stream::{Frame, PlaybackId, Pull, StreamReader};
 use crate::virtual_voices::{MAX_TRANSITIONS_PER_TICK, MAX_VIRTUAL_VOICES};
 use engine_scene::{AudioGroup, AudioGroupEffects, VoiceId};
 use std::f32::consts::FRAC_PI_4;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Число голосов, одновременно звучащих в callback.
@@ -68,7 +68,7 @@ pub struct PlayRequest {
     pub spatial: Option<Distances>,
     /// Доля 3D-микширования `0..=1` при заданных `spatial`: `0` — 2D, `1` — полностью 3D.
     pub spatial_blend: f32,
-    /// Send amount used by the reflection bus added in the next audio step.
+    /// Share of the spatial signal sent to the acoustic reverb bus, `0..=1`.
     pub reverb_send: f32,
     pub rolloff: Rolloff,
     /// Множитель скорости воспроизведения (и высоты тона), конечный и больше нуля.
@@ -182,26 +182,33 @@ impl<const N: usize> SeqSlot<N> {
     }
 
     fn store(&self, values: [f32; N]) {
+        self.store_bits(values.map(f32::to_bits));
+    }
+
+    fn store_bits(&self, values: [u32; N]) {
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
         for (cell, value) in self.data.iter().zip(values) {
-            cell.store(value.to_bits(), Ordering::Relaxed);
+            cell.store(value, Ordering::Relaxed);
         }
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
     /// Возвращает согласованное значение или `None`, если писатель не успел закончить запись.
     fn try_load(&self) -> Option<[f32; N]> {
+        self.try_load_bits()
+            .map(|values| values.map(f32::from_bits))
+    }
+
+    fn try_load_bits(&self) -> Option<[u32; N]> {
         for _ in 0..SEQ_READ_ATTEMPTS {
             let before = self.seq.load(Ordering::Acquire);
             if before & 1 != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let values = std::array::from_fn(|index| {
-                f32::from_bits(self.data[index].load(Ordering::Relaxed))
-            });
+            let values = std::array::from_fn(|index| self.data[index].load(Ordering::Relaxed));
             fence(Ordering::Acquire);
             if self.seq.load(Ordering::Relaxed) == before {
                 return Some(values);
@@ -211,9 +218,37 @@ impl<const N: usize> SeqSlot<N> {
     }
 }
 
+/// Tag that ties a direct-path result to one voice on one lane and one output device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DirectTag {
+    pub voice: u64,
+    pub lane_generation: u32,
+    pub device_generation: u64,
+}
+
+const DIRECT_WORDS: usize = 12;
+const REVERB_WORDS: usize = 8;
+
+fn split(value: u64) -> [u32; 2] {
+    [value as u32, (value >> 32) as u32]
+}
+
+fn join(low: u32, high: u32) -> u64 {
+    u64::from(low) | (u64::from(high) << 32)
+}
+
 /// Последние позиции излучателей и слушателя. Не очередь: новые значения перезаписывают старые.
+/// Здесь же лежат последние результаты акустической симуляции для callback.
 pub struct Spatial {
     emitters: [SeqSlot<3>; MAX_VIRTUAL_VOICES],
+    /// Растёт при каждом выделении полосы; отсекает результаты прежнего владельца.
+    lane_generations: [AtomicU32; MAX_VIRTUAL_VOICES],
+    /// Direct-path results per lane; the only writer is `rve-acoustics`.
+    direct: [SeqSlot<DIRECT_WORDS>; MAX_VIRTUAL_VOICES],
+    /// Latest reverb IR; the only writer is `rve-acoustics`.
+    reverb: SeqSlot<REVERB_WORDS>,
+    /// Serial of the newest reverb IR the callback has switched to.
+    reverb_ack: AtomicU64,
     /// Позиция слушателя, его правая и передняя оси (`[px, py, pz, rx, ry, rz, fx, fy, fz]`).
     listener: SeqSlot<9>,
     /// Писатели (игровой поток, редактор, любые клоны хендла) выстраиваются в очередь здесь.
@@ -225,6 +260,10 @@ impl Spatial {
     pub fn new() -> Self {
         Self {
             emitters: std::array::from_fn(|_| SeqSlot::new()),
+            lane_generations: std::array::from_fn(|_| AtomicU32::new(0)),
+            direct: std::array::from_fn(|_| SeqSlot::new()),
+            reverb: SeqSlot::new(),
+            reverb_ack: AtomicU64::new(0),
             listener: SeqSlot::new(),
             writers: Mutex::new(()),
         }
@@ -263,6 +302,94 @@ impl Spatial {
         let [px, py, pz, rx, ry, rz, fx, fy, fz] = self.listener.try_load()?;
         Some(([px, py, pz], [rx, ry, rz], [fx, fy, fz]))
     }
+
+    /// Marks a lane as newly allocated; results for its previous owner become stale.
+    pub(crate) fn renew_lane(&self, lane: usize) {
+        if let Some(generation) = self.lane_generations.get(lane) {
+            generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn lane_generation(&self, lane: usize) -> u32 {
+        self.lane_generations
+            .get(lane)
+            .map_or(0, |generation| generation.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn publish_direct(&self, lane: usize, tag: DirectTag, params: DirectParams) {
+        let Some(slot) = self.direct.get(lane) else {
+            return;
+        };
+        let [voice_low, voice_high] = split(tag.voice);
+        let [device_low, device_high] = split(tag.device_generation);
+        slot.store_bits([
+            params.occlusion.to_bits(),
+            params.transmission[0].to_bits(),
+            params.transmission[1].to_bits(),
+            params.transmission[2].to_bits(),
+            params.air_absorption[0].to_bits(),
+            params.air_absorption[1].to_bits(),
+            params.air_absorption[2].to_bits(),
+            voice_low,
+            voice_high,
+            tag.lane_generation,
+            device_low,
+            device_high,
+        ]);
+    }
+
+    pub(crate) fn direct(&self, lane: usize) -> Option<(DirectTag, DirectParams)> {
+        let words = self.direct.get(lane)?.try_load_bits()?;
+        let float = |index: usize| f32::from_bits(words[index]);
+        Some((
+            DirectTag {
+                voice: join(words[7], words[8]),
+                lane_generation: words[9],
+                device_generation: join(words[10], words[11]),
+            },
+            DirectParams {
+                occlusion: float(0),
+                transmission: [float(1), float(2), float(3)],
+                air_absorption: [float(4), float(5), float(6)],
+            },
+        ))
+    }
+
+    pub(crate) fn publish_reverb(&self, ir: ReverbIr) {
+        let [ir_low, ir_high] = split(ir.ir as u64);
+        let [serial_low, serial_high] = split(ir.serial);
+        let [device_low, device_high] = split(ir.device_generation);
+        self.reverb.store_bits([
+            ir_low,
+            ir_high,
+            ir.num_channels as u32,
+            ir.ir_size as u32,
+            serial_low,
+            serial_high,
+            device_low,
+            device_high,
+        ]);
+    }
+
+    pub(crate) fn reverb(&self) -> Option<ReverbIr> {
+        let words = self.reverb.try_load_bits()?;
+        let serial = join(words[4], words[5]);
+        (serial != 0).then(|| ReverbIr {
+            ir: join(words[0], words[1]) as usize,
+            num_channels: words[2] as i32,
+            ir_size: words[3] as i32,
+            serial,
+            device_generation: join(words[6], words[7]),
+        })
+    }
+
+    pub(crate) fn acknowledge_reverb(&self, serial: u64) {
+        self.reverb_ack.fetch_max(serial, Ordering::AcqRel);
+    }
+
+    pub(crate) fn reverb_acknowledged(&self) -> u64 {
+        self.reverb_ack.load(Ordering::Acquire)
+    }
 }
 
 impl Default for Spatial {
@@ -299,7 +426,6 @@ struct Voice {
     volume: f32,
     distances: Option<Distances>,
     spatial_blend: f32,
-    #[allow(dead_code)] // Carried through to the voice for the reflection bus in step 5.
     reverb_send: f32,
     rolloff: Rolloff,
     force_mono: bool,
@@ -460,6 +586,10 @@ pub struct Mixer {
     acoustic_fifo: [f32; ACOUSTIC_BLOCK_FRAMES * 2],
     acoustic_fifo_read: usize,
     acoustic_sample_position: u64,
+    /// Mono reverb send of spatial voices for the current block.
+    reverb_bus: [f32; ACOUSTIC_BLOCK_FRAMES],
+    /// Reverb IR the callback currently uses; its source is held by `rve-acoustics`.
+    reverb_ir: Option<ReverbIr>,
     ended: EndedQueue,
     /// Кольца стрим-голосов, которые ждут возврата потоку `rve-audio`.
     retired: [Option<RetiredStream>; RETIRED_CAPACITY],
@@ -493,6 +623,8 @@ impl Mixer {
             acoustic_fifo: [0.0; ACOUSTIC_BLOCK_FRAMES * 2],
             acoustic_fifo_read: ACOUSTIC_BLOCK_FRAMES,
             acoustic_sample_position: 0,
+            reverb_bus: [0.0; ACOUSTIC_BLOCK_FRAMES],
+            reverb_ir: None,
             ended: EndedQueue {
                 items: [None; ENDED_CAPACITY],
                 deadlines: [0; ENDED_CAPACITY],
@@ -520,6 +652,10 @@ impl Mixer {
         mixer.previous_spatializer = spatializer;
         mixer.acoustic = Some(acoustic);
         mixer
+    }
+
+    pub(crate) fn has_acoustic_backend(&self) -> bool {
+        self.acoustic.is_some()
     }
 
     pub(crate) fn acoustic_fifo_empty(&self) -> bool {
@@ -905,12 +1041,14 @@ impl Mixer {
                     Spatializer::Hrtf => hrtf_attenuation,
                     Spatializer::Panning => gains.attenuation,
                 };
-                let score = (voice.volume * voice.envelope.level * attenuation).max(0.0)
-                    * if voice.acoustic_selected {
-                        1.0 + ACOUSTIC_SELECTION_HYSTERESIS
-                    } else {
-                        1.0
-                    };
+                let score =
+                    (voice.volume * voice.envelope.level * attenuation * voice.direct.audibility())
+                        .max(0.0)
+                        * if voice.acoustic_selected {
+                            1.0 + ACOUSTIC_SELECTION_HYSTERESIS
+                        } else {
+                            1.0
+                        };
                 if let Some(index) = best_scores.iter().position(|best| score > *best) {
                     for next in (index + 1..MAX_STEAM_AUDIO_VOICES).rev() {
                         best_scores[next] = best_scores[next - 1];
@@ -934,6 +1072,64 @@ impl Mixer {
         (selected_voices, selected_tails)
     }
 
+    /// Takes the latest direct-path results and reverb IR published by `rve-acoustics`.
+    /// Results for another voice, lane owner or output device are ignored.
+    fn receive_simulation(&mut self) {
+        let Some(backend) = self.acoustic.as_deref() else {
+            return;
+        };
+        let device_generation = backend.device_generation();
+        for voice in self.voices.iter_mut().flatten() {
+            if voice.distances.is_none() || voice.emitter_slot == NO_EMITTER {
+                continue;
+            }
+            let Some((tag, params)) = self.spatial.direct(voice.emitter_slot) else {
+                continue;
+            };
+            if tag
+                == (DirectTag {
+                    voice: voice.id.get(),
+                    lane_generation: self.spatial.lane_generation(voice.emitter_slot),
+                    device_generation,
+                })
+            {
+                voice.direct = params;
+            }
+        }
+        if let Some(ir) = self.spatial.reverb()
+            && ir.device_generation == device_generation
+            && self.reverb_ir.map(|current| current.serial) != Some(ir.serial)
+        {
+            self.reverb_ir = Some(ir);
+            self.spatial.acknowledge_reverb(ir.serial);
+        }
+    }
+
+    /// Sends the block's reverb bus through the listener-centric IR into the master mix.
+    fn mix_reverb(&mut self, stereo: &mut [f32], listener: Listener) {
+        let (Some(backend), Some(ir)) = (self.acoustic.as_deref_mut(), self.reverb_ir) else {
+            return;
+        };
+        let right = listener.1;
+        let ahead = listener.2;
+        let up = [
+            right[1] * ahead[2] - right[2] * ahead[1],
+            right[2] * ahead[0] - right[0] * ahead[2],
+            right[0] * ahead[1] - right[1] * ahead[0],
+        ];
+        let mut wet = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+        backend.process_reverb(
+            &ir,
+            self.spatializer,
+            (right, up, ahead),
+            &self.reverb_bus,
+            &mut wet,
+        );
+        for (out, value) in stereo.iter_mut().zip(wet) {
+            *out += value;
+        }
+    }
+
     fn render_block(&mut self, stereo: &mut [f32]) {
         stereo.fill(0.0);
         if self.paused {
@@ -946,6 +1142,10 @@ impl Mixer {
         }
         let listener = self.listener;
         let acoustic_active = self.acoustic.is_some() && frames == ACOUSTIC_BLOCK_FRAMES;
+        if acoustic_active {
+            self.receive_simulation();
+        }
+        self.reverb_bus.fill(0.0);
         let (selected_voices, selected_tails) = if acoustic_active {
             self.select_acoustic_voices(listener)
         } else {
@@ -977,6 +1177,7 @@ impl Mixer {
                     &self.spatial,
                     listener,
                     self.acoustic.as_deref_mut().expect("backend selected"),
+                    &mut self.reverb_bus,
                     AcousticMixConfig {
                         slot: dsp_slot,
                         spatializer: self.spatializer,
@@ -1021,6 +1222,7 @@ impl Mixer {
                     &self.spatial,
                     listener,
                     self.acoustic.as_deref_mut().expect("backend selected"),
+                    &mut self.reverb_bus,
                     AcousticMixConfig {
                         slot: dsp_slot,
                         spatializer: self.spatializer,
@@ -1051,6 +1253,9 @@ impl Mixer {
         // Голоса группы Master идут прямо в сумму; шина Master обрабатывает её целиком.
         for (out, value) in stereo.iter_mut().zip(&self.bus_buffers[0][..samples]) {
             *out += value;
+        }
+        if acoustic_active {
+            self.mix_reverb(stereo, listener);
         }
         for group in 1..GROUPS {
             let bus = &mut self.bus_buffers[group][..samples];
@@ -1283,6 +1488,7 @@ fn mix_voice_acoustic(
     spatial: &Spatial,
     listener: Listener,
     backend: &mut dyn AcousticBackend,
+    reverb: &mut [f32; ACOUSTIC_BLOCK_FRAMES],
     config: AcousticMixConfig,
 ) -> Option<usize> {
     let distances = voice.distances?;
@@ -1365,6 +1571,11 @@ fn mix_voice_acoustic(
         panning_input[index] = pan_mono * blend * panning_gain;
         panning_dry[index * 2] = dry_pan_left * (1.0 - blend) * panning_gain;
         panning_dry[index * 2 + 1] = dry_pan_right * (1.0 - blend) * panning_gain;
+        let send_gain = match config.spatializer {
+            Spatializer::Hrtf => hrtf_gain,
+            Spatializer::Panning => panning_gain,
+        };
+        reverb[index] += mono * blend * send_gain * voice.reverb_send;
         if ended || voice.envelope.advance() {
             finished_at = Some(index);
             break;

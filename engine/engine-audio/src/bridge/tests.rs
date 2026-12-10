@@ -1374,3 +1374,69 @@ fn seeded_poisson_scatter_is_repeatable_and_has_the_configured_rate() {
             && (-1.0..=1.0).contains(&position[2])
     }));
 }
+
+const ACOUSTIC_SCENE: &str = r#"
+[[objects]]
+id = "camera"
+[objects.camera]
+
+[[objects]]
+id = "wall"
+[objects.transform]
+position = [0.0, 0.0, -2.0]
+[objects.acoustic_shape]
+half_extents = [2.0, 2.0, 0.1]
+group = "house"
+role = "detail"
+"#;
+
+fn acoustic_snapshots(
+    commands: &Receiver<crate::acoustics::AcousticCommand>,
+) -> Vec<Vec<crate::AcousticShapeInstance>> {
+    commands
+        .try_iter()
+        .filter_map(|command| match command {
+            crate::acoustics::AcousticCommand::Shapes(shapes) => Some(shapes),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn acoustic_shapes_follow_moves_deactivation_and_bridge_drop() {
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    let mut world = world(ACOUSTIC_SCENE);
+    let wall = world.handle("wall").unwrap();
+
+    bridge.sync_positions(&world);
+    let snapshots = acoustic_snapshots(&commands);
+    assert_eq!(snapshots.len(), 1);
+    let shape = &snapshots[0][0];
+    assert_eq!(shape.object, wall);
+    assert_eq!(shape.instance, None);
+    assert_eq!(shape.shape.group, "house");
+    assert_eq!(shape.transform[12..15], [0.0, 0.0, -2.0]);
+
+    // An unchanged world sends nothing; a move sends the new transform.
+    bridge.sync_positions(&world);
+    assert!(acoustic_snapshots(&commands).is_empty());
+    let mut transform = world.object(wall).unwrap().transform;
+    transform.position.x = 1.0;
+    world.set_local_transform(wall, transform).unwrap();
+    world.recalculate_world_matrices();
+    bridge.sync_positions(&world);
+    let snapshots = acoustic_snapshots(&commands);
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0][0].transform[12], 1.0);
+
+    world.set_active(wall, false).unwrap();
+    bridge.sync_positions(&world);
+    assert_eq!(acoustic_snapshots(&commands), [Vec::new()]);
+
+    world.set_active(wall, true).unwrap();
+    bridge.sync_positions(&world);
+    assert_eq!(acoustic_snapshots(&commands).len(), 1);
+    drop(bridge);
+    assert_eq!(acoustic_snapshots(&commands), [Vec::new()]);
+}

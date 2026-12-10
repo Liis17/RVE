@@ -1,0 +1,356 @@
+//! `rve-acoustics`: the thread that owns the acoustic scene and runs Steam Audio simulation.
+//!
+//! Scene, mesh, source and simulator changes and their commits happen only in this thread
+//! between simulation runs. Results reach the callback through [`Spatial`]: direct-path
+//! parameters per lane and the listener-centric reverb IR. A retired simulator (after an output
+//! device change) stays alive until the callback acknowledges an IR from its successor or the
+//! thread stops, so the callback never reads a released IR.
+
+#![cfg_attr(not(feature = "device"), allow(dead_code))]
+
+use crate::Lanes;
+use crate::acoustic::{DirectParams, ReverbIr};
+use crate::acoustic_scene::{
+    AcousticGroupKey, AcousticGroupMode, AcousticModel, AcousticShapeInstance, MeshData, MeshKey,
+};
+use crate::mixer::{DirectTag, Listener, Spatial};
+use engine_scene::AcousticMaterialAsset;
+use flume::{Receiver, RecvTimeoutError};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Direct simulation period: occlusion follows moving sources and listeners within ~2 frames
+/// at 60 FPS while the ray cost stays far below one core.
+pub(crate) const DIRECT_INTERVAL: Duration = Duration::from_millis(33);
+/// Real-time reverb period: room acoustics change slowly; the IR convolution in the callback
+/// is smoothed by Steam Audio, so four updates per second are enough.
+pub(crate) const REVERB_INTERVAL: Duration = Duration::from_millis(250);
+/// Closest lanes that get a direct-path source per run; matches the mixer's real-voice pool.
+pub(crate) const MAX_DIRECT_SOURCES: usize = crate::mixer::VOICE_SLOTS;
+
+/// Simulation backend owned by `rve-acoustics`. Implementations create, change and release
+/// their native objects only from these calls.
+pub(crate) trait AcousticSimulator: Send {
+    fn device_generation(&self) -> u64;
+    /// Creates a static mesh and adds it to the scene; visible after [`Self::commit`].
+    fn add_mesh(&mut self, mesh: &MeshData) -> Result<u64, String>;
+    /// Removes a static mesh from the scene and releases it.
+    fn remove_mesh(&mut self, mesh: u64);
+    /// Makes exactly these lanes own a direct-path source.
+    fn set_sources(&mut self, lanes: &[usize]) -> Result<(), String>;
+    /// `iplSceneCommit` and `iplSimulatorCommit`.
+    fn commit(&mut self);
+    fn run_direct(
+        &mut self,
+        listener: Listener,
+        sources: &[(usize, [f32; 3])],
+        results: &mut Vec<(usize, DirectParams)>,
+    );
+    /// Runs the listener-centric reverb and returns `(ir, channels, ir_size)`.
+    fn run_reflections(&mut self, listener: Listener) -> Option<(usize, i32, i32)>;
+}
+
+pub(crate) type SimulatorFactory =
+    Box<dyn FnMut(u32, u64) -> Result<Box<dyn AcousticSimulator>, String> + Send>;
+pub(crate) type MaterialLoader =
+    Box<dyn FnMut(&str) -> Result<AcousticMaterialAsset, String> + Send>;
+
+pub(crate) enum AcousticCommand {
+    Shapes(Vec<AcousticShapeInstance>),
+    GroupMode(AcousticGroupKey, AcousticGroupMode),
+    /// The output callback runs Steam Audio at this rate and device generation.
+    Device {
+        sample_rate: u32,
+        generation: u64,
+    },
+    /// Ends the thread after the output callback has stopped.
+    Stop,
+}
+
+struct Active {
+    simulator: Box<dyn AcousticSimulator>,
+    meshes: HashMap<MeshKey, u64>,
+    sources: Vec<usize>,
+}
+
+/// Simulation state; [`Self::step`] is one iteration of the `rve-acoustics` loop.
+pub(crate) struct Simulation {
+    model: AcousticModel,
+    factory: SimulatorFactory,
+    materials: MaterialLoader,
+    material_cache: HashMap<String, AcousticMaterialAsset>,
+    active: Option<Active>,
+    /// Simulators replaced by a device change, with the first serial their successor may
+    /// publish: they are released once the callback acknowledges that serial.
+    retiring: Vec<(Box<dyn AcousticSimulator>, u64)>,
+    spatial: Arc<Spatial>,
+    lanes: Arc<Mutex<Lanes>>,
+    listener: Listener,
+    serial: u64,
+    next_direct: Instant,
+    next_reverb: Instant,
+    results: Vec<(usize, DirectParams)>,
+}
+
+impl Simulation {
+    pub fn new(
+        margin: f32,
+        factory: SimulatorFactory,
+        materials: MaterialLoader,
+        spatial: Arc<Spatial>,
+        lanes: Arc<Mutex<Lanes>>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            model: AcousticModel::new(margin),
+            factory,
+            materials,
+            material_cache: HashMap::new(),
+            active: None,
+            retiring: Vec::new(),
+            spatial,
+            lanes,
+            listener: ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+            serial: 0,
+            next_direct: now,
+            next_reverb: now,
+            results: Vec::with_capacity(MAX_DIRECT_SOURCES),
+        }
+    }
+
+    pub fn apply(&mut self, command: AcousticCommand) {
+        match command {
+            AcousticCommand::Shapes(shapes) => {
+                let cache = &mut self.material_cache;
+                let loader = &mut self.materials;
+                self.model.set_shapes(shapes, |path| {
+                    *cache.entry(path.to_owned()).or_insert_with(|| {
+                        loader(path).unwrap_or_else(|error| {
+                            log::warn!(
+                                "акустический материал {path} не загружен: {error}; используется generic"
+                            );
+                            AcousticMaterialAsset::default()
+                        })
+                    })
+                });
+            }
+            AcousticCommand::GroupMode(key, mode) => self.model.set_group_mode(key, mode),
+            AcousticCommand::Device {
+                sample_rate,
+                generation,
+            } => self.open_device(sample_rate, generation),
+            AcousticCommand::Stop => {}
+        }
+    }
+
+    fn open_device(&mut self, sample_rate: u32, generation: u64) {
+        if let Some(previous) = self.active.take() {
+            let mut simulator = previous.simulator;
+            for mesh in previous.meshes.into_values() {
+                simulator.remove_mesh(mesh);
+            }
+            self.retiring.push((simulator, self.serial + 1));
+        }
+        match (self.factory)(sample_rate, generation) {
+            Ok(simulator) => {
+                self.active = Some(Active {
+                    simulator,
+                    meshes: HashMap::new(),
+                    sources: Vec::new(),
+                });
+                // Every mesh is built again for the new simulator.
+                self.model.rebuild_all();
+                self.next_direct = Instant::now();
+                self.next_reverb = Instant::now();
+            }
+            Err(error) => log::warn!("акустическая симуляция не запущена: {error}"),
+        }
+    }
+
+    /// Applies pending geometry and source changes, commits them, then runs the simulations
+    /// that are due. Returns when the next run is due.
+    pub fn step(&mut self, now: Instant) -> Instant {
+        let acknowledged = self.spatial.reverb_acknowledged();
+        self.retiring.retain(|(_, serial)| acknowledged < *serial);
+        if let Some(listener) = self.spatial.listener() {
+            self.listener = listener;
+        }
+        self.model.set_listener(self.listener.0);
+        if self.active.is_none() {
+            // Without a simulator the plan is kept until one exists.
+            return now + REVERB_INTERVAL;
+        }
+        let sources = self.direct_sources();
+        let Some(active) = self.active.as_mut() else {
+            // Without a simulator the plan is kept until one exists.
+            return now + REVERB_INTERVAL;
+        };
+
+        let mut changed = false;
+        let plan = self.model.plan();
+        for key in plan.remove {
+            if let Some(mesh) = active.meshes.remove(&key) {
+                active.simulator.remove_mesh(mesh);
+                changed = true;
+            }
+        }
+        for (key, mesh) in plan.create {
+            if mesh.triangles.is_empty() {
+                continue;
+            }
+            match active.simulator.add_mesh(&mesh) {
+                Ok(id) => {
+                    active.meshes.insert(key, id);
+                    changed = true;
+                }
+                Err(error) => log::warn!("акустическая форма не добавлена: {error}"),
+            }
+        }
+
+        let lanes = sources.iter().map(|source| source.0).collect::<Vec<_>>();
+        if lanes != active.sources {
+            match active.simulator.set_sources(&lanes) {
+                Ok(()) => active.sources = lanes,
+                Err(error) => log::warn!("источники акустики не созданы: {error}"),
+            }
+            changed = true;
+        }
+        if changed {
+            active.simulator.commit();
+        }
+
+        let device_generation = active.simulator.device_generation();
+        if now >= self.next_direct {
+            self.next_direct = now + DIRECT_INTERVAL;
+            let positions = sources
+                .iter()
+                .filter(|source| active.sources.contains(&source.0))
+                .map(|source| (source.0, source.3))
+                .collect::<Vec<_>>();
+            self.results.clear();
+            active
+                .simulator
+                .run_direct(self.listener, &positions, &mut self.results);
+            for &(lane, params) in &self.results {
+                if let Some(&(_, voice, lane_generation, _)) =
+                    sources.iter().find(|source| source.0 == lane)
+                {
+                    let tag = DirectTag {
+                        voice,
+                        lane_generation,
+                        device_generation,
+                    };
+                    self.spatial.publish_direct(lane, tag, params);
+                }
+            }
+        }
+        if now >= self.next_reverb {
+            self.next_reverb = now + REVERB_INTERVAL;
+            if let Some((ir, num_channels, ir_size)) =
+                active.simulator.run_reflections(self.listener)
+            {
+                self.serial += 1;
+                self.spatial.publish_reverb(ReverbIr {
+                    ir,
+                    num_channels,
+                    ir_size,
+                    serial: self.serial,
+                    device_generation,
+                });
+            }
+        }
+        self.next_direct.min(self.next_reverb)
+    }
+
+    /// Closest occupied lanes: `(lane, voice, lane generation, position)`.
+    fn direct_sources(&self) -> Vec<(usize, u64, u32, [f32; 3])> {
+        let occupied = self
+            .lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .occupied();
+        let listener = self.listener.0;
+        let mut sources = occupied
+            .into_iter()
+            .filter_map(|(lane, voice)| {
+                let position = self.spatial.emitter(lane)?;
+                Some((
+                    lane,
+                    voice.get(),
+                    self.spatial.lane_generation(lane),
+                    position,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let distance = |position: [f32; 3]| {
+            (0..3)
+                .map(|axis| (position[axis] - listener[axis]).powi(2))
+                .sum::<f32>()
+        };
+        sources.sort_by(|a, b| distance(a.3).total_cmp(&distance(b.3)));
+        sources.truncate(MAX_DIRECT_SOURCES);
+        sources.sort_by_key(|source| source.0);
+        sources
+    }
+
+    /// Releases every native object: meshes, sources and simulators.
+    fn shutdown(&mut self) {
+        if let Some(mut active) = self.active.take() {
+            for mesh in active.meshes.drain().map(|(_, mesh)| mesh) {
+                active.simulator.remove_mesh(mesh);
+            }
+        }
+        self.retiring.clear();
+    }
+}
+
+impl Drop for Simulation {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Runs the simulation loop until `commands` disconnects. Called after the output device has
+/// stopped, the thread releases every remaining object on exit.
+pub(crate) fn spawn(
+    mut simulation: Simulation,
+    commands: Receiver<AcousticCommand>,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("rve-acoustics".into())
+        .spawn(move || {
+            let mut next = Instant::now();
+            'run: loop {
+                let timeout = next.saturating_duration_since(Instant::now());
+                let first = match commands.recv_timeout(timeout) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                for command in first.into_iter().chain(commands.try_iter()) {
+                    if matches!(command, AcousticCommand::Stop) {
+                        break 'run;
+                    }
+                    simulation.apply(command);
+                }
+                next = simulation.step(Instant::now());
+            }
+            drop(simulation);
+        })
+}
+
+/// Group modes that scripts set by name; unknown names are kept for shapes that appear later.
+pub(crate) fn group_key(
+    instance: Option<engine_scene::ObjectHandle>,
+    name: &str,
+) -> AcousticGroupKey {
+    AcousticGroupKey {
+        instance,
+        name: name.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

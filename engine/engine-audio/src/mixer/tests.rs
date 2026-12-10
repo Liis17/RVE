@@ -1,6 +1,6 @@
 use super::*;
 use crate::acoustic::{
-    ACOUSTIC_BLOCK_FRAMES, DirectParams, MAX_STEAM_AUDIO_VOICES, Spatializer,
+    ACOUSTIC_BLOCK_FRAMES, DirectParams, MAX_STEAM_AUDIO_VOICES, ReverbIr, Spatializer,
     StatefulAcousticBackend, StatefulAcousticEvent, TestAcousticBackend,
 };
 use crate::stream::Frame;
@@ -2161,4 +2161,183 @@ fn occluded_spatializer_transition_filters_both_modes_without_a_level_jump() {
             .max((before[before.len() - 1] - during[1]).abs());
         assert!(jump < 0.01, "{from:?}->{to:?} jumped by {jump}");
     }
+}
+
+fn occluded(occlusion: f32) -> DirectParams {
+    DirectParams {
+        occlusion,
+        transmission: [0.0; 3],
+        air_absorption: [1.0; 3],
+    }
+}
+
+fn publish_direct(
+    mixer: &Mixer,
+    id: u64,
+    lane: usize,
+    device_generation: u64,
+    params: DirectParams,
+) {
+    mixer.spatial.publish_direct(
+        lane,
+        DirectTag {
+            voice: voice(id).get(),
+            lane_generation: mixer.spatial.lane_generation(lane),
+            device_generation,
+        },
+        params,
+    );
+}
+
+#[test]
+fn simulated_occlusion_reaches_its_voice_and_stale_results_are_ignored() {
+    let (mut mixer, _, _, _) = acoustic_mixer(RATE, 7, Spatializer::Hrtf);
+    mixer.spatial.renew_lane(0);
+    play(
+        &mut mixer,
+        1,
+        0,
+        clip(RATE, 1, vec![0.5; ACOUSTIC_BLOCK_FRAMES * 16]),
+        spatial_request(true),
+    );
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES * 2);
+    let open = rms(&render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES));
+
+    // Wrong device generation, wrong lane generation and another voice are all stale.
+    publish_direct(&mixer, 1, 0, 6, occluded(0.1));
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    mixer.spatial.publish_direct(
+        0,
+        DirectTag {
+            voice: voice(1).get(),
+            lane_generation: mixer.spatial.lane_generation(0) + 1,
+            device_generation: 7,
+        },
+        occluded(0.1),
+    );
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    publish_direct(&mixer, 2, 0, 7, occluded(0.1));
+    let stale = rms(&render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES));
+    assert!(
+        (stale - open).abs() < open * 0.01,
+        "stale {stale}, open {open}"
+    );
+    assert_eq!(
+        mixer.voices[0].as_ref().unwrap().direct,
+        DirectParams::NEUTRAL
+    );
+
+    publish_direct(&mixer, 1, 0, 7, occluded(0.25));
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    let blocked = rms(&render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES));
+    assert!(
+        (blocked - open * 0.25).abs() < open * 0.02,
+        "occluded {blocked}, open {open}"
+    );
+}
+
+#[test]
+fn occlusion_lowers_a_voice_in_acoustic_voice_selection() {
+    let (mut mixer, probe) = stateful_acoustic_mixer(Spatializer::Hrtf);
+    let clip = clip(RATE, 1, vec![0.1; ACOUSTIC_BLOCK_FRAMES * 8]);
+    for id in 1..=MAX_STEAM_AUDIO_VOICES + 1 {
+        let lane = id;
+        mixer.spatial.renew_lane(lane);
+        mixer.spatial.set_emitter(lane, [0.0, 0.0, -3.0]);
+        play(
+            &mut mixer,
+            id as u64,
+            lane,
+            Arc::clone(&clip),
+            spatial_request(true),
+        );
+    }
+    publish_direct(&mixer, 1, 1, 1, occluded(0.1));
+    probe.clear_events();
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    let occluded_slot = mixer.voices[0].as_ref().unwrap().dsp_slot;
+    let processed: Vec<_> = probe
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            StatefulAcousticEvent::Process(slot, _, _) => Some(slot),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(processed.len(), MAX_STEAM_AUDIO_VOICES);
+    assert!(!processed.contains(&occluded_slot));
+}
+
+fn reverb_mixer(reverb_send: f32) -> (Mixer, Arc<std::sync::atomic::AtomicU64>) {
+    let spatial = Arc::new(Spatial::new());
+    spatial.set_listener([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    spatial.set_emitter(0, [0.0, 0.0, -2.0]);
+    let (backend, _, _, _) = TestAcousticBackend::new(RATE, 1);
+    let serial = Arc::clone(&backend.reverb_serial);
+    let mut mixer =
+        Mixer::with_acoustic_backend(RATE, spatial, Spatializer::Hrtf, Box::new(backend));
+    play(
+        &mut mixer,
+        1,
+        0,
+        clip(RATE, 1, vec![0.5; ACOUSTIC_BLOCK_FRAMES * 16]),
+        PlayRequest {
+            reverb_send,
+            ..spatial_request(true)
+        },
+    );
+    (mixer, serial)
+}
+
+fn publish_reverb(mixer: &Mixer, serial: u64, device_generation: u64) {
+    mixer.spatial.publish_reverb(ReverbIr {
+        ir: 0x1000,
+        num_channels: 4,
+        ir_size: RATE as i32,
+        serial,
+        device_generation,
+    });
+}
+
+#[test]
+fn reverb_bus_carries_only_the_send_and_acknowledges_the_ir_it_uses() {
+    let (mut dry, _) = reverb_mixer(0.0);
+    let (mut silent_send, silent_serial) = reverb_mixer(0.0);
+    let (mut wet, wet_serial) = reverb_mixer(1.0);
+    publish_reverb(&silent_send, 5, 1);
+    publish_reverb(&wet, 5, 1);
+    // An IR from another output device is never used.
+    let (mut other_device, other_serial) = reverb_mixer(1.0);
+    publish_reverb(&other_device, 5, 2);
+
+    let dry = render_stereo(&mut dry, ACOUSTIC_BLOCK_FRAMES * 2);
+    let silent = render_stereo(&mut silent_send, ACOUSTIC_BLOCK_FRAMES * 2);
+    let wet_out = render_stereo(&mut wet, ACOUSTIC_BLOCK_FRAMES * 2);
+    let other = render_stereo(&mut other_device, ACOUSTIC_BLOCK_FRAMES * 2);
+
+    assert_eq!(silent, dry, "reverb_send = 0 must not reach the reverb bus");
+    assert_eq!(other, dry);
+    assert_eq!(other_serial.load(AtomicOrdering::Relaxed), 0);
+    assert_eq!(silent_serial.load(AtomicOrdering::Relaxed), 5);
+    assert_eq!(wet_serial.load(AtomicOrdering::Relaxed), 5);
+    assert!(rms(&wet_out) > rms(&dry) * 1.2);
+    assert_eq!(wet.spatial.reverb_acknowledged(), 5);
+    assert_eq!(other_device.spatial.reverb_acknowledged(), 0);
+}
+
+#[test]
+fn occluded_and_reverberant_render_does_not_allocate_in_the_callback_path() {
+    let (mut mixer, _) = reverb_mixer(1.0);
+    mixer.spatial.renew_lane(0);
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    publish_direct(&mixer, 1, 0, 1, occluded(0.3));
+    publish_reverb(&mixer, 9, 1);
+    let mut output = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    CALLBACK_ALLOCATIONS.with(|allocations| allocations.set(0));
+    TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(true));
+    mixer.render_with_commands(&mut output, 2, |_| {});
+    TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(false));
+    assert_eq!(CALLBACK_ALLOCATIONS.with(Cell::get), 0);
+    assert_eq!(mixer.voices[0].as_ref().unwrap().direct, occluded(0.3));
+    assert_eq!(mixer.spatial.reverb_acknowledged(), 9);
 }

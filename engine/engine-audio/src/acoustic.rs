@@ -18,6 +18,36 @@ pub const ACOUSTIC_BLOCK_FRAMES: usize = 256;
 /// The limit bounds callback cost; other real voices keep the mixer's existing panning path.
 pub const MAX_STEAM_AUDIO_VOICES: usize = 32;
 
+/// Length of the simulated listener-centric reverb IR, in seconds. One second covers typical
+/// rooms while keeping the convolution cost in the callback bounded.
+pub const REVERB_DURATION_SECONDS: f32 = 1.0;
+/// Ambisonics order of the reverb IR: first order (4 channels) gives a diffuse, directional
+/// tail at the lowest convolution cost.
+pub const REVERB_AMBISONICS_ORDER: i32 = 1;
+/// Channels of a first-order ambisonics IR.
+pub const REVERB_CHANNELS: i32 = (REVERB_AMBISONICS_ORDER + 1) * (REVERB_AMBISONICS_ORDER + 1);
+
+/// IR length in samples for a device rate.
+pub(crate) fn reverb_ir_size(sample_rate: u32) -> i32 {
+    (REVERB_DURATION_SECONDS * sample_rate as f32).ceil() as i32
+}
+
+/// Listener orientation for ambisonics decoding: right, up and ahead axes in world space.
+pub type ListenerAxes = ([f32; 3], [f32; 3], [f32; 3]);
+
+/// Listener-centric reverb impulse response published by `rve-acoustics`.
+///
+/// `ir` points into the triple buffer of a Steam Audio source owned by `rve-acoustics`; the
+/// source stays alive until the callback acknowledges a newer `serial` or the thread stops.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReverbIr {
+    pub ir: usize,
+    pub num_channels: i32,
+    pub ir_size: i32,
+    pub serial: u64,
+    pub device_generation: u64,
+}
+
 /// DSP slot capacity for real voices and their fade-out tails.
 pub(crate) const ACOUSTIC_DSP_SLOTS: usize = 128;
 
@@ -101,6 +131,20 @@ pub trait AcousticBackend: Send {
             &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
         ),
     );
+
+    /// Convolves the mono reverb send with the listener-centric IR and decodes it to stereo
+    /// (binaural for HRTF, panning for speakers). The IR stays owned by `rve-acoustics`.
+    fn process_reverb(
+        &mut self,
+        ir: &ReverbIr,
+        spatializer: Spatializer,
+        listener: ListenerAxes,
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        let _ = (ir, spatializer, listener, input);
+        output.fill(0.0);
+    }
 }
 
 #[cfg(test)]
@@ -312,6 +356,8 @@ impl AcousticBackend for StatefulAcousticBackend {
 pub(crate) struct TestAcousticBackend {
     sample_rate: u32,
     device_generation: u64,
+    /// Serial of the last reverb IR applied, `0` before the first.
+    pub(crate) reverb_serial: std::sync::Arc<std::sync::atomic::AtomicU64>,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     last_block_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     resets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -335,6 +381,7 @@ impl TestAcousticBackend {
             Self {
                 sample_rate,
                 device_generation,
+                reverb_serial: std::sync::Arc::default(),
                 calls: std::sync::Arc::clone(&calls),
                 last_block_frames: std::sync::Arc::clone(&last_block_frames),
                 resets: std::sync::Arc::clone(&resets),
@@ -425,5 +472,22 @@ impl AcousticBackend for TestAcousticBackend {
             current_input,
             current_output,
         );
+    }
+
+    /// Reverb stand-in: the send at half level in both channels, tagged by IR serial.
+    fn process_reverb(
+        &mut self,
+        ir: &ReverbIr,
+        _spatializer: Spatializer,
+        _listener: ListenerAxes,
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        self.reverb_serial
+            .store(ir.serial, std::sync::atomic::Ordering::Relaxed);
+        for (frame, sample) in input.iter().enumerate() {
+            output[frame * 2] = sample * 0.5;
+            output[frame * 2 + 1] = sample * 0.5;
+        }
     }
 }

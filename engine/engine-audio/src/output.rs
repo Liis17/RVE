@@ -11,8 +11,7 @@
 
 use crate::acoustic::{AcousticBackend, Spatializer};
 use crate::mixer::{Mixer, MixerCommand, PlaybackEvent, RetiredStream, Spatial};
-use crate::steam::backend::SteamBackend;
-use crate::steam::loader::SteamApi;
+use crate::steam::backend::{SteamBackend, SteamContext};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig,
@@ -45,6 +44,14 @@ const RETRY_CAP: Duration = Duration::from_secs(5);
 pub struct Output {
     stream: Option<cpal::Stream>,
     backend_return: Consumer<Box<dyn AcousticBackend>>,
+    acoustic_rate: Option<u32>,
+}
+
+impl Output {
+    /// Device rate when the callback runs Steam Audio DSP; `None` for the built-in mixer.
+    pub(crate) fn acoustic_rate(&self) -> Option<u32> {
+        self.acoustic_rate
+    }
 }
 
 impl Drop for Output {
@@ -81,7 +88,7 @@ pub(crate) fn open_device(
     channels: Channels,
     spatial: Arc<Spatial>,
     signals: Signals,
-    steam_api: Option<Arc<SteamApi>>,
+    steam_context: Option<Arc<SteamContext>>,
     spatializer: Spatializer,
     generation: u64,
     backend_warning_reported: &mut bool,
@@ -99,8 +106,8 @@ pub(crate) fn open_device(
         .map_err(|error| error.to_string());
     let config = choose_config(default, ranges)?;
     let stream_config = config.config();
-    let mixer = match steam_api {
-        Some(api) => match SteamBackend::new(api, stream_config.sample_rate, generation) {
+    let mixer = match steam_context {
+        Some(context) => match SteamBackend::new(context, stream_config.sample_rate, generation) {
             Ok(backend) => Mixer::with_acoustic_backend(
                 stream_config.sample_rate,
                 spatial,
@@ -117,6 +124,9 @@ pub(crate) fn open_device(
         },
         None => Mixer::new(stream_config.sample_rate, spatial),
     };
+    let acoustic_rate = mixer
+        .has_acoustic_backend()
+        .then_some(stream_config.sample_rate);
     let (backend_return, backend_return_consumer) = RingBuffer::new(1);
     let state = CallbackState {
         mixer,
@@ -140,6 +150,7 @@ pub(crate) fn open_device(
     Ok(Output {
         stream: Some(stream),
         backend_return: backend_return_consumer,
+        acoustic_rate,
     })
 }
 

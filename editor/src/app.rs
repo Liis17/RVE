@@ -1847,6 +1847,7 @@ impl EditorApp {
                     mono_output: project.settings.audio.mono_output,
                     steam_audio_library,
                     spatializer,
+                    acoustic_group_margin: project.settings.audio.acoustic_group_margin,
                 },
                 animation,
             )?;

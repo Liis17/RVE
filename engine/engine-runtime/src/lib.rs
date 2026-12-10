@@ -546,6 +546,7 @@ fn run_from_args(
             mono_output: project.audio.mono_output,
             steam_audio_library,
             spatializer,
+            acoustic_group_margin: project.audio.acoustic_group_margin,
         },
         network_engine,
     ) {

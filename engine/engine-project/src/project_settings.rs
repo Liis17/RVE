@@ -254,7 +254,7 @@ impl SaveSettings {
 }
 
 /// Звуковые настройки проекта: `[audio]` задаёт вывод, Steam Audio и режим пространственного звука.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioSettings {
     pub mono_output: bool,
@@ -267,7 +267,14 @@ pub struct AudioSettings {
     /// Spatial output mode; omitted when it uses the default HRTF mode.
     #[serde(skip_serializing_if = "AudioSpatializer::is_default")]
     pub spatializer: AudioSpatializer,
+    /// Distance in meters around an acoustic group's shapes inside which an `auto` group uses
+    /// its detail shapes; `None` uses the engine default (2 m).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acoustic_group_margin: Option<f32>,
 }
+
+/// Upper bound of `[audio] acoustic_group_margin`, in meters.
+pub const MAX_ACOUSTIC_GROUP_MARGIN: f32 = 1_000.0;
 
 impl AudioSettings {
     fn is_default(&self) -> bool {
@@ -333,6 +340,13 @@ impl AudioSettings {
                     "{name} должен быть относительным путём внутри каталога проекта"
                 ));
             }
+        }
+        if let Some(margin) = self.acoustic_group_margin
+            && !(margin.is_finite() && (0.0..=MAX_ACOUSTIC_GROUP_MARGIN).contains(&margin))
+        {
+            return Err(format!(
+                "audio.acoustic_group_margin должен быть числом от 0 до {MAX_ACOUSTIC_GROUP_MARGIN}"
+            ));
         }
         Ok(())
     }
@@ -1194,6 +1208,30 @@ mod tests {
             ProjectSettings::parse(&settings.to_toml().unwrap()).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn acoustic_group_margin_is_optional_and_range_checked() {
+        const SCENE: &str = "[[scenes]]\npath = \"scene.rvescene\"\n";
+        let defaults = ProjectSettings::parse(&project(SCENE)).unwrap();
+        assert_eq!(defaults.audio.acoustic_group_margin, None);
+        let settings = ProjectSettings::parse(&format!(
+            "{}\n[audio]\nacoustic_group_margin = 3.5\n",
+            project(SCENE)
+        ))
+        .unwrap();
+        assert_eq!(settings.audio.acoustic_group_margin, Some(3.5));
+        for value in ["-1.0", "nan", "1000.5"] {
+            let error = ProjectSettings::parse(&format!(
+                "{}\n[audio]\nacoustic_group_margin = {value}\n",
+                project(SCENE)
+            ))
+            .unwrap_err();
+            assert!(
+                error.contains("audio.acoustic_group_margin"),
+                "{value}: {error}"
+            );
+        }
     }
 
     #[test]

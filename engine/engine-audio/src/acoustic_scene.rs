@@ -1,0 +1,427 @@
+//! Acoustic geometry model: shape triangulation, acoustic groups and the static-mesh plan that
+//! the `rve-acoustics` thread applies between simulation runs.
+
+use engine_scene::{
+    AcousticMaterialAsset, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
+    ObjectHandle,
+};
+use std::collections::{HashMap, HashSet};
+
+/// Default `[audio] acoustic_group_margin`: distance around a group's shapes, in meters, inside
+/// which an `auto` group switches to its detail shapes.
+pub const DEFAULT_ACOUSTIC_GROUP_MARGIN: f32 = 2.0;
+/// Extra distance the listener must move out of an `auto` group before it returns to proxy.
+pub const ACOUSTIC_GROUP_HYSTERESIS: f32 = 0.5;
+/// Sphere tessellation: latitude rings and longitude segments.
+const SPHERE_RINGS: usize = 8;
+const SPHERE_SEGMENTS: usize = 12;
+
+/// Which shapes of an acoustic group take part in the simulation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AcousticGroupMode {
+    /// Detail while the listener is inside the group's bounds, otherwise proxy.
+    #[default]
+    Auto,
+    Detail,
+    Proxy,
+    /// No shapes of the group are simulated.
+    Off,
+}
+
+/// One acoustic shape with its world transform, as sent to the audio thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcousticShapeInstance {
+    pub object: ObjectHandle,
+    /// Root of the top-level prefab instance that scopes the shape's group name; `None` is
+    /// the scene scope.
+    pub instance: Option<ObjectHandle>,
+    pub shape: AcousticShapeComponent,
+    /// Column-major object-to-world matrix.
+    pub transform: [f32; 16],
+}
+
+/// Acoustic group identity: the group name inside a prefab instance or the scene.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct AcousticGroupKey {
+    pub instance: Option<ObjectHandle>,
+    pub name: String,
+}
+
+/// One static mesh of the acoustic scene.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum MeshKey {
+    /// All shapes of one role inside one group.
+    Group(AcousticGroupKey, Role),
+    /// A shape without a group: always active, rebuilt on its own.
+    Object(ObjectHandle),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Role {
+    Detail,
+    Proxy,
+}
+
+/// Triangulated mesh with one material per triangle.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct MeshData {
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: Vec<[i32; 3]>,
+    pub material_indices: Vec<i32>,
+    pub materials: Vec<AcousticMaterialAsset>,
+}
+
+/// Mesh changes for one step between simulation runs.
+#[derive(Debug, Default)]
+pub(crate) struct MeshPlan {
+    pub remove: Vec<MeshKey>,
+    pub create: Vec<(MeshKey, MeshData)>,
+}
+
+impl MeshPlan {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.remove.is_empty() && self.create.is_empty()
+    }
+}
+
+struct GroupState {
+    mode: AcousticGroupMode,
+    /// Current `auto` choice, kept between updates for hysteresis.
+    auto_detail: bool,
+}
+
+/// Shapes, group modes and the set of meshes currently built in the simulator.
+pub(crate) struct AcousticModel {
+    margin: f32,
+    shapes: HashMap<ObjectHandle, (AcousticShapeInstance, AcousticMaterialAsset)>,
+    groups: HashMap<AcousticGroupKey, GroupState>,
+    /// Built meshes and the shapes they were built from.
+    built: HashMap<MeshKey, Vec<ObjectHandle>>,
+    /// Meshes whose shapes changed since they were built.
+    dirty: HashSet<MeshKey>,
+    listener: [f32; 3],
+}
+
+impl AcousticModel {
+    pub fn new(margin: f32) -> Self {
+        Self {
+            margin: if margin.is_finite() && margin >= 0.0 {
+                margin
+            } else {
+                DEFAULT_ACOUSTIC_GROUP_MARGIN
+            },
+            shapes: HashMap::new(),
+            groups: HashMap::new(),
+            built: HashMap::new(),
+            dirty: HashSet::new(),
+            listener: [0.0; 3],
+        }
+    }
+
+    /// Replaces the shape set; changed, moved, added and removed shapes mark their meshes.
+    pub fn set_shapes(
+        &mut self,
+        shapes: Vec<AcousticShapeInstance>,
+        mut material: impl FnMut(&str) -> AcousticMaterialAsset,
+    ) {
+        let mut next = HashMap::with_capacity(shapes.len());
+        for shape in shapes {
+            let asset = shape
+                .shape
+                .material
+                .as_ref()
+                .map_or_else(AcousticMaterialAsset::default, |path| {
+                    material(path.as_str())
+                });
+            next.insert(shape.object, (shape, asset));
+        }
+        for (object, entry) in &self.shapes {
+            if next.get(object) != Some(entry) {
+                self.dirty.insert(mesh_key(&entry.0));
+            }
+        }
+        for (object, entry) in &next {
+            if self.shapes.get(object) != Some(entry) {
+                self.dirty.insert(mesh_key(&entry.0));
+            }
+        }
+        self.shapes = next;
+        let live = self
+            .shapes
+            .values()
+            .filter_map(|(shape, _)| group_key(shape))
+            .collect::<HashSet<_>>();
+        self.groups
+            .retain(|key, state| live.contains(key) || state.mode != AcousticGroupMode::Auto);
+    }
+
+    /// Sets a group's mode; unknown groups keep the mode until their shapes appear.
+    pub fn set_group_mode(&mut self, key: AcousticGroupKey, mode: AcousticGroupMode) {
+        self.groups
+            .entry(key)
+            .or_insert(GroupState {
+                mode,
+                auto_detail: false,
+            })
+            .mode = mode;
+    }
+
+    /// Forgets built meshes so the next plan creates every active mesh for a new simulator.
+    pub fn rebuild_all(&mut self) {
+        self.built.clear();
+        self.dirty.clear();
+    }
+
+    pub fn set_listener(&mut self, position: [f32; 3]) {
+        if position.iter().all(|value| value.is_finite()) {
+            self.listener = position;
+        }
+    }
+
+    /// Computes which meshes must be removed and (re)created to match the current state.
+    pub fn plan(&mut self) -> MeshPlan {
+        let mut members: HashMap<MeshKey, Vec<ObjectHandle>> = HashMap::new();
+        let mut bounds: HashMap<AcousticGroupKey, ([f32; 3], [f32; 3])> = HashMap::new();
+        for (shape, _) in self.shapes.values() {
+            if let Some(key) = group_key(shape) {
+                let (min, max) = shape_bounds(shape);
+                let entry = bounds.entry(key).or_insert((min, max));
+                for axis in 0..3 {
+                    entry.0[axis] = entry.0[axis].min(min[axis]);
+                    entry.1[axis] = entry.1[axis].max(max[axis]);
+                }
+            }
+        }
+        for (key, (min, max)) in &bounds {
+            let state = self.groups.entry(key.clone()).or_insert(GroupState {
+                mode: AcousticGroupMode::Auto,
+                auto_detail: false,
+            });
+            let margin = if state.auto_detail {
+                self.margin + ACOUSTIC_GROUP_HYSTERESIS
+            } else {
+                self.margin
+            };
+            state.auto_detail = (0..3).all(|axis| {
+                self.listener[axis] >= min[axis] - margin
+                    && self.listener[axis] <= max[axis] + margin
+            });
+        }
+        for (object, (shape, _)) in &self.shapes {
+            let key = mesh_key(shape);
+            let active = match &key {
+                MeshKey::Object(_) => true,
+                MeshKey::Group(group, role) => {
+                    let state = &self.groups[group];
+                    let wanted = match state.mode {
+                        AcousticGroupMode::Off => None,
+                        AcousticGroupMode::Detail => Some(Role::Detail),
+                        AcousticGroupMode::Proxy => Some(Role::Proxy),
+                        AcousticGroupMode::Auto if state.auto_detail => Some(Role::Detail),
+                        AcousticGroupMode::Auto => Some(Role::Proxy),
+                    };
+                    wanted == Some(*role)
+                }
+            };
+            if active {
+                members.entry(key).or_default().push(*object);
+            }
+        }
+
+        let mut plan = MeshPlan::default();
+        let built = std::mem::take(&mut self.built);
+        for (key, objects) in built {
+            match members.get(&key) {
+                Some(_) if !self.dirty.contains(&key) => {
+                    self.built.insert(key, objects);
+                }
+                _ => plan.remove.push(key),
+            }
+        }
+        for (key, mut objects) in members {
+            if self.built.contains_key(&key) {
+                continue;
+            }
+            objects.sort_by_key(|object| object.to_abi());
+            let mut mesh = MeshData::default();
+            for object in &objects {
+                let (shape, material) = &self.shapes[object];
+                append_shape(&mut mesh, shape, *material);
+            }
+            self.built.insert(key.clone(), objects);
+            plan.create.push((key, mesh));
+        }
+        self.dirty.clear();
+        plan
+    }
+}
+
+fn group_key(shape: &AcousticShapeInstance) -> Option<AcousticGroupKey> {
+    (!shape.shape.group.is_empty()).then(|| AcousticGroupKey {
+        instance: shape.instance,
+        name: shape.shape.group.clone(),
+    })
+}
+
+fn mesh_key(shape: &AcousticShapeInstance) -> MeshKey {
+    match group_key(shape) {
+        Some(group) => {
+            let role = match shape.shape.role.unwrap_or_default() {
+                AcousticShapeRole::Detail => Role::Detail,
+                AcousticShapeRole::Proxy => Role::Proxy,
+            };
+            MeshKey::Group(group, role)
+        }
+        None => MeshKey::Object(shape.object),
+    }
+}
+
+fn shape_bounds(shape: &AcousticShapeInstance) -> ([f32; 3], [f32; 3]) {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for vertex in triangulate(&shape.shape, &shape.transform).0 {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(vertex[axis]);
+            max[axis] = max[axis].max(vertex[axis]);
+        }
+    }
+    (min, max)
+}
+
+fn append_shape(
+    mesh: &mut MeshData,
+    shape: &AcousticShapeInstance,
+    material: AcousticMaterialAsset,
+) {
+    let (vertices, triangles) = triangulate(&shape.shape, &shape.transform);
+    let base = mesh.vertices.len() as i32;
+    let material_index = match mesh.materials.iter().position(|known| *known == material) {
+        Some(index) => index,
+        None => {
+            mesh.materials.push(material);
+            mesh.materials.len() - 1
+        }
+    } as i32;
+    mesh.vertices.extend(vertices);
+    for triangle in triangles {
+        mesh.triangles.push(triangle.map(|index| index + base));
+        mesh.material_indices.push(material_index);
+    }
+}
+
+/// Triangulates a shape in world space. Box: 12 triangles; sphere and capsule (Y axis, like the
+/// collider): fixed latitude/longitude tessellation. Triangles wind outward.
+pub(crate) fn triangulate(
+    shape: &AcousticShapeComponent,
+    transform: &[f32; 16],
+) -> (Vec<[f32; 3]>, Vec<[i32; 3]>) {
+    let (local, triangles) = match shape.shape {
+        AcousticShapeKind::Box => box_mesh(shape.half_extents),
+        AcousticShapeKind::Sphere => round_mesh(shape.radius, 0.0),
+        AcousticShapeKind::Capsule => round_mesh(shape.radius, shape.height * 0.5),
+    };
+    let vertices = local
+        .into_iter()
+        .map(|point| {
+            let point = [
+                point[0] + shape.offset[0],
+                point[1] + shape.offset[1],
+                point[2] + shape.offset[2],
+            ];
+            std::array::from_fn(|row| {
+                transform[row] * point[0]
+                    + transform[4 + row] * point[1]
+                    + transform[8 + row] * point[2]
+                    + transform[12 + row]
+            })
+        })
+        .collect();
+    (vertices, triangles)
+}
+
+fn box_mesh(half: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[i32; 3]>) {
+    let vertices = (0..8)
+        .map(|corner| {
+            std::array::from_fn(|axis| {
+                if corner & (1 << axis) != 0 {
+                    half[axis]
+                } else {
+                    -half[axis]
+                }
+            })
+        })
+        .collect();
+    // Corner index bits: x = 1, y = 2, z = 4.
+    let triangles = vec![
+        [0, 4, 6],
+        [0, 6, 2],
+        [1, 3, 7],
+        [1, 7, 5],
+        [0, 1, 5],
+        [0, 5, 4],
+        [2, 6, 7],
+        [2, 7, 3],
+        [0, 2, 3],
+        [0, 3, 1],
+        [4, 5, 7],
+        [4, 7, 6],
+    ];
+    (vertices, triangles)
+}
+
+/// Sphere (`half_height = 0`) or capsule: hemispheres split apart by `half_height` along Y.
+fn round_mesh(radius: f32, half_height: f32) -> (Vec<[f32; 3]>, Vec<[i32; 3]>) {
+    let mut vertices = vec![[0.0, radius + half_height, 0.0]];
+    for ring in 1..SPHERE_RINGS {
+        let polar = std::f32::consts::PI * ring as f32 / SPHERE_RINGS as f32;
+        let (sin, cos) = polar.sin_cos();
+        let shift = if ring * 2 <= SPHERE_RINGS {
+            half_height
+        } else {
+            -half_height
+        };
+        for segment in 0..SPHERE_SEGMENTS {
+            let azimuth = std::f32::consts::TAU * segment as f32 / SPHERE_SEGMENTS as f32;
+            vertices.push([
+                radius * sin * azimuth.cos(),
+                radius * cos + shift,
+                radius * sin * azimuth.sin(),
+            ]);
+        }
+        // The equator ring is duplicated for a capsule to form its cylinder.
+        if ring * 2 == SPHERE_RINGS && half_height > 0.0 {
+            for segment in 0..SPHERE_SEGMENTS {
+                let azimuth = std::f32::consts::TAU * segment as f32 / SPHERE_SEGMENTS as f32;
+                vertices.push([radius * azimuth.cos(), -half_height, radius * azimuth.sin()]);
+            }
+        }
+    }
+    let bottom = vertices.len() as i32;
+    vertices.push([0.0, -radius - half_height, 0.0]);
+    let rings = (vertices.len() - 2) / SPHERE_SEGMENTS;
+    let ring_start = |ring: usize| 1 + (ring * SPHERE_SEGMENTS) as i32;
+    let next = |segment: usize| ((segment + 1) % SPHERE_SEGMENTS) as i32;
+    let mut triangles = Vec::new();
+    for segment in 0..SPHERE_SEGMENTS {
+        triangles.push([
+            0,
+            ring_start(0) + next(segment),
+            ring_start(0) + segment as i32,
+        ]);
+        let last = ring_start(rings - 1);
+        triangles.push([bottom, last + segment as i32, last + next(segment)]);
+    }
+    for ring in 0..rings - 1 {
+        let (upper, lower) = (ring_start(ring), ring_start(ring + 1));
+        for segment in 0..SPHERE_SEGMENTS {
+            let (a, b) = (segment as i32, next(segment));
+            triangles.push([upper + a, upper + b, lower + b]);
+            triangles.push([upper + a, lower + b, lower + a]);
+        }
+    }
+    (vertices, triangles)
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -1,12 +1,52 @@
 use super::ffi::*;
 use super::loader::SteamApi;
 use crate::acoustic::{
-    ACOUSTIC_BLOCK_FRAMES, ACOUSTIC_DSP_SLOTS, AcousticBackend, DirectParams, Spatializer,
+    ACOUSTIC_BLOCK_FRAMES, ACOUSTIC_DSP_SLOTS, AcousticBackend, DirectParams, ListenerAxes,
+    REVERB_AMBISONICS_ORDER, REVERB_CHANNELS, ReverbIr, Spatializer, reverb_ir_size,
 };
 use std::ptr;
 use std::sync::Arc;
 
+/// Steam Audio context shared by the callback DSP and the `rve-acoustics` simulator, so the
+/// simulator's IRs are applied by effects of the same context. Released by the last owner,
+/// which is never the audio callback: backends are returned to Core before they are dropped.
+pub(crate) struct SteamContext {
+    pub(crate) api: Arc<SteamApi>,
+    pub(crate) handle: IPLContext,
+}
+
+// The context is internally synchronized by Steam Audio and only released on drop.
+unsafe impl Send for SteamContext {}
+unsafe impl Sync for SteamContext {}
+
+impl SteamContext {
+    pub(crate) fn new(api: Arc<SteamApi>) -> Result<Arc<Self>, String> {
+        let mut settings = IPLContextSettings {
+            version: STEAMAUDIO_VERSION,
+            log_callback: None,
+            allocate_callback: None,
+            free_callback: None,
+            simd_level: IPLSIMDLevel::IPL_SIMDLEVEL_SSE2,
+            flags: 0,
+        };
+        let mut handle = ptr::null_mut();
+        let status = unsafe { (api.context_create)(&mut settings, &mut handle) };
+        check_status("iplContextCreate", status)?;
+        Ok(Arc::new(Self { api, handle }))
+    }
+}
+
+impl Drop for SteamContext {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { (self.api.context_release)(&mut self.handle) };
+        }
+    }
+}
+
 pub(crate) struct SteamBackend {
+    /// Keeps the context alive until this backend's objects are released in `drop`.
+    _shared: Arc<SteamContext>,
     api: Arc<SteamApi>,
     context: IPLContext,
     hrtf: IPLHRTF,
@@ -18,6 +58,11 @@ pub(crate) struct SteamBackend {
     input: IPLAudioBuffer,
     direct_output: IPLAudioBuffer,
     stereo_output: IPLAudioBuffer,
+    reflection_effect: IPLReflectionEffect,
+    ambisonics_decode: IPLAmbisonicsDecodeEffect,
+    reverb_input: IPLAudioBuffer,
+    ambisonics: IPLAudioBuffer,
+    reverb_ir_size: i32,
     sample_rate: u32,
     generation: u64,
 }
@@ -28,13 +73,14 @@ unsafe impl Send for SteamBackend {}
 
 impl SteamBackend {
     pub(crate) fn new(
-        api: Arc<SteamApi>,
+        shared: Arc<SteamContext>,
         sample_rate: u32,
         generation: u64,
     ) -> Result<Self, String> {
         let mut backend = Self {
-            api,
-            context: ptr::null_mut(),
+            api: Arc::clone(&shared.api),
+            context: shared.handle,
+            _shared: shared,
             hrtf: ptr::null_mut(),
             direct_effects: [[ptr::null_mut(); ACOUSTIC_DSP_SLOTS]; 2],
             binaural_effects: [ptr::null_mut(); ACOUSTIC_DSP_SLOTS],
@@ -42,6 +88,11 @@ impl SteamBackend {
             input: empty_buffer(),
             direct_output: empty_buffer(),
             stereo_output: empty_buffer(),
+            reflection_effect: ptr::null_mut(),
+            ambisonics_decode: ptr::null_mut(),
+            reverb_input: empty_buffer(),
+            ambisonics: empty_buffer(),
+            reverb_ir_size: reverb_ir_size(sample_rate),
             sample_rate,
             generation,
         };
@@ -50,17 +101,6 @@ impl SteamBackend {
     }
 
     fn create_objects(&mut self) -> Result<(), String> {
-        let mut context_settings = IPLContextSettings {
-            version: STEAMAUDIO_VERSION,
-            log_callback: None,
-            allocate_callback: None,
-            free_callback: None,
-            simd_level: IPLSIMDLevel::IPL_SIMDLEVEL_SSE2,
-            flags: 0,
-        };
-        let status = unsafe { (self.api.context_create)(&mut context_settings, &mut self.context) };
-        check_status("iplContextCreate", status)?;
-
         let mut audio_settings = IPLAudioSettings {
             sampling_rate: self.sample_rate as i32,
             frame_size: ACOUSTIC_BLOCK_FRAMES as i32,
@@ -86,6 +126,13 @@ impl SteamBackend {
         allocate_buffer(&self.api, self.context, 1, &mut self.input)?;
         allocate_buffer(&self.api, self.context, 1, &mut self.direct_output)?;
         allocate_buffer(&self.api, self.context, 2, &mut self.stereo_output)?;
+        allocate_buffer(&self.api, self.context, 1, &mut self.reverb_input)?;
+        allocate_buffer(
+            &self.api,
+            self.context,
+            REVERB_CHANNELS,
+            &mut self.ambisonics,
+        )?;
 
         let direct_settings = IPLDirectEffectSettings { num_channels: 1 };
         let binaural_settings = IPLBinauralEffectSettings { hrtf: self.hrtf };
@@ -144,7 +191,52 @@ impl SteamBackend {
             };
             check_status("iplPanningEffectCreate", status)?;
         }
+
+        let mut reflection_settings = IPLReflectionEffectSettings {
+            reflection_type: IPL_REFLECTIONEFFECTTYPE_CONVOLUTION,
+            ir_size: self.reverb_ir_size,
+            num_channels: REVERB_CHANNELS,
+        };
+        let status = unsafe {
+            (self.api.reflection_effect_create)(
+                self.context,
+                &mut audio_settings,
+                &mut reflection_settings,
+                &mut self.reflection_effect,
+            )
+        };
+        check_status("iplReflectionEffectCreate", status)?;
+        let mut decode_settings = IPLAmbisonicsDecodeEffectSettings {
+            speaker_layout: IPLSpeakerLayout {
+                layout_type: IPLSpeakerLayoutType::IPL_SPEAKERLAYOUTTYPE_STEREO,
+                num_speakers: 2,
+                speakers: speakers.as_mut_ptr(),
+            },
+            hrtf: self.hrtf,
+            max_order: REVERB_AMBISONICS_ORDER,
+        };
+        let status = unsafe {
+            (self.api.ambisonics_decode_effect_create)(
+                self.context,
+                &mut audio_settings,
+                &mut decode_settings,
+                &mut self.ambisonics_decode,
+            )
+        };
+        check_status("iplAmbisonicsDecodeEffectCreate", status)?;
         Ok(())
+    }
+
+    fn interleave_stereo_output(&self, output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2]) {
+        unsafe {
+            let left = std::slice::from_raw_parts(*self.stereo_output.data, ACOUSTIC_BLOCK_FRAMES);
+            let right =
+                std::slice::from_raw_parts(*self.stereo_output.data.add(1), ACOUSTIC_BLOCK_FRAMES);
+            for frame in 0..ACOUSTIC_BLOCK_FRAMES {
+                output[frame * 2] = left[frame];
+                output[frame * 2 + 1] = right[frame];
+            }
+        }
     }
 
     fn apply_direct(
@@ -205,15 +297,7 @@ impl SteamBackend {
                 }
             }
         }
-        unsafe {
-            let left = std::slice::from_raw_parts(*self.stereo_output.data, ACOUSTIC_BLOCK_FRAMES);
-            let right =
-                std::slice::from_raw_parts(*self.stereo_output.data.add(1), ACOUSTIC_BLOCK_FRAMES);
-            for frame in 0..ACOUSTIC_BLOCK_FRAMES {
-                output[frame * 2] = left[frame];
-                output[frame * 2 + 1] = right[frame];
-            }
-        }
+        self.interleave_stereo_output(output);
     }
 }
 
@@ -313,6 +397,90 @@ impl AcousticBackend for SteamBackend {
         self.apply_direct(slot, current, direct, current_input);
         self.apply_spatializer(slot, current, direction, current_output);
     }
+
+    fn process_reverb(
+        &mut self,
+        ir: &ReverbIr,
+        spatializer: Spatializer,
+        listener: ListenerAxes,
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        self.apply_reverb(ir, spatializer, listener, input, output);
+    }
+}
+
+impl SteamBackend {
+    /// Applies the convolution reverb and the first-order ambisonics decode. The IR pointer is
+    /// the source's triple buffer published by `rve-acoustics`; Steam Audio swaps its read side
+    /// inside apply without allocating.
+    fn apply_reverb(
+        &mut self,
+        ir: &ReverbIr,
+        spatializer: Spatializer,
+        listener: ListenerAxes,
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        if ir.ir == 0 || ir.num_channels != REVERB_CHANNELS || ir.ir_size != self.reverb_ir_size {
+            output.fill(0.0);
+            return;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(
+                input.as_ptr(),
+                *self.reverb_input.data,
+                ACOUSTIC_BLOCK_FRAMES,
+            );
+        }
+        let mut reflection = IPLReflectionEffectParams {
+            reflection_type: IPL_REFLECTIONEFFECTTYPE_CONVOLUTION,
+            ir: ir.ir as IPLReflectionEffectIR,
+            reverb_times: [0.0; IPL_NUM_BANDS],
+            eq: [1.0; IPL_NUM_BANDS],
+            delay: 0,
+            num_channels: REVERB_CHANNELS,
+            ir_size: self.reverb_ir_size,
+            tan_device: ptr::null_mut(),
+            tan_slot: 0,
+        };
+        let vector = |value: [f32; 3]| IPLVector3 {
+            x: value[0],
+            y: value[1],
+            z: value[2],
+        };
+        let mut decode = IPLAmbisonicsDecodeEffectParams {
+            order: REVERB_AMBISONICS_ORDER,
+            hrtf: self.hrtf,
+            orientation: IPLCoordinateSpace3 {
+                right: vector(listener.0),
+                up: vector(listener.1),
+                ahead: vector(listener.2),
+                origin: vector([0.0; 3]),
+            },
+            binaural: if spatializer == Spatializer::Hrtf {
+                IPL_TRUE
+            } else {
+                IPL_FALSE
+            },
+        };
+        unsafe {
+            (self.api.reflection_effect_apply)(
+                self.reflection_effect,
+                &mut reflection,
+                &mut self.reverb_input,
+                &mut self.ambisonics,
+                ptr::null_mut(),
+            );
+            (self.api.ambisonics_decode_effect_apply)(
+                self.ambisonics_decode,
+                &mut decode,
+                &mut self.ambisonics,
+                &mut self.stereo_output,
+            );
+        }
+        self.interleave_stereo_output(output);
+    }
 }
 
 fn reset_slot_effects(
@@ -361,6 +529,17 @@ fn reset_spatializer_effect(
 impl Drop for SteamBackend {
     fn drop(&mut self) {
         unsafe {
+            if !self.ambisonics_decode.is_null() {
+                (self.api.ambisonics_decode_effect_release)(&mut self.ambisonics_decode);
+            }
+            if !self.reflection_effect.is_null() {
+                (self.api.reflection_effect_release)(&mut self.reflection_effect);
+            }
+            for buffer in [&mut self.ambisonics, &mut self.reverb_input] {
+                if !buffer.data.is_null() {
+                    (self.api.audio_buffer_free)(self.context, buffer);
+                }
+            }
             for effect in self.panning_effects.iter_mut().rev() {
                 if !effect.is_null() {
                     (self.api.panning_effect_release)(effect);
@@ -388,10 +567,8 @@ impl Drop for SteamBackend {
             if !self.hrtf.is_null() {
                 (self.api.hrtf_release)(&mut self.hrtf);
             }
-            if !self.context.is_null() {
-                (self.api.context_release)(&mut self.context);
-            }
         }
+        // `_shared` releases the context after every object above.
     }
 }
 
@@ -524,7 +701,8 @@ mod tests {
         let path = std::env::var_os("RVE_STEAM_AUDIO_LIB")
             .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
         let api = Arc::new(SteamApi::load(std::path::Path::new(&path)).unwrap());
-        let mut backend = SteamBackend::new(api, 48_000, 1).unwrap();
+        let context = SteamContext::new(api).unwrap();
+        let mut backend = SteamBackend::new(context, 48_000, 1).unwrap();
         let input = std::array::from_fn(|frame| {
             let value = (frame as u32)
                 .wrapping_mul(1_664_525)
@@ -582,7 +760,8 @@ mod tests {
         let path = std::env::var_os("RVE_STEAM_AUDIO_LIB")
             .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
         let api = Arc::new(SteamApi::load(std::path::Path::new(&path)).unwrap());
-        let mut backend = SteamBackend::new(api, 48_000, 1).unwrap();
+        let context = SteamContext::new(api).unwrap();
+        let mut backend = SteamBackend::new(context, 48_000, 1).unwrap();
         let input = std::array::from_fn(|frame| (TAU * 440.0 * frame as f32 / 48_000.0).sin());
         let mut output = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
         backend.process_voice(
