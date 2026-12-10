@@ -141,7 +141,7 @@ impl TerrainChunk {
     }
 }
 
-fn validate_storage(chunk: &TerrainChunk) -> Result<(), TerrainError> {
+pub(crate) fn validate_storage(chunk: &TerrainChunk) -> Result<(), TerrainError> {
     if chunk.heights.len() != VERTEX_COUNT
         || chunk.weights.len() != VERTEX_COUNT
         || chunk.foliage.len() != CELL_COUNT

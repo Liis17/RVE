@@ -17,7 +17,7 @@ pub use manifest::{
     DEFAULT_CELL_SIZE, DEFAULT_HEIGHT_STEP, MAX_TERRAIN_LAYERS, TerrainDesc, TerrainFoliageType,
     TerrainLayer,
 };
-pub use terrain::quantize_height;
+pub use terrain::{LayerWeight, Terrain, quantize_height};
 
 /// Version of this crate, set in `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

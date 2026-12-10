@@ -15,6 +15,7 @@ pub enum TerrainError {
     },
     ChunkExists(ChunkCoord),
     ChunkMissing(ChunkCoord),
+    ChunkNotDeclared(ChunkCoord),
     CoordMismatch {
         expected: ChunkCoord,
         actual: ChunkCoord,
@@ -47,6 +48,9 @@ impl fmt::Display for TerrainError {
             }
             Self::ChunkExists(coord) => write!(f, "terrain chunk {coord:?} already exists"),
             Self::ChunkMissing(coord) => write!(f, "terrain chunk {coord:?} is missing"),
+            Self::ChunkNotDeclared(coord) => {
+                write!(f, "terrain chunk {coord:?} is not declared in the manifest")
+            }
             Self::CoordMismatch { expected, actual } => write!(
                 f,
                 "terrain chunk coordinate mismatch: expected {expected:?}, found {actual:?}"

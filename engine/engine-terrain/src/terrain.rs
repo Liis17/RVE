@@ -1,4 +1,684 @@
-use crate::TerrainError;
+use crate::chunk::encode_quantized_heights;
+use crate::format::validate_storage;
+use crate::{
+    CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, FoliageCell, GridRect, TerrainChunk, TerrainDesc,
+    TerrainError,
+};
+use glam::DVec3;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LayerWeight {
+    pub layer_id: u8,
+    pub weight: u8,
+}
+
+/// A complete CPU-side terrain whose chunk seams and manifest references are validated.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Terrain {
+    desc: TerrainDesc,
+    chunks: BTreeMap<ChunkCoord, TerrainChunk>,
+}
+
+impl Terrain {
+    /// Creates empty data chunks for every coordinate declared by the descriptor.
+    pub fn new(desc: TerrainDesc) -> Result<Self, TerrainError> {
+        desc.validate()?;
+        let default_layer = desc
+            .layers
+            .iter()
+            .map(|layer| layer.id)
+            .min()
+            .ok_or_else(|| {
+                TerrainError::InvalidManifest("at least one layer is required".into())
+            })?;
+        let chunks = desc
+            .chunks
+            .iter()
+            .map(|coord| TerrainChunk::new(*coord, default_layer))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::from_parts(desc, chunks)
+    }
+
+    /// Builds a terrain only when chunks exactly match the descriptor and all shared vertices agree.
+    pub fn from_parts(desc: TerrainDesc, chunks: Vec<TerrainChunk>) -> Result<Self, TerrainError> {
+        desc.validate()?;
+        let declared = desc.chunks.iter().copied().collect::<BTreeSet<_>>();
+        let mut by_coord = BTreeMap::new();
+        for chunk in chunks {
+            let coord = chunk.coord();
+            if !declared.contains(&coord) {
+                return Err(TerrainError::ChunkNotDeclared(coord));
+            }
+            validate_chunk(&desc, &chunk)?;
+            if by_coord.insert(coord, chunk).is_some() {
+                return Err(TerrainError::ChunkExists(coord));
+            }
+        }
+        for coord in &declared {
+            if !by_coord.contains_key(coord) {
+                return Err(TerrainError::ChunkMissing(*coord));
+            }
+        }
+        validate_seams(&desc, &by_coord)?;
+        Ok(Self {
+            desc,
+            chunks: by_coord,
+        })
+    }
+
+    pub fn desc(&self) -> &TerrainDesc {
+        &self.desc
+    }
+
+    pub fn chunk(&self, coord: ChunkCoord) -> Option<&TerrainChunk> {
+        self.chunks.get(&coord)
+    }
+
+    pub fn chunks(&self) -> impl ExactSizeIterator<Item = (&ChunkCoord, &TerrainChunk)> {
+        self.chunks.iter()
+    }
+
+    pub fn height_q_at(&self, global_x: i64, global_z: i64) -> Option<i64> {
+        self.vertex_chunk_candidates(global_x, global_z)
+            .into_iter()
+            .flatten()
+            .find_map(|(coord, local_x, local_z)| {
+                self.chunks
+                    .get(&coord)
+                    .and_then(|chunk| chunk.height_q(local_x, local_z))
+            })
+    }
+
+    pub fn layer_weight_at(&self, global_x: i64, global_z: i64, layer_id: u8) -> Option<u8> {
+        self.vertex_chunk_candidates(global_x, global_z)
+            .into_iter()
+            .flatten()
+            .find_map(|(coord, local_x, local_z)| {
+                self.chunks
+                    .get(&coord)
+                    .and_then(|chunk| chunk.layer_weight(local_x, local_z, layer_id))
+            })
+    }
+
+    pub fn layer_weights_at(&self, global_x: i64, global_z: i64) -> Option<Vec<LayerWeight>> {
+        self.vertex_chunk_candidates(global_x, global_z)
+            .into_iter()
+            .flatten()
+            .find_map(|(coord, local_x, local_z)| {
+                let chunk = self.chunks.get(&coord)?;
+                Some(layer_weights(chunk, local_x, local_z))
+            })
+    }
+
+    pub fn foliage_at(&self, global_x: i64, global_z: i64) -> Option<FoliageCell> {
+        let (chunk_x, local_x) = crate::global_cell_location(global_x)?;
+        let (chunk_z, local_z) = crate::global_cell_location(global_z)?;
+        self.chunks
+            .get(&ChunkCoord::new(chunk_x, chunk_z))?
+            .foliage_at(usize::from(local_x), usize::from(local_z))
+    }
+
+    pub fn read_heights_q(&self, rect: GridRect) -> Result<Vec<Option<i64>>, TerrainError> {
+        let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        let mut values = Vec::with_capacity(len);
+        for row in 0..height {
+            let global_z = rect.min_z + row as i64;
+            for column in 0..width {
+                let global_x = rect.min_x + column as i64;
+                values.push(self.height_q_at(global_x, global_z));
+            }
+        }
+        Ok(values)
+    }
+
+    pub fn read_layer_weights(
+        &self,
+        rect: GridRect,
+    ) -> Result<Vec<Option<Vec<LayerWeight>>>, TerrainError> {
+        let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        let mut values = Vec::with_capacity(len);
+        for row in 0..height {
+            let global_z = rect.min_z + row as i64;
+            for column in 0..width {
+                let global_x = rect.min_x + column as i64;
+                values.push(self.layer_weights_at(global_x, global_z));
+            }
+        }
+        Ok(values)
+    }
+
+    pub fn read_foliage(&self, rect: GridRect) -> Result<Vec<Option<FoliageCell>>, TerrainError> {
+        let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        let mut values = Vec::with_capacity(len);
+        for row in 0..height {
+            let global_z = rect.min_z + row as i64;
+            for column in 0..width {
+                let global_x = rect.min_x + column as i64;
+                values.push(self.foliage_at(global_x, global_z));
+            }
+        }
+        Ok(values)
+    }
+
+    /// Writes quantized heights to every loaded copy of each global vertex.
+    pub fn write_heights_q(&mut self, rect: GridRect, values: &[i64]) -> Result<(), TerrainError> {
+        let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        if values.len() != len {
+            return Err(TerrainError::RegionBufferLength);
+        }
+        if values.iter().any(|value| i32::try_from(*value).is_err()) {
+            return Err(TerrainError::HeightOutOfRange);
+        }
+
+        let mut updates = BTreeMap::<ChunkCoord, Vec<(usize, i64)>>::new();
+        for row in 0..height {
+            let global_z = rect.min_z + row as i64;
+            for column in 0..width {
+                let global_x = rect.min_x + column as i64;
+                let value = values[row * width + column];
+                for (coord, local_x, local_z) in self.vertex_targets(global_x, global_z) {
+                    let index = local_z * CHUNK_VERTICES + local_x;
+                    updates.entry(coord).or_default().push((index, value));
+                }
+            }
+        }
+
+        let mut prepared = BTreeMap::new();
+        for (coord, changes) in updates {
+            let chunk = self.chunks.get(&coord).expect("targets are loaded chunks");
+            let mut heights = chunk.quantized_heights();
+            for (index, value) in changes {
+                heights[index] = value;
+            }
+            prepared.insert(coord, encode_quantized_heights(&heights)?);
+        }
+        for (coord, (base, heights)) in prepared {
+            let chunk = self.chunks.get_mut(&coord).expect("prepared chunk exists");
+            chunk.base = base;
+            chunk.heights = heights;
+        }
+        Ok(())
+    }
+
+    pub fn write_heights_meters(
+        &mut self,
+        rect: GridRect,
+        meters: &[f64],
+    ) -> Result<(), TerrainError> {
+        let values = meters
+            .iter()
+            .map(|value| quantize_height(*value, self.desc.height_step))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.write_heights_q(rect, &values)
+    }
+
+    pub fn set_height_q(
+        &mut self,
+        global_x: i64,
+        global_z: i64,
+        value: i64,
+    ) -> Result<(), TerrainError> {
+        let rect = point_rect(global_x, global_z)?;
+        self.write_heights_q(rect, &[value])
+    }
+
+    /// Writes one global layer weight per vertex and frees unused palette slots before allocating.
+    pub fn write_layer_weights(
+        &mut self,
+        rect: GridRect,
+        layer_id: u8,
+        values: &[u8],
+    ) -> Result<(), TerrainError> {
+        if self.desc.layer(layer_id).is_none() {
+            return Err(TerrainError::UnknownLayerId(layer_id));
+        }
+        let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        if values.len() != len {
+            return Err(TerrainError::RegionBufferLength);
+        }
+
+        let mut updates = BTreeMap::<ChunkCoord, BTreeMap<usize, BTreeMap<u8, u8>>>::new();
+        for row in 0..height {
+            let global_z = rect.min_z + row as i64;
+            for column in 0..width {
+                let global_x = rect.min_x + column as i64;
+                let value = values[row * width + column];
+                let targets = self.vertex_targets(global_x, global_z);
+                let Some((canonical_coord, canonical_x, canonical_z)) = targets.first().copied()
+                else {
+                    continue;
+                };
+                // Resolve palette-slot ties once, then keep every seam copy identical.
+                let canonical_index = canonical_z * CHUNK_VERTICES + canonical_x;
+                let global_weights = self
+                    .chunks
+                    .get(&canonical_coord)
+                    .expect("canonical target is a loaded chunk")
+                    .reweighted_layer_values(canonical_index, layer_id, value)?;
+                for (coord, local_x, local_z) in targets {
+                    let index = local_z * CHUNK_VERTICES + local_x;
+                    updates
+                        .entry(coord)
+                        .or_default()
+                        .insert(index, global_weights.clone());
+                }
+            }
+        }
+
+        let mut prepared = BTreeMap::new();
+        for (coord, changes) in updates {
+            let chunk = self.chunks.get(&coord).expect("targets are loaded chunks");
+            prepared.insert(coord, chunk.updated_layer_values(&changes)?);
+        }
+        for (coord, chunk) in prepared {
+            self.chunks.insert(coord, chunk);
+        }
+        Ok(())
+    }
+
+    pub fn set_layer_weight(
+        &mut self,
+        global_x: i64,
+        global_z: i64,
+        layer_id: u8,
+        value: u8,
+    ) -> Result<(), TerrainError> {
+        let rect = point_rect(global_x, global_z)?;
+        self.write_layer_weights(rect, layer_id, &[value])
+    }
+
+    pub fn write_foliage(
+        &mut self,
+        rect: GridRect,
+        values: &[FoliageCell],
+    ) -> Result<(), TerrainError> {
+        let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        if values.len() != len {
+            return Err(TerrainError::RegionBufferLength);
+        }
+        for cell in values {
+            if cell.type_id != u8::MAX && self.desc.foliage_type(cell.type_id).is_none() {
+                return Err(TerrainError::UnknownFoliageTypeId(cell.type_id));
+            }
+        }
+
+        let mut updates = BTreeMap::<ChunkCoord, Vec<(usize, FoliageCell)>>::new();
+        for row in 0..height {
+            let global_z = rect.min_z + row as i64;
+            for column in 0..width {
+                let global_x = rect.min_x + column as i64;
+                let Some((chunk_x, local_x)) = crate::global_cell_location(global_x) else {
+                    continue;
+                };
+                let Some((chunk_z, local_z)) = crate::global_cell_location(global_z) else {
+                    continue;
+                };
+                let coord = ChunkCoord::new(chunk_x, chunk_z);
+                if self.chunks.contains_key(&coord) {
+                    let index = usize::from(local_z) * CHUNK_CELLS + usize::from(local_x);
+                    let cell = values[row * width + column];
+                    updates.entry(coord).or_default().push((index, cell));
+                }
+            }
+        }
+        for (coord, changes) in updates {
+            let chunk = self
+                .chunks
+                .get_mut(&coord)
+                .expect("targets are loaded chunks");
+            for (index, cell) in changes {
+                chunk.foliage[index] = if cell.type_id == u8::MAX {
+                    FoliageCell::EMPTY
+                } else {
+                    cell
+                };
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_foliage(
+        &mut self,
+        global_x: i64,
+        global_z: i64,
+        cell: FoliageCell,
+    ) -> Result<(), TerrainError> {
+        let rect = point_rect(global_x, global_z)?;
+        self.write_foliage(rect, &[cell])
+    }
+
+    pub fn add_chunk(&mut self, coord: ChunkCoord) -> Result<(), TerrainError> {
+        if self.chunks.contains_key(&coord) {
+            return Err(TerrainError::ChunkExists(coord));
+        }
+        let default_layer = self
+            .desc
+            .layers
+            .iter()
+            .map(|layer| layer.id)
+            .min()
+            .ok_or_else(|| {
+                TerrainError::InvalidManifest("at least one layer is required".into())
+            })?;
+        let mut heights = vec![0.0_f64; CHUNK_VERTICES * CHUNK_VERTICES];
+        let mut weights = vec![default_weight_map(default_layer); CHUNK_VERTICES * CHUNK_VERTICES];
+        let mut has_west = false;
+        let mut has_east = false;
+        let mut has_south = false;
+        let mut has_north = false;
+
+        if let Some(x) = coord.x.checked_sub(1)
+            && let Some(neighbor) = self.chunks.get(&ChunkCoord::new(x, coord.z))
+        {
+            has_west = true;
+            for z in 0..=CHUNK_CELLS {
+                copy_boundary_vertex(&mut heights, &mut weights, 0, z, neighbor, CHUNK_CELLS, z)?;
+            }
+        }
+        if let Some(x) = coord.x.checked_add(1)
+            && let Some(neighbor) = self.chunks.get(&ChunkCoord::new(x, coord.z))
+        {
+            has_east = true;
+            for z in 0..=CHUNK_CELLS {
+                copy_boundary_vertex(&mut heights, &mut weights, CHUNK_CELLS, z, neighbor, 0, z)?;
+            }
+        }
+        if let Some(z) = coord.z.checked_sub(1)
+            && let Some(neighbor) = self.chunks.get(&ChunkCoord::new(coord.x, z))
+        {
+            has_south = true;
+            for x in 0..=CHUNK_CELLS {
+                copy_boundary_vertex(&mut heights, &mut weights, x, 0, neighbor, x, CHUNK_CELLS)?;
+            }
+        }
+        if let Some(z) = coord.z.checked_add(1)
+            && let Some(neighbor) = self.chunks.get(&ChunkCoord::new(coord.x, z))
+        {
+            has_north = true;
+            for x in 0..=CHUNK_CELLS {
+                copy_boundary_vertex(&mut heights, &mut weights, x, CHUNK_CELLS, neighbor, x, 0)?;
+            }
+        }
+
+        for (dx, dz, sx, sz) in [
+            (-1, -1, CHUNK_CELLS, CHUNK_CELLS),
+            (1, -1, 0, CHUNK_CELLS),
+            (-1, 1, CHUNK_CELLS, 0),
+            (1, 1, 0, 0),
+        ] {
+            let (Some(x), Some(z)) = (coord.x.checked_add(dx), coord.z.checked_add(dz)) else {
+                continue;
+            };
+            if let Some(neighbor) = self.chunks.get(&ChunkCoord::new(x, z)) {
+                let dest_x = if dx < 0 { 0 } else { CHUNK_CELLS };
+                let dest_z = if dz < 0 { 0 } else { CHUNK_CELLS };
+                copy_boundary_vertex(&mut heights, &mut weights, dest_x, dest_z, neighbor, sx, sz)?;
+            }
+        }
+
+        for i in 0..=CHUNK_CELLS {
+            let t = i as f64 / CHUNK_CELLS as f64;
+            if !has_west {
+                let index = vertex_offset(0, i);
+                heights[index] = lerp(
+                    heights[vertex_offset(0, 0)],
+                    heights[vertex_offset(0, CHUNK_CELLS)],
+                    t,
+                );
+                weights[index] = normalized_weight_map(
+                    &lerp_weight_maps(
+                        &weights[vertex_offset(0, 0)],
+                        &weights[vertex_offset(0, CHUNK_CELLS)],
+                        t,
+                    ),
+                    default_layer,
+                );
+            }
+            if !has_east {
+                let index = vertex_offset(CHUNK_CELLS, i);
+                heights[index] = lerp(
+                    heights[vertex_offset(CHUNK_CELLS, 0)],
+                    heights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)],
+                    t,
+                );
+                weights[index] = normalized_weight_map(
+                    &lerp_weight_maps(
+                        &weights[vertex_offset(CHUNK_CELLS, 0)],
+                        &weights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)],
+                        t,
+                    ),
+                    default_layer,
+                );
+            }
+            if !has_south {
+                let index = vertex_offset(i, 0);
+                heights[index] = lerp(
+                    heights[vertex_offset(0, 0)],
+                    heights[vertex_offset(CHUNK_CELLS, 0)],
+                    t,
+                );
+                weights[index] = normalized_weight_map(
+                    &lerp_weight_maps(
+                        &weights[vertex_offset(0, 0)],
+                        &weights[vertex_offset(CHUNK_CELLS, 0)],
+                        t,
+                    ),
+                    default_layer,
+                );
+            }
+            if !has_north {
+                let index = vertex_offset(i, CHUNK_CELLS);
+                heights[index] = lerp(
+                    heights[vertex_offset(0, CHUNK_CELLS)],
+                    heights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)],
+                    t,
+                );
+                weights[index] = normalized_weight_map(
+                    &lerp_weight_maps(
+                        &weights[vertex_offset(0, CHUNK_CELLS)],
+                        &weights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)],
+                        t,
+                    ),
+                    default_layer,
+                );
+            }
+        }
+
+        let q00 = heights[vertex_offset(0, 0)];
+        let q10 = heights[vertex_offset(CHUNK_CELLS, 0)];
+        let q01 = heights[vertex_offset(0, CHUNK_CELLS)];
+        let q11 = heights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)];
+        let corner_weights = [
+            weights[vertex_offset(0, 0)].clone(),
+            weights[vertex_offset(CHUNK_CELLS, 0)].clone(),
+            weights[vertex_offset(0, CHUNK_CELLS)].clone(),
+            weights[vertex_offset(CHUNK_CELLS, CHUNK_CELLS)].clone(),
+        ];
+        let mut boundary_layer_ids = BTreeSet::from([default_layer]);
+        for i in 0..=CHUNK_CELLS {
+            boundary_layer_ids.extend(weights[vertex_offset(0, i)].keys().copied());
+            boundary_layer_ids.extend(weights[vertex_offset(CHUNK_CELLS, i)].keys().copied());
+            boundary_layer_ids.extend(weights[vertex_offset(i, 0)].keys().copied());
+            boundary_layer_ids.extend(weights[vertex_offset(i, CHUNK_CELLS)].keys().copied());
+        }
+        for z in 1..CHUNK_CELLS {
+            let v = z as f64 / CHUNK_CELLS as f64;
+            for x in 1..CHUNK_CELLS {
+                let u = x as f64 / CHUNK_CELLS as f64;
+                let left = vertex_offset(0, z);
+                let right = vertex_offset(CHUNK_CELLS, z);
+                let bottom = vertex_offset(x, 0);
+                let top = vertex_offset(x, CHUNK_CELLS);
+                let bilinear = (1.0 - u) * (1.0 - v) * q00
+                    + u * (1.0 - v) * q10
+                    + (1.0 - u) * v * q01
+                    + u * v * q11;
+                let index = vertex_offset(x, z);
+                heights[index] = (1.0 - u) * heights[left]
+                    + u * heights[right]
+                    + (1.0 - v) * heights[bottom]
+                    + v * heights[top]
+                    - bilinear;
+
+                let mut interpolated = BTreeMap::new();
+                for layer_id in &boundary_layer_ids {
+                    let left_right = lerp(
+                        *weights[left].get(layer_id).unwrap_or(&0.0),
+                        *weights[right].get(layer_id).unwrap_or(&0.0),
+                        u,
+                    );
+                    let bottom_top = lerp(
+                        *weights[bottom].get(layer_id).unwrap_or(&0.0),
+                        *weights[top].get(layer_id).unwrap_or(&0.0),
+                        v,
+                    );
+                    let corner =
+                        (1.0 - u) * (1.0 - v) * *corner_weights[0].get(layer_id).unwrap_or(&0.0)
+                            + u * (1.0 - v) * *corner_weights[1].get(layer_id).unwrap_or(&0.0)
+                            + (1.0 - u) * v * *corner_weights[2].get(layer_id).unwrap_or(&0.0)
+                            + u * v * *corner_weights[3].get(layer_id).unwrap_or(&0.0);
+                    interpolated.insert(*layer_id, left_right + bottom_top - corner);
+                }
+                weights[index] = normalized_weight_map(&interpolated, default_layer);
+            }
+        }
+
+        let quantized = heights
+            .into_iter()
+            .map(|height| height.round() as i64)
+            .collect::<Vec<_>>();
+        let (base, encoded_heights) = encode_quantized_heights(&quantized)?;
+        let mut palette = [u8::MAX; crate::TERRAIN_PALETTE_SIZE];
+        let mut layer_ids = weights
+            .iter()
+            .flat_map(|vertex| vertex.keys().copied())
+            .collect::<BTreeSet<_>>();
+        layer_ids.insert(default_layer);
+        if layer_ids.len() > crate::TERRAIN_PALETTE_SIZE {
+            return Err(TerrainError::LayerPaletteFull);
+        }
+        for (slot, layer_id) in layer_ids.iter().copied().enumerate() {
+            palette[slot] = layer_id;
+        }
+        let mut packed_weights =
+            vec![[0; crate::TERRAIN_PALETTE_SIZE]; CHUNK_VERTICES * CHUNK_VERTICES];
+        for (index, vertex) in weights.iter().enumerate() {
+            for (layer_id, value) in vertex {
+                if let Some(slot) = palette.iter().position(|id| id == layer_id) {
+                    packed_weights[index][slot] = *value as u8;
+                }
+            }
+        }
+
+        let mut chunk = TerrainChunk::new(coord, default_layer)?;
+        chunk.base = base;
+        chunk.heights = encoded_heights;
+        chunk.palette = palette;
+        chunk.weights = packed_weights;
+        validate_chunk(&self.desc, &chunk)?;
+        self.chunks.insert(coord, chunk);
+        self.desc.chunks.push(coord);
+        self.desc.chunks.sort_unstable();
+        Ok(())
+    }
+
+    pub fn remove_chunk(&mut self, coord: ChunkCoord) -> Result<(), TerrainError> {
+        if self.chunks.remove(&coord).is_none() {
+            return Err(TerrainError::ChunkMissing(coord));
+        }
+        self.desc.chunks.retain(|candidate| *candidate != coord);
+        Ok(())
+    }
+
+    pub fn height_at(&self, world_x: f64, world_z: f64) -> Option<f64> {
+        let (grid_x, fx) = grid_coordinate(world_x, self.desc.cell_size)?;
+        let (grid_z, fz) = grid_coordinate(world_z, self.desc.cell_size)?;
+        if fx == 0.0 && fz == 0.0 {
+            return self
+                .height_q_at(grid_x, grid_z)
+                .map(|height| height as f64 * self.desc.height_step);
+        }
+        for (cell_x, local_x) in adjacent_cells(grid_x, fx).into_iter().flatten() {
+            for (cell_z, local_z) in adjacent_cells(grid_z, fz).into_iter().flatten() {
+                if let Some(heights) = self.cell_heights(cell_x, cell_z) {
+                    let height = triangle_height(heights, local_x, local_z);
+                    return Some(height * self.desc.height_step);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn normal_at(&self, world_x: f64, world_z: f64) -> Option<DVec3> {
+        let (grid_x, fx) = grid_coordinate(world_x, self.desc.cell_size)?;
+        let (grid_z, fz) = grid_coordinate(world_z, self.desc.cell_size)?;
+        for (cell_x, local_x) in adjacent_cells(grid_x, fx).into_iter().flatten() {
+            for (cell_z, local_z) in adjacent_cells(grid_z, fz).into_iter().flatten() {
+                let Some(heights) = self.cell_heights(cell_x, cell_z) else {
+                    continue;
+                };
+                let x = cell_x as f64 * self.desc.cell_size;
+                let z = cell_z as f64 * self.desc.cell_size;
+                let step = self.desc.height_step;
+                let size = self.desc.cell_size;
+                let p00 = DVec3::new(x, heights[0] as f64 * step, z);
+                let p10 = DVec3::new(x + size, heights[1] as f64 * step, z);
+                let p01 = DVec3::new(x, heights[2] as f64 * step, z + size);
+                let p11 = DVec3::new(x + size, heights[3] as f64 * step, z + size);
+                let normal = if local_x >= local_z {
+                    (p11 - p00).cross(p10 - p00).normalize()
+                } else {
+                    (p01 - p00).cross(p11 - p00).normalize()
+                };
+                return Some(normal);
+            }
+        }
+        None
+    }
+
+    fn vertex_chunk_candidates(
+        &self,
+        global_x: i64,
+        global_z: i64,
+    ) -> [Option<(ChunkCoord, usize, usize)>; 4] {
+        let xs = axis_vertex_locations(global_x);
+        let zs = axis_vertex_locations(global_z);
+        let mut result = [None; 4];
+        let mut index = 0;
+        for x in xs.into_iter().flatten() {
+            for z in zs.into_iter().flatten() {
+                let coord = ChunkCoord::new(x.0, z.0);
+                if self.chunks.contains_key(&coord) {
+                    result[index] = Some((coord, x.1, z.1));
+                    index += 1;
+                }
+            }
+        }
+        result
+    }
+
+    fn vertex_targets(&self, global_x: i64, global_z: i64) -> Vec<(ChunkCoord, usize, usize)> {
+        self.vertex_chunk_candidates(global_x, global_z)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    fn cell_heights(&self, cell_x: i64, cell_z: i64) -> Option<[i64; 4]> {
+        let (chunk_x, local_x) = crate::global_cell_location(cell_x)?;
+        let (chunk_z, local_z) = crate::global_cell_location(cell_z)?;
+        let chunk = self.chunks.get(&ChunkCoord::new(chunk_x, chunk_z))?;
+        let x = usize::from(local_x);
+        let z = usize::from(local_z);
+        Some([
+            chunk.height_q(x, z)?,
+            chunk.height_q(x + 1, z)?,
+            chunk.height_q(x, z + 1)?,
+            chunk.height_q(x + 1, z + 1)?,
+        ])
+    }
+}
 
 pub fn quantize_height(meters: f64, height_step: f64) -> Result<i64, TerrainError> {
     if !meters.is_finite() || !height_step.is_finite() || height_step <= 0.0 {
@@ -9,4 +689,250 @@ pub fn quantize_height(meters: f64, height_step: f64) -> Result<i64, TerrainErro
         return Err(TerrainError::HeightOutOfRange);
     }
     Ok(quanta as i64)
+}
+
+fn validate_chunk(desc: &TerrainDesc, chunk: &TerrainChunk) -> Result<(), TerrainError> {
+    validate_storage(chunk)?;
+    for id in chunk.palette() {
+        if *id != u8::MAX && desc.layer(*id).is_none() {
+            return Err(TerrainError::UnknownLayerId(*id));
+        }
+    }
+    for cell in &chunk.foliage {
+        if cell.type_id != u8::MAX && desc.foliage_type(cell.type_id).is_none() {
+            return Err(TerrainError::UnknownFoliageTypeId(cell.type_id));
+        }
+    }
+    Ok(())
+}
+
+fn validate_seams(
+    desc: &TerrainDesc,
+    chunks: &BTreeMap<ChunkCoord, TerrainChunk>,
+) -> Result<(), TerrainError> {
+    for (coord, chunk) in chunks {
+        if let Some(x) = coord.x.checked_add(1) {
+            let east = ChunkCoord::new(x, coord.z);
+            if let Some(other) = chunks.get(&east) {
+                for z in 0..=CHUNK_CELLS {
+                    if !same_vertex(desc, chunk, CHUNK_CELLS, z, other, 0, z) {
+                        return Err(TerrainError::SeamMismatch { a: *coord, b: east });
+                    }
+                }
+            }
+            if let Some(z) = coord.z.checked_add(1) {
+                let north_east = ChunkCoord::new(x, z);
+                if let Some(other) = chunks.get(&north_east)
+                    && !same_vertex(desc, chunk, CHUNK_CELLS, CHUNK_CELLS, other, 0, 0)
+                {
+                    return Err(TerrainError::SeamMismatch {
+                        a: *coord,
+                        b: north_east,
+                    });
+                }
+            }
+            if let Some(z) = coord.z.checked_sub(1) {
+                let south_east = ChunkCoord::new(x, z);
+                if let Some(other) = chunks.get(&south_east)
+                    && !same_vertex(desc, chunk, CHUNK_CELLS, 0, other, 0, CHUNK_CELLS)
+                {
+                    return Err(TerrainError::SeamMismatch {
+                        a: *coord,
+                        b: south_east,
+                    });
+                }
+            }
+        }
+        if let Some(z) = coord.z.checked_add(1) {
+            let north = ChunkCoord::new(coord.x, z);
+            if let Some(other) = chunks.get(&north) {
+                for x in 0..=CHUNK_CELLS {
+                    if !same_vertex(desc, chunk, x, CHUNK_CELLS, other, x, 0) {
+                        return Err(TerrainError::SeamMismatch {
+                            a: *coord,
+                            b: north,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn same_vertex(
+    desc: &TerrainDesc,
+    a: &TerrainChunk,
+    ax: usize,
+    az: usize,
+    b: &TerrainChunk,
+    bx: usize,
+    bz: usize,
+) -> bool {
+    if a.height_q(ax, az) != b.height_q(bx, bz) {
+        return false;
+    }
+    desc.layers
+        .iter()
+        .all(|layer| a.layer_weight(ax, az, layer.id) == b.layer_weight(bx, bz, layer.id))
+}
+
+fn layer_weights(chunk: &TerrainChunk, x: usize, z: usize) -> Vec<LayerWeight> {
+    let index = z * CHUNK_VERTICES + x;
+    let mut weights = chunk
+        .palette
+        .iter()
+        .zip(&chunk.weights[index])
+        .filter_map(|(layer_id, weight)| {
+            (*layer_id != u8::MAX && *weight != 0).then_some(LayerWeight {
+                layer_id: *layer_id,
+                weight: *weight,
+            })
+        })
+        .collect::<Vec<_>>();
+    weights.sort_by_key(|weight| weight.layer_id);
+    weights
+}
+
+fn axis_vertex_locations(index: i64) -> [Option<(i32, usize)>; 2] {
+    let chunk = index.div_euclid(CHUNK_CELLS as i64);
+    let local = index.rem_euclid(CHUNK_CELLS as i64) as usize;
+    let canonical = i32::try_from(chunk).ok().map(|coord| (coord, local));
+    let previous = (local == 0)
+        .then(|| {
+            i32::try_from(chunk - 1)
+                .ok()
+                .map(|coord| (coord, CHUNK_CELLS))
+        })
+        .flatten();
+    [canonical, previous]
+}
+
+fn point_rect(x: i64, z: i64) -> Result<GridRect, TerrainError> {
+    Ok(GridRect::new(
+        x,
+        z,
+        x.checked_add(1).ok_or(TerrainError::InvalidRegion)?,
+        z.checked_add(1).ok_or(TerrainError::InvalidRegion)?,
+    ))
+}
+
+fn grid_coordinate(world: f64, cell_size: f64) -> Option<(i64, f64)> {
+    let grid = world / cell_size;
+    if !grid.is_finite() || grid < i64::MIN as f64 || grid >= i64::MAX as f64 {
+        return None;
+    }
+    let lower = grid.floor();
+    Some((lower as i64, grid - lower))
+}
+
+fn adjacent_cells(lower: i64, fraction: f64) -> [Option<(i64, f64)>; 2] {
+    if fraction == 0.0 {
+        [
+            lower.checked_sub(1).map(|cell| (cell, 1.0)),
+            Some((lower, 0.0)),
+        ]
+    } else {
+        [Some((lower, fraction)), None]
+    }
+}
+
+fn triangle_height(heights: [i64; 4], fx: f64, fz: f64) -> f64 {
+    let [h00, h10, h01, h11] = heights.map(|height| height as f64);
+    if fx >= fz {
+        h00 * (1.0 - fx) + h11 * fz + h10 * (fx - fz)
+    } else {
+        h00 * (1.0 - fz) + h01 * (fz - fx) + h11 * fx
+    }
+}
+
+fn vertex_offset(x: usize, z: usize) -> usize {
+    z * CHUNK_VERTICES + x
+}
+
+fn copy_boundary_vertex(
+    heights: &mut [f64],
+    weights: &mut [BTreeMap<u8, f64>],
+    dest_x: usize,
+    dest_z: usize,
+    source: &TerrainChunk,
+    source_x: usize,
+    source_z: usize,
+) -> Result<(), TerrainError> {
+    let height = source
+        .height_q(source_x, source_z)
+        .ok_or(TerrainError::InvalidRegion)?;
+    let source_index = vertex_offset(source_x, source_z);
+    let dest_index = vertex_offset(dest_x, dest_z);
+    heights[dest_index] = height as f64;
+    let mut vertex_weights = BTreeMap::new();
+    for (slot, layer_id) in source.palette.iter().enumerate() {
+        let value = source.weights[source_index][slot];
+        if *layer_id != u8::MAX && value != 0 {
+            vertex_weights.insert(*layer_id, f64::from(value));
+        }
+    }
+    weights[dest_index] = vertex_weights;
+    Ok(())
+}
+
+fn default_weight_map(layer_id: u8) -> BTreeMap<u8, f64> {
+    BTreeMap::from([(layer_id, 255.0)])
+}
+
+fn lerp(start: f64, end: f64, amount: f64) -> f64 {
+    start * (1.0 - amount) + end * amount
+}
+
+fn lerp_weight_maps(
+    start: &BTreeMap<u8, f64>,
+    end: &BTreeMap<u8, f64>,
+    amount: f64,
+) -> BTreeMap<u8, f64> {
+    start
+        .keys()
+        .chain(end.keys())
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|layer_id| {
+            (
+                layer_id,
+                lerp(
+                    *start.get(&layer_id).unwrap_or(&0.0),
+                    *end.get(&layer_id).unwrap_or(&0.0),
+                    amount,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn normalized_weight_map(values: &BTreeMap<u8, f64>, default_layer: u8) -> BTreeMap<u8, f64> {
+    let positive = values
+        .iter()
+        .filter_map(|(layer_id, value)| (*value > 0.0).then_some((*layer_id, *value)))
+        .collect::<Vec<_>>();
+    let total = positive.iter().map(|(_, value)| value).sum::<f64>();
+    if total <= f64::EPSILON || !total.is_finite() {
+        return default_weight_map(default_layer);
+    }
+
+    let mut portions = positive
+        .into_iter()
+        .map(|(layer_id, value)| {
+            let exact = value * 255.0 / total;
+            let base = exact.floor() as u16;
+            (layer_id, base, exact - f64::from(base))
+        })
+        .collect::<Vec<_>>();
+    let assigned = portions.iter().map(|(_, base, _)| *base).sum::<u16>();
+    portions.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    for portion in portions.iter_mut().take((255 - assigned) as usize) {
+        portion.1 += 1;
+    }
+    portions
+        .into_iter()
+        .filter_map(|(layer_id, weight, _)| (weight != 0).then_some((layer_id, f64::from(weight))))
+        .collect()
 }

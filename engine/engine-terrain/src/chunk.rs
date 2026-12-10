@@ -153,17 +153,49 @@ impl TerrainChunk {
 
         let mut updated_values = BTreeMap::<usize, BTreeMap<u8, u8>>::new();
         for (index, layer_id, value) in updates {
-            let original = &self.weights[*index];
-            let mut current = BTreeMap::new();
-            for (slot, id) in self.palette.iter().enumerate() {
-                if *id != u8::MAX && original[slot] != 0 {
-                    current.insert(*id, original[slot]);
-                }
-            }
             updated_values.insert(
                 *index,
-                reweighted_values(&current, &self.palette, *layer_id, *value)?,
+                self.reweighted_layer_values(*index, *layer_id, *value)?,
             );
+        }
+        self.updated_layer_values(&updated_values)
+    }
+
+    pub(crate) fn reweighted_layer_values(
+        &self,
+        index: usize,
+        target_id: u8,
+        target_weight: u8,
+    ) -> Result<BTreeMap<u8, u8>, TerrainError> {
+        if index >= VERTEX_COUNT || target_id == u8::MAX {
+            return Err(TerrainError::InvalidRegion);
+        }
+        let mut current = BTreeMap::new();
+        for (slot, id) in self.palette.iter().enumerate() {
+            if *id != u8::MAX && self.weights[index][slot] != 0 {
+                current.insert(*id, self.weights[index][slot]);
+            }
+        }
+        reweighted_values(&current, &self.palette, target_id, target_weight)
+    }
+
+    pub(crate) fn updated_layer_values(
+        &self,
+        updated_values: &BTreeMap<usize, BTreeMap<u8, u8>>,
+    ) -> Result<Self, TerrainError> {
+        if updated_values.iter().any(|(index, values)| {
+            *index >= VERTEX_COUNT
+                || values.contains_key(&u8::MAX)
+                || values
+                    .values()
+                    .map(|weight| u16::from(*weight))
+                    .sum::<u16>()
+                    != u16::from(u8::MAX)
+        }) {
+            return Err(TerrainError::InvalidRegion);
+        }
+        if updated_values.is_empty() {
+            return Ok(self.clone());
         }
 
         let mut used_ids = BTreeSet::new();
@@ -203,15 +235,15 @@ impl TerrainChunk {
         for (index, values) in updated_values {
             let mut vertex = [0; TERRAIN_PALETTE_SIZE];
             for (id, value) in values {
-                if value != 0 {
+                if *value != 0 {
                     let slot = palette
                         .iter()
-                        .position(|slot_id| *slot_id == id)
+                        .position(|slot_id| *slot_id == *id)
                         .ok_or(TerrainError::LayerPaletteFull)?;
-                    vertex[slot] = value;
+                    vertex[slot] = *value;
                 }
             }
-            weights[index] = vertex;
+            weights[*index] = vertex;
         }
 
         Ok(Self {

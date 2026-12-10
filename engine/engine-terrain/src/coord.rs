@@ -70,4 +70,14 @@ impl GridRect {
             max_z,
         }
     }
+
+    pub(crate) fn dimensions(self) -> Option<(usize, usize, usize)> {
+        if self.max_x < self.min_x || self.max_z < self.min_z {
+            return None;
+        }
+        let width = usize::try_from(self.max_x.checked_sub(self.min_x)?).ok()?;
+        let height = usize::try_from(self.max_z.checked_sub(self.min_z)?).ok()?;
+        let len = width.checked_mul(height)?;
+        Some((width, height, len))
+    }
 }
