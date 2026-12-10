@@ -23,4 +23,5 @@ log.workspace = true
 
 [dev-dependencies]
 engine-files = { path = "../engine-files" }
+engine-pak = { path = "../engine-pak" }
 toml.workspace = true

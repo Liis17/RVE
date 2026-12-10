@@ -1115,6 +1115,7 @@ version = "0.14.0"
 dependencies = [
  "cpal",
  "engine-files",
+ "engine-pak",
  "engine-resources",
  "engine-scene",
  "flume",

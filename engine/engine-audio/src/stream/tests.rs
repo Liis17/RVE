@@ -560,6 +560,15 @@ fn clip_frames(clip: &crate::decode::Clip, frames: usize) -> Vec<Frame> {
 }
 
 fn stream_from(bytes: &[u8], path: &str, start_frame: u64, looping: bool) -> Vec<Frame> {
+    stream_from_open_source(&mut opener(bytes.to_vec()), path, start_frame, looping)
+}
+
+fn stream_from_open_source(
+    open: &mut OpenSource,
+    path: &str,
+    start_frame: u64,
+    looping: bool,
+) -> Vec<Frame> {
     let job = StreamJob::Open {
         playback_id: PlaybackId(1),
         voice: VoiceId::from_raw(1).unwrap(),
@@ -567,7 +576,7 @@ fn stream_from(bytes: &[u8], path: &str, start_frame: u64, looping: bool) -> Vec
         looping,
         start_frame,
     };
-    let (mut active, mut reader) = open_stream(&mut opener(bytes.to_vec()), &job).unwrap();
+    let (mut active, mut reader) = open_stream(open, &job).unwrap();
     let mut frames = Vec::new();
     loop {
         frames.extend(drain(&mut reader));
@@ -638,6 +647,73 @@ fn wav_stream_yields_the_same_frames_as_a_full_decode_and_then_ends() {
     }
     let expected: Vec<Frame> = clip.samples.as_chunks::<2>().0.to_vec();
     assert_eq!(frames, expected);
+}
+
+#[test]
+fn raw_wav_and_ogg_in_a_pak_play_through_resource_streaming() {
+    use engine_pak::{ArchiveWriter, WriterOptions};
+    use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
+    use std::fs;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_PAK: AtomicU64 = AtomicU64::new(0);
+
+    let root = std::env::temp_dir().join(format!(
+        "rve-audio-stream-pak-{}-{}",
+        std::process::id(),
+        NEXT_PAK.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&root).unwrap();
+
+    let wav = stereo_wav(5000, 22_050);
+    let ogg = PAGED_OGG_FIXTURE;
+    assert!(!prepared::is_prepared_audio(&wav));
+    assert!(!prepared::is_prepared_audio(ogg));
+
+    let mut writer = ArchiveWriter::new(
+        fs::File::create(root.join("base.rvepak")).unwrap(),
+        WriterOptions::default(),
+    )
+    .unwrap();
+    writer
+        .add_local(
+            engine_files::VirtualPath::parse("/music/theme.wav").unwrap(),
+            wav.as_slice(),
+            None,
+        )
+        .unwrap();
+    writer
+        .add_local(
+            engine_files::VirtualPath::parse("/music/theme.ogg").unwrap(),
+            ogg,
+            None,
+        )
+        .unwrap();
+    writer.finish().unwrap();
+
+    let mut resources = ResourceSystem::start(ResourceConfig {
+        root: root.clone(),
+        source_mode: SourceMode::Auto,
+        worker_count: 1,
+        ..ResourceConfig::default()
+    })
+    .unwrap();
+    let handle = resources.handle();
+    let mut open = crate::stream_source(Some(handle));
+
+    let expected_wav = decode_wav(&wav).unwrap();
+    assert_eq!(
+        stream_from_open_source(&mut open, "music/theme.wav", 0, false),
+        clip_frames(&expected_wav, expected_wav.frames())
+    );
+    let expected_ogg = decode_ogg(ogg, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        stream_from_open_source(&mut open, "music/theme.ogg", 0, false),
+        clip_frames(&expected_ogg, expected_ogg.frames())
+    );
+
+    resources.shutdown().unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
