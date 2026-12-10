@@ -652,6 +652,7 @@ struct LogicalVoice {
     emitter: usize,
     request: PlayRequest,
     started_at: Duration,
+    position_base_seconds: f64,
     metadata: Option<VoiceMetadata>,
     status: VoiceStatus,
     want_real: bool,
@@ -667,6 +668,7 @@ struct EventVoice {
     request: PlayRequest,
     params: BTreeMap<String, f32>,
     children: HashSet<VoiceId>,
+    starting: bool,
     ended: bool,
 }
 
@@ -1027,6 +1029,7 @@ impl Core {
                 emitter,
                 request,
                 started_at,
+                position_base_seconds: 0.0,
                 metadata: metadata.clone(),
                 status: if ready {
                     VoiceStatus::Virtual
@@ -1119,6 +1122,7 @@ impl Core {
                 request,
                 params: params.clone(),
                 children: HashSet::new(),
+                starting: true,
                 ended: false,
             },
         );
@@ -1131,6 +1135,9 @@ impl Core {
         );
         for clip in resolved {
             self.start_event_child(voice, clip);
+        }
+        if let Some(event) = self.event_voices.get_mut(&voice) {
+            event.starting = false;
         }
         if self
             .event_voices
@@ -1258,8 +1265,15 @@ impl Core {
                 continue;
             };
             let request = request_for_event_clip(request, modifiers, &params);
+            let position_base_seconds = self.voices.get(&child).and_then(|voice| {
+                (voice.request.pitch != request.pitch).then(|| self.position_seconds(voice))
+            });
             if let Some(voice) = self.voices.get_mut(&child) {
                 voice.request.volume = request.volume;
+                if let Some(position_base_seconds) = position_base_seconds {
+                    voice.position_base_seconds = position_base_seconds;
+                    voice.started_at = self.clock.elapsed;
+                }
                 voice.request.pitch = request.pitch;
             }
             self.send_mixer(MixerCommand::SetVoiceVolume {
@@ -1689,7 +1703,7 @@ impl Core {
             }
             if let Some(event) = self.event_voices.get_mut(&parent) {
                 event.children.remove(&voice);
-                if event.children.is_empty() {
+                if event.children.is_empty() && !event.starting {
                     self.terminal_event(parent);
                 }
             }
@@ -1755,6 +1769,7 @@ impl Core {
         let terminal: Vec<_> = self.terminal_slots.keys().copied().collect();
         for voice in terminal {
             self.release_if_idle(voice);
+            self.release_event_child_if_idle(voice);
         }
     }
 
@@ -2161,6 +2176,7 @@ impl Core {
                 voice.started_before = true;
                 if initial_zero_start {
                     voice.started_at = self.clock.elapsed;
+                    voice.position_base_seconds = 0.0;
                 }
                 voice.status = VoiceStatus::Starting(ready.playback_id);
                 (request, voice.emitter)
@@ -2264,6 +2280,15 @@ impl Core {
         let Some(metadata) = &voice.metadata else {
             return 0.0;
         };
+        let position = self.position_seconds(voice) * f64::from(metadata.sample_rate);
+        if voice.request.looping && metadata.frames > 0 {
+            position % metadata.frames as f64
+        } else {
+            position.min(metadata.frames as f64)
+        }
+    }
+
+    fn position_seconds(&self, voice: &LogicalVoice) -> f64 {
         let elapsed = self
             .clock
             .elapsed
@@ -2274,12 +2299,7 @@ impl Core {
         } else {
             1.0
         };
-        let position = elapsed * f64::from(metadata.sample_rate) * pitch;
-        if voice.request.looping && metadata.frames > 0 {
-            position % metadata.frames as f64
-        } else {
-            position.min(metadata.frames as f64)
-        }
+        voice.position_base_seconds + elapsed * pitch
     }
 
     fn mixer_voice_count(&self) -> usize {

@@ -141,19 +141,27 @@ fn choose_weighted(
 ) -> Option<usize> {
     let key = (event_path.to_owned(), std::ptr::from_ref(node) as usize);
     let previous = random_history.get(&key).copied();
+    let mut skip_previous = no_repeat && weights.len() > 1 && previous.is_some();
     let mut total = 0.0_f64;
     for (index, &weight) in weights.iter().enumerate() {
-        if !no_repeat || weights.len() == 1 || Some(index) != previous {
+        if !skip_previous || Some(index) != previous {
             total += f64::from(weight);
         }
     }
     if total <= 0.0 {
-        return None;
+        if !skip_previous {
+            return None;
+        }
+        skip_previous = false;
+        total = weights.iter().map(|weight| f64::from(*weight)).sum();
+        if total <= 0.0 {
+            return None;
+        }
     }
     let mut choice = f64::from(random_unit(random_state)) * total;
     let mut selected = weights.len().saturating_sub(1);
     for (index, &weight) in weights.iter().enumerate() {
-        if no_repeat && weights.len() > 1 && Some(index) == previous {
+        if skip_previous && Some(index) == previous {
             continue;
         }
         choice -= f64::from(weight);
@@ -234,6 +242,27 @@ mod tests {
             );
             assert_ne!(selected[0].path, previous.as_deref().unwrap_or(""));
             previous = Some(selected[0].path.clone());
+        }
+    }
+
+    #[test]
+    fn no_repeat_falls_back_when_only_the_previous_choice_has_weight() {
+        let event = event(
+            "root = { random = { weights = [0.0, 1.0], no_repeat = true, children = [{ clip = { path = \"/audio/silent.wav\" } }, { clip = { path = \"/audio/only.wav\" } }] } }",
+        );
+        let mut seed = 31;
+        let mut history = HashMap::new();
+
+        for _ in 0..3 {
+            let selected = resolve(
+                "events/test.rvesound",
+                &event,
+                &BTreeMap::new(),
+                &mut seed,
+                &mut history,
+            );
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].path, "audio/only.wav");
         }
     }
 }

@@ -542,6 +542,293 @@ fn layered_event_emits_one_parent_end_after_its_last_child() {
 }
 
 #[test]
+fn synchronous_event_child_failure_does_not_end_parent_before_other_children() {
+    let mut h = Harness::new();
+    h.core.failed.insert("audio/bad.wav".to_owned());
+    h.cache_clip("audio/good.wav", 100, 48_000);
+    let event = sound_event(
+        "root = { layer = { children = [{ clip = { path = \"/audio/bad.wav\" } }, { clip = { path = \"/audio/good.wav\" } }] } }",
+    );
+    let parent = voice(46);
+    h.handle
+        .play_event(
+            parent,
+            "events/failure.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.step();
+
+    let children: Vec<_> = h
+        .sent()
+        .into_iter()
+        .filter_map(|command| match command {
+            MixerCommand::Play { voice, .. } => Some(voice),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(children.len(), 1, "good child must still start");
+    assert!(h.handle.poll_events().is_empty());
+
+    h.complete_voice(children[0]);
+    assert_eq!(h.handle.poll_events(), vec![AudioEvent::VoiceEnded(parent)]);
+}
+
+#[test]
+fn evicting_a_starting_events_sibling_does_not_end_the_parent_early() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/fill.wav", 480_000, 48_000);
+    h.cache_clip("audio/quiet.wav", 480_000, 48_000);
+    h.cache_clip("audio/loud.wav", 480_000, 48_000);
+    let repeated = (0..255)
+        .map(|_| "{ clip = { path = \"/audio/fill.wav\" } }")
+        .collect::<Vec<_>>()
+        .join(",");
+    let filler = sound_event(&format!(
+        "root = {{ layer = {{ children = [{repeated}] }} }}"
+    ));
+    let last_filler = sound_event(
+        "root = { layer = { children = [{ clip = { path = \"/audio/fill.wav\" } }, { clip = { path = \"/audio/fill.wav\" } }, { clip = { path = \"/audio/fill.wav\" } }, { clip = { path = \"/audio/fill.wav\" } }, { clip = { path = \"/audio/fill.wav\" } }, { clip = { path = \"/audio/fill.wav\" } }, { clip = { path = \"/audio/fill.wav\" } }] } }",
+    );
+    for index in 0..8 {
+        h.handle
+            .play_event(
+                voice(800_000 + index),
+                "events/filler.rvesound",
+                Some(Arc::clone(&filler)),
+                1.0,
+                0.0,
+                BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+        h.step();
+    }
+    h.handle
+        .play_event(
+            voice(800_008),
+            "events/last-filler.rvesound",
+            Some(last_filler),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.step();
+    assert_eq!(
+        h.core
+            .event_children
+            .values()
+            .filter(|child| child.active)
+            .count(),
+        MAX_EVENT_CHILD_VOICES - 1
+    );
+
+    let event = sound_event(
+        "root = { layer = { children = [{ clip = { path = \"/audio/quiet.wav\", volume_db_random = [-120.0, -120.0] } }, { clip = { path = \"/audio/loud.wav\" } }] } }",
+    );
+    let parent = voice(800_009);
+    h.handle
+        .play_event(
+            parent,
+            "events/sibling.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.step();
+
+    let children: Vec<_> = h
+        .core
+        .event_children
+        .iter()
+        .filter_map(|(&id, child)| (child.parent == parent && child.active).then_some(id))
+        .collect();
+    assert_eq!(children.len(), 1, "the loud child must replace its sibling");
+    assert_eq!(
+        h.handle
+            .poll_events()
+            .iter()
+            .filter(|event| **event == AudioEvent::VoiceEnded(parent))
+            .count(),
+        0
+    );
+
+    h.core.terminal_voice(children[0]);
+    let events = h.handle.poll_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == AudioEvent::VoiceEnded(parent))
+            .count(),
+        1,
+        "events={events:?}, event={:?}, children={:?}",
+        h.core.event_voices.get(&parent).map(|event| (
+            event.starting,
+            event.ended,
+            event.children.len()
+        )),
+        h.core
+            .event_children
+            .iter()
+            .filter_map(|(&id, child)| (child.parent == parent).then_some((id, child.active)))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn stopping_an_event_emits_one_parent_end() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/a.wav", 48_000, 48_000);
+    h.cache_clip("audio/b.wav", 48_000, 48_000);
+    let event = sound_event(
+        "root = { layer = { children = [{ clip = { path = \"/audio/a.wav\" } }, { clip = { path = \"/audio/b.wav\" } }] } }",
+    );
+    let parent = voice(47);
+    h.handle
+        .play_event(
+            parent,
+            "events/stop.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.step();
+    let children: Vec<_> = h.core.event_voices[&parent]
+        .children
+        .iter()
+        .copied()
+        .collect();
+
+    h.handle.stop(parent).unwrap();
+    h.step();
+    for child in children {
+        h.complete_voice(child);
+    }
+
+    assert_eq!(
+        h.handle
+            .poll_events()
+            .iter()
+            .filter(|event| **event == AudioEvent::VoiceEnded(parent))
+            .count(),
+        1
+    );
+    assert_eq!(h.handle.lane_of(parent), None);
+    assert!(h.core.event_children.is_empty());
+}
+
+#[test]
+fn stop_all_emits_one_parent_end_for_an_event() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/a.wav", 48_000, 48_000);
+    h.cache_clip("audio/b.wav", 48_000, 48_000);
+    let event = sound_event(
+        "root = { layer = { children = [{ clip = { path = \"/audio/a.wav\" } }, { clip = { path = \"/audio/b.wav\" } }] } }",
+    );
+    let parent = voice(48);
+    h.handle
+        .play_event(
+            parent,
+            "events/stop-all.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.step();
+    let children: Vec<_> = h.core.event_voices[&parent]
+        .children
+        .iter()
+        .copied()
+        .collect();
+
+    h.handle.stop_all().unwrap();
+    h.step();
+    for child in children {
+        h.complete_voice(child);
+    }
+
+    assert_eq!(
+        h.handle
+            .poll_events()
+            .iter()
+            .filter(|event| **event == AudioEvent::VoiceEnded(parent))
+            .count(),
+        1
+    );
+    assert_eq!(h.handle.lane_of(parent), None);
+    assert!(h.core.event_children.is_empty());
+}
+
+#[test]
+fn a_virtual_event_child_uses_accumulated_pitch_position() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/long.wav", 480_000, 48_000);
+    let event = sound_event(
+        "parameters = { speed = { min = 0.0, max = 1.0, default = 0.0 } }\nroot = { clip = { path = \"/audio/long.wav\", volume_by = { param = \"speed\", points = [[0.0, 1.0], [1.0, 0.0]] }, pitch_by = { param = \"speed\", points = [[0.0, 1.0], [1.0, 3.0]] } } }",
+    );
+    let parent = voice(49);
+    h.handle
+        .play_event(
+            parent,
+            "events/pitch.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.step();
+    let child = *h.core.event_voices[&parent].children.iter().next().unwrap();
+    let playback_id = h.core.voices[&child].status.playback().unwrap();
+    h.advance(Duration::from_secs(4));
+    assert_eq!(h.core.position_frames(&h.core.voices[&child]), 192_000.0);
+
+    h.handle.set_param(parent, "speed", 1.0).unwrap();
+    h.step();
+    h.advance(Duration::from_secs(1));
+    assert!(h.sent().iter().any(|command| matches!(
+        command,
+        MixerCommand::Virtualize { playback_id: id } if *id == playback_id
+    )));
+    h.core
+        .playback_event(crate::mixer::PlaybackEvent::Ended(playback_id));
+    h.core.playback_retired(playback_id);
+
+    let Some(voice) = h.core.voices.get(&child) else {
+        panic!("virtual child ended before reaching the clip's end");
+    };
+    assert_eq!(h.core.position_frames(voice), 336_000.0);
+    assert!(h.handle.poll_events().is_empty());
+
+    h.core.start_clip(child);
+    assert!(h.sent().iter().any(|command| matches!(
+        command,
+        MixerCommand::Play { voice: id, start_frame, .. }
+            if *id == child && *start_frame == 336_000
+    )));
+    h.complete_voice(child);
+    assert_eq!(h.handle.poll_events(), vec![AudioEvent::VoiceEnded(parent)]);
+    assert_eq!(h.handle.lane_of(parent), None);
+    assert!(h.core.event_children.is_empty());
+}
+
+#[test]
 fn live_parameters_update_the_volume_and_pitch_of_playing_children() {
     let mut h = Harness::new();
     h.cache_clip("audio/default.wav", 100, 48_000);
@@ -732,6 +1019,44 @@ fn missing_event_clip_reports_one_failure_and_one_parent_end() {
         1,
         "{events:?}"
     );
+}
+
+#[test]
+fn unknown_event_reports_failure_and_ends_without_playing_a_clip() {
+    let mut h = Harness::new();
+    let parent = voice(51);
+    h.handle
+        .play_event(
+            parent,
+            "events/unknown.rvesound",
+            None,
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.step();
+
+    assert!(h.sent().is_empty());
+    let events = h.handle.poll_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AudioEvent::Failed(message) if message.contains("events/unknown.rvesound")))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == AudioEvent::VoiceEnded(parent))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert_eq!(h.handle.lane_of(parent), None);
 }
 
 #[test]
@@ -2484,6 +2809,54 @@ fn a_voice_ending_at_device_loss_emits_one_terminal_event() {
     let events = r.h.handle.poll_events();
     assert_eq!(voice_ended_count(&events, voice(1)), 1, "{events:?}");
     assert_eq!(r.h.handle.lane_of(voice(1)), None);
+}
+
+#[test]
+fn device_loss_releases_a_stopped_event_child_and_its_parent_lane() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/stopped.wav", 48_000, 48_000);
+    let event = sound_event("root = { clip = { path = \"/audio/stopped.wav\" } }");
+    let parent = voice(50);
+    h.handle
+        .play_event(
+            parent,
+            "events/device-loss.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.step();
+    let child = *h.core.event_voices[&parent].children.iter().next().unwrap();
+    let playback_id = h.core.voices[&child].status.playback().unwrap();
+
+    h.handle.stop(parent).unwrap();
+    h.step();
+    h.core.playbacks.get_mut(&playback_id).unwrap().retired = false;
+    h.core
+        .playback_event(crate::mixer::PlaybackEvent::Ended(playback_id));
+    assert!(h.core.event_children.contains_key(&child));
+    assert_eq!(h.handle.lane_of(parent), Some(0));
+
+    h.core.device_lost();
+
+    assert!(!h.core.event_children.contains_key(&child));
+    assert_eq!(h.handle.lane_of(parent), None);
+    assert_eq!(
+        h.handle
+            .poll_events()
+            .iter()
+            .filter(|event| **event == AudioEvent::VoiceEnded(parent))
+            .count(),
+        1
+    );
+    for raw in 10_000..10_000 + MAX_VIRTUAL_VOICES as u64 {
+        h.handle
+            .play(voice(raw), "audio/unused.wav", request(true))
+            .unwrap();
+    }
 }
 
 #[cfg(feature = "device")]
