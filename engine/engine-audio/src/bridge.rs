@@ -6,10 +6,11 @@
 use crate::{AudioError, AudioEvent, AudioHandle, Distances, PlayRequest, Rolloff};
 use engine_scene::world::ObjectHandle;
 use engine_scene::{
-    AudioRequest, AudioRolloff, AudioSourceComponent, ClipParams, SOUND_EVENT_EXTENSION,
-    SoundEventCatalog, VoiceId, World,
+    AudioRequest, AudioRolloff, AudioSourceComponent, ClipParams, MixSnapshot,
+    SOUND_EVENT_EXTENSION, SoundEvent, SoundEventCatalog, VoiceId, World,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Расстояния клипов скриптов, запущенных с позицией.
 pub const SCRIPT_DISTANCES: Distances = Distances {
@@ -206,11 +207,12 @@ impl AudioBridge {
         let position = params.position.or(follow_position);
         if is_sound_event_path(path) {
             let event = self.sound_events.get_shared(path);
+            let (mix_snapshot, mix_error) = self.resolved_mix(event.as_deref());
             let spatial = event.as_ref().map_or(params.spatial_blend > 0.0, |event| {
                 event.spatial_blend > 0.0
             });
             let position = spatial.then_some(position).flatten();
-            let result = self.handle.play_event(
+            let result = self.handle.play_event_with_mix(
                 voice,
                 path,
                 event,
@@ -218,6 +220,8 @@ impl AudioBridge {
                 params.fade_in,
                 Default::default(),
                 position,
+                mix_snapshot,
+                mix_error,
             );
             if result.is_ok()
                 && let Some(object) = params.follow
@@ -266,6 +270,7 @@ impl AudioBridge {
         }
         let sound_event = is_sound_event_path(audio.clip.as_str());
         let event = self.sound_events.get_shared(audio.clip.as_str());
+        let (mix_snapshot, mix_error) = self.resolved_mix(event.as_deref());
         let looping = event.as_ref().map_or(audio.looping, |event| event.looping);
         if let Some(&current) = self.sources.get(&object) {
             if looping {
@@ -287,7 +292,7 @@ impl AudioBridge {
             source_position(world, object, audio)
         };
         let result = if sound_event {
-            self.handle.play_event(
+            self.handle.play_event_with_mix(
                 voice,
                 audio.clip.as_str(),
                 event,
@@ -295,6 +300,8 @@ impl AudioBridge {
                 audio.fade_in,
                 audio.params.clone(),
                 position,
+                mix_snapshot,
+                mix_error,
             )
         } else {
             let request = source_request(audio, volume);
@@ -451,6 +458,29 @@ impl AudioBridge {
                 // Поток звука уже записал ошибку в лог; здесь её только сохраняем для владельца.
                 AudioEvent::Failed(message) => self.keep_warning(message),
             }
+        }
+    }
+
+    fn resolved_mix(
+        &self,
+        event: Option<&SoundEvent>,
+    ) -> (Option<Arc<MixSnapshot>>, Option<String>) {
+        let Some(path) = event.and_then(|event| event.mix.as_ref()) else {
+            return (None, None);
+        };
+        (
+            self.sound_events.get_mix_shared(path.as_str()),
+            self.sound_events
+                .mix_failure(path.as_str())
+                .map(str::to_owned),
+        )
+    }
+}
+
+impl Drop for AudioBridge {
+    fn drop(&mut self) {
+        if let Err(error) = self.handle.clear_bridge_mixes() {
+            log::warn!("сброс микс-снапшотов AudioBridge: {error}");
         }
     }
 }

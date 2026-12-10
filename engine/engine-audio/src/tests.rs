@@ -1,6 +1,6 @@
 use super::*;
 use crate::stream::{PlaybackId, StreamMetadata, StreamReader};
-use engine_scene::AudioGroup;
+use engine_scene::{AudioGroup, SceneDocument, SoundEventCatalog, World};
 use rtrb::RingBuffer;
 #[cfg(feature = "device")]
 use std::cell::RefCell;
@@ -42,6 +42,18 @@ fn request(looping: bool) -> PlayRequest {
 
 fn sound_event(text: &str) -> Arc<SoundEvent> {
     Arc::new(toml::from_str(text).unwrap())
+}
+
+fn load_mix(h: &mut Harness, path: &str, source: &str) -> MixId {
+    let id = h.handle.push_mix(path).unwrap();
+    h.step();
+    h.reads.send(Ok(source.as_bytes().to_vec())).unwrap();
+    h.step();
+    id
+}
+
+fn music_gain(h: &Harness) -> f32 {
+    h.core.effective_group_state(AudioGroup::Music).gain
 }
 
 /// Минимальный 16-битный моно WAV нужной длины в кадрах (22050 Гц).
@@ -232,15 +244,20 @@ impl Harness {
         let (reads, script) = flume::unbounded::<Result<Vec<u8>, String>>();
         let reads_started = Arc::new(AtomicUsize::new(0));
         let started = Arc::clone(&reads_started);
-        let read: ReadSource = Box::new(move |_path: &str| {
-            started.fetch_add(1, AtomicOrdering::Relaxed);
-            let script = script.clone();
-            Ok(Box::new(move || match script.try_recv() {
-                Ok(result) => Some(result),
-                Err(flume::TryRecvError::Empty) => None,
-                Err(flume::TryRecvError::Disconnected) => Some(Err("канал закрыт".to_owned())),
-            }) as ReadPoll)
-        });
+        let make_read = |script: flume::Receiver<Result<Vec<u8>, String>>,
+                         started: Arc<AtomicUsize>| {
+            Box::new(move |_path: &str| {
+                started.fetch_add(1, AtomicOrdering::Relaxed);
+                let script = script.clone();
+                Ok(Box::new(move || match script.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(flume::TryRecvError::Empty) => None,
+                    Err(flume::TryRecvError::Disconnected) => Some(Err("канал закрыт".to_owned())),
+                }) as ReadPoll)
+            }) as ReadSource
+        };
+        let read = make_read(script.clone(), Arc::clone(&started));
+        let mix_read = make_read(script, started);
         let (mixer_tx, mixer) = RingBuffer::new(MIXER_CAPACITY);
         let (decode_tx, decode_jobs) = flume::unbounded();
         let (stream_tx, stream_jobs) = flume::unbounded();
@@ -249,6 +266,7 @@ impl Harness {
             lanes,
             spatial,
             read,
+            mix_read,
             events_tx,
             decode_tx,
             Some(stream_tx),
@@ -343,6 +361,345 @@ impl Harness {
             .filter_map(|(&id, voice)| matches!(voice.status, VoiceStatus::Real(_)).then_some(id))
             .collect()
     }
+}
+
+#[test]
+fn snapshot_volumes_add_in_decibels_and_pop_in_either_order() {
+    for pop_first in [true, false] {
+        let mut h = Harness::new();
+        let first = load_mix(
+            &mut h,
+            "/mixes/first.rvemix",
+            "fade_in = 0.1\nfade_out = 0.2\n[groups.music]\nvolume_db = -6.0\n",
+        );
+        let second = load_mix(
+            &mut h,
+            "/mixes/second.rvemix",
+            "fade_in = 0.1\nfade_out = 0.2\n[groups.music]\nvolume_db = -3.0\n",
+        );
+        assert!((music_gain(&h) - 10.0_f32.powf(-9.0 / 20.0)).abs() < 0.0001);
+
+        let (removed, remaining) = if pop_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        h.handle.pop_mix(removed).unwrap();
+        h.step();
+        let remaining_db = if pop_first { -3.0 } else { -6.0 };
+        assert!((music_gain(&h) - 10.0_f32.powf(remaining_db / 20.0)).abs() < 0.0001);
+        h.handle.pop_mix(remaining).unwrap();
+        h.step();
+        assert!((music_gain(&h) - 1.0).abs() < 0.0001);
+    }
+}
+
+#[test]
+fn snapshots_override_effects_by_activation_order_and_restore_base_effects() {
+    let mut h = Harness::new();
+    let base = AudioGroupEffects {
+        lowpass_hz: 300.0,
+        ..AudioGroupEffects::default()
+    };
+    h.handle.set_group_effects(AudioGroup::Music, base).unwrap();
+    h.step();
+    let first = load_mix(
+        &mut h,
+        "mixes/first.rvemix",
+        "[groups.music]\nlowpass_hz = 1000.0\n",
+    );
+    let second = load_mix(
+        &mut h,
+        "mixes/second.rvemix",
+        "[groups.music]\nvolume_db = -6.0\n",
+    );
+    assert_eq!(
+        h.core
+            .effective_group_state(AudioGroup::Music)
+            .effects
+            .lowpass_hz,
+        1000.0
+    );
+
+    let third = load_mix(
+        &mut h,
+        "mixes/third.rvemix",
+        "[groups.music]\nlowpass_hz = 2000.0\n",
+    );
+    assert_eq!(
+        h.core
+            .effective_group_state(AudioGroup::Music)
+            .effects
+            .lowpass_hz,
+        2000.0
+    );
+    h.handle.pop_mix(third).unwrap();
+    h.step();
+    assert_eq!(
+        h.core
+            .effective_group_state(AudioGroup::Music)
+            .effects
+            .lowpass_hz,
+        1000.0
+    );
+    h.handle.pop_mix(first).unwrap();
+    h.step();
+    assert_eq!(
+        h.core.effective_group_state(AudioGroup::Music).effects,
+        base
+    );
+    h.handle.pop_mix(second).unwrap();
+    h.step();
+    assert_eq!(
+        h.core.effective_group_state(AudioGroup::Music).effects,
+        base
+    );
+}
+
+#[test]
+fn zero_fade_mix_transitions_use_the_click_protection_floor() {
+    let mut h = Harness::new();
+    let id = load_mix(
+        &mut h,
+        "mixes/short.rvemix",
+        "[groups.music]\nvolume_db = -6.0\n",
+    );
+    assert!(h.sent().iter().any(|command| matches!(
+        command,
+        MixerCommand::SetGroupState {
+            group: AudioGroup::Music,
+            fade_seconds,
+            ..
+        } if *fade_seconds == 0.005
+    )));
+    h.handle.pop_mix(id).unwrap();
+    h.step();
+    assert!(h.sent().iter().any(|command| matches!(
+        command,
+        MixerCommand::SetGroupState {
+            group: AudioGroup::Music,
+            volume,
+            fade_seconds,
+            ..
+        } if (*volume - 1.0).abs() < 0.0001 && *fade_seconds == 0.005
+    )));
+}
+
+#[test]
+fn invalid_mix_resource_reports_failure_without_activating_a_snapshot() {
+    let mut h = Harness::new();
+    h.handle.push_mix("mixes/invalid.rvemix").unwrap();
+    h.step();
+    h.reads.send(Ok(b"unexpected = true\n".to_vec())).unwrap();
+    h.step();
+    assert!(h.core.active_mixes.is_empty());
+    assert!(matches!(
+        h.handle.poll_events().as_slice(),
+        [AudioEvent::Failed(message)] if message.contains("invalid mix snapshot")
+    ));
+}
+
+#[test]
+fn event_snapshot_is_active_while_loading_and_is_removed_by_stop_all() {
+    let mut h = Harness::new();
+    let parent = voice(500);
+    let event = sound_event(
+        "mix = \"/mixes/duck.rvemix\"\nroot = { clip = { path = \"/audio/not-loaded.wav\" } }",
+    );
+    let snapshot = Arc::new(MixSnapshot::parse("[groups.music]\nvolume_db = -12.0\n").unwrap());
+    h.handle
+        .play_event_with_mix(
+            parent,
+            "events/duck.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+            Some(snapshot),
+            None,
+        )
+        .unwrap();
+    h.step();
+    let child = *h.core.event_voices[&parent].children.iter().next().unwrap();
+    assert_eq!(h.core.voices[&child].status, VoiceStatus::Loading);
+    assert!((music_gain(&h) - 10.0_f32.powf(-12.0 / 20.0)).abs() < 0.0001);
+
+    h.handle.stop_all().unwrap();
+    h.step();
+    assert!(h.core.active_mixes.is_empty());
+    assert!((music_gain(&h) - 1.0).abs() < 0.0001);
+    assert_eq!(h.handle.poll_events(), vec![AudioEvent::VoiceEnded(parent)]);
+}
+
+#[test]
+fn failed_event_clip_releases_its_mix_snapshot() {
+    let mut h = Harness::new();
+    let parent = voice(501);
+    let event = sound_event(
+        "mix = \"/mixes/duck.rvemix\"\nroot = { clip = { path = \"/audio/broken.wav\" } }",
+    );
+    let snapshot = Arc::new(MixSnapshot::parse("[groups.music]\nvolume_db = -12.0\n").unwrap());
+    h.handle
+        .play_event_with_mix(
+            parent,
+            "events/duck.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+            Some(snapshot),
+            None,
+        )
+        .unwrap();
+    h.step();
+    h.reads.send(Err("truncated".to_owned())).unwrap();
+    h.step();
+    assert!(h.core.active_mixes.is_empty());
+    assert!((music_gain(&h) - 1.0).abs() < 0.0001);
+    assert!(
+        h.handle
+            .poll_events()
+            .contains(&AudioEvent::VoiceEnded(parent))
+    );
+}
+
+#[test]
+fn event_snapshot_covers_virtual_voice_and_is_removed_when_it_finishes() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/short.wav", 4800, 48_000);
+    let parent = voice(502);
+    let event = sound_event(
+        "group = \"music\"\nmix = \"/mixes/duck.rvemix\"\nroot = { clip = { path = \"/audio/short.wav\" } }",
+    );
+    let snapshot = Arc::new(MixSnapshot::parse("[groups.music]\nvolume_db = -12.0\n").unwrap());
+    h.handle
+        .play_event_with_mix(
+            parent,
+            "events/short.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+            Some(snapshot),
+            None,
+        )
+        .unwrap();
+    h.step();
+    let child = *h.core.event_voices[&parent].children.iter().next().unwrap();
+    assert!(h.core.voices[&child].started_before);
+    h.core.device_lost();
+    assert_eq!(h.core.voices[&child].status, VoiceStatus::Virtual);
+    assert!((music_gain(&h) - 10.0_f32.powf(-12.0 / 20.0)).abs() < 0.0001);
+
+    h.advance(Duration::from_millis(120));
+    assert!(h.core.active_mixes.is_empty());
+    assert!((music_gain(&h) - 1.0).abs() < 0.0001);
+    assert_eq!(h.handle.poll_events(), vec![AudioEvent::VoiceEnded(parent)]);
+}
+
+#[test]
+fn snapshot_gain_changes_virtual_voice_selection() {
+    let mut h = Harness::new();
+    h.core.mixer = None;
+    for id in 1..=VOICE_SLOTS as u64 {
+        let path = format!("audio/music-{id}.wav");
+        h.cache_clip(&path, 4800, 48_000);
+        h.handle
+            .play(
+                voice(id),
+                &path,
+                PlayRequest {
+                    group: AudioGroup::Music,
+                    ..request(true)
+                },
+            )
+            .unwrap();
+    }
+    h.cache_clip("audio/effect.wav", 4800, 48_000);
+    h.handle
+        .play(
+            voice(VOICE_SLOTS as u64 + 1),
+            "audio/effect.wav",
+            request(true),
+        )
+        .unwrap();
+    h.step();
+    assert!(!h.core.voices[&voice(VOICE_SLOTS as u64 + 1)].want_real);
+
+    load_mix(
+        &mut h,
+        "mixes/music-duck.rvemix",
+        "[groups.music]\nvolume_db = -12.0\n",
+    );
+    h.advance(SCHEDULE_PERIOD);
+    assert!(h.core.voices[&voice(VOICE_SLOTS as u64 + 1)].want_real);
+    assert!(!h.core.voices[&voice(VOICE_SLOTS as u64)].want_real);
+}
+
+#[test]
+fn device_reopen_restores_snapshot_state_without_a_ramp() {
+    let mut h = Harness::new();
+    let _id = load_mix(
+        &mut h,
+        "/mixes/duck.rvemix",
+        "fade_in = 2.0\n[groups.music]\nvolume_db = -12.0\nlowpass_hz = 800.0\n",
+    );
+    let _ = h.sent();
+    h.core.device_lost();
+    let (producer, mut commands) = RingBuffer::new(MIXER_CAPACITY);
+    h.core.device_opened(producer);
+    let restored: Vec<_> = std::iter::from_fn(|| commands.pop().ok()).collect();
+    assert!(
+        restored.iter().any(|command| matches!(
+            command,
+            MixerCommand::SetGroupState {
+                group: AudioGroup::Music,
+                volume,
+                effects,
+                fade_seconds: 0.0,
+            } if (*volume - 10.0_f32.powf(-12.0 / 20.0)).abs() < 0.0001
+                && effects.lowpass_hz == 800.0
+        )),
+        "{restored:?}"
+    );
+}
+
+#[test]
+fn bridge_scene_replacement_keeps_manual_mix_until_bridge_drop() {
+    let mut h = Harness::new();
+    let id = load_mix(
+        &mut h,
+        "/mixes/room.rvemix",
+        "[groups.ambient]\nvolume_db = -4.0\n",
+    );
+    let document = SceneDocument::parse(
+        "scenes/empty.rvescene",
+        "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+    )
+    .unwrap();
+    let world = World::from_document(&document).unwrap();
+    let mut bridge = AudioBridge::new(h.handle.clone());
+    bridge.scene_replaced(&world, &SoundEventCatalog::default());
+    h.step();
+    assert!(
+        h.core
+            .active_mixes
+            .iter()
+            .any(|active| active.owner == MixOwner::Manual(id))
+    );
+
+    drop(bridge);
+    h.step();
+    assert!(
+        !h.core
+            .active_mixes
+            .iter()
+            .any(|active| active.owner == MixOwner::Manual(id))
+    );
+    assert!((h.core.effective_group_state(AudioGroup::Ambient).gain - 1.0).abs() < 0.0001);
 }
 
 #[test]
@@ -1069,6 +1426,7 @@ fn oversized_file_is_rejected_before_its_bytes_are_read() {
             flag.store(true, AtomicOrdering::Relaxed);
             Ok(Box::new(|| None) as ReadPoll)
         },
+        MAX_CLIP_FILE_BYTES,
     );
     assert!(matches!(poll(), Some(Err(message)) if message.contains("лимита")));
     assert!(!started.load(AtomicOrdering::Relaxed));
@@ -1087,6 +1445,7 @@ fn file_within_the_limit_is_read_once_its_size_is_known() {
             }
         },
         move || Ok(Box::new(|| Some(Ok(vec![1u8, 2, 3, 4]))) as ReadPoll),
+        MAX_CLIP_FILE_BYTES,
     );
     assert!(poll().is_none(), "размер ещё не получен");
     assert!(poll().is_none(), "чтение начато, байт пока нет");

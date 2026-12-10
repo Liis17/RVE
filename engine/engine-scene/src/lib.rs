@@ -10,6 +10,7 @@ pub mod document;
 pub mod light;
 pub mod material_asset;
 pub(crate) mod material_slots_serde;
+pub mod mix_asset;
 pub mod network;
 pub mod params;
 pub mod particles;
@@ -38,6 +39,10 @@ pub use audio::{
 pub use light::ShadowSettings;
 pub use material_asset::{
     LitValues, MaterialAsset, MaterialAssetError, ResolvedAlpha, ResolvedMaterialAsset,
+};
+pub use mix_asset::{
+    MAX_MIX_SNAPSHOT_BYTES, MAX_MIX_VOLUME_DB, MIN_MIX_VOLUME_DB, MIX_SNAPSHOT_EXTENSION,
+    MixGroupSnapshot, MixSnapshot,
 };
 pub use network::{
     MAX_INTERPOLATION_DELAY_MS, MAX_MESSAGE_DEPTH, MAX_MESSAGE_ELEMENTS, MAX_MESSAGE_STRING_BYTES,

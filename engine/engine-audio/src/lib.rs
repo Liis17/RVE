@@ -34,8 +34,9 @@ pub use virtual_voices::MAX_VIRTUAL_VOICES;
 use decode::{MAX_CLIP_FILE_BYTES, decode};
 use engine_resources::{ResourceHandle, ResourceRequest};
 use engine_scene::{
-    AudioGroup, AudioGroupEffects, AudioRolloff, MAX_AUDIO_PITCH, MAX_AUDIO_VOLUME, SoundEvent,
-    VoiceId, evaluate_curve,
+    AudioGroup, AudioGroupEffects, AudioRolloff, MAX_AUDIO_PITCH, MAX_AUDIO_VOLUME,
+    MAX_MIX_SNAPSHOT_BYTES, MIX_SNAPSHOT_EXTENSION, MixSnapshot, SoundEvent, VoiceId,
+    evaluate_curve,
 };
 use flume::Selector;
 use flume::{Receiver, Sender, TrySendError};
@@ -49,9 +50,10 @@ use rtrb::{Consumer, RingBuffer};
 use rtrb::{Producer, PushError};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -69,9 +71,20 @@ const CACHE_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 const READ_POLL: Duration = Duration::from_millis(10);
 const IDLE_POLL: Duration = Duration::from_millis(500);
 const COMMAND_CAPACITY: usize = 1024;
+const MIN_MIX_TRANSITION_SECONDS: f32 = 0.005;
 /// Кольцо команд микшера (поток `rve-audio` → callback).
 const MIXER_CAPACITY: usize = 1024;
 pub const MAX_EVENT_CHILD_VOICES: usize = 2048;
+
+/// Идентификатор микс-снапшота, добавленного через [`AudioHandle::push_mix`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MixId(NonZeroU64);
+
+impl MixId {
+    pub fn get(self) -> u64 {
+        self.0.get()
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct AudioConfig {
@@ -133,6 +146,8 @@ pub(crate) enum Command {
         fade_in: f32,
         params: BTreeMap<String, f32>,
         has_position: bool,
+        mix_snapshot: Option<Arc<MixSnapshot>>,
+        mix_error: Option<String>,
     },
     Stop(VoiceId),
     FadeOut {
@@ -159,6 +174,12 @@ pub(crate) enum Command {
         group: AudioGroup,
         effects: AudioGroupEffects,
     },
+    PushMix {
+        id: MixId,
+        path: String,
+    },
+    PopMix(MixId),
+    ClearBridgeMixes,
     Preload(Vec<String>),
     /// Отвечает, когда поток дошёл до этой команды: все предыдущие уже обработаны.
     Barrier(Sender<()>),
@@ -229,6 +250,7 @@ pub struct AudioHandle {
     lanes: Arc<Mutex<Lanes>>,
     spatial: Arc<Spatial>,
     stopping: Arc<AtomicBool>,
+    next_mix_id: Arc<AtomicU64>,
 }
 
 impl AudioHandle {
@@ -261,6 +283,25 @@ impl AudioHandle {
         params: BTreeMap<String, f32>,
         position: Option<[f32; 3]>,
     ) -> Result<(), AudioError> {
+        self.play_event_with_mix(
+            voice, path, event, volume, fade_in, params, position, None, None,
+        )
+    }
+
+    /// Запускает событие с уже разрешённым снимком его `.rvemix`-зависимости.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn play_event_with_mix(
+        &self,
+        voice: VoiceId,
+        path: &str,
+        event: Option<Arc<SoundEvent>>,
+        volume: f32,
+        fade_in: f32,
+        params: BTreeMap<String, f32>,
+        position: Option<[f32; 3]>,
+        mix_snapshot: Option<Arc<MixSnapshot>>,
+        mix_error: Option<String>,
+    ) -> Result<(), AudioError> {
         let mut lanes = self.locked();
         let emitter = lanes.allocate(voice)?;
         if let Some(position) = position {
@@ -275,11 +316,33 @@ impl AudioHandle {
             fade_in,
             params,
             has_position: position.is_some(),
+            mix_snapshot,
+            mix_error,
         });
         if sent.is_err() {
             lanes.rollback(emitter, voice);
         }
         sent
+    }
+
+    /// Добавляет микс-снапшот до вызова [`Self::pop_mix`]. Чтение ресурса идёт вне callback.
+    pub fn push_mix(&self, path: &str) -> Result<MixId, AudioError> {
+        let raw = self.next_mix_id.fetch_add(1, Ordering::Relaxed);
+        let id = MixId(NonZeroU64::new(raw).expect("счётчик микс-снапшотов не переполняется"));
+        self.send(Command::PushMix {
+            id,
+            path: path.to_owned(),
+        })?;
+        Ok(id)
+    }
+
+    /// Снимает ранее добавленный микс-снапшот.
+    pub fn pop_mix(&self, id: MixId) -> Result<(), AudioError> {
+        self.send(Command::PopMix(id))
+    }
+
+    fn clear_bridge_mixes(&self) -> Result<(), AudioError> {
+        self.send(Command::ClearBridgeMixes)
     }
 
     fn start(
@@ -465,6 +528,7 @@ impl AudioEngine {
             lanes: Arc::clone(&lanes),
             spatial: Arc::clone(&spatial),
             stopping: Arc::clone(&stopping),
+            next_mix_id: Arc::new(AtomicU64::new(1)),
         };
         // Очередь пуста, поэтому отправка стартового режима не может упереться в заполненную очередь.
         if config.mono_output {
@@ -522,7 +586,8 @@ impl AudioEngine {
             log::warn!("поток стриминга звука не запущен: {error}; стрим-клипы не зазвучат");
         }
 
-        let read = read_source(config.resources);
+        let read = read_source(config.resources.clone(), MAX_CLIP_FILE_BYTES);
+        let mix_read = read_source(config.resources, MAX_MIX_SNAPSHOT_BYTES as u64);
         // Открытие устройства передаётся замыканием: тесты подставляют своё.
         #[cfg(feature = "device")]
         let open: Option<OpenOutput<output::Output>> = config.output.then(|| {
@@ -537,6 +602,7 @@ impl AudioEngine {
             lanes,
             spatial,
             read,
+            mix_read,
             events_tx.clone(),
             decode_tx,
             streamer.is_ok().then_some(stream_tx),
@@ -672,6 +738,24 @@ struct EventVoice {
     ended: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum MixOwner {
+    Manual(MixId),
+    Event(VoiceId),
+}
+
+struct ActiveMix {
+    owner: MixOwner,
+    path: String,
+    snapshot: Option<Arc<MixSnapshot>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EffectiveGroupState {
+    gain: f32,
+    effects: AudioGroupEffects,
+}
+
 struct EventChild {
     parent: VoiceId,
     active: bool,
@@ -752,7 +836,9 @@ struct Core {
     lanes: Arc<Mutex<Lanes>>,
     spatial: Arc<Spatial>,
     read: ReadSource,
+    mix_read: ReadSource,
     loading: HashMap<String, ReadPoll>,
+    mix_loading: HashMap<String, ReadPoll>,
     decoding: HashSet<String>,
     cache: HashMap<String, Arc<Clip>>,
     cache_bytes: usize,
@@ -763,6 +849,9 @@ struct Core {
     event_random_history: HashMap<(String, usize), usize>,
     failed_events: HashSet<String>,
     failed_event_params: HashSet<(String, String)>,
+    mix_cache: HashMap<String, Arc<MixSnapshot>>,
+    failed_mixes: HashMap<String, String>,
+    active_mixes: Vec<ActiveMix>,
     random_state: u64,
     /// Логические голоса уже завершены, но слот излучателя ждёт последнего возврата callback-а.
     terminal_slots: HashMap<VoiceId, usize>,
@@ -795,14 +884,18 @@ struct MixerSettings {
 }
 
 impl MixerSettings {
-    fn group_gain(&self, group: AudioGroup) -> f32 {
-        let volume = |group| {
-            self.volumes
-                .iter()
-                .find_map(|&(entry, value)| (entry == group).then_some(value))
-                .unwrap_or(1.0)
-        };
-        volume(AudioGroup::Master) * volume(group)
+    fn group_volume(&self, group: AudioGroup) -> f32 {
+        self.volumes
+            .iter()
+            .find_map(|&(entry, value)| (entry == group).then_some(value))
+            .unwrap_or(1.0)
+    }
+
+    fn group_effects(&self, group: AudioGroup) -> AudioGroupEffects {
+        self.effects
+            .iter()
+            .find_map(|&(entry, effects)| (entry == group).then_some(effects))
+            .unwrap_or_default()
     }
 
     fn commands(&self) -> Vec<MixerCommand> {
@@ -830,6 +923,23 @@ fn remember<T>(entries: &mut Vec<(AudioGroup, T)>, group: AudioGroup, value: T) 
         Some(entry) => entry.1 = value,
         None => entries.push((group, value)),
     }
+}
+
+fn group_from_index(index: usize) -> AudioGroup {
+    match index {
+        0 => AudioGroup::Master,
+        1 => AudioGroup::Music,
+        2 => AudioGroup::Effects,
+        3 => AudioGroup::Ambient,
+        _ => unreachable!("group index is bounded by the four audio groups"),
+    }
+}
+
+fn has_extension(path: &str, expected: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
 }
 
 fn request_for_event_clip(
@@ -878,6 +988,7 @@ impl Core {
         lanes: Arc<Mutex<Lanes>>,
         spatial: Arc<Spatial>,
         read: ReadSource,
+        mix_read: ReadSource,
         events: Sender<AudioEvent>,
         decode_tx: Sender<DecodeJob>,
         stream_tx: Option<Sender<StreamJob>>,
@@ -888,7 +999,9 @@ impl Core {
             lanes,
             spatial,
             read,
+            mix_read,
             loading: HashMap::new(),
+            mix_loading: HashMap::new(),
             decoding: HashSet::new(),
             cache: HashMap::new(),
             cache_bytes: 0,
@@ -899,6 +1012,9 @@ impl Core {
             event_random_history: HashMap::new(),
             failed_events: HashSet::new(),
             failed_event_params: HashSet::new(),
+            mix_cache: HashMap::new(),
+            failed_mixes: HashMap::new(),
+            active_mixes: Vec::new(),
             random_state: random_seed,
             terminal_slots: HashMap::new(),
             mixer: None,
@@ -939,6 +1055,8 @@ impl Core {
                 fade_in,
                 params,
                 has_position,
+                mix_snapshot,
+                mix_error,
             } => self.play_event(
                 voice,
                 emitter,
@@ -948,6 +1066,8 @@ impl Core {
                 fade_in,
                 params,
                 has_position,
+                mix_snapshot,
+                mix_error,
             ),
             Command::Stop(voice) => self.stop(voice, 0.005),
             Command::FadeOut { voice, seconds } => {
@@ -985,13 +1105,28 @@ impl Core {
             }
             Command::SetParam { voice, name, value } => self.set_event_param(voice, name, value),
             Command::SetGroupVolume { group, volume } => {
+                let before = self.effective_group_states();
                 remember(&mut self.settings.volumes, group, volume);
-                self.send_mixer(MixerCommand::SetGroupVolume { group, volume });
+                if self.active_mixes.is_empty() {
+                    self.send_mixer(MixerCommand::SetGroupVolume { group, volume });
+                } else {
+                    self.send_group_state_changes(before, self.effective_group_states(), 0.005);
+                }
             }
             Command::SetGroupEffects { group, effects } => {
+                let before = self.effective_group_states();
                 remember(&mut self.settings.effects, group, effects);
-                self.send_mixer(MixerCommand::SetGroupEffects { group, effects });
+                if self.active_mixes.is_empty() {
+                    self.send_mixer(MixerCommand::SetGroupEffects { group, effects });
+                } else {
+                    self.send_group_state_changes(before, self.effective_group_states(), 0.005);
+                }
             }
+            Command::PushMix { id, path } => {
+                self.begin_mix(MixOwner::Manual(id), &path, None, None)
+            }
+            Command::PopMix(id) => self.remove_mix(MixOwner::Manual(id)),
+            Command::ClearBridgeMixes => self.clear_manual_mixes(),
             Command::Preload(paths) => {
                 for path in paths {
                     self.ensure_loaded(&path);
@@ -1003,6 +1138,221 @@ impl Core {
             Command::Shutdown => return false,
         }
         true
+    }
+
+    fn group_gain(&self, group: AudioGroup) -> f32 {
+        let master = self.effective_group_state(AudioGroup::Master).gain;
+        if group == AudioGroup::Master {
+            master
+        } else {
+            master * self.effective_group_state(group).gain
+        }
+    }
+
+    fn base_group_state(&self, group: AudioGroup) -> EffectiveGroupState {
+        EffectiveGroupState {
+            gain: self.settings.group_volume(group),
+            effects: self.settings.group_effects(group),
+        }
+    }
+
+    fn effective_group_state(&self, group: AudioGroup) -> EffectiveGroupState {
+        let mut volume_db = 0.0;
+        let mut effects = None;
+        for active in &self.active_mixes {
+            let Some(snapshot) = active.snapshot.as_ref() else {
+                continue;
+            };
+            if let Some(settings) = snapshot.group(group) {
+                volume_db += settings.volume_db;
+                if settings.effects.is_some() {
+                    effects = settings.effects;
+                }
+            }
+        }
+        EffectiveGroupState {
+            gain: self.settings.group_volume(group)
+                * 10.0_f32.powf(volume_db.clamp(-160.0, 48.0) / 20.0),
+            effects: effects.unwrap_or_else(|| self.settings.group_effects(group)),
+        }
+    }
+
+    fn effective_group_states(&self) -> [EffectiveGroupState; 4] {
+        std::array::from_fn(|index| self.effective_group_state(group_from_index(index)))
+    }
+
+    fn send_group_state_changes(
+        &mut self,
+        before: [EffectiveGroupState; 4],
+        after: [EffectiveGroupState; 4],
+        fade_seconds: f32,
+    ) {
+        for (index, (old, next)) in before.into_iter().zip(after).enumerate() {
+            if old != next {
+                self.send_mixer(MixerCommand::SetGroupState {
+                    group: group_from_index(index),
+                    volume: next.gain,
+                    effects: next.effects,
+                    fade_seconds,
+                });
+            }
+        }
+    }
+
+    fn begin_mix(
+        &mut self,
+        owner: MixOwner,
+        path: &str,
+        snapshot: Option<Arc<MixSnapshot>>,
+        error: Option<String>,
+    ) {
+        if self.active_mixes.iter().any(|active| active.owner == owner) {
+            return;
+        }
+        let key = path.trim_start_matches('/').to_owned();
+        if !has_extension(&key, MIX_SNAPSHOT_EXTENSION) {
+            self.fail_mix(&key, "path must have .rvemix extension".into());
+            return;
+        }
+        if let Some(snapshot) = snapshot.or_else(|| self.mix_cache.get(&key).cloned()) {
+            self.mix_cache.insert(key.clone(), Arc::clone(&snapshot));
+            self.activate_mix(owner, key, snapshot);
+            return;
+        }
+        if let Some(error) = error {
+            self.fail_mix(&key, error);
+            return;
+        }
+        if self.failed_mixes.contains_key(&key) {
+            return;
+        }
+        self.active_mixes.push(ActiveMix {
+            owner,
+            path: key.clone(),
+            snapshot: None,
+        });
+        self.ensure_mix_loaded(&key);
+    }
+
+    fn activate_mix(&mut self, owner: MixOwner, path: String, snapshot: Arc<MixSnapshot>) {
+        if self.active_mixes.iter().any(|active| active.owner == owner) {
+            return;
+        }
+        let before = self.effective_group_states();
+        let fade_in = snapshot.fade_in.max(MIN_MIX_TRANSITION_SECONDS);
+        self.active_mixes.push(ActiveMix {
+            owner,
+            path,
+            snapshot: Some(snapshot),
+        });
+        let after = self.effective_group_states();
+        self.send_group_state_changes(before, after, fade_in);
+    }
+
+    fn remove_mix(&mut self, owner: MixOwner) {
+        let Some(index) = self
+            .active_mixes
+            .iter()
+            .position(|active| active.owner == owner)
+        else {
+            return;
+        };
+        let before = self.effective_group_states();
+        let removed = self.active_mixes.remove(index);
+        let fade_out = removed
+            .snapshot
+            .map_or(MIN_MIX_TRANSITION_SECONDS, |snapshot| {
+                snapshot.fade_out.max(MIN_MIX_TRANSITION_SECONDS)
+            });
+        let after = self.effective_group_states();
+        self.send_group_state_changes(before, after, fade_out.max(MIN_MIX_TRANSITION_SECONDS));
+    }
+
+    fn clear_manual_mixes(&mut self) {
+        let before = self.effective_group_states();
+        let mut fade_out = 0.0_f32;
+        self.active_mixes.retain(|active| {
+            let manual = matches!(active.owner, MixOwner::Manual(_));
+            if manual {
+                fade_out = fade_out.max(active.snapshot.as_ref().map_or(0.0, |mix| mix.fade_out));
+            }
+            !manual
+        });
+        let after = self.effective_group_states();
+        self.send_group_state_changes(before, after, fade_out.max(MIN_MIX_TRANSITION_SECONDS));
+    }
+
+    fn ensure_mix_loaded(&mut self, path: &str) {
+        if self.mix_cache.contains_key(path)
+            || self.failed_mixes.contains_key(path)
+            || self.mix_loading.contains_key(path)
+        {
+            return;
+        }
+        match (self.mix_read)(path) {
+            Ok(poll) => {
+                self.mix_loading.insert(path.to_owned(), poll);
+            }
+            Err(error) => self.fail_mix(path, error),
+        }
+    }
+
+    fn fail_mix(&mut self, path: &str, error: String) {
+        let key = path.trim_start_matches('/').to_owned();
+        if self.failed_mixes.contains_key(&key) {
+            return;
+        }
+        let message = format!("микс-снапшот /{key}: {error}");
+        log::warn!("{message}");
+        let _ = self.events.send(AudioEvent::Failed(message.clone()));
+        self.failed_mixes.insert(key.clone(), message);
+        self.mix_loading.remove(&key);
+        self.active_mixes
+            .retain(|active| active.path != key || active.snapshot.is_some());
+    }
+
+    fn poll_mix_reads(&mut self) {
+        let mut finished = Vec::new();
+        for (path, poll) in &mut self.mix_loading {
+            if let Some(result) = poll() {
+                finished.push((path.clone(), result));
+            }
+        }
+        for (path, result) in finished {
+            self.mix_loading.remove(&path);
+            match result {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(source) => match MixSnapshot::parse(&source) {
+                        Ok(snapshot) => self.loaded_mix(&path, Arc::new(snapshot)),
+                        Err(error) => self.fail_mix(&path, error),
+                    },
+                    Err(error) => self.fail_mix(&path, format!("file must be UTF-8: {error}")),
+                },
+                Err(error) => self.fail_mix(&path, error),
+            }
+        }
+    }
+
+    fn loaded_mix(&mut self, path: &str, snapshot: Arc<MixSnapshot>) {
+        self.mix_cache
+            .insert(path.to_owned(), Arc::clone(&snapshot));
+        self.failed_mixes.remove(path);
+        let before = self.effective_group_states();
+        let mut activated = false;
+        for active in &mut self.active_mixes {
+            if active.path == path && active.snapshot.is_none() {
+                active.snapshot = Some(Arc::clone(&snapshot));
+                activated = true;
+            }
+        }
+        if activated {
+            let after = self.effective_group_states();
+            self.send_group_state_changes(
+                before,
+                after,
+                snapshot.fade_in.max(MIN_MIX_TRANSITION_SECONDS),
+            );
+        }
     }
 
     fn allocate_playback_id(&mut self) -> PlaybackId {
@@ -1071,6 +1421,8 @@ impl Core {
         fade_in: f32,
         initial_params: BTreeMap<String, f32>,
         has_position: bool,
+        mix_snapshot: Option<Arc<MixSnapshot>>,
+        mix_error: Option<String>,
     ) {
         if self.voices.contains_key(&voice) || self.event_voices.contains_key(&voice) {
             return;
@@ -1126,6 +1478,14 @@ impl Core {
                 ended: false,
             },
         );
+        if let Some(mix_path) = event.mix.as_ref() {
+            self.begin_mix(
+                MixOwner::Event(voice),
+                mix_path.as_str(),
+                mix_snapshot,
+                mix_error,
+            );
+        }
         let resolved = event::resolve(
             &path,
             &event,
@@ -1178,7 +1538,7 @@ impl Core {
                     request,
                     emitter,
                     &self.spatial,
-                    self.settings.group_gain(request.group),
+                    self.group_gain(request.group),
                 ) < gain
             {
                 return;
@@ -1295,11 +1655,13 @@ impl Core {
             return;
         }
         event.ended = true;
+        self.remove_mix(MixOwner::Event(parent));
         let _ = self.events.send(AudioEvent::VoiceEnded(parent));
         self.release_event_if_idle(parent);
     }
 
     fn stop_event(&mut self, parent: VoiceId, seconds: f32) {
+        self.remove_mix(MixOwner::Event(parent));
         let children = self
             .event_voices
             .get(&parent)
@@ -1336,7 +1698,7 @@ impl Core {
 
     fn voice_gain(&self, voice: &LogicalVoice) -> f32 {
         let Some(metadata) = voice.metadata.as_ref() else {
-            return voice.request.volume * self.settings.group_gain(voice.request.group);
+            return voice.request.volume * self.group_gain(voice.request.group);
         };
         let position = self.position_frames(voice);
         let envelope = envelope_gain(&metadata.envelope, position, metadata.sample_rate);
@@ -1351,7 +1713,7 @@ impl Core {
             voice.request.spatial,
             voice.request.spatial_blend,
             voice.request.rolloff,
-            voice.request.volume * self.settings.group_gain(voice.request.group) * envelope,
+            voice.request.volume * self.group_gain(voice.request.group) * envelope,
         )
     }
 
@@ -1616,6 +1978,7 @@ impl Core {
                 Err(message) => self.fail(&path, message),
             }
         }
+        self.poll_mix_reads();
     }
 
     fn decoded(&mut self, decoded: Decoded) {
@@ -1778,6 +2141,8 @@ impl Core {
         for command in self.settings.commands() {
             self.send_mixer(command);
         }
+        let base = std::array::from_fn(|index| self.base_group_state(group_from_index(index)));
+        self.send_group_state_changes(base, self.effective_group_states(), 0.0);
     }
 
     fn send_mixer(&mut self, command: MixerCommand) {
@@ -1917,7 +2282,7 @@ impl Core {
                     voice.request.spatial,
                     voice.request.spatial_blend,
                     voice.request.rolloff,
-                    voice.request.volume * self.settings.group_gain(voice.request.group) * envelope,
+                    voice.request.volume * self.group_gain(voice.request.group) * envelope,
                 );
                 Some(Candidate {
                     voice: id,
@@ -2066,7 +2431,7 @@ impl Core {
             voice.request.spatial,
             voice.request.spatial_blend,
             voice.request.rolloff,
-            voice.request.volume * self.settings.group_gain(voice.request.group) * envelope,
+            voice.request.volume * self.group_gain(voice.request.group) * envelope,
         );
         if select(&[Candidate {
             voice: id,
@@ -2336,6 +2701,7 @@ impl Core {
     fn has_work(&self) -> bool {
         !self.voices.is_empty()
             || !self.loading.is_empty()
+            || !self.mix_loading.is_empty()
             || !self.decoding.is_empty()
             || !self.stream_probes.is_empty()
             || !self.stream_openings.is_empty()
@@ -2557,7 +2923,7 @@ fn stream_source(resources: Option<ResourceHandle>) -> OpenSource {
     }
 }
 
-fn read_source(resources: Option<ResourceHandle>) -> ReadSource {
+fn read_source(resources: Option<ResourceHandle>, max_bytes: u64) -> ReadSource {
     match resources {
         Some(resources) => Box::new(move |path: &str| {
             let mut stat = resources.stat(path).map_err(|error| error.to_string())?;
@@ -2574,7 +2940,7 @@ fn read_source(resources: Option<ResourceHandle>) -> ReadSource {
                     .map(poll_request)
                     .map_err(|error| error.to_string())
             };
-            Ok(guarded_read(size, read))
+            Ok(guarded_read(size, read, max_bytes))
         }),
         None => Box::new(|_path: &str| Err("ресурсы проекта не подключены".to_owned())),
     }
@@ -2585,6 +2951,7 @@ fn read_source(resources: Option<ResourceHandle>) -> ReadSource {
 fn guarded_read(
     mut size: impl FnMut() -> Option<Result<u64, String>> + 'static,
     start_read: impl FnOnce() -> Result<ReadPoll, String> + 'static,
+    max_bytes: u64,
 ) -> ReadPoll {
     let mut start_read = Some(start_read);
     let mut read: Option<ReadPoll> = None;
@@ -2597,9 +2964,9 @@ fn guarded_read(
             Some(Err(message)) => return Some(Err(message)),
             Some(Ok(size)) => size,
         };
-        if size > MAX_CLIP_FILE_BYTES {
+        if size > max_bytes {
             return Some(Err(format!(
-                "файл {size} байт больше лимита {MAX_CLIP_FILE_BYTES} байт"
+                "файл {size} байт больше лимита {max_bytes} байт"
             )));
         }
         // Чтение стартует один раз: после этого ветка `read` выше обрабатывает все опросы.

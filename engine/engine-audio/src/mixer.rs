@@ -117,6 +117,13 @@ pub(crate) enum MixerCommand {
         group: AudioGroup,
         volume: f32,
     },
+    /// Меняет эффективную громкость и эффекты группы с рампой в сэмплах.
+    SetGroupState {
+        group: AudioGroup,
+        volume: f32,
+        effects: AudioGroupEffects,
+        fade_seconds: f32,
+    },
     /// Сводит весь вывод к моно; применяется к следующему блоку.
     SetMonoOutput(bool),
     /// Фильтры и реверберация шины группы; `Master` обрабатывает общую сумму.
@@ -363,6 +370,44 @@ struct EndedQueue {
     len: usize,
 }
 
+#[derive(Clone, Copy)]
+struct GainRamp {
+    current: f32,
+    target: f32,
+    remaining: u32,
+}
+
+impl Default for GainRamp {
+    fn default() -> Self {
+        Self {
+            current: 1.0,
+            target: 1.0,
+            remaining: 0,
+        }
+    }
+}
+
+impl GainRamp {
+    fn set(&mut self, target: f32, frames: u32) {
+        self.target = target;
+        self.remaining = frames;
+        if frames == 0 {
+            self.current = target;
+        }
+    }
+
+    fn next(&mut self) -> f32 {
+        if self.remaining > 0 {
+            self.current += (self.target - self.current) / self.remaining as f32;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.current = self.target;
+            }
+        }
+        self.current
+    }
+}
+
 pub struct Mixer {
     device_rate: u32,
     fade_frames: u32,
@@ -371,7 +416,7 @@ pub struct Mixer {
     /// Вытесненные голоса, которые доигрывают fade-out без полосы и без `VoiceEnded`.
     tails: [Option<Voice>; TAIL_SLOTS],
     /// Индексы [`AudioGroup`]: Master, Music, Effects, Ambient.
-    group_gains: [f32; GROUPS],
+    group_gains: [GainRamp; GROUPS],
     /// Шины групп с эффектами; индекс 0 (Master) обрабатывает общую сумму.
     buses: [Bus; GROUPS],
     /// Сумма голосов каждой группы за блок.
@@ -399,7 +444,7 @@ impl Mixer {
             spatial,
             voices: std::array::from_fn(|_| None),
             tails: std::array::from_fn(|_| None),
-            group_gains: [1.0; GROUPS],
+            group_gains: [GainRamp::default(); GROUPS],
             buses: std::array::from_fn(|_| Bus::new(device_rate)),
             bus_buffers: [[0.0; BLOCK_FRAMES * 2]; GROUPS],
             paused: false,
@@ -479,7 +524,19 @@ impl Mixer {
                 }
             }
             MixerCommand::SetGroupVolume { group, volume } => {
-                self.group_gains[group_index(group)] = volume;
+                self.group_gains[group_index(group)].set(volume, 0);
+            }
+            MixerCommand::SetGroupState {
+                group,
+                volume,
+                effects,
+                fade_seconds,
+            } => {
+                let index = group_index(group);
+                self.group_gains[index]
+                    .set(volume, seconds_to_frames(fade_seconds, self.device_rate));
+                self.buses[index]
+                    .set_with_fade(effects, seconds_to_frames(fade_seconds, self.device_rate));
             }
             MixerCommand::SetMonoOutput(mono) => self.mono_output = mono,
             MixerCommand::SetGroupEffects { group, effects } => {
@@ -667,9 +724,8 @@ impl Mixer {
                 continue;
             };
             let group = group_index(voice.group);
-            let base = self.group_gains[0] * self.group_gains[group];
             let bus = &mut self.bus_buffers[group][..samples];
-            if mix_voice(voice, bus, frames, base, &self.spatial, listener) {
+            if mix_voice(voice, bus, frames, 1.0, &self.spatial, listener) {
                 let voice = self.voices[slot].take().expect("голос найден выше");
                 self.push_ended(voice.playback_id);
                 self.retire(voice);
@@ -680,23 +736,33 @@ impl Mixer {
                 continue;
             };
             let group = group_index(voice.group);
-            let base = self.group_gains[0] * self.group_gains[group];
             let bus = &mut self.bus_buffers[group][..samples];
-            if mix_voice(voice, bus, frames, base, &self.spatial, listener) {
+            if mix_voice(voice, bus, frames, 1.0, &self.spatial, listener) {
                 let voice = self.tails[slot].take().expect("хвост найден выше");
                 self.push_ended(voice.playback_id);
                 self.retire(voice);
             }
         }
         // Голоса группы Master идут прямо в сумму; шина Master обрабатывает её целиком.
-        for group in 0..GROUPS {
+        for (out, value) in stereo.iter_mut().zip(&self.bus_buffers[0][..samples]) {
+            *out += value;
+        }
+        for group in 1..GROUPS {
             let bus = &mut self.bus_buffers[group][..samples];
-            if group != 0 {
-                self.buses[group].process(bus);
+            for frame in 0..frames {
+                let gain = self.group_gains[group].next();
+                bus[frame * 2] *= gain;
+                bus[frame * 2 + 1] *= gain;
             }
+            self.buses[group].process(bus);
             for (out, value) in stereo.iter_mut().zip(bus.iter()) {
                 *out += value;
             }
+        }
+        for frame in 0..frames {
+            let gain = self.group_gains[0].next();
+            stereo[frame * 2] *= gain;
+            stereo[frame * 2 + 1] *= gain;
         }
         self.buses[0].process(stereo);
     }
@@ -747,7 +813,7 @@ impl Mixer {
     /// Текущий множитель группы для тестов и отладки.
     #[cfg(test)]
     pub(crate) fn group_gain(&self, group: AudioGroup) -> f32 {
-        self.group_gains[group_index(group)]
+        self.group_gains[group_index(group)].current
     }
 
     #[cfg(test)]

@@ -23,8 +23,8 @@ use engine_resources::ResourceHandle;
 use engine_scene::document::mesh_collider_model;
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
-    AudioRequest, ObjectHandle, PrefabTemplate, SceneDocument, SoundEventCatalog, VoiceId, World,
-    activity_audio_requests,
+    AudioRequest, MIX_SNAPSHOT_EXTENSION, ObjectHandle, PrefabTemplate, SceneDocument,
+    SoundEventCatalog, VoiceId, World, activity_audio_requests,
 };
 use engine_script::{
     CommandError, PrefabCatalog, PrefabKind, PrefabRequest, PrefabSpec, PreparedUi, RumbleRequest,
@@ -174,6 +174,49 @@ impl PlayPrefabs {
             let label = format!("/{}", path.as_str());
             let source = read_resource_text(resources, &label)?;
             catalog.parse_and_insert(path.as_str(), &source)?;
+        }
+        let mut mix_paths = world
+            .asset_paths()
+            .iter()
+            .chain(
+                self.templates
+                    .values()
+                    .flat_map(|template| template.assets().iter().map(|asset| &asset.path)),
+            )
+            .filter(|path| {
+                Path::new(path.as_str())
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case(MIX_SNAPSHOT_EXTENSION))
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        for (_, event) in catalog.iter() {
+            mix_paths.extend(
+                event
+                    .dependencies()
+                    .into_iter()
+                    .filter(|path| {
+                        Path::new(path.as_str())
+                            .extension()
+                            .is_some_and(|extension| {
+                                extension.eq_ignore_ascii_case(MIX_SNAPSHOT_EXTENSION)
+                            })
+                    })
+                    .cloned(),
+            );
+        }
+        for path in mix_paths {
+            let label = format!("/{}", path.as_str());
+            match read_resource_text(resources, &label) {
+                Ok(source) => {
+                    if let Err(error) = catalog.parse_mix_and_insert(path.as_str(), &source) {
+                        catalog.insert_mix_failure(path.as_str(), error);
+                    }
+                }
+                Err(error) => {
+                    catalog.insert_mix_failure(path.as_str(), error);
+                }
+            }
         }
         Ok(catalog)
     }

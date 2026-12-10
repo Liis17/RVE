@@ -99,3 +99,87 @@ fn filter_recovers_from_non_finite_input() {
     bus.process(&mut after);
     assert!(after.iter().all(|value| value.is_finite()));
 }
+
+#[test]
+fn filter_enable_and_disable_ramp_without_sample_jumps() {
+    for effects in [
+        AudioGroupEffects {
+            lowpass_hz: 120.0,
+            ..AudioGroupEffects::default()
+        },
+        AudioGroupEffects {
+            highpass_hz: 1200.0,
+            ..AudioGroupEffects::default()
+        },
+    ] {
+        let mut bus = Bus::new(RATE);
+        let mut signal = sine(440.0, 2560);
+        bus.process(&mut signal[..512 * 2]);
+        bus.set_with_fade(effects, (RATE as f32 * 0.02) as u32);
+        bus.process(&mut signal[512 * 2..1536 * 2]);
+        bus.set_with_fade(AudioGroupEffects::default(), (RATE as f32 * 0.02) as u32);
+        bus.process(&mut signal[1536 * 2..]);
+        let (max_delta, frame) = max_adjacent_delta_with_frame(&signal);
+        assert!(
+            max_delta < 0.15,
+            "{effects:?}, frame {frame}, delta {max_delta}"
+        );
+        assert!(bus.is_bypassed());
+    }
+}
+
+#[test]
+fn reverb_wet_ramps_in_and_out_without_sample_jumps() {
+    let mut bus = Bus::new(RATE);
+    let mut signal = sine(440.0, 2560);
+    bus.process(&mut signal[..512 * 2]);
+    bus.set_with_fade(
+        AudioGroupEffects {
+            reverb: Some(AudioReverb {
+                room_size: 0.7,
+                damping: 0.4,
+                wet: 0.8,
+            }),
+            ..AudioGroupEffects::default()
+        },
+        (RATE as f32 * 0.02) as u32,
+    );
+    bus.process(&mut signal[512 * 2..1536 * 2]);
+
+    bus.set_with_fade(AudioGroupEffects::default(), (RATE as f32 * 0.02) as u32);
+    bus.process(&mut signal[1536 * 2..]);
+    assert!(max_adjacent_delta(&signal) < 0.15);
+    assert!(bus.is_bypassed());
+}
+
+fn max_adjacent_delta(stereo: &[f32]) -> f32 {
+    stereo
+        .as_chunks::<2>()
+        .0
+        .windows(2)
+        .flat_map(|frames| {
+            [
+                (frames[1][0] - frames[0][0]).abs(),
+                (frames[1][1] - frames[0][1]).abs(),
+            ]
+        })
+        .fold(0.0, f32::max)
+}
+
+fn max_adjacent_delta_with_frame(stereo: &[f32]) -> (f32, usize) {
+    stereo
+        .as_chunks::<2>()
+        .0
+        .windows(2)
+        .enumerate()
+        .map(|(frame, pair)| {
+            (
+                (pair[1][0] - pair[0][0])
+                    .abs()
+                    .max((pair[1][1] - pair[0][1]).abs()),
+                frame,
+            )
+        })
+        .max_by(|left, right| left.0.total_cmp(&right.0))
+        .unwrap_or((0.0, 0))
+}

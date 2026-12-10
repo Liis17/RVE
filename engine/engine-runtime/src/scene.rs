@@ -19,10 +19,11 @@ use engine_render::{
 use engine_resources::ResourceHandle;
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
-    AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, MaterialAlphaMode,
-    MaterialAsset, MaterialOverride, MeshRenderer, ObjectHandle, ParticleEmitterComponent,
-    PrefabTemplate, SceneDocument, SceneError, ShaderAsset, ShaderColorSpace, ShaderLighting,
-    ShaderPropertyKind, SoundEventCatalog, TextureFallback, World, expand,
+    AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, MIX_SNAPSHOT_EXTENSION,
+    MaterialAlphaMode, MaterialAsset, MaterialOverride, MeshRenderer, ObjectHandle,
+    ParticleEmitterComponent, PrefabTemplate, SceneDocument, SceneError, ShaderAsset,
+    ShaderColorSpace, ShaderLighting, ShaderPropertyKind, SoundEventCatalog, TextureFallback,
+    World, expand,
 };
 use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_process};
 use engine_scene_render::particle_emitter_desc;
@@ -388,6 +389,50 @@ pub(crate) fn load_scene_interruptible(
         check_scene_interrupted(interrupted)?;
         let source = classify_scene_load(read_utf8(resources, &format!("/{path}")), interrupted)?;
         classify_scene_load(sound_events.parse_and_insert(path, &source), interrupted)?;
+    }
+    let mut mix_paths = world
+        .asset_paths()
+        .iter()
+        .filter(|path| {
+            Path::new(path.as_str())
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(MIX_SNAPSHOT_EXTENSION))
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for (_, event) in sound_events.iter() {
+        mix_paths.extend(
+            event
+                .dependencies()
+                .into_iter()
+                .filter(|path| {
+                    Path::new(path.as_str())
+                        .extension()
+                        .is_some_and(|extension| {
+                            extension.eq_ignore_ascii_case(MIX_SNAPSHOT_EXTENSION)
+                        })
+                })
+                .cloned(),
+        );
+    }
+    for path in mix_paths {
+        check_scene_interrupted(interrupted)?;
+        let label = format!("/{}", path.as_str());
+        let source = match read_utf8(resources, &label) {
+            Ok(source) => source,
+            Err(_) if interrupted() => return Err(LoadError::Interrupted),
+            Err(error) => {
+                let message = format!("{label}: {error}");
+                log::warn!("{message}");
+                sound_events.insert_mix_failure(path.as_str(), message);
+                continue;
+            }
+        };
+        check_scene_interrupted(interrupted)?;
+        if let Err(error) = sound_events.parse_mix_and_insert(path.as_str(), &source) {
+            log::warn!("{error}");
+            sound_events.insert_mix_failure(path.as_str(), error);
+        }
     }
     classify_scene_load(
         world
@@ -3066,12 +3111,13 @@ id = "camera"
         let project = TempProject::new();
         project.write(
             "scene.rvescene",
-            format!("[[assets]]\npath = \"/audio/step.rvesound\"\n{CAMERA_SCENE}").as_bytes(),
+            format!("[[assets]]\npath = \"/audio/step.rvesound\"\n[[assets]]\npath = \"/audio/missing.rvemix\"\n{CAMERA_SCENE}").as_bytes(),
         );
         project.write(
             "audio/step.rvesound",
-            b"group = \"effects\"\nroot = { clip = { path = \"/audio/step.wav\" } }\n",
+            b"group = \"effects\"\nmix = \"/audio/duck.rvemix\"\nroot = { clip = { path = \"/audio/step.wav\" } }\n",
         );
+        project.write("audio/duck.rvemix", b"[groups.music]\nvolume_db = -8.0\n");
         let resources = LooseResources::new(project.root());
         let prepared = load_scene(
             &resources.system.handle(),
@@ -3081,6 +3127,22 @@ id = "camera"
         )
         .unwrap();
         assert!(prepared.sound_events.get("audio/step.rvesound").is_some());
+        assert_eq!(
+            prepared
+                .sound_events
+                .get_mix_shared("audio/duck.rvemix")
+                .unwrap()
+                .group(engine_scene::AudioGroup::Music)
+                .unwrap()
+                .volume_db,
+            -8.0
+        );
+        assert!(
+            prepared
+                .sound_events
+                .mix_failure("audio/missing.rvemix")
+                .is_some()
+        );
 
         let invalid_project = TempProject::new();
         invalid_project.write(

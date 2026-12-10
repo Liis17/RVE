@@ -1,6 +1,7 @@
 //! Формат звуковых событий `.rvesound` и каталог событий сцены.
 
 use crate::audio::{AudioGroup, AudioRolloff, MAX_AUDIO_PITCH, MAX_AUDIO_VOLUME};
+use crate::mix_asset::{MIX_SNAPSHOT_EXTENSION, MixSnapshot};
 use engine_files::VirtualPath;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -176,6 +177,8 @@ impl SoundNode {
 #[derive(Clone, Default)]
 pub struct SoundEventCatalog {
     events: HashMap<String, Arc<SoundEvent>>,
+    mix_snapshots: HashMap<String, Arc<MixSnapshot>>,
+    mix_failures: HashMap<String, String>,
 }
 
 impl SoundEventCatalog {
@@ -203,6 +206,46 @@ impl SoundEventCatalog {
 
     pub fn extend(&mut self, other: &Self) {
         self.events.extend(other.events.clone());
+        for (path, snapshot) in &other.mix_snapshots {
+            self.mix_failures.remove(path);
+            self.mix_snapshots
+                .insert(path.clone(), Arc::clone(snapshot));
+        }
+        for (path, error) in &other.mix_failures {
+            self.mix_snapshots.remove(path);
+            self.mix_failures.insert(path.clone(), error.clone());
+        }
+    }
+
+    pub fn parse_mix_and_insert(&mut self, path: &str, source: &str) -> Result<(), String> {
+        if !has_extension(path, MIX_SNAPSHOT_EXTENSION) {
+            return Err(format!(
+                "{path}: mix snapshot path must have .{MIX_SNAPSHOT_EXTENSION} extension"
+            ));
+        }
+        let snapshot = MixSnapshot::parse(source).map_err(|error| format!("{path}: {error}"))?;
+        let key = path.trim_start_matches('/').to_owned();
+        self.mix_failures.remove(&key);
+        self.mix_snapshots.insert(key, Arc::new(snapshot));
+        Ok(())
+    }
+
+    pub fn insert_mix_failure(&mut self, path: &str, error: String) {
+        let key = path.trim_start_matches('/').to_owned();
+        self.mix_snapshots.remove(&key);
+        self.mix_failures.insert(key, error);
+    }
+
+    pub fn get_mix_shared(&self, path: &str) -> Option<Arc<MixSnapshot>> {
+        self.mix_snapshots
+            .get(path.trim_start_matches('/'))
+            .cloned()
+    }
+
+    pub fn mix_failure(&self, path: &str) -> Option<&str> {
+        self.mix_failures
+            .get(path.trim_start_matches('/'))
+            .map(String::as_str)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &SoundEvent)> {
@@ -210,6 +253,13 @@ impl SoundEventCatalog {
             .iter()
             .map(|(path, event)| (path.as_str(), event.as_ref()))
     }
+}
+
+fn has_extension(path: &str, expected: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
 }
 
 impl<'de> Deserialize<'de> for SoundEvent {
@@ -712,7 +762,7 @@ fn validate_event(event: &SoundEvent) -> Result<(), String> {
         std::path::Path::new(path.as_str())
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_none_or(|extension| !extension.eq_ignore_ascii_case("rvemix"))
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case(MIX_SNAPSHOT_EXTENSION))
     }) {
         return Err("mix path must have .rvemix extension".into());
     }
@@ -976,5 +1026,47 @@ mod tests {
         let mut catalog = SoundEventCatalog::default();
         catalog.insert("/events/hit.rvesound", event);
         assert!(catalog.get("events/hit.rvesound").is_some());
+    }
+
+    #[test]
+    fn event_catalog_caches_mix_snapshots_and_load_failures() {
+        let mut catalog = SoundEventCatalog::default();
+        catalog
+            .parse_mix_and_insert("/mixes/room.rvemix", "[groups.ambient]\nvolume_db = -4.0\n")
+            .unwrap();
+        assert_eq!(
+            catalog
+                .get_mix_shared("mixes/room.rvemix")
+                .unwrap()
+                .group(AudioGroup::Ambient)
+                .unwrap()
+                .volume_db,
+            -4.0
+        );
+        assert!(catalog.parse_mix_and_insert("mixes/room.txt", "").is_err());
+        catalog.insert_mix_failure("mixes/missing.rvemix", "not found".to_owned());
+        assert_eq!(
+            catalog.mix_failure("/mixes/missing.rvemix"),
+            Some("not found")
+        );
+    }
+
+    #[test]
+    fn event_catalog_extend_replaces_a_mix_snapshot_or_its_failure() {
+        let mut catalog = SoundEventCatalog::default();
+        catalog.insert_mix_failure("mixes/room.rvemix", "missing".to_owned());
+        let mut loaded = SoundEventCatalog::default();
+        loaded
+            .parse_mix_and_insert("mixes/room.rvemix", "[groups.music]\nvolume_db = -4.0\n")
+            .unwrap();
+        catalog.extend(&loaded);
+        assert!(catalog.get_mix_shared("mixes/room.rvemix").is_some());
+        assert_eq!(catalog.mix_failure("mixes/room.rvemix"), None);
+
+        let mut failed = SoundEventCatalog::default();
+        failed.insert_mix_failure("mixes/room.rvemix", "unreadable".to_owned());
+        catalog.extend(&failed);
+        assert!(catalog.get_mix_shared("mixes/room.rvemix").is_none());
+        assert_eq!(catalog.mix_failure("mixes/room.rvemix"), Some("unreadable"));
     }
 }

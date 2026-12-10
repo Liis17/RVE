@@ -152,6 +152,56 @@ fn group_and_master_volumes_multiply_voice_volume() {
 }
 
 #[test]
+fn master_group_voices_reach_the_output() {
+    let mut mixer = mixer();
+    play(
+        &mut mixer,
+        1,
+        0,
+        sine_clip(440.0, RATE as usize),
+        PlayRequest {
+            group: AudioGroup::Master,
+            ..request(true)
+        },
+    );
+    let out = render_mono(&mut mixer, 512);
+    assert!(out.iter().any(|sample| sample.abs() > 0.2));
+}
+
+#[test]
+fn snapshot_group_gain_and_filter_ramp_over_samples() {
+    let mut mixer = mixer();
+    mixer.apply(MixerCommand::SetGroupState {
+        group: AudioGroup::Music,
+        volume: 0.0,
+        effects: effects_lowpass(120.0),
+        fade_seconds: 0.02,
+    });
+    play(
+        &mut mixer,
+        1,
+        0,
+        sine_clip(440.0, RATE as usize),
+        PlayRequest {
+            group: AudioGroup::Music,
+            ..request(true)
+        },
+    );
+    let out = render_mono(&mut mixer, 1024);
+    let max_delta = out
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0, f32::max);
+    assert!(max_delta < 0.2, "sample jump: {max_delta}");
+    assert!(
+        out[1000].abs() < 0.05,
+        "filtered tail after fade is small: {}",
+        out[1000]
+    );
+    assert_eq!(mixer.group_gain(AudioGroup::Music), 0.0);
+}
+
+#[test]
 fn attenuation_is_full_inside_min_zero_at_max_and_beyond() {
     let distances = Distances {
         min: 2.0,

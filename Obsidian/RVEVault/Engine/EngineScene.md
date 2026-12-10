@@ -136,11 +136,17 @@ Parent: [[Index]]
 
 ## Звуковое событие
 
-Файл `.rvesound` — TOML-описание одного графа воспроизведения, объявленного в `[[assets]]`. `engine-scene/src/sound_asset.rs` разбирает настройки события (`group`, `looping`, `spatial_blend`, `min_distance`, `max_distance`, `rolloff`, `pitch`, `stream`, `force_mono`, необязательный `mix`) и узел `root`. `mix` сохраняет путь `.rvemix`, но шаг звуковых шин его пока не применяет.
+Файл `.rvesound` — TOML-описание одного графа воспроизведения, объявленного в `[[assets]]`. `engine-scene/src/sound_asset.rs` разбирает настройки события (`group`, `looping`, `spatial_blend`, `min_distance`, `max_distance`, `rolloff`, `pitch`, `stream`, `force_mono`, необязательный `mix`) и узел `root`. `mix` ссылается на `.rvemix`; путь входит в `SoundEvent::dependencies()` и упаковывается вместе с событием. `engine-runtime` и Play загружают такие зависимости в `SoundEventCatalog`.
 
 Узел задаётся одной inline-таблицей: `clip = { path = "/audio/hit.wav" }`, `layer = { children = [...] }`, `random = { weights = [...], no_repeat = true, children = [...] }` или `switch = { param = "mode", cases = [{ value = 1.0, node = { ... } }], default = { ... } }`. `switch` выбирается при старте события по точному значению параметра; позже смена параметра меняет кривые уже звучащих детей, но не переключает ветку. `[parameters.name]` задаёт `min`, `max`, `default`. Любой узел может иметь `volume_db_random = [min, max]`, `pitch_random = [min, max]`, `volume_by = { param, points = [[x, y], ...] }` и `pitch_by` с тем же форматом; кривые линейные, крайние значения за пределами узлов ограничиваются концами.
 
 Разбор проверяет ссылки параметров, диапазоны и порядок точек. Ограничения до построения графа: глубина 16, 256 узлов, 64 параметра и 32 точки кривой. `SoundEvent::dependencies()` возвращает клипы графа и путь `mix`, а `clip_paths()` — только WAV/Ogg клипы. `rve-build` рекурсивно упаковывает эти зависимости вместе с владельцем события.
+
+## Микс-снапшот `.rvemix`
+
+`engine/engine-scene/src/mix_asset.rs` разбирает TOML-снапшот шины. Корневые поля `fade_in` и `fade_out` задают переход в секундах (`0..=60`, по умолчанию 0). Таблицы `[groups.master]`, `[groups.music]`, `[groups.effects]`, `[groups.ambient]` могут задавать `volume_db` (−80..24, по умолчанию 0), `lowpass_hz`, `highpass_hz` и вложенную `[groups.<group>.reverb]` с `room_size`, `damping`, `wet`. Эффекты проверяются `group_effects_problem`, как для `set_group_effects`; неуказанные эффекты не переопределяются. Размер файла ограничен 64 КиБ, неизвестные поля и значения вне диапазона отклоняются.
+
+Сцена объявляет `.rvemix` в `[[assets]]`, если файл нужен `.rvesound` или `AudioHandle::push_mix`. Отсутствующий или некорректный снимок не отменяет загрузку сцены: ошибка хранится в каталоге, runtime пишет предупреждение, а при запуске использующего снимок события аудиопоток выдаёт `AudioEvent::Failed`.
 
 ## Аниматор
 

@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "engine-audio"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cpal",
  "engine-files",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.42.0"
+version = "0.43.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "blake3",
  "engine-files",
@@ -3927,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.54.0"
+version = "0.55.0"
 dependencies = [
  "base64",
  "blake3",
