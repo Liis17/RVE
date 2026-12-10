@@ -3,6 +3,7 @@ mod content;
 mod debug_overlay;
 mod physics;
 mod scene;
+mod terrain_scene;
 
 use benchmark::{
     BenchmarkOptions, BenchmarkRecorder, DEFAULT_WARMUP_FRAMES, MAX_MEASURED_FRAMES, Observation,
@@ -29,17 +30,20 @@ use engine_scene::{
 use engine_window::{PhysicalSize, Window, WindowConfig, WindowHandler, run};
 use glam::{Mat4, Vec3};
 use physics::{StepStats, StressPhysics};
-use scene::Scene;
+use scene::{Scene, TerrainCameraMode};
 use std::collections::HashMap;
 use std::env;
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use terrain_scene::{TerrainShowcase, TerrainTiling};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress] [--model /путь.fbx] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
+const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-camera flyover|flat|slope] [--capture /путь.png] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
 const RESIZE_SIZE: PhysicalSize<u32> = PhysicalSize::new(960, 540);
 const RESTORE_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 720);
 
@@ -57,6 +61,11 @@ struct Options {
     environment: Option<EnvironmentMode>,
     /// Показывать панель FPS, памяти и загрузки CPU/GPU.
     debug_overlay: bool,
+    /// Альтернативный вид renderer; применяется к сцене terrain.
+    debug_view: DebugView,
+    terrain_tiling: TerrainTiling,
+    terrain_camera: TerrainCameraMode,
+    capture_path: Option<PathBuf>,
     benchmark: Option<BenchmarkOptions>,
 }
 
@@ -82,6 +91,10 @@ where
     let mut texture = None;
     let mut environment = None;
     let mut debug_overlay = false;
+    let mut debug_view = None;
+    let mut terrain_tiling = None;
+    let mut terrain_camera = None;
+    let mut capture_path = None;
     let mut benchmark_json = None;
     let mut warmup_frames = None;
     while let Some(argument) = args.next() {
@@ -168,17 +181,67 @@ where
                 }
                 debug_overlay = true;
             }
+            "--debug-view" => {
+                if debug_view.is_some() {
+                    return Err("флаг --debug-view указан повторно".to_owned());
+                }
+                let value = args
+                    .next()
+                    .ok_or_else(|| "после --debug-view требуется режим".to_owned())?;
+                debug_view = Some(match value.as_str() {
+                    "lit" => DebugView::Lit,
+                    "wireframe" => DebugView::Wireframe,
+                    "normals" => DebugView::Normals,
+                    "overdraw" => DebugView::Overdraw,
+                    "lod" => DebugView::LodLevels,
+                    "cascades" => DebugView::ShadowCascades,
+                    _ => return Err(format!("неизвестный режим --debug-view: {value}")),
+                });
+            }
+            "--terrain-tiling" => {
+                if terrain_tiling.is_some() {
+                    return Err("флаг --terrain-tiling указан повторно".to_owned());
+                }
+                let value = args.next().ok_or_else(|| {
+                    "после --terrain-tiling требуется plain или voronoi".to_owned()
+                })?;
+                terrain_tiling = Some(
+                    TerrainTiling::parse(&value)
+                        .ok_or_else(|| format!("неизвестный режим --terrain-tiling: {value}"))?,
+                );
+            }
+            "--terrain-camera" => {
+                if terrain_camera.is_some() {
+                    return Err("флаг --terrain-camera указан повторно".to_owned());
+                }
+                let value = args.next().ok_or_else(|| {
+                    "после --terrain-camera требуется flyover, flat или slope".to_owned()
+                })?;
+                terrain_camera = Some(
+                    TerrainCameraMode::parse(&value)
+                        .ok_or_else(|| format!("неизвестный режим --terrain-camera: {value}"))?,
+                );
+            }
+            "--capture" => {
+                if capture_path.is_some() {
+                    return Err("флаг --capture указан повторно".to_owned());
+                }
+                let value = args
+                    .next()
+                    .ok_or_else(|| "после --capture требуется путь к PNG".to_owned())?;
+                capture_path = Some(PathBuf::from(value));
+            }
             "--scene" => {
                 if scene.is_some() {
                     return Err("флаг --scene указан повторно".to_owned());
                 }
                 let value = args.next().ok_or_else(|| {
-                    "после --scene требуется triangle, cube, shadows, materials, clustered, particles или stress"
+                    "после --scene требуется triangle, cube, shadows, materials, clustered, particles, stress или terrain"
                         .to_owned()
                 })?;
                 scene = Some(Scene::parse(&value).ok_or_else(|| {
                     format!(
-                        "неизвестная сцена: {value}; доступны triangle, cube, shadows, materials и clustered"
+                        "неизвестная сцена: {value}; доступны triangle, cube, shadows, materials, clustered, particles, stress и terrain"
                     )
                 })?);
             }
@@ -253,6 +316,14 @@ where
     if scene == Some(Scene::Triangle) && model.is_some() {
         return Err("--scene triangle нельзя сочетать с --model".to_owned());
     }
+    if scene != Some(Scene::Terrain)
+        && (debug_view.is_some() || terrain_tiling.is_some() || terrain_camera.is_some())
+    {
+        return Err(
+            "--debug-view, --terrain-tiling и --terrain-camera доступны только с --scene terrain"
+                .to_owned(),
+        );
+    }
     if resize_test && frames.is_some_and(|count| count < 120) {
         return Err("с --resize-test значение --frames должно быть не меньше 120".to_owned());
     }
@@ -283,6 +354,9 @@ where
             })
         }
     };
+    if capture_path.is_some() && benchmark.is_some() {
+        return Err("--capture нельзя сочетать с --benchmark-json".to_owned());
+    }
     Ok(Options {
         frames,
         render_scale,
@@ -294,6 +368,10 @@ where
         texture,
         environment,
         debug_overlay,
+        debug_view: debug_view.unwrap_or(DebugView::Lit),
+        terrain_tiling: terrain_tiling.unwrap_or_default(),
+        terrain_camera: terrain_camera.unwrap_or_default(),
+        capture_path,
         benchmark,
     })
 }
@@ -316,6 +394,41 @@ fn load_post_process(
     PostProcessSettings::parse(path, &source)
         .map(Some)
         .map_err(|error| error.to_string())
+}
+
+fn validate_capture_path(path: &Path) -> Result<(), String> {
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+    {
+        return Err("--capture должен указывать на файл .png".to_owned());
+    }
+    if path.exists() {
+        return Err(format!("файл захвата уже существует: {}", path.display()));
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match std::fs::metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(format!("{} не является каталогом", parent.display())),
+        Err(error) => Err(format!("каталог {} недоступен: {error}", parent.display())),
+    }
+}
+
+fn write_capture(path: &Path, image: &engine_render::CapturedImage) -> Result<(), String> {
+    let file = File::create(path)
+        .map_err(|error| format!("cannot create capture {}: {error}", path.display()))?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|error| format!("cannot encode capture {}: {error}", path.display()))?;
+    writer
+        .write_image_data(&image.rgba8)
+        .map_err(|error| format!("cannot write capture {}: {error}", path.display()))
 }
 
 /// Читает 3D LUT `.cube`, на которую ссылается цветокоррекция постобработки; `None` без LUT.
@@ -578,6 +691,7 @@ fn create_particle_emitters(renderer: &mut Renderer) -> Result<Vec<ParticleEmitt
 struct Sandbox {
     renderer: Option<Renderer>,
     content: Content,
+    terrain: Option<TerrainShowcase>,
     environment_source: Option<EnvironmentSource>,
     environment: Option<EnvironmentId>,
     camera_settings: CameraSettings,
@@ -608,6 +722,9 @@ struct Sandbox {
     profile_summary: ProfileSummary,
     /// Замеры `--benchmark-json`; создаются после появления renderer.
     benchmark: Option<BenchmarkRecorder>,
+    capture_pending: bool,
+    capture_completed: bool,
+    capture_wait_frames: u32,
     /// Физика сцены `stress`; `None` для остальных сцен.
     stress: Option<StressPhysics>,
     failure: Option<String>,
@@ -666,19 +783,21 @@ impl ProfileSummary {
 impl Sandbox {
     fn new(
         options: Options,
-        content: Content,
+        mut content: Content,
         mut camera_settings: CameraSettings,
         environment_source: Option<EnvironmentSource>,
         present_mode: Option<BootstrapPresentMode>,
         pipeline_cache_path: Option<PathBuf>,
         pipeline_cache: Vec<u8>,
     ) -> Self {
+        content.terrain_camera = options.terrain_camera;
         if let Some(render_scale) = options.render_scale {
             camera_settings.render.render_scale = render_scale;
         }
         Self {
             renderer: None,
             content,
+            terrain: None,
             environment_source,
             environment: None,
             camera_settings,
@@ -703,6 +822,9 @@ impl Sandbox {
             particle_emitters: Vec::new(),
             profile_summary: ProfileSummary::default(),
             benchmark: None,
+            capture_pending: false,
+            capture_completed: false,
+            capture_wait_frames: 0,
             stress: None,
             failure: None,
         }
@@ -956,6 +1078,12 @@ impl WindowHandler for Sandbox {
                     self.failure = Some(error);
                     return false;
                 }
+                if let Some(terrain) = self.terrain.as_mut()
+                    && let Err(error) = terrain.upload(&mut renderer)
+                {
+                    self.failure = Some(error);
+                    return false;
+                }
                 if let Some(source) = &self.environment_source {
                     match renderer.create_environment(source) {
                         Ok(environment) => self.environment = Some(environment),
@@ -988,6 +1116,10 @@ impl WindowHandler for Sandbox {
                         self.reflex,
                     ));
                 }
+                if self.options.capture_path.is_some() {
+                    renderer.request_window_capture();
+                    self.capture_pending = true;
+                }
                 self.renderer = Some(renderer);
                 true
             }
@@ -1015,6 +1147,16 @@ impl WindowHandler for Sandbox {
             latency.marker(frame_id, LatencyMarker::SimulationEnd);
         }
         let elapsed = self.time.elapsed().as_secs_f32();
+        if self.content.terrain_camera == TerrainCameraMode::Flyover
+            && let Some(terrain) = self.terrain.as_mut()
+            && let Some(renderer) = self.renderer.as_mut()
+            && let Err(error) = terrain.advance(renderer, elapsed)
+        {
+            self.failure = Some(error);
+            return false;
+        }
+        let scene_elapsed = self.content.terrain_camera.scene_time(elapsed);
+        let capture_path = self.options.capture_path.clone();
         let Some(renderer) = self.renderer.as_mut() else {
             self.failure = Some("рендерер отсутствует".to_owned());
             return false;
@@ -1022,7 +1164,7 @@ impl WindowHandler for Sandbox {
         let models = match self.stress.as_ref() {
             // Копии `stress` берут позы физики; `model` сохраняет подгонку модели (fit).
             Some(stress) => {
-                let model = self.content.model(elapsed);
+                let model = self.content.model(scene_elapsed);
                 let (current, previous) = stress.frame_transforms();
                 current
                     .iter()
@@ -1037,10 +1179,13 @@ impl WindowHandler for Sandbox {
             }
             None => self
                 .content
-                .models(elapsed)
+                .models(scene_elapsed)
                 .zip(
-                    self.content
-                        .models(self.previous_elapsed.unwrap_or(elapsed)),
+                    self.content.models(
+                        self.content
+                            .terrain_camera
+                            .scene_time(self.previous_elapsed.unwrap_or(elapsed)),
+                    ),
                 )
                 .map(|(model, previous)| (model.to_cols_array_2d(), previous.to_cols_array_2d()))
                 .collect::<Vec<_>>(),
@@ -1077,21 +1222,23 @@ impl WindowHandler for Sandbox {
             None => &[],
         };
         let shadow_cascades = self.content.shadow_cascades(
-            elapsed,
+            scene_elapsed,
             self.size.width,
             self.size.height,
             self.camera_settings,
         );
         let view_projection = self.content.view_projection(
-            elapsed,
+            scene_elapsed,
             self.size.width,
             self.size.height,
             self.camera_settings,
         );
-        let (view, projection) = self
-            .content
-            .motion
-            .camera_at(elapsed, self.camera_settings)
+        let camera = self.content.motion.camera_at_with_terrain_mode(
+            scene_elapsed,
+            self.camera_settings,
+            self.content.terrain_camera,
+        );
+        let (view, projection) = camera
             .map(|camera| {
                 (
                     camera.view(),
@@ -1108,6 +1255,12 @@ impl WindowHandler for Sandbox {
             });
         let local_lights = self.content.local_lights();
         let local_light_shadows = self.content.local_light_shadows();
+        let terrain_frames = self
+            .terrain
+            .as_ref()
+            .and_then(TerrainShowcase::frame)
+            .into_iter()
+            .collect::<Vec<_>>();
         let particle_step = self
             .previous_elapsed
             .map_or(0.0, |previous| (elapsed - previous).max(0.0));
@@ -1122,7 +1275,10 @@ impl WindowHandler for Sandbox {
             camera: FrameCamera {
                 view: view.to_cols_array_2d(),
                 projection: projection.to_cols_array_2d(),
-                position: self.content.motion.camera_position(elapsed),
+                position: camera.map_or_else(
+                    || self.content.motion.camera_position(scene_elapsed),
+                    |camera| camera.position.to_array(),
+                ),
             },
             environment: self.environment.map(|id| FrameEnvironment {
                 id,
@@ -1131,13 +1287,13 @@ impl WindowHandler for Sandbox {
                 skybox: true,
             }),
             shadow_cascades: &shadow_cascades,
-            light: self.content.light(elapsed),
+            light: self.content.light(scene_elapsed),
             lights: &local_lights,
             local_light_shadows: &local_light_shadows,
             draws: &draws,
             overlay,
             ui: &[],
-            debug_view: DebugView::Lit,
+            debug_view: self.options.debug_view,
             view: ViewSettings {
                 render_scale: self.camera_settings.render.render_scale,
                 post: render_post_process(&self.post_process, self.color_lut),
@@ -1152,11 +1308,42 @@ impl WindowHandler for Sandbox {
             },
             reset_history: false,
             particles: &self.particle_emitters,
-            terrains: &[],
+            terrains: &terrain_frames,
             particle_step,
         };
         renderer.set_latency_frame(frame_id);
         let status = renderer.render_frame(&frame);
+        if self.capture_pending {
+            for (_, result) in renderer.take_captures() {
+                self.capture_pending = false;
+                match result {
+                    Ok(image) => match write_capture(
+                        capture_path
+                            .as_deref()
+                            .expect("capture path exists for a queued request"),
+                        &image,
+                    ) {
+                        Ok(()) => {
+                            self.capture_completed = true;
+                            println!(
+                                "capture: {} ({}x{})",
+                                capture_path.as_ref().unwrap().display(),
+                                image.width,
+                                image.height
+                            );
+                        }
+                        Err(error) => {
+                            self.failure = Some(error);
+                            return false;
+                        }
+                    },
+                    Err(error) => {
+                        self.failure = Some(format!("window capture failed: {error}"));
+                        return false;
+                    }
+                }
+            }
+        }
         // Профиль относится к только что отправленному вызову: берём его после render_frame.
         let frame_profile = renderer.take_frame_profile();
         if let Some(profile) = &frame_profile {
@@ -1209,6 +1396,16 @@ impl WindowHandler for Sandbox {
                     .frames
                     .is_some_and(|limit| self.presented_frames >= limit)
                 {
+                    if self.options.capture_path.is_some() && !self.capture_completed {
+                        self.capture_wait_frames += 1;
+                        if self.capture_wait_frames > 120 {
+                            self.failure = Some(
+                                "window capture did not complete within 120 frames".to_owned(),
+                            );
+                            return false;
+                        }
+                        return true;
+                    }
                     if self.options.resize_test && !self.resize_test.complete {
                         self.failure = Some(format!(
                             "resize-test не завершился за {} успешных презентаций",
@@ -1241,6 +1438,11 @@ impl WindowHandler for Sandbox {
     }
 
     fn exiting(&mut self) {
+        if let (Some(terrain), Some(renderer)) = (self.terrain.as_mut(), self.renderer.as_mut())
+            && let Err(error) = terrain.destroy(renderer)
+        {
+            eprintln!("{error}");
+        }
         self.renderer.take();
     }
 }
@@ -1313,12 +1515,29 @@ fn main_after_vulkan_environment() -> ExitCode {
         eprintln!("Ошибка --benchmark-json: {error}");
         return ExitCode::from(2);
     }
+    if let Some(path) = options.capture_path.as_deref()
+        && let Err(error) = validate_capture_path(path)
+    {
+        eprintln!("Ошибка --capture: {error}");
+        return ExitCode::from(2);
+    }
     let bootstrap = match BootstrapConfig::load("bootstrap.rves") {
         Ok(config) => config,
         Err(error) => {
             eprintln!("Ошибка настроек: {error}");
             return ExitCode::from(2);
         }
+    };
+    let terrain = if options.scene == Scene::Terrain {
+        match TerrainShowcase::new(options.terrain_tiling) {
+            Ok(terrain) => Some(terrain),
+            Err(error) => {
+                eprintln!("Ошибка процедурного terrain: {error}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
     };
     let present_mode = bootstrap.present_mode;
     let reflex = bootstrap.reflex;
@@ -1399,6 +1618,7 @@ fn main_after_vulkan_environment() -> ExitCode {
         pipeline_cache_path,
         pipeline_cache,
     );
+    app.terrain = terrain;
     app.post_process = post_process;
     app.color_lut_source = color_lut_source;
     app.reflex = reflex;
@@ -1468,13 +1688,14 @@ fn physics_advances<E>(status: &Result<FrameStatus, E>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CameraSettings, Content, EnvironmentMode, Options, ProfileSummary, RESIZE_SIZE,
-        RESTORE_SIZE, Sandbox, Scene, StepStats, parse_args, physics_advances,
-        with_executable_directory,
+        CameraSettings, Content, DebugView, EnvironmentMode, Options, ProfileSummary, RESIZE_SIZE,
+        RESTORE_SIZE, Sandbox, Scene, StepStats, TerrainCameraMode, TerrainTiling, parse_args,
+        physics_advances, validate_capture_path, with_executable_directory,
     };
     use engine_assets::Assets;
     use engine_render::{DrawStats, FrameProfile, FrameStatus};
     use engine_resources::{ResourceConfig, ResourceSystem};
+    use std::path::Path;
     use std::time::Duration;
 
     fn sandbox(options: Options) -> Sandbox {
@@ -1666,6 +1887,26 @@ mod tests {
     }
 
     #[test]
+    fn capture_path_requires_a_new_png_in_an_existing_directory() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rve-sandbox-capture-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let image = root.join("terrain.png");
+        assert!(validate_capture_path(&image).is_ok());
+        assert!(validate_capture_path(&root.join("terrain.jpg")).is_err());
+        assert!(validate_capture_path(&root.join("missing/terrain.png")).is_err());
+        std::fs::write(&image, []).unwrap();
+        assert!(validate_capture_path(&image).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn resize_progress_requires_requested_and_matching_physical_sizes() {
         let mut sandbox = sandbox(Options {
             frames: None,
@@ -1678,6 +1919,10 @@ mod tests {
             texture: None,
             environment: None,
             debug_overlay: false,
+            debug_view: DebugView::Lit,
+            terrain_tiling: TerrainTiling::default(),
+            terrain_camera: TerrainCameraMode::default(),
+            capture_path: None,
             benchmark: None,
         });
         sandbox.report_resize(RESIZE_SIZE.width, RESIZE_SIZE.height);
@@ -1764,6 +2009,28 @@ mod tests {
         assert_eq!(options.texture.as_deref(), Some("/texture/paint.png"));
         assert!(options.debug_overlay);
 
+        let terrain = parse_args([
+            "--scene",
+            "terrain",
+            "--debug-view",
+            "lod",
+            "--terrain-tiling",
+            "plain",
+            "--terrain-camera",
+            "slope",
+            "--capture",
+            "terrain.png",
+        ])
+        .expect("terrain flags should parse");
+        assert_eq!(terrain.scene, Scene::Terrain);
+        assert_eq!(terrain.debug_view, DebugView::LodLevels);
+        assert_eq!(terrain.terrain_tiling, TerrainTiling::Plain);
+        assert_eq!(terrain.terrain_camera, TerrainCameraMode::Slope);
+        assert_eq!(
+            terrain.capture_path.as_deref(),
+            Some(Path::new("terrain.png"))
+        );
+
         let procedural = parse_args(["--environment", "procedural"]).unwrap();
         assert_eq!(procedural.environment, Some(EnvironmentMode::Procedural));
         let hdr = parse_args(["--environment", "/environment/sky.hdr"]).unwrap();
@@ -1775,7 +2042,14 @@ mod tests {
         let options = parse_args(["--model", "/model/cube.fbx"]).unwrap();
         assert_eq!(options.model.as_deref(), Some("/model/cube.fbx"));
         assert_eq!(options.texture, None);
-        for scene in ["shadows", "cube", "materials", "clustered", "stress"] {
+        for scene in [
+            "shadows",
+            "cube",
+            "materials",
+            "clustered",
+            "stress",
+            "terrain",
+        ] {
             let options = parse_args(["--scene", scene, "--model", "/model/cube.fbx"])
                 .expect("non-triangle scenes may load a model");
             assert_eq!(options.scene, Scene::parse(scene).unwrap());
@@ -1831,6 +2105,44 @@ mod tests {
             vec!["--environment"],
             vec!["--environment", "/environment/sky.png"],
             vec!["--environment", "procedural", "--environment", "procedural"],
+            vec!["--debug-view"],
+            vec!["--debug-view", "pixels"],
+            vec!["--debug-view", "lit", "--debug-view", "lod"],
+            vec!["--debug-view", "lit"],
+            vec!["--scene", "terrain", "--terrain-tiling"],
+            vec!["--scene", "terrain", "--terrain-tiling", "noise"],
+            vec![
+                "--scene",
+                "terrain",
+                "--terrain-tiling",
+                "plain",
+                "--terrain-tiling",
+                "voronoi",
+            ],
+            vec!["--scene", "terrain", "--terrain-camera"],
+            vec!["--scene", "terrain", "--terrain-camera", "orbit"],
+            vec![
+                "--scene",
+                "terrain",
+                "--terrain-camera",
+                "flat",
+                "--terrain-camera",
+                "slope",
+            ],
+            vec!["--scene", "cube", "--terrain-camera", "flat"],
+            vec!["--scene", "shadows", "--terrain-tiling", "plain"],
+            vec!["--capture"],
+            vec!["--capture", "a.png", "--capture", "b.png"],
+            vec![
+                "--scene",
+                "terrain",
+                "--frames",
+                "300",
+                "--benchmark-json",
+                "bench.json",
+                "--capture",
+                "capture.png",
+            ],
             vec!["--debug-overlay", "--debug-overlay"],
             vec!["--debug-overlay", "1"],
             vec!["--model", "/model/cube.fbx", "--scene", "triangle"],
@@ -1849,6 +2161,10 @@ mod tests {
         assert_eq!(options.scene, Scene::Shadows);
         assert_eq!(options.model, None);
         assert_eq!(options.texture, None);
+        assert_eq!(options.debug_view, DebugView::Lit);
+        assert_eq!(options.terrain_tiling, TerrainTiling::Voronoi);
+        assert_eq!(options.terrain_camera, TerrainCameraMode::Flyover);
+        assert_eq!(options.capture_path, None);
         assert!(!options.debug_overlay);
         assert_eq!(options.benchmark, None);
     }

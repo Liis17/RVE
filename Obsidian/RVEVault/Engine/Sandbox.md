@@ -13,12 +13,13 @@ Parent: [[Index]]
 | `engine/sandbox/src/main.rs` | `parse_args`, `load_content`, `Sandbox`, `WindowHandler`, `main` | Подготовка Vulkan-окружения до потоков, разбор CLI, загрузка ресурсов, инициализация renderer, кадры и коды завершения |
 | `engine/sandbox/src/content.rs` | `Content`, `Mesh`, `local_light_shadows` | Меши, материалы и текстуры кадра из демонстрационной сцены или модели; point/spot shadow matrices showcase, вписывание модели, окружение и замена base-color map |
 | `engine/sandbox/src/scene.rs` | `Scene`, `plane_mesh`, `materials_plane_mesh`, `cube_mesh`, `material_sphere_meshes`, `sinusoidal_normal_texture`, `checker_texture`, `triangle_view_projection`, `cube_view_projection`, `shadows_light_direction` | Геометрия и параметры демонстрационных сцен; камеры и свет используют [[Engine/EngineScene]] |
+| `engine/sandbox/src/terrain_scene.rs` | `TerrainShowcase`, `TerrainTiling`, `convert_chunk` | Процедурные чанки, слои и обновления showcase-сцены terrain для renderer |
 | `engine/sandbox/src/physics.rs` | `StressPhysics`, `StepStats` | Мир сцены `stress` из падающих кубов над полом, шаг после презентации, позы кубов и замеры шага |
 | `engine/sandbox/src/debug_overlay.rs` | `DebugOverlay` | Метрики `--debug-overlay`, их история и геометрия панели со шрифтом font8x8 |
 | `engine/sandbox/src/benchmark.rs` | `BenchmarkRecorder`, `BenchmarkReport`, `validate_output_path`, `finish_and_write`, `write_report` | Серии замеров `--benchmark-json`, отбрасывание прогрева, JSON-отчёт и атомарная запись |
 | `engine/engine-project/src/bootstrap.rs` | `BootstrapConfig::{parse, load}` | Общий разбор и загрузка начальных настроек `bootstrap.rves` |
 | `bootstrap.rves.example` | `WindowSizeX`, `WindowSizeY`, `WindowTitle`, `AllowMultipleInstances` | Шаблон локального файла настроек |
-| `engine/sandbox/Cargo.toml` | зависимости `engine-core`, `engine-files`, `engine-project`, `engine-platform`, `engine-window`, `engine-render`, `engine-assets`, `engine-resources`, `engine-scene`, `engine-physics`, `glam`, `serde`, `serde_json`, `sysinfo`, `font8x8` | Сборка приложения из рабочих крейтов, подготовка Vulkan-окружения, сцена, загрузка ресурсов, статистика, JSON бенчмарка и bitmap-шрифт оверлея |
+| `engine/sandbox/Cargo.toml` | зависимости `engine-core`, `engine-files`, `engine-project`, `engine-platform`, `engine-window`, `engine-render`, `engine-terrain`, `engine-assets`, `engine-resources`, `engine-scene`, `engine-physics`, `glam`, `png`, `serde`, `serde_json`, `sysinfo`, `font8x8` | Сборка приложения из рабочих крейтов, подготовка Vulkan-окружения, сцена, загрузка ресурсов, статистика, PNG захват, JSON бенчмарка и bitmap-шрифт оверлея |
 
 ## Публичные контракты
 
@@ -31,15 +32,19 @@ Parent: [[Index]]
 | `--camera-settings /путь.camerasettings` | Загружает TOML-настройки проекции и вывода из assets; требует расширение `.camerasettings` |
 | `--post-process /путь.postprocess` | Загружает настройки постобработки из assets; требует расширение `.postprocess`. LUT `color_grading.lut` читается при запуске; ошибка чтения или разбора даёт код 2, см. [[EnginePostProcess]] |
 | `--resize-test` | Запускает сценарий изменения размера и сворачивания/восстановления |
-| `--scene triangle\|cube\|shadows\|materials\|clustered\|particles\|stress` | Демонстрационная сцена; по умолчанию `shadows` |
+| `--scene triangle\|cube\|shadows\|materials\|clustered\|particles\|stress\|terrain` | Демонстрационная сцена; по умолчанию `shadows` |
 | `--model /путь.fbx` | Модель FBX из `assets`; сочетание допустимо со сценами `cube`, `shadows` и `materials`, но не с `triangle` |
 | `--texture /путь.png` | PNG из `assets`, заменяющий base-color map всех мешей сцены или модели |
 | `--environment procedural\|/путь.hdr` | Использует procedural sky либо Radiance `.hdr` из `assets` для IBL и skybox; поддерживает end-to-end проверку с `--resize-test` |
+| `--debug-view lit\|wireframe\|normals\|overdraw\|lod\|cascades` | Выбирает вид renderer для `--scene terrain`; по умолчанию `lit` |
+| `--terrain-tiling plain\|voronoi` | Отключает вариацию текстур либо включает её; по умолчанию `voronoi`, только для `terrain` |
+| `--terrain-camera flyover\|flat\|slope` | Камера облёта либо неподвижные виды ровной и наклонной поверхности для повторяемых замеров; по умолчанию `flyover`, только для `terrain` |
+| `--capture /путь.png` | Сохраняет захват кадра в PNG; родительский каталог должен существовать, файл — отсутствовать; несовместим с `--benchmark-json` |
 | `--debug-overlay` | Панель метрик в левом верхнем углу окна: FPS, память, CPU, GPU, средние CPU-фазы и GPU-проходы первого вида за 500 мс |
 | `--benchmark-json /путь.json` | Пишет JSON-отчёт замеров после завершения прогона; требует `--frames`, несовместим с `--resize-test`. Формат и политика сбора — в разделе «Бенчмарк JSON» |
 | `--warmup-frames N` | Число первых презентаций, отбрасываемых из замеров; требует `--benchmark-json`, `N < --frames`, по умолчанию 60, `0` допустим |
 
-Повторные или неизвестные флаги, отсутствие значения, некорректное значение и сочетание `--scene triangle --model …` дают код 2. Ошибка запуска `ResourceSystem`, загрузки содержимого (`AssetError`) или разбора `.camerasettings` выводится до создания окна и даёт код 2. Это относится и к повреждённым архивам, отсутствующим владельцам и дублирующим virtual paths при процедурной сцене. При сочетании `--resize-test` и `--frames` требуется N ≥ 120. Ошибка окна или renderer даёт код 1; успешное закрытие или завершение лимита — код 0. Ошибка создания физики сцены `stress` (`StressPhysics::new`) выводится до создания окна и даёт код 1. Ошибка шага физики (`advance_after_presentation`) становится failure и тоже даёт код 1, JSON при этом не пишется. Некорректное сочетание `--benchmark-json` / `--warmup-frames` (нет `--frames`, `warmup ≥ frames`, больше 100 000 измеряемых кадров, `--resize-test`, повтор или отсутствие значения) даёт код 2 до создания окна. Путь `--benchmark-json` проверяется там же: каталог-родитель должен существовать и быть каталогом (путь без каталога пишется в текущий), путь без имени файла тоже даёт код 2. Прогон, не доведённый до `--frames` (например, закрытие окна), с `--benchmark-json` даёт код 1 и JSON не пишется.
+Повторные или неизвестные флаги, отсутствие значения, некорректное значение и сочетание `--scene triangle --model …` дают код 2. Terrain-флаги `--debug-view`, `--terrain-tiling` и `--terrain-camera` требуют `--scene terrain`; путь `--capture` должен иметь расширение `.png`, указывать на отсутствующий файл и существующий каталог, а сочетание с `--benchmark-json` даёт код 2. Ошибка запуска `ResourceSystem`, загрузки содержимого (`AssetError`) или разбора `.camerasettings` выводится до создания окна и даёт код 2. Это относится и к повреждённым архивам, отсутствующим владельцам и дублирующим virtual paths при процедурной сцене. При сочетании `--resize-test` и `--frames` требуется N ≥ 120. Ошибка окна или renderer даёт код 1; успешное закрытие или завершение лимита — код 0. Ошибка создания физики сцены `stress` (`StressPhysics::new`) выводится до создания окна и даёт код 1. Ошибка шага физики (`advance_after_presentation`) становится failure и тоже даёт код 1, JSON при этом не пишется. Некорректное сочетание `--benchmark-json` / `--warmup-frames` (нет `--frames`, `warmup ≥ frames`, больше 100 000 измеряемых кадров, `--resize-test`, повтор или отсутствие значения) даёт код 2 до создания окна. Путь `--benchmark-json` проверяется там же: каталог-родитель должен существовать и быть каталогом (путь без каталога пишется в текущий), путь без имени файла тоже даёт код 2. Прогон, не доведённый до `--frames` (например, закрытие окна), с `--benchmark-json` даёт код 1 и JSON не пишется.
 
 Перед созданием окна sandbox загружает `BootstrapConfig` из `bootstrap.rves` в cwd
 (обычно `build/`). Он применяет размер и заголовок окна; `AllowMultipleInstances` и
@@ -95,3 +100,7 @@ bootstrap для остальных потребителей описаны в [
 ## Сцена particles
 
 `--scene particles` строит процедурную сцену с кубом и двумя эмиттерами: аддитивный фонтан с коллизией по depth и альфа-дым с сортировкой и soft particles. Сцена нужна для ручной проверки графического пути частиц: `cargo run -p sandbox -- --scene particles --frames 300`, а также варианты с `--render-scale 0.5` и `--resize-test`. Автоматической проверки изображения нет.
+
+## Сцена terrain
+
+`--scene terrain` загружает процедурную сетку 3×3 чанков с пятью слоями, LOD и направленными, point- и spot-тенями. Камера flyover показывает поверхность целиком; для повторяемых замеров используйте `--terrain-camera flat` или `slope`. Через 3 и 6 секунд сцена заменяет высоты и удаляет угловой чанк вместе с обновлёнными соседями. Пример: `cargo run -p sandbox -- --scene terrain --frames 600 --debug-view lod --terrain-tiling voronoi`. PNG захват отдельного кадра задаётся через `--capture`.

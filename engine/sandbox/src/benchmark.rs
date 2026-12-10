@@ -385,6 +385,7 @@ fn scene_name(scene: Scene) -> &'static str {
         Scene::Clustered => "clustered",
         Scene::Particles => "particles",
         Scene::Stress => "stress",
+        Scene::Terrain => "terrain",
     }
 }
 

@@ -4028,7 +4028,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.9.3"
+version = "0.10.0"
 dependencies = [
  "engine-assets",
  "engine-core",
@@ -4040,9 +4040,11 @@ dependencies = [
  "engine-render",
  "engine-resources",
  "engine-scene",
+ "engine-terrain",
  "engine-window",
  "font8x8",
  "glam",
+ "png",
  "serde",
  "serde_json",
  "sysinfo",
