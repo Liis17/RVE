@@ -3,6 +3,7 @@
 pub mod animation;
 pub mod asset_kind;
 pub mod audio;
+pub mod audio_zone;
 pub mod camera;
 pub mod camera_settings;
 pub mod color_lut;
@@ -35,6 +36,11 @@ pub use audio::{
     AudioGroup, AudioGroupEffects, AudioRequest, AudioReverb, AudioRolloff, AudioSourceComponent,
     ClipParams, MAX_AUDIO_FADE, MAX_AUDIO_FILTER_HZ, MAX_AUDIO_PITCH, MAX_AUDIO_VOLUME,
     MIN_AUDIO_FILTER_HZ, VoiceId, activity_audio_requests, fade_problem, group_effects_problem,
+};
+pub use audio_zone::{
+    AudioZoneComponent, AudioZoneRule, AudioZoneShape, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT,
+    MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE,
+    MAX_AUDIO_ZONE_RULES, audio_zone_problem,
 };
 pub use light::ShadowSettings;
 pub use material_asset::{

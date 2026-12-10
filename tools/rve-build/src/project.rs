@@ -1012,7 +1012,7 @@ fn has_component(object: &SceneObject, component: &ComponentKind) -> bool {
         ComponentKind::RigidBody => object.rigid_body.is_some(),
         ComponentKind::CharacterController => object.character_controller.is_some(),
         ComponentKind::AudioSource => object.audio_source.is_some(),
-        ComponentKind::AudioZone => false,
+        ComponentKind::AudioZone => object.audio_zone.is_some(),
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ComponentKind::NetworkIdentity => object.network_identity.is_some(),
@@ -1593,6 +1593,10 @@ mod lite_params_tests {
         };
         assert!(super::has_component(&object, &ComponentKind::UiCanvas));
         assert!(!super::has_component(&object, &ComponentKind::AudioZone));
+
+        let mut with_zone = object;
+        with_zone.audio_zone = Some(engine_scene::AudioZoneComponent::default());
+        assert!(super::has_component(&with_zone, &ComponentKind::AudioZone));
     }
 
     fn project(root: &Path, params: &str) {
@@ -2583,6 +2587,34 @@ mod material_asset_tests {
         let build = prepare_project(root.path()).unwrap();
         for asset in [
             "/audio/step.rvesound",
+            "/audio/soft.wav",
+            "/audio/step.ogg",
+            "/mixes/room.rvemix",
+        ] {
+            assert!(build.files.contains_key(&path(asset)), "{asset}");
+            assert_eq!(build.assignments[&path(asset)], "scene-main", "{asset}");
+        }
+    }
+
+    #[test]
+    fn audio_zone_packs_its_loop_and_scattered_event_dependencies() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-audio-zone").unwrap();
+        project(root.path(), "");
+        write(
+            root.path(),
+            "scenes/main.rvescene",
+            "[[assets]]\npath = \"/audio/wind.wav\"\n[[assets]]\npath = \"/audio/birds.rvesound\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"forest\"\n[objects.audio_zone]\nloop = \"/audio/wind.wav\"\nrules = [{ event = \"/audio/birds.rvesound\", per_minute = 2.0, burst = 1, height = 0.0 }]\n",
+        );
+        write(root.path(), "audio/wind.wav", "wind clip");
+        write(root.path(), "audio/birds.rvesound", SOUND_EVENT);
+        write(root.path(), "audio/soft.wav", "soft clip");
+        write(root.path(), "audio/step.ogg", "step clip");
+        write(root.path(), "mixes/room.rvemix", "mix bytes");
+
+        let build = prepare_project(root.path()).unwrap();
+        for asset in [
+            "/audio/wind.wav",
+            "/audio/birds.rvesound",
             "/audio/soft.wav",
             "/audio/step.ogg",
             "/mixes/room.rvemix",

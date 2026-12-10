@@ -6,6 +6,7 @@
 
 use crate::animation::{AnimatorComponent, validate_animator_fields};
 use crate::audio::{AudioSourceComponent, validate_audio_source};
+use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
 use crate::document::{
     CameraComponent, CharacterControllerComponent, ColliderComponent, DirectionalLightComponent,
     DocumentKind, EnvironmentComponent, MaterialAlphaMode, MaterialOverride, ParamValue,
@@ -84,6 +85,8 @@ pub struct PrefabOverride {
     pub character_controller: Option<CharacterControllerComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_source: Option<AudioSourceComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_zone: Option<AudioZoneComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
@@ -316,6 +319,13 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .as_mut()
             .ok_or("override audio_source: у объекта нет audio_source")?;
         *target = audio.clone();
+    }
+    if let Some(zone) = &change.audio_zone {
+        let target = object
+            .audio_zone
+            .as_mut()
+            .ok_or("override audio_zone: у объекта нет audio_zone")?;
+        *target = zone.clone();
     }
     if let Some(animator) = &change.animator {
         let target = object
@@ -773,6 +783,9 @@ pub(crate) fn validate_instances(
             }
             if let Some(audio) = &change.audio_source {
                 validate_audio_source(source, id, assets, audio)?;
+            }
+            if let Some(zone) = &change.audio_zone {
+                validate_audio_zone(source, id, assets, zone)?;
             }
             if let Some(animator) = &change.animator {
                 validate_animator_fields(source, id, assets, animator)?;

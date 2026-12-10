@@ -16,6 +16,7 @@ id = "camera"
 id = "player"
 [objects.audio_source]
 clip = "/audio/hum.wav"
+[objects.audio_zone]
 
 [[objects]]
 id = "silent"
@@ -95,6 +96,7 @@ clip = "/audio/event.rvesound"
 [objects.audio_source.params]
 gain = 0.25
 tone = 0.5
+[objects.audio_zone]
 [[objects]]
 id = "silent"
 [[objects.lite_scripts]]
@@ -119,7 +121,7 @@ function Script:on_update()
   local mix = rve.audio.push_mix("/audio/theme.rvemix")
   rve.audio.pop_mix(mix)
   rve.audio.pop_mix(999999)
-  assert(not object:has_component("audio_zone"))
+  assert(object:has_component("audio_zone"))
 end
 return Script
 "#,

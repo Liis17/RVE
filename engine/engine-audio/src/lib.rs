@@ -25,6 +25,7 @@ pub mod output;
 pub mod prepared;
 pub mod stream;
 pub mod virtual_voices;
+mod zones;
 
 pub use bridge::AudioBridge;
 pub use decode::{Clip, DecodeError};

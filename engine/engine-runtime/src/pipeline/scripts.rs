@@ -739,7 +739,7 @@ pub(crate) fn scripts_thread(
             );
         }
         if let Some(audio) = audio.as_mut() {
-            audio.sync_positions(&world);
+            audio.sync_positions_at(&world, Duration::from_secs_f64(frame_time.elapsed.max(0.0)));
         }
         let ui_started = Instant::now();
         let ui_paint = scripts.ui_mut().paint();

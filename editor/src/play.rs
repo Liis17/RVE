@@ -1291,7 +1291,9 @@ impl PlaySession {
                 .apply(self.host.drain_audio_requests(), &self.world);
             // Редактор не вызывает build_frame, поэтому матрицы пересчитываются здесь.
             self.world.recalculate_world_matrices();
-            audio.bridge.sync_positions(&self.world);
+            audio
+                .bridge
+                .sync_positions_at(&self.world, Duration::from_secs_f64(self.elapsed.max(0.0)));
         }
         Ok(())
     }

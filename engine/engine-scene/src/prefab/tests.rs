@@ -331,6 +331,31 @@ fn material_slot_override_requires_a_declared_rvemat_asset() {
 }
 
 #[test]
+fn audio_zone_override_requires_declared_assets_in_scenes_and_prefabs() {
+    let missing_scene_asset = door_scene(
+        "[[instances.overrides]]\ntarget = \"handle\"\naudio_zone = { loop = \"/audio/wind.wav\" }\n",
+    );
+    let error = SceneDocument::parse("scene.rvescene", &missing_scene_asset).unwrap_err();
+    assert!(error.message.contains("отсутствует в [[assets]]"));
+
+    let prefab = r#"
+[[assets]]
+path = "/prefabs/child.rveprefab"
+[[objects]]
+id = "root"
+[[instances]]
+id = "child"
+parent = "root"
+prefab = "/prefabs/child.rveprefab"
+[[instances.overrides]]
+target = "root"
+audio_zone = { rules = [{ event = "/audio/birds.rvesound", per_minute = 1.0, burst = 1, height = 0.0 }] }
+"#;
+    let error = SceneDocument::parse_prefab("/prefabs/main.rveprefab", prefab).unwrap_err();
+    assert!(error.message.contains("отсутствует в [[assets]]"));
+}
+
+#[test]
 fn alpha_mode_override_removes_inherited_mask_cutoff() {
     let alpha_door = DOOR.replace(
         "roughness = 0.4",

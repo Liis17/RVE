@@ -146,6 +146,7 @@ pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
         rigid_body,
         character_controller,
         audio_source,
+        audio_zone,
         animator,
 
         particle_emitter,
@@ -172,6 +173,7 @@ pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
         && rigid_body.is_none()
         && character_controller.is_none()
         && audio_source.is_none()
+        && audio_zone.is_none()
         && animator.is_none()
         && particle_emitter.is_none()
         && network_identity.is_none()
@@ -400,6 +402,11 @@ mod tests {
             ..empty.clone()
         };
         assert_eq!(object_icon(&with_audio), None);
+        let with_zone = SceneObject {
+            audio_zone: Some(engine_scene::AudioZoneComponent::default()),
+            ..empty.clone()
+        };
+        assert_eq!(object_icon(&with_zone), None);
         let with_ui = SceneObject {
             ui_canvas: Some(engine_scene::UiCanvasComponent {
                 document: VirtualPath::parse("/ui/hud.rveui").unwrap(),

@@ -407,7 +407,7 @@ impl Script for AudioV29Probe {
         ctx.pop_mix(mix).unwrap();
         ctx.pop_mix(999999).unwrap();
 
-        assert!(!actor.has_component(ctx, "audio_zone"));
+        assert!(actor.has_component(ctx, "audio_zone"));
         assert_eq!(
             ctx.set_param(voice, "gain", f32::NAN),
             Err(rve_sdk::AudioError::InvalidInput)
@@ -1879,6 +1879,7 @@ id = "actor"
 clip = "/audio/event.rvesound"
 [objects.audio_source.params]
 gain = 0.25
+[objects.audio_zone]
 [[objects.heavy_scripts]]
 name = "AudioV29Probe"
 "#,

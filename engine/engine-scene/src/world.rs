@@ -3,6 +3,7 @@
 use crate::CameraSettings;
 use crate::animation::AnimatorComponent;
 use crate::audio::AudioSourceComponent;
+use crate::audio_zone::AudioZoneComponent;
 use crate::camera::Camera;
 use crate::document::ColliderShape;
 use crate::document::{
@@ -268,6 +269,7 @@ pub struct WorldObject {
     pub rigid_body: Option<RigidBodyComponent>,
     pub character_controller: Option<CharacterControllerComponent>,
     pub audio_source: Option<AudioSourceComponent>,
+    pub audio_zone: Option<AudioZoneComponent>,
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
     pub network_identity: Option<NetworkIdentityComponent>,
@@ -993,6 +995,11 @@ impl World {
     /// Звуковой источник объекта, если у него есть `audio_source`.
     pub fn audio_source(&self, handle: ObjectHandle) -> Option<&AudioSourceComponent> {
         self.object(handle)?.audio_source.as_ref()
+    }
+
+    /// Звуковая зона объекта, если у него есть `audio_zone`.
+    pub fn audio_zone(&self, handle: ObjectHandle) -> Option<&AudioZoneComponent> {
+        self.object(handle)?.audio_zone.as_ref()
     }
 
     /// Аниматор объекта, если у него есть `animator`.
@@ -2064,6 +2071,7 @@ fn world_object(
         rigid_body: object.rigid_body,
         character_controller: object.character_controller,
         audio_source: object.audio_source.clone(),
+        audio_zone: object.audio_zone.clone(),
         animator: object.animator.clone(),
         particle_emitter: object.particle_emitter.clone(),
         network_identity: object.network_identity,
