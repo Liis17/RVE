@@ -116,7 +116,7 @@ fn node_label(path: &VirtualPath) -> String {
     }
 }
 
-fn kind_label(kind: &EdgeKind) -> &'static str {
+fn kind_label(kind: &EdgeKind) -> &str {
     match kind {
         EdgeKind::Declared => "[[assets]]",
         EdgeKind::Instance => "экземпляр префаба",
@@ -341,6 +341,34 @@ mod tests {
             text.contains(
                 "  сцена /scenes/main.rvescene → префаб /prefabs/crate.rveprefab ([[assets]]) → /materials/wood.rvemat ([[assets]]) → /textures/checker.png (shader или текстура материала)\n"
             ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn explains_audio_source_event_and_its_clip() {
+        const OGG: &[u8] =
+            include_bytes!("../../../engine/engine-audio/tests/fixtures/tone_mono_22050.ogg");
+
+        let root = TempDir::create(&std::env::temp_dir(), "rve-explain-audio").unwrap();
+        project(root.path(), &["/scenes/main.rvescene"], None);
+        scene(
+            root.path(),
+            "main",
+            "[[assets]]\npath = \"/audio/step.rvesound\"\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/step.rvesound\"\n[[objects]]\nid = \"forest\"\n[objects.audio_zone]\nrules = [{ event = \"/audio/step.rvesound\", per_minute = 1.0, burst = 1, height = 0.0 }]\n",
+        );
+        asset(
+            root.path(),
+            "audio/step.rvesound",
+            "root = { clip = { path = \"/audio/step.ogg\" } }\n",
+        );
+        let clip = root.path().join("Assets/audio/step.ogg");
+        fs::create_dir_all(clip.parent().unwrap()).unwrap();
+        fs::write(clip, OGG).unwrap();
+
+        let text = explain(root.path(), "/audio/step.ogg");
+        assert!(
+            text.contains("сцена /scenes/main.rvescene → /audio/step.rvesound (объект speaker: audio_source → звуковое событие) → /audio/step.ogg (клип звукового события)"),
             "{text}"
         );
     }

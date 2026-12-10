@@ -1111,16 +1111,19 @@ dependencies = [
 
 [[package]]
 name = "engine-audio"
-version = "0.7.1"
+version = "0.14.0"
 dependencies = [
  "cpal",
  "engine-files",
+ "engine-pak",
  "engine-resources",
  "engine-scene",
  "flume",
  "lewton",
  "log",
+ "ogg",
  "rtrb",
+ "toml",
 ]
 
 [[package]]
@@ -1285,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.41.1"
+version = "0.45.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1326,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.26.0"
+version = "0.30.1"
 dependencies = [
  "blake3",
  "engine-files",
@@ -1345,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.30.0"
+version = "0.32.1"
 dependencies = [
  "engine-console",
  "engine-files",
@@ -3892,10 +3895,11 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.19.0"
+version = "0.23.0"
 dependencies = [
  "blake3",
  "engine-assets",
+ "engine-audio",
  "engine-files",
  "engine-gui",
  "engine-pak",
@@ -3925,7 +3929,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.53.0"
+version = "0.59.0"
 dependencies = [
  "base64",
  "blake3",
@@ -3985,7 +3989,7 @@ dependencies = [
 
 [[package]]
 name = "rve-sdk"
-version = "0.26.0"
+version = "0.28.0"
 
 [[package]]
 name = "rve-server"

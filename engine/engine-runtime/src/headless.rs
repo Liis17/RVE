@@ -134,6 +134,7 @@ mod tests {
             cpu: PrefabCpu {
                 ui: Default::default(),
                 template: Arc::new(template),
+                sound_events: Default::default(),
                 sources: BTreeMap::new(),
                 geometry: Vec::new(),
                 material_models: Vec::new(),

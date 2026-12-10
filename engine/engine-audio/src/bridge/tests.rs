@@ -3,6 +3,8 @@ use crate::{AudioHandle, Command};
 use engine_scene::{AudioGroup, ClipParams, SceneDocument, VoiceId, World};
 use flume::{Receiver, Sender};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 const SCENE: &str = r#"
 [[assets]]
@@ -31,6 +33,29 @@ id = "shot"
 clip = "/audio/shot.wav"
 "#;
 
+const ZONE_SCENE: &str = r#"
+[[assets]]
+path = "/audio/wind.wav"
+[[assets]]
+path = "/audio/birds.rvesound"
+
+[[objects]]
+id = "camera"
+[objects.transform]
+position = [0.0, 0.0, 0.0]
+[objects.camera]
+
+[[objects]]
+id = "zone"
+[objects.transform]
+position = [2.0, 0.0, 0.0]
+[objects.audio_zone]
+shape = { kind = "box", half_extents = [1.0, 1.0, 1.0] }
+margin = 1.0
+loop = "/audio/wind.wav"
+rules = [{ event = "/audio/birds.rvesound", per_minute = 60.0, burst = 2, height = 0.5 }]
+"#;
+
 fn world(text: &str) -> World {
     let document = SceneDocument::parse("scenes/test.rvescene", text).unwrap();
     World::from_document(&document).unwrap()
@@ -50,9 +75,13 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::new_with_seed(1)
+    }
+
+    fn new_with_seed(seed: u64) -> Self {
         let (handle, commands, events) = AudioHandle::detached();
         Self {
-            bridge: AudioBridge::new(handle.clone()),
+            bridge: AudioBridge::new_with_seed(handle.clone(), seed),
             handle,
             commands,
             events,
@@ -73,10 +102,27 @@ fn play_source(object: ObjectHandle, voice: VoiceId) -> AudioRequest {
 }
 
 #[test]
+fn dropping_bridge_clears_manual_mixes_in_one_command() {
+    let (handle, commands, _) = AudioHandle::detached();
+    let mut bridge = AudioBridge::new(handle.clone());
+    let first = handle.push_mix("mixes/first.rvemix").unwrap();
+    let second = handle.push_mix("mixes/second.rvemix").unwrap();
+    bridge.mixes.insert(1, first);
+    bridge.mixes.insert(2, second);
+    let _ = commands.try_iter().collect::<Vec<_>>();
+
+    drop(bridge);
+
+    let commands: Vec<_> = commands.try_iter().collect();
+    assert_eq!(commands.len(), 1);
+    assert!(matches!(commands[0], Command::ClearBridgeMixes));
+}
+
+#[test]
 fn start_preloads_clips_and_plays_on_start_sources() {
     let mut rig = Rig::new();
     let world = world(SCENE);
-    rig.bridge.start(&world);
+    rig.bridge.start(&world, &SoundEventCatalog::default());
     let sent = rig.take();
     assert!(
         matches!(&sent[0], Command::Preload(paths)
@@ -111,10 +157,42 @@ fn start_preloads_clips_and_plays_on_start_sources() {
 }
 
 #[test]
+fn heavy_prefab_registration_adds_events_and_preloads_component_clips() {
+    let path = engine_files::VirtualPath::parse("/prefabs/audio.rveprefab").unwrap();
+    let template = engine_scene::PrefabTemplate::load(&path, &mut |_| {
+        Ok("[[assets]]\npath = \"/audio/hum.wav\"\n[[assets]]\npath = \"/audio/wind.ogg\"\n[[assets]]\npath = \"/audio/birds.rvesound\"\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/hum.wav\"\n[[objects]]\nid = \"event_source\"\nparent = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/birds.rvesound\"\n[[objects]]\nid = \"zone\"\nparent = \"speaker\"\n[objects.audio_zone]\nloop = \"/audio/wind.ogg\"\nrules = [{ event = \"/audio/birds.rvesound\", per_minute = 2.0, burst = 1, height = 0.0 }]\n".to_owned())
+    })
+    .unwrap();
+    let mut events = SoundEventCatalog::default();
+    events
+        .parse_and_insert(
+            "audio/birds.rvesound",
+            "group = \"ambient\"\nroot = { clip = { path = \"/audio/bird.wav\" } }",
+        )
+        .unwrap();
+    let mut rig = Rig::new();
+
+    rig.bridge.register_prefab_sounds(&template, &events);
+
+    assert!(
+        rig.bridge
+            .sound_events
+            .get("audio/birds.rvesound")
+            .is_some()
+    );
+    assert!(rig.bridge.declared.contains("audio/birds.rvesound"));
+    assert!(matches!(
+        rig.take().as_slice(),
+        [Command::Preload(paths)]
+            if paths == &["audio/bird.wav".to_owned(), "audio/hum.wav".to_owned(), "audio/wind.ogg".to_owned()]
+    ));
+}
+
+#[test]
 fn scene_replaced_preloads_new_clips_and_keeps_persistent_sources_playing() {
     let mut rig = Rig::new();
     let before = world(SCENE);
-    rig.bridge.start(&before);
+    rig.bridge.start(&before, &SoundEventCatalog::default());
     rig.take();
     let speaker = before.handle("speaker").unwrap();
 
@@ -129,7 +207,8 @@ clip = \"/audio/boom.wav\"
 "
     ));
     assert_eq!(next.handle("speaker"), Some(speaker));
-    rig.bridge.scene_replaced(&next);
+    rig.bridge
+        .scene_replaced(&next, &SoundEventCatalog::default());
     let sent = rig.take();
     assert!(
         matches!(&sent[..], [Command::Preload(paths)]
@@ -146,7 +225,7 @@ clip = \"/audio/boom.wav\"
 fn looping_source_is_not_started_twice() {
     let mut rig = Rig::new();
     let world = world(SCENE);
-    rig.bridge.start(&world);
+    rig.bridge.start(&world, &SoundEventCatalog::default());
     rig.take();
     let speaker = world.handle("speaker").unwrap();
     rig.bridge.apply([play_source(speaker, voice(50))], &world);
@@ -180,7 +259,7 @@ fn one_shot_source_replays_after_its_voice_ends_and_restarts_while_playing() {
 fn emitter_follows_the_world_matrix_of_the_source() {
     let mut rig = Rig::new();
     let first = world(SCENE);
-    rig.bridge.start(&first);
+    rig.bridge.start(&first, &SoundEventCatalog::default());
     let speaker = first.handle("speaker").unwrap();
     let speaker_voice = rig.bridge.sources[&speaker];
     rig.bridge.sync_positions(&first);
@@ -208,7 +287,7 @@ fn new_spatial_voice_has_its_position_before_the_first_sync() {
 fn removed_source_stops_its_voice() {
     let mut rig = Rig::new();
     let first = world(SCENE);
-    rig.bridge.start(&first);
+    rig.bridge.start(&first, &SoundEventCatalog::default());
     rig.take();
     let speaker = first.handle("speaker").unwrap();
     let speaker_voice = rig.bridge.sources[&speaker];
@@ -237,15 +316,100 @@ fn clip_outside_assets_still_plays_at_its_position() {
                 position: Some([1.0, 2.0, 3.0]),
                 ..ClipParams::default()
             },
+            event_params: Default::default(),
         }],
         &world,
     );
     let sent = rig.take();
-    let Some(Command::Play { lane, request, .. }) = sent.first() else {
+    let Some(Command::Play {
+        emitter: lane,
+        request,
+        ..
+    }) = sent.first()
+    else {
         panic!("ожидался Play: {sent:?}");
     };
     assert_eq!(request.spatial, Some(SCRIPT_DISTANCES));
     assert_eq!(rig.handle.spatial().emitter(*lane), Some([1.0, 2.0, 3.0]));
+}
+
+#[test]
+fn undeclared_sound_event_keeps_the_position_and_uses_the_event_command() {
+    let mut rig = Rig::new();
+    let world = world(SCENE);
+    rig.bridge.start(&world, &SoundEventCatalog::default());
+    rig.take();
+    let event_voice = VoiceId::allocate();
+    rig.bridge.apply(
+        [clip_with_voice(
+            event_voice,
+            "audio/undeclared.RVESOUND",
+            ClipParams {
+                position: Some([1.0, 2.0, 3.0]),
+                ..ClipParams::default()
+            },
+        )],
+        &world,
+    );
+    let sent = rig.take();
+    let Some(Command::PlayEvent {
+        voice: sent_voice,
+        emitter,
+        event: None,
+        has_position: true,
+        ..
+    }) = sent.first()
+    else {
+        panic!("ожидался запуск события с позицией: {sent:?}");
+    };
+    assert_eq!(*sent_voice, event_voice);
+    assert_eq!(
+        rig.handle.spatial().emitter(*emitter),
+        Some([1.0, 2.0, 3.0])
+    );
+    assert!(
+        rig.bridge
+            .undeclared_warned
+            .contains("audio/undeclared.RVESOUND")
+    );
+    assert!(rig.handle.lane_of(*sent_voice).is_some());
+}
+
+#[test]
+fn undeclared_sound_event_source_uses_its_spatial_component() {
+    let mut rig = Rig::new();
+    let scene_text = SCENE.replace("/audio/hum.wav", "/audio/undeclared.rvesound");
+    let mut scene = world(&scene_text);
+    scene.recalculate_world_matrices();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    let sent = rig.take();
+    let Some(Command::PlayEvent {
+        voice,
+        emitter,
+        event: None,
+        has_position: true,
+        ..
+    }) = sent
+        .iter()
+        .find(|command| matches!(command, Command::PlayEvent { .. }))
+    else {
+        panic!("ожидался запуск события с позицией: {sent:?}");
+    };
+    let source = scene.handle("speaker").unwrap();
+    assert_eq!(rig.bridge.sources.get(&source), Some(voice));
+    assert_eq!(
+        rig.handle.spatial().emitter(*emitter),
+        Some([3.0, 0.0, 0.0])
+    );
+
+    let moved_text = scene_text.replace("position = [3.0, 0.0, 0.0]", "position = [5.0, 0.0, 0.0]");
+    let mut moved = world(&moved_text);
+    moved.recalculate_world_matrices();
+    rig.bridge.sync_positions(&moved);
+    assert_eq!(
+        rig.handle.spatial().emitter(*emitter),
+        Some([5.0, 0.0, 0.0])
+    );
 }
 
 #[test]
@@ -370,10 +534,15 @@ fn failures_reported_by_the_thread_are_kept_for_the_owner_once() {
 }
 
 fn clip(path: &str, params: ClipParams) -> AudioRequest {
+    clip_with_voice(voice(7), path, params)
+}
+
+fn clip_with_voice(voice: VoiceId, path: &str, params: ClipParams) -> AudioRequest {
     AudioRequest::PlayClip {
-        voice: voice(7),
+        voice,
         path: engine_files::VirtualPath::parse(path).unwrap(),
         params,
+        event_params: Default::default(),
     }
 }
 
@@ -409,7 +578,12 @@ fn follow_moves_the_emitter_and_stops_when_the_object_is_deactivated() {
         &scene,
     );
     let sent = rig.take();
-    let Some(Command::Play { lane, request, .. }) = sent.first() else {
+    let Some(Command::Play {
+        emitter: lane,
+        request,
+        ..
+    }) = sent.first()
+    else {
         panic!("ожидался Play: {sent:?}");
     };
     assert_eq!(request.spatial, Some(SCRIPT_DISTANCES));
@@ -445,7 +619,7 @@ fn set_voice_position_detaches_the_follow_object() {
         &scene,
     );
     let lane = match rig.take().first() {
-        Some(Command::Play { lane, .. }) => *lane,
+        Some(Command::Play { emitter, .. }) => *emitter,
         other => panic!("ожидался Play: {other:?}"),
     };
     rig.bridge.apply(
@@ -485,11 +659,122 @@ id = "hum"
 clip = "/audio/hum.wav"
 "#;
 
+const EVENT_SCENE: &str = r#"
+[[assets]]
+path = "/audio/step.rvesound"
+
+[[objects]]
+id = "camera"
+[objects.camera]
+
+[[objects]]
+id = "source"
+[objects.transform]
+position = [3.0, 0.0, 0.0]
+[objects.audio_source]
+clip = "/audio/step.rvesound"
+play_on_start = true
+"#;
+
+fn event_catalog(looping: bool) -> SoundEventCatalog {
+    let mut catalog = SoundEventCatalog::default();
+    catalog
+        .parse_and_insert(
+            "audio/step.rvesound",
+            &format!(
+                "group = \"effects\"\nlooping = {looping}\nspatial_blend = 1.0\nroot = {{ clip = {{ path = \"/audio/step.wav\" }} }}"
+            ),
+        )
+        .unwrap();
+    catalog
+}
+
+#[test]
+fn sound_event_source_uses_catalog_looping_and_tracks_position() {
+    let mut rig = Rig::new();
+    let mut scene = world(EVENT_SCENE);
+    scene.recalculate_world_matrices();
+    let catalog = event_catalog(true);
+    rig.bridge.start(&scene, &catalog);
+    let source = scene.handle("source").unwrap();
+    let current = rig.bridge.sources[&source];
+    let sent = rig.take();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Command::Preload(paths), Command::PlayEvent { voice, has_position: true, .. }]
+                if paths == &["audio/step.wav".to_owned()] && *voice == current
+        ),
+        "{sent:?}"
+    );
+    let lane = rig.handle.lane_of(current).unwrap();
+    assert_eq!(rig.handle.spatial().emitter(lane), Some([3.0, 0.0, 0.0]));
+
+    rig.bridge.apply([play_source(source, voice(91))], &scene);
+    assert!(rig.take().is_empty(), "looping event is not restarted");
+
+    let mut moved =
+        world(&EVENT_SCENE.replace("position = [3.0, 0.0, 0.0]", "position = [5.0, 0.0, 0.0]"));
+    moved.recalculate_world_matrices();
+    rig.bridge.sync_positions(&moved);
+    assert_eq!(rig.handle.spatial().emitter(lane), Some([5.0, 0.0, 0.0]));
+}
+
+#[test]
+fn sound_event_requests_forward_initial_and_live_source_parameters() {
+    let mut rig = Rig::new();
+    let mut scene = world(EVENT_SCENE);
+    scene.recalculate_world_matrices();
+    rig.bridge.start(&scene, &event_catalog(true));
+    let source = scene.handle("source").unwrap();
+    let source_voice = rig.bridge.sources[&source];
+    rig.take();
+
+    rig.bridge.apply(
+        [
+            AudioRequest::SetSourceParam {
+                object: source,
+                name: "gain".to_owned(),
+                value: 0.5,
+            },
+            AudioRequest::SetParam {
+                voice: voice(92),
+                name: "gain".to_owned(),
+                value: 0.75,
+            },
+            AudioRequest::PlayClip {
+                voice: voice(93),
+                path: engine_files::VirtualPath::parse("audio/step.rvesound").unwrap(),
+                params: ClipParams::default(),
+                event_params: BTreeMap::from([("gain".to_owned(), 0.25)]),
+            },
+        ],
+        &scene,
+    );
+    let commands = rig.take();
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [
+                Command::SetParam { voice: source_param, name: source_name, value: 0.5 },
+                Command::SetParam { voice: explicit_param, name: explicit_name, value: 0.75 },
+                Command::PlayEvent { voice: played, params, .. }
+            ] if *source_param == source_voice
+                && source_name == "gain"
+                && *explicit_param == voice(92)
+                && explicit_name == "gain"
+                && *played == voice(93)
+                && params == &BTreeMap::from([("gain".to_owned(), 0.25)])
+        ),
+        "{commands:?}"
+    );
+}
+
 #[test]
 fn stream_sources_are_not_preloaded_and_play_with_stream_and_fade_in() {
     let mut rig = Rig::new();
     let world = world(STREAM_SCENE);
-    rig.bridge.start(&world);
+    rig.bridge.start(&world, &SoundEventCatalog::default());
     match rig.take().as_slice() {
         [Command::Preload(paths)] => assert_eq!(paths, &["audio/hum.wav".to_owned()]),
         other => panic!("ожидался Preload: {other:?}"),
@@ -521,6 +806,7 @@ fn stops_with_a_fade_and_group_effects_reach_the_handle() {
                 fade_in: 0.5,
                 ..ClipParams::default()
             },
+            event_params: Default::default(),
         }],
         &world,
     );
@@ -565,4 +851,486 @@ fn stops_with_a_fade_and_group_effects_reach_the_handle() {
         "{sent:?}"
     );
     assert!(rig.bridge.sources.is_empty());
+}
+
+#[test]
+fn popping_an_unknown_script_mix_id_is_a_safe_no_op() {
+    let mut rig = Rig::new();
+    let world = world(SCENE);
+    rig.bridge
+        .apply([AudioRequest::PopMix { id: 999999 }], &world);
+    assert!(rig.take().is_empty());
+    assert!(rig.bridge.take_warnings().is_empty());
+}
+
+#[test]
+fn zone_loop_activates_at_the_inclusive_margin_and_uses_the_nearest_point() {
+    let mut rig = Rig::new();
+    let scene = world(ZONE_SCENE);
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    let sent = rig.take();
+    let [
+        Command::Play {
+            emitter,
+            path,
+            request,
+            ..
+        },
+    ] = sent.as_slice()
+    else {
+        panic!("ожидался только loop зоны: {sent:?}");
+    };
+    assert_eq!(path, "audio/wind.wav");
+    assert!(request.looping);
+    assert_eq!(request.spatial_blend, 1.0);
+    assert_eq!(
+        rig.handle.spatial().emitter(*emitter),
+        Some([1.0, 0.0, 0.0])
+    );
+
+    let inside =
+        world(&ZONE_SCENE.replace("position = [0.0, 0.0, 0.0]", "position = [2.0, 0.0, 0.0]"));
+    let mut inside_rig = Rig::new();
+    inside_rig
+        .bridge
+        .start(&inside, &SoundEventCatalog::default());
+    inside_rig.take();
+    inside_rig.bridge.sync_positions_at(&inside, Duration::ZERO);
+    let sent = inside_rig.take();
+    let [Command::Play { emitter, .. }] = sent.as_slice() else {
+        panic!("ожидался loop внутри зоны: {sent:?}");
+    };
+    assert_eq!(
+        inside_rig.handle.spatial().emitter(*emitter),
+        Some([2.0, 0.0, 0.0]),
+        "внутри зоны излучатель совпадает со слушателем"
+    );
+
+    let outside = world(&ZONE_SCENE.replace("margin = 1.0", "margin = 0.9"));
+    let mut outside_rig = Rig::new();
+    outside_rig
+        .bridge
+        .start(&outside, &SoundEventCatalog::default());
+    outside_rig.take();
+    outside_rig
+        .bridge
+        .sync_positions_at(&outside, Duration::ZERO);
+    assert!(
+        outside_rig.take().is_empty(),
+        "вне margin loop не запускается"
+    );
+}
+
+#[test]
+fn zone_loop_forces_a_catalog_event_to_loop_and_spatialize() {
+    let scene_text = ZONE_SCENE.replace(
+        "loop = \"/audio/wind.wav\"",
+        "loop = \"/audio/birds.rvesound\"",
+    );
+    let scene = world(&scene_text);
+    let mut catalog = SoundEventCatalog::default();
+    catalog
+        .parse_and_insert(
+            "audio/birds.rvesound",
+            "group = \"effects\"\nlooping = false\nspatial_blend = 0.0\nroot = { clip = { path = \"/audio/wind.wav\" } }",
+        )
+        .unwrap();
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &catalog);
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+
+    let commands = rig.take();
+    let [
+        Command::PlayEvent {
+            path,
+            event: Some(event),
+            has_position: true,
+            emitter,
+            ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected one spatial zone event: {commands:?}");
+    };
+    assert_eq!(path, "audio/birds.rvesound");
+    assert!(
+        event.looping,
+        "zone loop overrides the event's looping flag"
+    );
+    assert_eq!(event.spatial_blend, 1.0);
+    assert_eq!(
+        rig.handle.spatial().emitter(*emitter),
+        Some([1.0, 0.0, 0.0])
+    );
+}
+
+#[test]
+fn zone_rule_plays_the_loaded_sound_event_in_play() {
+    let scene = world(&ZONE_SCENE.replace("per_minute = 60.0", "per_minute = 600.0"));
+    let mut catalog = SoundEventCatalog::default();
+    catalog
+        .parse_and_insert(
+            "audio/birds.rvesound",
+            "group = \"effects\"\nlooping = true\nspatial_blend = 0.0\nroot = { clip = { path = \"/audio/bird.wav\" } }",
+        )
+        .unwrap();
+    let mut rig = Rig::new_with_seed(1);
+    rig.bridge.start(&scene, &catalog);
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    rig.take();
+    let event = (1..=300).find_map(|tick| {
+        rig.bridge
+            .sync_positions_at(&scene, Duration::from_millis(tick * 100));
+        rig.take().into_iter().find_map(|command| match command {
+            Command::PlayEvent {
+                path,
+                event: Some(event),
+                has_position: true,
+                ..
+            } if path == "audio/birds.rvesound" => Some(event),
+            _ => None,
+        })
+    });
+    let Some(event) = event else {
+        panic!("zone rule must resolve its loaded event");
+    };
+    assert!(!event.looping, "a scatter event is one-shot");
+    assert_eq!(event.spatial_blend, 1.0);
+}
+
+#[test]
+fn zone_loop_uses_exit_hysteresis_to_ignore_boundary_drift() {
+    let quiet = ZONE_SCENE.replace(
+        "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
+        "rules = []",
+    );
+    let scene = world(&quiet);
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    assert!(matches!(rig.take().as_slice(), [Command::Play { .. }]));
+
+    let drifted = world(&quiet.replace("position = [2.0, 0.0, 0.0]", "position = [2.4, 0.0, 0.0]"));
+    rig.bridge
+        .sync_positions_at(&drifted, Duration::from_millis(100));
+    assert!(rig.take().is_empty(), "small boundary drift keeps the loop");
+
+    let outside = world(&quiet.replace("position = [2.0, 0.0, 0.0]", "position = [2.6, 0.0, 0.0]"));
+    rig.bridge
+        .sync_positions_at(&outside, Duration::from_millis(200));
+    assert!(matches!(rig.take().as_slice(), [Command::Stop(_)]));
+}
+
+#[test]
+fn ended_zone_loop_is_not_restarted_until_the_listener_leaves() {
+    let quiet = ZONE_SCENE.replace(
+        "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
+        "rules = []",
+    );
+    let scene = world(&quiet);
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    let loop_voice = match rig.take().as_slice() {
+        [Command::Play { voice, .. }] => *voice,
+        other => panic!("ожидался loop зоны: {other:?}"),
+    };
+
+    rig.events.send(AudioEvent::VoiceEnded(loop_voice)).unwrap();
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_millis(100));
+    assert!(rig.take().is_empty());
+    let state = &rig.bridge.zones[&scene.handle("zone").unwrap()];
+    assert!(state.loop_failed);
+    assert_eq!(state.loop_voice, None);
+
+    let outside =
+        world(&quiet.replace("position = [0.0, 0.0, 0.0]", "position = [-2.0, 0.0, 0.0]"));
+    rig.bridge
+        .sync_positions_at(&outside, Duration::from_millis(200));
+    rig.take();
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_millis(300));
+    assert!(matches!(rig.take().as_slice(), [Command::Play { .. }]));
+}
+
+#[test]
+fn zone_rules_drop_long_clock_gaps_instead_of_replaying_old_arrivals() {
+    let scene = world(ZONE_SCENE);
+    let mut rig = Rig::new_with_seed(1);
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    rig.take();
+
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_secs(30));
+    let commands = rig.take();
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::PlayEvent { .. })),
+        "long pause must not replay old zone arrivals: {commands:?}"
+    );
+}
+
+#[test]
+fn zone_loop_retries_no_free_voice_after_backoff_and_warns_once() {
+    let quiet = ZONE_SCENE.replace(
+        "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
+        "rules = []",
+    );
+    let scene = world(&quiet);
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    for _ in 0..crate::MAX_VIRTUAL_VOICES {
+        rig.handle
+            .play(
+                VoiceId::allocate(),
+                "audio/fill.wav",
+                PlayRequest {
+                    group: AudioGroup::Ambient,
+                    volume: 1.0,
+                    looping: false,
+                    spatial: None,
+                    spatial_blend: 0.0,
+                    rolloff: Rolloff::Inverse,
+                    pitch: 1.0,
+                    force_mono: false,
+                    fade_in: 0.0,
+                    stream: false,
+                },
+            )
+            .unwrap();
+    }
+    rig.take();
+
+    let zone = scene.handle("zone").unwrap();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    assert_eq!(
+        rig.bridge.zones[&zone].loop_retry_at,
+        Duration::from_secs(1)
+    );
+    assert_eq!(rig.bridge.take_warnings().len(), 1);
+
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_millis(100));
+    assert_eq!(
+        rig.bridge.zones[&zone].loop_retry_at,
+        Duration::from_secs(1)
+    );
+    assert!(rig.bridge.take_warnings().is_empty());
+
+    rig.bridge.sync_positions_at(&scene, Duration::from_secs(1));
+    assert_eq!(
+        rig.bridge.zones[&zone].loop_retry_at,
+        Duration::from_secs(2)
+    );
+    assert!(rig.bridge.take_warnings().is_empty());
+}
+
+#[test]
+fn scene_replacement_restarts_nonpersistent_zone_loops_and_keeps_persistent_ones() {
+    let quiet = ZONE_SCENE.replace(
+        "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
+        "rules = []",
+    );
+    let initial = format!(
+        "{quiet}\n[[assets]]\npath = \"/audio/keep.wav\"\n\
+         [[objects]]\nid = \"keep_zone\"\nkeep_on_load = true\n\
+         [objects.transform]\nposition = [2.0, 0.0, 0.0]\n\
+         [objects.audio_zone]\nshape = {{ kind = \"box\", half_extents = [1.0, 1.0, 1.0] }}\n\
+         margin = 1.0\nloop = \"/audio/keep.wav\"\nrules = []\n"
+    );
+    let mut scene = world(&initial);
+    let persistent_zone = scene.handle("keep_zone").unwrap();
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    let started = rig.take();
+    let original = started
+        .iter()
+        .find_map(|command| match command {
+            Command::Play { voice, path, .. } if path == "audio/wind.wav" => Some(*voice),
+            _ => None,
+        })
+        .expect("ожидалась петля непостоянной зоны");
+    let persistent = started
+        .iter()
+        .find_map(|command| match command {
+            Command::Play { voice, path, .. } if path == "audio/keep.wav" => Some(*voice),
+            _ => None,
+        })
+        .expect("ожидалась петля сохраняемой зоны");
+
+    let next = world(&quiet);
+    scene.replace_nonpersistent(next).unwrap();
+    let replacement_zone = scene.handle("zone").unwrap();
+    assert_ne!(replacement_zone, scene.handle("keep_zone").unwrap());
+    assert_eq!(scene.handle("keep_zone"), Some(persistent_zone));
+    rig.bridge
+        .scene_replaced(&scene, &SoundEventCatalog::default());
+    let commands = rig.take();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Stop(voice) if *voice == original)),
+        "nonpersistent zone loop {original:?} must stop: {commands:?}"
+    );
+    let restarted = commands
+        .iter()
+        .find_map(|command| match command {
+            Command::Play { voice, path, .. } if path == "audio/wind.wav" => Some(*voice),
+            _ => None,
+        })
+        .expect("ожидался новый loop непостоянной зоны");
+    assert_ne!(restarted, original);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::Stop(voice) if *voice == persistent)),
+        "persistent zone loop must survive replacement: {commands:?}"
+    );
+    assert_eq!(
+        rig.bridge.zones[&replacement_zone].loop_voice,
+        Some(restarted)
+    );
+    assert_eq!(
+        rig.bridge.zones[&persistent_zone].loop_voice,
+        Some(persistent)
+    );
+}
+
+#[test]
+fn changing_zone_component_preserves_hysteresis_activation() {
+    let quiet = ZONE_SCENE.replace(
+        "rules = [{ event = \"/audio/birds.rvesound\", per_minute = 60.0, burst = 2, height = 0.5 }]",
+        "rules = []",
+    );
+    let mut scene = world(&quiet);
+    let zone = scene.handle("zone").unwrap();
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    let voice = match rig.take().as_slice() {
+        [Command::Play { voice, .. }] => *voice,
+        other => panic!("ожидался loop зоны: {other:?}"),
+    };
+
+    let mut transform = *scene.local_transform(zone).unwrap();
+    transform.position.x = 2.25;
+    scene.set_local_transform(zone, transform).unwrap();
+    scene.recalculate_world_matrices();
+    rig.bridge.zones.get_mut(&zone).unwrap().component.margin = 0.75;
+
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_millis(100));
+    let commands = rig.take();
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::Stop(stopped) if *stopped == voice)),
+        "component update must keep the listener inside the active hysteresis band: {commands:?}"
+    );
+    assert!(rig.bridge.zones[&zone].was_active);
+    assert_eq!(rig.bridge.zones[&zone].loop_voice, Some(voice));
+}
+
+#[test]
+fn zones_stop_when_inactive_or_removed_by_scene_replacement() {
+    let mut rig = Rig::new();
+    let mut scene = world(ZONE_SCENE);
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    let voice = match rig.take().as_slice() {
+        [Command::Play { voice, .. }] => *voice,
+        other => panic!("ожидался loop зоны: {other:?}"),
+    };
+
+    scene
+        .set_active(scene.handle("zone").unwrap(), false)
+        .unwrap();
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_millis(100));
+    assert!(matches!(rig.take().as_slice(), [Command::Stop(stopped)] if *stopped == voice));
+
+    rig.bridge.sync_positions_at(&scene, Duration::from_secs(5));
+    assert!(
+        rig.take().is_empty(),
+        "inactive zone emits no scattered events"
+    );
+
+    scene
+        .set_active(scene.handle("zone").unwrap(), true)
+        .unwrap();
+    rig.bridge.sync_positions_at(&scene, Duration::from_secs(6));
+    let old_voice = match rig.take().as_slice() {
+        [Command::Play { voice, .. }] => *voice,
+        other => panic!("ожидался повторный loop зоны: {other:?}"),
+    };
+
+    let replacement = world("[[objects]]\nid = \"camera\"\n[objects.camera]\n");
+    rig.bridge
+        .scene_replaced(&replacement, &SoundEventCatalog::default());
+    let commands = rig.take();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Stop(stopped) if *stopped == old_voice)),
+        "scene replacement commands: {commands:?}; expected stop for {old_voice:?}"
+    );
+}
+
+fn scattered_positions(seed: u64) -> Vec<[f32; 3]> {
+    let mut rig = Rig::new_with_seed(seed);
+    let scene = world(ZONE_SCENE);
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    rig.take();
+    let mut positions = Vec::new();
+    for tick in 0..=3000 {
+        rig.bridge
+            .sync_positions_at(&scene, Duration::from_millis(tick * 100));
+        for command in rig.take() {
+            if let Command::PlayEvent {
+                path: event,
+                emitter,
+                ..
+            } = command
+                && event == "audio/birds.rvesound"
+            {
+                positions.push(
+                    rig.handle
+                        .spatial()
+                        .emitter(emitter)
+                        .expect("zone event has a position"),
+                );
+            }
+        }
+    }
+    positions
+}
+
+#[test]
+fn seeded_poisson_scatter_is_repeatable_and_has_the_configured_rate() {
+    let first = scattered_positions(0x1234);
+    let second = scattered_positions(0x1234);
+    assert_eq!(first, second);
+    assert!((500..=700).contains(&first.len()), "{} voices", first.len());
+    assert_eq!(first.len() % 2, 0, "burst emits two events per arrival");
+    assert!(first.iter().all(|position| {
+        (1.0..=3.0).contains(&position[0])
+            && (-0.5..=1.5).contains(&position[1])
+            && (-1.0..=1.0).contains(&position[2])
+    }));
 }

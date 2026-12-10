@@ -3,7 +3,7 @@
 use engine_files::VirtualPath;
 use engine_scene::document::MaterialOverride;
 use engine_scene::{
-    AnimatorComponent, AudioSourceComponent, CameraComponent, CameraCursor,
+    AnimatorComponent, AudioSourceComponent, AudioZoneComponent, CameraComponent, CameraCursor,
     CharacterControllerComponent, ColliderComponent, DirectionalLightComponent,
     EnvironmentComponent, Expansion, LodGroup, MeshRenderer, NetworkIdentityComponent,
     NetworkTransformComponent, ObjectOrigin, ParamValue, ParticleEmitterComponent,
@@ -87,6 +87,7 @@ pub enum ComponentKind {
     RigidBody,
     CharacterController,
     AudioSource,
+    AudioZone,
     Animator,
     ParticleEmitter,
     NetworkIdentity,
@@ -109,6 +110,7 @@ pub enum Component {
     RigidBody(RigidBodyComponent),
     CharacterController(CharacterControllerComponent),
     AudioSource(AudioSourceComponent),
+    AudioZone(AudioZoneComponent),
     Animator(AnimatorComponent),
     ParticleEmitter(ParticleEmitterComponent),
     NetworkIdentity(NetworkIdentityComponent),
@@ -131,6 +133,7 @@ impl Component {
             Self::RigidBody(_) => ComponentKind::RigidBody,
             Self::CharacterController(_) => ComponentKind::CharacterController,
             Self::AudioSource(_) => ComponentKind::AudioSource,
+            Self::AudioZone(_) => ComponentKind::AudioZone,
             Self::Animator(_) => ComponentKind::Animator,
             Self::ParticleEmitter(_) => ComponentKind::ParticleEmitter,
             Self::NetworkIdentity(_) => ComponentKind::NetworkIdentity,
@@ -156,6 +159,7 @@ impl Component {
                 Self::CharacterController(object.character_controller?)
             }
             ComponentKind::AudioSource => Self::AudioSource(object.audio_source.clone()?),
+            ComponentKind::AudioZone => Self::AudioZone(object.audio_zone.clone()?),
             ComponentKind::Animator => Self::Animator(object.animator.clone()?),
             ComponentKind::ParticleEmitter => {
                 Self::ParticleEmitter(object.particle_emitter.clone()?)
@@ -192,6 +196,7 @@ impl Component {
             ComponentKind::AudioSource => Self::AudioSource(AudioSourceComponent::with_clip(
                 object.audio_source.as_ref()?.clip.clone(),
             )),
+            ComponentKind::AudioZone => Self::AudioZone(AudioZoneComponent::default()),
             // Клипы сохраняются, как у источника звука: без них аниматор пустой.
             ComponentKind::Animator => {
                 let clips = object.animator.as_ref()?.clips.clone();
@@ -233,6 +238,7 @@ impl Component {
             Self::RigidBody(value) => object.rigid_body = Some(value),
             Self::CharacterController(value) => object.character_controller = Some(value),
             Self::AudioSource(value) => object.audio_source = Some(value),
+            Self::AudioZone(value) => object.audio_zone = Some(value),
             Self::Animator(value) => object.animator = Some(value),
             Self::ParticleEmitter(value) => object.particle_emitter = Some(value),
             Self::NetworkIdentity(value) => object.network_identity = Some(value),
@@ -1677,6 +1683,14 @@ impl EditorScene {
         })
     }
 
+    /// Удаляет звуковую зону объекта.
+    pub fn remove_audio_zone(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.audio_zone = None;
+            Ok(())
+        })
+    }
+
     /// Удаляет аниматор объекта; клипы в `[[assets]]` остаются объявленными.
     pub fn remove_animator(&mut self, id: &str) -> Result<(), String> {
         self.edit_object(id, None, |object| {
@@ -2106,6 +2120,14 @@ fn register_object_assets(
     }
     if let Some(audio) = &object.audio_source {
         ensure_asset(document, &audio.clip);
+    }
+    if let Some(zone) = &object.audio_zone {
+        if let Some(loop_clip) = &zone.loop_clip {
+            ensure_asset(document, loop_clip);
+        }
+        for rule in &zone.rules {
+            ensure_asset(document, &rule.event);
+        }
     }
     if let Some(animator) = &object.animator {
         for clip in &animator.clips {
@@ -3482,6 +3504,60 @@ mod tests {
         scene.remove_audio_source(&id).unwrap();
         assert!(scene.object(&id).unwrap().audio_source.is_none());
         assert!(Component::reset(scene.object(&id).unwrap(), ComponentKind::AudioSource).is_none());
+    }
+
+    #[test]
+    fn audio_zone_round_trips_assets_and_supports_undo_redo_and_removal() {
+        let mut scene = scene();
+        let id = scene.create_object(&NewObject::Empty, None).unwrap();
+        let loop_clip = VirtualPath::parse("audio/wind.ogg").unwrap();
+        let event = VirtualPath::parse("audio/birds.rvesound").unwrap();
+        let zone = AudioZoneComponent {
+            shape: engine_scene::AudioZoneShape::Line {
+                start: [-1.0, 0.0, 0.0],
+                end: [2.0, 1.0, 0.0],
+            },
+            margin: 3.0,
+            loop_clip: Some(loop_clip.clone()),
+            rules: vec![engine_scene::AudioZoneRule {
+                event: event.clone(),
+                per_minute: 8.0,
+                burst: 2,
+                height: 1.5,
+            }],
+        };
+        scene
+            .set_component(&id, Component::AudioZone(zone.clone()))
+            .unwrap();
+        assert!(
+            scene
+                .view()
+                .assets
+                .iter()
+                .any(|asset| asset.path == loop_clip)
+        );
+        assert!(scene.view().assets.iter().any(|asset| asset.path == event));
+
+        let source = scene.document().to_toml().unwrap();
+        let round_trip = SceneDocument::parse("round-trip.rvescene", &source).unwrap();
+        assert_eq!(
+            round_trip
+                .objects
+                .iter()
+                .find(|object| object.id == id)
+                .unwrap()
+                .audio_zone,
+            Some(zone.clone())
+        );
+        assert!(scene.undo());
+        assert!(scene.object(&id).unwrap().audio_zone.is_none());
+        assert!(scene.redo());
+        assert_eq!(scene.object(&id).unwrap().audio_zone, Some(zone));
+
+        scene.remove_audio_zone(&id).unwrap();
+        assert!(scene.object(&id).unwrap().audio_zone.is_none());
+        assert!(scene.undo());
+        assert!(scene.object(&id).unwrap().audio_zone.is_some());
     }
 
     #[test]

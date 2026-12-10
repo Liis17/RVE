@@ -3,6 +3,7 @@ use crate::platform;
 use crate::player;
 use crate::temporary::TempDir;
 use engine_assets::PREBUILT_MODEL_VERSION;
+use engine_audio::prepared::PREPARED_AUDIO_VERSION;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ pub(crate) struct SdkManifest {
     pub(crate) dlss_enabled: bool,
     #[serde(default)]
     pub(crate) prebuilt_model_version: u32,
+    #[serde(default)]
+    pub(crate) prepared_audio_version: u32,
 }
 
 /// Игрок и монитор, собранные cargo в checkout. Оба пути берутся из `compiler-artifact` в выводе cargo.
@@ -132,6 +135,19 @@ fn validate_sdk_manifest(
         };
         return Err(BuildError::operational(format!(
             "{sdk_model_format}; rve-build требует формат v{PREBUILT_MODEL_VERSION}; обновите SDK"
+        )));
+    }
+    if require_prebuilt_models && manifest.prepared_audio_version != PREPARED_AUDIO_VERSION {
+        let sdk_audio_format = if manifest.prepared_audio_version == 0 {
+            "маркер SDK не содержит версию формата готового звука".to_owned()
+        } else {
+            format!(
+                "SDK player читает готовый звук формата v{}",
+                manifest.prepared_audio_version
+            )
+        };
+        return Err(BuildError::operational(format!(
+            "{sdk_audio_format}; rve-build требует формат RVEAUDIO v{PREPARED_AUDIO_VERSION}; обновите SDK"
         )));
     }
     Ok(())
@@ -270,6 +286,7 @@ pub(crate) fn build_sdk(
             target: &current_target(),
             dlss_enabled,
             prebuilt_model_version: PREBUILT_MODEL_VERSION,
+            prepared_audio_version: PREPARED_AUDIO_VERSION,
         },
     )?;
 
@@ -308,6 +325,7 @@ struct SdkSources<'a> {
     target: &'a str,
     dlss_enabled: bool,
     prebuilt_model_version: u32,
+    prepared_audio_version: u32,
 }
 
 fn assemble_sdk_layout(staging: &Path, sources: &SdkSources<'_>) -> Result<(), BuildError> {
@@ -343,12 +361,13 @@ fn assemble_sdk_layout(staging: &Path, sources: &SdkSources<'_>) -> Result<(), B
     copy_directory(&sources.rve_sdk.join("src"), &sdk_directory.join("src"))?;
 
     let marker = format!(
-        "engine_version = {:?}\nabi_version = {}\ntarget = {:?}\ndlss_enabled = {}\nprebuilt_model_version = {}\n",
+        "engine_version = {:?}\nabi_version = {}\ntarget = {:?}\ndlss_enabled = {}\nprebuilt_model_version = {}\nprepared_audio_version = {}\n",
         sources.engine_version,
         sources.abi_version,
         sources.target,
         sources.dlss_enabled,
-        sources.prebuilt_model_version
+        sources.prebuilt_model_version,
+        sources.prepared_audio_version
     );
     fs::write(staging.join(SDK_MARKER), marker).map_err(|error| {
         BuildError::operational(format!("не удалось записать SDK-маркер: {error}"))
@@ -463,12 +482,13 @@ mod tests {
     use crate::player::PlayerFlavor;
     use crate::temporary::TempDir;
     use engine_assets::PREBUILT_MODEL_VERSION;
+    use engine_audio::prepared::PREPARED_AUDIO_VERSION;
     use std::fs;
     use std::path::{Path, PathBuf};
 
     fn sdk_marker(abi_version: u32, target: &str) -> String {
         format!(
-            "engine_version = \"0.1.0\"\nabi_version = {abi_version}\ntarget = \"{target}\"\ndlss_enabled = false\nprebuilt_model_version = {PREBUILT_MODEL_VERSION}\n"
+            "engine_version = \"0.1.0\"\nabi_version = {abi_version}\ntarget = \"{target}\"\ndlss_enabled = false\nprebuilt_model_version = {PREBUILT_MODEL_VERSION}\nprepared_audio_version = {PREPARED_AUDIO_VERSION}\n"
         )
     }
 
@@ -608,6 +628,7 @@ mod tests {
                 if path == executable
                     && manifest.engine_version == "0.1.0"
                     && manifest.prebuilt_model_version == PREBUILT_MODEL_VERSION
+                    && manifest.prepared_audio_version == PREPARED_AUDIO_VERSION
         ));
     }
 
@@ -692,6 +713,55 @@ mod tests {
     }
 
     #[test]
+    fn sdk_marker_rejects_a_different_prepared_audio_version_for_build() {
+        let root = temp_dir("rve-sdk-wrong-audio-format");
+        let marker = sdk_marker(rve_sdk::abi::RVE_SCRIPT_ABI_VERSION, &current_target()).replace(
+            &format!("prepared_audio_version = {PREPARED_AUDIO_VERSION}"),
+            &format!("prepared_audio_version = {}", PREPARED_AUDIO_VERSION + 1),
+        );
+        fs::write(root.path().join("rve-sdk.toml"), marker).unwrap();
+
+        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
+            panic!("checkout must not be used")
+        })
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&format!(
+            "SDK player читает готовый звук формата v{}",
+            PREPARED_AUDIO_VERSION + 1
+        )));
+        assert!(message.contains(&format!(
+            "rve-build требует формат RVEAUDIO v{PREPARED_AUDIO_VERSION}"
+        )));
+        assert!(message.contains("обновите SDK"));
+    }
+
+    #[test]
+    fn sdk_marker_without_prepared_audio_version_is_rejected_for_distribution_build() {
+        let root = temp_dir("rve-sdk-missing-audio-format");
+        let marker = sdk_marker(rve_sdk::abi::RVE_SCRIPT_ABI_VERSION, &current_target()).replace(
+            &format!("prepared_audio_version = {PREPARED_AUDIO_VERSION}\n"),
+            "",
+        );
+        fs::write(root.path().join("rve-sdk.toml"), marker).unwrap();
+
+        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
+            panic!("checkout must not be used")
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("не содержит версию формата готового звука")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("RVEAUDIO v{PREPARED_AUDIO_VERSION}"))
+        );
+    }
+
+    #[test]
     fn sdk_location_selects_the_server_and_asks_to_rebuild_an_sdk_without_it() {
         let root = temp_dir("rve-sdk-server");
         fs::write(
@@ -748,6 +818,7 @@ mod tests {
                 target: current_target(),
                 dlss_enabled: false,
                 prebuilt_model_version: PREBUILT_MODEL_VERSION,
+                prepared_audio_version: PREPARED_AUDIO_VERSION,
             },
         })
         .unwrap_err();
@@ -922,6 +993,7 @@ mod tests {
                 target: &target,
                 dlss_enabled: true,
                 prebuilt_model_version: PREBUILT_MODEL_VERSION,
+                prepared_audio_version: PREPARED_AUDIO_VERSION,
             },
         )
         .unwrap();
@@ -974,6 +1046,9 @@ mod tests {
         assert!(marker.contains("dlss_enabled = true"));
         assert!(marker.contains(&format!(
             "prebuilt_model_version = {PREBUILT_MODEL_VERSION}"
+        )));
+        assert!(marker.contains(&format!(
+            "prepared_audio_version = {PREPARED_AUDIO_VERSION}"
         )));
     }
 }

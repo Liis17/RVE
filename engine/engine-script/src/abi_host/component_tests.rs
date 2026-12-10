@@ -6,11 +6,12 @@ use crate::actions::ActionFrame;
 use crate::lifecycle::Lifecycle;
 use crate::physics::PhysicsScriptState;
 use crate::types::{ScriptCursor, ScriptInput};
-use engine_scene::{SceneDocument, World};
+use engine_scene::{MAX_SOUND_EVENT_PARAMETERS, SceneDocument, World};
 use rve_sdk::abi::{
     RVE_AUDIO_GROUP_EFFECTS, RVE_LIGHT_POINT, RVE_LIGHT_SPOT, RVE_MAX_PARTICLE_BURST,
-    RVE_PARTICLE_BURST, RVE_PARTICLE_RESTART, RveAudioPlayExParams, RveAudioSourceState,
-    RveEnvironmentState, RveLightState, RveMeshMaterialParams, RveProceduralSky, RveStatus, RveStr,
+    RVE_PARTICLE_BURST, RVE_PARTICLE_RESTART, RveAudioEventParam, RveAudioPlayExParams,
+    RveAudioPlayback, RveAudioSourceState, RveEnvironmentState, RveLightState,
+    RveMeshMaterialParams, RveProceduralSky, RveStatus, RveStr,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -466,6 +467,151 @@ fn audio_source_round_trips_and_refuses_invalid_settings_without_writing() {
         assert!(!get(host.ctx, speaker, std::ptr::null_mut()));
         assert!(!set(host.ctx, speaker, std::ptr::null()));
     }
+}
+
+#[test]
+fn abi29_audio_callbacks_reject_non_finite_values_and_bad_inputs() {
+    let world = world(COMPONENT_SCENE);
+    let speaker = abi_handle(&world, "speaker");
+    let events = EventQueue::default();
+    let mut transaction = writable_transaction(&world);
+    let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene/camera/Probe");
+    let host = context.host(ScriptTime::default());
+    let set_param = host.audio_set_param.unwrap();
+    let set_source_param = host.audio_set_source_param.unwrap();
+    let set_source_params = host.audio_set_source_params.unwrap();
+    let play = host.audio_play_clip_params.unwrap();
+    let get_source_params = host.audio_get_source_params.unwrap();
+    let push_mix = host.audio_push_mix.unwrap();
+    let pop_mix = host.audio_pop_mix.unwrap();
+    let path = RveStr::from_static("/audio/hum.wav");
+    let play_params = RveAudioPlayExParams::default();
+    let playback = RveAudioPlayback::default();
+    let too_many_params = (0..=MAX_SOUND_EVENT_PARAMETERS)
+        .map(|_| RveAudioEventParam {
+            name: RveStr::from_static("gain"),
+            value: 0.5,
+        })
+        .collect::<Vec<_>>();
+    // SAFETY: every pointer refers to a live local value for the synchronous callback.
+    unsafe {
+        assert!(!get_source_params(
+            host.ctx,
+            speaker,
+            None,
+            std::ptr::null_mut(),
+        ));
+        assert_eq!(
+            play(
+                host.ctx,
+                path,
+                &play_params,
+                &playback,
+                too_many_params.as_ptr(),
+                too_many_params.len(),
+                &mut 0,
+            ),
+            RveStatus::Error as u32
+        );
+        assert_eq!(
+            context.error.as_deref(),
+            Some("audio event params accepts up to 64 parameters")
+        );
+        assert!(!set_source_params(
+            host.ctx,
+            speaker,
+            too_many_params.as_ptr(),
+            too_many_params.len(),
+        ));
+        assert_eq!(
+            context.error.as_deref(),
+            Some("audio event params accepts up to 64 parameters")
+        );
+        let invalid_utf8 = [0xff_u8];
+        let invalid_name = RveStr {
+            ptr: invalid_utf8.as_ptr(),
+            len: invalid_utf8.len(),
+        };
+        assert_eq!(
+            set_param(host.ctx, 1, invalid_name, 0.5),
+            RveStatus::Error as u32
+        );
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                set_param(host.ctx, 1, RveStr::from_static("gain"), value),
+                RveStatus::Error as u32
+            );
+            assert_eq!(
+                set_source_param(host.ctx, speaker, RveStr::from_static("gain"), value),
+                RveStatus::Error as u32
+            );
+            let params = [RveAudioEventParam {
+                name: RveStr::from_static("gain"),
+                value,
+            }];
+            let mut voice = 0;
+            assert_eq!(
+                play(
+                    host.ctx,
+                    path,
+                    &play_params,
+                    &playback,
+                    params.as_ptr(),
+                    params.len(),
+                    &mut voice,
+                ),
+                RveStatus::Error as u32
+            );
+            assert!(!set_source_params(
+                host.ctx,
+                speaker,
+                params.as_ptr(),
+                params.len()
+            ));
+        }
+        let duplicate_params = [
+            RveAudioEventParam {
+                name: RveStr::from_static("gain"),
+                value: 0.25,
+            },
+            RveAudioEventParam {
+                name: RveStr::from_static("gain"),
+                value: 0.75,
+            },
+        ];
+        assert!(!set_source_params(
+            host.ctx,
+            speaker,
+            duplicate_params.as_ptr(),
+            duplicate_params.len()
+        ));
+        assert_eq!(
+            play(
+                host.ctx,
+                path,
+                &play_params,
+                &playback,
+                std::ptr::null(),
+                1,
+                &mut 0,
+            ),
+            RveStatus::Error as u32
+        );
+        assert_eq!(
+            push_mix(host.ctx, RveStr::from_static("../escape.rvemix"), &mut 0),
+            RveStatus::Error as u32
+        );
+        assert_eq!(
+            push_mix(
+                host.ctx,
+                RveStr::from_static("audio/theme.rvemix"),
+                std::ptr::null_mut()
+            ),
+            RveStatus::Error as u32
+        );
+        assert_eq!(pop_mix(host.ctx, 0), RveStatus::Error as u32);
+    }
+    assert!(context.error.is_some());
 }
 
 #[test]

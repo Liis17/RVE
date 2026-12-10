@@ -99,11 +99,11 @@ Vault: `Obsidian/RVEVault` — актуальное описание устро�
 - В engine-core, engine-window и engine-render проверяй публичный API и его использование в engine/sandbox. Sandbox также использует engine-assets, engine-files, engine-physics, engine-platform, engine-project, engine-resources и engine-scene.
 - Изменения engine-window, engine-render, engine-platform, engine-scene, engine-audio, engine-script, engine-resources, engine-project, engine-physics, engine-input, engine-network и engine-animation проверяй также на потребителях engine-runtime/rve-player и rve-build, если они используют изменённый крейт. Прямые workspace-зависимости:
   - engine-runtime: engine-core, engine-animation, engine-assets, engine-files, engine-audio, engine-network, engine-input, engine-gui, engine-physics, engine-platform, engine-project, engine-render, engine-resources, engine-scene, engine-scene-render, engine-script, engine-window, engine-console, engine-ui, rve-crash-monitor, rve-play-ipc; за feature `crash-dumps` на Windows x86_64 и macOS также crash-handler и minidumper, а getrandom нужен для имени IPC-каталога.
-  - rve-build: engine-render, engine-assets, engine-files, engine-pak, engine-project, engine-resources, engine-scene, engine-script, engine-gui, rve-sdk. Собирает и кладёт рядом с игроком и сервером `rve-crash-monitor`.
+  - rve-build: engine-render, engine-assets, engine-audio, engine-files, engine-pak, engine-project, engine-resources, engine-scene, engine-script, engine-gui, rve-sdk. Собирает и кладёт рядом с игроком и сервером `rve-crash-monitor`.
   - engine-script (потребители engine-runtime, rve-editor и rve-build): engine-console, engine-files, engine-platform, engine-project, engine-gui, engine-physics, engine-scene, rve-sdk.
   - engine-gui (потребители engine-script, engine-ui, engine-runtime, rve-editor и rve-build): engine-files, epaint, serde, toml, skrifa.
   - engine-ui (потребители engine-runtime и rve-editor): engine-gui, engine-render, engine-core, engine-console; egui-мост включается feature `egui`.
-  - engine-audio (потребители engine-runtime и rve-editor): engine-resources, engine-scene, cpal, lewton, flume, rtrb, log.
+  - engine-audio (потребители engine-runtime и rve-editor): engine-resources, engine-scene, cpal (опционально, feature `device`), lewton, ogg, flume, rtrb, log.
   - engine-animation (потребители engine-runtime и rve-editor): engine-assets, engine-files, engine-scene, glam.
   - engine-network (потребители engine-runtime и rve-editor): engine-scene, blake3, chacha20poly1305, ed25519-dalek, x25519-dalek, getrandom, zeroize, engine-files, flume, glam, log. От скриптов, runtime, renderer и окна не зависит.
   - engine-input (потребители engine-runtime и rve-editor): gilrs, log, rve-sdk.

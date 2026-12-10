@@ -554,6 +554,7 @@ fn run_from_args(
         sources,
         render_assets,
         prefabs,
+        sound_events,
         ui,
         ..
     } = prepared;
@@ -627,6 +628,7 @@ fn run_from_args(
                 .map(|scene| scene.path.clone())
                 .collect(),
             sources,
+            sound_events,
             input_settings: project.input.clone(),
             scripts_library,
             #[cfg(test)]

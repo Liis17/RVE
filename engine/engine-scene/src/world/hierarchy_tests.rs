@@ -294,6 +294,10 @@ fn components_report_presence_and_scripts_by_path() {
         world.has_component(crate_handle, &ComponentKind::UiCanvas),
         Some(true)
     );
+    assert_eq!(
+        world.has_component(crate_handle, &ComponentKind::AudioZone),
+        Some(false)
+    );
 }
 
 #[test]

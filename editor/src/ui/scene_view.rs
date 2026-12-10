@@ -4,7 +4,9 @@ use super::game_view;
 use crate::play_cursor::MotionSource;
 use crate::state::{AssetDrag, EditorState, ViewCommand};
 use crate::viewport::camera::{Ray, ground_point, project_point, screen_ray};
-use crate::viewport::colliders::{ColliderWire, WireSource, WireStyle, source_wires};
+use crate::viewport::colliders::{
+    ColliderWire, WireSource, WireStyle, audio_zone_wire, source_wires,
+};
 use crate::viewport::gizmo::{DragTarget, GizmoDrag, GizmoTool, gizmo_axes};
 use crate::viewport::picking::{nearest_hit, ray_model_cached};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
@@ -61,6 +63,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             state.wireframe_supported,
         );
         ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
+        ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
     });
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -307,10 +310,11 @@ fn box_corners(matrix: Mat4, (min, max): ([f32; 3], [f32; 3])) -> [Vec3; 8] {
     })
 }
 
-/// Рёбра коллайдеров: при флажке «Colliders» — все объекты, иначе только выделенные.
-/// Ошибку геометрии здесь не показываем: её видно в инспекторе.
+/// Рёбра коллайдеров и аудиозон: при соответствующем флажке — все объекты, иначе выделенные.
+/// Ошибку физической геометрии здесь не показываем: её видно в инспекторе.
 fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
     let show_all = state.scene_view.show_colliders;
+    let show_all_zones = state.scene_view.show_audio_zones;
     let selected: Vec<String> = state
         .scene
         .as_ref()
@@ -337,12 +341,30 @@ fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
             })
         })
         .collect();
+    let zone_sources = world
+        .objects()
+        .iter()
+        .filter(|object| world.active_in_hierarchy(object.handle) == Some(true))
+        .filter(|object| object.audio_zone.is_some())
+        .filter(|object| show_all_zones || selected.contains(&object.id))
+        .filter_map(|object| {
+            Some((
+                world.world_matrix(object.handle)?,
+                object.audio_zone.as_ref()?.shape,
+            ))
+        })
+        .collect::<Vec<_>>();
     let mut wires = Vec::new();
     for source in &sources {
         if let Ok(found) = source_wires(&mut state.collider_cache, &state.models, source) {
             wires.extend(found);
         }
     }
+    wires.extend(
+        zone_sources
+            .iter()
+            .map(|(transform, shape)| audio_zone_wire(*transform, *shape)),
+    );
     wires
 }
 
@@ -353,6 +375,7 @@ fn draw_colliders(ui: &egui::Ui, wires: &[ColliderWire], view_projection: Mat4, 
             WireStyle::Body => Color32::from_rgb(120, 230, 150),
             WireStyle::Trigger => Color32::from_rgb(110, 210, 255),
             WireStyle::Character => Color32::from_rgb(255, 170, 90),
+            WireStyle::AudioZone => Color32::from_rgb(210, 125, 255),
         };
         let stroke = Stroke::new(1.0, color);
         for [a, b] in &wire.segments {

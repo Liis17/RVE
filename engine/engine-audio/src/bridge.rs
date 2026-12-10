@@ -1,12 +1,21 @@
 //! Связка сцены и звуковой подсистемы: источники объектов, запросы скриптов, позиции и слушатель.
 //!
 //! Используется и runtime, и редактором в Play-режиме. Мир передаётся по ссылке в каждый вызов;
-//! объектный id бридж хранит как [`ObjectHandle`], поэтому после замены мира его нужно создать заново.
+//! после его замены вызовите [`AudioBridge::scene_replaced`] до следующей синхронизации позиций.
 
-use crate::{AudioError, AudioEvent, AudioHandle, Distances, PlayRequest, Rolloff};
+use crate::zones::{ZoneRng, closest_point_world as zone_closest_point_world, sample_point};
+use crate::{
+    AudioError, AudioEvent, AudioHandle, Distances, MixId as AudioMixId, PlayRequest, Rolloff,
+};
 use engine_scene::world::ObjectHandle;
-use engine_scene::{AudioRequest, AudioRolloff, AudioSourceComponent, ClipParams, VoiceId, World};
+use engine_scene::{
+    AudioGroup, AudioRequest, AudioRolloff, AudioSourceComponent, AudioZoneComponent, ClipParams,
+    MixSnapshot, PrefabTemplate, SOUND_EVENT_EXTENSION, SoundEvent, SoundEventCatalog, VoiceId,
+    World,
+};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Расстояния клипов скриптов, запущенных с позицией.
 pub const SCRIPT_DISTANCES: Distances = Distances {
@@ -14,10 +23,43 @@ pub const SCRIPT_DISTANCES: Distances = Distances {
     max: 30.0,
 };
 
+const MAX_ZONE_ARRIVALS_PER_SYNC: usize = 256;
+const MAX_ZONE_VOICES_PER_SYNC: usize = 512;
+const MAX_ZONE_CATCH_UP_SECONDS: f64 = 1.0;
+const ZONE_EXIT_HYSTERESIS: f32 = 0.5;
+const ZONE_LOOP_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+struct ZoneState {
+    component: AudioZoneComponent,
+    loop_voice: Option<VoiceId>,
+    loop_path: Option<String>,
+    loop_failed: bool,
+    loop_retry_at: Duration,
+    loop_no_voice_warned: bool,
+    next_rule_events: Vec<Option<f64>>,
+    was_active: bool,
+}
+
+impl ZoneState {
+    fn new(component: &AudioZoneComponent) -> Self {
+        Self {
+            component: component.clone(),
+            loop_voice: None,
+            loop_path: None,
+            loop_failed: false,
+            loop_retry_at: Duration::ZERO,
+            loop_no_voice_warned: false,
+            next_rule_events: vec![None; component.rules.len()],
+            was_active: false,
+        }
+    }
+}
+
 pub struct AudioBridge {
     handle: AudioHandle,
     /// `[[assets]]` сцены; клип вне набора проигрывается, но получает предупреждение.
     declared: HashSet<String>,
+    sound_events: SoundEventCatalog,
     /// Текущий голос каждого источника.
     sources: HashMap<ObjectHandle, VoiceId>,
     /// Громкость, заданная `set_sound_volume`; применяется к текущему и следующим запускам.
@@ -30,6 +72,13 @@ pub struct AudioBridge {
     undeclared_warned: HashSet<String>,
     /// Голоса скриптов, излучатель которых ведёт объект сцены (`follow`).
     followers: HashMap<VoiceId, ObjectHandle>,
+    /// Текущий loop и расписание событий каждой активной звуковой зоны.
+    zones: HashMap<ObjectHandle, ZoneState>,
+    zone_rng: ZoneRng,
+    zone_clock_origin: Instant,
+    zone_time: Duration,
+    /// Сопоставление id скриптов с id, выделенными звуковым потоком.
+    mixes: HashMap<u64, AudioMixId>,
     /// Предупреждения для владельца моста (редактор показывает их в журнале). Копятся до
     /// `WARNING_LIMIT`, сверх лимита отбрасываются.
     warnings: Vec<String>,
@@ -40,22 +89,38 @@ const WARNING_LIMIT: usize = 32;
 
 impl AudioBridge {
     pub fn new(handle: AudioHandle) -> Self {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        Self::new_with_seed(handle, seed)
+    }
+
+    /// Creates a bridge with a reproducible seed for zone event timing and positions.
+    pub fn new_with_seed(handle: AudioHandle, seed: u64) -> Self {
         Self {
             handle,
             declared: HashSet::new(),
+            sound_events: SoundEventCatalog::default(),
             sources: HashMap::new(),
             volumes: HashMap::new(),
             emitters: HashMap::new(),
             rejected: Vec::new(),
             undeclared_warned: HashSet::new(),
             followers: HashMap::new(),
+            zones: HashMap::new(),
+            zone_rng: ZoneRng::new(seed),
+            zone_clock_origin: Instant::now(),
+            zone_time: Duration::ZERO,
+            mixes: HashMap::new(),
             warnings: Vec::new(),
         }
     }
 
     /// Запоминает `[[assets]]`, предзагружает клипы источников и запускает `play_on_start`.
     /// Позиции берутся из мировых матриц: вызывающий пересчитывает их до `start`.
-    pub fn start(&mut self, world: &World) {
+    pub fn start(&mut self, world: &World, sound_events: &SoundEventCatalog) {
+        self.sound_events = sound_events.clone();
         self.declared = world
             .asset_paths()
             .iter()
@@ -83,7 +148,8 @@ impl AudioBridge {
     /// Дополняет объявленные ассеты и предзагрузку клипами мира после замены сцены. Источники
     /// сохраняемых объектов продолжают играть; запуск `play_on_start` добавленных объектов
     /// делает вызывающий код через [`Self::apply`].
-    pub fn scene_replaced(&mut self, world: &World) {
+    pub fn scene_replaced(&mut self, world: &World, sound_events: &SoundEventCatalog) {
+        self.sound_events.extend(sound_events);
         self.declared.extend(
             world
                 .asset_paths()
@@ -91,6 +157,31 @@ impl AudioBridge {
                 .map(|path| path.as_str().to_owned()),
         );
         self.preload_clips(world);
+        for state in self.zones.values_mut() {
+            state.next_rule_events.fill(None);
+        }
+        self.sync_zones(world, listener_position(world), self.zone_time);
+    }
+
+    /// Registers and preloads sounds owned by a heavy prefab before its objects can spawn.
+    pub fn register_prefab_sounds(
+        &mut self,
+        template: &PrefabTemplate,
+        sound_events: &SoundEventCatalog,
+    ) {
+        self.sound_events.extend(sound_events);
+        self.declared.extend(
+            template
+                .assets()
+                .iter()
+                .map(|asset| asset.path.as_str().to_owned()),
+        );
+        let clips = prefab_clip_paths(template, &self.sound_events);
+        if !clips.is_empty()
+            && let Err(error) = self.handle.preload(clips)
+        {
+            log::warn!("предзагрузка звука тяжёлого префаба: {error}");
+        }
     }
 
     fn preload_clips(&self, world: &World) {
@@ -100,8 +191,28 @@ impl AudioBridge {
             .filter_map(|object| object.audio_source.as_ref())
             // Стрим-клипы не попадают в кеш: их предзагрузка держала бы весь клип в памяти.
             .filter(|audio| !audio.stream)
+            .filter(|audio| !is_sound_event_path(audio.clip.as_str()))
             .map(|audio| audio.clip.as_str().to_owned())
             .collect();
+        clips.extend(
+            self.sound_events
+                .iter()
+                .filter(|(_, event)| !event.stream)
+                .flat_map(|(_, event)| {
+                    event
+                        .clip_paths()
+                        .into_iter()
+                        .map(|path| path.as_str().to_owned())
+                }),
+        );
+        clips.extend(
+            world
+                .objects()
+                .iter()
+                .filter_map(|object| object.audio_zone.as_ref()?.loop_clip.as_ref())
+                .filter(|path| !is_sound_event_path(path.as_str()))
+                .map(|path| path.as_str().to_owned()),
+        );
         clips.sort();
         clips.dedup();
         if let Err(error) = self.handle.preload(clips) {
@@ -131,10 +242,21 @@ impl AudioBridge {
                         self.note(result, "громкость источника");
                     }
                 }
+                AudioRequest::SetSourceParam {
+                    object,
+                    name,
+                    value,
+                } => {
+                    if let Some(&voice) = self.sources.get(&object) {
+                        let result = self.handle.set_param(voice, name, value);
+                        self.note(result, "параметр события источника");
+                    }
+                }
                 AudioRequest::PlayClip {
                     voice,
                     path,
                     params,
+                    event_params,
                 } => {
                     if !self.declared.contains(path.as_str())
                         && self.undeclared_warned.insert(path.as_str().to_owned())
@@ -144,7 +266,7 @@ impl AudioBridge {
                             path.as_str()
                         );
                     }
-                    self.play_clip(voice, path.as_str(), params, world);
+                    self.play_clip(voice, path.as_str(), params, event_params, world);
                 }
                 AudioRequest::StopVoice { voice, fade } => {
                     self.followers.remove(&voice);
@@ -154,6 +276,22 @@ impl AudioBridge {
                     // Явная позиция отменяет слежение за объектом.
                     self.followers.remove(&voice);
                     self.handle.set_emitter(voice, position);
+                }
+                AudioRequest::SetParam { voice, name, value } => {
+                    let result = self.handle.set_param(voice, name, value);
+                    self.note(result, "параметр звукового события");
+                }
+                AudioRequest::PushMix { id, path } => match self.handle.push_mix(path.as_str()) {
+                    Ok(mix) => {
+                        self.mixes.insert(id, mix);
+                    }
+                    Err(error) => self.note(Err(error), "подключение микс-снапшота"),
+                },
+                AudioRequest::PopMix { id } => {
+                    if let Some(mix) = self.mixes.remove(&id) {
+                        let result = self.handle.pop_mix(mix);
+                        self.note(result, "отключение микс-снапшота");
+                    }
                 }
                 AudioRequest::SetGroupVolume { group, volume } => {
                     let result = self.handle.set_group_volume(group, volume);
@@ -170,7 +308,14 @@ impl AudioBridge {
 
     /// Запускает клип скрипта. Без позиции и `follow` клип 2D; с ними он пространственный, если
     /// `spatial_blend` больше нуля. Клип на неактивном или удалённом `follow` не запускается.
-    fn play_clip(&mut self, voice: VoiceId, path: &str, params: ClipParams, world: &World) {
+    fn play_clip(
+        &mut self,
+        voice: VoiceId,
+        path: &str,
+        params: ClipParams,
+        event_params: std::collections::BTreeMap<String, f32>,
+        world: &World,
+    ) {
         let follow_position = match params.follow {
             Some(object) => {
                 if !world.is_alive(object) || world.active_in_hierarchy(object) != Some(true) {
@@ -181,6 +326,32 @@ impl AudioBridge {
             None => None,
         };
         let position = params.position.or(follow_position);
+        if is_sound_event_path(path) {
+            let event = self.sound_events.get_shared(path);
+            let (mix_snapshot, mix_error) = self.resolved_mix(event.as_deref());
+            let spatial = event.as_ref().map_or(params.spatial_blend > 0.0, |event| {
+                event.spatial_blend > 0.0
+            });
+            let position = spatial.then_some(position).flatten();
+            let result = self.handle.play_event_with_mix(
+                voice,
+                path,
+                event,
+                params.volume,
+                params.fade_in,
+                event_params,
+                position,
+                mix_snapshot,
+                mix_error,
+            );
+            if result.is_ok()
+                && let Some(object) = params.follow
+            {
+                self.followers.insert(voice, object);
+            }
+            self.note(result, &format!("воспроизведение события /{path}"));
+            return;
+        }
         let spatial = (position.is_some() && params.spatial_blend > 0.0).then_some(Distances {
             min: params.min_distance,
             max: params.max_distance,
@@ -218,8 +389,12 @@ impl AudioBridge {
         if world.active_in_hierarchy(object) != Some(true) {
             return;
         }
+        let sound_event = is_sound_event_path(audio.clip.as_str());
+        let event = self.sound_events.get_shared(audio.clip.as_str());
+        let (mix_snapshot, mix_error) = self.resolved_mix(event.as_deref());
+        let looping = event.as_ref().map_or(audio.looping, |event| event.looping);
         if let Some(&current) = self.sources.get(&object) {
-            if audio.looping {
+            if looping {
                 return;
             }
             // Старый голос остаётся в таблице, пока не остановлен: иначе два голоса звучали бы разом.
@@ -229,12 +404,35 @@ impl AudioBridge {
             self.sources.remove(&object);
         }
         let volume = self.volumes.get(&object).copied().unwrap_or(audio.volume);
-        let request = source_request(audio, volume);
-        let result = match source_position(world, object, audio) {
-            Some(position) => self
-                .handle
-                .play_at(voice, audio.clip.as_str(), request, position),
-            None => self.handle.play(voice, audio.clip.as_str(), request),
+        let position = if sound_event {
+            let spatial = event
+                .as_ref()
+                .map_or(audio.spatial_blend > 0.0, |event| event.spatial_blend > 0.0);
+            spatial.then(|| world_position(world, object)).flatten()
+        } else {
+            source_position(world, object, audio)
+        };
+        let result = if sound_event {
+            self.handle.play_event_with_mix(
+                voice,
+                audio.clip.as_str(),
+                event,
+                volume,
+                audio.fade_in,
+                audio.params.clone(),
+                position,
+                mix_snapshot,
+                mix_error,
+            )
+        } else {
+            let request = source_request(audio, volume);
+            match position {
+                Some(position) => {
+                    self.handle
+                        .play_at(voice, audio.clip.as_str(), request, position)
+                }
+                None => self.handle.play(voice, audio.clip.as_str(), request),
+            }
         };
         if result.is_ok() {
             self.sources.insert(object, voice);
@@ -298,8 +496,18 @@ impl AudioBridge {
     /// Пишет позиции излучателей и слушателя по мировым матрицам. Исчезнувший объект останавливается.
     /// Вызывать после пересчёта мировых матриц.
     pub fn sync_positions(&mut self, world: &World) {
+        self.sync_positions_at(world, self.zone_clock_origin.elapsed());
+    }
+
+    /// Synchronizes voices using an injected elapsed clock, useful for simulation-time playback.
+    pub fn sync_positions_at(&mut self, world: &World, elapsed: Duration) {
         self.poll_events();
-        if let Some(camera) = world.world_matrix(world.active_camera()) {
+        let camera = world.world_matrix(world.active_camera());
+        let listener = camera.and_then(|camera| {
+            let position = camera.w_axis.truncate();
+            position.is_finite().then(|| position.to_array())
+        });
+        if let Some(camera) = camera {
             let position = camera.w_axis.truncate();
             let right = camera.x_axis.truncate().normalize_or_zero();
             // Камера смотрит вдоль -Z своей системы координат.
@@ -333,7 +541,14 @@ impl AudioBridge {
                 stale.push(object);
                 continue;
             };
-            if audio.spatial_blend <= 0.0 {
+            let spatial = if is_sound_event_path(audio.clip.as_str()) {
+                self.sound_events
+                    .get(audio.clip.as_str())
+                    .map_or(audio.spatial_blend > 0.0, |event| event.spatial_blend > 0.0)
+            } else {
+                audio.spatial_blend > 0.0
+            };
+            if !spatial {
                 continue;
             }
             match world.world_matrix(object) {
@@ -355,7 +570,253 @@ impl AudioBridge {
                 self.sources.remove(&object);
             }
         }
+        self.sync_zones(world, listener, elapsed);
         self.flush_rejected();
+    }
+
+    fn sync_zones(&mut self, world: &World, listener: Option<[f32; 3]>, elapsed: Duration) {
+        self.zone_time = self.zone_time.max(elapsed);
+        let now = self.zone_time.as_secs_f64();
+        let mut seen = HashSet::new();
+        let mut stop = Vec::new();
+        let mut move_emitters = Vec::new();
+        let mut start = Vec::new();
+        let mut scatter = Vec::new();
+        let mut arrival_budget = MAX_ZONE_ARRIVALS_PER_SYNC;
+        let mut voice_budget = MAX_ZONE_VOICES_PER_SYNC;
+
+        for object in world.objects() {
+            let Some(component) = object.audio_zone.as_ref() else {
+                continue;
+            };
+            seen.insert(object.handle);
+            let state = self
+                .zones
+                .entry(object.handle)
+                .or_insert_with(|| ZoneState::new(component));
+            if state.component != *component {
+                let loop_voice = state.loop_voice;
+                let loop_path = state.loop_path.clone();
+                let was_active = state.was_active;
+                *state = ZoneState::new(component);
+                state.loop_voice = loop_voice;
+                state.loop_path = loop_path;
+                state.was_active = was_active;
+            }
+
+            let transform = world.world_matrix(object.handle).map(|matrix| {
+                (
+                    [
+                        matrix.x_axis.truncate().to_array(),
+                        matrix.y_axis.truncate().to_array(),
+                        matrix.z_axis.truncate().to_array(),
+                    ],
+                    matrix.w_axis.truncate().to_array(),
+                )
+            });
+            let location = if world.active_in_hierarchy(object.handle) == Some(true) {
+                listener
+                    .zip(transform)
+                    .and_then(|(listener, transform)| zone_location(transform, listener, component))
+            } else {
+                None
+            };
+            let exit_margin = if state.was_active {
+                component.margin + ZONE_EXIT_HYSTERESIS
+            } else {
+                component.margin
+            };
+            let zone_active = location.is_some_and(|(_, distance)| distance <= exit_margin);
+            if zone_active {
+                let (emitter, _) = location.expect("active zone has a location");
+                let transform = transform.expect("active zone has a world matrix");
+                if !state.was_active {
+                    state.next_rule_events.fill(None);
+                    state.loop_failed = false;
+                    state.loop_retry_at = Duration::ZERO;
+                    state.loop_no_voice_warned = false;
+                }
+                match (state.loop_voice, component.loop_clip.as_ref()) {
+                    (Some(voice), Some(path))
+                        if state.loop_path.as_deref() == Some(path.as_str()) =>
+                    {
+                        move_emitters.push((voice, emitter));
+                    }
+                    (Some(voice), _) => stop.push((object.handle, voice)),
+                    (None, Some(path))
+                        if !state.loop_failed && self.zone_time >= state.loop_retry_at =>
+                    {
+                        start.push((object.handle, path.as_str().to_owned(), emitter));
+                    }
+                    (None, None) => {}
+                    (None, Some(_)) => {}
+                }
+                state.was_active = true;
+
+                for (index, rule) in component.rules.iter().enumerate() {
+                    if rule.per_minute == 0.0 || rule.burst == 0 {
+                        state.next_rule_events[index] = None;
+                        continue;
+                    }
+                    if state.next_rule_events[index].is_none() {
+                        state.next_rule_events[index] =
+                            Some(now + self.zone_rng.exponential_delay(rule.per_minute));
+                    }
+                    if state.next_rule_events[index]
+                        .is_some_and(|next| now - next > MAX_ZONE_CATCH_UP_SECONDS)
+                    {
+                        state.next_rule_events[index] =
+                            Some(now + self.zone_rng.exponential_delay(rule.per_minute));
+                    }
+                    while state.next_rule_events[index].is_some_and(|next| next <= now)
+                        && arrival_budget > 0
+                    {
+                        let next = state.next_rule_events[index].unwrap();
+                        arrival_budget -= 1;
+                        for _ in 0..rule.burst {
+                            if voice_budget == 0 {
+                                break;
+                            }
+                            let mut point = sample_point(&component.shape, &mut self.zone_rng);
+                            point[1] += rule.height;
+                            let position = local_to_world(transform, point);
+                            if finite_point(position) {
+                                scatter.push((rule.event.as_str().to_owned(), position));
+                                voice_budget -= 1;
+                            }
+                        }
+                        state.next_rule_events[index] =
+                            Some(next + self.zone_rng.exponential_delay(rule.per_minute));
+                    }
+                    if arrival_budget == 0
+                        && state.next_rule_events[index].is_some_and(|next| next <= now)
+                    {
+                        state.next_rule_events[index] =
+                            Some(now + self.zone_rng.exponential_delay(rule.per_minute));
+                    }
+                }
+            } else {
+                state.was_active = false;
+                state.next_rule_events.fill(None);
+                state.loop_failed = false;
+                state.loop_retry_at = Duration::ZERO;
+                state.loop_no_voice_warned = false;
+                if let Some(voice) = state.loop_voice {
+                    stop.push((object.handle, voice));
+                }
+            }
+        }
+
+        let stale = self
+            .zones
+            .keys()
+            .filter(|object| !seen.contains(object))
+            .copied()
+            .collect::<Vec<_>>();
+        for object in &stale {
+            if let Some(voice) = self.zones.get(object).and_then(|state| state.loop_voice) {
+                stop.push((*object, voice));
+            } else {
+                self.zones.remove(object);
+            }
+        }
+
+        for (voice, position) in move_emitters {
+            self.handle.set_emitter(voice, position);
+        }
+        for (object, voice) in stop {
+            if self.stop_voice(voice, "остановка звуковой зоны") {
+                if let Some(state) = self.zones.get_mut(&object)
+                    && state.loop_voice == Some(voice)
+                {
+                    state.loop_voice = None;
+                    state.loop_path = None;
+                }
+                if stale.contains(&object) {
+                    self.zones.remove(&object);
+                }
+            }
+        }
+        for (object, path, position) in start {
+            let voice = VoiceId::allocate();
+            match self.play_zone_path(voice, &path, position, true) {
+                Ok(()) => {
+                    if let Some(state) = self.zones.get_mut(&object) {
+                        state.loop_voice = Some(voice);
+                        state.loop_path = Some(path);
+                        state.loop_retry_at = Duration::ZERO;
+                    }
+                }
+                Err(AudioError::NoFreeVoice) => {
+                    let warn = if let Some(state) = self.zones.get_mut(&object) {
+                        state.loop_retry_at = self.zone_time.saturating_add(ZONE_LOOP_RETRY_DELAY);
+                        if !state.loop_no_voice_warned {
+                            state.loop_no_voice_warned = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if warn {
+                        self.note(Err(AudioError::NoFreeVoice), "запуск audio_zone.loop");
+                    }
+                }
+                Err(error) => self.note(Err(error), "запуск audio_zone.loop"),
+            }
+        }
+        for (path, position) in scatter {
+            let result = self.play_zone_path(VoiceId::allocate(), &path, position, false);
+            self.note(result, "рассыпание звуковой зоны");
+        }
+    }
+
+    fn play_zone_path(
+        &mut self,
+        voice: VoiceId,
+        path: &str,
+        position: [f32; 3],
+        looping: bool,
+    ) -> Result<(), AudioError> {
+        if is_sound_event_path(path) {
+            let event = self.sound_events.get_shared(path).map(|event| {
+                let mut event = (*event).clone();
+                event.looping = looping;
+                event.spatial_blend = 1.0;
+                Arc::new(event)
+            });
+            let (mix_snapshot, mix_error) = self.resolved_mix(event.as_deref());
+            self.handle.play_event_with_mix(
+                voice,
+                path,
+                event,
+                1.0,
+                0.0,
+                std::collections::BTreeMap::new(),
+                Some(position),
+                mix_snapshot,
+                mix_error,
+            )
+        } else {
+            self.handle.play_at(
+                voice,
+                path,
+                PlayRequest {
+                    group: AudioGroup::Ambient,
+                    volume: 1.0,
+                    looping,
+                    spatial: Some(SCRIPT_DISTANCES),
+                    spatial_blend: 1.0,
+                    rolloff: Rolloff::Inverse,
+                    pitch: 1.0,
+                    force_mono: false,
+                    fade_in: 0.0,
+                    stream: false,
+                },
+                position,
+            )
+        }
     }
 
     /// Последняя позиция излучателя, переданная звуковому потоку. Нужна отладке и тестам Play,
@@ -370,10 +831,40 @@ impl AudioBridge {
                 AudioEvent::VoiceEnded(voice) => {
                     self.sources.retain(|_, current| *current != voice);
                     self.followers.remove(&voice);
+                    for state in self.zones.values_mut() {
+                        if state.loop_voice == Some(voice) {
+                            state.loop_voice = None;
+                            state.loop_path = None;
+                            state.loop_failed = true;
+                        }
+                    }
                 }
                 // Поток звука уже записал ошибку в лог; здесь её только сохраняем для владельца.
                 AudioEvent::Failed(message) => self.keep_warning(message),
             }
+        }
+    }
+
+    fn resolved_mix(
+        &self,
+        event: Option<&SoundEvent>,
+    ) -> (Option<Arc<MixSnapshot>>, Option<String>) {
+        let Some(path) = event.and_then(|event| event.mix.as_ref()) else {
+            return (None, None);
+        };
+        (
+            self.sound_events.get_mix_shared(path.as_str()),
+            self.sound_events
+                .mix_failure(path.as_str())
+                .map(str::to_owned),
+        )
+    }
+}
+
+impl Drop for AudioBridge {
+    fn drop(&mut self) {
+        if let Err(error) = self.handle.clear_bridge_mixes() {
+            log::warn!("сброс микс-снапшотов AudioBridge: {error}");
         }
     }
 }
@@ -391,10 +882,136 @@ fn source_position(
     world_position(world, object)
 }
 
+fn prefab_clip_paths(template: &PrefabTemplate, sound_events: &SoundEventCatalog) -> Vec<String> {
+    let mut clips = template
+        .objects()
+        .iter()
+        .flat_map(|object| {
+            let mut paths = Vec::new();
+            if let Some(source) = object.audio_source.as_ref()
+                && !source.stream
+            {
+                append_prefab_audio_path(&mut paths, source.clip.as_str(), sound_events);
+            }
+            if let Some(zone) = object.audio_zone.as_ref() {
+                for path in zone
+                    .loop_clip
+                    .iter()
+                    .chain(zone.rules.iter().map(|rule| &rule.event))
+                {
+                    append_prefab_audio_path(&mut paths, path.as_str(), sound_events);
+                }
+            }
+            paths
+        })
+        .collect::<Vec<_>>();
+    clips.sort();
+    clips.dedup();
+    clips
+}
+
+fn append_prefab_audio_path(clips: &mut Vec<String>, path: &str, sound_events: &SoundEventCatalog) {
+    if is_sound_event_path(path) {
+        if let Some(event) = sound_events.get(path).filter(|event| !event.stream) {
+            clips.extend(
+                event
+                    .clip_paths()
+                    .into_iter()
+                    .map(|clip| clip.as_str().to_owned()),
+            );
+        }
+    } else {
+        clips.push(path.trim_start_matches('/').to_owned());
+    }
+}
+
+fn is_sound_event_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(SOUND_EVENT_EXTENSION))
+}
+
 /// Позиция объекта по последней мировой матрице; `None`, если матрицы нет или она не конечна.
 fn world_position(world: &World, object: ObjectHandle) -> Option<[f32; 3]> {
     let position = world.world_matrix(object)?.w_axis.truncate();
     position.is_finite().then(|| position.to_array())
+}
+
+type ZoneTransform = ([[f32; 3]; 3], [f32; 3]);
+
+fn listener_position(world: &World) -> Option<[f32; 3]> {
+    world_position(world, world.active_camera())
+}
+
+fn zone_location(
+    transform: ZoneTransform,
+    listener: [f32; 3],
+    zone: &AudioZoneComponent,
+) -> Option<([f32; 3], f32)> {
+    let local_listener = world_to_local(transform, listener);
+    let closest_world = zone_closest_point_world(
+        &zone.shape,
+        transform.0,
+        transform.1,
+        listener,
+        local_listener,
+    );
+    let distance = distance(listener, closest_world);
+    (distance.is_finite() && finite_point(closest_world)).then_some((closest_world, distance))
+}
+
+fn world_to_local(transform: ZoneTransform, point: [f32; 3]) -> Option<[f32; 3]> {
+    let (basis, origin) = transform;
+    let relative = sub(point, origin);
+    let bc = cross(basis[1], basis[2]);
+    let ca = cross(basis[2], basis[0]);
+    let ab = cross(basis[0], basis[1]);
+    let determinant = dot(basis[0], bc);
+    if determinant == 0.0 || !determinant.is_finite() {
+        return None;
+    }
+    let local = [
+        dot(relative, bc) / determinant,
+        dot(relative, ca) / determinant,
+        dot(relative, ab) / determinant,
+    ];
+    finite_point(local).then_some(local)
+}
+
+fn local_to_world(transform: ZoneTransform, point: [f32; 3]) -> [f32; 3] {
+    let (basis, origin) = transform;
+    std::array::from_fn(|index| {
+        origin[index]
+            + basis[0][index] * point[0]
+            + basis[1][index] * point[1]
+            + basis[2][index] * point[2]
+    })
+}
+
+fn distance(left: [f32; 3], right: [f32; 3]) -> f32 {
+    let delta = sub(left, right);
+    dot(delta, delta).sqrt()
+}
+
+fn finite_point(point: [f32; 3]) -> bool {
+    point.into_iter().all(f32::is_finite)
+}
+
+fn dot(left: [f32; 3], right: [f32; 3]) -> f32 {
+    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
+}
+
+fn cross(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    [
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ]
+}
+
+fn sub(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    [left[0] - right[0], left[1] - right[1], left[2] - right[2]]
 }
 
 /// Параметры голоса источника. `spatial_blend` 0 даёт 2D-голос без дистанций.

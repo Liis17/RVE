@@ -4,10 +4,11 @@ use crate::state::EditorState;
 use engine_files::VirtualPath;
 use engine_mcp::{Permission, ToolSpec};
 use engine_scene::{
-    AnimatorComponent, AudioSourceComponent, CameraComponent, CharacterControllerComponent,
-    ColliderComponent, DirectionalLightComponent, EnvironmentComponent, LodGroup, MeshRenderer,
-    NetworkIdentityComponent, NetworkTransformComponent, ParamValue, ParticleEmitterComponent,
-    PointLightComponent, RigidBodyComponent, SceneTransform, SpotLightComponent,
+    AnimatorComponent, AudioSourceComponent, AudioZoneComponent, CameraComponent,
+    CharacterControllerComponent, ColliderComponent, DirectionalLightComponent,
+    EnvironmentComponent, LodGroup, MeshRenderer, NetworkIdentityComponent,
+    NetworkTransformComponent, ParamValue, ParticleEmitterComponent, PointLightComponent,
+    RigidBodyComponent, SceneTransform, SpotLightComponent,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -61,13 +62,13 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "set_component",
         "Merge component JSON over its current value by default, validate, and store one undoable edit.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","animator","particle_emitter","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","animator","particle_emitter","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","animator","particle_emitter","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","animator","particle_emitter","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -269,7 +270,7 @@ fn set_component(arguments: &Value, state: &mut EditorState) -> Result<Value, St
         {
             Some(current) => {
                 let mut current = component_value(current)?;
-                merge_json(&mut current, patch.clone());
+                merge_component_json(kind, &mut current, patch.clone());
                 current
             }
             None => patch.clone(),
@@ -313,6 +314,7 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
             scene.remove_physics_component(id, kind)?
         }
         ComponentKind::AudioSource => scene.remove_audio_source(id)?,
+        ComponentKind::AudioZone => scene.remove_audio_zone(id)?,
         ComponentKind::Animator => scene.remove_animator(id)?,
         ComponentKind::ParticleEmitter => scene.remove_particle_emitter(id)?,
         ComponentKind::NetworkIdentity => scene.remove_network_identity(id)?,
@@ -497,6 +499,7 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
             parse!(CharacterControllerComponent, CharacterController)
         }
         ComponentKind::AudioSource => parse!(AudioSourceComponent, AudioSource),
+        ComponentKind::AudioZone => parse!(AudioZoneComponent, AudioZone),
         ComponentKind::Animator => parse!(AnimatorComponent, Animator),
         ComponentKind::ParticleEmitter => parse!(ParticleEmitterComponent, ParticleEmitter),
         ComponentKind::NetworkIdentity => parse!(NetworkIdentityComponent, NetworkIdentity),
@@ -520,6 +523,28 @@ fn merge_json(base: &mut Value, patch: Value) {
     }
 }
 
+fn merge_component_json(kind: ComponentKind, base: &mut Value, patch: Value) {
+    let shape_kind_changed = kind == ComponentKind::AudioZone
+        && audio_zone_shape_kind(base)
+            .zip(audio_zone_shape_kind(&patch))
+            .is_some_and(|(current, next)| current != next);
+    if shape_kind_changed {
+        let mut remaining = patch;
+        if let (Some(base), Some(patch)) = (base.as_object_mut(), remaining.as_object_mut())
+            && let Some(shape) = patch.remove("shape")
+        {
+            base.insert("shape".to_owned(), shape);
+        }
+        merge_json(base, remaining);
+    } else {
+        merge_json(base, patch);
+    }
+}
+
+fn audio_zone_shape_kind(value: &Value) -> Option<&str> {
+    value.get("shape")?.get("kind")?.as_str()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,6 +565,66 @@ mod tests {
         assert_eq!(value["layer"], 7);
         assert_eq!(value["visible"], false);
         assert!(component_from_value(kind, json!({"document":"../outside.rveui"})).is_err());
+    }
+
+    #[test]
+    fn audio_zone_can_be_added_removed_and_undone_through_mcp() {
+        let mut fixture = TempProject::new();
+        let zone = json!({
+            "shape": {"kind":"sphere", "radius":2.0},
+            "margin":1.5,
+            "loop":"/audio/wind.ogg",
+            "rules":[{"event":"/audio/birds.rvesound", "per_minute":8.0, "burst":2, "height":1.0}]
+        });
+        call(
+            "set_component",
+            &json!({"id":"camera", "kind":"audio_zone", "value":zone}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        assert_eq!(
+            fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object("camera")
+                .unwrap()
+                .audio_zone
+                .as_ref()
+                .unwrap()
+                .margin,
+            1.5
+        );
+        call(
+            "remove_component",
+            &json!({"id":"camera", "kind":"audio_zone"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        assert!(
+            fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object("camera")
+                .unwrap()
+                .audio_zone
+                .is_none()
+        );
+        call("undo", &json!({}), &mut fixture.state).unwrap();
+        assert!(
+            fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object("camera")
+                .unwrap()
+                .audio_zone
+                .is_some()
+        );
     }
 
     struct TempProject {
@@ -642,6 +727,103 @@ mod tests {
                 .unwrap(),
             document
         );
+    }
+
+    #[test]
+    fn audio_zone_merge_replaces_a_shape_when_its_kind_changes() {
+        let mut fixture = TempProject::new();
+        call(
+            "set_component",
+            &json!({
+                "id":"camera",
+                "kind":"audio_zone",
+                "value":{"shape":{"kind":"box","half_extents":[1.0,2.0,3.0]}}
+            }),
+            &mut fixture.state,
+        )
+        .unwrap();
+
+        call(
+            "set_component",
+            &json!({
+                "id":"camera",
+                "kind":"audio_zone",
+                "value":{"shape":{"kind":"sphere","radius":2.0}}
+            }),
+            &mut fixture.state,
+        )
+        .unwrap();
+
+        let zone = fixture
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .object("camera")
+            .unwrap()
+            .audio_zone
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            zone.shape,
+            engine_scene::AudioZoneShape::Sphere { radius: 2.0 }
+        );
+    }
+
+    #[test]
+    fn invalid_audio_zone_mcp_values_return_errors_without_changing_the_scene() {
+        let mut fixture = TempProject::new();
+        let before = fixture
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .document()
+            .to_toml()
+            .unwrap();
+        let over_limit = (0..=engine_scene::MAX_AUDIO_ZONE_RULES)
+            .map(|index| {
+                json!({
+                    "event":format!("/audio/event-{index}.rvesound"),
+                    "per_minute":1.0,
+                    "burst":1,
+                    "height":0.0
+                })
+            })
+            .collect::<Vec<_>>();
+        let invalid_values = [
+            json!({"shape":{"kind":"sphere","radius":1.0,"unknown":true}}),
+            json!({"rules":over_limit}),
+            // A finite JSON number outside f32's range exercises the non-finite scene value path.
+            json!({"shape":{"kind":"sphere","radius":1e300}}),
+        ];
+        for value in invalid_values {
+            assert!(
+                call(
+                    "set_component",
+                    &json!({
+                        "id":"camera",
+                        "kind":"audio_zone",
+                        "merge":false,
+                        "value":value
+                    }),
+                    &mut fixture.state,
+                )
+                .is_err()
+            );
+            assert_eq!(
+                fixture
+                    .state
+                    .scene
+                    .as_ref()
+                    .unwrap()
+                    .document()
+                    .to_toml()
+                    .unwrap(),
+                before
+            );
+        }
+        assert!(serde_json::from_str::<Value>(r#"{"radius":NaN}"#).is_err());
     }
 
     #[test]

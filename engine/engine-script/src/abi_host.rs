@@ -439,6 +439,13 @@ impl<'a> AbiCallContext<'a> {
             audio_set_source_playback: Some(components::host_audio_set_source_playback),
             ui_language: Some(host_ui_language),
             ui_set_language: Some(host_ui_set_language),
+            audio_set_param: Some(components::host_audio_set_param),
+            audio_push_mix: Some(components::host_audio_push_mix),
+            audio_pop_mix: Some(components::host_audio_pop_mix),
+            audio_play_clip_params: Some(components::host_audio_play_clip_params),
+            audio_get_source_params: Some(components::host_audio_get_source_params),
+            audio_set_source_params: Some(components::host_audio_set_source_params),
+            audio_set_source_param: Some(components::host_audio_set_source_param),
         }
     }
 
@@ -2007,6 +2014,7 @@ fn stage_play_clip(
         voice,
         path,
         params,
+        event_params: Default::default(),
     })?;
     // SAFETY: out_voice was checked non-null and is writable for this callback.
     unsafe { *out_voice = voice.get() };

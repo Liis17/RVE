@@ -3,6 +3,7 @@
 use crate::CameraSettings;
 use crate::animation::{AnimatorComponent, validate_animator};
 use crate::audio::{AudioSourceComponent, validate_audio_source};
+use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
 use crate::material_slots_serde;
 use crate::network::{
     NetworkIdentityComponent, NetworkTransformComponent, validate_network_object,
@@ -360,6 +361,9 @@ impl SceneDocument {
             if let Some(audio) = &object.audio_source {
                 validate_audio_source(source, &object.id, &asset_paths, audio)?;
             }
+            if let Some(zone) = &object.audio_zone {
+                validate_audio_zone(source, &object.id, &asset_paths, zone)?;
+            }
             if let Some(animator) = &object.animator {
                 validate_animator(source, object, &asset_paths, animator)?;
             }
@@ -696,6 +700,8 @@ pub struct SceneObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_source: Option<AudioSourceComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_zone: Option<AudioZoneComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -734,6 +740,7 @@ impl Default for SceneObject {
             rigid_body: None,
             character_controller: None,
             audio_source: None,
+            audio_zone: None,
             animator: None,
             particle_emitter: None,
             network_identity: None,

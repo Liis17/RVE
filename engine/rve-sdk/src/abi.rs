@@ -32,7 +32,8 @@ pub const RVE_SCRIPT_ABI_MIN_VERSION: u32 = 3;
 /// Version 26 appends audio fade, group effect and streaming callbacks after the v25 interrupt flag.
 /// Version 27 appends the UI language callbacks after the v26 audio tail.
 /// Version 28 appends the nullable animation-marker callback after the v22 descriptor tail.
-pub const RVE_SCRIPT_ABI_VERSION: u32 = 28;
+/// Version 29 appends sound-event parameter and mix callbacks after the v27 host tail.
+pub const RVE_SCRIPT_ABI_VERSION: u32 = 29;
 
 /// Validate an external property write before any `Script::set_property` hook runs.
 pub const RVE_PROPERTY_PHASE_VALIDATE: u32 = 0;
@@ -41,7 +42,7 @@ pub const RVE_PROPERTY_PHASE_COMMIT: u32 = 1;
 
 /// Component names accepted by RveHost::object_has_component, in the order used by
 /// components() on the guest side.
-pub const RVE_COMPONENT_NAMES: [&str; 17] = [
+pub const RVE_COMPONENT_NAMES: [&str; 18] = [
     "transform",
     "camera",
     "mesh_renderer",
@@ -59,6 +60,7 @@ pub const RVE_COMPONENT_NAMES: [&str; 17] = [
     "network_identity",
     "network_transform",
     "ui_canvas",
+    "audio_zone",
 ];
 /// Camera anti-aliasing code for [`RveCameraSettings::anti_aliasing`].
 pub const RVE_ANTI_ALIASING_FXAA: u32 = 0;
@@ -2031,6 +2033,20 @@ pub struct RveHost {
     pub ui_language: Option<RveUiLanguageFn>,
     /// Switches the UI language. Appended in ABI v27.
     pub ui_set_language: Option<RveUiSetLanguageFn>,
+    /// Sets one live `.rvesound` parameter; appended in ABI v29.
+    pub audio_set_param: Option<RveAudioSetParamFn>,
+    /// Activates a `.rvemix` and writes its script-visible id; appended in ABI v29.
+    pub audio_push_mix: Option<RveAudioPushMixFn>,
+    /// Removes a previously pushed mix id; appended in ABI v29.
+    pub audio_pop_mix: Option<RveAudioPopMixFn>,
+    /// Starts a clip with playback and initial `.rvesound` parameters; appended in ABI v29.
+    pub audio_play_clip_params: Option<RveAudioPlayClipParamsFn>,
+    /// Visits an audio source's initial `.rvesound` parameters; appended in ABI v29.
+    pub audio_get_source_params: Option<RveAudioGetSourceParamsFn>,
+    /// Replaces an audio source's initial `.rvesound` parameters; appended in ABI v29.
+    pub audio_set_source_params: Option<RveAudioSetSourceParamsFn>,
+    /// Sets one live parameter on an audio source's current voice; appended in ABI v29.
+    pub audio_set_source_param: Option<RveAudioSetSourceParamFn>,
 }
 
 impl RveHost {
@@ -2767,7 +2783,7 @@ pub struct RveScriptDescV22 {
     pub set_property: Option<RveSetPropertyFn>,
 }
 
-/// Current script descriptor (ABI v28): the v22 layout plus the animation-marker callback.
+/// Current script descriptor (ABI v29): the v22 layout plus the animation-marker callback from v28.
 #[repr(C)]
 pub struct RveScriptDesc {
     pub name: RveStr,
@@ -2867,6 +2883,55 @@ pub struct RveModule {
     /// Number of script descriptors.
     pub script_count: usize,
 }
+
+/// One initial or live sound-event parameter. Appended in ABI v29.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RveAudioEventParam {
+    /// UTF-8 parameter name, valid for the duration of the callback.
+    pub name: RveStr,
+    pub value: f32,
+}
+
+/// Visits one borrowed sound-event parameter before returning to the host.
+pub type RveAudioParamVisitorFn =
+    unsafe extern "C" fn(user_data: *mut c_void, param: RveAudioEventParam);
+/// Sets one live `.rvesound` parameter; returns `RveStatus` as a `u32`.
+pub type RveAudioSetParamFn =
+    unsafe extern "C" fn(ctx: *mut c_void, voice: u64, name: RveStr, value: f32) -> u32;
+/// Pushes a `.rvemix` and writes a nonzero script-visible mix id; returns `RveStatus` as a `u32`.
+pub type RveAudioPushMixFn =
+    unsafe extern "C" fn(ctx: *mut c_void, path: RveStr, out_mix: *mut u64) -> u32;
+/// Pops a script-visible mix id; returns `RveStatus` as a `u32`.
+pub type RveAudioPopMixFn = unsafe extern "C" fn(ctx: *mut c_void, mix: u64) -> u32;
+/// Starts a clip with playback settings and initial sound-event parameters; returns a voice id.
+pub type RveAudioPlayClipParamsFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    path: RveStr,
+    params: *const RveAudioPlayExParams,
+    playback: *const RveAudioPlayback,
+    event_params: *const RveAudioEventParam,
+    event_param_count: usize,
+    out_voice: *mut u64,
+) -> u32;
+/// Visits audio source parameters; a null visitor, missing source, or rejected call returns false.
+/// Option has the same pointer representation as the visitor function pointer.
+pub type RveAudioGetSourceParamsFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    object: u64,
+    visitor: Option<RveAudioParamVisitorFn>,
+    user_data: *mut c_void,
+) -> bool;
+/// Replaces audio source parameters; `false` when rejected.
+pub type RveAudioSetSourceParamsFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    object: u64,
+    params: *const RveAudioEventParam,
+    param_count: usize,
+) -> bool;
+/// Sets one live parameter on an audio source's current voice; returns `RveStatus` as a `u32`.
+pub type RveAudioSetSourceParamFn =
+    unsafe extern "C" fn(ctx: *mut c_void, object: u64, name: RveStr, value: f32) -> u32;
 
 impl RveModule {
     /// Constructs a module header around a process-lifetime descriptor slice.
@@ -3032,7 +3097,7 @@ mod tests {
 
     #[test]
     fn post_process_settings_are_c_layout_and_appended_to_host_in_v12() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         assert_eq!(RVE_EXPOSURE_MODE_AUTO, 1);
         assert_eq!(RVE_AO_QUALITY_HIGH, 2);
         assert_eq!(std::mem::align_of::<RvePostProcessSettings>(), 4);
@@ -3086,7 +3151,7 @@ mod tests {
     fn runtime_physics_callbacks_follow_the_hierarchy_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         assert_eq!(RVE_TRIGGER_STAY, 4);
         assert_eq!(
             offset_of!(RveHost, physics_get_collider),
@@ -3113,7 +3178,7 @@ mod tests {
     fn abi20_clock_and_script_callbacks_append_to_the_v19_prefixes() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(size_of::<super::RveScriptTime>(), 40);
         assert_eq!(align_of::<super::RveScriptTime>(), 8);
@@ -3191,7 +3256,7 @@ mod tests {
     fn abi21_callbacks_append_after_the_abi20_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         assert_eq!(
             offset_of!(super::RveHost, save_set),
             offset_of!(super::RveHost, save_get) + size_of::<Option<super::RveSaveGetFn>>()
@@ -3262,7 +3327,7 @@ mod tests {
     fn abi23_app_quit_callback_appends_after_the_scene_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(
             offset_of!(super::RveHost, app_quit),
@@ -3279,7 +3344,7 @@ mod tests {
     fn abi24_window_and_dialog_callbacks_append_after_the_abi23_quit_callback() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveWindowFullscreenFn>>(), pointer);
         assert_eq!(
@@ -3308,7 +3373,7 @@ mod tests {
     fn abi25_interrupt_flag_appends_after_the_abi24_dialog_callbacks() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         let pointer = size_of::<usize>();
         assert_eq!(
             offset_of!(super::RveHost, interrupt),
@@ -3324,7 +3389,7 @@ mod tests {
     fn abi26_audio_callbacks_append_after_the_abi25_interrupt_flag() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_stop_source_fade),
@@ -3349,7 +3414,7 @@ mod tests {
     fn abi27_ui_language_callbacks_append_after_the_abi26_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveUiLanguageFn>>(), pointer);
         assert_eq!(
@@ -3361,8 +3426,50 @@ mod tests {
             offset_of!(super::RveHost, ui_language) + pointer
         );
         assert_eq!(
-            size_of::<super::RveHost>(),
+            offset_of!(super::RveHost, audio_set_param),
             offset_of!(super::RveHost, ui_set_language) + pointer
         );
+    }
+
+    #[test]
+    fn abi29_appends_audio_event_callbacks_without_changing_old_audio_layouts() {
+        use std::mem::{offset_of, size_of};
+
+        let pointer = size_of::<usize>();
+        assert_eq!(
+            size_of::<Option<super::RveAudioParamVisitorFn>>(),
+            size_of::<super::RveAudioParamVisitorFn>()
+        );
+        let tail = [
+            offset_of!(super::RveHost, audio_set_param),
+            offset_of!(super::RveHost, audio_push_mix),
+            offset_of!(super::RveHost, audio_pop_mix),
+            offset_of!(super::RveHost, audio_play_clip_params),
+            offset_of!(super::RveHost, audio_get_source_params),
+            offset_of!(super::RveHost, audio_set_source_params),
+            offset_of!(super::RveHost, audio_set_source_param),
+        ];
+        assert_eq!(
+            tail[0],
+            offset_of!(super::RveHost, ui_set_language) + pointer
+        );
+        for pair in tail.windows(2) {
+            assert_eq!(pair[1], pair[0] + pointer);
+        }
+        assert_eq!(
+            size_of::<super::RveHost>(),
+            tail[6] + size_of::<Option<super::RveAudioSetSourceParamFn>>()
+        );
+
+        assert_eq!(size_of::<super::RveAudioParams>(), 24);
+        assert_eq!(offset_of!(super::RveAudioParams, position), 12);
+        assert_eq!(size_of::<super::RveAudioSourceState>(), 36);
+        assert_eq!(offset_of!(super::RveAudioSourceState, force_mono), 32);
+        assert_eq!(size_of::<super::RveAudioPlayExParams>(), 48);
+        assert_eq!(offset_of!(super::RveAudioPlayExParams, force_mono), 44);
+        assert_eq!(size_of::<super::RveAudioPlayback>(), 8);
+        assert_eq!(offset_of!(super::RveAudioPlayback, fade_in), 4);
+        assert_eq!(size_of::<super::RveAudioEventParam>(), 24);
+        assert_eq!(offset_of!(super::RveAudioEventParam, value), 16);
     }
 }

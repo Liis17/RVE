@@ -13,7 +13,7 @@ pub struct ProjectCache {
     pub label: &'static str,
 }
 
-pub const PROJECT_CACHES: [ProjectCache; 4] = [
+pub const PROJECT_CACHES: [ProjectCache; 5] = [
     ProjectCache {
         dir: "target",
         label: "Rust scripts build (cargo target)",
@@ -29,6 +29,10 @@ pub const PROJECT_CACHES: [ProjectCache; 4] = [
     ProjectCache {
         dir: "model-cache",
         label: "Packed models of game builds",
+    },
+    ProjectCache {
+        dir: "audio-cache",
+        label: "Prepared audio of game builds",
     },
 ];
 
@@ -144,17 +148,22 @@ mod tests {
         std::fs::write(target.join("b.pdb"), vec![0; 24]).unwrap();
         std::fs::create_dir_all(root.join(".rve/pak-cache")).unwrap();
         std::fs::write(root.join(".rve/pak-cache/x"), vec![0; 7]).unwrap();
+        std::fs::create_dir_all(root.join(".rve/audio-cache")).unwrap();
+        std::fs::write(root.join(".rve/audio-cache/x"), vec![0; 5]).unwrap();
         std::fs::create_dir_all(root.join(".rve/editor")).unwrap();
         std::fs::write(root.join(".rve/editor/autosave"), "keep").unwrap();
 
         let report = CacheJob::start(root.clone(), Vec::new()).wait();
-        assert_eq!(report.sizes, [1024, 0, 7, 0]);
+        assert_eq!(report.sizes, [1024, 0, 7, 0, 5]);
         assert_eq!(report.error, None);
 
         let report = CacheJob::start(root.clone(), vec![0]).wait();
-        assert_eq!(report.sizes, [0, 0, 7, 0]);
+        assert_eq!(report.sizes, [0, 0, 7, 0, 5]);
         assert!(!root.join(".rve/target").exists());
         assert!(root.join(".rve/editor/autosave").is_file());
+        let report = CacheJob::start(root.clone(), vec![4]).wait();
+        assert_eq!(report.sizes, [0, 0, 7, 0, 0]);
+        assert!(!root.join(".rve/audio-cache").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

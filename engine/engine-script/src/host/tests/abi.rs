@@ -347,12 +347,18 @@ struct AudioProbe;
 
 struct AudioRejected;
 
+struct AudioV29Probe;
+
 fn audio_probe_factory(_: &Params) -> Result<Box<dyn Script>, String> {
     Ok(Box::new(AudioProbe))
 }
 
 fn audio_rejected_factory(_: &Params) -> Result<Box<dyn Script>, String> {
     Ok(Box::new(AudioRejected))
+}
+
+fn audio_v29_probe_factory(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(AudioV29Probe))
 }
 
 impl Script for AudioProbe {
@@ -369,6 +375,75 @@ impl Script for AudioProbe {
         ctx.set_group_volume(rve_sdk::AudioGroup::Music, 0.5)
             .unwrap();
         ctx.log_info("ABI audio API staged");
+    }
+}
+
+impl Script for AudioV29Probe {
+    fn on_update(&mut self, ctx: &mut rve_sdk::Context<'_>, _: f32) {
+        let actor = ctx.find("actor").expect("actor exists");
+        let initial = actor.audio_source_params(ctx).expect("audio source exists");
+        assert_eq!(initial.get("gain"), Some(&0.25));
+
+        let mut state = actor.audio_source(ctx).expect("audio source state");
+        state.volume = 0.5;
+        actor.set_audio_source(ctx, &state).unwrap();
+        assert_eq!(actor.audio_source_params(ctx), Some(initial));
+
+        let event_params = BTreeMap::from([("gain".to_owned(), 0.75)]);
+        actor.set_audio_source_params(ctx, &event_params).unwrap();
+        assert_eq!(actor.audio_source_params(ctx), Some(event_params.clone()));
+        actor.set_sound_param(ctx, "gain", 0.5).unwrap();
+
+        let play = rve_sdk::abi::RveAudioPlayExParams {
+            group: rve_sdk::abi::RVE_AUDIO_GROUP_EFFECTS,
+            ..Default::default()
+        };
+        let playback = rve_sdk::abi::RveAudioPlayback::default();
+        let voice = ctx
+            .play_clip_with_params("/audio/event.rvesound", &play, &playback, &event_params)
+            .unwrap();
+        ctx.set_param(voice, "gain", 0.625).unwrap();
+        let mix = ctx.push_mix("/audio/theme.rvemix").unwrap();
+        ctx.pop_mix(mix).unwrap();
+        ctx.pop_mix(999999).unwrap();
+
+        assert!(actor.has_component(ctx, "audio_zone"));
+        assert_eq!(
+            ctx.set_param(voice, "gain", f32::NAN),
+            Err(rve_sdk::AudioError::InvalidInput)
+        );
+        assert_eq!(
+            ctx.set_param(voice, "gain", f32::INFINITY),
+            Err(rve_sdk::AudioError::InvalidInput)
+        );
+        assert_eq!(
+            ctx.set_param(voice, "gain", f32::NEG_INFINITY),
+            Err(rve_sdk::AudioError::InvalidInput)
+        );
+        assert_eq!(
+            actor.set_sound_param(ctx, "gain", f32::NAN),
+            Err(rve_sdk::AudioError::InvalidInput)
+        );
+        assert_eq!(
+            ctx.set_param(0, "gain", 0.5),
+            Err(rve_sdk::AudioError::InvalidInput)
+        );
+        assert_eq!(ctx.pop_mix(0), Err(rve_sdk::AudioError::InvalidInput));
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                actor.set_audio_source_params(ctx, &BTreeMap::from([("gain".to_owned(), value)]),),
+                Err(rve_sdk::AudioError::InvalidInput)
+            );
+        }
+        assert_eq!(
+            ctx.play_clip_with_params(
+                "/audio/hum.wav",
+                &play,
+                &playback,
+                &BTreeMap::from([("gain".to_owned(), f32::INFINITY)]),
+            ),
+            Err(rve_sdk::AudioError::InvalidInput)
+        );
     }
 }
 
@@ -1050,6 +1125,7 @@ fn sdk_module() -> &'static RveModule {
         "PhysicsProbe" => physics_probe_factory,
         "JumpProbe" => jump_probe_factory,
         "AudioProbe" => audio_probe_factory,
+        "AudioV29Probe" => audio_v29_probe_factory,
         "AudioRejected" => audio_rejected_factory,
         "AudioPlaybackProbe" => audio_playback_probe_factory,
         "RumbleProbe" => rumble_probe_factory,
@@ -1711,6 +1787,7 @@ name = "AudioProbe"
             voice,
             path,
             params,
+            ..
         } => {
             assert_eq!(path.as_str(), "audio/hum.wav");
             assert_eq!(params.position, Some([1.0, 0.0, 0.0]));
@@ -1785,6 +1862,53 @@ name = "AudioPlaybackProbe"
             .iter()
             .any(|message| message == "ABI v26 audio API staged")
     );
+}
+
+#[test]
+fn abi_v29_audio_callbacks_match_lua_audio_event_behavior() {
+    let _lock = test_lock();
+    let mut world = world(
+        r#"
+[[assets]]
+path = "/audio/hum.wav"
+[[assets]]
+path = "/audio/event.rvesound"
+[[objects]]
+id = "actor"
+[objects.audio_source]
+clip = "/audio/event.rvesound"
+[objects.audio_source.params]
+gain = 0.25
+[objects.audio_zone]
+[[objects.heavy_scripts]]
+name = "AudioV29Probe"
+"#,
+    );
+    let mut host = load_host(&world, &library());
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+
+    let events = error_messages(&mut host);
+    assert!(events.is_empty(), "{events:?}");
+    let actor = world.handle("actor").unwrap();
+    let audio = world.audio_source(actor).unwrap();
+    assert_eq!(audio.params, BTreeMap::from([("gain".to_owned(), 0.75)]));
+    assert_eq!(
+        audio.volume, 0.5,
+        "legacy source setter keeps its other fields"
+    );
+    let requests = host.drain_audio_requests();
+    assert_eq!(requests.len(), 6, "{requests:?}");
+    assert!(matches!(requests[0], AudioRequest::SetSourceParam { value, .. } if value == 0.5));
+    match &requests[1] {
+        AudioRequest::PlayClip { event_params, .. } => {
+            assert_eq!(event_params, &BTreeMap::from([("gain".to_owned(), 0.75)]));
+        }
+        other => panic!("expected PlayClip, got {other:?}"),
+    }
+    assert!(matches!(requests[2], AudioRequest::SetParam { value, .. } if value == 0.625));
+    assert!(matches!(requests[3], AudioRequest::PushMix { .. }));
+    assert!(matches!(requests[4], AudioRequest::PopMix { id } if id != 999999));
+    assert!(matches!(requests[5], AudioRequest::PopMix { id: 999999 }));
 }
 
 #[test]

@@ -9,7 +9,7 @@ use engine_resources::{ResourceConfig, ResourceHandle, ResourceStats, ResourceSy
 use engine_scene::world::ObjectHandle;
 use engine_scene::{
     CameraSettings, MaterialAsset, PhysicsMaterialSettings, PostProcessSettings, SceneDocument,
-    SceneError, ShaderAsset, World, resolve_post_process,
+    SceneError, ShaderAsset, SoundEvent, World, resolve_post_process,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,6 +25,7 @@ pub struct OpenProject {
     pub assets: Assets,
     prefabs: Rc<PrefabCache>,
     camera_settings: RefCell<HashMap<String, CameraSettings>>,
+    sound_events: RefCell<HashMap<String, Result<SoundEvent, String>>>,
     /// Последние валидные `.postprocess`: при ошибке превью сохраняется прежняя постобработка.
     post_process: RefCell<HashMap<String, PostProcessSettings>>,
     resources: ResourceSystem,
@@ -121,6 +122,7 @@ impl OpenProject {
             assets,
             prefabs,
             camera_settings: RefCell::default(),
+            sound_events: RefCell::default(),
             post_process: RefCell::default(),
             resources,
         })
@@ -139,6 +141,32 @@ impl OpenProject {
     /// Читает текстовый ресурс, например исходник Lua или файл сцены.
     pub fn read_text(&self, path: &str) -> Result<String, String> {
         read_resource_text(&self.resources.handle(), path)
+    }
+
+    /// Разбирает и кэширует звуковое событие для полей Inspector.
+    pub fn sound_event(&self, path: &str) -> Result<Option<SoundEvent>, String> {
+        if !Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("rvesound"))
+        {
+            return Ok(None);
+        }
+        if let Some(cached) = self.sound_events.borrow().get(path) {
+            return cached.clone().map(Some);
+        }
+        let parsed = self.read_text(path).and_then(|source| {
+            toml::from_str::<SoundEvent>(&source)
+                .map_err(|error| format!("{path}: некорректное звуковое событие: {error}"))
+        });
+        self.sound_events
+            .borrow_mut()
+            .insert(path.to_owned(), parsed.clone());
+        parsed.map(Some)
+    }
+
+    /// Сбрасывает разборы событий после изменений в Assets.
+    pub fn clear_sound_event_cache(&self) {
+        self.sound_events.borrow_mut().clear();
     }
 
     /// Writes an edited `.camerasettings` asset without creating an unassigned file.

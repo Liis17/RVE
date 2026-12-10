@@ -7,7 +7,7 @@ use crate::script_refs::normalize_script_key;
 use crate::transaction::ScreenShaderState;
 use crate::transaction::{
     MAX_MESSAGE_NAME_BYTES, MAX_MESSAGE_TARGET_ID_BYTES, MessageValueBudget, QueueMessageError,
-    ScriptObjectRef, ScriptTransaction,
+    ScriptObjectRef, ScriptTransaction, allocate_audio_mix_id,
 };
 use crate::types::ScriptFrameTime;
 use crate::types::{
@@ -2219,20 +2219,49 @@ fn add_audio_object_api(
         })?,
     )?;
 
+    let volume_active = active_call.clone();
     object.set(
         "set_sound_volume",
         lua.create_function(move |_, arguments: MultiValue| {
             let value = method_argument(arguments, "object.set_sound_volume")?;
             let volume = audio_volume(&value, "object.set_sound_volume")?;
-            if !object_alive(&active_call, handle)? {
+            if !object_alive(&volume_active, handle)? {
                 return Ok(false);
             }
-            with_active_call(&active_call, |transaction| {
+            with_active_call(&volume_active, |transaction| {
                 require_audio_source(transaction, handle, "object.set_sound_volume")?;
                 transaction
                     .stage_audio(AudioRequest::SetSourceVolume {
                         object: handle,
                         volume,
+                    })
+                    .map_err(LuaError::runtime)?;
+                Ok(true)
+            })
+        })?,
+    )?;
+
+    object.set(
+        "set_sound_param",
+        lua.create_function(move |lua, arguments: MultiValue| {
+            let arguments = method_arguments(lua, arguments, handle)?;
+            let [Value::String(name), value] = arguments.as_slice() else {
+                return Err(LuaError::runtime(
+                    "object.set_sound_param expects a parameter name and numeric value",
+                ));
+            };
+            let name = name.to_str()?.to_owned();
+            let value = audio_event_parameter(value)?;
+            if !object_alive(&active_call, handle)? {
+                return Ok(false);
+            }
+            with_active_call(&active_call, |transaction| {
+                require_audio_source(transaction, handle, "object.set_sound_param")?;
+                transaction
+                    .stage_audio(AudioRequest::SetSourceParam {
+                        object: handle,
+                        name,
+                        value,
                     })
                     .map_err(LuaError::runtime)?;
                 Ok(true)
@@ -2707,7 +2736,7 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
             let path = VirtualPath::parse(&path)
                 .map_err(|error| LuaError::runtime(format!("rve.audio.play: {error}")))?;
             let mut params = ClipParams::default();
-            if let Some(options) = options {
+            let event_params = if let Some(options) = options {
                 component_api::read_clip_spatial_options(lua, &options, &mut params)?;
                 if let Some(group) = options.get::<Option<String>>("group")? {
                     params.group = audio_group(&group, false)?;
@@ -2727,7 +2756,14 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
                 if let Some(fade_in) = options.get::<Option<Value>>("fade_in")? {
                     params.fade_in = audio_fade(&fade_in, "rve.audio.play")?;
                 }
-            }
+                match options.get::<Value>("params")? {
+                    Value::Nil => std::collections::BTreeMap::new(),
+                    Value::Table(table) => component_api::read_audio_event_params(&table)?,
+                    _ => return Err(LuaError::runtime("rve.audio.play params must be a table")),
+                }
+            } else {
+                std::collections::BTreeMap::new()
+            };
             with_active_call(&play_active, |transaction| {
                 let voice = VoiceId::allocate();
                 transaction
@@ -2735,6 +2771,7 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
                         voice,
                         path: path.clone(),
                         params,
+                        event_params,
                     })
                     .map_err(LuaError::runtime)?;
                 Ok(voice.get() as i64)
@@ -2779,14 +2816,73 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
         })?,
     )?;
 
+    let group_volume_active = active_call.clone();
     audio.set(
         "set_group_volume",
         lua.create_function(move |_, (group, volume): (String, Value)| {
             let group = audio_group(&group, true)?;
             let volume = audio_volume(&volume, "rve.audio.set_group_volume")?;
-            with_active_call(&active_call, |transaction| {
+            with_active_call(&group_volume_active, |transaction| {
                 transaction
                     .stage_audio(AudioRequest::SetGroupVolume { group, volume })
+                    .map_err(LuaError::runtime)
+            })
+        })?,
+    )?;
+    let set_param_active = active_call.clone();
+    audio.set(
+        "set_param",
+        lua.create_function(move |_, (id, name, value): (i64, Value, Value)| {
+            let voice = u64::try_from(id)
+                .ok()
+                .and_then(VoiceId::from_raw)
+                .ok_or_else(|| LuaError::runtime("rve.audio.set_param expects a voice id"))?;
+            let Value::String(name) = name else {
+                return Err(LuaError::runtime(
+                    "audio event parameter name must be a string",
+                ));
+            };
+            let name = name.to_str()?.to_owned();
+            let value = audio_event_parameter(&value)?;
+            with_active_call(&set_param_active, |transaction| {
+                transaction
+                    .stage_audio(AudioRequest::SetParam { voice, name, value })
+                    .map_err(LuaError::runtime)
+            })
+        })?,
+    )?;
+    let push_mix_active = active_call.clone();
+    audio.set(
+        "push_mix",
+        lua.create_function(move |_, path: Value| {
+            let Value::String(path) = path else {
+                return Err(LuaError::runtime(
+                    "rve.audio.push_mix expects a path string",
+                ));
+            };
+            let path = path.to_str()?.to_owned();
+            let path = VirtualPath::parse(&path)
+                .map_err(|error| LuaError::runtime(format!("rve.audio.push_mix: {error}")))?;
+            with_active_call(&push_mix_active, |transaction| {
+                let id = allocate_audio_mix_id();
+                transaction
+                    .stage_audio(AudioRequest::PushMix { id, path })
+                    .map_err(LuaError::runtime)?;
+                Ok(id as i64)
+            })
+        })?,
+    )?;
+    let pop_mix_active = active_call.clone();
+    audio.set(
+        "pop_mix",
+        lua.create_function(move |_, id: i64| {
+            let id = u64::try_from(id)
+                .ok()
+                .filter(|id| *id != 0)
+                .ok_or_else(|| LuaError::runtime("rve.audio.pop_mix expects a mix id"))?;
+            with_active_call(&pop_mix_active, |transaction| {
+                transaction
+                    .stage_audio(AudioRequest::PopMix { id })
                     .map_err(LuaError::runtime)
             })
         })?,
@@ -2796,6 +2892,24 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
         component_api::audio_set_voice_position(lua, &active_for_position)?,
     )?;
     Ok(audio)
+}
+
+fn audio_event_parameter(value: &Value) -> mlua::Result<f32> {
+    let value = match value {
+        Value::Integer(value) => *value as f64,
+        Value::Number(value) => *value,
+        _ => {
+            return Err(LuaError::runtime(
+                "audio event parameter value must be a number",
+            ));
+        }
+    } as f32;
+    if !value.is_finite() {
+        return Err(LuaError::runtime(
+            "audio event parameter value must be finite",
+        ));
+    }
+    Ok(value)
 }
 
 fn add_physics_object_api(

@@ -653,6 +653,374 @@ fn showing_the_inspector_keeps_hdr_light_colors_and_material_overrides_unchanged
     assert_eq!(harness.scene().document().to_toml().unwrap(), before);
 }
 
+#[test]
+fn changing_an_event_audio_source_to_a_clip_clears_event_parameters() {
+    let mut harness = Harness::new();
+    let mut audio = engine_scene::AudioSourceComponent::with_clip(
+        VirtualPath::parse("/audio/hit.rvesound").unwrap(),
+    );
+    audio.params.insert("impact".to_owned(), 0.5);
+    harness
+        .scene_mut()
+        .set_component("camera", crate::scene_edit::Component::AudioSource(audio))
+        .unwrap();
+    harness.scene_mut().select(Some("camera"));
+    harness.state.asset_tree = vec![crate::assets_fs::AssetEntry {
+        name: "audio".to_owned(),
+        path: "audio".to_owned(),
+        is_dir: true,
+        children: ["hit.rvesound", "new.wav"]
+            .into_iter()
+            .map(|name| crate::assets_fs::AssetEntry {
+                name: name.to_owned(),
+                path: format!("audio/{name}"),
+                is_dir: false,
+                children: Vec::new(),
+            })
+            .collect(),
+    }];
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "audio/hit.rvesound"));
+    let menu = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&menu, "audio/new.wav"));
+
+    let audio = harness
+        .scene()
+        .object("camera")
+        .unwrap()
+        .audio_source
+        .as_ref()
+        .unwrap();
+    assert_eq!(audio.clip.as_str(), "audio/new.wav");
+    assert!(audio.params.is_empty());
+}
+
+#[test]
+fn audio_source_group_rolloff_and_network_authority_selections_are_committed() {
+    let mut harness = Harness::new();
+    let id = harness
+        .scene_mut()
+        .create_object(&NewObject::Empty, None)
+        .unwrap();
+    let mut audio = engine_scene::AudioSourceComponent::with_clip(
+        VirtualPath::parse("/audio/test.wav").unwrap(),
+    );
+    audio.group = engine_scene::AudioGroup::Effects;
+    audio.rolloff = engine_scene::AudioRolloff::Inverse;
+    harness
+        .scene_mut()
+        .set_component(&id, crate::scene_edit::Component::AudioSource(audio))
+        .unwrap();
+    harness
+        .scene_mut()
+        .set_component(
+            &id,
+            crate::scene_edit::Component::NetworkIdentity(
+                engine_scene::NetworkIdentityComponent::default(),
+            ),
+        )
+        .unwrap();
+    harness.scene_mut().select(Some(&id));
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "Effects"));
+    let menu = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&menu, "Music"));
+    assert_eq!(
+        harness
+            .scene()
+            .object(&id)
+            .unwrap()
+            .audio_source
+            .as_ref()
+            .unwrap()
+            .group,
+        engine_scene::AudioGroup::Music
+    );
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "Inverse"));
+    let menu = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&menu, "Linear"));
+    assert_eq!(
+        harness
+            .scene()
+            .object(&id)
+            .unwrap()
+            .audio_source
+            .as_ref()
+            .unwrap()
+            .rolloff,
+        engine_scene::AudioRolloff::Linear
+    );
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "Server"));
+    let menu = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&menu, "Owner"));
+    assert_eq!(
+        harness
+            .scene()
+            .object(&id)
+            .unwrap()
+            .network_identity
+            .unwrap()
+            .authority,
+        engine_scene::NetAuthority::Owner
+    );
+}
+
+#[test]
+fn audio_zone_inspector_commits_shape_fields_and_rule_edits() {
+    let mut harness = Harness::new();
+    harness
+        .scene_mut()
+        .set_component(
+            "camera",
+            crate::scene_edit::Component::AudioZone(engine_scene::AudioZoneComponent::default()),
+        )
+        .unwrap();
+    harness.scene_mut().select(Some("camera"));
+    harness.state.asset_tree = vec![crate::assets_fs::AssetEntry {
+        name: "audio".to_owned(),
+        path: "audio".to_owned(),
+        is_dir: true,
+        children: vec![crate::assets_fs::AssetEntry {
+            name: "birds.rvesound".to_owned(),
+            path: "audio/birds.rvesound".to_owned(),
+            is_dir: false,
+            children: Vec::new(),
+        }],
+    }];
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "Box"));
+    let menu = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&menu, "Sphere"));
+    assert_eq!(
+        harness
+            .scene()
+            .object("camera")
+            .unwrap()
+            .audio_zone
+            .as_ref()
+            .unwrap()
+            .shape,
+        engine_scene::AudioZoneShape::Sphere { radius: 0.5 }
+    );
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    let radius = row_value_position(&frame, "Radius");
+    inspector_drag(&mut harness, radius, radius + vec2(20.0, 0.0));
+    let zone = harness
+        .scene()
+        .object("camera")
+        .unwrap()
+        .audio_zone
+        .as_ref()
+        .unwrap();
+    assert!(matches!(zone.shape, engine_scene::AudioZoneShape::Sphere { radius } if radius > 0.5));
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "Add Rule"));
+    assert_eq!(
+        harness
+            .scene()
+            .object("camera")
+            .unwrap()
+            .audio_zone
+            .as_ref()
+            .unwrap()
+            .rules
+            .len(),
+        1
+    );
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    let per_minute = row_value_position(&frame, "Per minute");
+    inspector_drag(&mut harness, per_minute, per_minute + vec2(20.0, 0.0));
+    assert!(
+        harness
+            .scene()
+            .object("camera")
+            .unwrap()
+            .audio_zone
+            .as_ref()
+            .unwrap()
+            .rules[0]
+            .per_minute
+            > 1.0
+    );
+}
+
+#[test]
+fn showing_an_audio_source_places_pitch_and_loop_on_separate_rows() {
+    let mut harness = Harness::new();
+    let audio = engine_scene::AudioSourceComponent::with_clip(
+        VirtualPath::parse("/audio/test.wav").unwrap(),
+    );
+    harness
+        .scene_mut()
+        .set_component("camera", crate::scene_edit::Component::AudioSource(audio))
+        .unwrap();
+    harness.scene_mut().select(Some("camera"));
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    assert_ne!(
+        position_of(&frame, "Pitch").y,
+        position_of(&frame, "Loop").y
+    );
+}
+
+struct TemporaryAudioProject(std::path::PathBuf);
+
+impl TemporaryAudioProject {
+    fn with_events(harness: &mut Harness, events: &[(&str, &str)]) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = std::env::temp_dir().join(format!(
+            "rve-editor-audio-ui-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&parent).unwrap();
+        let root = crate::new_project::create_project("Fixture", &parent).unwrap();
+        for (path, source) in events {
+            let file = root.join("Assets").join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        harness.state.project = Some(OpenProject::open(&root).unwrap());
+        harness.state.asset_tree = vec![crate::assets_fs::AssetEntry {
+            name: "audio".to_owned(),
+            path: "audio".to_owned(),
+            is_dir: true,
+            children: events
+                .iter()
+                .map(|(path, _)| crate::assets_fs::AssetEntry {
+                    name: Path::new(path)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    path: (*path).to_owned(),
+                    is_dir: false,
+                    children: Vec::new(),
+                })
+                .collect(),
+        }];
+        Self(parent)
+    }
+}
+
+impl Drop for TemporaryAudioProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn changing_between_sound_events_discards_parameters_absent_from_the_new_event() {
+    let mut harness = Harness::new();
+    let _project = TemporaryAudioProject::with_events(
+        &mut harness,
+        &[
+            (
+                "audio/old.rvesound",
+                "root = { clip = { path = \"/audio/hit.wav\" } }\n[parameters.impact]\nmin = 0.0\nmax = 1.0\ndefault = 0.5\n[parameters.shared]\nmin = 0.0\nmax = 1.0\ndefault = 0.5\n",
+            ),
+            (
+                "audio/new.rvesound",
+                "root = { clip = { path = \"/audio/hit.wav\" } }\n[parameters.shared]\nmin = 0.0\nmax = 1.0\ndefault = 0.5\n[parameters.new]\nmin = 0.0\nmax = 1.0\ndefault = 0.5\n",
+            ),
+        ],
+    );
+    let mut audio = engine_scene::AudioSourceComponent::with_clip(
+        VirtualPath::parse("/audio/old.rvesound").unwrap(),
+    );
+    audio.params.insert("impact".to_owned(), 0.25);
+    audio.params.insert("shared".to_owned(), 0.75);
+    harness
+        .scene_mut()
+        .set_component("camera", crate::scene_edit::Component::AudioSource(audio))
+        .unwrap();
+    harness.scene_mut().select(Some("camera"));
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "audio/old.rvesound"));
+    let menu = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&menu, "audio/new.rvesound"));
+
+    let audio = harness
+        .scene()
+        .object("camera")
+        .unwrap()
+        .audio_source
+        .as_ref()
+        .unwrap();
+    assert_eq!(audio.clip.as_str(), "audio/new.rvesound");
+    assert_eq!(audio.params, [("shared".to_owned(), 0.75)].into());
+}
+
+#[test]
+fn showing_out_of_range_audio_event_parameter_does_not_write_an_undo_edit() {
+    let mut harness = Harness::new();
+    let _project = TemporaryAudioProject::with_events(
+        &mut harness,
+        &[(
+            "audio/gain.rvesound",
+            "root = { clip = { path = \"/audio/hit.wav\" } }\n[parameters.gain]\nmin = 0.0\nmax = 1.0\ndefault = 0.5\n",
+        )],
+    );
+    let mut audio = engine_scene::AudioSourceComponent::with_clip(
+        VirtualPath::parse("/audio/gain.rvesound").unwrap(),
+    );
+    audio.params.insert("gain".to_owned(), 2.0);
+    harness
+        .scene_mut()
+        .set_component("camera", crate::scene_edit::Component::AudioSource(audio))
+        .unwrap();
+    harness.scene_mut().select(Some("camera"));
+
+    let revision = harness.scene().revision();
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "Event parameters"));
+    for _ in 0..2 {
+        inspector_frame(&mut harness, Vec::new());
+    }
+
+    assert_eq!(harness.scene().revision(), revision);
+    assert_eq!(
+        harness
+            .scene()
+            .object("camera")
+            .unwrap()
+            .audio_source
+            .as_ref()
+            .unwrap()
+            .params["gain"],
+        2.0
+    );
+}
+
+#[test]
+fn sound_event_audio_sources_lock_settings_owned_by_the_event() {
+    assert!(inspector::audio_source_settings_overridden_by_event(
+        "audio/hit.rvesound"
+    ));
+    assert!(inspector::audio_source_settings_overridden_by_event(
+        "audio/hit.RVESOUND"
+    ));
+    assert!(!inspector::audio_source_settings_overridden_by_event(
+        "audio/hit.wav"
+    ));
+    assert!(!inspector::audio_source_settings_overridden_by_event(
+        "audio/hit.ogg"
+    ));
+}
+
 /// Слайдеры показывают значения с округлением, но сам показ не должен округлять и записывать
 /// значения: угол конуса в радианах, размер солнца и fade in с «некруглыми» значениями.
 #[test]
@@ -1540,6 +1908,29 @@ fn inspector_click(harness: &mut Harness, at: Pos2) {
     inspector_frame(harness, vec![button(at, PointerButton::Primary, true)]);
     inspector_frame(harness, vec![button(at, PointerButton::Primary, false)]);
     inspector_frame(harness, Vec::new());
+}
+
+fn inspector_drag(harness: &mut Harness, from: Pos2, to: Pos2) {
+    inspector_frame(harness, vec![Event::PointerMoved(from)]);
+    inspector_frame(harness, vec![button(from, PointerButton::Primary, true)]);
+    for step in 1..=4 {
+        let at = from + (to - from) * (step as f32 / 4.0);
+        inspector_frame(harness, vec![Event::PointerMoved(at)]);
+    }
+    inspector_frame(harness, vec![button(to, PointerButton::Primary, false)]);
+    inspector_frame(harness, Vec::new());
+}
+
+fn row_value_position(texts: &[(String, Pos2)], label: &str) -> Pos2 {
+    let label_position = position_of(texts, label);
+    texts
+        .iter()
+        .filter(|(_, position)| {
+            position.x > label_position.x && (position.y - label_position.y).abs() < 3.0
+        })
+        .map(|(_, position)| *position)
+        .max_by(|left, right| left.x.total_cmp(&right.x))
+        .unwrap_or_else(|| panic!("no value on the {label:?} row: {texts:?}"))
 }
 
 #[test]

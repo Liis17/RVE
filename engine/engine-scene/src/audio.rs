@@ -4,6 +4,7 @@ use crate::document::{SceneError, require_asset_path, virtual_path_serde};
 use crate::world::{ObjectHandle, World};
 use engine_files::VirtualPath;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -84,16 +85,34 @@ pub enum AudioRequest {
     StopSource { object: ObjectHandle, fade: f32 },
     /// `obj:set_sound_volume(v)`: громкость текущего голоса и следующих запусков источника.
     SetSourceVolume { object: ObjectHandle, volume: f32 },
+    /// `obj:set_sound_param(name, value)`: меняет параметр текущего голоса источника.
+    SetSourceParam {
+        object: ObjectHandle,
+        name: String,
+        value: f32,
+    },
     /// `rve.audio.play(path, ...)`: клип без привязки к объекту.
     PlayClip {
         voice: VoiceId,
         path: VirtualPath,
         params: ClipParams,
+        /// Начальные параметры `.rvesound`; для обычных клипов игнорируются.
+        event_params: BTreeMap<String, f32>,
     },
     /// `rve.audio.stop(id, fade)`; `fade` как у [`AudioRequest::StopSource`].
     StopVoice { voice: VoiceId, fade: f32 },
     /// `rve.audio.set_voice_position(id, pos)`: фиксирует излучатель и снимает слежение за объектом.
     SetVoicePosition { voice: VoiceId, position: [f32; 3] },
+    /// Задаёт живой параметр звукового события.
+    SetParam {
+        voice: VoiceId,
+        name: String,
+        value: f32,
+    },
+    /// Активирует микс-снапшот и связывает его с id, видимым скрипту.
+    PushMix { id: u64, path: VirtualPath },
+    /// Снимает микс по id, ранее возвращённому скрипту.
+    PopMix { id: u64 },
     /// `rve.audio.set_group_volume(group, v)`.
     SetGroupVolume { group: AudioGroup, volume: f32 },
     /// `rve.audio.set_group_effects(group, effects)`: фильтры и реверберация шины группы.
@@ -205,7 +224,7 @@ pub enum AudioRolloff {
     Linear,
 }
 
-/// Звуковой источник на объекте сцены: клип и параметры воспроизведения.
+/// Звуковой источник на объекте сцены: клип или событие и параметры воспроизведения.
 ///
 /// В файле `spatial = true|false` (прежний ключ) задаёт `spatial_blend` 1 или 0; дробная доля
 /// пишется ключом `spatial_blend`. Остальные ключи пишутся только при отличии от умолчания,
@@ -213,7 +232,7 @@ pub enum AudioRolloff {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "AudioSourceWire", into = "AudioSourceWire")]
 pub struct AudioSourceComponent {
-    /// Виртуальный путь `.wav` или `.ogg`; обязан быть объявлен в `[[assets]]`.
+    /// Виртуальный путь `.wav`, `.ogg` или `.rvesound`; обязан быть объявлен в `[[assets]]`.
     pub clip: VirtualPath,
     pub group: AudioGroup,
     pub volume: f32,
@@ -232,6 +251,8 @@ pub struct AudioSourceComponent {
     pub stream: bool,
     /// Плавное появление голоса в секундах; `0` — без него.
     pub fade_in: f32,
+    /// Начальные значения параметров события; сохраняется только при непустой таблице.
+    pub params: BTreeMap<String, f32>,
 }
 
 impl AudioSourceComponent {
@@ -251,6 +272,7 @@ impl AudioSourceComponent {
             force_mono: false,
             stream: false,
             fade_in: 0.0,
+            params: BTreeMap::new(),
         }
     }
 }
@@ -287,6 +309,8 @@ struct AudioSourceWire {
     stream: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     fade_in: f32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    params: BTreeMap<String, f32>,
 }
 
 impl From<AudioSourceComponent> for AudioSourceWire {
@@ -308,6 +332,7 @@ impl From<AudioSourceComponent> for AudioSourceWire {
             force_mono: audio.force_mono,
             stream: audio.stream,
             fade_in: audio.fade_in,
+            params: audio.params,
         }
     }
 }
@@ -338,6 +363,7 @@ impl TryFrom<AudioSourceWire> for AudioSourceComponent {
             force_mono: wire.force_mono,
             stream: wire.stream,
             fade_in: wire.fade_in,
+            params: wire.params,
         })
     }
 }
@@ -389,14 +415,21 @@ pub(crate) fn validate_audio_source(
         .extension()
         .and_then(|value| value.to_str())
         .map(str::to_ascii_lowercase);
-    if !matches!(extension.as_deref(), Some("wav" | "ogg")) {
+    if !matches!(extension.as_deref(), Some("wav" | "ogg" | "rvesound")) {
         return Err(SceneError::new(
             source,
             Some(object_id),
             format!(
-                "аудиоклип /{} должен иметь расширение .wav или .ogg",
+                "аудиоклип /{} должен иметь расширение .wav, .ogg или .rvesound",
                 audio.clip.as_str()
             ),
+        ));
+    }
+    if !audio.params.is_empty() && extension.as_deref() != Some("rvesound") {
+        return Err(SceneError::new(
+            source,
+            Some(object_id),
+            "audio_source.params можно задавать только для .rvesound",
         ));
     }
     match audio_source_problem(audio) {
@@ -628,6 +661,103 @@ mod tests {
     }
 
     #[test]
+    fn empty_params_do_not_change_legacy_audio_source_serialization() {
+        let text = source("clip = \"/audio/hum.wav\"\nspatial = true");
+        let document = parse(&text).unwrap();
+        let serialized = toml::to_string_pretty(&document).unwrap();
+        let legacy = r#"[[assets]]
+path = "/audio/hum.wav"
+
+[[assets]]
+path = "/audio/loop.ogg"
+
+[[assets]]
+path = "/models/box.fbx"
+
+[[objects]]
+id = "camera"
+lite_scripts = []
+heavy_scripts = []
+
+[objects.transform]
+position = [
+    0.0,
+    0.0,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+
+[objects.camera]
+active = false
+
+[[objects]]
+id = "speaker"
+lite_scripts = []
+heavy_scripts = []
+
+[objects.transform]
+position = [
+    0.0,
+    0.0,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+
+[objects.audio_source]
+clip = "/audio/hum.wav"
+group = "effects"
+volume = 1.0
+looping = false
+play_on_start = false
+spatial = true
+min_distance = 1.0
+max_distance = 30.0
+"#;
+        assert_eq!(serialized, legacy);
+        assert!(!serialized.contains("params"), "{serialized}");
+        assert!(serialized.contains("spatial = true"), "{serialized}");
+        assert_eq!(
+            parse(&serialized).unwrap().objects[1].audio_source,
+            document.objects[1].audio_source
+        );
+    }
+
+    #[test]
+    fn sound_event_path_and_initial_parameters_are_accepted() {
+        let text = format!(
+            "[[assets]]\npath = \"/audio/hit.rvesound\"\n{CAMERA}[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/hit.rvesound\"\n[objects.audio_source.params]\nimpact = 0.75\n"
+        );
+        let document = parse(&text).unwrap();
+        let source = document.objects[1].audio_source.as_ref().unwrap();
+        assert_eq!(source.params.get("impact"), Some(&0.75));
+        assert_eq!(
+            parse(&toml::to_string_pretty(&document).unwrap())
+                .unwrap()
+                .objects[1]
+                .audio_source,
+            document.objects[1].audio_source
+        );
+    }
+
+    #[test]
     fn unknown_group_and_fields_are_rejected_by_the_schema() {
         assert!(parse(&source("clip = \"/audio/hum.wav\"\ngroup = \"sfx\"")).is_err());
         assert!(parse(&source("clip = \"/audio/hum.wav\"\ndoppler = 2.0")).is_err());
@@ -651,7 +781,7 @@ mod tests {
 
     #[test]
     fn clip_extension_must_be_wav_or_ogg() {
-        assert!(error_for("clip = \"/models/box.fbx\"").contains(".wav или .ogg"));
+        assert!(error_for("clip = \"/models/box.fbx\"").contains(".wav, .ogg или .rvesound"));
         let uppercase = format!(
             "{CAMERA}[[assets]]\npath = \"/audio/HUM.WAV\"\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/HUM.WAV\"\n"
         );

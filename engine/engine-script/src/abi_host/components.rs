@@ -6,14 +6,16 @@ use super::*;
 use engine_scene::audio::{AudioRolloff, AudioSourceComponent};
 use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
-    DirectionalLightComponent, PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
+    DirectionalLightComponent, MAX_SOUND_EVENT_PARAMETERS, PointLightComponent,
+    ProceduralSkyComponent, SpotLightComponent,
 };
 use rve_sdk::abi::{
     RVE_AUDIO_ROLLOFF_INVERSE, RVE_AUDIO_ROLLOFF_LINEAR, RVE_LIGHT_DIRECTIONAL, RVE_LIGHT_POINT,
-    RVE_LIGHT_SPOT, RVE_PARTICLE_BURST, RVE_PARTICLE_RESTART, RveAudioGroupEffects,
-    RveAudioPlayExParams, RveAudioPlayback, RveAudioSourceState, RveEnvironmentState,
-    RveLightState, RveMeshMaterialParams, RveProceduralSky, RveStr,
+    RVE_LIGHT_SPOT, RVE_PARTICLE_BURST, RVE_PARTICLE_RESTART, RveAudioEventParam,
+    RveAudioGroupEffects, RveAudioPlayExParams, RveAudioPlayback, RveAudioSourceState,
+    RveEnvironmentState, RveLightState, RveMeshMaterialParams, RveProceduralSky, RveStr,
 };
+use std::collections::BTreeMap;
 
 /// Most LOD levels one `lod_set` call may carry; a larger count is refused before allocating.
 const MAX_LOD_WRITE: usize = 64;
@@ -449,6 +451,7 @@ pub(super) unsafe extern "C" fn host_audio_play_clip_ex(
                     voice,
                     path,
                     params: clip,
+                    event_params: BTreeMap::new(),
                 })?;
                 // SAFETY: out_voice was checked non-null and is writable for this callback.
                 unsafe { *out_voice = voice.get() };
@@ -594,6 +597,7 @@ fn audio_source_from_abi(
         force_mono: value.force_mono,
         stream: current.stream,
         fade_in: current.fade_in,
+        params: current.params,
     })
 }
 
@@ -683,12 +687,247 @@ pub(super) unsafe extern "C" fn host_audio_play_clip_playback(
                     fade_in: playback.fade_in,
                     ..clip
                 },
+                event_params: BTreeMap::new(),
             })?;
             // SAFETY: out_voice was checked non-null and is writable for this callback.
             unsafe { *out_voice = voice.get() };
             Ok(())
         });
         audio_result(context, result)
+    })
+}
+
+fn audio_event_params_from_abi(
+    params: *const RveAudioEventParam,
+    param_count: usize,
+) -> Result<BTreeMap<String, f32>, String> {
+    if param_count > MAX_SOUND_EVENT_PARAMETERS {
+        return Err(format!(
+            "audio event params accepts up to {MAX_SOUND_EVENT_PARAMETERS} parameters"
+        ));
+    }
+    if param_count > 0 && params.is_null() {
+        return Err("audio event params received a null pointer".to_owned());
+    }
+    let values = if param_count == 0 {
+        &[][..]
+    } else {
+        // SAFETY: the guest promises `param_count` readable entries for this callback.
+        unsafe { std::slice::from_raw_parts(params, param_count) }
+    };
+    let mut result = BTreeMap::new();
+    for param in values {
+        // SAFETY: the guest keeps each name string alive for this synchronous callback.
+        let name = unsafe { read_abi_str(param.name) }
+            .map_err(|_| "audio event param name is not valid UTF-8".to_owned())?
+            .to_owned();
+        if !param.value.is_finite() {
+            return Err("audio event parameter values must be finite".to_owned());
+        }
+        if result.insert(name, param.value).is_some() {
+            return Err("audio event parameter names must be unique".to_owned());
+        }
+    }
+    Ok(result)
+}
+
+pub(super) unsafe extern "C" fn host_audio_set_param(
+    ctx: *mut c_void,
+    voice: u64,
+    name: RveStr,
+    value: f32,
+) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        // SAFETY: the guest keeps the parameter name alive for this synchronous callback.
+        let result = unsafe { read_abi_str(name) }
+            .map_err(|_| "audio event parameter name is not valid UTF-8".to_owned())
+            .map(str::to_owned)
+            .and_then(|name| {
+                VoiceId::from_raw(voice)
+                    .ok_or_else(|| "set_param expects a nonzero voice id".to_owned())
+                    .and_then(|voice| {
+                        if !value.is_finite() {
+                            return Err("audio event parameter value must be finite".to_owned());
+                        }
+                        context.transaction.stage_audio(AudioRequest::SetParam {
+                            voice,
+                            name,
+                            value,
+                        })
+                    })
+            });
+        audio_result(context, result)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_audio_push_mix(
+    ctx: *mut c_void,
+    path: RveStr,
+    out_mix: *mut u64,
+) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        let result = (|| {
+            if out_mix.is_null() {
+                return Err("push_mix received a null output pointer".to_owned());
+            }
+            // SAFETY: the guest keeps the path alive for this synchronous callback.
+            let path = unsafe { read_abi_str(path) }
+                .map_err(|_| "push_mix path is not valid UTF-8".to_owned())?;
+            let path = VirtualPath::parse(path).map_err(|error| format!("push_mix: {error}"))?;
+            let id = crate::transaction::allocate_audio_mix_id();
+            context
+                .transaction
+                .stage_audio(AudioRequest::PushMix { id, path })?;
+            // SAFETY: out_mix was checked non-null and is writable for this callback.
+            unsafe { *out_mix = id };
+            Ok(())
+        })();
+        audio_result(context, result)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_audio_pop_mix(ctx: *mut c_void, mix: u64) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        let result = if mix == 0 {
+            Err("pop_mix expects a nonzero mix id".to_owned())
+        } else {
+            context
+                .transaction
+                .stage_audio(AudioRequest::PopMix { id: mix })
+        };
+        audio_result(context, result)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_audio_play_clip_params(
+    ctx: *mut c_void,
+    path: RveStr,
+    params: *const RveAudioPlayExParams,
+    playback: *const RveAudioPlayback,
+    event_params: *const RveAudioEventParam,
+    event_param_count: usize,
+    out_voice: *mut u64,
+) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        if params.is_null() || playback.is_null() || out_voice.is_null() {
+            return audio_result(
+                context,
+                Err("play_clip_params received a null pointer".to_owned()),
+            );
+        }
+        // SAFETY: the guest passes readable option values for this synchronous callback.
+        let (params, playback) = unsafe { (&*params, *playback) };
+        let event_params = match audio_event_params_from_abi(event_params, event_param_count) {
+            Ok(params) => params,
+            Err(error) => return audio_result(context, Err(error)),
+        };
+        let result = clip_params_ex(&mut *context.transaction, params).and_then(|clip| {
+            // SAFETY: the guest keeps the path alive for this synchronous callback.
+            let path = unsafe { read_abi_str(path) }
+                .map_err(|_| "play_clip_params path is not valid UTF-8".to_owned())?;
+            let path =
+                VirtualPath::parse(path).map_err(|error| format!("play_clip_params: {error}"))?;
+            let voice = VoiceId::allocate();
+            context.transaction.stage_audio(AudioRequest::PlayClip {
+                voice,
+                path,
+                params: ClipParams {
+                    stream: playback.stream,
+                    fade_in: playback.fade_in,
+                    ..clip
+                },
+                event_params,
+            })?;
+            // SAFETY: out_voice was checked non-null and is writable for this callback.
+            unsafe { *out_voice = voice.get() };
+            Ok(())
+        });
+        audio_result(context, result)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_audio_get_source_params(
+    ctx: *mut c_void,
+    object: u64,
+    visitor: Option<rve_sdk::abi::RveAudioParamVisitorFn>,
+    user_data: *mut c_void,
+) -> bool {
+    guarded(ctx, false, |context| {
+        let Some(visitor) = visitor else {
+            return false;
+        };
+        let Some(handle) = context.transaction.object_from_abi_handle(object) else {
+            return false;
+        };
+        let Some(audio) = context.transaction.audio_settings(handle) else {
+            return false;
+        };
+        for (name, value) in &audio.params {
+            let param = RveAudioEventParam {
+                name: RveStr::from_str_ref(name),
+                value: *value,
+            };
+            // SAFETY: the visitor and its call-scoped name pointer remain valid synchronously.
+            unsafe { visitor(user_data, param) };
+        }
+        true
+    })
+}
+
+pub(super) unsafe extern "C" fn host_audio_set_source_params(
+    ctx: *mut c_void,
+    object: u64,
+    params: *const RveAudioEventParam,
+    param_count: usize,
+) -> bool {
+    guarded(ctx, false, |context| {
+        let params = match audio_event_params_from_abi(params, param_count) {
+            Ok(params) => params,
+            Err(error) => {
+                context.error = Some(error);
+                return false;
+            }
+        };
+        let Some(handle) = live_object(context, object, "audio_set_source_params") else {
+            return false;
+        };
+        let Some(current) = context.transaction.audio_settings(handle) else {
+            context.error = Some("audio_set_source_params requires an audio_source".to_owned());
+            return false;
+        };
+        let settings = AudioSourceComponent { params, ..current };
+        let staged = context.transaction.stage_audio_settings(handle, settings);
+        component_result(context, staged)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_audio_set_source_param(
+    ctx: *mut c_void,
+    object: u64,
+    name: RveStr,
+    value: f32,
+) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        // SAFETY: the guest keeps the parameter name alive for this synchronous callback.
+        let name = match unsafe { read_abi_str(name) } {
+            Ok(name) => name.to_owned(),
+            Err(_) => {
+                return audio_result(
+                    context,
+                    Err("audio event parameter name is not valid UTF-8".to_owned()),
+                );
+            }
+        };
+        super::audio_source_call(context, object, "set_sound_param", |transaction, handle| {
+            if !value.is_finite() {
+                return Err("audio event parameter value must be finite".to_owned());
+            }
+            transaction.stage_audio(AudioRequest::SetSourceParam {
+                object: handle,
+                name,
+                value,
+            })
+        })
     })
 }
 

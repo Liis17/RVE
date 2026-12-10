@@ -65,6 +65,7 @@ pub(crate) fn scripts_thread(
         save_schema,
         enabled_scenes,
         sources,
+        sound_events,
         input_settings,
         scripts_library,
         #[cfg(test)]
@@ -271,7 +272,7 @@ pub(crate) fn scripts_thread(
         frame: frame_number,
     };
     if let Some(handle) = audio.as_ref() {
-        preload_prefab_sounds(handle, &prefabs.templates);
+        preload_prefab_sounds(handle, &prefabs.templates, &sound_events);
     }
     let mut published_cursor = None;
     set_initial_cursor(&mut scripts, &world, &cursor, &mut published_cursor);
@@ -283,7 +284,7 @@ pub(crate) fn scripts_thread(
     if let Some(audio) = audio.as_mut() {
         // Матрицы до первого кадра не посчитаны; play_on_start берёт позиции из них.
         world.recalculate_world_matrices();
-        audio.start(&world);
+        audio.start(&world, &sound_events);
         audio.apply(scripts.drain_audio_requests(), &world);
     }
     let mut animation = build_animation(&world, &gpu_scene);
@@ -514,6 +515,7 @@ pub(crate) fn scripts_thread(
             &mut prefab_loads,
             &mut material_sync,
             &mut ui_registry,
+            audio.as_mut(),
             &mut scene_switch,
         );
         material_sync.apply_replies(&world, &mut gpu_scene, &material_resources, frame_number);
@@ -738,7 +740,7 @@ pub(crate) fn scripts_thread(
             );
         }
         if let Some(audio) = audio.as_mut() {
-            audio.sync_positions(&world);
+            audio.sync_positions_at(&world, Duration::from_secs_f64(frame_time.elapsed.max(0.0)));
         }
         let ui_started = Instant::now();
         let ui_paint = scripts.ui_mut().paint();

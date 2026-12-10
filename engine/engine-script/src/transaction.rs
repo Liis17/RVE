@@ -48,11 +48,20 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub(crate) const MAX_MESSAGES_PER_FRAME: usize = 4096;
 /// Звуковых запросов за кадр, включая уже зафиксированные скриптами; сверх лимита скрипт получает ошибку.
 pub(crate) const MAX_AUDIO_REQUESTS_PER_FRAME: usize = 256;
+static NEXT_AUDIO_MIX_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn allocate_audio_mix_id() -> u64 {
+    std::num::NonZeroU64::new(NEXT_AUDIO_MIX_ID.fetch_add(1, Ordering::Relaxed))
+        .expect("audio mix id counter exhausted")
+        .get()
+}
+
 /// Сколько последних голосов помнит транзакция для проверки `set_voice_position`; старые вытесняются.
 const MAX_TRACKED_VOICES: usize = 4096;
 /// Запросов аниматора за кадр, включая уже зафиксированные скриптами.
@@ -1076,7 +1085,15 @@ impl ScriptTransaction {
         if !self.writable {
             return Err("audio is unavailable during script creation".to_owned());
         }
-        if let AudioRequest::PlayClip { params, .. } = &request {
+        if let AudioRequest::PlayClip {
+            params,
+            event_params,
+            ..
+        } = &request
+        {
+            if event_params.values().any(|value| !value.is_finite()) {
+                return Err("audio event parameter values must be finite".to_owned());
+            }
             if let Some(problem) = engine_scene::audio::clip_spatial_problem(params) {
                 return Err(problem.to_owned());
             }
@@ -1093,6 +1110,11 @@ impl ScriptTransaction {
             }
         }
         match &request {
+            AudioRequest::SetParam { value, .. } | AudioRequest::SetSourceParam { value, .. }
+                if !value.is_finite() =>
+            {
+                return Err("audio event parameter value must be finite".to_owned());
+            }
             AudioRequest::StopSource { fade, .. } | AudioRequest::StopVoice { fade, .. } => {
                 if let Some(problem) = engine_scene::fade_problem(*fade) {
                     return Err(problem.to_owned());
@@ -4161,6 +4183,9 @@ impl ScriptTransaction {
             clip: current.clip,
             ..settings
         };
+        if settings.params.values().any(|value| !value.is_finite()) {
+            return Err("audio event parameter values must be finite".to_owned());
+        }
         if let Some(problem) = engine_scene::audio::audio_source_problem(&settings) {
             return Err(problem.to_owned());
         }

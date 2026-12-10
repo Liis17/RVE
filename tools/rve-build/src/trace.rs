@@ -3,8 +3,11 @@
 
 use crate::project::Owner;
 use engine_files::VirtualPath;
-use engine_scene::SceneDocument;
+use engine_scene::audio::AudioSourceComponent;
+use engine_scene::audio_zone::AudioZoneComponent;
+use engine_scene::{SceneDocument, SceneObject};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Вид ссылки от документа или ресурса к другому файлу.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,7 +17,7 @@ pub(crate) enum EdgeKind {
     /// Экземпляр префаба из `[[instances]]`.
     Instance,
     /// Зависимость ресурса; текст называет её вид, например «текстура FBX».
-    Dependency(&'static str),
+    Dependency(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +90,15 @@ impl BuildTrace {
         path: &VirtualPath,
         document: &SceneDocument,
     ) {
+        for object in &document.objects {
+            self.record_audio_components(
+                owner,
+                path,
+                &object.id,
+                object.audio_source.as_ref(),
+                object.audio_zone.as_ref(),
+            );
+        }
         for asset in &document.assets {
             self.push_edge(owner, path, asset.path.clone(), EdgeKind::Declared);
             if let Some(archive) = &asset.archive {
@@ -97,6 +109,86 @@ impl BuildTrace {
         }
         for instance in &document.instances {
             self.push_edge(owner, path, instance.prefab.clone(), EdgeKind::Instance);
+            for override_ in &instance.overrides {
+                self.record_audio_components(
+                    owner,
+                    path,
+                    &format!("{}.{}", instance.id, override_.target),
+                    override_.audio_source.as_ref(),
+                    override_.audio_zone.as_ref(),
+                );
+            }
+        }
+    }
+
+    /// Adds audio edges for an expanded prefab template, including applied overrides.
+    pub(crate) fn record_template_objects(
+        &mut self,
+        owner: &Owner,
+        path: &VirtualPath,
+        objects: &[SceneObject],
+    ) {
+        for object in objects {
+            let object_id = if object.id.is_empty() {
+                "корень"
+            } else {
+                object.id.as_str()
+            };
+            self.record_audio_components(
+                owner,
+                path,
+                object_id,
+                object.audio_source.as_ref(),
+                object.audio_zone.as_ref(),
+            );
+        }
+    }
+
+    fn record_audio_components(
+        &mut self,
+        owner: &Owner,
+        path: &VirtualPath,
+        object: &str,
+        source: Option<&AudioSourceComponent>,
+        zone: Option<&AudioZoneComponent>,
+    ) {
+        if let Some(source) = source {
+            let kind = if extension(&source.clip) == Some("rvesound") {
+                "звуковое событие"
+            } else {
+                "клип"
+            };
+            self.push_edge(
+                owner,
+                path,
+                source.clip.clone(),
+                EdgeKind::Dependency(format!("объект {object}: audio_source → {kind}")),
+            );
+        }
+        if let Some(zone) = zone {
+            if let Some(loop_clip) = &zone.loop_clip {
+                let kind = if extension(loop_clip) == Some("rvesound") {
+                    "звуковое событие"
+                } else {
+                    "клип"
+                };
+                self.push_edge(
+                    owner,
+                    path,
+                    loop_clip.clone(),
+                    EdgeKind::Dependency(format!("объект {object}: audio_zone.loop → {kind}")),
+                );
+            }
+            for rule in &zone.rules {
+                self.push_edge(
+                    owner,
+                    path,
+                    rule.event.clone(),
+                    EdgeKind::Dependency(format!(
+                        "объект {object}: audio_zone.rules[] → звуковое событие"
+                    )),
+                );
+            }
         }
     }
 
@@ -107,7 +199,12 @@ impl BuildTrace {
         to: &VirtualPath,
         label: &'static str,
     ) {
-        self.push_edge(owner, from, to.clone(), EdgeKind::Dependency(label));
+        self.push_edge(
+            owner,
+            from,
+            to.clone(),
+            EdgeKind::Dependency(label.to_owned()),
+        );
     }
 
     /// Запись списка тяжёлых префабов задаёт явный архив файлу префаба и его зависимостям.
@@ -154,5 +251,78 @@ impl BuildTrace {
         if !edges.contains(&edge) {
             edges.push(edge);
         }
+    }
+}
+
+fn extension(path: &VirtualPath) -> Option<&str> {
+    Path::new(path.as_str())
+        .extension()
+        .and_then(|extension| extension.to_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BuildTrace, Edge, EdgeKind};
+    use crate::project::Owner;
+    use engine_files::VirtualPath;
+    use engine_scene::SceneDocument;
+
+    #[test]
+    fn audio_components_add_explain_edges_to_events_and_clips() {
+        let scene = VirtualPath::parse("/main.rvescene").unwrap();
+        let owner = Owner::Scene(0);
+        let document = SceneDocument::parse(
+            "/main.rvescene",
+            "[[assets]]\npath = \"/audio/direct.wav\"\n[[assets]]\npath = \"/audio/event.rvesound\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/event.rvesound\"\n[[objects]]\nid = \"forest\"\n[objects.audio_zone]\nloop = \"/audio/direct.wav\"\nrules = [{ event = \"/audio/event.rvesound\", per_minute = 1.0, burst = 1, height = 0.0 }]\n",
+        )
+        .unwrap();
+        let mut trace = BuildTrace::default();
+        trace.record_document(&owner, &scene, &document);
+
+        let edges = trace.edges_from(&owner, &scene);
+        assert!(edges.contains(&Edge {
+            to: VirtualPath::parse("/audio/event.rvesound").unwrap(),
+            kind: EdgeKind::Dependency("объект speaker: audio_source → звуковое событие".into()),
+        }));
+        assert!(edges.contains(&Edge {
+            to: VirtualPath::parse("/audio/direct.wav").unwrap(),
+            kind: EdgeKind::Dependency("объект forest: audio_zone.loop → клип".into()),
+        }));
+        assert!(edges.contains(&Edge {
+            to: VirtualPath::parse("/audio/event.rvesound").unwrap(),
+            kind: EdgeKind::Dependency(
+                "объект forest: audio_zone.rules[] → звуковое событие".into(),
+            ),
+        }));
+    }
+
+    #[test]
+    fn prefab_audio_overrides_and_flattened_templates_add_object_edges() {
+        let prefab = VirtualPath::parse("/prefabs/room.rveprefab").unwrap();
+        let owner = Owner::Scene(0);
+        let document = SceneDocument::parse(
+            "/main.rvescene",
+            "[[assets]]\npath = \"/prefabs/room.rveprefab\"\n[[assets]]\npath = \"/audio/override.ogg\"\n[[instances]]\nid = \"room\"\nprefab = \"/prefabs/room.rveprefab\"\n[[instances.overrides]]\ntarget = \"speaker\"\naudio_source = { clip = \"/audio/override.ogg\" }\n",
+        )
+        .unwrap();
+        let mut trace = BuildTrace::default();
+        trace.record_document(&owner, &prefab, &document);
+
+        let override_edge = Edge {
+            to: VirtualPath::parse("/audio/override.ogg").unwrap(),
+            kind: EdgeKind::Dependency("объект room.speaker: audio_source → клип".into()),
+        };
+        assert!(trace.edges_from(&owner, &prefab).contains(&override_edge));
+
+        let template_doc = SceneDocument::parse_prefab(
+            "/prefabs/room.rveprefab",
+            "[[assets]]\npath = \"/audio/template.wav\"\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/template.wav\"\n",
+        )
+        .unwrap();
+        trace.record_template_objects(&owner, &prefab, &template_doc.objects);
+        assert!(trace.edges_from(&owner, &prefab).contains(&Edge {
+            to: VirtualPath::parse("/audio/template.wav").unwrap(),
+            kind: EdgeKind::Dependency("объект speaker: audio_source → клип".into(),),
+        }));
     }
 }

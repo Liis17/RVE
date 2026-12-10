@@ -8,31 +8,32 @@
 
 use crate::decode::Clip;
 use crate::effects::Bus;
-use crate::stream::{Frame, Pull, StreamReader};
+use crate::stream::{Frame, PlaybackId, Pull, StreamReader};
+use crate::virtual_voices::{MAX_TRANSITIONS_PER_TICK, MAX_VIRTUAL_VOICES};
 use engine_scene::{AudioGroup, AudioGroupEffects, VoiceId};
 use std::f32::consts::FRAC_PI_4;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Размер пула голосов. Слот голоса совпадает с «полосой» позиции в [`Spatial`].
+/// Число голосов, одновременно звучащих в callback.
 pub const VOICE_SLOTS: usize = 64;
 /// Длина блока внутреннего микширования в кадрах.
 const BLOCK_FRAMES: usize = 256;
 /// Длительность fade-out при остановке голоса и наименьшее затухание по запросу.
 const FADE_SECONDS: f32 = 0.005;
-/// Голоса, вытесненные из полосы, затухают здесь, не занимая полос.
+/// Виртуализированные голоса затухают здесь, не занимая слоты микшера.
 const TAIL_SLOTS: usize = VOICE_SLOTS;
-/// Полоса затухающего вытесненного голоса: позиция излучателя больше не читается.
-const NO_LANE: usize = usize::MAX;
+/// Излучатель затухающего хвоста заморожен и больше не читается.
+const NO_EMITTER: usize = usize::MAX;
 /// Стрим-голоса, которые callback держит до возврата потоку `rve-audio`.
 pub const RETIRED_CAPACITY: usize = VOICE_SLOTS + TAIL_SLOTS;
 const GROUPS: usize = 4;
 /// Сколько раз callback перечитывает позицию, пока писатель её меняет; дальше берётся прежняя.
 const SEQ_READ_ATTEMPTS: usize = 4;
-/// Очередь завершённых голосов, которую callback держит, пока кольцо к потоку `rve-audio` полно.
-/// Потеря события означает утечку слота, поэтому ёмкость с запасом на перезапуски в одном цикле
-/// опроса; `push_ended` при переполнении всё же не выделяет память и не блокирует.
-pub const ENDED_CAPACITY: usize = VOICE_SLOTS * 4;
+/// Очередь завершённых попыток, которую callback держит, пока кольцо к потоку `rve-audio` полно.
+/// Core ограничивает незавершённые попытки ёмкостью пула возврата; здесь остаётся запас на две
+/// волны голосов и переходы, не выделяя память и не блокируя callback.
+pub const ENDED_CAPACITY: usize = (VOICE_SLOTS + TAIL_SLOTS) * 2 + MAX_TRANSITIONS_PER_TICK * 2;
 
 /// Расстояния пространственного голоса: полная громкость до `min`, тишина от `max`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,37 +75,59 @@ pub struct PlayRequest {
 
 /// Команды от потока `rve-audio` к callback.
 #[derive(Debug)]
-pub enum MixerCommand {
+pub(crate) enum MixerCommand {
     Play {
         voice: VoiceId,
-        lane: usize,
+        playback_id: PlaybackId,
+        emitter: usize,
         clip: Arc<Clip>,
         request: PlayRequest,
+        start_frame: u64,
     },
     /// Стрим-голос: кольцо уже заполнено потоком стриминга.
     PlayStream {
         voice: VoiceId,
-        lane: usize,
+        playback_id: PlaybackId,
+        emitter: usize,
         stream: StreamReader,
         request: PlayRequest,
     },
+    /// Убирает текущую попытку из голосового пула и затухает в пуле хвостов.
+    Virtualize {
+        playback_id: PlaybackId,
+    },
     Stop {
-        voice: VoiceId,
+        playback_id: PlaybackId,
     },
     /// Остановка с затуханием `seconds`; короче [`FADE_SECONDS`] — как `Stop`.
     FadeOut {
-        voice: VoiceId,
+        playback_id: PlaybackId,
         seconds: f32,
     },
-    StopAll,
     SetPaused(bool),
     SetVoiceVolume {
         voice: VoiceId,
         volume: f32,
     },
+    SetVoicePitch {
+        voice: VoiceId,
+        pitch: f32,
+    },
     SetGroupVolume {
         group: AudioGroup,
         volume: f32,
+    },
+    /// Восстанавливает громкость при открытии устройства без рампы.
+    SetGroupVolumeImmediate {
+        group: AudioGroup,
+        volume: f32,
+    },
+    /// Меняет эффективную громкость и эффекты группы с рампой в сэмплах.
+    SetGroupState {
+        group: AudioGroup,
+        volume: f32,
+        effects: AudioGroupEffects,
+        fade_seconds: f32,
     },
     /// Сводит весь вывод к моно; применяется к следующему блоку.
     SetMonoOutput(bool),
@@ -115,8 +138,19 @@ pub enum MixerCommand {
     },
 }
 
+pub(crate) struct RetiredStream {
+    pub playback_id: PlaybackId,
+    pub reader: StreamReader,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackEvent {
+    Ended(PlaybackId),
+    StartRejected(PlaybackId),
+}
+
 /// Позиция, правая и передняя оси слушателя.
-type Listener = ([f32; 3], [f32; 3], [f32; 3]);
+pub(crate) type Listener = ([f32; 3], [f32; 3], [f32; 3]);
 
 /// Затухание за спиной слушателя: доля громкости, которую убирают при полностью заднем звуке.
 const BEHIND_ATTENUATION: f32 = 0.25;
@@ -170,7 +204,7 @@ impl<const N: usize> SeqSlot<N> {
 
 /// Последние позиции излучателей и слушателя. Не очередь: новые значения перезаписывают старые.
 pub struct Spatial {
-    emitters: [SeqSlot<3>; VOICE_SLOTS],
+    emitters: [SeqSlot<3>; MAX_VIRTUAL_VOICES],
     /// Позиция слушателя, его правая и передняя оси (`[px, py, pz, rx, ry, rz, fx, fy, fz]`).
     listener: SeqSlot<9>,
     /// Писатели (игровой поток, редактор, любые клоны хендла) выстраиваются в очередь здесь.
@@ -216,7 +250,7 @@ impl Spatial {
         ]);
     }
 
-    fn listener(&self) -> Option<Listener> {
+    pub(crate) fn listener(&self) -> Option<Listener> {
         let [px, py, pz, rx, ry, rz, fx, fy, fz] = self.listener.try_load()?;
         Some(([px, py, pz], [rx, ry, rz], [fx, fy, fz]))
     }
@@ -246,9 +280,11 @@ enum Source {
 /// Состояние голоса внутри микшера.
 struct Voice {
     id: VoiceId,
+    playback_id: PlaybackId,
     source: Source,
     /// Кадров клипа на кадр устройства.
     step: f64,
+    pitch: f32,
     looping: bool,
     group: AudioGroup,
     volume: f32,
@@ -256,7 +292,7 @@ struct Voice {
     spatial_blend: f32,
     rolloff: Rolloff,
     force_mono: bool,
-    lane: usize,
+    emitter_slot: usize,
     /// Текущий (сглаженный) множитель громкости; меняется линейно внутри блока.
     gain: f32,
     /// Состояние one-pole low-pass по левому и правому каналу за спиной слушателя.
@@ -264,7 +300,7 @@ struct Voice {
     /// Fade-in при запуске и fade-out при остановке.
     envelope: Envelope,
     /// Последняя прочитанная позиция излучателя: используется, пока писатель её меняет.
-    emitter: [f32; 3],
+    emitter_position: [f32; 3],
 }
 
 /// Огибающая голоса: множитель `0..=1`, который меняется на `step` за кадр.
@@ -335,8 +371,49 @@ impl Envelope {
 
 /// Завершённые голоса, которые ещё не переданы потоку `rve-audio`.
 struct EndedQueue {
-    items: [Option<VoiceId>; ENDED_CAPACITY],
+    items: [Option<PlaybackEvent>; ENDED_CAPACITY],
     len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct GainRamp {
+    current: f32,
+    target: f32,
+    remaining: u32,
+}
+
+impl Default for GainRamp {
+    fn default() -> Self {
+        Self {
+            current: 1.0,
+            target: 1.0,
+            remaining: 0,
+        }
+    }
+}
+
+impl GainRamp {
+    fn set(&mut self, target: f32, frames: u32) {
+        if self.target == target {
+            return;
+        }
+        self.target = target;
+        self.remaining = frames;
+        if frames == 0 {
+            self.current = target;
+        }
+    }
+
+    fn next(&mut self) -> f32 {
+        if self.remaining > 0 {
+            self.current += (self.target - self.current) / self.remaining as f32;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.current = self.target;
+            }
+        }
+        self.current
+    }
 }
 
 pub struct Mixer {
@@ -347,7 +424,7 @@ pub struct Mixer {
     /// Вытесненные голоса, которые доигрывают fade-out без полосы и без `VoiceEnded`.
     tails: [Option<Voice>; TAIL_SLOTS],
     /// Индексы [`AudioGroup`]: Master, Music, Effects, Ambient.
-    group_gains: [f32; GROUPS],
+    group_gains: [GainRamp; GROUPS],
     /// Шины групп с эффектами; индекс 0 (Master) обрабатывает общую сумму.
     buses: [Bus; GROUPS],
     /// Сумма голосов каждой группы за блок.
@@ -356,9 +433,13 @@ pub struct Mixer {
     mono_output: bool,
     ended: EndedQueue,
     /// Кольца стрим-голосов, которые ждут возврата потоку `rve-audio`.
-    retired: [Option<StreamReader>; RETIRED_CAPACITY],
+    retired: [Option<RetiredStream>; RETIRED_CAPACITY],
     /// Последний согласованный слушатель: используется, пока писатель его меняет.
     listener: Listener,
+    #[cfg(test)]
+    retired_overflows: usize,
+    #[cfg(test)]
+    ended_overflows: usize,
 }
 
 impl Mixer {
@@ -371,7 +452,7 @@ impl Mixer {
             spatial,
             voices: std::array::from_fn(|_| None),
             tails: std::array::from_fn(|_| None),
-            group_gains: [1.0; GROUPS],
+            group_gains: [GainRamp::default(); GROUPS],
             buses: std::array::from_fn(|_| Bus::new(device_rate)),
             bus_buffers: [[0.0; BLOCK_FRAMES * 2]; GROUPS],
             paused: false,
@@ -382,27 +463,37 @@ impl Mixer {
             },
             retired: std::array::from_fn(|_| None),
             listener: ([0.0; 3], [0.0; 3], [0.0; 3]),
+            #[cfg(test)]
+            retired_overflows: 0,
+            #[cfg(test)]
+            ended_overflows: 0,
         }
     }
 
     /// Применяет команду потока `rve-audio`.
-    pub fn apply(&mut self, command: MixerCommand) {
+    pub(crate) fn apply(&mut self, command: MixerCommand) {
         match command {
             MixerCommand::Play {
                 voice,
-                lane,
+                playback_id,
+                emitter,
                 clip,
                 request,
+                start_frame,
             } => {
-                let source = Source::Clip {
-                    clip,
-                    position: 0.0,
-                };
-                self.start(voice, lane, source, request);
+                let frames = clip.frames() as u64;
+                let position = if request.looping && frames > 0 {
+                    start_frame % frames
+                } else {
+                    start_frame.min(frames)
+                } as f64;
+                let source = Source::Clip { clip, position };
+                self.start(voice, playback_id, emitter, source, request);
             }
             MixerCommand::PlayStream {
                 voice,
-                lane,
+                playback_id,
+                emitter,
                 mut stream,
                 request,
             } => {
@@ -413,17 +504,16 @@ impl Mixer {
                     window: [first, second],
                     fraction: 0.0,
                 };
-                self.start(voice, lane, source, request);
+                self.start(voice, playback_id, emitter, source, request);
             }
-            MixerCommand::Stop { voice } => self.begin_fade(voice, self.fade_frames),
-            MixerCommand::FadeOut { voice, seconds } => {
+            MixerCommand::Virtualize { playback_id } => self.virtualize(playback_id),
+            MixerCommand::Stop { playback_id } => self.begin_fade(playback_id, self.fade_frames),
+            MixerCommand::FadeOut {
+                playback_id,
+                seconds,
+            } => {
                 let frames = seconds_to_frames(seconds, self.device_rate).max(self.fade_frames);
-                self.begin_fade(voice, frames);
-            }
-            MixerCommand::StopAll => {
-                for slot in self.voices.iter_mut().flatten() {
-                    slot.envelope.stop(self.fade_frames);
-                }
+                self.begin_fade(playback_id, frames);
             }
             MixerCommand::SetPaused(paused) => self.paused = paused,
             MixerCommand::SetVoiceVolume { voice, volume } => {
@@ -431,8 +521,33 @@ impl Mixer {
                     voice.volume = volume;
                 }
             }
+            MixerCommand::SetVoicePitch { voice, pitch } => {
+                if let Some(voice) = self.find_mut(voice)
+                    && pitch.is_finite()
+                    && pitch > 0.0
+                    && voice.pitch > 0.0
+                {
+                    voice.step *= f64::from(pitch / voice.pitch);
+                    voice.pitch = pitch;
+                }
+            }
             MixerCommand::SetGroupVolume { group, volume } => {
-                self.group_gains[group_index(group)] = volume;
+                self.group_gains[group_index(group)].set(volume, self.fade_frames);
+            }
+            MixerCommand::SetGroupVolumeImmediate { group, volume } => {
+                self.group_gains[group_index(group)].set(volume, 0);
+            }
+            MixerCommand::SetGroupState {
+                group,
+                volume,
+                effects,
+                fade_seconds,
+            } => {
+                let index = group_index(group);
+                self.group_gains[index]
+                    .set(volume, seconds_to_frames(fade_seconds, self.device_rate));
+                self.buses[index]
+                    .set_with_fade(effects, seconds_to_frames(fade_seconds, self.device_rate));
             }
             MixerCommand::SetMonoOutput(mono) => self.mono_output = mono,
             MixerCommand::SetGroupEffects { group, effects } => {
@@ -441,24 +556,19 @@ impl Mixer {
         }
     }
 
-    fn start(&mut self, id: VoiceId, lane: usize, source: Source, request: PlayRequest) {
-        if lane >= VOICE_SLOTS {
-            self.retire_source(source);
-            self.push_ended(id);
+    fn start(
+        &mut self,
+        id: VoiceId,
+        playback_id: PlaybackId,
+        emitter: usize,
+        source: Source,
+        request: PlayRequest,
+    ) {
+        let Some(lane) = self.voices.iter().position(Option::is_none) else {
+            self.retire_source(playback_id, source);
+            self.push_rejected(playback_id);
             return;
-        }
-        // Слот занят только при вытеснении: слот освобождается по VoiceEnded, поэтому остановленный
-        // голос ещё затухает. Вытесненный голос уходит в хвосты и доигрывает fade-out там; полоса
-        // и `VoiceEnded` достаются ему сразу, поэтому событие не повторяется.
-        if let Some(mut previous) = self.voices[lane].take() {
-            self.push_ended(previous.id);
-            previous.envelope.stop(self.fade_frames);
-            previous.lane = NO_LANE;
-            match self.tails.iter_mut().find(|tail| tail.is_none()) {
-                Some(tail) => *tail = Some(previous),
-                None => self.retire(previous),
-            }
-        }
+        };
         // Некорректный pitch не должен сделать шаг NaN: голос без конца. Вызовы его уже отклоняют.
         let pitch = if request.pitch.is_finite() && request.pitch > 0.0 {
             request.pitch
@@ -473,8 +583,10 @@ impl Mixer {
         let fade_in = seconds_to_frames(request.fade_in, self.device_rate);
         self.voices[lane] = Some(Voice {
             id,
+            playback_id,
             source,
             step,
+            pitch,
             looping: request.looping,
             group: request.group,
             volume: request.volume,
@@ -482,41 +594,68 @@ impl Mixer {
             spatial_blend: request.spatial_blend.clamp(0.0, 1.0),
             rolloff: request.rolloff,
             force_mono: request.force_mono,
-            lane,
+            emitter_slot: emitter,
             gain: 0.0,
             lowpass: [0.0; 2],
             envelope: Envelope::start(fade_in),
-            emitter: [0.0; 3],
+            emitter_position: [0.0; 3],
         });
     }
 
-    fn begin_fade(&mut self, id: VoiceId, frames: u32) {
-        if let Some(voice) = self.find_mut(id) {
+    fn virtualize(&mut self, playback_id: PlaybackId) {
+        let Some(tail_slot) = self.tails.iter().position(Option::is_none) else {
+            return;
+        };
+        let Some(lane) = self.voices.iter().position(|voice| {
+            voice
+                .as_ref()
+                .is_some_and(|voice| voice.playback_id == playback_id)
+        }) else {
+            return;
+        };
+        let mut voice = self.voices[lane].take().expect("попытка найдена выше");
+        voice.envelope.stop(self.fade_frames);
+        voice.emitter_slot = NO_EMITTER;
+        self.tails[tail_slot] = Some(voice);
+    }
+
+    fn begin_fade(&mut self, playback_id: PlaybackId, frames: u32) {
+        if let Some(voice) = self.find_playback_mut(playback_id) {
             voice.envelope.stop(frames);
         }
     }
 
     /// Освобождает голос: кольцо стрима уходит в очередь возврата, ссылку на клип держит кеш.
     fn retire(&mut self, voice: Voice) {
-        self.retire_source(voice.source);
+        self.retire_source(voice.playback_id, voice.source);
     }
 
-    fn retire_source(&mut self, source: Source) {
+    fn retire_source(&mut self, playback_id: PlaybackId, source: Source) {
         let Source::Stream { reader, .. } = source else {
             return;
         };
-        match self.retired.iter_mut().find(|slot| slot.is_none()) {
-            Some(slot) => *slot = Some(reader),
-            // Очередь рассчитана на все голоса и хвосты сразу; при переполнении кольцо утекает,
-            // но не освобождается в callback.
-            None => std::mem::forget(reader),
-        }
+        let Some(slot) = self.retired.iter_mut().find(|slot| slot.is_none()) else {
+            #[cfg(test)]
+            {
+                self.retired_overflows += 1;
+            }
+            std::mem::forget(reader);
+            debug_assert!(
+                false,
+                "пул возврата рассчитан на все активные и затухающие стримы"
+            );
+            return;
+        };
+        *slot = Some(RetiredStream {
+            playback_id,
+            reader,
+        });
     }
 
     /// Передаёт кольца завершённых стрим-голосов в `send`; отклонённые остаются в очереди.
-    pub fn drain_retired(
+    pub(crate) fn drain_retired(
         &mut self,
-        mut send: impl FnMut(StreamReader) -> Result<(), StreamReader>,
+        mut send: impl FnMut(RetiredStream) -> Result<(), RetiredStream>,
     ) {
         for slot in &mut self.retired {
             let Some(reader) = slot.take() else {
@@ -533,7 +672,16 @@ impl Mixer {
         self.voices
             .iter_mut()
             .flatten()
+            .chain(self.tails.iter_mut().flatten())
             .find(|voice| voice.id == id)
+    }
+
+    fn find_playback_mut(&mut self, id: PlaybackId) -> Option<&mut Voice> {
+        self.voices
+            .iter_mut()
+            .flatten()
+            .chain(self.tails.iter_mut().flatten())
+            .find(|voice| voice.playback_id == id)
     }
 
     /// Заполняет interleaved-буфер устройства. Моно получает `(L+R)/2`, каналы сверх двух — нули.
@@ -587,11 +735,10 @@ impl Mixer {
                 continue;
             };
             let group = group_index(voice.group);
-            let base = self.group_gains[0] * self.group_gains[group];
             let bus = &mut self.bus_buffers[group][..samples];
-            if mix_voice(voice, bus, frames, base, &self.spatial, listener) {
+            if mix_voice(voice, bus, frames, 1.0, &self.spatial, listener) {
                 let voice = self.voices[slot].take().expect("голос найден выше");
-                self.push_ended(voice.id);
+                self.push_ended(voice.playback_id);
                 self.retire(voice);
             }
         }
@@ -600,35 +747,63 @@ impl Mixer {
                 continue;
             };
             let group = group_index(voice.group);
-            let base = self.group_gains[0] * self.group_gains[group];
             let bus = &mut self.bus_buffers[group][..samples];
-            if mix_voice(voice, bus, frames, base, &self.spatial, listener) {
+            if mix_voice(voice, bus, frames, 1.0, &self.spatial, listener) {
                 let voice = self.tails[slot].take().expect("хвост найден выше");
+                self.push_ended(voice.playback_id);
                 self.retire(voice);
             }
         }
         // Голоса группы Master идут прямо в сумму; шина Master обрабатывает её целиком.
-        for group in 0..GROUPS {
+        for (out, value) in stereo.iter_mut().zip(&self.bus_buffers[0][..samples]) {
+            *out += value;
+        }
+        for group in 1..GROUPS {
             let bus = &mut self.bus_buffers[group][..samples];
-            if group != 0 {
-                self.buses[group].process(bus);
+            for frame in 0..frames {
+                let gain = self.group_gains[group].next();
+                bus[frame * 2] *= gain;
+                bus[frame * 2 + 1] *= gain;
             }
+            self.buses[group].process(bus);
             for (out, value) in stereo.iter_mut().zip(bus.iter()) {
                 *out += value;
             }
         }
+        for frame in 0..frames {
+            let gain = self.group_gains[0].next();
+            stereo[frame * 2] *= gain;
+            stereo[frame * 2 + 1] *= gain;
+        }
         self.buses[0].process(stereo);
     }
 
-    fn push_ended(&mut self, id: VoiceId) {
+    fn push_ended(&mut self, id: PlaybackId) {
         if self.ended.len < ENDED_CAPACITY {
-            self.ended.items[self.ended.len] = Some(id);
+            self.ended.items[self.ended.len] = Some(PlaybackEvent::Ended(id));
             self.ended.len += 1;
+        } else {
+            #[cfg(test)]
+            {
+                self.ended_overflows += 1;
+            }
+        }
+    }
+
+    fn push_rejected(&mut self, id: PlaybackId) {
+        if self.ended.len < ENDED_CAPACITY {
+            self.ended.items[self.ended.len] = Some(PlaybackEvent::StartRejected(id));
+            self.ended.len += 1;
+        } else {
+            #[cfg(test)]
+            {
+                self.ended_overflows += 1;
+            }
         }
     }
 
     /// Передаёт завершённые голоса в `send`, пока тот возвращает `true`. Непереданные остаются в очереди.
-    pub fn drain_ended(&mut self, mut send: impl FnMut(VoiceId) -> bool) {
+    pub(crate) fn drain_ended(&mut self, mut send: impl FnMut(PlaybackEvent) -> bool) {
         let mut sent = 0;
         while sent < self.ended.len {
             let Some(id) = self.ended.items[sent] else {
@@ -649,7 +824,7 @@ impl Mixer {
     /// Текущий множитель группы для тестов и отладки.
     #[cfg(test)]
     pub(crate) fn group_gain(&self, group: AudioGroup) -> f32 {
-        self.group_gains[group_index(group)]
+        self.group_gains[group_index(group)].current
     }
 
     #[cfg(test)]
@@ -660,6 +835,16 @@ impl Mixer {
     #[cfg(test)]
     pub(crate) fn fading_tails(&self) -> usize {
         self.tails.iter().flatten().count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_overflows(&self) -> usize {
+        self.retired_overflows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ended_overflows(&self) -> usize {
+        self.ended_overflows
     }
 }
 
@@ -690,11 +875,11 @@ fn mix_voice(
 ) -> bool {
     let gains = match voice.distances {
         Some(distances) => {
-            if let Some(emitter) = spatial.emitter(voice.lane) {
-                voice.emitter = emitter;
+            if let Some(emitter) = spatial.emitter(voice.emitter_slot) {
+                voice.emitter_position = emitter;
             }
             spatial_gains(
-                voice.emitter,
+                voice.emitter_position,
                 listener,
                 distances,
                 voice.spatial_blend,
@@ -768,10 +953,10 @@ fn sample(clip: &Clip, channels: usize, position: f64, looping: bool) -> (f32, f
 
 /// Множители голоса за блок: панорама по каналам, общее затухание и коэффициент low-pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct SpatialGains {
-    left: f32,
-    right: f32,
-    attenuation: f32,
+pub(crate) struct SpatialGains {
+    pub(crate) left: f32,
+    pub(crate) right: f32,
+    pub(crate) attenuation: f32,
     /// Коэффициент one-pole фильтра; `1` — без фильтрации.
     lowpass: f32,
 }
@@ -788,7 +973,7 @@ impl SpatialGains {
 
 /// Панорама, затухание и фильтр по позиции излучателя. `blend` смешивает результат с 2D:
 /// `0` даёт [`SpatialGains::FLAT`], `1` — полностью пространственный звук.
-fn spatial_gains(
+pub(crate) fn spatial_gains(
     emitter: [f32; 3],
     listener: Listener,
     distances: Distances,
@@ -838,6 +1023,16 @@ fn spatial_gains(
         attenuation: mix(attenuated),
         lowpass: mix(lowpass),
     }
+}
+
+pub(crate) fn spatial_attenuation(
+    emitter: [f32; 3],
+    listener: Listener,
+    distances: Distances,
+    blend: f32,
+    rolloff: Rolloff,
+) -> f32 {
+    spatial_gains(emitter, listener, distances, blend, rolloff).attenuation
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -933,7 +1128,7 @@ fn sanitize(value: f32) -> f32 {
     }
 }
 
-fn group_index(group: AudioGroup) -> usize {
+pub(crate) fn group_index(group: AudioGroup) -> usize {
     match group {
         AudioGroup::Master => 0,
         AudioGroup::Music => 1,
