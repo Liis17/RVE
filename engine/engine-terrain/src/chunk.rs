@@ -355,8 +355,8 @@ fn reweighted_values(
                 .position(|palette_id| palette_id == id)
                 .ok_or(TerrainError::LayerPaletteFull)?;
             let product = remainder * u16::from(*weight);
-            let amount = product / other_total.get();
-            let residual = product % other_total.get();
+            let amount = product / other_total;
+            let residual = product % other_total;
             allocated += amount;
             allocations.push((*id, slot, amount, residual));
         }
