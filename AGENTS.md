@@ -110,6 +110,7 @@ Vault: `Obsidian/RVEVault` — актуальное описание устро�
   - engine-mcp (потребитель rve-editor): tiny_http, base64, getrandom, flume, serde_json.
   - engine-scene-render (потребители engine-runtime и rve-editor): engine-scene, engine-render.
   - engine-pak (потребители engine-resources, rve-build и утилита rvepak): engine-files.
+  - engine-terrain (потребителей пока нет): glam, zstd, serde, toml, engine-files.
   - rve-player: engine-runtime (feature `crash-dumps` включена по умолчанию).
   - rve-crash-monitor (потребители: engine-runtime как библиотека без зависимостей с именами и хранением файлов `crash-*`, rve-build как сборка бинарника): бинарник за feature `server`, зависит от minidumper, на Windows — от windows-sys, на macOS — от libc; только на Windows x86_64 и macOS.
   - rve-server: engine-runtime (headless-путь без окна и renderer; feature `crash-dumps` включена по умолчанию).

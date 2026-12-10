@@ -1,0 +1,12 @@
+[package]
+name = "engine-terrain"
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-files = { path = "../engine-files" }
+glam.workspace = true
+serde.workspace = true
+toml.workspace = true
+zstd.workspace = true
