@@ -21,7 +21,7 @@ pub struct SoundEvent {
     pub group: AudioGroup,
     pub looping: bool,
     pub spatial_blend: f32,
-    pub reverb_send: f32,
+    pub reverb_send: Option<f32>,
     pub min_distance: f32,
     pub max_distance: f32,
     pub rolloff: AudioRolloff,
@@ -38,8 +38,7 @@ impl Serialize for SoundEvent {
     where
         S: Serializer,
     {
-        let default_reverb_send = if self.spatial_blend > 0.0 { 1.0 } else { 0.0 };
-        let serialize_reverb_send = self.reverb_send != default_reverb_send;
+        let serialize_reverb_send = self.reverb_send.is_some();
         let field_count = 10
             + if serialize_reverb_send { 1 } else { 0 }
             + if self.mix.is_some() { 1 } else { 0 }
@@ -48,8 +47,8 @@ impl Serialize for SoundEvent {
         event.serialize_field("group", &self.group)?;
         event.serialize_field("looping", &self.looping)?;
         event.serialize_field("spatial_blend", &self.spatial_blend)?;
-        if serialize_reverb_send {
-            event.serialize_field("reverb_send", &self.reverb_send)?;
+        if let Some(reverb_send) = self.reverb_send {
+            event.serialize_field("reverb_send", &reverb_send)?;
         }
         event.serialize_field("min_distance", &self.min_distance)?;
         event.serialize_field("max_distance", &self.max_distance)?;
@@ -384,7 +383,7 @@ impl<'de> Visitor<'de> for EventVisitor {
             group: group.unwrap_or_default(),
             looping: looping.unwrap_or(false),
             spatial_blend,
-            reverb_send: reverb_send.unwrap_or(if spatial_blend > 0.0 { 1.0 } else { 0.0 }),
+            reverb_send,
             min_distance: min_distance.unwrap_or(1.0),
             max_distance: max_distance.unwrap_or(30.0),
             rolloff: rolloff.unwrap_or_default(),
@@ -793,7 +792,10 @@ fn validate_event(event: &SoundEvent) -> Result<(), String> {
     if !event.spatial_blend.is_finite() || !(0.0..=1.0).contains(&event.spatial_blend) {
         return Err("spatial_blend должен быть конечным и в диапазоне 0..=1".into());
     }
-    if !event.reverb_send.is_finite() || !(0.0..=1.0).contains(&event.reverb_send) {
+    if event
+        .reverb_send
+        .is_some_and(|send| !send.is_finite() || !(0.0..=1.0).contains(&send))
+    {
         return Err("reverb_send должен быть конечным и в диапазоне 0..=1".into());
     }
     if !event.min_distance.is_finite()
@@ -1006,13 +1008,38 @@ mod tests {
     fn reverb_send_defaults_by_spatial_blend_and_validates_explicit_values() {
         let two_dimensional: SoundEvent =
             toml::from_str("root = { clip = { path = \"/audio/a.wav\" } }").unwrap();
-        assert_eq!(two_dimensional.reverb_send, 0.0);
+        assert_eq!(two_dimensional.reverb_send, None);
 
         let spatial: SoundEvent =
             toml::from_str("spatial_blend = 0.5\nroot = { clip = { path = \"/audio/a.wav\" } }")
                 .unwrap();
-        assert_eq!(spatial.reverb_send, 1.0);
+        assert_eq!(spatial.reverb_send, None);
         assert!(!toml::to_string(&spatial).unwrap().contains("reverb_send"));
+
+        let explicit_default: SoundEvent = toml::from_str(
+            "spatial_blend = 0.5\nreverb_send = 1.0\nroot = { clip = { path = \"/audio/a.wav\" } }",
+        )
+        .unwrap();
+        assert_eq!(explicit_default.reverb_send, Some(1.0));
+        let saved_default = toml::to_string(&explicit_default).unwrap();
+        assert!(saved_default.contains("reverb_send = 1.0"));
+        assert_eq!(
+            toml::from_str::<SoundEvent>(&saved_default).unwrap(),
+            explicit_default
+        );
+
+        let two_dimensional_zero: SoundEvent =
+            toml::from_str("reverb_send = 0.0\nroot = { clip = { path = \"/audio/a.wav\" } }")
+                .unwrap();
+        let saved_zero_2d = toml::to_string(&two_dimensional_zero).unwrap();
+        assert!(saved_zero_2d.contains("reverb_send = 0.0"));
+        assert_eq!(
+            toml::from_str::<SoundEvent>(&saved_zero_2d)
+                .unwrap()
+                .reverb_send,
+            Some(0.0),
+            "explicit 0 on a 2D event survives a save/load round trip"
+        );
 
         let spatial_zero: SoundEvent = toml::from_str(
             "spatial_blend = 1.0\nreverb_send = 0.0\nroot = { clip = { path = \"/audio/a.wav\" } }",
@@ -1025,7 +1052,7 @@ mod tests {
         let explicit: SoundEvent =
             toml::from_str("reverb_send = 0.25\nroot = { clip = { path = \"/audio/a.wav\" } }")
                 .unwrap();
-        assert_eq!(explicit.reverb_send, 0.25);
+        assert_eq!(explicit.reverb_send, Some(0.25));
         assert_eq!(
             toml::from_str::<SoundEvent>(&toml::to_string(&explicit).unwrap()).unwrap(),
             explicit

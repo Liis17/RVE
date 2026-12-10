@@ -99,12 +99,7 @@ impl SteamApi {
     }
 
     fn load_with_expected_sha256(path: &Path, expected_sha256: &str) -> Result<Self, String> {
-        let absolute_path = std::path::absolute(path).map_err(|error| {
-            format!(
-                "failed to resolve Steam Audio library {}: {error}",
-                path.display()
-            )
-        })?;
+        let absolute_path = resolve_library_path(path)?;
         let actual_sha256 = sha256_file(&absolute_path)?;
         if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
             return Err(format!(
@@ -288,6 +283,15 @@ impl SteamApi {
     }
 }
 
+fn resolve_library_path(path: &Path) -> Result<std::path::PathBuf, String> {
+    std::path::absolute(path).map_err(|error| {
+        format!(
+            "failed to resolve Steam Audio library {}: {error}",
+            path.display()
+        )
+    })
+}
+
 fn load_symbol<T: Copy>(library: &Library, name: &str) -> Result<T, String> {
     let symbol_name = format!("{name}\0");
     // SAFETY: each requested symbol type is copied from the matching Steam Audio 4.8.1
@@ -429,6 +433,14 @@ mod tests {
     }
 
     #[test]
+    fn relative_library_path_is_resolved_from_the_current_directory() {
+        let relative = Path::new("Engine/phonon.dll");
+        let expected = std::env::current_dir().unwrap().join(relative);
+
+        assert_eq!(resolve_library_path(relative).unwrap(), expected);
+    }
+
+    #[test]
     #[cfg(target_os = "windows")]
     fn copied_system_library_is_hashed_and_loaded_from_the_same_absolute_file() {
         let (_directory, path) = copied_system_library("absolute");
@@ -439,20 +451,6 @@ mod tests {
         let error = result
             .err()
             .expect("system library must load before its missing Steam Audio symbol is reported");
-        assert!(error.contains("Steam Audio symbol iplContextCreate is unavailable"));
-    }
-
-    #[test]
-    #[cfg(target_os = "windows")]
-    fn missing_symbol_in_a_real_library_returns_an_error_without_panicking() {
-        let (_directory, path) = copied_system_library("missing-symbol");
-        let expected_sha256 = sha256_file(&path).expect("system library can be hashed");
-
-        let result = SteamApi::load_with_expected_sha256(&path, &expected_sha256);
-
-        let error = result
-            .err()
-            .expect("system library must be rejected when a Steam Audio symbol is missing");
         assert!(error.contains("Steam Audio symbol iplContextCreate is unavailable"));
     }
 

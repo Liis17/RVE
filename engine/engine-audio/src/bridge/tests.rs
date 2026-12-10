@@ -942,7 +942,7 @@ fn zone_loop_forces_a_catalog_event_to_loop_and_spatialize() {
     catalog
         .parse_and_insert(
             "audio/birds.rvesound",
-            "group = \"effects\"\nlooping = false\nspatial_blend = 0.0\nroot = { clip = { path = \"/audio/wind.wav\" } }",
+            "group = \"effects\"\nlooping = false\nspatial_blend = 0.0\nreverb_send = 0.0\nroot = { clip = { path = \"/audio/wind.wav\" } }",
         )
         .unwrap();
     let mut rig = Rig::new();
@@ -969,10 +969,42 @@ fn zone_loop_forces_a_catalog_event_to_loop_and_spatialize() {
         "zone loop overrides the event's looping flag"
     );
     assert_eq!(event.spatial_blend, 1.0);
+    assert_eq!(event.reverb_send, Some(0.0));
     assert_eq!(
         rig.handle.spatial().emitter(*emitter),
         Some([1.0, 0.0, 0.0])
     );
+}
+
+#[test]
+fn zone_loop_defaults_an_unset_reverb_send_after_forcing_spatial_blend() {
+    let scene = world(&ZONE_SCENE.replace(
+        "loop = \"/audio/wind.wav\"",
+        "loop = \"/audio/birds.rvesound\"",
+    ));
+    let mut catalog = SoundEventCatalog::default();
+    catalog
+        .parse_and_insert(
+            "audio/birds.rvesound",
+            "group = \"effects\"\nlooping = false\nspatial_blend = 0.0\nroot = { clip = { path = \"/audio/wind.wav\" } }",
+        )
+        .unwrap();
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &catalog);
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+
+    let commands = rig.take();
+    let [
+        Command::PlayEvent {
+            event: Some(event), ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected one spatial zone event");
+    };
+    assert_eq!(event.spatial_blend, 1.0);
+    assert_eq!(event.reverb_send, Some(1.0));
 }
 
 #[test]

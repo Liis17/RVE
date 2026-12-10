@@ -306,11 +306,15 @@ struct Voice {
     dsp_slot: usize,
     /// Whether this voice used the acoustic route in the previous rendered block.
     acoustic_selected: bool,
+    /// Whether the voice has produced any output, so its first acoustic block has no route fade.
+    has_rendered: bool,
     emitter_slot: usize,
     /// Текущий (сглаженный) множитель громкости; меняется линейно внутри блока.
     gain: f32,
     /// Состояние one-pole low-pass по левому и правому каналу за спиной слушателя.
     lowpass: [f32; 2],
+    /// Состояние low-pass для dry-доли стерео-источника в панорамном акустическом пути.
+    dry_lowpass: [f32; 2],
     /// Fade-in при запуске и fade-out при остановке.
     envelope: Envelope,
     /// Последняя прочитанная позиция излучателя: используется, пока писатель её меняет.
@@ -685,9 +689,14 @@ impl Mixer {
             MixerCommand::SetMonoOutput(mono) => self.mono_output = mono,
             MixerCommand::SetSpatializer(spatializer) => {
                 if self.spatializer != spatializer {
-                    self.previous_spatializer = self.spatializer;
-                    self.spatializer = spatializer;
-                    self.spatializer_crossfade = ACOUSTIC_BLOCK_FRAMES;
+                    if self.spatializer_crossfade > 0 && spatializer == self.previous_spatializer {
+                        self.spatializer = spatializer;
+                        self.spatializer_crossfade = 0;
+                    } else {
+                        self.previous_spatializer = self.spatializer;
+                        self.spatializer = spatializer;
+                        self.spatializer_crossfade = ACOUSTIC_BLOCK_FRAMES;
+                    }
                 }
             }
             MixerCommand::SetGroupEffects { group, effects } => {
@@ -745,9 +754,11 @@ impl Mixer {
             force_mono: request.force_mono,
             dsp_slot,
             acoustic_selected: false,
+            has_rendered: false,
             emitter_slot: emitter,
             gain: 0.0,
             lowpass: [0.0; 2],
+            dry_lowpass: [0.0; 2],
             envelope: Envelope::start(fade_in),
             emitter_position: [0.0; 3],
         });
@@ -872,7 +883,25 @@ impl Mixer {
                     voice.spatial_blend,
                     voice.rolloff,
                 );
-                let score = (voice.volume * voice.envelope.level * gains.attenuation).max(0.0)
+                let offset = [
+                    voice.emitter_position[0] - listener.0[0],
+                    voice.emitter_position[1] - listener.0[1],
+                    voice.emitter_position[2] - listener.0[2],
+                ];
+                let distance =
+                    (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
+                let hrtf_attenuation = 1.0
+                    + (distance_curve(
+                        distance,
+                        voice.distances.expect("spatial voice checked above"),
+                        voice.rolloff,
+                    ) - 1.0)
+                        * voice.spatial_blend;
+                let attenuation = match self.spatializer {
+                    Spatializer::Hrtf => hrtf_attenuation,
+                    Spatializer::Panning => gains.attenuation,
+                };
+                let score = (voice.volume * voice.envelope.level * attenuation).max(0.0)
                     * if voice.acoustic_selected {
                         1.0 + ACOUSTIC_SELECTION_HYSTERESIS
                     } else {
@@ -935,7 +964,8 @@ impl Mixer {
                 })
             } else {
                 None
-            };
+            }
+            .filter(|_| voice.has_rendered);
             let ended_at = if selected || route_transition.is_some() {
                 mix_voice_acoustic(
                     voice,
@@ -954,6 +984,7 @@ impl Mixer {
             } else {
                 mix_voice(voice, bus, frames, 1.0, &self.spatial, listener)
             };
+            voice.has_rendered = true;
             if let Some(ended_at) = ended_at {
                 let voice = self.voices[slot].take().expect("голос найден выше");
                 if acoustic_active {
@@ -977,7 +1008,8 @@ impl Mixer {
                 })
             } else {
                 None
-            };
+            }
+            .filter(|_| voice.has_rendered);
             let ended_at = if selected || route_transition.is_some() {
                 mix_voice_acoustic(
                     voice,
@@ -996,6 +1028,7 @@ impl Mixer {
             } else {
                 mix_voice(voice, bus, frames, 1.0, &self.spatial, listener)
             };
+            voice.has_rendered = true;
             if let Some(ended_at) = ended_at {
                 let voice = self.tails[slot].take().expect("хвост найден выше");
                 if acoustic_active {
@@ -1297,8 +1330,10 @@ fn mix_voice_acoustic(
     }
 
     let frames = stereo.len() / 2;
-    let mut input = [0.0; ACOUSTIC_BLOCK_FRAMES];
-    let mut dry = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    let mut hrtf_input = [0.0; ACOUSTIC_BLOCK_FRAMES];
+    let mut panning_input = [0.0; ACOUSTIC_BLOCK_FRAMES];
+    let mut hrtf_dry = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    let mut panning_dry = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
     let mut panning = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
     let mut finished_at = None;
     for index in 0..frames {
@@ -1311,25 +1346,21 @@ fn mix_voice_acoustic(
         let dry_left = if voice.force_mono { mono } else { source_left };
         let dry_right = if voice.force_mono { mono } else { source_right };
         let mono_mix = if voice.force_mono { 1.0 } else { blend };
-        let pan_left = source_left + (mono - source_left) * mono_mix;
-        let pan_right = source_right + (mono - source_right) * mono_mix;
-        let pan_left = voice.lowpass_step(0, pan_left, gains.lowpass);
-        let pan_right = voice.lowpass_step(1, pan_right, gains.lowpass);
+        let pan_source_left = source_left + (mono - source_left) * mono_mix;
+        let pan_source_right = source_right + (mono - source_right) * mono_mix;
+        let (dry_pan_left, pan_left) =
+            voice.lowpass_step_pair(0, dry_left, pan_source_left, gains.lowpass);
+        let (dry_pan_right, pan_right) =
+            voice.lowpass_step_pair(1, dry_right, pan_source_right, gains.lowpass);
         panning[index * 2] = pan_left * panning_gain * gains.left;
         panning[index * 2 + 1] = pan_right * panning_gain * gains.right;
-        match config.spatializer {
-            Spatializer::Hrtf => {
-                input[index] = mono * blend * hrtf_gain;
-                dry[index * 2] = dry_left * (1.0 - blend) * hrtf_gain;
-                dry[index * 2 + 1] = dry_right * (1.0 - blend) * hrtf_gain;
-            }
-            Spatializer::Panning => {
-                let pan_mono = (pan_left + pan_right) * 0.5;
-                input[index] = pan_mono * blend * panning_gain;
-                dry[index * 2] = pan_left * (1.0 - blend) * panning_gain;
-                dry[index * 2 + 1] = pan_right * (1.0 - blend) * panning_gain;
-            }
-        }
+        let pan_mono = (pan_left + pan_right) * 0.5;
+        hrtf_input[index] = mono * blend * hrtf_gain;
+        hrtf_dry[index * 2] = dry_left * (1.0 - blend) * hrtf_gain;
+        hrtf_dry[index * 2 + 1] = dry_right * (1.0 - blend) * hrtf_gain;
+        panning_input[index] = pan_mono * blend * panning_gain;
+        panning_dry[index * 2] = dry_pan_left * (1.0 - blend) * panning_gain;
+        panning_dry[index * 2 + 1] = dry_pan_right * (1.0 - blend) * panning_gain;
         if ended || voice.envelope.advance() {
             finished_at = Some(index);
             break;
@@ -1348,13 +1379,21 @@ fn mix_voice_acoustic(
     }
     let mut processed = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
     let mut previous = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    let (previous_input, previous_dry) = match config.previous_spatializer {
+        Spatializer::Hrtf => (&hrtf_input, &hrtf_dry),
+        Spatializer::Panning => (&panning_input, &panning_dry),
+    };
+    let (current_input, current_dry) = match config.spatializer {
+        Spatializer::Hrtf => (&hrtf_input, &hrtf_dry),
+        Spatializer::Panning => (&panning_input, &panning_dry),
+    };
     if spatializer_transition {
         backend.process_voice_pair(
             config.slot,
             config.previous_spatializer,
             config.spatializer,
             direction,
-            &input,
+            (previous_input, current_input),
             (&mut previous, &mut processed),
         );
     } else {
@@ -1362,7 +1401,7 @@ fn mix_voice_acoustic(
             config.slot,
             config.spatializer,
             direction,
-            &input,
+            current_input,
             &mut processed,
         );
     }
@@ -1374,12 +1413,24 @@ fn mix_voice_acoustic(
         } else {
             1.0
         };
+        let dry_left = if spatializer_transition {
+            previous_dry[index * 2]
+                + (current_dry[index * 2] - previous_dry[index * 2]) * spatializer_amount
+        } else {
+            current_dry[index * 2]
+        };
+        let dry_right = if spatializer_transition {
+            previous_dry[index * 2 + 1]
+                + (current_dry[index * 2 + 1] - previous_dry[index * 2 + 1]) * spatializer_amount
+        } else {
+            current_dry[index * 2 + 1]
+        };
         let acoustic_left = previous[index * 2]
             + (processed[index * 2] - previous[index * 2]) * spatializer_amount
-            + dry[index * 2];
+            + dry_left;
         let acoustic_right = previous[index * 2 + 1]
             + (processed[index * 2 + 1] - previous[index * 2 + 1]) * spatializer_amount
-            + dry[index * 2 + 1];
+            + dry_right;
         let route_amount = config.route_transition.map_or(1.0, |transition| {
             let amount = (index + 1) as f32 / ACOUSTIC_BLOCK_FRAMES as f32;
             match (transition.from, transition.to) {
@@ -1581,6 +1632,28 @@ impl Voice {
             *state += alpha * (input - *state);
         }
         *state
+    }
+
+    /// Фильтрует dry-долю собственным состоянием `dry_lowpass`, панорамную — состоянием `lowpass`.
+    /// Так установившийся dry не сходится к уровню панорамы с моно-смесью.
+    fn lowpass_step_pair(
+        &mut self,
+        channel: usize,
+        dry_input: f32,
+        panning_input: f32,
+        alpha: f32,
+    ) -> (f32, f32) {
+        let dry_state = &mut self.dry_lowpass[channel];
+        if !dry_state.is_finite() {
+            *dry_state = dry_input;
+        }
+        if alpha >= 1.0 {
+            *dry_state = dry_input;
+        } else {
+            *dry_state += alpha * (dry_input - *dry_state);
+        }
+        let dry = *dry_state;
+        (dry, self.lowpass_step(channel, panning_input, alpha))
     }
 }
 

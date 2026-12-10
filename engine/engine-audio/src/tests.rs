@@ -3166,6 +3166,8 @@ impl AcousticBackend for ReopenBackend {
 
     fn reset_slot(&mut self, _slot: usize) {}
 
+    fn reset_effect(&mut self, _slot: usize, _spatializer: Spatializer) {}
+
     fn process_voice(
         &mut self,
         _slot: usize,
@@ -3175,6 +3177,27 @@ impl AcousticBackend for ReopenBackend {
         output: &mut [f32; crate::acoustic::ACOUSTIC_BLOCK_FRAMES * 2],
     ) {
         output.fill(0.0);
+    }
+
+    fn process_voice_pair(
+        &mut self,
+        slot: usize,
+        previous: Spatializer,
+        current: Spatializer,
+        direction: [f32; 3],
+        inputs: (
+            &[f32; crate::acoustic::ACOUSTIC_BLOCK_FRAMES],
+            &[f32; crate::acoustic::ACOUSTIC_BLOCK_FRAMES],
+        ),
+        outputs: (
+            &mut [f32; crate::acoustic::ACOUSTIC_BLOCK_FRAMES * 2],
+            &mut [f32; crate::acoustic::ACOUSTIC_BLOCK_FRAMES * 2],
+        ),
+    ) {
+        let (previous_input, current_input) = inputs;
+        let (previous_output, current_output) = outputs;
+        self.process_voice(slot, previous, direction, previous_input, previous_output);
+        self.process_voice(slot, current, direction, current_input, current_output);
     }
 }
 
@@ -3302,9 +3325,11 @@ fn device_reopen_recreates_backend_and_drops_the_previous_generation_on_core_thr
     let open_signals = Rc::new(RefCell::new(Vec::new()));
     let (opened_by, opened_records) = (Rc::clone(&opened), Rc::clone(&open_signals));
     let (drop_tx, drop_rx) = std::sync::mpsc::channel();
-    let mut configurations = VecDeque::from([(48_000, 1), (44_100, 2)]);
+    let mut sample_rates = VecDeque::from([48_000, 44_100]);
+    let mut generation = 0u64;
     let open: OpenOutput<ReopenOutput> = Box::new(move |channels, signals| {
-        let (sample_rate, generation) = configurations
+        generation = generation.wrapping_add(1);
+        let sample_rate = sample_rates
             .pop_front()
             .expect("test provides one config for each reopen");
         opened_by.borrow_mut().push((sample_rate, generation));

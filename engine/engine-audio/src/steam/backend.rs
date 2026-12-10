@@ -156,6 +156,16 @@ impl SteamBackend {
         }
     }
 
+    fn set_direct_output(&mut self, input: &[f32; ACOUSTIC_BLOCK_FRAMES]) {
+        unsafe {
+            ptr::copy_nonoverlapping(
+                input.as_ptr(),
+                *self.direct_output.data,
+                ACOUSTIC_BLOCK_FRAMES,
+            );
+        }
+    }
+
     fn apply_spatializer(
         &mut self,
         slot: usize,
@@ -274,25 +284,27 @@ impl AcousticBackend for SteamBackend {
         previous: Spatializer,
         current: Spatializer,
         direction: [f32; 3],
-        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        inputs: (&[f32; ACOUSTIC_BLOCK_FRAMES], &[f32; ACOUSTIC_BLOCK_FRAMES]),
         outputs: (
             &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
             &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
         ),
     ) {
+        let (previous_input, current_input) = inputs;
         let (previous_output, current_output) = outputs;
         if slot >= ACOUSTIC_DSP_SLOTS {
             previous_output.fill(0.0);
             current_output.fill(0.0);
             return;
         }
-        self.apply_direct(slot, input);
+        self.apply_direct(slot, previous_input);
         let direction = IPLVector3 {
             x: direction[0],
             y: direction[1],
             z: direction[2],
         };
         self.apply_spatializer(slot, previous, direction, previous_output);
+        self.set_direct_output(current_input);
         self.apply_spatializer(slot, current, direction, current_output);
     }
 }

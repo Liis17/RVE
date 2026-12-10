@@ -34,10 +34,7 @@ pub trait AcousticBackend: Send {
     fn reset_slot(&mut self, slot: usize);
 
     /// Clears one spatializer's state before switching a live slot to it.
-    fn reset_effect(&mut self, slot: usize, spatializer: Spatializer) {
-        let _ = spatializer;
-        self.reset_slot(slot);
-    }
+    fn reset_effect(&mut self, slot: usize, spatializer: Spatializer);
 
     /// Processes one mono spatial share into interleaved stereo samples.
     fn process_voice(
@@ -49,23 +46,19 @@ pub trait AcousticBackend: Send {
         output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
     );
 
-    /// Processes both sides of a one-block spatializer transition.
+    /// Processes both mode-specific inputs during a one-block spatializer transition.
     fn process_voice_pair(
         &mut self,
         slot: usize,
         previous: Spatializer,
         current: Spatializer,
         direction: [f32; 3],
-        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        inputs: (&[f32; ACOUSTIC_BLOCK_FRAMES], &[f32; ACOUSTIC_BLOCK_FRAMES]),
         outputs: (
             &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
             &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
         ),
-    ) {
-        let (previous_output, current_output) = outputs;
-        self.process_voice(slot, previous, direction, input, previous_output);
-        self.process_voice(slot, current, direction, input, current_output);
-    }
+    );
 }
 
 #[cfg(test)]
@@ -82,10 +75,19 @@ pub(crate) enum StatefulAcousticEvent {
 pub(crate) struct StatefulAcousticProbe {
     events: std::sync::Arc<std::sync::Mutex<Vec<StatefulAcousticEvent>>>,
     direct_applications: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Последний сэмпл входа, который получил direct-этап (f32 в битах).
+    last_direct_input: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 #[cfg(test)]
 impl StatefulAcousticProbe {
+    pub(crate) fn last_direct_input(&self) -> f32 {
+        f32::from_bits(
+            self.last_direct_input
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     pub(crate) fn events(&self) -> Vec<StatefulAcousticEvent> {
         self.events.lock().unwrap().clone()
     }
@@ -141,6 +143,10 @@ impl StatefulAcousticBackend {
         self.probe
             .direct_applications
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.probe.last_direct_input.store(
+            input[ACOUSTIC_BLOCK_FRAMES - 1].to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let history = &mut self.direct_history[slot];
         for (source, output) in input.iter().copied().zip(direct.iter_mut()) {
             *output = (source + *history) * 0.5;
@@ -230,12 +236,13 @@ impl AcousticBackend for StatefulAcousticBackend {
         previous: Spatializer,
         current: Spatializer,
         direction: [f32; 3],
-        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        inputs: (&[f32; ACOUSTIC_BLOCK_FRAMES], &[f32; ACOUSTIC_BLOCK_FRAMES]),
         outputs: (
             &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
             &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
         ),
     ) {
+        let (previous_input, current_input) = inputs;
         let (previous_output, current_output) = outputs;
         if slot >= ACOUSTIC_DSP_SLOTS {
             previous_output.fill(0.0);
@@ -243,9 +250,9 @@ impl AcousticBackend for StatefulAcousticBackend {
             return;
         }
         let mut direct = [0.0; ACOUSTIC_BLOCK_FRAMES];
-        self.apply_direct(slot, input, &mut direct);
+        self.apply_direct(slot, previous_input, &mut direct);
         self.apply_spatializer(slot, previous, direction, &direct, previous_output);
-        self.apply_spatializer(slot, current, direction, &direct, current_output);
+        self.apply_spatializer(slot, current, direction, current_input, current_output);
         self.record(StatefulAcousticEvent::ProcessPair(
             slot, previous, current, direction,
         ));
@@ -305,6 +312,11 @@ impl AcousticBackend for TestAcousticBackend {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn reset_effect(&mut self, _slot: usize, _spatializer: Spatializer) {
+        self.resets
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn process_voice(
         &mut self,
         _slot: usize,
@@ -330,5 +342,23 @@ impl AcousticBackend for TestAcousticBackend {
             output[frame * 2] = sample * left * mode_gain;
             output[frame * 2 + 1] = sample * right * mode_gain;
         }
+    }
+
+    fn process_voice_pair(
+        &mut self,
+        slot: usize,
+        previous: Spatializer,
+        current: Spatializer,
+        direction: [f32; 3],
+        inputs: (&[f32; ACOUSTIC_BLOCK_FRAMES], &[f32; ACOUSTIC_BLOCK_FRAMES]),
+        outputs: (
+            &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+            &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+        ),
+    ) {
+        let (previous_input, current_input) = inputs;
+        let (previous_output, current_output) = outputs;
+        self.process_voice(slot, previous, direction, previous_input, previous_output);
+        self.process_voice(slot, current, direction, current_input, current_output);
     }
 }

@@ -785,6 +785,9 @@ impl AudioBridge {
                 let mut event = (*event).clone();
                 event.looping = looping;
                 event.spatial_blend = 1.0;
+                if event.reverb_send.is_none() {
+                    event.reverb_send = Some(1.0);
+                }
                 Arc::new(event)
             });
             let (mix_snapshot, mix_error) = self.resolved_mix(event.as_deref());

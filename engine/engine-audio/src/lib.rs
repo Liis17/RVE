@@ -1584,7 +1584,11 @@ impl Core {
                 max: event.max_distance,
             }),
             spatial_blend: event.spatial_blend,
-            reverb_send: event.reverb_send,
+            reverb_send: event.reverb_send.unwrap_or(if event.spatial_blend > 0.0 {
+                1.0
+            } else {
+                0.0
+            }),
             rolloff: match event.rolloff {
                 AudioRolloff::Inverse => Rolloff::Inverse,
                 AudioRolloff::Linear => Rolloff::Linear,
