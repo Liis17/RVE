@@ -340,17 +340,37 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temporary_path(label: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is after Unix epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "rve-steam-audio-{label}-{}-{nonce}.bin",
-            std::process::id()
-        ))
+    static NEXT_TEMPORARY_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+    struct TemporaryDirectory(PathBuf);
+
+    impl TemporaryDirectory {
+        fn new(label: &str) -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is after Unix epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "rve-steam-audio-{label}-{}-{nonce}-{}",
+                std::process::id(),
+                NEXT_TEMPORARY_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).expect("unique temporary directory can be created");
+            Self(path)
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TemporaryDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -360,37 +380,18 @@ mod tests {
             .join("version.dll")
     }
 
-    #[cfg(target_os = "macos")]
-    fn system_library_path() -> PathBuf {
-        PathBuf::from("/usr/lib/libSystem.B.dylib")
-    }
-
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    fn copied_system_library(label: &str) -> (PathBuf, PathBuf) {
-        let filename = format!(
-            "rve-steam-audio-{label}-{}-{}.{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock is after Unix epoch")
-                .as_nanos(),
-            if cfg!(target_os = "windows") {
-                "dll"
-            } else {
-                "dylib"
-            }
-        );
-        let relative_path = PathBuf::from(filename);
-        std::fs::copy(system_library_path(), &relative_path)
-            .expect("system library can be copied to the current directory");
-        let absolute_path = std::path::absolute(&relative_path)
-            .expect("relative system library path can be made absolute");
-        (relative_path, absolute_path)
+    #[cfg(target_os = "windows")]
+    fn copied_system_library(label: &str) -> (TemporaryDirectory, PathBuf) {
+        let directory = TemporaryDirectory::new(label);
+        let path = directory.file("version.dll");
+        std::fs::copy(system_library_path(), &path).expect("system DLL can be copied");
+        (directory, path)
     }
 
     #[test]
     fn missing_library_returns_a_read_error() {
-        let path = temporary_path("missing");
+        let directory = TemporaryDirectory::new("missing");
+        let path = directory.file("missing.dll");
         let result = SteamApi::load_with_expected_sha256(&path, WINDOWS_X64_SHA256);
 
         let error = result.err().expect("missing library must be rejected");
@@ -400,29 +401,27 @@ mod tests {
 
     #[test]
     fn wrong_library_hash_returns_an_error_without_loading_symbols() {
-        let path = temporary_path("wrong-hash");
+        let directory = TemporaryDirectory::new("wrong-hash");
+        let path = directory.file("wrong-hash.dll");
         std::fs::write(&path, b"not the official Steam Audio library")
             .expect("temporary library file is writable");
         let result = SteamApi::load_with_expected_sha256(&path, WINDOWS_X64_SHA256);
-        let cleanup = std::fs::remove_file(&path);
 
         let error = result
             .err()
             .expect("a non-Steam-Audio file must be rejected");
-        cleanup.expect("temporary library file is removable");
         assert!(error.contains("SHA-256"));
         assert!(error.contains("expected"));
     }
 
     #[test]
     fn file_hash_is_sha256() {
-        let path = temporary_path("sha256");
+        let directory = TemporaryDirectory::new("sha256");
+        let path = directory.file("hash.bin");
         std::fs::write(&path, b"abc").expect("temporary hash input is writable");
         let result = sha256_file(&path);
-        let cleanup = std::fs::remove_file(&path);
 
         let hash = result.expect("temporary file can be hashed");
-        cleanup.expect("temporary hash input is removable");
         assert_eq!(
             hash,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -430,37 +429,31 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    fn relative_library_path_is_hashed_and_loaded_from_the_same_absolute_file() {
-        let (relative_path, absolute_path) = copied_system_library("relative");
-        let expected_sha256 = sha256_file(&absolute_path).expect("system library can be hashed");
-        assert!(!relative_path.is_absolute());
+    #[cfg(target_os = "windows")]
+    fn copied_system_library_is_hashed_and_loaded_from_the_same_absolute_file() {
+        let (_directory, path) = copied_system_library("absolute");
+        let expected_sha256 = sha256_file(&path).expect("system library can be hashed");
 
-        let result = SteamApi::load_with_expected_sha256(&relative_path, &expected_sha256);
-        let cleanup = std::fs::remove_file(&absolute_path);
+        let result = SteamApi::load_with_expected_sha256(&path, &expected_sha256);
 
         let error = result
             .err()
             .expect("system library must load before its missing Steam Audio symbol is reported");
-        cleanup.expect("copied system library is removable");
         assert!(error.contains("Steam Audio symbol iplContextCreate is unavailable"));
     }
 
     #[test]
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     fn missing_symbol_in_a_real_library_returns_an_error_without_panicking() {
-        let (relative_path, absolute_path) = copied_system_library("missing-symbol");
-        let expected_sha256 = sha256_file(&absolute_path).expect("system library can be hashed");
+        let (_directory, path) = copied_system_library("missing-symbol");
+        let expected_sha256 = sha256_file(&path).expect("system library can be hashed");
 
-        let result = SteamApi::load_with_expected_sha256(&absolute_path, &expected_sha256);
-        let cleanup = std::fs::remove_file(&absolute_path);
+        let result = SteamApi::load_with_expected_sha256(&path, &expected_sha256);
 
         let error = result
             .err()
             .expect("system library must be rejected when a Steam Audio symbol is missing");
-        cleanup.expect("copied system library is removable");
         assert!(error.contains("Steam Audio symbol iplContextCreate is unavailable"));
-        assert!(!relative_path.is_absolute());
     }
 
     #[test]

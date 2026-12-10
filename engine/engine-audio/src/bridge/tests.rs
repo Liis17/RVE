@@ -134,6 +134,7 @@ fn start_preloads_clips_and_plays_on_start_sources() {
             assert_eq!(path, "audio/hum.wav");
             assert_eq!(request.group, AudioGroup::Ambient);
             assert!(request.looping);
+            assert_eq!(request.reverb_send, 1.0);
             assert_eq!(
                 request.spatial,
                 Some(Distances {
@@ -239,7 +240,11 @@ fn one_shot_source_replays_after_its_voice_ends_and_restarts_while_playing() {
     let shot = world.handle("shot").unwrap();
 
     rig.bridge.apply([play_source(shot, voice(1))], &world);
-    assert!(matches!(rig.take().as_slice(), [Command::Play { voice: v, .. }] if *v == voice(1)));
+    let first = rig.take();
+    assert!(
+        matches!(first.as_slice(), [Command::Play { voice: v, request, .. }]
+        if *v == voice(1) && request.spatial.is_none() && request.reverb_send == 0.0)
+    );
 
     // Повторный запуск во время игры перезапускает голос.
     rig.bridge.apply([play_source(shot, voice(2))], &world);
@@ -560,6 +565,7 @@ fn clip_without_position_or_follow_is_two_dimensional() {
         request.spatial, None,
         "без позиции клип не пространственный"
     );
+    assert_eq!(request.reverb_send, 0.0);
 }
 
 #[test]
@@ -587,6 +593,7 @@ fn follow_moves_the_emitter_and_stops_when_the_object_is_deactivated() {
         panic!("ожидался Play: {sent:?}");
     };
     assert_eq!(request.spatial, Some(SCRIPT_DISTANCES));
+    assert_eq!(request.reverb_send, 1.0);
     assert_eq!(rig.handle.spatial().emitter(*lane), Some([3.0, 0.0, 0.0]));
 
     let moved = world(&SCENE.replace("position = [3.0, 0.0, 0.0]", "position = [5.0, 0.0, 0.0]"));

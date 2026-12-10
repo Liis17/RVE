@@ -357,7 +357,7 @@ fn run_from_args(
         Ok(project) => project,
         Err(error) => return fail(2, format!("ошибка проекта: {error}")),
     };
-    let steam_audio_library = match layout.steam_audio_library_path(&project.audio) {
+    let steam_audio_library = match resolve_steam_audio_library(&layout, &project.audio, headless) {
         Ok(path) => path,
         Err(error) => return fail(2, format!("ошибка пути Steam Audio: {error}")),
     };
@@ -1136,28 +1136,67 @@ fn fail(code: u8, message: impl AsRef<str>) -> u8 {
     code
 }
 
+fn resolve_steam_audio_library(
+    layout: &Layout,
+    settings: &engine_project::AudioSettings,
+    headless: bool,
+) -> Result<Option<PathBuf>, String> {
+    if headless {
+        Ok(None)
+    } else {
+        layout.steam_audio_library_path(settings)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         add_heavy_prefabs, load_prefab_catalog, load_project_settings, override_paths,
-        scripts_ready_result, wait_scripts_ready, wait_scripts_ready_after_timeout,
-        wait_scripts_ready_with_editor,
+        resolve_steam_audio_library, scripts_ready_result, wait_scripts_ready,
+        wait_scripts_ready_after_timeout, wait_scripts_ready_with_editor,
     };
     use crate::layout::{PrefabCatalogLocation, ProjectSettingsLocation, normalize_scripts_path};
     use crate::module_host::ModuleHost;
     use crate::pipeline::{RuntimeStatus, ScriptStartupError};
     use engine_physics::PhysicsSceneDesc;
+    use engine_project::AudioSettings;
     use engine_project::PrefabCatalogFile;
     use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
     use engine_scene::{SceneDocument, World};
     use engine_script::{PrefabCatalog, PrefabKind, PrefabSpec};
     use glam::Vec3;
     use std::fs;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn headless_server_ignores_an_invalid_steam_audio_path() {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return;
+        }
+        let layout = crate::layout::Layout::dev(Path::new("project"));
+        let settings = if cfg!(windows) {
+            AudioSettings {
+                steam_audio_windows: Some("../phonon.dll".to_owned()),
+                ..AudioSettings::default()
+            }
+        } else {
+            AudioSettings {
+                steam_audio_macos: Some("../libphonon.dylib".to_owned()),
+                ..AudioSettings::default()
+            }
+        };
+
+        assert_eq!(
+            resolve_steam_audio_library(&layout, &settings, true),
+            Ok(None)
+        );
+        assert!(resolve_steam_audio_library(&layout, &settings, false).is_err());
+    }
 
     #[test]
     fn local_modules_start_without_neural_thread() {

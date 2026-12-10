@@ -4,7 +4,8 @@ use crate::audio::{AudioGroup, AudioRolloff, MAX_AUDIO_PITCH, MAX_AUDIO_VOLUME};
 use crate::mix_asset::{MIX_SNAPSHOT_EXTENSION, MixSnapshot};
 use engine_files::VirtualPath;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
@@ -15,16 +16,11 @@ pub const MAX_SOUND_EVENT_NODES: usize = 256;
 pub const MAX_SOUND_EVENT_PARAMETERS: usize = 64;
 pub const MAX_SOUND_CURVE_POINTS: usize = 32;
 
-fn is_zero(value: &f32) -> bool {
-    *value == 0.0
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SoundEvent {
     pub group: AudioGroup,
     pub looping: bool,
     pub spatial_blend: f32,
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub reverb_send: f32,
     pub min_distance: f32,
     pub max_distance: f32,
@@ -32,15 +28,44 @@ pub struct SoundEvent {
     pub pitch: f32,
     pub stream: bool,
     pub force_mono: bool,
-    #[serde(
-        default,
-        serialize_with = "optional_virtual_path_serde::serialize",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub mix: Option<VirtualPath>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, SoundParameter>,
     pub root: SoundNode,
+}
+
+impl Serialize for SoundEvent {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let default_reverb_send = if self.spatial_blend > 0.0 { 1.0 } else { 0.0 };
+        let serialize_reverb_send = self.reverb_send != default_reverb_send;
+        let field_count = 10
+            + if serialize_reverb_send { 1 } else { 0 }
+            + if self.mix.is_some() { 1 } else { 0 }
+            + if self.parameters.is_empty() { 0 } else { 1 };
+        let mut event = serializer.serialize_struct("SoundEvent", field_count)?;
+        event.serialize_field("group", &self.group)?;
+        event.serialize_field("looping", &self.looping)?;
+        event.serialize_field("spatial_blend", &self.spatial_blend)?;
+        if serialize_reverb_send {
+            event.serialize_field("reverb_send", &self.reverb_send)?;
+        }
+        event.serialize_field("min_distance", &self.min_distance)?;
+        event.serialize_field("max_distance", &self.max_distance)?;
+        event.serialize_field("rolloff", &self.rolloff)?;
+        event.serialize_field("pitch", &self.pitch)?;
+        event.serialize_field("stream", &self.stream)?;
+        event.serialize_field("force_mono", &self.force_mono)?;
+        if let Some(mix) = &self.mix {
+            event.serialize_field("mix", mix.as_str())?;
+        }
+        if !self.parameters.is_empty() {
+            event.serialize_field("parameters", &self.parameters)?;
+        }
+        event.serialize_field("root", &self.root)?;
+        event.end()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -140,21 +165,6 @@ impl SoundEvent {
             .iter()
             .map(|(name, parameter)| (name.clone(), parameter.default))
             .collect()
-    }
-}
-
-mod optional_virtual_path_serde {
-    use engine_files::VirtualPath;
-    use serde::{Serialize, Serializer};
-
-    pub fn serialize<S>(value: &Option<VirtualPath>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        value
-            .as_ref()
-            .map(VirtualPath::as_str)
-            .serialize(serializer)
     }
 }
 
@@ -1002,6 +1012,15 @@ mod tests {
             toml::from_str("spatial_blend = 0.5\nroot = { clip = { path = \"/audio/a.wav\" } }")
                 .unwrap();
         assert_eq!(spatial.reverb_send, 1.0);
+        assert!(!toml::to_string(&spatial).unwrap().contains("reverb_send"));
+
+        let spatial_zero: SoundEvent = toml::from_str(
+            "spatial_blend = 1.0\nreverb_send = 0.0\nroot = { clip = { path = \"/audio/a.wav\" } }",
+        )
+        .unwrap();
+        let saved = toml::to_string(&spatial_zero).unwrap();
+        assert!(saved.contains("reverb_send = 0.0"));
+        assert_eq!(toml::from_str::<SoundEvent>(&saved).unwrap(), spatial_zero);
 
         let explicit: SoundEvent =
             toml::from_str("reverb_send = 0.25\nroot = { clip = { path = \"/audio/a.wav\" } }")

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "device")]
+use crate::mixer::Mixer;
 use crate::stream::{PlaybackId, StreamMetadata, StreamReader};
 use engine_scene::{AudioGroup, SceneDocument, SoundEventCatalog, World};
 use rtrb::RingBuffer;
@@ -3136,6 +3138,51 @@ struct FakeDevice {
     signals: Signals,
 }
 
+#[cfg(feature = "device")]
+struct ReopenBackend {
+    sample_rate: u32,
+    generation: u64,
+    dropped: std::sync::mpsc::Sender<(u32, u64, thread::ThreadId)>,
+}
+
+#[cfg(feature = "device")]
+impl Drop for ReopenBackend {
+    fn drop(&mut self) {
+        let _ = self
+            .dropped
+            .send((self.sample_rate, self.generation, thread::current().id()));
+    }
+}
+
+#[cfg(feature = "device")]
+impl AcousticBackend for ReopenBackend {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn device_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn reset_slot(&mut self, _slot: usize) {}
+
+    fn process_voice(
+        &mut self,
+        _slot: usize,
+        _spatializer: Spatializer,
+        _direction: [f32; 3],
+        _input: &[f32; crate::acoustic::ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; crate::acoustic::ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        output.fill(0.0);
+    }
+}
+
+#[cfg(feature = "device")]
+struct ReopenOutput {
+    _mixer: Mixer,
+}
+
 /// Поток `rve-audio` с подставным устройством. `script` задаёт исходы открытий по порядку;
 /// без записи в нём открытие удаётся. Время — смещения от `base`, сна нет.
 #[cfg(feature = "device")]
@@ -3244,6 +3291,61 @@ impl Rig {
             .push(crate::mixer::PlaybackEvent::Ended(playback_id))
             .expect("кольцо завершённых голосов свободно");
     }
+}
+
+#[cfg(feature = "device")]
+#[test]
+fn device_reopen_recreates_backend_and_drops_the_previous_generation_on_core_thread() {
+    let mut h = Harness::new();
+    h.core.mixer = None;
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let open_signals = Rc::new(RefCell::new(Vec::new()));
+    let (opened_by, opened_records) = (Rc::clone(&opened), Rc::clone(&open_signals));
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel();
+    let mut configurations = VecDeque::from([(48_000, 1), (44_100, 2)]);
+    let open: OpenOutput<ReopenOutput> = Box::new(move |channels, signals| {
+        let (sample_rate, generation) = configurations
+            .pop_front()
+            .expect("test provides one config for each reopen");
+        opened_by.borrow_mut().push((sample_rate, generation));
+        opened_records.borrow_mut().push(signals.clone());
+        let mixer = Mixer::with_acoustic_backend(
+            sample_rate,
+            Arc::new(Spatial::new()),
+            Spatializer::Hrtf,
+            Box::new(ReopenBackend {
+                sample_rate,
+                generation,
+                dropped: drop_tx.clone(),
+            }),
+        );
+        drop(channels);
+        Ok(ReopenOutput { _mixer: mixer })
+    });
+    let now = h.now;
+    let mut device = Device::new(Some(open), h.core.events.clone(), now);
+    device.poll(now, &mut h.core);
+    assert_eq!(opened.borrow().as_slice(), &[(48_000, 1)]);
+
+    open_signals.borrow()[0]
+        .lost
+        .store(true, AtomicOrdering::Release);
+    let lost_at = now + Duration::from_millis(1);
+    device.poll(lost_at, &mut h.core);
+    device.poll(lost_at + Duration::from_millis(250), &mut h.core);
+    assert_eq!(opened.borrow().as_slice(), &[(48_000, 1), (44_100, 2)]);
+    assert_eq!(
+        drop_rx.try_recv().unwrap(),
+        (48_000, 1, thread::current().id()),
+        "the previous DSP backend is released by the Core polling thread"
+    );
+    assert!(drop_rx.try_recv().is_err());
+
+    drop(device);
+    assert_eq!(
+        drop_rx.try_recv().unwrap(),
+        (44_100, 2, thread::current().id())
+    );
 }
 
 #[cfg(feature = "device")]

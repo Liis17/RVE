@@ -22,7 +22,7 @@ pub const MAX_STEAM_AUDIO_VOICES: usize = 32;
 pub(crate) const ACOUSTIC_DSP_SLOTS: usize = 128;
 
 /// DSP that is created and destroyed by the `rve-audio` Core thread and applied by the callback.
-/// Implementations must not allocate or lock in `process_voice` or `reset_slot`.
+/// Implementations must not allocate or lock in processing or reset methods.
 pub trait AcousticBackend: Send {
     /// Sample rate used to create this backend.
     fn sample_rate(&self) -> u32;
@@ -33,6 +33,12 @@ pub trait AcousticBackend: Send {
     /// Clears state before a mixer slot is assigned to a new voice.
     fn reset_slot(&mut self, slot: usize);
 
+    /// Clears one spatializer's state before switching a live slot to it.
+    fn reset_effect(&mut self, slot: usize, spatializer: Spatializer) {
+        let _ = spatializer;
+        self.reset_slot(slot);
+    }
+
     /// Processes one mono spatial share into interleaved stereo samples.
     fn process_voice(
         &mut self,
@@ -42,6 +48,208 @@ pub trait AcousticBackend: Send {
         input: &[f32; ACOUSTIC_BLOCK_FRAMES],
         output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
     );
+
+    /// Processes both sides of a one-block spatializer transition.
+    fn process_voice_pair(
+        &mut self,
+        slot: usize,
+        previous: Spatializer,
+        current: Spatializer,
+        direction: [f32; 3],
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        outputs: (
+            &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+            &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+        ),
+    ) {
+        let (previous_output, current_output) = outputs;
+        self.process_voice(slot, previous, direction, input, previous_output);
+        self.process_voice(slot, current, direction, input, current_output);
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StatefulAcousticEvent {
+    ResetSlot(usize),
+    ResetEffect(usize, Spatializer),
+    Process(usize, Spatializer, [f32; 3]),
+    ProcessPair(usize, Spatializer, Spatializer, [f32; 3]),
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct StatefulAcousticProbe {
+    events: std::sync::Arc<std::sync::Mutex<Vec<StatefulAcousticEvent>>>,
+    direct_applications: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl StatefulAcousticProbe {
+    pub(crate) fn events(&self) -> Vec<StatefulAcousticEvent> {
+        self.events.lock().unwrap().clone()
+    }
+
+    pub(crate) fn clear_events(&self) {
+        self.events.lock().unwrap().clear();
+    }
+
+    pub(crate) fn direct_applications(&self) -> usize {
+        self.direct_applications
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Test backend with two-tap histories in its direct and per-spatializer stages.
+#[cfg(test)]
+pub(crate) struct StatefulAcousticBackend {
+    sample_rate: u32,
+    generation: u64,
+    probe: StatefulAcousticProbe,
+    direct_history: [f32; ACOUSTIC_DSP_SLOTS],
+    hrtf_history: [f32; ACOUSTIC_DSP_SLOTS],
+    panning_history: [f32; ACOUSTIC_DSP_SLOTS],
+}
+
+#[cfg(test)]
+impl StatefulAcousticBackend {
+    pub(crate) fn new(sample_rate: u32, generation: u64) -> (Self, StatefulAcousticProbe) {
+        let probe = StatefulAcousticProbe::default();
+        (
+            Self {
+                sample_rate,
+                generation,
+                probe: probe.clone(),
+                direct_history: [0.0; ACOUSTIC_DSP_SLOTS],
+                hrtf_history: [0.0; ACOUSTIC_DSP_SLOTS],
+                panning_history: [0.0; ACOUSTIC_DSP_SLOTS],
+            },
+            probe,
+        )
+    }
+
+    fn record(&self, event: StatefulAcousticEvent) {
+        self.probe.events.lock().unwrap().push(event);
+    }
+
+    fn apply_direct(
+        &mut self,
+        slot: usize,
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        direct: &mut [f32; ACOUSTIC_BLOCK_FRAMES],
+    ) {
+        self.probe
+            .direct_applications
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let history = &mut self.direct_history[slot];
+        for (source, output) in input.iter().copied().zip(direct.iter_mut()) {
+            *output = (source + *history) * 0.5;
+            *history = source;
+        }
+    }
+
+    fn apply_spatializer(
+        &mut self,
+        slot: usize,
+        spatializer: Spatializer,
+        direction: [f32; 3],
+        direct: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        let history = match spatializer {
+            Spatializer::Hrtf => &mut self.hrtf_history[slot],
+            Spatializer::Panning => &mut self.panning_history[slot],
+        };
+        let angle = (direction[0].clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+        let (left, right) = (angle.cos(), angle.sin());
+        let mode_gain = if spatializer == Spatializer::Hrtf {
+            0.75
+        } else {
+            1.0
+        };
+        for (frame, sample) in direct.iter().copied().enumerate() {
+            let processed = (sample + *history) * 0.5 * mode_gain;
+            *history = sample;
+            output[frame * 2] = processed * left;
+            output[frame * 2 + 1] = processed * right;
+        }
+    }
+}
+
+#[cfg(test)]
+impl AcousticBackend for StatefulAcousticBackend {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn device_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn reset_slot(&mut self, slot: usize) {
+        if slot < ACOUSTIC_DSP_SLOTS {
+            self.direct_history[slot] = 0.0;
+            self.hrtf_history[slot] = 0.0;
+            self.panning_history[slot] = 0.0;
+            self.record(StatefulAcousticEvent::ResetSlot(slot));
+        }
+    }
+
+    fn reset_effect(&mut self, slot: usize, spatializer: Spatializer) {
+        if slot >= ACOUSTIC_DSP_SLOTS {
+            return;
+        }
+        match spatializer {
+            Spatializer::Hrtf => self.hrtf_history[slot] = 0.0,
+            Spatializer::Panning => self.panning_history[slot] = 0.0,
+        }
+        self.record(StatefulAcousticEvent::ResetEffect(slot, spatializer));
+    }
+
+    fn process_voice(
+        &mut self,
+        slot: usize,
+        spatializer: Spatializer,
+        direction: [f32; 3],
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        if slot >= ACOUSTIC_DSP_SLOTS {
+            output.fill(0.0);
+            return;
+        }
+        let mut direct = [0.0; ACOUSTIC_BLOCK_FRAMES];
+        self.apply_direct(slot, input, &mut direct);
+        self.apply_spatializer(slot, spatializer, direction, &direct, output);
+        self.record(StatefulAcousticEvent::Process(slot, spatializer, direction));
+    }
+
+    fn process_voice_pair(
+        &mut self,
+        slot: usize,
+        previous: Spatializer,
+        current: Spatializer,
+        direction: [f32; 3],
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        outputs: (
+            &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+            &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+        ),
+    ) {
+        let (previous_output, current_output) = outputs;
+        if slot >= ACOUSTIC_DSP_SLOTS {
+            previous_output.fill(0.0);
+            current_output.fill(0.0);
+            return;
+        }
+        let mut direct = [0.0; ACOUSTIC_BLOCK_FRAMES];
+        self.apply_direct(slot, input, &mut direct);
+        self.apply_spatializer(slot, previous, direction, &direct, previous_output);
+        self.apply_spatializer(slot, current, direction, &direct, current_output);
+        self.record(StatefulAcousticEvent::ProcessPair(
+            slot, previous, current, direction,
+        ));
+    }
 }
 
 #[cfg(test)]

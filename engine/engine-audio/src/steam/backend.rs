@@ -140,77 +140,8 @@ impl SteamBackend {
         }
         Ok(())
     }
-}
 
-impl AcousticBackend for SteamBackend {
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    fn device_generation(&self) -> u64 {
-        self.generation
-    }
-
-    fn reset_slot(&mut self, slot: usize) {
-        if slot >= ACOUSTIC_DSP_SLOTS {
-            return;
-        }
-        unsafe {
-            ptr::write_bytes(*self.input.data, 0, ACOUSTIC_BLOCK_FRAMES);
-        }
-        let mut direct_params = neutral_direct_params();
-        unsafe {
-            (self.api.direct_effect_apply)(
-                self.direct_effects[slot],
-                &mut direct_params,
-                &mut self.input,
-                &mut self.direct_output,
-            );
-        }
-        let mut binaural_params = IPLBinauralEffectParams {
-            direction: IPLVector3 {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
-            interpolation: IPLHRTFInterpolation::IPL_HRTFINTERPOLATION_BILINEAR,
-            spatial_blend: 1.0,
-            hrtf: self.hrtf,
-            peak_delays: ptr::null_mut(),
-        };
-        unsafe {
-            (self.api.binaural_effect_apply)(
-                self.binaural_effects[slot],
-                &mut binaural_params,
-                &mut self.direct_output,
-                &mut self.stereo_output,
-            );
-        }
-        let mut panning_params = IPLPanningEffectParams {
-            direction: binaural_params.direction,
-        };
-        unsafe {
-            (self.api.panning_effect_apply)(
-                self.panning_effects[slot],
-                &mut panning_params,
-                &mut self.direct_output,
-                &mut self.stereo_output,
-            );
-        }
-    }
-
-    fn process_voice(
-        &mut self,
-        slot: usize,
-        spatializer: Spatializer,
-        direction: [f32; 3],
-        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
-        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
-    ) {
-        if slot >= ACOUSTIC_DSP_SLOTS {
-            output.fill(0.0);
-            return;
-        }
+    fn apply_direct(&mut self, slot: usize, input: &[f32; ACOUSTIC_BLOCK_FRAMES]) {
         unsafe {
             ptr::copy_nonoverlapping(input.as_ptr(), *self.input.data, ACOUSTIC_BLOCK_FRAMES);
         }
@@ -223,12 +154,15 @@ impl AcousticBackend for SteamBackend {
                 &mut self.direct_output,
             );
         }
+    }
 
-        let direction = IPLVector3 {
-            x: direction[0],
-            y: direction[1],
-            z: direction[2],
-        };
+    fn apply_spatializer(
+        &mut self,
+        slot: usize,
+        spatializer: Spatializer,
+        direction: IPLVector3,
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
         match spatializer {
             Spatializer::Hrtf => {
                 let mut params = IPLBinauralEffectParams {
@@ -267,6 +201,136 @@ impl AcousticBackend for SteamBackend {
                 output[frame * 2] = left[frame];
                 output[frame * 2 + 1] = right[frame];
             }
+        }
+    }
+}
+
+impl AcousticBackend for SteamBackend {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn device_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn reset_slot(&mut self, slot: usize) {
+        if slot >= ACOUSTIC_DSP_SLOTS {
+            return;
+        }
+        reset_slot_effects(
+            slot,
+            self.direct_effects[slot],
+            self.binaural_effects[slot],
+            self.panning_effects[slot],
+            self.api.direct_effect_reset,
+            self.api.binaural_effect_reset,
+            self.api.panning_effect_reset,
+        );
+    }
+
+    fn reset_effect(&mut self, slot: usize, spatializer: Spatializer) {
+        if slot >= ACOUSTIC_DSP_SLOTS {
+            return;
+        }
+        reset_spatializer_effect(
+            slot,
+            spatializer,
+            self.binaural_effects[slot],
+            self.panning_effects[slot],
+            self.api.binaural_effect_reset,
+            self.api.panning_effect_reset,
+        );
+    }
+
+    fn process_voice(
+        &mut self,
+        slot: usize,
+        spatializer: Spatializer,
+        direction: [f32; 3],
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        if slot >= ACOUSTIC_DSP_SLOTS {
+            output.fill(0.0);
+            return;
+        }
+        self.apply_direct(slot, input);
+        self.apply_spatializer(
+            slot,
+            spatializer,
+            IPLVector3 {
+                x: direction[0],
+                y: direction[1],
+                z: direction[2],
+            },
+            output,
+        );
+    }
+
+    fn process_voice_pair(
+        &mut self,
+        slot: usize,
+        previous: Spatializer,
+        current: Spatializer,
+        direction: [f32; 3],
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        outputs: (
+            &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+            &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+        ),
+    ) {
+        let (previous_output, current_output) = outputs;
+        if slot >= ACOUSTIC_DSP_SLOTS {
+            previous_output.fill(0.0);
+            current_output.fill(0.0);
+            return;
+        }
+        self.apply_direct(slot, input);
+        let direction = IPLVector3 {
+            x: direction[0],
+            y: direction[1],
+            z: direction[2],
+        };
+        self.apply_spatializer(slot, previous, direction, previous_output);
+        self.apply_spatializer(slot, current, direction, current_output);
+    }
+}
+
+fn reset_slot_effects(
+    slot: usize,
+    direct: IPLDirectEffect,
+    binaural: IPLBinauralEffect,
+    panning: IPLPanningEffect,
+    direct_reset: IplDirectEffectResetFn,
+    binaural_reset: IplBinauralEffectResetFn,
+    panning_reset: IplPanningEffectResetFn,
+) {
+    if slot >= ACOUSTIC_DSP_SLOTS {
+        return;
+    }
+    unsafe {
+        direct_reset(direct);
+        binaural_reset(binaural);
+        panning_reset(panning);
+    }
+}
+
+fn reset_spatializer_effect(
+    slot: usize,
+    spatializer: Spatializer,
+    binaural: IPLBinauralEffect,
+    panning: IPLPanningEffect,
+    binaural_reset: IplBinauralEffectResetFn,
+    panning_reset: IplPanningEffectResetFn,
+) {
+    if slot >= ACOUSTIC_DSP_SLOTS {
+        return;
+    }
+    unsafe {
+        match spatializer {
+            Spatializer::Hrtf => binaural_reset(binaural),
+            Spatializer::Panning => panning_reset(panning),
         }
     }
 }
@@ -357,6 +421,118 @@ fn check_status(function: &str, status: i32) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::f32::consts::TAU;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DIRECT_RESETS: AtomicUsize = AtomicUsize::new(0);
+    static BINAURAL_RESETS: AtomicUsize = AtomicUsize::new(0);
+    static PANNING_RESETS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn record_direct_reset(effect: IPLDirectEffect) {
+        assert!(effect.is_null());
+        DIRECT_RESETS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "C" fn record_binaural_reset(effect: IPLBinauralEffect) {
+        assert!(effect.is_null());
+        BINAURAL_RESETS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "C" fn record_panning_reset(effect: IPLPanningEffect) {
+        assert!(effect.is_null());
+        PANNING_RESETS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn resetting_a_slot_calls_reset_functions_without_running_effects() {
+        DIRECT_RESETS.store(0, Ordering::Relaxed);
+        BINAURAL_RESETS.store(0, Ordering::Relaxed);
+        PANNING_RESETS.store(0, Ordering::Relaxed);
+        reset_slot_effects(
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            record_direct_reset,
+            record_binaural_reset,
+            record_panning_reset,
+        );
+        assert_eq!(DIRECT_RESETS.load(Ordering::Relaxed), 1);
+        assert_eq!(BINAURAL_RESETS.load(Ordering::Relaxed), 1);
+        assert_eq!(PANNING_RESETS.load(Ordering::Relaxed), 1);
+
+        reset_spatializer_effect(
+            0,
+            Spatializer::Hrtf,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            record_binaural_reset,
+            record_panning_reset,
+        );
+        reset_spatializer_effect(
+            0,
+            Spatializer::Panning,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            record_binaural_reset,
+            record_panning_reset,
+        );
+        reset_slot_effects(
+            ACOUSTIC_DSP_SLOTS,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            record_direct_reset,
+            record_binaural_reset,
+            record_panning_reset,
+        );
+        assert_eq!(DIRECT_RESETS.load(Ordering::Relaxed), 1);
+        assert_eq!(BINAURAL_RESETS.load(Ordering::Relaxed), 2);
+        assert_eq!(PANNING_RESETS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
+    fn steam_audio_hrtf_distinguishes_front_and_rear_directions() {
+        let path = std::env::var_os("RVE_STEAM_AUDIO_LIB")
+            .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
+        let api = Arc::new(SteamApi::load(std::path::Path::new(&path)).unwrap());
+        let mut backend = SteamBackend::new(api, 48_000, 1).unwrap();
+        let input = std::array::from_fn(|frame| {
+            let value = (frame as u32)
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            (value as i32 as f32) / i32::MAX as f32
+        });
+        let mut front = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+        let mut rear = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+        backend.process_voice(0, Spatializer::Hrtf, [0.0, 0.0, -1.0], &input, &mut front);
+        backend.reset_effect(0, Spatializer::Hrtf);
+        backend.process_voice(0, Spatializer::Hrtf, [0.0, 0.0, 1.0], &input, &mut rear);
+
+        let channel_energy = |samples: &[f32; ACOUSTIC_BLOCK_FRAMES * 2], channel: usize| {
+            samples
+                .iter()
+                .skip(channel)
+                .step_by(2)
+                .map(|sample| sample * sample)
+                .sum::<f32>()
+                / ACOUSTIC_BLOCK_FRAMES as f32
+        };
+        let front_left = channel_energy(&front, 0).sqrt();
+        let front_right = channel_energy(&front, 1).sqrt();
+        let left_right_difference = (front_left - front_right).abs();
+        assert!(
+            left_right_difference < front_left.max(front_right) * 0.05,
+            "front source should be symmetric: left={front_left}, right={front_right}"
+        );
+        let difference = front
+            .iter()
+            .zip(rear.iter())
+            .map(|(front, rear)| (front - rear) * (front - rear))
+            .sum::<f32>()
+            .sqrt();
+        assert!(difference > 0.01, "front and rear outputs were too similar");
+    }
 
     #[test]
     #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]

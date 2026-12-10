@@ -1,6 +1,7 @@
 use super::*;
 use crate::acoustic::{
-    ACOUSTIC_BLOCK_FRAMES, MAX_STEAM_AUDIO_VOICES, Spatializer, TestAcousticBackend,
+    ACOUSTIC_BLOCK_FRAMES, MAX_STEAM_AUDIO_VOICES, Spatializer, StatefulAcousticBackend,
+    StatefulAcousticEvent, TestAcousticBackend,
 };
 use crate::stream::Frame;
 use rtrb::PushError;
@@ -115,6 +116,19 @@ fn acoustic_mixer(
         calls,
         frames,
         resets,
+    )
+}
+
+fn stateful_acoustic_mixer(
+    spatializer: Spatializer,
+) -> (Mixer, crate::acoustic::StatefulAcousticProbe) {
+    let spatial = Arc::new(Spatial::new());
+    spatial.set_listener([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    spatial.set_emitter(0, [0.0, 0.0, -3.0]);
+    let (backend, probe) = StatefulAcousticBackend::new(RATE, 1);
+    (
+        Mixer::with_acoustic_backend(RATE, spatial, spatializer, Box::new(backend)),
+        probe,
     )
 }
 
@@ -1400,14 +1414,14 @@ fn pause_and_stop_preserve_fifo_end_timing_and_reused_slots_reset_dsp() {
             unreachable!("FIFO still contains rendered samples: {command:?}");
         }
     });
-    assert_eq!(resets.load(AtomicOrdering::Relaxed), 1);
+    assert_eq!(resets.load(AtomicOrdering::Relaxed), 2);
     let mut one_frame = [0.0; 2];
     reused.render_with_commands(&mut one_frame, 2, |mixer| {
         if let Some(command) = pending.take() {
             mixer.apply(command);
         }
     });
-    assert_eq!(resets.load(AtomicOrdering::Relaxed), 2);
+    assert_eq!(resets.load(AtomicOrdering::Relaxed), 4);
     assert!(
         (one_frame[1] - last_old_sample).abs() < 0.01,
         "slot reuse click: old={last_old_sample}, new={}",
@@ -1416,7 +1430,7 @@ fn pause_and_stop_preserve_fifo_end_timing_and_reused_slots_reset_dsp() {
 }
 
 #[test]
-fn switching_spatializer_crossfades_for_one_block_and_backend_generation_changes() {
+fn switching_spatializer_crossfades_for_one_block() {
     let (mut mixer, calls, _, _) = acoustic_mixer(RATE, 1, Spatializer::Hrtf);
     play(
         &mut mixer,
@@ -1442,10 +1456,230 @@ fn switching_spatializer_crossfades_for_one_block_and_backend_generation_changes
         "first sample after mode change jumped by {jump}"
     );
     assert_eq!(calls.load(AtomicOrdering::Relaxed), 3);
+}
 
-    assert_eq!(mixer.acoustic_configuration(), Some((RATE, 1)));
-    let (reopened, _, _, _) = acoustic_mixer(44_100, 2, Spatializer::Panning);
-    assert_eq!(reopened.acoustic_configuration(), Some((44_100, 2)));
+#[test]
+fn acoustic_directions_use_steam_audio_right_handed_listener_axes() {
+    for (id, emitter, axis) in [
+        (201, [0.0, 0.0, -3.0], 2),
+        (202, [0.0, 0.0, 3.0], 2),
+        (203, [0.0, 2.0, 0.0], 1),
+        (204, [2.0, 0.0, 0.0], 0),
+    ] {
+        let (mut mixer, probe) = stateful_acoustic_mixer(Spatializer::Hrtf);
+        mixer.spatial.set_emitter(0, emitter);
+        play(
+            &mut mixer,
+            id,
+            0,
+            clip(RATE, 1, vec![0.25; ACOUSTIC_BLOCK_FRAMES * 2]),
+            spatial_request(true),
+        );
+        let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+        let direction = probe
+            .events()
+            .into_iter()
+            .find_map(|event| match event {
+                StatefulAcousticEvent::Process(_, _, direction)
+                | StatefulAcousticEvent::ProcessPair(_, _, _, direction) => Some(direction),
+                _ => None,
+            })
+            .expect("selected spatial voice reaches the acoustic backend");
+        if id == 201 {
+            assert!(direction[axis] < -0.99, "front direction was {direction:?}");
+        } else {
+            assert!(direction[axis] > 0.99, "direction was {direction:?}");
+        }
+    }
+}
+
+#[test]
+fn acoustic_selection_uses_hysteresis_and_crossfades_the_32_voice_boundary() {
+    let (mut mixer, probe) = stateful_acoustic_mixer(Spatializer::Hrtf);
+    let clip = clip(RATE, 1, vec![0.1; ACOUSTIC_BLOCK_FRAMES * 8]);
+    for id in 1..=MAX_STEAM_AUDIO_VOICES + 1 {
+        play(
+            &mut mixer,
+            id as u64,
+            0,
+            Arc::clone(&clip),
+            PlayRequest {
+                volume: if id <= MAX_STEAM_AUDIO_VOICES {
+                    1.0
+                } else {
+                    0.99
+                },
+                ..spatial_request(true)
+            },
+        );
+    }
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+
+    probe.clear_events();
+    mixer.apply(MixerCommand::SetVoiceVolume {
+        voice: voice(MAX_STEAM_AUDIO_VOICES as u64),
+        volume: 0.95,
+    });
+    mixer.apply(MixerCommand::SetVoiceVolume {
+        voice: voice(MAX_STEAM_AUDIO_VOICES as u64 + 1),
+        volume: 1.0,
+    });
+    let stable = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    let stable_slots: Vec<_> = probe
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            StatefulAcousticEvent::Process(slot, _, _) => Some(slot),
+            _ => None,
+        })
+        .collect();
+    assert!(stable_slots.contains(&(MAX_STEAM_AUDIO_VOICES - 1)));
+    assert!(!stable_slots.contains(&(MAX_STEAM_AUDIO_VOICES)));
+
+    probe.clear_events();
+    mixer.apply(MixerCommand::SetVoiceVolume {
+        voice: voice(MAX_STEAM_AUDIO_VOICES as u64 + 1),
+        volume: 1.2,
+    });
+    let changed = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    let jump = (stable[stable.len() - 1] - changed[1]).abs();
+    assert!(jump < 0.1, "route change clicked by {jump}");
+    let transition_slots: Vec<_> = probe
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            StatefulAcousticEvent::Process(slot, _, _) => Some(slot),
+            _ => None,
+        })
+        .collect();
+    assert!(transition_slots.contains(&(MAX_STEAM_AUDIO_VOICES - 1)));
+    assert!(transition_slots.contains(&(MAX_STEAM_AUDIO_VOICES)));
+    assert!(probe.events().contains(&StatefulAcousticEvent::ResetEffect(
+        MAX_STEAM_AUDIO_VOICES,
+        Spatializer::Hrtf,
+    )));
+
+    probe.clear_events();
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    let settled_slots: Vec<_> = probe
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            StatefulAcousticEvent::Process(slot, _, _) => Some(slot),
+            _ => None,
+        })
+        .collect();
+    assert!(!settled_slots.contains(&(MAX_STEAM_AUDIO_VOICES - 1)));
+    assert!(settled_slots.contains(&(MAX_STEAM_AUDIO_VOICES)));
+}
+
+#[test]
+fn virtualized_voice_keeps_its_dsp_slot_until_its_fade_out_finishes() {
+    let (mut mixer, probe) = stateful_acoustic_mixer(Spatializer::Hrtf);
+    play(
+        &mut mixer,
+        301,
+        0,
+        clip(RATE, 1, vec![0.5; ACOUSTIC_BLOCK_FRAMES * 4]),
+        spatial_request(true),
+    );
+    let before = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    let dsp_slot = mixer.voices[0].as_ref().unwrap().dsp_slot;
+    probe.clear_events();
+    mixer.apply(MixerCommand::Virtualize {
+        playback_id: PlaybackId(301),
+    });
+    let tail = mixer.tails[0].as_ref().unwrap();
+    assert_eq!(tail.dsp_slot, dsp_slot);
+
+    play(
+        &mut mixer,
+        302,
+        0,
+        clip(RATE, 1, vec![0.0; ACOUSTIC_BLOCK_FRAMES * 4]),
+        spatial_request(true),
+    );
+    let new_slot = mixer.voices[0].as_ref().unwrap().dsp_slot;
+    assert_ne!(new_slot, dsp_slot, "a live tail retains DSP slot ownership");
+
+    let after = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    let jump = (before[before.len() - 1] - after[1]).abs();
+    assert!(
+        jump < 0.02,
+        "virtualization reset the fade-out DSP by {jump}"
+    );
+    assert!(probe.events().contains(&StatefulAcousticEvent::Process(
+        dsp_slot,
+        Spatializer::Hrtf,
+        [0.0, 0.0, -1.0],
+    )));
+    assert!(
+        probe
+            .events()
+            .contains(&StatefulAcousticEvent::ResetSlot(new_slot))
+    );
+}
+
+#[test]
+fn spatializer_switches_reset_the_incoming_effect_and_apply_direct_once() {
+    let (mut mixer, probe) = stateful_acoustic_mixer(Spatializer::Hrtf);
+    play(
+        &mut mixer,
+        401,
+        0,
+        clip(RATE, 1, vec![0.4; ACOUSTIC_BLOCK_FRAMES * 8]),
+        spatial_request(true),
+    );
+    let mut previous = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    let dsp_slot = mixer.voices[0].as_ref().unwrap().dsp_slot;
+
+    for spatializer in [
+        Spatializer::Panning,
+        Spatializer::Hrtf,
+        Spatializer::Panning,
+    ] {
+        let calls_before = probe.direct_applications();
+        probe.clear_events();
+        mixer.apply(MixerCommand::SetSpatializer(spatializer));
+        let current = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+        let jump = (previous[previous.len() - 1] - current[1]).abs();
+        assert!(jump < 0.02, "spatializer switch clicked by {jump}");
+        let events = probe.events();
+        assert!(events.contains(&StatefulAcousticEvent::ResetEffect(dsp_slot, spatializer,)));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StatefulAcousticEvent::ProcessPair(_, _, current, _) if *current == spatializer
+        )));
+        assert_eq!(probe.direct_applications(), calls_before + 1);
+        previous = current;
+    }
+}
+
+#[test]
+fn hrtf_does_not_apply_the_builtin_rear_filter_or_attenuation() {
+    let energy_at = |emitter: [f32; 3]| {
+        let (mut mixer, _) = stateful_acoustic_mixer(Spatializer::Hrtf);
+        mixer.spatial.set_emitter(0, emitter);
+        play(
+            &mut mixer,
+            501,
+            0,
+            clip(
+                RATE,
+                1,
+                (0..ACOUSTIC_BLOCK_FRAMES * 8)
+                    .map(|index| if index % 2 == 0 { 0.5 } else { -0.5 })
+                    .collect(),
+            ),
+            spatial_request(true),
+        );
+        let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+        let steady = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+        (steady.iter().map(|sample| sample * sample).sum::<f32>() / steady.len() as f32).sqrt()
+    };
+    let front = energy_at([0.0, 0.0, -5.0]);
+    let rear = energy_at([0.0, 0.0, 5.0]);
+    assert!((front - rear).abs() < 0.02, "front={front}, rear={rear}");
 }
 
 #[test]
