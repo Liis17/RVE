@@ -19,6 +19,21 @@ const CODEC_PCM_I16: u8 = 1;
 const CODEC_PCM_F32: u8 = 2;
 const CODEC_VORBIS: u8 = 3;
 
+#[cfg(test)]
+std::thread_local! {
+    static VORBIS_PACKET_DECODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_vorbis_packet_decode_count() {
+    VORBIS_PACKET_DECODE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn vorbis_packet_decode_count() -> usize {
+    VORBIS_PACKET_DECODE_COUNT.with(std::cell::Cell::get)
+}
+
 /// Версия бинарного формата RVEAUDIO.
 pub const PREPARED_AUDIO_VERSION: u32 = 1;
 
@@ -52,17 +67,24 @@ impl VorbisPcmRange {
         first_page_is_final: bool,
         final_granule: u64,
     ) -> Result<Self, DecodeError> {
-        let start = vorbis_start_offset(first_page_frames, first_page_granule, first_page_is_final)
-            .ok_or_else(|| corrupt("granule первой страницы превышает PCM-выход страницы"))?;
-        if final_granule < start {
+        let start = vorbis_start_offset(first_page_frames, first_page_granule, first_page_is_final);
+        let end = if first_page_is_final {
+            final_granule
+        } else if first_page_granule <= first_page_frames {
+            final_granule
+                .checked_add(first_page_frames - first_page_granule)
+                .ok_or_else(|| corrupt("конечная позиция Vorbis переполняется"))?
+        } else {
+            final_granule
+                .checked_sub(first_page_granule - first_page_frames)
+                .ok_or_else(|| corrupt("конечная позиция Vorbis меньше начального смещения"))?
+        };
+        if end < start {
             return Err(corrupt(
                 "конечная позиция Vorbis меньше стартового смещения",
             ));
         }
-        Ok(Self {
-            start,
-            end: final_granule,
-        })
+        Ok(Self { start, end })
     }
 
     pub fn frames(self) -> u64 {
@@ -77,11 +99,11 @@ impl VorbisPcmRange {
     }
 }
 
-fn vorbis_start_offset(first_page_frames: u64, granule: u64, is_final: bool) -> Option<u64> {
+fn vorbis_start_offset(first_page_frames: u64, granule: u64, is_final: bool) -> u64 {
     if is_final {
-        Some(0)
+        0
     } else {
-        first_page_frames.checked_sub(granule)
+        first_page_frames.saturating_sub(granule)
     }
 }
 
@@ -150,7 +172,7 @@ impl VorbisTimeline {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<VorbisPcmRange, DecodeError> {
+    pub(crate) fn finish(&self) -> Result<VorbisPcmRange, DecodeError> {
         let (first_page_granule, first_page_is_final) = self
             .first_page
             .ok_or_else(|| corrupt("нет конечной позиции первой аудиостраницы Vorbis"))?;
@@ -175,8 +197,11 @@ impl VorbisTimeline {
         let (granule, is_final) = self
             .first_page
             .ok_or_else(|| corrupt("нет первой аудиостраницы Vorbis"))?;
-        vorbis_start_offset(self.first_page_frames, granule, is_final)
-            .ok_or_else(|| corrupt("granule первой страницы превышает PCM-выход страницы"))
+        Ok(vorbis_start_offset(
+            self.first_page_frames,
+            granule,
+            is_final,
+        ))
     }
 }
 
@@ -490,12 +515,7 @@ pub(crate) fn decode_ogg_samples(
         let mut packet_frames = decoded_frames;
         if packet.last_in_stream() {
             saw_end = true;
-            let target = VorbisPcmRange {
-                start: 0,
-                end: packet.absgp_page(),
-            }
-            .packet_range(frames, decoded_frames)
-            .end;
+            let target = timeline.finish()?.packet_range(frames, decoded_frames).end;
             for channel in &mut decoded {
                 channel.truncate(target);
             }
@@ -944,12 +964,7 @@ fn encode_ogg(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
         let mut packet_frames = decoded_frames;
         if packet.last_in_stream() {
             saw_end = true;
-            let target = VorbisPcmRange {
-                start: 0,
-                end: packet.absgp_page(),
-            }
-            .packet_range(frames, decoded_frames)
-            .end;
+            let target = timeline.finish()?.packet_range(frames, decoded_frames).end;
             for channel in &mut decoded {
                 channel.truncate(target);
             }
@@ -1271,24 +1286,22 @@ fn decode_vorbis_packet(
     previous: &mut audio::PreviousWindowRight,
     channels: u16,
 ) -> Result<(usize, Vec<Vec<f32>>), DecodeError> {
+    #[cfg(test)]
+    VORBIS_PACKET_DECODE_COUNT.with(|count| count.set(count.get() + 1));
+
     let was_empty = previous.is_empty();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let nominal_frames = audio::get_decoded_sample_count(ident, setup, packet)
-            .map_err(|error| error.to_string())?;
-        let max_packet_samples = nominal_frames
-            .checked_mul(usize::from(channels))
-            .ok_or_else(|| "размер пакета переполняется".to_owned())?;
-        if max_packet_samples > MAX_CLIP_SAMPLES {
-            return Err("пакет больше лимита декодирования".to_owned());
-        }
-        let decoded =
-            audio::read_audio_packet_generic::<Vec<Vec<f32>>>(ident, setup, packet, previous)
-                .map_err(|error| error.to_string())?;
-        Ok((nominal_frames, decoded))
+    let nominal_frames = vorbis_packet_sample_count(ident, setup, packet)?;
+    let max_packet_samples = nominal_frames
+        .checked_mul(usize::from(channels))
+        .ok_or_else(|| corrupt("размер пакета Vorbis переполняется"))?;
+    if max_packet_samples > MAX_CLIP_SAMPLES {
+        return Err(corrupt("пакет больше лимита декодирования"));
+    }
+    let decoded = catch_unwind(AssertUnwindSafe(|| {
+        audio::read_audio_packet_generic::<Vec<Vec<f32>>>(ident, setup, packet, previous)
     }))
     .map_err(|_| corrupt("сбой декодера Vorbis"))?
     .map_err(|error| corrupt(&format!("пакет Vorbis: {error}")))?;
-    let (nominal_frames, decoded) = result;
     if decoded.len() != usize::from(channels) {
         return Err(corrupt(
             "число каналов пакета Vorbis не совпадает с заголовком",
@@ -1304,6 +1317,18 @@ fn decode_vorbis_packet(
         return Err(corrupt("неверная длина декодированного пакета Vorbis"));
     }
     Ok((nominal_frames, decoded))
+}
+
+pub(crate) fn vorbis_packet_sample_count(
+    ident: &header::IdentHeader,
+    setup: &header::SetupHeader,
+    packet: &[u8],
+) -> Result<usize, DecodeError> {
+    catch_unwind(AssertUnwindSafe(|| {
+        audio::get_decoded_sample_count(ident, setup, packet)
+    }))
+    .map_err(|_| corrupt("сбой декодера Vorbis"))?
+    .map_err(|error| corrupt(&format!("пакет Vorbis: {error}")))
 }
 
 fn encode_index(index: &[PacketIndex]) -> Result<Vec<u8>, DecodeError> {

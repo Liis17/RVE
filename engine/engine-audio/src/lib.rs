@@ -946,7 +946,7 @@ impl Core {
             );
             self.voices.get_mut(&voice_id).unwrap().status = VoiceStatus::Opening(playback_id);
         } else {
-            self.fail(&path, "поток стриминга не запущен");
+            self.fail_stream_attempt(voice_id, &path, "поток стриминга не запущен");
         }
     }
 
@@ -983,11 +983,7 @@ impl Core {
             self.voices.get_mut(&voice_id).unwrap().status = VoiceStatus::Opening(playback_id);
             true
         } else {
-            let message =
-                format!("аудиострим {path}: поток стриминга не запущен; эта попытка завершена");
-            log::warn!("{message}");
-            let _ = self.events.send(AudioEvent::Failed(message));
-            self.terminal_voice(voice_id);
+            self.fail_stream_attempt(voice_id, &path, "поток стриминга не запущен");
             false
         }
     }
@@ -1074,10 +1070,7 @@ impl Core {
                 {
                     return;
                 }
-                let message = format!("аудиострим {path}: {message}; эта попытка завершена");
-                log::warn!("{message}");
-                let _ = self.events.send(AudioEvent::Failed(message));
-                self.terminal_voice(voice);
+                self.fail_stream_attempt(voice, &path, message);
             }
             StreamEvent::Broken {
                 playback_id,
@@ -1199,6 +1192,13 @@ impl Core {
         for voice in voices {
             self.terminal_voice(voice);
         }
+    }
+
+    fn fail_stream_attempt(&mut self, voice: VoiceId, path: &str, message: impl fmt::Display) {
+        let message = format!("аудиострим {path}: {message}; эта попытка завершена");
+        log::warn!("{message}");
+        let _ = self.events.send(AudioEvent::Failed(message));
+        self.terminal_voice(voice);
     }
 
     fn terminal_voice(&mut self, voice: VoiceId) {
@@ -1537,10 +1537,7 @@ impl Core {
         };
         if voice.status != VoiceStatus::Virtual
             || voice.stop_seconds.is_some()
-            || self
-                .voices
-                .values()
-                .any(|voice| voice.stop_seconds.is_some())
+            || self.has_pending_immediate_stop()
         {
             return;
         }
@@ -1598,6 +1595,15 @@ impl Core {
         {
             self.immediate_transitions += 1;
         }
+    }
+
+    fn has_pending_immediate_stop(&self) -> bool {
+        self.voices.values().any(|voice| {
+            voice.status.playback().is_some()
+                && voice.stop_seconds.is_some_and(|seconds| {
+                    seconds <= 0.005 && !voice.stop_fade_sent.is_some_and(|sent| seconds >= sent)
+                })
+        })
     }
 
     fn start_ready_streams(&mut self, mut transitions: usize) -> usize {
@@ -1753,6 +1759,9 @@ impl Core {
         };
         if metadata.frames == 0 {
             return true;
+        }
+        if !voice.started_before {
+            return false;
         }
         !voice.request.looping && self.position_frames(voice) >= metadata.frames as f64
     }

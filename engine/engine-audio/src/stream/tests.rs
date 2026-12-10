@@ -64,12 +64,15 @@ fn decode_ogg_per_vorbis_spec(bytes: &[u8]) -> SpecOgg {
     }
     let (first_page_granule, first_page_is_final) = first_page.unwrap();
     let final_granule = final_granule.unwrap();
-    let start = if first_page_is_final {
-        0
+    let (start, end) = if first_page_is_final {
+        (0, final_granule)
+    } else if first_page_granule <= first_page_frames {
+        let start = first_page_frames - first_page_granule;
+        (start, final_granule + start)
     } else {
-        first_page_frames - first_page_granule
+        (0, final_granule - (first_page_granule - first_page_frames))
     };
-    samples.truncate(final_granule as usize * usize::from(channels));
+    samples.truncate(end as usize * usize::from(channels));
     samples.drain(..start as usize * usize::from(channels));
     SpecOgg {
         samples,
@@ -168,8 +171,41 @@ fn ogg_page_ends(bytes: &[u8]) -> Vec<usize> {
     ends
 }
 
+fn ogg_with_first_audio_page_granule(bytes: &[u8], granule: u64) -> Vec<u8> {
+    let mut reader = ogg::PacketReader::new(std::io::Cursor::new(bytes));
+    let packets: Vec<_> = std::iter::from_fn(|| reader.read_packet().unwrap()).collect();
+    let mut output = Vec::new();
+    let mut changed = false;
+    {
+        let mut writer = ogg::PacketWriter::new(&mut output);
+        for (index, packet) in packets.into_iter().enumerate() {
+            let serial = packet.stream_serial();
+            let last_in_stream = packet.last_in_stream();
+            let last_in_page = packet.last_in_page();
+            let page_granule = if !changed && index >= 3 && last_in_page {
+                changed = true;
+                granule
+            } else {
+                packet.absgp_page()
+            };
+            let end = if last_in_stream {
+                ogg::PacketWriteEndInfo::EndStream
+            } else if last_in_page {
+                ogg::PacketWriteEndInfo::EndPage
+            } else {
+                ogg::PacketWriteEndInfo::NormalPacket
+            };
+            writer
+                .write_packet(packet.data.into_boxed_slice(), serial, end, page_granule)
+                .unwrap();
+        }
+    }
+    assert!(changed, "fixture has an audio page");
+    output
+}
+
 #[test]
-fn ogg_page_index_reads_the_header_and_lacing_table_in_one_range() {
+fn ogg_page_index_reads_headers_in_buffered_ranges() {
     let bytes = PAGED_OGG_FIXTURE;
     let reads = Arc::new(Mutex::new(Vec::new()));
     let mut source = Memory {
@@ -180,7 +216,84 @@ fn ogg_page_index_reads_the_header_and_lacing_table_in_one_range() {
 
     scan_ogg_packet_locations(&mut source).unwrap();
 
-    assert_eq!(reads.lock().unwrap().len(), ogg_page_ends(bytes).len());
+    let reads = reads.lock().unwrap();
+    assert!(reads.len() < ogg_page_ends(bytes).len());
+    assert!(
+        reads
+            .iter()
+            .all(|range| range.end - range.start <= READ_CHUNK_BYTES)
+    );
+    assert_eq!(reads.first().map(|range| range.start), Some(0));
+}
+
+fn assert_ogg_matches_spec(bytes: &[u8], frames: u64) {
+    let reference = decode_ogg_per_vorbis_spec(bytes);
+    assert_eq!(
+        reference.samples.len() / usize::from(reference.channels),
+        frames as usize
+    );
+
+    let decoded = decode_ogg(bytes, &AtomicBool::new(false)).unwrap();
+    assert_eq!(decoded.frames() as u64, frames);
+    assert_eq!(decoded.samples, reference.samples);
+
+    let metadata = probe_metadata("music/granule.ogg", memory(bytes.to_vec())).unwrap();
+    assert_eq!(metadata.frames, frames);
+    assert_eq!(
+        stream_from(bytes, "music/granule.ogg", 0, false),
+        clip_frames(&decoded, decoded.frames())
+    );
+}
+
+#[test]
+fn vorbis_nonzero_initial_trim_keeps_the_final_granule_length() {
+    let original = decode_ogg_per_vorbis_spec(PAGED_OGG_FIXTURE);
+    assert!(!original.first_page_is_final);
+    let trim = 128;
+    let first_granule = original.first_page_frames - trim;
+    let bytes = ogg_with_first_audio_page_granule(PAGED_OGG_FIXTURE, first_granule);
+    let reference = decode_ogg_per_vorbis_spec(&bytes);
+
+    assert_eq!(
+        reference.first_page_frames - reference.first_page_granule,
+        trim
+    );
+    assert_eq!(
+        reference.samples.len() / usize::from(reference.channels),
+        reference.final_granule as usize
+    );
+    assert_ogg_matches_spec(&bytes, reference.final_granule);
+}
+
+#[test]
+fn vorbis_first_granule_after_page_output_is_a_valid_nonzero_start() {
+    let original = decode_ogg_per_vorbis_spec(PAGED_OGG_FIXTURE);
+    assert!(!original.first_page_is_final);
+    let offset = 128;
+    let first_granule = original.first_page_frames + offset;
+    let bytes = ogg_with_first_audio_page_granule(PAGED_OGG_FIXTURE, first_granule);
+    let reference = decode_ogg_per_vorbis_spec(&bytes);
+    let frames = reference.final_granule - offset;
+
+    assert_eq!(
+        reference.first_page_granule - reference.first_page_frames,
+        offset
+    );
+    assert_eq!(
+        reference.samples.len() / usize::from(reference.channels),
+        frames as usize
+    );
+    assert_ogg_matches_spec(&bytes, frames);
+}
+
+#[test]
+fn opening_an_ogg_stream_indexes_packet_sizes_without_decoding_audio() {
+    prepared::reset_vorbis_packet_decode_count();
+
+    let stream = OggStream::open(memory(PAGED_OGG_FIXTURE.to_vec())).unwrap();
+
+    assert_eq!(prepared::vorbis_packet_decode_count(), 0);
+    drop(stream);
 }
 
 #[test]
@@ -243,6 +356,83 @@ fn stream_loop_seeks_an_open_ogg_without_reopening_the_source() {
     let expected = [reference.samples[sample], reference.samples[sample + 1]];
     assert!(matches!(sought.pull(), Pull::Frame(frame) if frame == expected));
     assert!(events.next().is_none());
+}
+
+#[test]
+fn seek_survives_a_probe_ahead_of_it_after_the_old_reader_is_dropped() {
+    let bytes = Arc::new(PAGED_OGG_FIXTURE.to_vec());
+    let open_bytes = Arc::clone(&bytes);
+    let open: OpenSource = Box::new(move |_path: &str| {
+        Ok(Box::new(Memory {
+            bytes: Arc::clone(&open_bytes),
+            reads: Arc::default(),
+            fail_after: None,
+        }) as Box<dyn ByteSource>)
+    });
+    let (jobs_tx, jobs_rx) = flume::unbounded();
+    let (events_tx, events_rx) = flume::unbounded();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let worker = std::thread::spawn(move || {
+        stream_loop(jobs_rx, events_tx, open, &worker_cancel);
+    });
+    let voice = VoiceId::from_raw(1).unwrap();
+    let path = "music/tone.ogg";
+    jobs_tx
+        .send(StreamJob::Open {
+            playback_id: PlaybackId(1),
+            voice,
+            path: path.into(),
+            looping: true,
+            start_frame: 0,
+        })
+        .unwrap();
+    let reader = match events_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        StreamEvent::Ready {
+            playback_id: PlaybackId(1),
+            reader,
+            ..
+        } => reader,
+        _ => panic!("ожидался Ready исходного стрима"),
+    };
+    drop(reader);
+
+    jobs_tx
+        .send(StreamJob::Probe {
+            playback_id: PlaybackId(2),
+            voice: VoiceId::from_raw(2).unwrap(),
+            path: path.into(),
+        })
+        .unwrap();
+    jobs_tx
+        .send(StreamJob::Seek {
+            previous_playback_id: PlaybackId(1),
+            playback_id: PlaybackId(3),
+            voice,
+            path: path.into(),
+            start_frame: 20_000,
+        })
+        .unwrap();
+
+    assert!(matches!(
+        events_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        StreamEvent::Probed {
+            playback_id: PlaybackId(2),
+            ..
+        }
+    ));
+    let mut sought = match events_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        StreamEvent::Ready {
+            playback_id: PlaybackId(3),
+            reader,
+            ..
+        } => reader,
+        _ => panic!("ожидался Ready после Seek"),
+    };
+    assert!(matches!(sought.pull(), Pull::Frame(_)));
+    drop(jobs_tx);
+    drop(sought);
+    worker.join().unwrap();
 }
 
 fn ogg_with_continued_packet_and_following_packet() -> Vec<u8> {

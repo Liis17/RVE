@@ -504,7 +504,6 @@ impl OggStream {
         let mut index = Vec::new();
         let mut frames = 0u64;
         let mut timeline = VorbisTimeline::new();
-        let mut vorbis = VorbisDecoder::new(ident, setup);
         let mut saw_end = false;
         while let Some(packet) = read_ogg_packet(&mut reader)? {
             if packet.stream_serial() != serial || packet.first_in_stream() {
@@ -518,8 +517,8 @@ impl OggStream {
             let location = *locations
                 .get(packet_number)
                 .ok_or_else(|| corrupt("индекс страниц Ogg не совпадает с пакетами"))?;
-            let (_, decoded) = vorbis.decode_packet(&packet.data, channels)?;
-            let packet_frames = decoded.first().map_or(0, Vec::len);
+            let packet_frames = prepared::vorbis_packet_sample_count(&ident, &setup, &packet.data)?;
+            let packet_frames = if packet_number == 3 { 0 } else { packet_frames };
             timeline.add_packet(&packet, packet_frames)?;
             if packet.last_in_stream() {
                 saw_end = true;
@@ -547,10 +546,18 @@ impl OggStream {
         }
         let range = timeline.finish()?;
         prepared::checked_sample_count(range.frames(), channels)?;
+        let first_packet = index
+            .first()
+            .ok_or_else(|| corrupt("Ogg не содержит аудиопакетов"))?;
         reader
-            .seek_bytes(SeekFrom::Start(0))
+            .seek_bytes(SeekFrom::Start(first_packet.location.page_offset))
             .map_err(|error| corrupt(&format!("ogg: {error}")))?;
-        let mut decoder = Self {
+        for _ in 0..first_packet.location.skip_packets {
+            let _ = read_ogg_packet(&mut reader)?
+                .ok_or_else(|| corrupt("обрезанный пакет Ogg при позиционировании"))?;
+        }
+        let vorbis = VorbisDecoder::new(ident, setup);
+        let decoder = Self {
             reader,
             serial,
             sample_rate,
@@ -563,7 +570,6 @@ impl OggStream {
             pending_skip: 0,
             position: 0,
         };
-        decoder.seek(0)?;
         Ok(decoder)
     }
 }
@@ -711,13 +717,25 @@ fn scan_ogg_packet_locations(
     let mut serial = None;
     let mut open_packet = None;
     let mut packets = Vec::new();
+    let mut buffer_start = 0u64;
+    let mut buffer_end = 0u64;
+    let mut buffer = Vec::new();
     let mut saw_end = false;
     while position < size {
         if size - position < 27 {
             return Err(corrupt("обрезанный заголовок страницы Ogg"));
         }
         let header_table_end = position.saturating_add(27 + 255).min(size);
-        let header_table = read_exact_range(source, position..header_table_end)?;
+        if position < buffer_start || header_table_end > buffer_end {
+            buffer_start = position;
+            buffer_end = position.saturating_add(READ_CHUNK_BYTES).min(size);
+            buffer = read_exact_range(source, buffer_start..buffer_end)?;
+        }
+        let header_table_start = usize::try_from(position - buffer_start)
+            .map_err(|_| corrupt("смещение заголовка страницы Ogg слишком велико"))?;
+        let header_table_end = usize::try_from(header_table_end - buffer_start)
+            .map_err(|_| corrupt("размер заголовка страницы Ogg слишком велик"))?;
+        let header_table = &buffer[header_table_start..header_table_end];
         let header = &header_table[..27];
         if &header[..4] != b"OggS" || header[4] != 0 || saw_end {
             return Err(corrupt("неверная страница Ogg"));
@@ -1357,6 +1375,7 @@ pub(crate) fn stream_loop(
             break;
         }
         let mut defer_refill = false;
+        let mut idle = false;
         match jobs.recv_timeout(REFILL_PERIOD) {
             Ok(StreamJob::Probe {
                 playback_id,
@@ -1458,11 +1477,15 @@ pub(crate) fn stream_loop(
                     break;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => idle = true,
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if !defer_refill {
-            refill(&mut active, &events);
+            if idle {
+                refill(&mut active, &events);
+            } else {
+                fill_active(&mut active, &events);
+            }
         }
     }
 }
@@ -1470,6 +1493,11 @@ pub(crate) fn stream_loop(
 /// Убирает стримы без читателя и доливает остальные.
 fn refill(active: &mut Vec<Active>, events: &Sender<StreamEvent>) {
     active.retain(|stream| !stream.frames.is_abandoned());
+    fill_active(active, events);
+}
+
+/// Доливает стримы, пока запросы в очереди ещё могут перематывать активное кольцо.
+fn fill_active(active: &mut [Active], events: &Sender<StreamEvent>) {
     for stream in active.iter_mut() {
         if let Err(error) = stream.fill() {
             // Лог пишет поток `rve-audio` вместе с событием `Failed`.
