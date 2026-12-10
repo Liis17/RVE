@@ -540,6 +540,9 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     if outer.audio_source.is_some() {
         base.audio_source = outer.audio_source.clone();
     }
+    if outer.audio_zone.is_some() {
+        base.audio_zone = outer.audio_zone.clone();
+    }
     if outer.animator.is_some() {
         base.animator = outer.animator.clone();
     }
@@ -590,6 +593,7 @@ fn is_empty(change: &PrefabOverride) -> bool {
         && change.rigid_body.is_none()
         && change.character_controller.is_none()
         && change.audio_source.is_none()
+        && change.audio_zone.is_none()
         && change.animator.is_none()
         && change.particle_emitter.is_none()
         && change.network_identity.is_none()
@@ -701,6 +705,11 @@ pub(crate) fn object_override(
     match (&base.audio_source, &edited.audio_source) {
         (None, None) => {}
         (Some(from), Some(to)) => change.audio_source = (to != from).then(|| to.clone()),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.audio_zone, &edited.audio_zone) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.audio_zone = (to != from).then(|| to.clone()),
         _ => return Err(COMPONENTS.to_owned()),
     }
     match (&base.animator, &edited.animator) {
@@ -875,6 +884,7 @@ pub enum OverrideField {
     RigidBody,
     CharacterController,
     AudioSource,
+    AudioZone,
     Animator,
     ParticleEmitter,
     NetworkIdentity,
@@ -911,6 +921,7 @@ impl EditorScene {
             OverrideField::RigidBody => change.rigid_body.is_some(),
             OverrideField::CharacterController => change.character_controller.is_some(),
             OverrideField::AudioSource => change.audio_source.is_some(),
+            OverrideField::AudioZone => change.audio_zone.is_some(),
             OverrideField::Animator => change.animator.is_some(),
             OverrideField::ParticleEmitter => change.particle_emitter.is_some(),
             OverrideField::NetworkIdentity => change.network_identity.is_some(),
@@ -959,6 +970,7 @@ impl EditorScene {
                     OverrideField::RigidBody => change.rigid_body = None,
                     OverrideField::CharacterController => change.character_controller = None,
                     OverrideField::AudioSource => change.audio_source = None,
+                    OverrideField::AudioZone => change.audio_zone = None,
                     OverrideField::Animator => change.animator = None,
                     OverrideField::ParticleEmitter => change.particle_emitter = None,
                     OverrideField::NetworkIdentity => change.network_identity = None,
@@ -1094,6 +1106,10 @@ fn override_paths(change: &PrefabOverride) -> Vec<VirtualPath> {
     }
     if let Some(audio) = &change.audio_source {
         paths.push(audio.clip.clone());
+    }
+    if let Some(zone) = &change.audio_zone {
+        paths.extend(zone.loop_clip.iter().cloned());
+        paths.extend(zone.rules.iter().map(|rule| rule.event.clone()));
     }
     if let Some(animator) = &change.animator {
         paths.extend(animator.clips.iter().cloned());
@@ -1528,6 +1544,59 @@ mod tests {
             .unwrap();
         assert_eq!(audio.clip, path("/audio/hum.wav"));
         assert_eq!(audio.volume, 0.4);
+    }
+
+    #[test]
+    fn audio_zone_prefab_override_registers_assets_and_reverts() {
+        let prefab = "[[assets]]\npath = \"/audio/wind.ogg\"\n[[assets]]\npath = \"/audio/birds.rvesound\"\n[[objects]]\nid = \"zone\"\n[objects.audio_zone]\nloop = \"/audio/wind.ogg\"\nrules = [{ event = \"/audio/birds.rvesound\", per_minute = 2.0, burst = 1, height = 0.0 }]\n";
+        let files = Files::with(&[("prefabs/zone.rveprefab", prefab)]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/zone.rveprefab"), [0.0; 3]),
+                None,
+            )
+            .unwrap();
+
+        let mut changed = scene.object("zone").unwrap().audio_zone.clone().unwrap();
+        changed.margin = 4.0;
+        changed.loop_clip = Some(path("/audio/alternate.ogg"));
+        scene
+            .set_component("zone", Component::AudioZone(changed.clone()))
+            .unwrap();
+
+        assert!(scene.is_overridden("zone", &OverrideField::AudioZone));
+        assert_eq!(
+            scene.object_override("zone").unwrap().audio_zone,
+            Some(changed.clone())
+        );
+        assert!(
+            scene
+                .view()
+                .assets
+                .iter()
+                .any(|asset| { asset.path == path("/audio/alternate.ogg") })
+        );
+        let (_, applied) = scene.prefab_with_override("zone").unwrap();
+        assert_eq!(applied.objects[0].audio_zone, Some(changed));
+
+        scene
+            .revert_field("zone", &OverrideField::AudioZone)
+            .unwrap();
+        assert!(!scene.is_overridden("zone", &OverrideField::AudioZone));
+        assert_eq!(
+            scene.object("zone").unwrap().audio_zone,
+            Some(engine_scene::AudioZoneComponent {
+                loop_clip: Some(path("/audio/wind.ogg")),
+                rules: vec![engine_scene::AudioZoneRule {
+                    event: path("/audio/birds.rvesound"),
+                    per_minute: 2.0,
+                    burst: 1,
+                    height: 0.0,
+                }],
+                ..engine_scene::AudioZoneComponent::default()
+            })
+        );
     }
 
     #[test]

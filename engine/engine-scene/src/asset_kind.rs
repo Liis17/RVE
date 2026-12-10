@@ -40,7 +40,7 @@ impl AssetKind {
             Some("fbx") => Self::Model,
             Some("png") => Self::Texture,
             Some("hdr") => Self::Hdr,
-            Some("wav" | "ogg") => Self::Audio,
+            Some("wav" | "ogg" | "rvesound") => Self::Audio,
             Some("lua") => Self::Script,
             _ => Self::Other,
         }
@@ -97,5 +97,12 @@ mod tests {
         assert_eq!(AssetKind::of("ui/hud.RVEUI"), AssetKind::Ui);
         assert_eq!(AssetKind::parse("ui"), Some(AssetKind::Ui));
         assert_eq!(AssetKind::Ui.name(), "ui");
+    }
+
+    #[test]
+    fn sound_events_are_audio_assets() {
+        assert_eq!(AssetKind::of("audio/hit.RVESOUND"), AssetKind::Audio);
+        assert_eq!(AssetKind::of("audio/hit.wav"), AssetKind::Audio);
+        assert_eq!(AssetKind::of("audio/hit.ogg"), AssetKind::Audio);
     }
 }

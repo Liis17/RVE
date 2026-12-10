@@ -10,9 +10,12 @@ use engine_files::VirtualPath;
 use engine_scene::ComponentKind as ScriptComponentKind;
 use engine_scene::document::MaterialOverride;
 use engine_scene::{
-    AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff, AudioSourceComponent, CameraComponent,
+    AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff, AudioSourceComponent,
+    AudioZoneComponent, AudioZoneRule, AudioZoneShape, CameraComponent,
     CharacterControllerComponent, ColliderComponent, ColliderShape, EnvironmentComponent,
-    HeavyScript, LAYER_COUNT, LodGroup, LodLevel, MAX_LOD_LEVELS, MaterialAlphaMode, NetAuthority,
+    HeavyScript, LAYER_COUNT, LodGroup, LodLevel, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT,
+    MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE,
+    MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS, MaterialAlphaMode, NetAuthority,
     NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
     ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind,
     SceneObject, SceneTransform, SpotLightComponent,
@@ -229,6 +232,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
     if let Some(audio) = &object.audio_source {
         show_audio_source(ui, state, id, audio);
+    }
+    if let Some(zone) = &object.audio_zone {
+        show_audio_zone(ui, state, id, zone);
     }
     if let Some(animator) = &object.animator {
         show_animator(ui, state, id, animator);
@@ -1905,6 +1911,15 @@ fn show_audio_source(
 ) {
     let field = OverrideField::AudioSource;
     let clips = state.assets_of_kind(AssetKind::Audio);
+    let event_asset = audio_source_settings_overridden_by_event(audio.clip.as_str());
+    let event = if event_asset {
+        state.project.as_ref().map_or_else(
+            || Err("проект не открыт".to_owned()),
+            |project| project.sound_event(audio.clip.as_str()),
+        )
+    } else {
+        Ok(None)
+    };
     let mut clip_choice = None;
     let action = component_header(
         ui,
@@ -1924,34 +1939,49 @@ fn show_audio_source(
                     ui.label("Clip");
                     clip_choice = asset_picker(ui, "audio_clip", audio.clip.as_str(), &clips);
                     ui.end_row();
-                    ui.label("Group");
-                    let group = egui::ComboBox::from_id_salt("audio_group")
-                        .selected_text(audio_group_label(value.group))
-                        .show_ui(ui, |ui| {
-                            for option in
-                                [AudioGroup::Music, AudioGroup::Effects, AudioGroup::Ambient]
-                            {
-                                ui.selectable_value(
-                                    &mut value.group,
-                                    option,
-                                    audio_group_label(option),
-                                );
-                            }
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Group"));
+                    let group = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            egui::ComboBox::from_id_salt("audio_group")
+                                .selected_text(audio_group_label(value.group))
+                                .show_ui(ui, |ui| {
+                                    for option in [
+                                        AudioGroup::Music,
+                                        AudioGroup::Effects,
+                                        AudioGroup::Ambient,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut value.group,
+                                            option,
+                                            audio_group_label(option),
+                                        );
+                                    }
+                                })
+                                .response
                         })
-                        .response;
+                        .inner;
                     ui.end_row();
                     let volume = slider_row(
                         ui,
                         "Volume",
                         egui::Slider::new(&mut value.volume, 0.0..=engine_scene::MAX_AUDIO_VOLUME),
                     );
-                    let pitch = slider_row(
-                        ui,
-                        "Pitch",
-                        egui::Slider::new(&mut value.pitch, 0.01..=engine_scene::MAX_AUDIO_PITCH),
-                    );
-                    ui.label("Loop");
-                    let looping = ui.checkbox(&mut value.looping, "");
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Pitch"));
+                    let pitch = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            slider(
+                                ui,
+                                egui::Slider::new(
+                                    &mut value.pitch,
+                                    0.01..=engine_scene::MAX_AUDIO_PITCH,
+                                ),
+                            )
+                        })
+                        .inner;
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Loop"));
+                    let looping = ui
+                        .add_enabled_ui(!event_asset, |ui| ui.checkbox(&mut value.looping, ""))
+                        .inner;
                     ui.end_row();
                     ui.label("Play on start");
                     let play_on_start = ui.checkbox(&mut value.play_on_start, "");
@@ -1964,51 +1994,74 @@ fn show_audio_source(
                             .custom_formatter(decimals(2))
                             .suffix(" s"),
                     );
-                    ui.label("Stream").on_hover_text(
-                        "Декодировать клип по частям при воспроизведении: длинная музыка не \
-                         держится в памяти целиком",
-                    );
-                    let stream = ui.checkbox(&mut value.stream, "");
+                    ui.add_enabled_ui(!event_asset, |ui| {
+                        ui.label("Stream").on_hover_text(
+                            "Декодировать клип по частям при воспроизведении: длинная музыка не \
+                             держится в памяти целиком",
+                        )
+                    });
+                    let stream = ui
+                        .add_enabled_ui(!event_asset, |ui| ui.checkbox(&mut value.stream, ""))
+                        .inner;
                     ui.end_row();
-                    ui.label("Force mono");
-                    let force_mono = ui.checkbox(&mut value.force_mono, "");
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Force mono"));
+                    let force_mono = ui
+                        .add_enabled_ui(!event_asset, |ui| ui.checkbox(&mut value.force_mono, ""))
+                        .inner;
                     ui.end_row();
 
                     section_row(ui, "3D Sound");
-                    ui.label("Spatial blend")
-                        .on_hover_text("0 — звук без позиции (2D), 1 — полностью 3D");
-                    let spatial =
-                        slider(ui, egui::Slider::new(&mut value.spatial_blend, 0.0..=1.0));
-                    ui.end_row();
-                    ui.label("Rolloff");
-                    let rolloff = egui::ComboBox::from_id_salt(("audio_rolloff", id))
-                        .selected_text(audio_rolloff_label(value.rolloff))
-                        .show_ui(ui, |ui| {
-                            for option in [AudioRolloff::Inverse, AudioRolloff::Linear] {
-                                ui.selectable_value(
-                                    &mut value.rolloff,
-                                    option,
-                                    audio_rolloff_label(option),
-                                );
-                            }
+                    ui.add_enabled_ui(!event_asset, |ui| {
+                        ui.label("Spatial blend")
+                            .on_hover_text("0 — звук без позиции (2D), 1 — полностью 3D")
+                    });
+                    let spatial = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            slider(ui, egui::Slider::new(&mut value.spatial_blend, 0.0..=1.0))
                         })
-                        .response;
+                        .inner;
                     ui.end_row();
-                    ui.label("Min distance");
-                    let min = ui.add(
-                        egui::DragValue::new(&mut value.min_distance)
-                            .speed(0.05)
-                            .range(f32::MIN_POSITIVE..=f32::MAX)
-                            .suffix(" m"),
-                    );
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Rolloff"));
+                    let rolloff = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            egui::ComboBox::from_id_salt(("audio_rolloff", id))
+                                .selected_text(audio_rolloff_label(value.rolloff))
+                                .show_ui(ui, |ui| {
+                                    for option in [AudioRolloff::Inverse, AudioRolloff::Linear] {
+                                        ui.selectable_value(
+                                            &mut value.rolloff,
+                                            option,
+                                            audio_rolloff_label(option),
+                                        );
+                                    }
+                                })
+                                .response
+                        })
+                        .inner;
                     ui.end_row();
-                    ui.label("Max distance");
-                    let max = ui.add(
-                        egui::DragValue::new(&mut value.max_distance)
-                            .speed(0.05)
-                            .range(f32::MIN_POSITIVE..=f32::MAX)
-                            .suffix(" m"),
-                    );
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Min distance"));
+                    let min = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut value.min_distance)
+                                    .speed(0.05)
+                                    .range(f32::MIN_POSITIVE..=f32::MAX)
+                                    .suffix(" m"),
+                            )
+                        })
+                        .inner;
+                    ui.end_row();
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Max distance"));
+                    let max = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut value.max_distance)
+                                    .speed(0.05)
+                                    .range(f32::MIN_POSITIVE..=f32::MAX)
+                                    .suffix(" m"),
+                            )
+                        })
+                        .inner;
                     ui.end_row();
                     let response = group
                         | volume
@@ -2028,6 +2081,41 @@ fn show_audio_source(
                 });
         },
     );
+    if let Ok(Some(event)) = &event {
+        let mut value = audio.clone();
+        let mut params_response = None;
+        ui.collapsing("Event parameters", |ui| {
+            egui::Grid::new(("audio_event_parameters", id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (name, parameter) in &event.parameters {
+                        ui.label(format!(
+                            "{name} ({:.3}..={:.3}, default {:.3})",
+                            parameter.min, parameter.max, parameter.default
+                        ));
+                        let mut current =
+                            value.params.get(name).copied().unwrap_or(parameter.default);
+                        let response = ui.add(
+                            egui::DragValue::new(&mut current)
+                                .speed(((parameter.max - parameter.min) / 100.0).max(0.001))
+                                .range(parameter.min..=parameter.max),
+                        );
+                        if response.changed() {
+                            value.params.insert(name.clone(), current);
+                        }
+                        merge_response(&mut params_response, response);
+                        ui.end_row();
+                    }
+                });
+        });
+        if let Some(response) = params_response {
+            commit(state, id, "audio_source_params", &response, |object| {
+                object.audio_source = Some(value.clone());
+            });
+        }
+    } else if let Err(error) = &event {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
     if let Some(path) = clip_choice
         && let Some(clip) = parse_path(state, &path)
     {
@@ -2050,6 +2138,258 @@ fn show_audio_source(
         state.edit_scene(|scene| scene.remove_audio_source(id));
     }
     run_menu_action(state, id, ComponentKind::AudioSource, action);
+}
+
+pub(super) fn audio_source_settings_overridden_by_event(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rvesound"))
+}
+
+fn show_audio_zone(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    original: &AudioZoneComponent,
+) {
+    let field = OverrideField::AudioZone;
+    let mut zone = original.clone();
+    let clips = state
+        .assets_of_kind(AssetKind::Audio)
+        .into_iter()
+        .filter(|path| is_audio_clip_path(path))
+        .collect::<Vec<_>>();
+    let events = state
+        .assets_of_kind(AssetKind::Audio)
+        .into_iter()
+        .filter(|path| audio_source_settings_overridden_by_event(path))
+        .collect::<Vec<_>>();
+    let mut asset_changed = false;
+    let mut structure_changed = false;
+    let mut response = None;
+    let mut remove_rule = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Audio Zone",
+            icon: component_icon(state, ComponentKind::AudioZone),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(component_menu(state, id, ComponentKind::AudioZone)),
+        true,
+        |ui| {
+            egui::Grid::new(("audio_zone", id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Shape");
+                    let shape_name = audio_zone_shape_label(zone.shape);
+                    let shape_response = egui::ComboBox::from_id_salt(("audio_zone_shape", id))
+                        .selected_text(shape_name)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut zone.shape,
+                                AudioZoneShape::Box {
+                                    half_extents: [0.5; 3],
+                                },
+                                "Box",
+                            );
+                            ui.selectable_value(
+                                &mut zone.shape,
+                                AudioZoneShape::Sphere { radius: 0.5 },
+                                "Sphere",
+                            );
+                            ui.selectable_value(
+                                &mut zone.shape,
+                                AudioZoneShape::Line {
+                                    start: [0.0; 3],
+                                    end: [1.0, 0.0, 0.0],
+                                },
+                                "Line",
+                            );
+                        })
+                        .response;
+                    merge_response(&mut response, shape_response);
+                    ui.end_row();
+
+                    match &mut zone.shape {
+                        AudioZoneShape::Box { half_extents } => {
+                            for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                                ui.label(format!("Half extent {name}"));
+                                let field = ui.add(
+                                    egui::DragValue::new(&mut half_extents[axis])
+                                        .speed(0.05)
+                                        .range(0.0..=MAX_AUDIO_ZONE_EXTENT)
+                                        .suffix(" m"),
+                                );
+                                merge_response(&mut response, field);
+                                ui.end_row();
+                            }
+                        }
+                        AudioZoneShape::Sphere { radius } => {
+                            ui.label("Radius");
+                            let field = ui.add(
+                                egui::DragValue::new(radius)
+                                    .speed(0.05)
+                                    .range(0.0..=MAX_AUDIO_ZONE_EXTENT)
+                                    .suffix(" m"),
+                            );
+                            merge_response(&mut response, field);
+                            ui.end_row();
+                        }
+                        AudioZoneShape::Line { start, end } => {
+                            for (label, point) in [("Start", start), ("End", end)] {
+                                for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                                    ui.label(format!("{label} {name}"));
+                                    let field = ui.add(
+                                        egui::DragValue::new(&mut point[axis])
+                                            .speed(0.05)
+                                            .range(-MAX_AUDIO_ZONE_EXTENT..=MAX_AUDIO_ZONE_EXTENT)
+                                            .suffix(" m"),
+                                    );
+                                    merge_response(&mut response, field);
+                                    ui.end_row();
+                                }
+                            }
+                        }
+                    }
+
+                    ui.label("Margin");
+                    let margin = ui.add(
+                        egui::DragValue::new(&mut zone.margin)
+                            .speed(0.05)
+                            .range(0.0..=MAX_AUDIO_ZONE_MARGIN)
+                            .suffix(" m"),
+                    );
+                    merge_response(&mut response, margin);
+                    ui.end_row();
+
+                    let mut loop_options = vec![String::new()];
+                    loop_options.extend(clips.iter().cloned());
+                    ui.label("Loop");
+                    let current = zone.loop_clip.as_ref().map_or("", |path| path.as_str());
+                    if let Some(choice) =
+                        asset_picker(ui, "audio_zone_loop", current, &loop_options)
+                        && choice != current
+                    {
+                        zone.loop_clip = if choice.is_empty() {
+                            None
+                        } else {
+                            parse_path(state, &choice)
+                        };
+                        asset_changed = true;
+                    }
+                    ui.end_row();
+                });
+
+            ui.separator();
+            ui.label("Rules");
+            for (index, rule) in zone.rules.iter_mut().enumerate() {
+                ui.push_id(("audio_zone_rule", id, index), |ui| {
+                    egui::Grid::new("audio_zone_rule_fields")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label("Event");
+                            if let Some(choice) = asset_picker(
+                                ui,
+                                "audio_zone_rule_event",
+                                rule.event.as_str(),
+                                &events,
+                            ) && choice != rule.event.as_str()
+                                && let Some(path) = parse_path(state, &choice)
+                            {
+                                rule.event = path;
+                                asset_changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.label("Per minute");
+                            let per_minute = ui.add(
+                                egui::DragValue::new(&mut rule.per_minute)
+                                    .speed(0.1)
+                                    .range(0.0..=MAX_AUDIO_ZONE_RATE_PER_MINUTE),
+                            );
+                            merge_response(&mut response, per_minute);
+                            ui.end_row();
+
+                            ui.label("Burst");
+                            let burst = ui.add(
+                                egui::DragValue::new(&mut rule.burst)
+                                    .range(0..=MAX_AUDIO_ZONE_BURST),
+                            );
+                            merge_response(&mut response, burst);
+                            ui.end_row();
+
+                            ui.label("Height");
+                            let height = ui.add(
+                                egui::DragValue::new(&mut rule.height)
+                                    .speed(0.05)
+                                    .range(0.0..=MAX_AUDIO_ZONE_HEIGHT)
+                                    .suffix(" m"),
+                            );
+                            merge_response(&mut response, height);
+                            ui.end_row();
+                        });
+                    if ui.small_button("Remove Rule").clicked() {
+                        remove_rule = Some(index);
+                    }
+                    ui.separator();
+                });
+            }
+            if let Some(index) = remove_rule.take() {
+                zone.rules.remove(index);
+                structure_changed = true;
+            }
+            let can_add_rule = zone.rules.len() < MAX_AUDIO_ZONE_RULES && !events.is_empty();
+            let add = ui.add_enabled(can_add_rule, egui::Button::new("Add Rule"));
+            if add.clicked()
+                && let Some(event) = events.first().and_then(|path| parse_path(state, path))
+            {
+                zone.rules.push(AudioZoneRule {
+                    event,
+                    per_minute: 1.0,
+                    burst: 1,
+                    height: 0.0,
+                });
+                structure_changed = true;
+            }
+            if events.is_empty() {
+                ui.label("Нет .rvesound в проекте");
+            }
+        },
+    );
+
+    if asset_changed || structure_changed {
+        state.edit_scene(|scene| scene.set_component(id, Component::AudioZone(zone)));
+    } else if let Some(response) = response {
+        commit(state, id, "audio_zone", &response, |object| {
+            object.audio_zone = Some(zone.clone());
+        });
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_audio_zone(id));
+    }
+    run_menu_action(state, id, ComponentKind::AudioZone, action);
+}
+
+fn audio_zone_shape_label(shape: AudioZoneShape) -> &'static str {
+    match shape {
+        AudioZoneShape::Box { .. } => "Box",
+        AudioZoneShape::Sphere { .. } => "Sphere",
+        AudioZoneShape::Line { .. } => "Line",
+    }
+}
+
+fn is_audio_clip_path(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("wav")
+            || extension.eq_ignore_ascii_case("ogg")
+            || extension.eq_ignore_ascii_case("rvesound")
+    })
 }
 
 fn show_network_identity(
@@ -4389,7 +4729,7 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
             ui.menu_button("Audio Source", |ui| {
                 let clips = state.assets_of_kind(AssetKind::Audio);
                 if clips.is_empty() {
-                    ui.label("Нет .wav или .ogg в проекте");
+                    ui.label("Нет .wav, .ogg или .rvesound в проекте");
                 }
                 for clip in clips {
                     if ui.button(&clip).clicked()
@@ -4403,6 +4743,11 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                         });
                     }
                 }
+            });
+        }
+        if object.audio_zone.is_none() && ui.button("Audio Zone").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(id, Component::AudioZone(AudioZoneComponent::default()))
             });
         }
         if object.network_identity.is_none() && ui.button("Network Identity").clicked() {

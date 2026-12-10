@@ -10,7 +10,10 @@ use engine_physics::{
     Hull, ObjectWorldTransform, Pose, Shape, TriMesh, character_capsule_shape,
     primitive_collider_shape,
 };
-use engine_scene::{CharacterControllerComponent, ColliderComponent, ColliderShape};
+use engine_scene::{
+    AudioZoneComponent, AudioZoneShape, CharacterControllerComponent, ColliderComponent,
+    ColliderShape,
+};
 use glam::Vec3;
 
 /// Отрезок в мировых координатах.
@@ -28,6 +31,7 @@ pub enum WireStyle {
     Body,
     Trigger,
     Character,
+    AudioZone,
 }
 
 /// Рёбра одного коллайдера или капсулы контроллера.
@@ -45,6 +49,39 @@ pub struct WireSource {
     pub character: Option<CharacterControllerComponent>,
     /// Модель `mesh_renderer`: из неё строятся выпуклая оболочка и trimesh.
     pub model: Option<String>,
+}
+
+/// Локальный каркас аудиозоны, преобразованный масштабом и мировой позой объекта.
+pub fn audio_zone_wire(transform: ObjectWorldTransform, zone: &AudioZoneComponent) -> ColliderWire {
+    let placement = Placement::new(transform, Vec3::ZERO);
+    let segments = match zone.shape {
+        AudioZoneShape::Box { half_extents } => {
+            let half = Vec3::from_array(half_extents);
+            box_segments(
+                corners(-half, half).map(|corner| corner * transform.scale),
+                &placement,
+            )
+        }
+        AudioZoneShape::Sphere { radius } => {
+            let mut segments = Vec::new();
+            for (a, b) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
+                let points = (0..=CIRCLE_SEGMENTS).map(|step| {
+                    let angle = TAU * step as f32 / CIRCLE_SEGMENTS as f32;
+                    (a * angle.cos() + b * angle.sin()) * radius * transform.scale
+                });
+                chain(points, &placement, &mut segments);
+            }
+            segments
+        }
+        AudioZoneShape::Line { start, end } => vec![[
+            placement.point(Vec3::from_array(start) * transform.scale),
+            placement.point(Vec3::from_array(end) * transform.scale),
+        ]],
+    };
+    ColliderWire {
+        style: WireStyle::AudioZone,
+        segments,
+    }
 }
 
 /// Поза тела и смещение коллайдера в системе тела; `origin` — `offset × scale`, как при
@@ -372,6 +409,7 @@ fn edge_segments(triangles: &[[u32; 3]], points: &[Vec3]) -> Vec<Segment> {
 mod tests {
     use super::*;
     use engine_assets::{ModelMaterial, ModelMesh, ModelVertex};
+    use engine_scene::{AudioZoneComponent, AudioZoneShape};
     use glam::Quat;
 
     fn identity() -> Placement {
@@ -379,6 +417,71 @@ mod tests {
             pose: Pose::IDENTITY,
             origin: Vec3::ZERO,
         }
+    }
+
+    #[test]
+    fn audio_zone_shapes_draw_transformed_box_sphere_and_line_wires() {
+        let transform = ObjectWorldTransform {
+            pose: Pose::new(
+                Vec3::new(4.0, 5.0, 6.0),
+                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            )
+            .unwrap(),
+            scale: Vec3::new(2.0, 3.0, 4.0),
+        };
+        let zone = |shape| AudioZoneComponent {
+            shape,
+            ..AudioZoneComponent::default()
+        };
+        let placement = Placement::new(transform, Vec3::ZERO);
+
+        let box_wire = audio_zone_wire(
+            transform,
+            &zone(AudioZoneShape::Box {
+                half_extents: [1.0, 2.0, 3.0],
+            }),
+        );
+        assert_eq!(box_wire.style, WireStyle::AudioZone);
+        assert_eq!(box_wire.segments.len(), 12);
+        for [a, b] in &box_wire.segments {
+            for point in [a, b] {
+                let local = transform.pose.rotation.inverse() * (*point - transform.pose.position);
+                assert!(
+                    (local.abs() - Vec3::new(2.0, 6.0, 12.0))
+                        .abs()
+                        .max_element()
+                        < 1e-5
+                );
+            }
+        }
+
+        let sphere_wire = audio_zone_wire(transform, &zone(AudioZoneShape::Sphere { radius: 2.0 }));
+        assert_eq!(sphere_wire.segments.len(), 3 * CIRCLE_SEGMENTS);
+        for [a, b] in &sphere_wire.segments {
+            for point in [a, b] {
+                let local = transform.pose.rotation.inverse() * (*point - transform.pose.position)
+                    / transform.scale;
+                assert!((local.length() - 2.0).abs() < 1e-5);
+            }
+        }
+
+        let start = Vec3::new(-1.0, 0.5, 2.0);
+        let end = Vec3::new(3.0, -0.5, -2.0);
+        let line_wire = audio_zone_wire(
+            transform,
+            &zone(AudioZoneShape::Line {
+                start: start.to_array(),
+                end: end.to_array(),
+            }),
+        );
+        assert_eq!(line_wire.segments.len(), 1);
+        assert_eq!(
+            line_wire.segments[0],
+            [
+                placement.point(start * transform.scale),
+                placement.point(end * transform.scale)
+            ]
+        );
     }
 
     fn distance_to_axis(point: Vec3, half_height: f32) -> f32 {

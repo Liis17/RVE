@@ -696,6 +696,22 @@ fn changing_an_event_audio_source_to_a_clip_clears_event_parameters() {
     assert!(audio.params.is_empty());
 }
 
+#[test]
+fn sound_event_audio_sources_lock_settings_owned_by_the_event() {
+    assert!(inspector::audio_source_settings_overridden_by_event(
+        "audio/hit.rvesound"
+    ));
+    assert!(inspector::audio_source_settings_overridden_by_event(
+        "audio/hit.RVESOUND"
+    ));
+    assert!(!inspector::audio_source_settings_overridden_by_event(
+        "audio/hit.wav"
+    ));
+    assert!(!inspector::audio_source_settings_overridden_by_event(
+        "audio/hit.ogg"
+    ));
+}
+
 /// Слайдеры показывают значения с округлением, но сам показ не должен округлять и записывать
 /// значения: угол конуса в радианах, размер солнца и fade in с «некруглыми» значениями.
 #[test]

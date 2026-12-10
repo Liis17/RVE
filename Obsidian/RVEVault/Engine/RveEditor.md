@@ -518,6 +518,14 @@ Inspector редактирует Canvas settings, видимость/interactabi
 
 ## Звуковые события в Play
 
-Перед стартом Play и при подготовке замены сцены редактор читает `.rvesound` из `World::asset_paths()` и `assets` быстрых префабов `PlayPrefabs::templates` через ресурсы проекта и строит `SoundEventCatalog`. Каталог передаётся `AudioBridge`; ошибки чтения и формата не запускают Play или не заменяют текущую сцену. UI редактирования событий относится к следующему шагу.
+Перед стартом Play и при подготовке замены сцены редактор читает `.rvesound` из `World::asset_paths()` и `assets` быстрых префабов `PlayPrefabs::templates` через ресурсы проекта и строит `SoundEventCatalog`. Каталог передаётся `AudioBridge`; ошибки чтения и формата не запускают Play или не заменяют текущую сцену. Зона добавляет свои `rules.event` в `[[assets]]`, поэтому события, используемые только правилом зоны, входят в каталог.
 
-В каждом шаге Play редактор передаёт в `AudioBridge` мировые позиции и прошедшее время симуляции. Поэтому `audio_zone` использует ту же активацию по `margin`, петли и расписание рассыпания событий, что и runtime; при Stop/замене сцены bridge останавливает старые петли. Инспектор зоны относится к следующему шагу; пока компонент редактируется как данные сцены. Формат описан в [[Engine/EngineScene]], алгоритм — в [[Engine/EngineAudio]].
+В каждом шаге Play редактор передаёт в `AudioBridge` мировые позиции и прошедшее время симуляции. Поэтому `audio_zone` использует ту же активацию по `margin`, петли и расписание событий, что и runtime; при Stop/замене сцены bridge останавливает старые петли. Это поведение проверяется в `editor/src/play.rs` и `engine/engine-audio/src/bridge/tests.rs`.
+
+## Audio Source и Audio Zone
+
+Inspector Audio Source принимает `.wav`, `.ogg` и `.rvesound`. Для события playback-поля `group`, `looping`, пространственность, `pitch`, `stream` и `force_mono` неактивны: их значения задаёт файл события. Таблица Event parameters показывает только объявленные в `.rvesound` параметры, их диапазон и default; изменения записываются в `AudioSourceComponent.params`. Разобранные события кэшируются проектом до следующего изменения Assets.
+
+Audio Zone добавляется и удаляется через Inspector, редактирует форму box/sphere/line, margin, необязательную петлю и правила событий; числовые поля используют лимиты `engine-scene::audio_zone_problem`. Пути петли и событий объявляются в `[[assets]]`. Изменения зоны входят в Undo/Redo и целиком записываются в prefab override. MCP принимает `audio_zone` в `set_component` и `remove_component`, а `get_component` и `get_object` возвращают его значения.
+
+Scene view рисует аудиозоны выделенного объекта; флажок `Audio Zones` включает их отображение для всех активных объектов. Каркас box, sphere и line строится в `viewport/colliders.rs::audio_zone_wire` с учётом мировой трансформации. Отдельный контур `margin` не рисуется.

@@ -2074,6 +2074,49 @@ return Rotate
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn play_loads_a_sound_event_referenced_only_by_an_audio_zone_rule() {
+        const SCENE: &str = r#"
+[[assets]]
+path = "/audio/birds.rvesound"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "zone"
+[objects.audio_zone]
+rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height = 1.0 }]
+"#;
+        const EVENT: &str = "root = { clip = { path = \"/audio/bird.wav\" } }";
+
+        static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "rve-play-audio-zone-event-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("audio")).unwrap();
+        std::fs::write(root.join("audio/birds.rvesound"), EVENT).unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: root.clone(),
+            source_mode: SourceMode::Loose,
+            worker_count: 1,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let document = document(SCENE);
+        let world = World::from_document(&document).unwrap();
+
+        let catalog = PlayPrefabs::default()
+            .with_resources(resources.handle())
+            .load_sound_events(&world)
+            .unwrap();
+        assert!(catalog.get("audio/birds.rvesound").is_some());
+
+        resources.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn start(script: &str) -> Result<PlaySession, String> {
         PlaySession::start(&document(SCENE), None, |_| Ok(script.to_owned()))
     }

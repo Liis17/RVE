@@ -167,6 +167,8 @@ pub struct SceneViewInfo {
     pub debug_view: DebugView,
     /// Рисовать рёбра всех коллайдеров; выделенный объект рисуется всегда.
     pub show_colliders: bool,
+    /// Рисовать аудиозоны всех объектов; выделенная зона рисуется всегда.
+    pub show_audio_zones: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]

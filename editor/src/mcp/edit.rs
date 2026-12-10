@@ -4,10 +4,11 @@ use crate::state::EditorState;
 use engine_files::VirtualPath;
 use engine_mcp::{Permission, ToolSpec};
 use engine_scene::{
-    AnimatorComponent, AudioSourceComponent, CameraComponent, CharacterControllerComponent,
-    ColliderComponent, DirectionalLightComponent, EnvironmentComponent, LodGroup, MeshRenderer,
-    NetworkIdentityComponent, NetworkTransformComponent, ParamValue, ParticleEmitterComponent,
-    PointLightComponent, RigidBodyComponent, SceneTransform, SpotLightComponent,
+    AnimatorComponent, AudioSourceComponent, AudioZoneComponent, CameraComponent,
+    CharacterControllerComponent, ColliderComponent, DirectionalLightComponent,
+    EnvironmentComponent, LodGroup, MeshRenderer, NetworkIdentityComponent,
+    NetworkTransformComponent, ParamValue, ParticleEmitterComponent, PointLightComponent,
+    RigidBodyComponent, SceneTransform, SpotLightComponent,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -61,13 +62,13 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "set_component",
         "Merge component JSON over its current value by default, validate, and store one undoable edit.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","animator","particle_emitter","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","animator","particle_emitter","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","animator","particle_emitter","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","animator","particle_emitter","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -313,6 +314,7 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
             scene.remove_physics_component(id, kind)?
         }
         ComponentKind::AudioSource => scene.remove_audio_source(id)?,
+        ComponentKind::AudioZone => scene.remove_audio_zone(id)?,
         ComponentKind::Animator => scene.remove_animator(id)?,
         ComponentKind::ParticleEmitter => scene.remove_particle_emitter(id)?,
         ComponentKind::NetworkIdentity => scene.remove_network_identity(id)?,
@@ -497,6 +499,7 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
             parse!(CharacterControllerComponent, CharacterController)
         }
         ComponentKind::AudioSource => parse!(AudioSourceComponent, AudioSource),
+        ComponentKind::AudioZone => parse!(AudioZoneComponent, AudioZone),
         ComponentKind::Animator => parse!(AnimatorComponent, Animator),
         ComponentKind::ParticleEmitter => parse!(ParticleEmitterComponent, ParticleEmitter),
         ComponentKind::NetworkIdentity => parse!(NetworkIdentityComponent, NetworkIdentity),
@@ -540,6 +543,66 @@ mod tests {
         assert_eq!(value["layer"], 7);
         assert_eq!(value["visible"], false);
         assert!(component_from_value(kind, json!({"document":"../outside.rveui"})).is_err());
+    }
+
+    #[test]
+    fn audio_zone_can_be_added_removed_and_undone_through_mcp() {
+        let mut fixture = TempProject::new();
+        let zone = json!({
+            "shape": {"kind":"sphere", "radius":2.0},
+            "margin":1.5,
+            "loop":"/audio/wind.ogg",
+            "rules":[{"event":"/audio/birds.rvesound", "per_minute":8.0, "burst":2, "height":1.0}]
+        });
+        call(
+            "set_component",
+            &json!({"id":"camera", "kind":"audio_zone", "value":zone}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        assert_eq!(
+            fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object("camera")
+                .unwrap()
+                .audio_zone
+                .as_ref()
+                .unwrap()
+                .margin,
+            1.5
+        );
+        call(
+            "remove_component",
+            &json!({"id":"camera", "kind":"audio_zone"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        assert!(
+            fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object("camera")
+                .unwrap()
+                .audio_zone
+                .is_none()
+        );
+        call("undo", &json!({}), &mut fixture.state).unwrap();
+        assert!(
+            fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object("camera")
+                .unwrap()
+                .audio_zone
+                .is_some()
+        );
     }
 
     struct TempProject {

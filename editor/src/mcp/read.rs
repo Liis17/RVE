@@ -10,8 +10,8 @@ use engine_mcp::Permissions;
 use engine_project::{BootstrapConfig, BootstrapPresentMode, BootstrapReflexMode};
 use engine_scene::ParamSchema;
 use engine_scene::{
-    AnimatorComponent, AudioSourceComponent, CharacterControllerComponent, ColliderComponent,
-    HeavyScript, LiteScript, LodGroup, MeshRenderer, NetworkIdentityComponent,
+    AnimatorComponent, AudioSourceComponent, AudioZoneComponent, CharacterControllerComponent,
+    ColliderComponent, HeavyScript, LiteScript, LodGroup, MeshRenderer, NetworkIdentityComponent,
     NetworkTransformComponent, ParticleEmitterComponent, PointLightComponent, RigidBodyComponent,
     SceneObject, SpotLightComponent,
 };
@@ -397,6 +397,7 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "rigid_body": object.rigid_body,
         "character_controller": object.character_controller,
         "audio_source": object.audio_source,
+        "audio_zone": object.audio_zone,
         "animator": object.animator,
         "particle_emitter": object.particle_emitter,
         "network_identity": object.network_identity,
@@ -465,6 +466,7 @@ fn component_sample() -> SceneObject {
         audio_source: Some(AudioSourceComponent::with_clip(virtual_path(
             "audio/example.wav",
         ))),
+        audio_zone: Some(AudioZoneComponent::default()),
         animator: Some(AnimatorComponent::new()),
         particle_emitter: Some(ParticleEmitterComponent::default()),
         network_identity: Some(NetworkIdentityComponent::default()),
@@ -485,7 +487,7 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 17] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 18] {
     [
         (ComponentKind::Transform, "transform"),
         (ComponentKind::Camera, "camera"),
@@ -499,6 +501,7 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 17] {
         (ComponentKind::RigidBody, "rigid_body"),
         (ComponentKind::CharacterController, "character_controller"),
         (ComponentKind::AudioSource, "audio_source"),
+        (ComponentKind::AudioZone, "audio_zone"),
         (ComponentKind::Animator, "animator"),
         (ComponentKind::ParticleEmitter, "particle_emitter"),
         (ComponentKind::NetworkIdentity, "network_identity"),
@@ -521,6 +524,7 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::RigidBody(value) => serde_json::to_value(value),
         Component::CharacterController(value) => serde_json::to_value(value),
         Component::AudioSource(value) => serde_json::to_value(value),
+        Component::AudioZone(value) => serde_json::to_value(value),
         Component::Animator(value) => serde_json::to_value(value),
         Component::ParticleEmitter(value) => serde_json::to_value(value),
         Component::NetworkIdentity(value) => serde_json::to_value(value),
@@ -956,7 +960,7 @@ mod tests {
         assert_eq!(component["value"]["active"], false);
 
         let described = call("describe_components", &json!({}), &mut state, permissions).unwrap();
-        assert_eq!(described["components"].as_array().unwrap().len(), 17);
+        assert_eq!(described["components"].as_array().unwrap().len(), 18);
 
         let settings = call(
             "get_asset_settings",

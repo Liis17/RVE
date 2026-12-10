@@ -961,6 +961,7 @@ impl EditorApp {
             self.state.previews.refresh_paths(&changes.paths);
         }
         if let Some(project) = self.state.project.as_ref() {
+            project.clear_sound_event_cache();
             if changes.rescan || changes.tree_changed {
                 self.state
                     .materials

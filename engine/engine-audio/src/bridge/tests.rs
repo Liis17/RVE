@@ -937,6 +937,40 @@ fn zone_loop_forces_a_catalog_event_to_loop_and_spatialize() {
 }
 
 #[test]
+fn zone_rule_plays_the_loaded_sound_event_in_play() {
+    let scene = world(&ZONE_SCENE.replace("per_minute = 60.0", "per_minute = 600.0"));
+    let mut catalog = SoundEventCatalog::default();
+    catalog
+        .parse_and_insert(
+            "audio/birds.rvesound",
+            "group = \"effects\"\nlooping = true\nspatial_blend = 0.0\nroot = { clip = { path = \"/audio/bird.wav\" } }",
+        )
+        .unwrap();
+    let mut rig = Rig::new_with_seed(1);
+    rig.bridge.start(&scene, &catalog);
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+    rig.take();
+    rig.bridge
+        .sync_positions_at(&scene, Duration::from_secs(30));
+
+    let commands = rig.take();
+    let Some(event) = commands.iter().find_map(|command| match command {
+        Command::PlayEvent {
+            path,
+            event: Some(event),
+            has_position,
+            ..
+        } if path == "audio/birds.rvesound" && *has_position => Some(event),
+        _ => None,
+    }) else {
+        panic!("zone rule must resolve its loaded event: {commands:?}");
+    };
+    assert!(!event.looping, "a scatter event is one-shot");
+    assert_eq!(event.spatial_blend, 1.0);
+}
+
+#[test]
 fn zones_stop_when_inactive_or_removed_by_scene_replacement() {
     let mut rig = Rig::new();
     let mut scene = world(ZONE_SCENE);
