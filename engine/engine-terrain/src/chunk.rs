@@ -84,7 +84,8 @@ impl TerrainChunk {
         value: u8,
     ) -> Result<(), TerrainError> {
         let index = vertex_offset(local_x, local_z).ok_or(TerrainError::InvalidRegion)?;
-        *self = self.updated_layer_weights(&[(index, layer_id, value)])?;
+        let values = self.reweighted_layer_values(index, layer_id, value)?;
+        self.update_layer_values_at(index, &values)?;
         Ok(())
     }
 
@@ -100,6 +101,22 @@ impl TerrainChunk {
         value: i64,
     ) -> Result<(), TerrainError> {
         let index = vertex_offset(local_x, local_z).ok_or(TerrainError::InvalidRegion)?;
+        if i32::try_from(value).is_err() {
+            return Err(TerrainError::HeightOutOfRange);
+        }
+        let base = i64::from(self.base);
+        if value >= base
+            && value - base <= i64::from(u16::MAX)
+            && (value == base
+                || self
+                    .heights
+                    .iter()
+                    .enumerate()
+                    .any(|(candidate, height)| candidate != index && *height == 0))
+        {
+            self.heights[index] = (value - base) as u16;
+            return Ok(());
+        }
         let mut values = self.quantized_heights();
         values[index] = value;
         self.replace_heights_q(&values)
@@ -137,6 +154,7 @@ impl TerrainChunk {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn updated_layer_weights(
         &self,
         updates: &[(usize, u8, u8)],
@@ -254,6 +272,70 @@ impl TerrainChunk {
             weights,
             foliage: self.foliage.clone(),
         })
+    }
+
+    fn update_layer_values_at(
+        &mut self,
+        index: usize,
+        values: &BTreeMap<u8, u8>,
+    ) -> Result<(), TerrainError> {
+        if index >= VERTEX_COUNT
+            || values.contains_key(&u8::MAX)
+            || values
+                .values()
+                .map(|weight| u16::from(*weight))
+                .sum::<u16>()
+                != u16::from(u8::MAX)
+        {
+            return Err(TerrainError::InvalidRegion);
+        }
+
+        let mut used_ids = BTreeSet::new();
+        for (vertex, weights) in self.weights.iter().enumerate() {
+            if vertex == index {
+                used_ids.extend(
+                    values
+                        .iter()
+                        .filter_map(|(id, weight)| (*weight != 0).then_some(*id)),
+                );
+            } else {
+                used_ids.extend(self.palette.iter().enumerate().filter_map(|(slot, id)| {
+                    (*id != u8::MAX && weights[slot] != 0).then_some(*id)
+                }));
+            }
+        }
+        if used_ids.len() > TERRAIN_PALETTE_SIZE {
+            return Err(TerrainError::LayerPaletteFull);
+        }
+
+        let mut palette = self.palette;
+        for id in &mut palette {
+            if *id != u8::MAX && !used_ids.contains(&*id) {
+                *id = u8::MAX;
+            }
+        }
+        for id in used_ids {
+            if !palette.contains(&id) {
+                let Some(slot) = palette.iter().position(|slot| *slot == u8::MAX) else {
+                    return Err(TerrainError::LayerPaletteFull);
+                };
+                palette[slot] = id;
+            }
+        }
+
+        let mut weights = [0; TERRAIN_PALETTE_SIZE];
+        for (id, value) in values {
+            if *value != 0 {
+                let slot = palette
+                    .iter()
+                    .position(|slot_id| slot_id == id)
+                    .ok_or(TerrainError::LayerPaletteFull)?;
+                weights[slot] = *value;
+            }
+        }
+        self.palette = palette;
+        self.weights[index] = weights;
+        Ok(())
     }
 }
 
@@ -421,5 +503,17 @@ mod tests {
             chunk.palette().iter().filter(|id| **id != u8::MAX).count(),
             8
         );
+    }
+
+    #[test]
+    fn setters_keep_allocations_when_the_base_and_palette_stay_stable() {
+        let mut chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 0).unwrap();
+        let heights = chunk.heights.as_ptr();
+        chunk.set_height_q(1, 1, 1).unwrap();
+        assert_eq!(chunk.heights.as_ptr(), heights);
+
+        let weights = chunk.weights.as_ptr();
+        chunk.set_layer_weight(1, 1, 1, 64).unwrap();
+        assert_eq!(chunk.weights.as_ptr(), weights);
     }
 }
