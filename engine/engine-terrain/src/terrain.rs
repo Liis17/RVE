@@ -121,6 +121,9 @@ impl Terrain {
 
     pub fn read_heights_q(&self, rect: GridRect) -> Result<Vec<Option<i64>>, TerrainError> {
         let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         let mut values = Vec::with_capacity(len);
         for row in 0..height {
             let global_z = rect.min_z + row as i64;
@@ -137,6 +140,9 @@ impl Terrain {
         rect: GridRect,
     ) -> Result<Vec<Option<Vec<LayerWeight>>>, TerrainError> {
         let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         let mut values = Vec::with_capacity(len);
         for row in 0..height {
             let global_z = rect.min_z + row as i64;
@@ -150,6 +156,9 @@ impl Terrain {
 
     pub fn read_foliage(&self, rect: GridRect) -> Result<Vec<Option<FoliageCell>>, TerrainError> {
         let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         let mut values = Vec::with_capacity(len);
         for row in 0..height {
             let global_z = rect.min_z + row as i64;
@@ -166,6 +175,9 @@ impl Terrain {
         let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
         if values.len() != len {
             return Err(TerrainError::RegionBufferLength);
+        }
+        if len == 0 {
+            return Ok(());
         }
         if values.iter().any(|value| i32::try_from(*value).is_err()) {
             return Err(TerrainError::HeightOutOfRange);
@@ -206,6 +218,13 @@ impl Terrain {
         rect: GridRect,
         meters: &[f64],
     ) -> Result<(), TerrainError> {
+        let (_, _, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        if meters.len() != len {
+            return Err(TerrainError::RegionBufferLength);
+        }
+        if len == 0 {
+            return Ok(());
+        }
         let values = meters
             .iter()
             .map(|value| quantize_height(*value, self.desc.height_step))
@@ -230,12 +249,15 @@ impl Terrain {
         layer_id: u8,
         values: &[u8],
     ) -> Result<(), TerrainError> {
-        if self.desc.layer(layer_id).is_none() {
-            return Err(TerrainError::UnknownLayerId(layer_id));
-        }
         let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
         if values.len() != len {
             return Err(TerrainError::RegionBufferLength);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        if self.desc.layer(layer_id).is_none() {
+            return Err(TerrainError::UnknownLayerId(layer_id));
         }
 
         let mut updates = BTreeMap::<ChunkCoord, BTreeMap<usize, BTreeMap<u8, u8>>>::new();
@@ -296,6 +318,9 @@ impl Terrain {
         let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
         if values.len() != len {
             return Err(TerrainError::RegionBufferLength);
+        }
+        if len == 0 {
+            return Ok(());
         }
         for cell in values {
             if cell.type_id != u8::MAX && self.desc.foliage_type(cell.type_id).is_none() {

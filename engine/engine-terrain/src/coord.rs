@@ -2,6 +2,8 @@ use std::fmt;
 
 pub const CHUNK_CELLS: usize = 256;
 pub const CHUNK_VERTICES: usize = CHUNK_CELLS + 1;
+const MAX_REGION_SIDE: usize = 4_096;
+const MAX_REGION_ELEMENTS: usize = 1_048_576;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ChunkCoord {
@@ -77,7 +79,25 @@ impl GridRect {
         }
         let width = usize::try_from(self.max_x.checked_sub(self.min_x)?).ok()?;
         let height = usize::try_from(self.max_z.checked_sub(self.min_z)?).ok()?;
+        if width > MAX_REGION_SIDE || height > MAX_REGION_SIDE {
+            return None;
+        }
         let len = width.checked_mul(height)?;
+        if len > MAX_REGION_ELEMENTS {
+            return None;
+        }
         Some((width, height, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GridRect;
+
+    #[test]
+    fn grid_rect_rejects_oversized_sides_and_area() {
+        assert_eq!(GridRect::new(0, 0, i64::MAX, 1).dimensions(), None);
+        assert_eq!(GridRect::new(0, 0, 0, i64::MAX).dimensions(), None);
+        assert_eq!(GridRect::new(0, 0, 4_096, 4_096).dimensions(), None);
     }
 }

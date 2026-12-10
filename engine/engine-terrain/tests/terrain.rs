@@ -184,6 +184,25 @@ fn region_reads_and_writes_leave_holes_as_none() {
 }
 
 #[test]
+fn empty_regions_return_before_reading_or_validating_payloads() {
+    let mut terrain = terrain(&[ChunkCoord::new(0, 0)], 1);
+    let empty_width = rect(10, 10, 10, 11);
+    let empty_height = rect(10, 10, 11, 10);
+
+    assert!(terrain.read_heights_q(empty_width).unwrap().is_empty());
+    assert!(terrain.read_layer_weights(empty_width).unwrap().is_empty());
+    assert!(terrain.read_foliage(empty_width).unwrap().is_empty());
+    assert!(terrain.read_heights_q(empty_height).unwrap().is_empty());
+
+    terrain.write_heights_q(empty_width, &[]).unwrap();
+    terrain.write_heights_meters(empty_width, &[]).unwrap();
+    terrain
+        .write_layer_weights(empty_width, u8::MAX, &[])
+        .unwrap();
+    terrain.write_foliage(empty_width, &[]).unwrap();
+}
+
+#[test]
 fn add_chunk_copies_one_neighbor_edge_and_two_neighbors_corner() {
     let west = ChunkCoord::new(-1, 0);
     let mut one_neighbor = terrain(&[west], 2);
