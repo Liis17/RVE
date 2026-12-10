@@ -45,6 +45,9 @@ impl fmt::Display for ChunkCoord {
 pub fn global_vertex_location(index: i64) -> Option<(i32, u16)> {
     let chunk = index.div_euclid(CHUNK_CELLS as i64);
     let local = index.rem_euclid(CHUNK_CELLS as i64);
+    if chunk == i64::from(i32::MAX) + 1 && local == 0 {
+        return Some((i32::MAX, CHUNK_CELLS as u16));
+    }
     Some((i32::try_from(chunk).ok()?, local as u16))
 }
 
