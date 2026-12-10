@@ -474,7 +474,8 @@ mod tests {
 
     #[test]
     fn audio_cache_encoder_dependency_versions_match_the_lockfile() {
-        let lockfile = include_str!("../../../Cargo.lock");
+        // Windows checkout may convert Cargo.lock to CRLF.
+        let lockfile = include_str!("../../../Cargo.lock").replace("\r\n", "\n");
         assert!(lockfile.contains(&format!(
             "name = \"lewton\"\nversion = \"{}\"",
             super::LEWTON_VERSION
