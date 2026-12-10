@@ -15,7 +15,7 @@ use engine_resources::{
 };
 use engine_scene::{
     CameraSettings, ComponentKind, CubeLut, MaterialAsset, ParamKind, PhysicsMaterialSettings,
-    PostProcessSettings,
+    PostProcessSettings, SoundEvent,
 };
 use engine_scene::{
     ParamSchema, ParamValue, PrefabTemplate, SceneAsset, SceneDocument, SceneError, SceneObject,
@@ -732,6 +732,30 @@ fn record_asset_recursive(
                     trace.record_list_archive(&dependency, owner, archive);
                 }
             }
+        }
+    }
+
+    if extension_is(path.as_str(), "rvesound") {
+        let source = read_asset_text(sources, path, "звуковое событие")?;
+        let event: SoundEvent = toml::from_str(&source)
+            .map_err(|error| BuildError::input(format!("звуковое событие /{path}: {error}")))?;
+        for dependency in event.dependencies() {
+            note_dependency(
+                walk.trace.as_deref_mut(),
+                owner,
+                path,
+                dependency,
+                "клип или микс звукового события",
+            );
+            record_asset_recursive(
+                usages,
+                sources,
+                dependency,
+                owner,
+                list_archive,
+                visited,
+                walk,
+            )?;
         }
     }
 
@@ -2496,6 +2520,7 @@ mod material_asset_tests {
     }
 
     const MATERIAL: &str = "shader = \"/shaders/surface.rveshader\"\n[properties]\ntint = [0.8, 0.7, 0.6]\nalbedo = \"/textures/checker.png\"\n";
+    const SOUND_EVENT: &str = "mix = \"/mixes/room.rvemix\"\nroot = { layer = { children = [{ clip = { path = \"/audio/soft.wav\" } }, { random = { weights = [1.0], children = [{ clip = { path = \"/audio/step.ogg\" } }] } }] } }\n";
     const SHADER: &str = "[shader]\nlighting = \"lit\"\n[[properties]]\nname = \"tint\"\ntype = \"color\"\ndefault = [1.0, 1.0, 1.0]\n[[properties]]\nname = \"albedo\"\ntype = \"texture\"\ndefault = \"/textures/fallback.png\"\ncolor_space = \"srgb\"\n---\nvoid surface(inout Surface s) { s.albedo = sample_albedo(s.uv).rgb * tint; }\n";
 
     #[test]
@@ -2536,6 +2561,33 @@ mod material_asset_tests {
             error.to_string().contains("shaders/surface.rveshader"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn sound_event_packs_its_nested_clips_and_mix_with_its_scene() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-sound-event").unwrap();
+        project(root.path(), "");
+        let scene = "[[assets]]\npath = \"/audio/step.rvesound\"\n";
+        write(
+            root.path(),
+            "scenes/main.rvescene",
+            &format!("{scene}[[objects]]\nid = \"camera\"\n[objects.camera]\n"),
+        );
+        write(root.path(), "audio/step.rvesound", SOUND_EVENT);
+        write(root.path(), "audio/soft.wav", "soft clip");
+        write(root.path(), "audio/step.ogg", "step clip");
+        write(root.path(), "mixes/room.rvemix", "mix bytes");
+
+        let build = prepare_project(root.path()).unwrap();
+        for asset in [
+            "/audio/step.rvesound",
+            "/audio/soft.wav",
+            "/audio/step.ogg",
+            "/mixes/room.rvemix",
+        ] {
+            assert!(build.files.contains_key(&path(asset)), "{asset}");
+            assert_eq!(build.assignments[&path(asset)], "scene-main", "{asset}");
+        }
     }
 
     #[test]

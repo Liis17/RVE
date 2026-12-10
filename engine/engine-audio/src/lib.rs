@@ -18,6 +18,7 @@
 pub mod bridge;
 pub mod decode;
 mod effects;
+mod event;
 pub mod mixer;
 #[cfg(feature = "device")]
 pub mod output;
@@ -32,7 +33,10 @@ pub use virtual_voices::MAX_VIRTUAL_VOICES;
 
 use decode::{MAX_CLIP_FILE_BYTES, decode};
 use engine_resources::{ResourceHandle, ResourceRequest};
-use engine_scene::{AudioGroup, AudioGroupEffects, VoiceId};
+use engine_scene::{
+    AudioGroup, AudioGroupEffects, AudioRolloff, MAX_AUDIO_PITCH, MAX_AUDIO_VOLUME, SoundEvent,
+    VoiceId, evaluate_curve,
+};
 use flume::Selector;
 use flume::{Receiver, Sender, TrySendError};
 #[cfg(feature = "device")]
@@ -43,7 +47,7 @@ use output::{Channels, Reconnect, Signals};
 #[cfg(feature = "device")]
 use rtrb::{Consumer, RingBuffer};
 use rtrb::{Producer, PushError};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::path::Path;
@@ -67,6 +71,7 @@ const IDLE_POLL: Duration = Duration::from_millis(500);
 const COMMAND_CAPACITY: usize = 1024;
 /// Кольцо команд микшера (поток `rve-audio` → callback).
 const MIXER_CAPACITY: usize = 1024;
+pub const MAX_EVENT_CHILD_VOICES: usize = 2048;
 
 #[derive(Clone, Debug, Default)]
 pub struct AudioConfig {
@@ -119,6 +124,16 @@ pub(crate) enum Command {
         path: String,
         request: PlayRequest,
     },
+    PlayEvent {
+        voice: VoiceId,
+        emitter: usize,
+        path: String,
+        event: Option<Arc<SoundEvent>>,
+        volume: f32,
+        fade_in: f32,
+        params: BTreeMap<String, f32>,
+        has_position: bool,
+    },
     Stop(VoiceId),
     FadeOut {
         voice: VoiceId,
@@ -130,6 +145,11 @@ pub(crate) enum Command {
     SetVoiceVolume {
         voice: VoiceId,
         volume: f32,
+    },
+    SetParam {
+        voice: VoiceId,
+        name: String,
+        value: f32,
     },
     SetGroupVolume {
         group: AudioGroup,
@@ -229,6 +249,39 @@ impl AudioHandle {
         self.start(voice, path, request, Some(position))
     }
 
+    /// Запускает звуковое событие. Дерево события разрешает только поток `rve-audio`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_event(
+        &self,
+        voice: VoiceId,
+        path: &str,
+        event: Option<Arc<SoundEvent>>,
+        volume: f32,
+        fade_in: f32,
+        params: BTreeMap<String, f32>,
+        position: Option<[f32; 3]>,
+    ) -> Result<(), AudioError> {
+        let mut lanes = self.locked();
+        let emitter = lanes.allocate(voice)?;
+        if let Some(position) = position {
+            self.spatial.set_emitter(emitter, position);
+        }
+        let sent = self.send(Command::PlayEvent {
+            voice,
+            emitter,
+            path: path.to_owned(),
+            event,
+            volume,
+            fade_in,
+            params,
+            has_position: position.is_some(),
+        });
+        if sent.is_err() {
+            lanes.rollback(emitter, voice);
+        }
+        sent
+    }
+
     fn start(
         &self,
         voice: VoiceId,
@@ -281,6 +334,19 @@ impl AudioHandle {
 
     pub fn set_voice_volume(&self, voice: VoiceId, volume: f32) -> Result<(), AudioError> {
         self.send(Command::SetVoiceVolume { voice, volume })
+    }
+
+    pub fn set_param(
+        &self,
+        voice: VoiceId,
+        name: impl Into<String>,
+        value: f32,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetParam {
+            voice,
+            name: name.into(),
+            value,
+        })
     }
 
     pub fn set_group_volume(&self, group: AudioGroup, volume: f32) -> Result<(), AudioError> {
@@ -375,10 +441,19 @@ pub struct AudioEngine {
     lanes: Arc<Mutex<Lanes>>,
     spatial: Arc<Spatial>,
     stopping: Arc<AtomicBool>,
+    random_seed: u64,
 }
 
 impl AudioEngine {
     pub fn new(config: AudioConfig) -> (Self, AudioHandle) {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos() as u64);
+        Self::new_with_seed(config, seed)
+    }
+
+    /// Как [`Self::new`], но с явным seed для воспроизводимого выбора узлов `random`.
+    pub fn new_with_seed(config: AudioConfig, random_seed: u64) -> (Self, AudioHandle) {
         let (command_tx, commands) = flume::bounded(COMMAND_CAPACITY);
         let (events_tx, events_rx) = flume::unbounded();
         let lanes = Arc::new(Mutex::new(Lanes::default()));
@@ -402,6 +477,7 @@ impl AudioEngine {
             lanes,
             spatial,
             stopping,
+            random_seed,
         };
         (engine, handle)
     }
@@ -416,6 +492,7 @@ impl AudioEngine {
             lanes,
             spatial,
             stopping,
+            random_seed,
         } = self;
         let (decode_tx, decode_rx) = flume::unbounded::<DecodeJob>();
         let (decoded_tx, decoded_rx) = flume::unbounded::<Decoded>();
@@ -464,6 +541,7 @@ impl AudioEngine {
             decode_tx,
             streamer.is_ok().then_some(stream_tx),
             now,
+            random_seed,
         );
         #[cfg(feature = "device")]
         let mut device = Device::new(open, events_tx.clone(), now);
@@ -582,6 +660,22 @@ struct LogicalVoice {
     started_before: bool,
 }
 
+struct EventVoice {
+    path: String,
+    event: Arc<SoundEvent>,
+    emitter: usize,
+    request: PlayRequest,
+    params: BTreeMap<String, f32>,
+    children: HashSet<VoiceId>,
+    ended: bool,
+}
+
+struct EventChild {
+    parent: VoiceId,
+    active: bool,
+    modifiers: event::ResolvedClip,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlaybackLocation {
     Starting,
@@ -662,6 +756,12 @@ struct Core {
     cache_bytes: usize,
     failed: HashSet<String>,
     voices: HashMap<VoiceId, LogicalVoice>,
+    event_voices: HashMap<VoiceId, EventVoice>,
+    event_children: HashMap<VoiceId, EventChild>,
+    event_random_history: HashMap<(String, usize), usize>,
+    failed_events: HashSet<String>,
+    failed_event_params: HashSet<(String, String)>,
+    random_state: u64,
     /// Логические голоса уже завершены, но слот излучателя ждёт последнего возврата callback-а.
     terminal_slots: HashMap<VoiceId, usize>,
     mixer: Option<Producer<MixerCommand>>,
@@ -730,7 +830,48 @@ fn remember<T>(entries: &mut Vec<(AudioGroup, T)>, group: AudioGroup, value: T) 
     }
 }
 
+fn request_for_event_clip(
+    mut request: PlayRequest,
+    modifiers: &event::ResolvedClip,
+    params: &BTreeMap<String, f32>,
+) -> PlayRequest {
+    let volume_curve = modifiers
+        .volume_curves
+        .iter()
+        .map(|curve| evaluate_curve(curve, params.get(&curve.param).copied().unwrap_or_default()))
+        .product::<f32>();
+    let pitch_curve = modifiers
+        .pitch_curves
+        .iter()
+        .map(|curve| evaluate_curve(curve, params.get(&curve.param).copied().unwrap_or_default()))
+        .product::<f32>();
+    request.volume = (request.volume * 10.0_f32.powf(modifiers.volume_db / 20.0) * volume_curve)
+        .clamp(0.0, MAX_AUDIO_VOLUME);
+    request.pitch =
+        (request.pitch * modifiers.pitch * pitch_curve).clamp(f32::MIN_POSITIVE, MAX_AUDIO_PITCH);
+    request
+}
+
+fn event_request_gain(
+    request: PlayRequest,
+    emitter: usize,
+    spatial: &Spatial,
+    group_gain: f32,
+) -> f32 {
+    let position = spatial.emitter(emitter).unwrap_or([0.0; 3]);
+    let listener = spatial.listener().unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]));
+    audibility(
+        position,
+        listener,
+        request.spatial,
+        request.spatial_blend,
+        request.rolloff,
+        request.volume * group_gain,
+    )
+}
+
 impl Core {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         lanes: Arc<Mutex<Lanes>>,
         spatial: Arc<Spatial>,
@@ -739,6 +880,7 @@ impl Core {
         decode_tx: Sender<DecodeJob>,
         stream_tx: Option<Sender<StreamJob>>,
         now: Instant,
+        random_seed: u64,
     ) -> Self {
         Self {
             lanes,
@@ -750,6 +892,12 @@ impl Core {
             cache_bytes: 0,
             failed: HashSet::new(),
             voices: HashMap::new(),
+            event_voices: HashMap::new(),
+            event_children: HashMap::new(),
+            event_random_history: HashMap::new(),
+            failed_events: HashSet::new(),
+            failed_event_params: HashSet::new(),
+            random_state: random_seed,
             terminal_slots: HashMap::new(),
             mixer: None,
             outbox: VecDeque::new(),
@@ -780,11 +928,34 @@ impl Core {
                 path,
                 request,
             } => self.play(voice, emitter, path, request),
+            Command::PlayEvent {
+                voice,
+                emitter,
+                path,
+                event,
+                volume,
+                fade_in,
+                params,
+                has_position,
+            } => self.play_event(
+                voice,
+                emitter,
+                path,
+                event,
+                volume,
+                fade_in,
+                params,
+                has_position,
+            ),
             Command::Stop(voice) => self.stop(voice, 0.005),
             Command::FadeOut { voice, seconds } => {
                 self.stop(voice, seconds.max(0.005));
             }
             Command::StopAll => {
+                let events: Vec<_> = self.event_voices.keys().copied().collect();
+                for voice in events {
+                    self.stop_event(voice, 0.005);
+                }
                 let voices: Vec<_> = self.voices.keys().copied().collect();
                 for voice in voices {
                     self.stop(voice, 0.005);
@@ -800,11 +971,17 @@ impl Core {
                 self.send_mixer(MixerCommand::SetMonoOutput(mono));
             }
             Command::SetVoiceVolume { voice, volume } => {
+                if let Some(event) = self.event_voices.get_mut(&voice) {
+                    event.request.volume = volume;
+                    self.update_event_children(voice);
+                    return true;
+                }
                 if let Some(voice) = self.voices.get_mut(&voice) {
                     voice.request.volume = volume;
                 }
                 self.send_mixer(MixerCommand::SetVoiceVolume { voice, volume });
             }
+            Command::SetParam { voice, name, value } => self.set_event_param(voice, name, value),
             Command::SetGroupVolume { group, volume } => {
                 remember(&mut self.settings.volumes, group, volume);
                 self.send_mixer(MixerCommand::SetGroupVolume { group, volume });
@@ -833,7 +1010,7 @@ impl Core {
     }
 
     fn play(&mut self, voice: VoiceId, emitter: usize, path: String, request: PlayRequest) {
-        if self.voices.contains_key(&voice) {
+        if self.voices.contains_key(&voice) || self.event_voices.contains_key(&voice) {
             return;
         }
         let metadata = self.stream_metadata.get(&path).cloned();
@@ -880,7 +1057,295 @@ impl Core {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn play_event(
+        &mut self,
+        voice: VoiceId,
+        emitter: usize,
+        path: String,
+        event: Option<Arc<SoundEvent>>,
+        volume: f32,
+        fade_in: f32,
+        initial_params: BTreeMap<String, f32>,
+        has_position: bool,
+    ) {
+        if self.voices.contains_key(&voice) || self.event_voices.contains_key(&voice) {
+            return;
+        }
+        let Some(event) = event else {
+            if self.failed_events.insert(path.clone()) {
+                let message = format!("звуковое событие {path} отсутствует в каталоге");
+                log::warn!("{message}");
+                let _ = self.events.send(AudioEvent::Failed(message));
+            }
+            let _ = self.events.send(AudioEvent::VoiceEnded(voice));
+            self.lanes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(voice);
+            return;
+        };
+        let mut params = event.parameter_defaults();
+        for (name, value) in initial_params {
+            self.apply_event_param(&path, &event, &mut params, &name, value);
+        }
+        let mut request = PlayRequest {
+            group: event.group,
+            volume,
+            looping: event.looping,
+            spatial: (has_position && event.spatial_blend > 0.0).then_some(Distances {
+                min: event.min_distance,
+                max: event.max_distance,
+            }),
+            spatial_blend: event.spatial_blend,
+            rolloff: match event.rolloff {
+                AudioRolloff::Inverse => Rolloff::Inverse,
+                AudioRolloff::Linear => Rolloff::Linear,
+            },
+            pitch: event.pitch,
+            force_mono: event.force_mono,
+            fade_in,
+            stream: event.stream,
+        };
+        if !has_position {
+            request.spatial = None;
+        }
+        self.event_voices.insert(
+            voice,
+            EventVoice {
+                path: path.clone(),
+                event: Arc::clone(&event),
+                emitter,
+                request,
+                params: params.clone(),
+                children: HashSet::new(),
+                ended: false,
+            },
+        );
+        let resolved = event::resolve(
+            &path,
+            &event,
+            &params,
+            &mut self.random_state,
+            &mut self.event_random_history,
+        );
+        for clip in resolved {
+            self.start_event_child(voice, clip);
+        }
+        if self
+            .event_voices
+            .get(&voice)
+            .is_some_and(|event| event.children.is_empty())
+        {
+            self.terminal_event(voice);
+        }
+    }
+
+    fn start_event_child(&mut self, parent: VoiceId, modifiers: event::ResolvedClip) {
+        let Some(event) = self.event_voices.get(&parent) else {
+            return;
+        };
+        let emitter = event.emitter;
+        let params = event.params.clone();
+        let request = request_for_event_clip(event.request, &modifiers, &params);
+        let active_children = self
+            .event_children
+            .values()
+            .filter(|child| child.active)
+            .count();
+        if active_children >= MAX_EVENT_CHILD_VOICES {
+            let victim = self
+                .event_children
+                .iter()
+                .filter(|(_, child)| child.active)
+                .filter_map(|(&id, _)| {
+                    let voice = self.voices.get(&id)?;
+                    (!voice.request.looping).then_some((id, self.voice_gain(voice)))
+                })
+                .min_by(|left, right| left.1.total_cmp(&right.1));
+            let Some((victim, gain)) = victim else {
+                return;
+            };
+            if !request.looping
+                && event_request_gain(
+                    request,
+                    emitter,
+                    &self.spatial,
+                    self.settings.group_gain(request.group),
+                ) < gain
+            {
+                return;
+            }
+            self.terminal_voice(victim);
+        }
+        let child = VoiceId::allocate();
+        if let Some(event) = self.event_voices.get_mut(&parent) {
+            event.children.insert(child);
+        }
+        self.event_children.insert(
+            child,
+            EventChild {
+                parent,
+                active: true,
+                modifiers,
+            },
+        );
+        let path = self.event_children[&child].modifiers.path.clone();
+        self.play(child, emitter, path, request);
+    }
+
+    fn apply_event_param(
+        &mut self,
+        path: &str,
+        event: &SoundEvent,
+        params: &mut BTreeMap<String, f32>,
+        name: &str,
+        value: f32,
+    ) -> bool {
+        let Some(parameter) = event.parameters.get(name) else {
+            self.event_param_failed(path, name, "неизвестный параметр");
+            return false;
+        };
+        if !value.is_finite() || !(parameter.min..=parameter.max).contains(&value) {
+            self.event_param_failed(path, name, "значение вне диапазона");
+            return false;
+        }
+        params.insert(name.to_owned(), value);
+        true
+    }
+
+    fn event_param_failed(&mut self, path: &str, name: &str, reason: &str) {
+        let key = (path.to_owned(), name.to_owned());
+        if self.failed_event_params.insert(key) {
+            let message = format!("звуковое событие {path}: параметр `{name}` {reason}");
+            log::warn!("{message}");
+            let _ = self.events.send(AudioEvent::Failed(message));
+        }
+    }
+
+    fn set_event_param(&mut self, voice: VoiceId, name: String, value: f32) {
+        let Some((path, event)) = self
+            .event_voices
+            .get(&voice)
+            .map(|event| (event.path.clone(), Arc::clone(&event.event)))
+        else {
+            return;
+        };
+        let mut params = self.event_voices[&voice].params.clone();
+        if !self.apply_event_param(&path, &event, &mut params, &name, value) {
+            return;
+        }
+        self.event_voices.get_mut(&voice).unwrap().params = params;
+        self.update_event_children(voice);
+    }
+
+    fn update_event_children(&mut self, parent: VoiceId) {
+        let Some((request, params, children)) = self.event_voices.get(&parent).map(|event| {
+            (
+                event.request,
+                event.params.clone(),
+                event.children.iter().copied().collect::<Vec<_>>(),
+            )
+        }) else {
+            return;
+        };
+        for child in children {
+            let Some(modifiers) = self
+                .event_children
+                .get(&child)
+                .map(|child| &child.modifiers)
+            else {
+                continue;
+            };
+            let request = request_for_event_clip(request, modifiers, &params);
+            if let Some(voice) = self.voices.get_mut(&child) {
+                voice.request.volume = request.volume;
+                voice.request.pitch = request.pitch;
+            }
+            self.send_mixer(MixerCommand::SetVoiceVolume {
+                voice: child,
+                volume: request.volume,
+            });
+            self.send_mixer(MixerCommand::SetVoicePitch {
+                voice: child,
+                pitch: request.pitch,
+            });
+        }
+    }
+
+    fn terminal_event(&mut self, parent: VoiceId) {
+        let Some(event) = self.event_voices.get_mut(&parent) else {
+            return;
+        };
+        if event.ended {
+            return;
+        }
+        event.ended = true;
+        let _ = self.events.send(AudioEvent::VoiceEnded(parent));
+        self.release_event_if_idle(parent);
+    }
+
+    fn stop_event(&mut self, parent: VoiceId, seconds: f32) {
+        let children = self
+            .event_voices
+            .get(&parent)
+            .map(|event| event.children.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if children.is_empty() {
+            self.terminal_event(parent);
+        } else {
+            for child in children {
+                self.stop(child, seconds);
+            }
+        }
+    }
+
+    fn release_event_if_idle(&mut self, parent: VoiceId) {
+        let pending = self
+            .event_children
+            .values()
+            .any(|child| child.parent == parent);
+        if pending
+            || !self
+                .event_voices
+                .get(&parent)
+                .is_some_and(|event| event.ended)
+        {
+            return;
+        }
+        self.event_voices.remove(&parent);
+        self.lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release(parent);
+    }
+
+    fn voice_gain(&self, voice: &LogicalVoice) -> f32 {
+        let Some(metadata) = voice.metadata.as_ref() else {
+            return voice.request.volume * self.settings.group_gain(voice.request.group);
+        };
+        let position = self.position_frames(voice);
+        let envelope = envelope_gain(&metadata.envelope, position, metadata.sample_rate);
+        let emitter = self.spatial.emitter(voice.emitter).unwrap_or([0.0; 3]);
+        let listener = self
+            .spatial
+            .listener()
+            .unwrap_or(([0.0; 3], [0.0; 3], [0.0; 3]));
+        audibility(
+            emitter,
+            listener,
+            voice.request.spatial,
+            voice.request.spatial_blend,
+            voice.request.rolloff,
+            voice.request.volume * self.settings.group_gain(voice.request.group) * envelope,
+        )
+    }
+
     fn stop(&mut self, id: VoiceId, seconds: f32) {
+        if self.event_voices.contains_key(&id) {
+            self.stop_event(id, seconds);
+            return;
+        }
         let Some(voice) = self.voices.get_mut(&id) else {
             return;
         };
@@ -1202,6 +1667,7 @@ impl Core {
     }
 
     fn terminal_voice(&mut self, voice: VoiceId) {
+        let parent = self.event_children.get(&voice).map(|child| child.parent);
         let Some(entry) = self.voices.remove(&voice) else {
             return;
         };
@@ -1217,8 +1683,21 @@ impl Core {
             .retain(|_, opening| opening.voice != voice);
         self.ready_streams.retain(|ready| ready.voice != voice);
         self.terminal_slots.insert(voice, entry.emitter);
-        let _ = self.events.send(AudioEvent::VoiceEnded(voice));
+        if let Some(parent) = parent {
+            if let Some(child) = self.event_children.get_mut(&voice) {
+                child.active = false;
+            }
+            if let Some(event) = self.event_voices.get_mut(&parent) {
+                event.children.remove(&voice);
+                if event.children.is_empty() {
+                    self.terminal_event(parent);
+                }
+            }
+        } else {
+            let _ = self.events.send(AudioEvent::VoiceEnded(voice));
+        }
         self.release_if_idle(voice);
+        self.release_event_child_if_idle(voice);
     }
 
     fn release_if_idle(&mut self, voice: VoiceId) {
@@ -1234,6 +1713,20 @@ impl Core {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .release(voice);
+        }
+    }
+
+    fn release_event_child_if_idle(&mut self, voice: VoiceId) {
+        if self.voices.contains_key(&voice)
+            || self
+                .playbacks
+                .values()
+                .any(|playback| playback.voice == voice)
+        {
+            return;
+        }
+        if let Some(child) = self.event_children.remove(&voice) {
+            self.release_event_if_idle(child.parent);
         }
     }
 
@@ -1375,6 +1868,7 @@ impl Core {
             .is_some_and(|playback| playback.ended && playback.retired);
         if finished && let Some(playback) = self.playbacks.remove(&playback_id) {
             self.release_if_idle(playback.voice);
+            self.release_event_child_if_idle(playback.voice);
         }
     }
 

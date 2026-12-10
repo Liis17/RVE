@@ -5,7 +5,10 @@
 
 use crate::{AudioError, AudioEvent, AudioHandle, Distances, PlayRequest, Rolloff};
 use engine_scene::world::ObjectHandle;
-use engine_scene::{AudioRequest, AudioRolloff, AudioSourceComponent, ClipParams, VoiceId, World};
+use engine_scene::{
+    AudioRequest, AudioRolloff, AudioSourceComponent, ClipParams, SOUND_EVENT_EXTENSION,
+    SoundEventCatalog, VoiceId, World,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Расстояния клипов скриптов, запущенных с позицией.
@@ -18,6 +21,7 @@ pub struct AudioBridge {
     handle: AudioHandle,
     /// `[[assets]]` сцены; клип вне набора проигрывается, но получает предупреждение.
     declared: HashSet<String>,
+    sound_events: SoundEventCatalog,
     /// Текущий голос каждого источника.
     sources: HashMap<ObjectHandle, VoiceId>,
     /// Громкость, заданная `set_sound_volume`; применяется к текущему и следующим запускам.
@@ -43,6 +47,7 @@ impl AudioBridge {
         Self {
             handle,
             declared: HashSet::new(),
+            sound_events: SoundEventCatalog::default(),
             sources: HashMap::new(),
             volumes: HashMap::new(),
             emitters: HashMap::new(),
@@ -55,7 +60,8 @@ impl AudioBridge {
 
     /// Запоминает `[[assets]]`, предзагружает клипы источников и запускает `play_on_start`.
     /// Позиции берутся из мировых матриц: вызывающий пересчитывает их до `start`.
-    pub fn start(&mut self, world: &World) {
+    pub fn start(&mut self, world: &World, sound_events: &SoundEventCatalog) {
+        self.sound_events = sound_events.clone();
         self.declared = world
             .asset_paths()
             .iter()
@@ -83,7 +89,8 @@ impl AudioBridge {
     /// Дополняет объявленные ассеты и предзагрузку клипами мира после замены сцены. Источники
     /// сохраняемых объектов продолжают играть; запуск `play_on_start` добавленных объектов
     /// делает вызывающий код через [`Self::apply`].
-    pub fn scene_replaced(&mut self, world: &World) {
+    pub fn scene_replaced(&mut self, world: &World, sound_events: &SoundEventCatalog) {
+        self.sound_events.extend(sound_events);
         self.declared.extend(
             world
                 .asset_paths()
@@ -100,8 +107,20 @@ impl AudioBridge {
             .filter_map(|object| object.audio_source.as_ref())
             // Стрим-клипы не попадают в кеш: их предзагрузка держала бы весь клип в памяти.
             .filter(|audio| !audio.stream)
+            .filter(|audio| !is_sound_event_path(audio.clip.as_str()))
             .map(|audio| audio.clip.as_str().to_owned())
             .collect();
+        clips.extend(
+            self.sound_events
+                .iter()
+                .filter(|(_, event)| !event.stream)
+                .flat_map(|(_, event)| {
+                    event
+                        .clip_paths()
+                        .into_iter()
+                        .map(|path| path.as_str().to_owned())
+                }),
+        );
         clips.sort();
         clips.dedup();
         if let Err(error) = self.handle.preload(clips) {
@@ -155,6 +174,10 @@ impl AudioBridge {
                     self.followers.remove(&voice);
                     self.handle.set_emitter(voice, position);
                 }
+                AudioRequest::SetParam { voice, name, value } => {
+                    let result = self.handle.set_param(voice, name, value);
+                    self.note(result, "параметр звукового события");
+                }
                 AudioRequest::SetGroupVolume { group, volume } => {
                     let result = self.handle.set_group_volume(group, volume);
                     self.note(result, "громкость группы");
@@ -181,6 +204,29 @@ impl AudioBridge {
             None => None,
         };
         let position = params.position.or(follow_position);
+        if is_sound_event_path(path) {
+            let event = self.sound_events.get_shared(path);
+            let spatial = event.as_ref().map_or(params.spatial_blend > 0.0, |event| {
+                event.spatial_blend > 0.0
+            });
+            let position = spatial.then_some(position).flatten();
+            let result = self.handle.play_event(
+                voice,
+                path,
+                event,
+                params.volume,
+                params.fade_in,
+                Default::default(),
+                position,
+            );
+            if result.is_ok()
+                && let Some(object) = params.follow
+            {
+                self.followers.insert(voice, object);
+            }
+            self.note(result, &format!("воспроизведение события /{path}"));
+            return;
+        }
         let spatial = (position.is_some() && params.spatial_blend > 0.0).then_some(Distances {
             min: params.min_distance,
             max: params.max_distance,
@@ -218,8 +264,11 @@ impl AudioBridge {
         if world.active_in_hierarchy(object) != Some(true) {
             return;
         }
+        let sound_event = is_sound_event_path(audio.clip.as_str());
+        let event = self.sound_events.get_shared(audio.clip.as_str());
+        let looping = event.as_ref().map_or(audio.looping, |event| event.looping);
         if let Some(&current) = self.sources.get(&object) {
-            if audio.looping {
+            if looping {
                 return;
             }
             // Старый голос остаётся в таблице, пока не остановлен: иначе два голоса звучали бы разом.
@@ -229,12 +278,33 @@ impl AudioBridge {
             self.sources.remove(&object);
         }
         let volume = self.volumes.get(&object).copied().unwrap_or(audio.volume);
-        let request = source_request(audio, volume);
-        let result = match source_position(world, object, audio) {
-            Some(position) => self
-                .handle
-                .play_at(voice, audio.clip.as_str(), request, position),
-            None => self.handle.play(voice, audio.clip.as_str(), request),
+        let position = if sound_event {
+            let spatial = event
+                .as_ref()
+                .map_or(audio.spatial_blend > 0.0, |event| event.spatial_blend > 0.0);
+            spatial.then(|| world_position(world, object)).flatten()
+        } else {
+            source_position(world, object, audio)
+        };
+        let result = if sound_event {
+            self.handle.play_event(
+                voice,
+                audio.clip.as_str(),
+                event,
+                volume,
+                audio.fade_in,
+                audio.params.clone(),
+                position,
+            )
+        } else {
+            let request = source_request(audio, volume);
+            match position {
+                Some(position) => {
+                    self.handle
+                        .play_at(voice, audio.clip.as_str(), request, position)
+                }
+                None => self.handle.play(voice, audio.clip.as_str(), request),
+            }
         };
         if result.is_ok() {
             self.sources.insert(object, voice);
@@ -333,7 +403,14 @@ impl AudioBridge {
                 stale.push(object);
                 continue;
             };
-            if audio.spatial_blend <= 0.0 {
+            let spatial = if is_sound_event_path(audio.clip.as_str()) {
+                self.sound_events
+                    .get(audio.clip.as_str())
+                    .map_or(audio.spatial_blend > 0.0, |event| event.spatial_blend > 0.0)
+            } else {
+                audio.spatial_blend > 0.0
+            };
+            if !spatial {
                 continue;
             }
             match world.world_matrix(object) {
@@ -389,6 +466,13 @@ fn source_position(
         return None;
     }
     world_position(world, object)
+}
+
+fn is_sound_event_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(SOUND_EVENT_EXTENSION))
 }
 
 /// Позиция объекта по последней мировой матрице; `None`, если матрицы нет или она не конечна.

@@ -17,6 +17,7 @@ pub mod physics_material;
 pub mod post_process;
 pub mod prefab;
 pub mod shader_asset;
+pub mod sound_asset;
 pub mod transform;
 pub mod ui_canvas;
 pub mod world;
@@ -54,6 +55,12 @@ pub use shader_asset::{
     MAX_NUMERIC_SHADER_PROPERTIES, MAX_TEXTURE_SHADER_PROPERTIES, ShaderAsset, ShaderAssetError,
     ShaderColorSpace, ShaderLighting, ShaderProperty, ShaderPropertyDefault, ShaderPropertyKind,
     ShaderPropertyLayout, ShaderSchema, TextureFallback,
+};
+pub use sound_asset::{
+    MAX_SOUND_CURVE_POINTS, MAX_SOUND_EVENT_DEPTH, MAX_SOUND_EVENT_NODES,
+    MAX_SOUND_EVENT_PARAMETERS, SOUND_EVENT_EXTENSION, SoundClipNode, SoundCurve, SoundEvent,
+    SoundEventCatalog, SoundLayerNode, SoundModifiers, SoundNode, SoundParameter, SoundRandomNode,
+    SoundSwitchCase, SoundSwitchNode, evaluate_curve,
 };
 pub use ui_canvas::UiCanvasComponent;
 

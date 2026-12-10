@@ -40,6 +40,10 @@ fn request(looping: bool) -> PlayRequest {
     }
 }
 
+fn sound_event(text: &str) -> Arc<SoundEvent> {
+    Arc::new(toml::from_str(text).unwrap())
+}
+
 /// Минимальный 16-битный моно WAV нужной длины в кадрах (22050 Гц).
 fn wav_bytes(frames: usize) -> Vec<u8> {
     let data_len = (frames * 2) as u32;
@@ -216,12 +220,13 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let (engine, handle) = AudioEngine::new(AudioConfig::default());
+        let (engine, handle) = AudioEngine::new_with_seed(AudioConfig::default(), 0);
         let AudioEngine {
             commands,
             events_tx,
             lanes,
             spatial,
+            random_seed,
             ..
         } = engine;
         let (reads, script) = flume::unbounded::<Result<Vec<u8>, String>>();
@@ -248,6 +253,7 @@ impl Harness {
             decode_tx,
             Some(stream_tx),
             now,
+            random_seed,
         );
         core.mixer = Some(mixer_tx);
         Self {
@@ -493,6 +499,238 @@ fn ended_voice_frees_its_lane_and_reports_the_event() {
     assert_eq!(
         h.handle.poll_events(),
         vec![AudioEvent::VoiceEnded(voice(1))]
+    );
+}
+
+#[test]
+fn layered_event_emits_one_parent_end_after_its_last_child() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/a.wav", 100, 48_000);
+    h.cache_clip("audio/b.wav", 100, 48_000);
+    let event = sound_event(
+        "root = { layer = { children = [{ clip = { path = \"/audio/a.wav\" } }, { clip = { path = \"/audio/b.wav\" } }] } }",
+    );
+    let parent = voice(40);
+    h.handle
+        .play_event(
+            parent,
+            "events/layer.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.step();
+    let children: Vec<_> = h
+        .sent()
+        .into_iter()
+        .filter_map(|command| match command {
+            MixerCommand::Play { voice, .. } => Some(voice),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(children.len(), 2);
+    assert!(children.iter().all(|child| *child != parent));
+
+    h.complete_voice(children[0]);
+    assert!(h.handle.poll_events().is_empty());
+    h.complete_voice(children[1]);
+    assert_eq!(h.handle.poll_events(), vec![AudioEvent::VoiceEnded(parent)]);
+    assert_eq!(h.handle.lane_of(parent), None);
+}
+
+#[test]
+fn live_parameters_update_the_volume_and_pitch_of_playing_children() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/default.wav", 100, 48_000);
+    h.cache_clip("audio/alternate.wav", 200, 48_000);
+    let event = sound_event(
+        "parameters = { mode = { min = 0.0, max = 1.0, default = 0.0 }, amount = { min = 0.0, max = 1.0, default = 0.0 } }\nroot = { layer = { children = [{ clip = { path = \"/audio/default.wav\", volume_by = { param = \"amount\", points = [[0.0, 0.0], [1.0, 1.0]] } } }, { clip = { path = \"/audio/alternate.wav\", pitch_by = { param = \"amount\", points = [[0.0, 1.0], [1.0, 2.0]] } } }] } }",
+    );
+    let parent = voice(41);
+    h.handle
+        .play_event(
+            parent,
+            "events/live.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.handle.set_param(parent, "amount", 1.0).unwrap();
+    h.step();
+    let commands = h.sent();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(command, MixerCommand::Play { .. }))
+            .count(),
+        2
+    );
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        MixerCommand::SetVoiceVolume { volume, .. } if *volume == 1.0
+    )));
+    assert!(commands.iter().any(|command| matches!(
+        command,
+        MixerCommand::SetVoicePitch { pitch, .. } if *pitch == 2.0
+    )));
+    assert!(
+        h.core
+            .voices
+            .values()
+            .any(|voice| voice.request.volume == 1.0)
+    );
+    assert!(
+        h.core
+            .voices
+            .values()
+            .any(|voice| voice.request.pitch == 2.0)
+    );
+}
+
+#[test]
+fn switch_selects_a_case_from_the_initial_parameter() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/default.wav", 100, 48_000);
+    h.cache_clip("audio/alternate.wav", 200, 48_000);
+    let event = sound_event(
+        "parameters = { mode = { min = 0.0, max = 1.0, default = 0.0 } }\nroot = { switch = { param = \"mode\", cases = [{ value = 1.0, node = { clip = { path = \"/audio/alternate.wav\" } } }], default = { clip = { path = \"/audio/default.wav\" } } } }",
+    );
+    let parent = voice(45);
+    h.handle
+        .play_event(
+            parent,
+            "events/switch.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::from([("mode".to_owned(), 1.0)]),
+            None,
+        )
+        .unwrap();
+    h.step();
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Play { clip, .. }] if clip.frames() == 200
+    ));
+}
+
+#[test]
+fn parameters_apply_before_a_child_clip_is_ready() {
+    let mut h = Harness::new();
+    let event = sound_event(
+        "parameters = { amount = { min = 0.0, max = 1.0, default = 0.0 } }\nroot = { clip = { path = \"/audio/later.wav\", volume_by = { param = \"amount\", points = [[0.0, 0.0], [1.0, 1.0]] } } }",
+    );
+    let parent = voice(42);
+    h.handle
+        .play_event(
+            parent,
+            "events/later.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.handle.set_param(parent, "amount", 1.0).unwrap();
+    h.step();
+    assert_eq!(h.reads(), 1);
+    assert_eq!(h.core.voices.values().next().unwrap().request.volume, 1.0);
+    h.reads.send(Ok(wav_bytes(2205))).unwrap();
+    h.step();
+    h.advance(SCHEDULE_PERIOD);
+    let commands = h.sent();
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            MixerCommand::Play { request, .. } if request.volume == 1.0
+        )),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn unknown_and_out_of_range_event_parameters_fail_once_per_parameter() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/param.wav", 100, 48_000);
+    let event = sound_event(
+        "parameters = { amount = { min = 0.0, max = 1.0, default = 0.0 } }\nroot = { clip = { path = \"/audio/param.wav\" } }",
+    );
+    let parent = voice(43);
+    h.handle
+        .play_event(
+            parent,
+            "events/params.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.handle.set_param(parent, "unknown", 0.5).unwrap();
+    h.handle.set_param(parent, "unknown", 0.75).unwrap();
+    h.handle.set_param(parent, "amount", 2.0).unwrap();
+    h.handle.set_param(parent, "amount", 3.0).unwrap();
+    h.step();
+    let failures: Vec<_> = h
+        .handle
+        .poll_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AudioEvent::Failed(message) => Some(message),
+            AudioEvent::VoiceEnded(_) => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(failures.iter().any(|message| message.contains("unknown")));
+    assert!(failures.iter().any(|message| message.contains("amount")));
+}
+
+#[test]
+fn missing_event_clip_reports_one_failure_and_one_parent_end() {
+    let mut h = Harness::new();
+    let event = sound_event(
+        "root = { layer = { children = [{ clip = { path = \"/audio/missing.wav\" } }, { clip = { path = \"/audio/missing.wav\" } }] } }",
+    );
+    let parent = voice(44);
+    h.handle
+        .play_event(
+            parent,
+            "events/missing.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    h.step();
+    assert_eq!(h.reads(), 1);
+    h.reads.send(Err("not found".to_owned())).unwrap();
+    h.step();
+    let events = h.handle.poll_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AudioEvent::Failed(_)))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == AudioEvent::VoiceEnded(parent))
+            .count(),
+        1,
+        "{events:?}"
     );
 }
 

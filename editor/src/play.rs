@@ -23,7 +23,7 @@ use engine_resources::ResourceHandle;
 use engine_scene::document::mesh_collider_model;
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
-    AudioRequest, ObjectHandle, PrefabTemplate, SceneDocument, VoiceId, World,
+    AudioRequest, ObjectHandle, PrefabTemplate, SceneDocument, SoundEventCatalog, VoiceId, World,
     activity_audio_requests,
 };
 use engine_script::{
@@ -147,6 +147,32 @@ pub struct PlayPrefabs {
 }
 
 impl PlayPrefabs {
+    fn load_sound_events(&self, world: &World) -> Result<SoundEventCatalog, String> {
+        let paths = world
+            .asset_paths()
+            .iter()
+            .filter(|path| {
+                Path::new(path.as_str())
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("rvesound"))
+            })
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            return Ok(SoundEventCatalog::default());
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| "ресурсы проекта недоступны для звуковых событий".to_owned())?;
+        let mut catalog = SoundEventCatalog::default();
+        for path in paths {
+            let label = format!("/{}", path.as_str());
+            let source = read_resource_text(resources, &label)?;
+            catalog.parse_and_insert(path.as_str(), &source)?;
+        }
+        Ok(catalog)
+    }
+
     /// Загружает `.rveui` из компонентов мира и быстрых префабов до загрузки скриптов.
     pub fn prepare_ui(&mut self, world: &World, assets: &Assets) -> Result<(), String> {
         let paths = world
@@ -640,6 +666,7 @@ pub struct PlayScene {
     path: String,
     world: World,
     sources: BTreeMap<String, String>,
+    sound_events: SoundEventCatalog,
     prefabs: PlayPrefabs,
     model_geometry: Vec<ModelGeometry>,
     animation_models: std::collections::HashMap<String, Result<Arc<Model>, String>>,
@@ -655,6 +682,7 @@ impl PlayScene {
         mut read_source: impl FnMut(&str) -> Result<String, String>,
         assets: &Assets,
     ) -> Result<Self, String> {
+        let sound_events = prefabs.load_sound_events(&world)?;
         let mut sources = BTreeMap::new();
         for object in world.objects() {
             for script in &object.lite_scripts {
@@ -693,6 +721,7 @@ impl PlayScene {
             path: path.to_owned(),
             world,
             sources,
+            sound_events,
             prefabs,
             model_geometry,
             animation_models,
@@ -861,6 +890,7 @@ impl PlaySession {
         audio: AudioConfig,
         animation: AnimationBridge,
     ) -> Result<Self, String> {
+        let sound_events = prefabs.load_sound_events(&world)?;
         let PlayPrefabs {
             templates,
             catalog,
@@ -927,7 +957,7 @@ impl PlaySession {
         let mut audio = PlayAudio::start(audio)?;
         // Матрицы до первого кадра не посчитаны; play_on_start берёт позиции из них.
         world.recalculate_world_matrices();
-        audio.bridge.start(&world);
+        audio.bridge.start(&world, &sound_events);
         Ok(Self {
             world,
             host,
@@ -1414,6 +1444,7 @@ impl PlaySession {
             path,
             world,
             sources,
+            sound_events,
             prefabs,
             model_geometry,
             animation_models,
@@ -1476,7 +1507,7 @@ impl PlaySession {
             .push((format!("play:scene:{path}"), prefabs.ui_images().clone()));
         self.world.recalculate_world_matrices();
         if let Some(audio) = &mut self.audio {
-            audio.bridge.scene_replaced(&self.world);
+            audio.bridge.scene_replaced(&self.world, &sound_events);
         }
         Ok(())
     }

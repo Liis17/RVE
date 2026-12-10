@@ -76,7 +76,7 @@ fn play_source(object: ObjectHandle, voice: VoiceId) -> AudioRequest {
 fn start_preloads_clips_and_plays_on_start_sources() {
     let mut rig = Rig::new();
     let world = world(SCENE);
-    rig.bridge.start(&world);
+    rig.bridge.start(&world, &SoundEventCatalog::default());
     let sent = rig.take();
     assert!(
         matches!(&sent[0], Command::Preload(paths)
@@ -114,7 +114,7 @@ fn start_preloads_clips_and_plays_on_start_sources() {
 fn scene_replaced_preloads_new_clips_and_keeps_persistent_sources_playing() {
     let mut rig = Rig::new();
     let before = world(SCENE);
-    rig.bridge.start(&before);
+    rig.bridge.start(&before, &SoundEventCatalog::default());
     rig.take();
     let speaker = before.handle("speaker").unwrap();
 
@@ -129,7 +129,8 @@ clip = \"/audio/boom.wav\"
 "
     ));
     assert_eq!(next.handle("speaker"), Some(speaker));
-    rig.bridge.scene_replaced(&next);
+    rig.bridge
+        .scene_replaced(&next, &SoundEventCatalog::default());
     let sent = rig.take();
     assert!(
         matches!(&sent[..], [Command::Preload(paths)]
@@ -146,7 +147,7 @@ clip = \"/audio/boom.wav\"
 fn looping_source_is_not_started_twice() {
     let mut rig = Rig::new();
     let world = world(SCENE);
-    rig.bridge.start(&world);
+    rig.bridge.start(&world, &SoundEventCatalog::default());
     rig.take();
     let speaker = world.handle("speaker").unwrap();
     rig.bridge.apply([play_source(speaker, voice(50))], &world);
@@ -180,7 +181,7 @@ fn one_shot_source_replays_after_its_voice_ends_and_restarts_while_playing() {
 fn emitter_follows_the_world_matrix_of_the_source() {
     let mut rig = Rig::new();
     let first = world(SCENE);
-    rig.bridge.start(&first);
+    rig.bridge.start(&first, &SoundEventCatalog::default());
     let speaker = first.handle("speaker").unwrap();
     let speaker_voice = rig.bridge.sources[&speaker];
     rig.bridge.sync_positions(&first);
@@ -208,7 +209,7 @@ fn new_spatial_voice_has_its_position_before_the_first_sync() {
 fn removed_source_stops_its_voice() {
     let mut rig = Rig::new();
     let first = world(SCENE);
-    rig.bridge.start(&first);
+    rig.bridge.start(&first, &SoundEventCatalog::default());
     rig.take();
     let speaker = first.handle("speaker").unwrap();
     let speaker_voice = rig.bridge.sources[&speaker];
@@ -251,6 +252,85 @@ fn clip_outside_assets_still_plays_at_its_position() {
     };
     assert_eq!(request.spatial, Some(SCRIPT_DISTANCES));
     assert_eq!(rig.handle.spatial().emitter(*lane), Some([1.0, 2.0, 3.0]));
+}
+
+#[test]
+fn undeclared_sound_event_keeps_the_position_and_uses_the_event_command() {
+    let mut rig = Rig::new();
+    let world = world(SCENE);
+    rig.bridge.start(&world, &SoundEventCatalog::default());
+    rig.take();
+    let event_voice = VoiceId::allocate();
+    rig.bridge.apply(
+        [clip_with_voice(
+            event_voice,
+            "audio/undeclared.RVESOUND",
+            ClipParams {
+                position: Some([1.0, 2.0, 3.0]),
+                ..ClipParams::default()
+            },
+        )],
+        &world,
+    );
+    let sent = rig.take();
+    let Some(Command::PlayEvent {
+        voice: sent_voice,
+        emitter,
+        event: None,
+        has_position: true,
+        ..
+    }) = sent.first()
+    else {
+        panic!("ожидался запуск события с позицией: {sent:?}");
+    };
+    assert_eq!(*sent_voice, event_voice);
+    assert_eq!(
+        rig.handle.spatial().emitter(*emitter),
+        Some([1.0, 2.0, 3.0])
+    );
+    assert!(
+        rig.bridge
+            .undeclared_warned
+            .contains("audio/undeclared.RVESOUND")
+    );
+    assert!(rig.handle.lane_of(*sent_voice).is_some());
+}
+
+#[test]
+fn undeclared_sound_event_source_uses_its_spatial_component() {
+    let mut rig = Rig::new();
+    let scene_text = SCENE.replace("/audio/hum.wav", "/audio/undeclared.rvesound");
+    let mut scene = world(&scene_text);
+    scene.recalculate_world_matrices();
+    rig.bridge.start(&scene, &SoundEventCatalog::default());
+    let sent = rig.take();
+    let Some(Command::PlayEvent {
+        voice,
+        emitter,
+        event: None,
+        has_position: true,
+        ..
+    }) = sent
+        .iter()
+        .find(|command| matches!(command, Command::PlayEvent { .. }))
+    else {
+        panic!("ожидался запуск события с позицией: {sent:?}");
+    };
+    let source = scene.handle("speaker").unwrap();
+    assert_eq!(rig.bridge.sources.get(&source), Some(voice));
+    assert_eq!(
+        rig.handle.spatial().emitter(*emitter),
+        Some([3.0, 0.0, 0.0])
+    );
+
+    let moved_text = scene_text.replace("position = [3.0, 0.0, 0.0]", "position = [5.0, 0.0, 0.0]");
+    let mut moved = world(&moved_text);
+    moved.recalculate_world_matrices();
+    rig.bridge.sync_positions(&moved);
+    assert_eq!(
+        rig.handle.spatial().emitter(*emitter),
+        Some([5.0, 0.0, 0.0])
+    );
 }
 
 #[test]
@@ -375,8 +455,12 @@ fn failures_reported_by_the_thread_are_kept_for_the_owner_once() {
 }
 
 fn clip(path: &str, params: ClipParams) -> AudioRequest {
+    clip_with_voice(voice(7), path, params)
+}
+
+fn clip_with_voice(voice: VoiceId, path: &str, params: ClipParams) -> AudioRequest {
     AudioRequest::PlayClip {
-        voice: voice(7),
+        voice,
         path: engine_files::VirtualPath::parse(path).unwrap(),
         params,
     }
@@ -495,11 +579,72 @@ id = "hum"
 clip = "/audio/hum.wav"
 "#;
 
+const EVENT_SCENE: &str = r#"
+[[assets]]
+path = "/audio/step.rvesound"
+
+[[objects]]
+id = "camera"
+[objects.camera]
+
+[[objects]]
+id = "source"
+[objects.transform]
+position = [3.0, 0.0, 0.0]
+[objects.audio_source]
+clip = "/audio/step.rvesound"
+play_on_start = true
+"#;
+
+fn event_catalog(looping: bool) -> SoundEventCatalog {
+    let mut catalog = SoundEventCatalog::default();
+    catalog
+        .parse_and_insert(
+            "audio/step.rvesound",
+            &format!(
+                "group = \"effects\"\nlooping = {looping}\nspatial_blend = 1.0\nroot = {{ clip = {{ path = \"/audio/step.wav\" }} }}"
+            ),
+        )
+        .unwrap();
+    catalog
+}
+
+#[test]
+fn sound_event_source_uses_catalog_looping_and_tracks_position() {
+    let mut rig = Rig::new();
+    let mut scene = world(EVENT_SCENE);
+    scene.recalculate_world_matrices();
+    let catalog = event_catalog(true);
+    rig.bridge.start(&scene, &catalog);
+    let source = scene.handle("source").unwrap();
+    let current = rig.bridge.sources[&source];
+    let sent = rig.take();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Command::Preload(paths), Command::PlayEvent { voice, has_position: true, .. }]
+                if paths == &["audio/step.wav".to_owned()] && *voice == current
+        ),
+        "{sent:?}"
+    );
+    let lane = rig.handle.lane_of(current).unwrap();
+    assert_eq!(rig.handle.spatial().emitter(lane), Some([3.0, 0.0, 0.0]));
+
+    rig.bridge.apply([play_source(source, voice(91))], &scene);
+    assert!(rig.take().is_empty(), "looping event is not restarted");
+
+    let mut moved =
+        world(&EVENT_SCENE.replace("position = [3.0, 0.0, 0.0]", "position = [5.0, 0.0, 0.0]"));
+    moved.recalculate_world_matrices();
+    rig.bridge.sync_positions(&moved);
+    assert_eq!(rig.handle.spatial().emitter(lane), Some([5.0, 0.0, 0.0]));
+}
+
 #[test]
 fn stream_sources_are_not_preloaded_and_play_with_stream_and_fade_in() {
     let mut rig = Rig::new();
     let world = world(STREAM_SCENE);
-    rig.bridge.start(&world);
+    rig.bridge.start(&world, &SoundEventCatalog::default());
     match rig.take().as_slice() {
         [Command::Preload(paths)] => assert_eq!(paths, &["audio/hum.wav".to_owned()]),
         other => panic!("ожидался Preload: {other:?}"),

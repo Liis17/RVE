@@ -487,6 +487,7 @@ pub(crate) struct ScriptThreadConfig {
     /// Включённые сцены проекта: только они принимаются `rve.scene.load`.
     pub enabled_scenes: Vec<String>,
     pub sources: std::collections::BTreeMap<String, String>,
+    pub sound_events: engine_scene::SoundEventCatalog,
     pub input_settings: engine_project::InputSettings,
     pub scripts_library: Option<PathBuf>,
     #[cfg(test)]

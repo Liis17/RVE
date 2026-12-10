@@ -22,7 +22,7 @@ use engine_scene::{
     AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, MaterialAlphaMode,
     MaterialAsset, MaterialOverride, MeshRenderer, ObjectHandle, ParticleEmitterComponent,
     PrefabTemplate, SceneDocument, SceneError, ShaderAsset, ShaderColorSpace, ShaderLighting,
-    ShaderPropertyKind, TextureFallback, World, expand,
+    ShaderPropertyKind, SoundEventCatalog, TextureFallback, World, expand,
 };
 use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_process};
 use engine_scene_render::particle_emitter_desc;
@@ -271,6 +271,7 @@ pub(crate) struct PreparedPrefabs {
 
 pub(crate) struct PreparedScene {
     pub world: World,
+    pub sound_events: SoundEventCatalog,
     pub name: String,
     pub sources: BTreeMap<String, String>,
     pub render_assets: PreparedRenderAssets,
@@ -375,6 +376,19 @@ pub(crate) fn load_scene_interruptible(
         World::from_document(&expanded).map_err(|error| error.to_string()),
         interrupted,
     )?;
+    let mut sound_events = SoundEventCatalog::default();
+    for path in world.asset_paths() {
+        let path = path.as_str();
+        if !Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("rvesound"))
+        {
+            continue;
+        }
+        check_scene_interrupted(interrupted)?;
+        let source = classify_scene_load(read_utf8(resources, &format!("/{path}")), interrupted)?;
+        classify_scene_load(sound_events.parse_and_insert(path, &source), interrupted)?;
+    }
     classify_scene_load(
         world
             .resolve_physics_materials(&mut |path: &VirtualPath| {
@@ -395,6 +409,7 @@ pub(crate) fn load_scene_interruptible(
         &mut |path: &str| assets.load_model(path).map_err(|error| error.to_string()),
         &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
     )?;
+    prepared.sound_events = sound_events;
     check_scene_interrupted(interrupted)?;
     prepared.render_assets.ui_images = ui.images.clone();
     prepared.ui = ui;
@@ -726,6 +741,7 @@ fn prepare_scene_with_loaders_interruptible(
 
     Ok(PreparedScene {
         world,
+        sound_events: SoundEventCatalog::default(),
         name: scene_path.to_owned(),
         sources,
         ui: PreparedUi::default(),
@@ -3043,6 +3059,45 @@ id = "camera"
         assert!(prepared.render_assets.models.is_empty());
         assert!(prepared.render_assets.objects.is_empty());
         assert!(prepared.sources.is_empty());
+    }
+
+    #[test]
+    fn load_scene_builds_the_catalog_from_declared_sound_events() {
+        let project = TempProject::new();
+        project.write(
+            "scene.rvescene",
+            format!("[[assets]]\npath = \"/audio/step.rvesound\"\n{CAMERA_SCENE}").as_bytes(),
+        );
+        project.write(
+            "audio/step.rvesound",
+            b"group = \"effects\"\nroot = { clip = { path = \"/audio/step.wav\" } }\n",
+        );
+        let resources = LooseResources::new(project.root());
+        let prepared = load_scene(
+            &resources.system.handle(),
+            &resources.assets,
+            "scene.rvescene",
+            true,
+        )
+        .unwrap();
+        assert!(prepared.sound_events.get("audio/step.rvesound").is_some());
+
+        let invalid_project = TempProject::new();
+        invalid_project.write(
+            "scene.rvescene",
+            format!("[[assets]]\npath = \"/audio/step.rvesound\"\n{CAMERA_SCENE}").as_bytes(),
+        );
+        invalid_project.write("audio/step.rvesound", b"root = { unknown = {} }\n");
+        let invalid_resources = LooseResources::new(invalid_project.root());
+        let error = load_scene(
+            &invalid_resources.system.handle(),
+            &invalid_resources.assets,
+            "scene.rvescene",
+            true,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("audio/step.rvesound"), "{error}");
     }
 
     #[test]

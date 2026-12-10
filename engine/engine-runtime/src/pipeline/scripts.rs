@@ -65,6 +65,7 @@ pub(crate) fn scripts_thread(
         save_schema,
         enabled_scenes,
         sources,
+        sound_events,
         input_settings,
         scripts_library,
         #[cfg(test)]
@@ -283,7 +284,7 @@ pub(crate) fn scripts_thread(
     if let Some(audio) = audio.as_mut() {
         // Матрицы до первого кадра не посчитаны; play_on_start берёт позиции из них.
         world.recalculate_world_matrices();
-        audio.start(&world);
+        audio.start(&world, &sound_events);
         audio.apply(scripts.drain_audio_requests(), &world);
     }
     let mut animation = build_animation(&world, &gpu_scene);

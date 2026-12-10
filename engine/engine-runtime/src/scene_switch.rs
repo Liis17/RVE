@@ -500,6 +500,7 @@ fn overlap<T: Copy + Eq + Hash>(owned: &HashSet<T>, live: &HashSet<T>) -> HashSe
 struct PendingScene {
     path: String,
     world: World,
+    sound_events: engine_scene::SoundEventCatalog,
     sources: BTreeMap<String, String>,
     prefabs: PreparedPrefabs,
     ui: PreparedUi,
@@ -590,6 +591,7 @@ impl SceneSwitch {
         let PreparedScene {
             world,
             sources,
+            sound_events,
             render_assets,
             prefabs,
             ui,
@@ -600,6 +602,7 @@ impl SceneSwitch {
             PendingScene {
                 path,
                 world,
+                sound_events,
                 sources,
                 prefabs,
                 ui,
@@ -785,7 +788,7 @@ impl SceneSwitch {
         crate::pipeline::log_animation_warnings(ctx.animation);
         crate::pipeline::drop_mismatched_skins(ctx.world, ctx.gpu_scene, ctx.animation);
         if let Some(audio) = ctx.audio.as_deref_mut() {
-            audio.scene_replaced(ctx.world);
+            audio.scene_replaced(ctx.world, &pending.sound_events);
         }
 
         // Освобождаем то, на что больше не ссылается ни один объект. Ресурсы прежних сцен,

@@ -594,6 +594,7 @@ fn audio_source_from_abi(
         force_mono: value.force_mono,
         stream: current.stream,
         fade_in: current.fade_in,
+        params: current.params,
     })
 }
 

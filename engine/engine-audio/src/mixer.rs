@@ -109,6 +109,10 @@ pub(crate) enum MixerCommand {
         voice: VoiceId,
         volume: f32,
     },
+    SetVoicePitch {
+        voice: VoiceId,
+        pitch: f32,
+    },
     SetGroupVolume {
         group: AudioGroup,
         volume: f32,
@@ -268,6 +272,7 @@ struct Voice {
     source: Source,
     /// Кадров клипа на кадр устройства.
     step: f64,
+    pitch: f32,
     looping: bool,
     group: AudioGroup,
     volume: f32,
@@ -463,6 +468,16 @@ impl Mixer {
                     voice.volume = volume;
                 }
             }
+            MixerCommand::SetVoicePitch { voice, pitch } => {
+                if let Some(voice) = self.find_mut(voice)
+                    && pitch.is_finite()
+                    && pitch > 0.0
+                    && voice.pitch > 0.0
+                {
+                    voice.step *= f64::from(pitch / voice.pitch);
+                    voice.pitch = pitch;
+                }
+            }
             MixerCommand::SetGroupVolume { group, volume } => {
                 self.group_gains[group_index(group)] = volume;
             }
@@ -503,6 +518,7 @@ impl Mixer {
             playback_id,
             source,
             step,
+            pitch,
             looping: request.looping,
             group: request.group,
             volume: request.volume,

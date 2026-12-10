@@ -182,6 +182,10 @@ AppIcon, мигратор сохранений и таблица строк — 
 
 tools/rve-build/src/project.rs валидирует каждый используемый .rvemat, затем рекурсивно включает его .rveshader и текстуры из properties в ресурсный набор сцены. Эти dependencies получают archive owner по тем же правилам, что и остальные использованные файлы. .rveshader разбирается и проверяется как формат engine-scene; GLSL body Surface shader в builder не компилируется (компилируются только экранные шейдеры `.glsl`). Ошибки TOML, schema material или отсутствующие dependencies — ошибка проекта с кодом 2. Ошибка GLSL появляется в editor/runtime и использует magenta Lit fallback; формат и ограничение compile-time см. [[Engine/EngineMaterials]].
 
+## Звуковые события
+
+`rve-build` разбирает каждый объявленный `.rvesound` и рекурсивно включает WAV/Ogg-клипы графа и необязательный путь `mix` из `SoundEvent::dependencies()`. Файлы получают тот же archive owner, что событие, поэтому вложенные зависимости доступны в release и `explain`. Ошибка TOML или отсутствующий файл зависимости — ошибка проекта с кодом 2; содержимое `.rvemix` пока не разбирается.
+
 ## Назначение архивов
 
 - Явный `[[assets]].archive` сохраняется и имеет приоритет для этого ресурса.
