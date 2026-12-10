@@ -281,7 +281,7 @@ impl Object {
             callback(
                 ctx.host.call_ctx(),
                 self.handle,
-                collect_audio_param,
+                Some(collect_audio_param),
                 (&mut collector as *mut AudioParamCollector).cast(),
             )
         };

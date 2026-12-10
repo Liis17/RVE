@@ -2736,7 +2736,7 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
             let path = VirtualPath::parse(&path)
                 .map_err(|error| LuaError::runtime(format!("rve.audio.play: {error}")))?;
             let mut params = ClipParams::default();
-            if let Some(options) = options {
+            let event_params = if let Some(options) = options {
                 component_api::read_clip_spatial_options(lua, &options, &mut params)?;
                 if let Some(group) = options.get::<Option<String>>("group")? {
                     params.group = audio_group(&group, false)?;
@@ -2756,37 +2756,26 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
                 if let Some(fade_in) = options.get::<Option<Value>>("fade_in")? {
                     params.fade_in = audio_fade(&fade_in, "rve.audio.play")?;
                 }
-                let event_params = match options.get::<Value>("params")? {
+                match options.get::<Value>("params")? {
                     Value::Nil => std::collections::BTreeMap::new(),
                     Value::Table(table) => component_api::read_audio_event_params(&table)?,
                     _ => return Err(LuaError::runtime("rve.audio.play params must be a table")),
-                };
-                with_active_call(&play_active, |transaction| {
-                    let voice = VoiceId::allocate();
-                    transaction
-                        .stage_audio(AudioRequest::PlayClip {
-                            voice,
-                            path: path.clone(),
-                            params,
-                            event_params,
-                        })
-                        .map_err(LuaError::runtime)?;
-                    Ok(voice.get() as i64)
-                })
+                }
             } else {
-                with_active_call(&play_active, |transaction| {
-                    let voice = VoiceId::allocate();
-                    transaction
-                        .stage_audio(AudioRequest::PlayClip {
-                            voice,
-                            path: path.clone(),
-                            params,
-                            event_params: std::collections::BTreeMap::new(),
-                        })
-                        .map_err(LuaError::runtime)?;
-                    Ok(voice.get() as i64)
-                })
-            }
+                std::collections::BTreeMap::new()
+            };
+            with_active_call(&play_active, |transaction| {
+                let voice = VoiceId::allocate();
+                transaction
+                    .stage_audio(AudioRequest::PlayClip {
+                        voice,
+                        path: path.clone(),
+                        params,
+                        event_params,
+                    })
+                    .map_err(LuaError::runtime)?;
+                Ok(voice.get() as i64)
+            })
         })?,
     )?;
 

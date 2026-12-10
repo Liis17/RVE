@@ -14,8 +14,8 @@ use engine_files::VirtualPath;
 use engine_scene::audio::{AudioRolloff, AudioSourceComponent};
 use engine_scene::world::{MAX_PARTICLE_BURST, MeshMaterialParams, ParticleCommand};
 use engine_scene::{
-    AudioGroup, DirectionalLightComponent, ObjectHandle, PointLightComponent,
-    ProceduralSkyComponent, SpotLightComponent,
+    AudioGroup, DirectionalLightComponent, MAX_SOUND_EVENT_PARAMETERS, ObjectHandle,
+    PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
 };
 use mlua::{Error as LuaError, Lua, MultiValue, Table, Value};
 use std::collections::BTreeMap;
@@ -699,6 +699,11 @@ pub(super) fn read_audio_event_params(table: &Table) -> mlua::Result<BTreeMap<St
             return Err(LuaError::runtime(
                 "audio event parameter values must be finite",
             ));
+        }
+        if params.len() >= MAX_SOUND_EVENT_PARAMETERS {
+            return Err(LuaError::runtime(format!(
+                "audio event params accepts up to {MAX_SOUND_EVENT_PARAMETERS} parameters"
+            )));
         }
         params.insert(key.to_str()?.to_owned(), value);
     }

@@ -159,6 +159,9 @@ function Script:on_update()
   local voice = rve.audio.play("/audio/hum.wav")
   assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = "bad"}))
   assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = {[1] = 0.5}}))
+  local too_many = {}
+  for index = 1, 65 do too_many["param" .. index] = index end
+  assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = too_many}))
   assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = {gain = "bad"}}))
   assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = {gain = 0/0}}))
   assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = {gain = math.huge}}))
@@ -176,6 +179,7 @@ function Script:on_update()
   assert(not pcall(object.set_sound_param, object, "gain", -math.huge))
   assert(not pcall(object.set_audio_source, object, {params = "bad"}))
   assert(not pcall(object.set_audio_source, object, {params = {[1] = 0.5}}))
+  assert(not pcall(object.set_audio_source, object, {params = too_many}))
   assert(not pcall(object.set_audio_source, object, {params = {gain = false}}))
   assert(not pcall(object.set_audio_source, object, {params = {gain = "bad"}}))
   assert(not pcall(object.set_audio_source, object, {params = {gain = 0/0}}))
@@ -198,6 +202,28 @@ return Script
         "requests={requests:?}, events={events:?}"
     );
     assert!(events.is_empty(), "{events:?}");
+}
+
+#[test]
+fn lua_audio_play_without_options_and_with_empty_options_stages_the_same_event_params() {
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+function Script:on_update()
+  rve.audio.play("/audio/hum.wav")
+  rve.audio.play("/audio/hum.wav", {})
+end
+return Script
+"#,
+    );
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let requests = host.drain_audio_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| matches!(
+        request,
+        AudioRequest::PlayClip { event_params, .. } if event_params.is_empty()
+    )));
+    assert!(host.drain_events().is_empty());
 }
 
 #[test]

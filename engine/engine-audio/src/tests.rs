@@ -482,6 +482,38 @@ fn mix_activated_after_loading_moves_to_the_end_of_effect_order() {
 }
 
 #[test]
+fn mixes_ready_in_one_poll_activate_in_push_order() {
+    let mut h = Harness::new();
+    let paths: Vec<_> = (0..12)
+        .map(|index| format!("mixes/{index}.rvemix"))
+        .collect();
+    for path in &paths {
+        h.handle.push_mix(path).unwrap();
+    }
+    h.step();
+
+    for (index, path) in paths.iter().enumerate() {
+        let bytes = format!("[groups.music]\nvolume_db = -{index}.0\n").into_bytes();
+        let mut result = Some(Ok(bytes));
+        h.core
+            .mix_loading
+            .insert(path.clone(), Box::new(move || result.take()));
+    }
+    h.core.poll_mix_reads();
+
+    let active_paths: Vec<_> = h
+        .core
+        .active_mixes
+        .iter()
+        .map(|active| active.path.as_str())
+        .collect();
+    assert_eq!(
+        active_paths,
+        paths.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn group_volume_update_during_long_snapshot_fade_preserves_effect_targets() {
     let mut h = Harness::new();
     let id = load_mix(

@@ -1372,14 +1372,29 @@ impl Core {
     }
 
     fn poll_mix_reads(&mut self) {
-        let mut finished = Vec::new();
+        let mut finished = HashMap::new();
         for (path, poll) in &mut self.mix_loading {
             if let Some(result) = poll() {
-                finished.push((path.clone(), result));
+                finished.insert(path.clone(), result);
             }
         }
-        for (path, result) in finished {
+        let mut paths = Vec::new();
+        let mut seen = HashSet::new();
+        for active in &self.active_mixes {
+            if finished.contains_key(&active.path) && seen.insert(active.path.as_str()) {
+                paths.push(active.path.clone());
+            }
+        }
+        let mut remaining: Vec<_> = finished
+            .keys()
+            .filter(|path| !seen.contains(path.as_str()))
+            .cloned()
+            .collect();
+        remaining.sort();
+        paths.extend(remaining);
+        for path in paths {
             self.mix_loading.remove(&path);
+            let result = finished.remove(&path).expect("finished mix path exists");
             match result {
                 Ok(bytes) => match String::from_utf8(bytes) {
                     Ok(source) => match MixSnapshot::parse(&source) {

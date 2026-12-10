@@ -102,6 +102,23 @@ fn play_source(object: ObjectHandle, voice: VoiceId) -> AudioRequest {
 }
 
 #[test]
+fn dropping_bridge_clears_manual_mixes_in_one_command() {
+    let (handle, commands, _) = AudioHandle::detached();
+    let mut bridge = AudioBridge::new(handle.clone());
+    let first = handle.push_mix("mixes/first.rvemix").unwrap();
+    let second = handle.push_mix("mixes/second.rvemix").unwrap();
+    bridge.mixes.insert(1, first);
+    bridge.mixes.insert(2, second);
+    let _ = commands.try_iter().collect::<Vec<_>>();
+
+    drop(bridge);
+
+    let commands: Vec<_> = commands.try_iter().collect();
+    assert_eq!(commands.len(), 1);
+    assert!(matches!(commands[0], Command::ClearBridgeMixes));
+}
+
+#[test]
 fn start_preloads_clips_and_plays_on_start_sources() {
     let mut rig = Rig::new();
     let world = world(SCENE);

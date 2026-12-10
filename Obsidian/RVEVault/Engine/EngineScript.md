@@ -91,6 +91,8 @@ Lua `rve.find(id)` возвращает `nil` или объект с `id`, `name
 
 Lua API `rve.console.write(text, level?)` создаёт `ScriptEvent`; уровень по умолчанию `info`, допустимы `info`/`log`, `warning`/`warn` и `error`, неизвестный уровень даёт Lua error. `rve.console.register(name, callback, description?)` и `unregister(name)` доступны только внутри callback скрипта. Имя должно соответствовать `[a-z_][a-z0-9_.]{0,63}`; `help`/`clear` зарезервированы, имя команды глобально уникально. Команда принадлежит зарегистрировавшему её экземпляру; callback получает массив строковых аргументов, а возвращённая строка выводится как Info. См. [[Engine/EngineConsole]].
 
+Lua и ABI v29 ограничивают карту параметров звукового события 64 записями. ABI visitor параметров аудиоисточника принимает nullable указатель и возвращает `false`, если передан `NULL`.
+
 ## Создание и удаление объектов
 
 - `spawn` и `destroy` (и запросы загрузки префабов) входят в транзакцию callback: при ошибке callback откатываются. Они запрещены в `create`, в top-level chunk, в `on_destroy` при удалении хостом и после `ScriptHost::destroy`. Удаление поддерева, вызванное применением заявок, тоже не разрешает новые spawn и destroy.

@@ -6,7 +6,7 @@ use crate::actions::ActionFrame;
 use crate::lifecycle::Lifecycle;
 use crate::physics::PhysicsScriptState;
 use crate::types::{ScriptCursor, ScriptInput};
-use engine_scene::{SceneDocument, World};
+use engine_scene::{MAX_SOUND_EVENT_PARAMETERS, SceneDocument, World};
 use rve_sdk::abi::{
     RVE_AUDIO_GROUP_EFFECTS, RVE_LIGHT_POINT, RVE_LIGHT_SPOT, RVE_MAX_PARTICLE_BURST,
     RVE_PARTICLE_BURST, RVE_PARTICLE_RESTART, RveAudioEventParam, RveAudioPlayExParams,
@@ -481,6 +481,7 @@ fn abi29_audio_callbacks_reject_non_finite_values_and_bad_inputs() {
     let set_source_param = host.audio_set_source_param.unwrap();
     let set_source_params = host.audio_set_source_params.unwrap();
     let play = host.audio_play_clip_params.unwrap();
+    let get_source_params = host.audio_get_source_params.unwrap();
     let push_mix = host.audio_push_mix.unwrap();
     let pop_mix = host.audio_pop_mix.unwrap();
     let path = RveStr::from_static("/audio/hum.wav");
@@ -488,6 +489,30 @@ fn abi29_audio_callbacks_reject_non_finite_values_and_bad_inputs() {
     let playback = RveAudioPlayback::default();
     // SAFETY: every pointer refers to a live local value for the synchronous callback.
     unsafe {
+        assert!(!get_source_params(
+            host.ctx,
+            speaker,
+            None,
+            std::ptr::null_mut(),
+        ));
+        assert_eq!(
+            play(
+                host.ctx,
+                path,
+                &play_params,
+                &playback,
+                std::ptr::null(),
+                MAX_SOUND_EVENT_PARAMETERS + 1,
+                &mut 0,
+            ),
+            RveStatus::Error as u32
+        );
+        assert!(!set_source_params(
+            host.ctx,
+            speaker,
+            std::ptr::null(),
+            MAX_SOUND_EVENT_PARAMETERS + 1,
+        ));
         let invalid_utf8 = [0xff_u8];
         let invalid_name = RveStr {
             ptr: invalid_utf8.as_ptr(),

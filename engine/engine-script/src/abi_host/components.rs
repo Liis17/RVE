@@ -6,7 +6,8 @@ use super::*;
 use engine_scene::audio::{AudioRolloff, AudioSourceComponent};
 use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
-    DirectionalLightComponent, PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
+    DirectionalLightComponent, MAX_SOUND_EVENT_PARAMETERS, PointLightComponent,
+    ProceduralSkyComponent, SpotLightComponent,
 };
 use rve_sdk::abi::{
     RVE_AUDIO_ROLLOFF_INVERSE, RVE_AUDIO_ROLLOFF_LINEAR, RVE_LIGHT_DIRECTIONAL, RVE_LIGHT_POINT,
@@ -700,6 +701,11 @@ fn audio_event_params_from_abi(
     params: *const RveAudioEventParam,
     param_count: usize,
 ) -> Result<BTreeMap<String, f32>, String> {
+    if param_count > MAX_SOUND_EVENT_PARAMETERS {
+        return Err(format!(
+            "audio event params accepts up to {MAX_SOUND_EVENT_PARAMETERS} parameters"
+        ));
+    }
     if param_count > 0 && params.is_null() {
         return Err("audio event params received a null pointer".to_owned());
     }
@@ -843,10 +849,13 @@ pub(super) unsafe extern "C" fn host_audio_play_clip_params(
 pub(super) unsafe extern "C" fn host_audio_get_source_params(
     ctx: *mut c_void,
     object: u64,
-    visitor: rve_sdk::abi::RveAudioParamVisitorFn,
+    visitor: Option<rve_sdk::abi::RveAudioParamVisitorFn>,
     user_data: *mut c_void,
 ) -> bool {
     guarded(ctx, false, |context| {
+        let Some(visitor) = visitor else {
+            return false;
+        };
         let Some(handle) = context.transaction.object_from_abi_handle(object) else {
             return false;
         };

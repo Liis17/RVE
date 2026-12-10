@@ -794,11 +794,6 @@ impl AudioBridge {
 
 impl Drop for AudioBridge {
     fn drop(&mut self) {
-        for (_, mix) in self.mixes.drain() {
-            if let Err(error) = self.handle.pop_mix(mix) {
-                log::warn!("сброс микс-снапшота AudioBridge: {error}");
-            }
-        }
         if let Err(error) = self.handle.clear_bridge_mixes() {
             log::warn!("сброс микс-снапшотов AudioBridge: {error}");
         }

@@ -2914,11 +2914,12 @@ pub type RveAudioPlayClipParamsFn = unsafe extern "C" fn(
     event_param_count: usize,
     out_voice: *mut u64,
 ) -> u32;
-/// Visits audio source parameters; returns `false` without a source or when rejected.
+/// Visits audio source parameters; a null visitor, missing source, or rejected call returns false.
+/// Option has the same pointer representation as the visitor function pointer.
 pub type RveAudioGetSourceParamsFn = unsafe extern "C" fn(
     ctx: *mut c_void,
     object: u64,
-    visitor: RveAudioParamVisitorFn,
+    visitor: Option<RveAudioParamVisitorFn>,
     user_data: *mut c_void,
 ) -> bool;
 /// Replaces audio source parameters; `false` when rejected.
@@ -3435,6 +3436,10 @@ mod tests {
         use std::mem::{offset_of, size_of};
 
         let pointer = size_of::<usize>();
+        assert_eq!(
+            size_of::<Option<super::RveAudioParamVisitorFn>>(),
+            size_of::<super::RveAudioParamVisitorFn>()
+        );
         let tail = [
             offset_of!(super::RveHost, audio_set_param),
             offset_of!(super::RveHost, audio_push_mix),
