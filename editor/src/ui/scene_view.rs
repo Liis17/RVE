@@ -349,8 +349,8 @@ fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
         .filter(|object| show_all_zones || selected.contains(&object.id))
         .filter_map(|object| {
             Some((
-                object_world_transform(world, object.handle).ok()?,
-                object.audio_zone.as_ref()?.clone(),
+                world.world_matrix(object.handle)?,
+                object.audio_zone.as_ref()?.shape,
             ))
         })
         .collect::<Vec<_>>();
@@ -363,7 +363,7 @@ fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
     wires.extend(
         zone_sources
             .iter()
-            .map(|(transform, zone)| audio_zone_wire(*transform, zone)),
+            .map(|(transform, shape)| audio_zone_wire(*transform, *shape)),
     );
     wires
 }

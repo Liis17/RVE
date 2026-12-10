@@ -361,6 +361,7 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
                 "character_controller",
             ),
             (object.audio_source.is_some(), "audio_source"),
+            (object.audio_zone.is_some(), "audio_zone"),
             (object.animator.is_some(), "animator"),
             (object.particle_emitter.is_some(), "particle_emitter"),
             (object.network_identity.is_some(), "network_identity"),
@@ -1052,5 +1053,58 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn play_hierarchy_names_audio_zones_and_get_object_returns_the_component() {
+        let (_fixture, mut state) = ProjectFixture::new();
+        state
+            .scene
+            .as_mut()
+            .unwrap()
+            .set_component(
+                "camera",
+                crate::scene_edit::Component::AudioZone(
+                    engine_scene::AudioZoneComponent::default(),
+                ),
+            )
+            .unwrap();
+        let mut document = state.scene.as_ref().unwrap().view().clone();
+        for object in &mut document.objects {
+            object.lite_scripts.clear();
+            object.heavy_scripts.clear();
+        }
+        state.play =
+            Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
+
+        let hierarchy = call(
+            "get_scene_hierarchy",
+            &json!({"source":"play"}),
+            &mut state,
+            Permissions::default(),
+        )
+        .unwrap();
+        let camera = hierarchy["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|object| object["id"] == "camera")
+            .unwrap();
+        assert!(
+            camera["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|component| component == "audio_zone")
+        );
+
+        let object = call(
+            "get_object",
+            &json!({"id":"camera","source":"play"}),
+            &mut state,
+            Permissions::default(),
+        )
+        .unwrap();
+        assert!(object["object"]["audio_zone"].is_object());
     }
 }

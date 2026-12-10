@@ -1921,6 +1921,7 @@ fn show_audio_source(
         Ok(None)
     };
     let mut clip_choice = None;
+    let mut selection_changed = false;
     let action = component_header(
         ui,
         HeaderTitle {
@@ -1960,6 +1961,7 @@ fn show_audio_source(
                                 .response
                         })
                         .inner;
+                    selection_changed |= value.group != audio.group;
                     ui.end_row();
                     let volume = slider_row(
                         ui,
@@ -1978,6 +1980,7 @@ fn show_audio_source(
                             )
                         })
                         .inner;
+                    ui.end_row();
                     ui.add_enabled_ui(!event_asset, |ui| ui.label("Loop"));
                     let looping = ui
                         .add_enabled_ui(!event_asset, |ui| ui.checkbox(&mut value.looping, ""))
@@ -2038,6 +2041,7 @@ fn show_audio_source(
                                 .response
                         })
                         .inner;
+                    selection_changed |= value.rolloff != audio.rolloff;
                     ui.end_row();
                     ui.add_enabled_ui(!event_asset, |ui| ui.label("Min distance"));
                     let min = ui
@@ -2075,9 +2079,15 @@ fn show_audio_source(
                         | fade_in
                         | min
                         | max;
-                    commit(state, id, "audio_source", &response, |object| {
-                        object.audio_source = Some(value.clone());
-                    });
+                    if selection_changed {
+                        state.edit_scene(|scene| {
+                            scene.set_component(id, Component::AudioSource(value))
+                        });
+                    } else {
+                        commit(state, id, "audio_source", &response, |object| {
+                            object.audio_source = Some(value.clone());
+                        });
+                    }
                 });
         },
     );
@@ -2098,7 +2108,8 @@ fn show_audio_source(
                         let response = ui.add(
                             egui::DragValue::new(&mut current)
                                 .speed(((parameter.max - parameter.min) / 100.0).max(0.001))
-                                .range(parameter.min..=parameter.max),
+                                .range(parameter.min..=parameter.max)
+                                .clamp_existing_to_range(false),
                         );
                         if response.changed() {
                             value.params.insert(name.clone(), current);
@@ -2122,10 +2133,16 @@ fn show_audio_source(
         // set_component объявляет клип в [[assets]] сцены; прямая правка этого не делает.
         let mut updated = audio.clone();
         updated.clip = clip;
-        if !Path::new(updated.clip.as_str())
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("rvesound"))
-        {
+        let parameters = state
+            .project
+            .as_ref()
+            .and_then(|project| project.sound_event(updated.clip.as_str()).ok().flatten())
+            .map(|event| event.parameters);
+        if let Some(parameters) = parameters {
+            updated
+                .params
+                .retain(|name, _| parameters.contains_key(name));
+        } else {
             updated.params.clear();
         }
         state.edit_scene(|scene| scene.set_component(id, Component::AudioSource(updated)));
@@ -2183,33 +2200,33 @@ fn show_audio_zone(
                 .num_columns(2)
                 .show(ui, |ui| {
                     ui.label("Shape");
+                    let box_shape = audio_zone_shape_option(
+                        zone.shape,
+                        AudioZoneShape::Box {
+                            half_extents: [0.5; 3],
+                        },
+                    );
+                    let sphere_shape =
+                        audio_zone_shape_option(zone.shape, AudioZoneShape::Sphere { radius: 0.5 });
+                    let line_shape = audio_zone_shape_option(
+                        zone.shape,
+                        AudioZoneShape::Line {
+                            start: [0.0; 3],
+                            end: [1.0, 0.0, 0.0],
+                        },
+                    );
                     let shape_name = audio_zone_shape_label(zone.shape);
                     let shape_response = egui::ComboBox::from_id_salt(("audio_zone_shape", id))
                         .selected_text(shape_name)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut zone.shape,
-                                AudioZoneShape::Box {
-                                    half_extents: [0.5; 3],
-                                },
-                                "Box",
-                            );
-                            ui.selectable_value(
-                                &mut zone.shape,
-                                AudioZoneShape::Sphere { radius: 0.5 },
-                                "Sphere",
-                            );
-                            ui.selectable_value(
-                                &mut zone.shape,
-                                AudioZoneShape::Line {
-                                    start: [0.0; 3],
-                                    end: [1.0, 0.0, 0.0],
-                                },
-                                "Line",
-                            );
+                            ui.selectable_value(&mut zone.shape, box_shape, "Box");
+                            ui.selectable_value(&mut zone.shape, sphere_shape, "Sphere");
+                            ui.selectable_value(&mut zone.shape, line_shape, "Line");
                         })
                         .response;
                     merge_response(&mut response, shape_response);
+                    structure_changed |= std::mem::discriminant(&zone.shape)
+                        != std::mem::discriminant(&original.shape);
                     ui.end_row();
 
                     match &mut zone.shape {
@@ -2384,6 +2401,14 @@ fn audio_zone_shape_label(shape: AudioZoneShape) -> &'static str {
     }
 }
 
+fn audio_zone_shape_option(current: AudioZoneShape, option: AudioZoneShape) -> AudioZoneShape {
+    if std::mem::discriminant(&current) == std::mem::discriminant(&option) {
+        current
+    } else {
+        option
+    }
+}
+
 fn is_audio_clip_path(path: &str) -> bool {
     Path::new(path).extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("wav")
@@ -2427,16 +2452,23 @@ fn show_network_identity(
                             }
                         })
                         .response;
+                    let authority_changed = value.authority != identity.authority;
                     ui.end_row();
                     ui.label("Always relevant");
                     let always = ui.checkbox(&mut value.always_relevant, "");
                     ui.end_row();
-                    commit(state, id, "network_identity", &authority, |object| {
-                        object.network_identity = Some(value);
-                    });
-                    commit(state, id, "network_identity", &always, |object| {
-                        object.network_identity = Some(value);
-                    });
+                    if authority_changed {
+                        state.edit_scene(|scene| {
+                            scene.set_component(id, Component::NetworkIdentity(value))
+                        });
+                    } else {
+                        commit(state, id, "network_identity", &authority, |object| {
+                            object.network_identity = Some(value);
+                        });
+                        commit(state, id, "network_identity", &always, |object| {
+                            object.network_identity = Some(value);
+                        });
+                    }
                 });
         },
     );
@@ -4956,6 +4988,28 @@ mod tests {
             ..SceneObject::default()
         };
         assert!(reference_matches(&kind, &object));
+    }
+
+    #[test]
+    fn reselecting_audio_zone_shape_keeps_its_dimensions() {
+        let current = AudioZoneShape::Sphere { radius: 3.0 };
+        assert_eq!(
+            audio_zone_shape_option(current, AudioZoneShape::Sphere { radius: 0.5 }),
+            current
+        );
+        assert_eq!(
+            audio_zone_shape_option(
+                current,
+                AudioZoneShape::Line {
+                    start: [0.0; 3],
+                    end: [1.0, 0.0, 0.0],
+                }
+            ),
+            AudioZoneShape::Line {
+                start: [0.0; 3],
+                end: [1.0, 0.0, 0.0],
+            }
+        );
     }
 
     #[test]

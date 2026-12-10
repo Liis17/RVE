@@ -487,6 +487,12 @@ fn abi29_audio_callbacks_reject_non_finite_values_and_bad_inputs() {
     let path = RveStr::from_static("/audio/hum.wav");
     let play_params = RveAudioPlayExParams::default();
     let playback = RveAudioPlayback::default();
+    let too_many_params = (0..=MAX_SOUND_EVENT_PARAMETERS)
+        .map(|_| RveAudioEventParam {
+            name: RveStr::from_static("gain"),
+            value: 0.5,
+        })
+        .collect::<Vec<_>>();
     // SAFETY: every pointer refers to a live local value for the synchronous callback.
     unsafe {
         assert!(!get_source_params(
@@ -501,18 +507,26 @@ fn abi29_audio_callbacks_reject_non_finite_values_and_bad_inputs() {
                 path,
                 &play_params,
                 &playback,
-                std::ptr::null(),
-                MAX_SOUND_EVENT_PARAMETERS + 1,
+                too_many_params.as_ptr(),
+                too_many_params.len(),
                 &mut 0,
             ),
             RveStatus::Error as u32
         );
+        assert_eq!(
+            context.error.as_deref(),
+            Some("audio event params accepts up to 64 parameters")
+        );
         assert!(!set_source_params(
             host.ctx,
             speaker,
-            std::ptr::null(),
-            MAX_SOUND_EVENT_PARAMETERS + 1,
+            too_many_params.as_ptr(),
+            too_many_params.len(),
         ));
+        assert_eq!(
+            context.error.as_deref(),
+            Some("audio event params accepts up to 64 parameters")
+        );
         let invalid_utf8 = [0xff_u8];
         let invalid_name = RveStr {
             ptr: invalid_utf8.as_ptr(),
