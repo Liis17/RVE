@@ -583,9 +583,17 @@ impl Terrain {
         let mut palette = [u8::MAX; crate::TERRAIN_PALETTE_SIZE];
         let mut layer_ids = weights
             .iter()
-            .flat_map(|vertex| vertex.keys().copied())
+            .zip(&source_vertices)
+            .filter(|(_, is_source)| **is_source)
+            .flat_map(|(vertex, _)| {
+                vertex
+                    .iter()
+                    .filter_map(|(layer_id, weight)| (*weight > 0.0).then_some(*layer_id))
+            })
             .collect::<BTreeSet<_>>();
-        layer_ids.insert(default_layer);
+        if !has_any_neighbor && source_vertices.iter().any(|source| !source) {
+            layer_ids.insert(default_layer);
+        }
         if layer_ids.len() > crate::TERRAIN_PALETTE_SIZE {
             return Err(TerrainError::LayerPaletteFull);
         }

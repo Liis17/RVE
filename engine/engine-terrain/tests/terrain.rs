@@ -286,22 +286,37 @@ fn add_chunk_copies_all_four_edges_and_diagonal_corner_and_fills_coons_patch() {
 }
 
 #[test]
-fn add_chunk_rejects_nine_edge_layers_and_existing_chunks_atomically() {
+fn add_chunk_uses_only_nonzero_source_layers_and_rejects_nine_actual_layers() {
     let west = ChunkCoord::new(-1, 0);
     let east = ChunkCoord::new(1, 0);
     let desc = descriptor(&[west, east], 9);
-    let mut west_chunk = TerrainChunk::new(west, 0).unwrap();
-    let mut east_chunk = TerrainChunk::new(east, 1).unwrap();
-    for id in 0..8 {
+    let mut west_chunk = TerrainChunk::new(west, 1).unwrap();
+    let east_chunk = TerrainChunk::new(east, 1).unwrap();
+    for id in 1..=8 {
         west_chunk
             .set_layer_weight(256, id as usize, id, 255)
             .unwrap();
     }
-    for id in 1..9 {
-        east_chunk
-            .set_layer_weight(0, (id - 1) as usize, id, 255)
+    let mut loaded = Terrain::from_parts(desc.clone(), vec![west_chunk, east_chunk]).unwrap();
+    loaded.add_chunk(ChunkCoord::new(0, 0)).unwrap();
+    let palette = loaded
+        .chunk(ChunkCoord::new(0, 0))
+        .unwrap()
+        .palette()
+        .iter()
+        .copied()
+        .filter(|id| *id != u8::MAX)
+        .collect::<Vec<_>>();
+    assert_eq!(palette, (1..=8).collect::<Vec<_>>());
+
+    let mut west_chunk = TerrainChunk::new(west, 0).unwrap();
+    let mut east_chunk = TerrainChunk::new(east, 1).unwrap();
+    for id in 0..=7 {
+        west_chunk
+            .set_layer_weight(256, id as usize, id, 255)
             .unwrap();
     }
+    east_chunk.set_layer_weight(0, 8, 8, 255).unwrap();
     let mut loaded = Terrain::from_parts(desc, vec![west_chunk, east_chunk]).unwrap();
     let before = loaded.clone();
     assert_eq!(
