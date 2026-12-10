@@ -362,6 +362,7 @@ impl AudioBridge {
             looping: params.looping,
             spatial,
             spatial_blend: params.spatial_blend,
+            reverb_send: 0.0,
             rolloff: Rolloff::Inverse,
             pitch: 1.0,
             force_mono: params.force_mono,
@@ -808,6 +809,7 @@ impl AudioBridge {
                     looping,
                     spatial: Some(SCRIPT_DISTANCES),
                     spatial_blend: 1.0,
+                    reverb_send: 0.0,
                     rolloff: Rolloff::Inverse,
                     pitch: 1.0,
                     force_mono: false,
@@ -1022,6 +1024,7 @@ fn source_request(audio: &AudioSourceComponent, volume: f32) -> PlayRequest {
         looping: audio.looping,
         spatial: spatial_distances(audio),
         spatial_blend: audio.spatial_blend,
+        reverb_send: 0.0,
         rolloff: match audio.rolloff {
             AudioRolloff::Inverse => Rolloff::Inverse,
             AudioRolloff::Linear => Rolloff::Linear,

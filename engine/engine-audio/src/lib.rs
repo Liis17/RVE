@@ -15,6 +15,7 @@
 // хотя production-путь не использует callback и его приватные команды.
 #![cfg_attr(not(feature = "device"), allow(dead_code))]
 
+pub mod acoustic;
 pub mod bridge;
 pub mod decode;
 mod effects;
@@ -28,6 +29,7 @@ pub mod stream;
 pub mod virtual_voices;
 mod zones;
 
+pub use acoustic::{AcousticBackend, Spatializer};
 pub use bridge::AudioBridge;
 pub use decode::{Clip, DecodeError};
 pub use mixer::{Distances, PlayRequest, Rolloff};
@@ -96,6 +98,10 @@ pub struct AudioConfig {
     pub output: bool,
     /// Сводить весь вывод к моно (настройка проекта `mono_output`).
     pub mono_output: bool,
+    /// Steam Audio library to load when device output is enabled.
+    pub steam_audio_library: Option<std::path::PathBuf>,
+    /// HRTF or speaker-panning output mode.
+    pub spatializer: Spatializer,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +165,7 @@ pub(crate) enum Command {
     StopAll,
     SetPaused(bool),
     SetMonoOutput(bool),
+    SetSpatializer(Spatializer),
     SetVoiceVolume {
         voice: VoiceId,
         volume: f32,
@@ -400,6 +407,11 @@ impl AudioHandle {
         self.send(Command::SetMonoOutput(mono))
     }
 
+    /// Changes HRTF or speaker-panning mode with a one-block crossfade when Steam Audio is active.
+    pub fn set_spatializer(&self, spatializer: Spatializer) -> Result<(), AudioError> {
+        self.send(Command::SetSpatializer(spatializer))
+    }
+
     pub fn set_voice_volume(&self, voice: VoiceId, volume: f32) -> Result<(), AudioError> {
         self.send(Command::SetVoiceVolume { voice, volume })
     }
@@ -563,6 +575,7 @@ impl AudioEngine {
             stopping,
             random_seed,
         } = self;
+        let initial_spatializer = config.spatializer;
         let (decode_tx, decode_rx) = flume::unbounded::<DecodeJob>();
         let (decoded_tx, decoded_rx) = flume::unbounded::<Decoded>();
         let keepalive_decoded = decoded_tx.clone();
@@ -595,10 +608,39 @@ impl AudioEngine {
         let mix_read = read_source(config.resources, MAX_MIX_SNAPSHOT_BYTES as u64);
         // Открытие устройства передаётся замыканием: тесты подставляют своё.
         #[cfg(feature = "device")]
+        let steam_api = if config.output {
+            config.steam_audio_library.as_deref().and_then(|path| {
+                match steam::loader::SteamApi::load(path) {
+                    Ok(api) => Some(Arc::new(api)),
+                    Err(error) => {
+                        log::warn!(
+                            "Steam Audio не запущен: {error}; используется встроенный микшер"
+                        );
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        #[cfg(feature = "device")]
         let open: Option<OpenOutput<output::Output>> = config.output.then(|| {
             let spatial = Arc::clone(&spatial);
+            let api = steam_api.clone();
+            let spatializer = initial_spatializer;
+            let mut generation = 0u64;
+            let mut backend_warning_reported = false;
             Box::new(move |channels: Channels, signals: Signals| {
-                output::open_device(channels, Arc::clone(&spatial), signals)
+                generation = generation.wrapping_add(1);
+                output::open_device(
+                    channels,
+                    Arc::clone(&spatial),
+                    signals,
+                    api.clone(),
+                    spatializer,
+                    generation,
+                    &mut backend_warning_reported,
+                )
             }) as OpenOutput<output::Output>
         });
 
@@ -614,6 +656,7 @@ impl AudioEngine {
             now,
             random_seed,
         );
+        core.settings.spatializer = initial_spatializer;
         #[cfg(feature = "device")]
         let mut device = Device::new(open, events_tx.clone(), now);
         loop {
@@ -903,6 +946,7 @@ struct Core {
 struct MixerSettings {
     paused: bool,
     mono: bool,
+    spatializer: Spatializer,
     volumes: Vec<(AudioGroup, f32)>,
     effects: Vec<(AudioGroup, AudioGroupEffects)>,
 }
@@ -926,6 +970,7 @@ impl MixerSettings {
         let mut commands = vec![
             MixerCommand::SetPaused(self.paused),
             MixerCommand::SetMonoOutput(self.mono),
+            MixerCommand::SetSpatializer(self.spatializer),
         ];
         commands.extend(
             self.volumes
@@ -1116,6 +1161,10 @@ impl Core {
             Command::SetMonoOutput(mono) => {
                 self.settings.mono = mono;
                 self.send_mixer(MixerCommand::SetMonoOutput(mono));
+            }
+            Command::SetSpatializer(spatializer) => {
+                self.settings.spatializer = spatializer;
+                self.send_mixer(MixerCommand::SetSpatializer(spatializer));
             }
             Command::SetVoiceVolume { voice, volume } => {
                 if let Some(event) = self.event_voices.get_mut(&voice) {
@@ -1535,6 +1584,7 @@ impl Core {
                 max: event.max_distance,
             }),
             spatial_blend: event.spatial_blend,
+            reverb_send: event.reverb_send,
             rolloff: match event.rolloff {
                 AudioRolloff::Inverse => Rolloff::Inverse,
                 AudioRolloff::Linear => Rolloff::Linear,

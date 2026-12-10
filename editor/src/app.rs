@@ -1824,6 +1824,14 @@ impl EditorApp {
             let model_geometry =
                 PlaySession::load_model_geometry(&world, &prefabs, &project.assets)?;
             let animation = crate::viewport::animation::project_bridge(&world, &project.assets);
+            let steam_audio_library = project
+                .settings
+                .audio
+                .steam_audio_library_path(&project.root)?;
+            let spatializer = match project.settings.audio.spatializer {
+                engine_project::AudioSpatializer::Hrtf => engine_audio::Spatializer::Hrtf,
+                engine_project::AudioSpatializer::Panning => engine_audio::Spatializer::Panning,
+            };
             let mut session = PlaySession::start_with_world_and_physics(
                 play_scene.view(),
                 world,
@@ -1837,6 +1845,8 @@ impl EditorApp {
                     resources: Some(project.resource_handle()),
                     output: true,
                     mono_output: project.settings.audio.mono_output,
+                    steam_audio_library,
+                    spatializer,
                 },
                 animation,
             )?;

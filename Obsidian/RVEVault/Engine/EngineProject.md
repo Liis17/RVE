@@ -81,7 +81,16 @@ max_substeps = 8
 
 ### Звук `[audio]`
 
-Секция `[audio]` необязательна. `mono_output = true` сводит весь звуковой вывод к моно в runtime и Play; значение по умолчанию (`false`) не сериализуется. Тип `AudioSettings` (`engine-project`) передаётся в `AudioConfig.mono_output` при запуске движка.
+Секция `[audio]` необязательна. `mono_output = true` сводит весь звуковой вывод к моно в runtime и Play; значение по умолчанию (`false`) не сериализуется. `spatializer` выбирает режим вывода пространственных голосов: `hrtf` (по умолчанию) или `panning`. `steam_audio_windows` и `steam_audio_macos` — необязательные относительные пути к библиотеке Steam Audio внутри каталога проекта; абсолютные пути, `..` и пути, разрешающиеся через symlink наружу, отклоняются. Пример:
+
+```toml
+[audio]
+steam_audio_windows = "vendor/phonon.dll"
+steam_audio_macos = "vendor/libphonon.dylib"
+spatializer = "hrtf"
+```
+
+`AudioSettings` (`engine-project`) передаётся runtime и Play редактора в `AudioConfig`. Библиотека проверяется и загружается только при включённом выводе устройства; при ошибке используется встроенная панорама с одним предупреждением. Успешный backend обрабатывает до 32 самых слышимых пространственных голосов блоками по 256 кадров. `mono_output`, `hrtf` и отсутствующие пути не записываются как значения по умолчанию.
 
 ### Локализация
 

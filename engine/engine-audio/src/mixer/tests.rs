@@ -1,6 +1,54 @@
 use super::*;
+use crate::acoustic::{
+    ACOUSTIC_BLOCK_FRAMES, MAX_STEAM_AUDIO_VOICES, Spatializer, TestAcousticBackend,
+};
 use crate::stream::Frame;
 use rtrb::PushError;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::Ordering as AtomicOrdering;
+
+struct CallbackAllocator;
+
+thread_local! {
+    static TRACK_CALLBACK_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
+    static CALLBACK_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[global_allocator]
+static CALLBACK_ALLOCATOR: CallbackAllocator = CallbackAllocator;
+
+unsafe impl GlobalAlloc for CallbackAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note_callback_allocation();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        note_callback_allocation();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        note_callback_allocation();
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+fn note_callback_allocation() {
+    let tracking = TRACK_CALLBACK_ALLOCATIONS
+        .try_with(Cell::get)
+        .unwrap_or(false);
+    if tracking {
+        let _ = CALLBACK_ALLOCATIONS.try_with(|allocations| {
+            allocations.set(allocations.get() + 1);
+        });
+    }
+}
 
 const RATE: u32 = 48_000;
 
@@ -20,6 +68,7 @@ fn request(looping: bool) -> PlayRequest {
         looping,
         spatial: None,
         spatial_blend: 0.0,
+        reverb_send: 0.0,
         rolloff: Rolloff::Inverse,
         pitch: 1.0,
         force_mono: false,
@@ -45,6 +94,28 @@ fn voice(id: u64) -> VoiceId {
 
 fn mixer() -> Mixer {
     Mixer::new(RATE, Arc::new(Spatial::new()))
+}
+
+fn acoustic_mixer(
+    sample_rate: u32,
+    generation: u64,
+    spatializer: Spatializer,
+) -> (
+    Mixer,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let spatial = Arc::new(Spatial::new());
+    spatial.set_listener([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    spatial.set_emitter(0, [1.0, 0.0, 0.0]);
+    let (backend, calls, frames, resets) = TestAcousticBackend::new(sample_rate, generation);
+    (
+        Mixer::with_acoustic_backend(sample_rate, spatial, spatializer, Box::new(backend)),
+        calls,
+        frames,
+        resets,
+    )
 }
 
 fn play(mixer: &mut Mixer, id: u64, emitter: usize, clip: Arc<Clip>, request: PlayRequest) {
@@ -1145,6 +1216,256 @@ fn group_reverb_keeps_sounding_after_the_voice_ends() {
     assert_eq!(drain(&mut mixer), vec![voice(1)]);
     let tail = render_mono(&mut mixer, 4800);
     assert!(peak(&tail) > 0.0, "хвост реверберации звучит без голосов");
+}
+
+#[test]
+fn acoustic_fifo_is_continuous_across_callback_sizes_and_processes_256_frame_blocks() {
+    let (mut whole, whole_calls, whole_frames, _) = acoustic_mixer(RATE, 1, Spatializer::Hrtf);
+    let clip = clip(RATE, 1, vec![0.25; 4096]);
+    play(&mut whole, 1, 0, Arc::clone(&clip), spatial_request(true));
+    let expected = render_stereo(&mut whole, 512);
+    assert_eq!(whole_calls.load(AtomicOrdering::Relaxed), 2);
+    assert_eq!(
+        whole_frames.load(AtomicOrdering::Relaxed),
+        ACOUSTIC_BLOCK_FRAMES
+    );
+
+    let (mut split, split_calls, split_frames, _) = acoustic_mixer(RATE, 1, Spatializer::Hrtf);
+    play(&mut split, 1, 0, clip, spatial_request(true));
+    let mut actual = Vec::with_capacity(1024);
+    for frames in [13, 91, 152, 1, 255] {
+        let mut callback = vec![0.0; frames * 2];
+        split.render_with_commands(&mut callback, 2, |_| {});
+        actual.extend_from_slice(&callback);
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(split_calls.load(AtomicOrdering::Relaxed), 2);
+    assert_eq!(
+        split_frames.load(AtomicOrdering::Relaxed),
+        ACOUSTIC_BLOCK_FRAMES
+    );
+}
+
+#[test]
+fn mixer_without_acoustic_backend_keeps_its_legacy_sample_output() {
+    let mut mixer = mixer();
+    play(
+        &mut mixer,
+        1,
+        0,
+        clip(RATE, 2, vec![0.2, -0.4, 0.6, 0.0, -0.2, 0.4]),
+        PlayRequest {
+            group: AudioGroup::Master,
+            ..request(false)
+        },
+    );
+    let output = render_stereo(&mut mixer, 3);
+    let first_gain = 1.0 / 3.0;
+    let second_gain = 2.0 / 3.0;
+    let expected = [
+        0.2 * first_gain,
+        -0.4 * first_gain,
+        0.6 * second_gain,
+        0.0,
+        -0.2,
+        0.4,
+    ];
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn acoustic_render_does_not_allocate_in_the_callback_path() {
+    let (mut mixer, _, _, _) = acoustic_mixer(RATE, 1, Spatializer::Hrtf);
+    play(
+        &mut mixer,
+        1,
+        0,
+        clip(RATE, 1, vec![0.25; 4096]),
+        spatial_request(true),
+    );
+    let mut output = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(false));
+    CALLBACK_ALLOCATIONS.with(|allocations| allocations.set(0));
+    TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(true));
+    mixer.render_with_commands(&mut output, 2, |_| {});
+    TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(false));
+    let allocations = CALLBACK_ALLOCATIONS.with(Cell::get);
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn acoustic_one_shot_end_is_reported_when_its_last_fifo_sample_is_consumed() {
+    let (mut mixer, _, _, _) = acoustic_mixer(RATE, 1, Spatializer::Hrtf);
+    play(
+        &mut mixer,
+        1,
+        0,
+        clip(RATE, 1, vec![0.4, 0.3, 0.2]),
+        spatial_request(false),
+    );
+    let mut frame = [0.0; 2];
+    let mut ended = 0;
+    for expected in [0, 0, 1] {
+        mixer.render_with_commands(&mut frame, 2, |_| {});
+        mixer.drain_ended(|event| {
+            assert_eq!(event, PlaybackEvent::Ended(PlaybackId(1)));
+            ended += 1;
+            true
+        });
+        assert_eq!(ended, expected);
+    }
+}
+
+#[test]
+fn pause_and_stop_preserve_fifo_end_timing_and_reused_slots_reset_dsp() {
+    let (mut paused, _, _, _) = acoustic_mixer(RATE, 1, Spatializer::Hrtf);
+    play(
+        &mut paused,
+        1,
+        0,
+        clip(RATE, 1, vec![0.4, 0.3, 0.2]),
+        spatial_request(false),
+    );
+    paused.apply(MixerCommand::SetPaused(true));
+    for frames in [13, 91, ACOUSTIC_BLOCK_FRAMES - 104] {
+        let mut output = vec![1.0; frames * 2];
+        paused.render_with_commands(&mut output, 2, |_| {});
+        assert!(output.iter().all(|sample| *sample == 0.0));
+    }
+    assert_eq!(drain(&mut paused), Vec::<VoiceId>::new());
+    paused.apply(MixerCommand::SetPaused(false));
+    for expected_ended in [false, false, true] {
+        let mut frame = [0.0; 2];
+        paused.render_with_commands(&mut frame, 2, |_| {});
+        let ended = drain(&mut paused);
+        assert_eq!(ended == vec![voice(1)], expected_ended);
+    }
+
+    let (mut stopped, _, _, _) = acoustic_mixer(RATE, 1, Spatializer::Hrtf);
+    play(
+        &mut stopped,
+        2,
+        0,
+        clip(RATE, 1, vec![0.4]),
+        spatial_request(true),
+    );
+    let mut warm = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    stopped.render_with_commands(&mut warm, 2, |_| {});
+    stopped.apply(MixerCommand::Stop {
+        playback_id: PlaybackId(2),
+    });
+    let mut fade = Vec::with_capacity(stopped.fade_frames as usize * 2);
+    for frames in [37, 79, stopped.fade_frames as usize - 116] {
+        let mut callback = vec![0.0; frames * 2];
+        stopped.render_with_commands(&mut callback, 2, |_| {});
+        fade.extend_from_slice(&callback);
+    }
+    assert_eq!(drain(&mut stopped), vec![voice(2)]);
+    let fade_right: Vec<_> = fade
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|frame| frame[1])
+        .collect();
+    let largest_step = fade_right
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(largest_step < 0.01, "stop fade click: {largest_step}");
+
+    let (mut reused, _, _, resets) = acoustic_mixer(RATE, 1, Spatializer::Hrtf);
+    play(
+        &mut reused,
+        3,
+        0,
+        clip(RATE, 1, vec![0.4, 0.3, 0.2]),
+        spatial_request(false),
+    );
+    let mut first_part = [0.0; 6];
+    reused.render_with_commands(&mut first_part, 2, |_| {});
+    let last_old_sample = first_part[5];
+    assert_eq!(drain(&mut reused), vec![voice(3)]);
+    let command_clip = clip(RATE, 1, vec![0.25; 1024]);
+    let mut pending = Some(MixerCommand::Play {
+        voice: voice(4),
+        playback_id: PlaybackId(4),
+        emitter: 0,
+        clip: command_clip,
+        request: spatial_request(true),
+        start_frame: 0,
+    });
+    let mut fifo_rest = [0.0; (ACOUSTIC_BLOCK_FRAMES - 3) * 2];
+    reused.render_with_commands(&mut fifo_rest, 2, |_| {
+        if let Some(command) = pending.take() {
+            unreachable!("FIFO still contains rendered samples: {command:?}");
+        }
+    });
+    assert_eq!(resets.load(AtomicOrdering::Relaxed), 1);
+    let mut one_frame = [0.0; 2];
+    reused.render_with_commands(&mut one_frame, 2, |mixer| {
+        if let Some(command) = pending.take() {
+            mixer.apply(command);
+        }
+    });
+    assert_eq!(resets.load(AtomicOrdering::Relaxed), 2);
+    assert!(
+        (one_frame[1] - last_old_sample).abs() < 0.01,
+        "slot reuse click: old={last_old_sample}, new={}",
+        one_frame[1]
+    );
+}
+
+#[test]
+fn switching_spatializer_crossfades_for_one_block_and_backend_generation_changes() {
+    let (mut mixer, calls, _, _) = acoustic_mixer(RATE, 1, Spatializer::Hrtf);
+    play(
+        &mut mixer,
+        1,
+        0,
+        clip(RATE, 1, vec![0.4; 4096]),
+        spatial_request(true),
+    );
+    let before = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    let mut command = Some(MixerCommand::SetSpatializer(Spatializer::Panning));
+    let after = {
+        let mut output = vec![0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+        mixer.render_with_commands(&mut output, 2, |mixer| {
+            if let Some(command) = command.take() {
+                mixer.apply(command);
+            }
+        });
+        output
+    };
+    let jump = (before[before.len() - 1] - after[1]).abs();
+    assert!(
+        jump < 0.01,
+        "first sample after mode change jumped by {jump}"
+    );
+    assert_eq!(calls.load(AtomicOrdering::Relaxed), 3);
+
+    assert_eq!(mixer.acoustic_configuration(), Some((RATE, 1)));
+    let (reopened, _, _, _) = acoustic_mixer(44_100, 2, Spatializer::Panning);
+    assert_eq!(reopened.acoustic_configuration(), Some((44_100, 2)));
+}
+
+#[test]
+fn acoustic_backend_is_limited_to_the_most_audible_spatial_voices() {
+    let (mut mixer, calls, _, _) = acoustic_mixer(RATE, 1, Spatializer::Hrtf);
+    let clip = clip(RATE, 1, vec![0.25; 4096]);
+    for id in 1..=MAX_STEAM_AUDIO_VOICES + 1 {
+        play(
+            &mut mixer,
+            id as u64,
+            0,
+            Arc::clone(&clip),
+            PlayRequest {
+                volume: 1.0 / id as f32,
+                ..spatial_request(true)
+            },
+        );
+    }
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    assert_eq!(calls.load(AtomicOrdering::Relaxed), MAX_STEAM_AUDIO_VOICES);
 }
 
 #[test]

@@ -15,11 +15,17 @@ pub const MAX_SOUND_EVENT_NODES: usize = 256;
 pub const MAX_SOUND_EVENT_PARAMETERS: usize = 64;
 pub const MAX_SOUND_CURVE_POINTS: usize = 32;
 
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SoundEvent {
     pub group: AudioGroup,
     pub looping: bool,
     pub spatial_blend: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reverb_send: f32,
     pub min_distance: f32,
     pub max_distance: f32,
     pub rolloff: AudioRolloff,
@@ -314,6 +320,7 @@ impl<'de> Visitor<'de> for EventVisitor {
         let mut group = None;
         let mut looping = None;
         let mut spatial_blend = None;
+        let mut reverb_send = None;
         let mut min_distance = None;
         let mut max_distance = None;
         let mut rolloff = None;
@@ -328,6 +335,7 @@ impl<'de> Visitor<'de> for EventVisitor {
                 "group" => assign::<M, _>(&mut group, &mut map, "group")?,
                 "looping" => assign::<M, _>(&mut looping, &mut map, "looping")?,
                 "spatial_blend" => assign::<M, _>(&mut spatial_blend, &mut map, "spatial_blend")?,
+                "reverb_send" => assign::<M, _>(&mut reverb_send, &mut map, "reverb_send")?,
                 "min_distance" => assign::<M, _>(&mut min_distance, &mut map, "min_distance")?,
                 "max_distance" => assign::<M, _>(&mut max_distance, &mut map, "max_distance")?,
                 "rolloff" => assign::<M, _>(&mut rolloff, &mut map, "rolloff")?,
@@ -361,10 +369,12 @@ impl<'de> Visitor<'de> for EventVisitor {
                 _ => return Err(de::Error::unknown_field(&key, EVENT_FIELDS)),
             }
         }
+        let spatial_blend = spatial_blend.unwrap_or(0.0);
         let event = SoundEvent {
             group: group.unwrap_or_default(),
             looping: looping.unwrap_or(false),
-            spatial_blend: spatial_blend.unwrap_or(0.0),
+            spatial_blend,
+            reverb_send: reverb_send.unwrap_or(if spatial_blend > 0.0 { 1.0 } else { 0.0 }),
             min_distance: min_distance.unwrap_or(1.0),
             max_distance: max_distance.unwrap_or(30.0),
             rolloff: rolloff.unwrap_or_default(),
@@ -384,6 +394,7 @@ const EVENT_FIELDS: &[&str] = &[
     "group",
     "looping",
     "spatial_blend",
+    "reverb_send",
     "min_distance",
     "max_distance",
     "rolloff",
@@ -772,6 +783,9 @@ fn validate_event(event: &SoundEvent) -> Result<(), String> {
     if !event.spatial_blend.is_finite() || !(0.0..=1.0).contains(&event.spatial_blend) {
         return Err("spatial_blend должен быть конечным и в диапазоне 0..=1".into());
     }
+    if !event.reverb_send.is_finite() || !(0.0..=1.0).contains(&event.reverb_send) {
+        return Err("reverb_send должен быть конечным и в диапазоне 0..=1".into());
+    }
     if !event.min_distance.is_finite()
         || !event.max_distance.is_finite()
         || event.min_distance <= 0.0
@@ -976,6 +990,36 @@ mod tests {
         let saved = toml::to_string_pretty(&event).unwrap();
         let restored: SoundEvent = toml::from_str(&saved).unwrap();
         assert_eq!(restored, event);
+    }
+
+    #[test]
+    fn reverb_send_defaults_by_spatial_blend_and_validates_explicit_values() {
+        let two_dimensional: SoundEvent =
+            toml::from_str("root = { clip = { path = \"/audio/a.wav\" } }").unwrap();
+        assert_eq!(two_dimensional.reverb_send, 0.0);
+
+        let spatial: SoundEvent =
+            toml::from_str("spatial_blend = 0.5\nroot = { clip = { path = \"/audio/a.wav\" } }")
+                .unwrap();
+        assert_eq!(spatial.reverb_send, 1.0);
+
+        let explicit: SoundEvent =
+            toml::from_str("reverb_send = 0.25\nroot = { clip = { path = \"/audio/a.wav\" } }")
+                .unwrap();
+        assert_eq!(explicit.reverb_send, 0.25);
+        assert_eq!(
+            toml::from_str::<SoundEvent>(&toml::to_string(&explicit).unwrap()).unwrap(),
+            explicit
+        );
+
+        for value in ["-0.1", "1.1", "nan"] {
+            let error = toml::from_str::<SoundEvent>(&format!(
+                "reverb_send = {value}\nroot = {{ clip = {{ path = \"/audio/a.wav\" }} }}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("reverb_send"), "{error}");
+        }
     }
 
     #[test]

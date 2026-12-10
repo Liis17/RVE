@@ -1102,6 +1102,7 @@ fn zone_loop_retries_no_free_voice_after_backoff_and_warns_once() {
                     looping: false,
                     spatial: None,
                     spatial_blend: 0.0,
+                    reverb_send: 0.0,
                     rolloff: Rolloff::Inverse,
                     pitch: 1.0,
                     force_mono: false,

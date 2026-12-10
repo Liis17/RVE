@@ -9,13 +9,16 @@
 //! Callback сообщает потоку `rve-audio` двумя атомарными флагами в [`Signals`]: потеря устройства
 //! и первый отработавший блок. По ним [`Reconnect`] решает, когда открыть устройство снова.
 
+use crate::acoustic::{AcousticBackend, Spatializer};
 use crate::mixer::{Mixer, MixerCommand, PlaybackEvent, RetiredStream, Spatial};
+use crate::steam::backend::SteamBackend;
+use crate::steam::loader::SteamApi;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     ErrorKind, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig,
     SupportedStreamConfigRange,
 };
-use rtrb::{Consumer, Producer, PushError};
+use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +43,21 @@ const RETRY_CAP: Duration = Duration::from_secs(5);
 
 /// Открытый выходной поток. Дроп останавливает устройство.
 pub struct Output {
-    _stream: cpal::Stream,
+    stream: Option<cpal::Stream>,
+    backend_return: Consumer<Box<dyn AcousticBackend>>,
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        drop(self.stream.take());
+        drop_returned_backend(&mut self.backend_return);
+    }
+}
+
+fn drop_returned_backend(backend_return: &mut Consumer<Box<dyn AcousticBackend>>) {
+    if let Ok(backend) = backend_return.pop() {
+        drop(backend);
+    }
 }
 
 /// Концы колец одного открытия: callback читает `commands`, пишет `ended` и `retired`.
@@ -64,6 +81,10 @@ pub(crate) fn open_device(
     channels: Channels,
     spatial: Arc<Spatial>,
     signals: Signals,
+    steam_api: Option<Arc<SteamApi>>,
+    spatializer: Spatializer,
+    generation: u64,
+    backend_warning_reported: &mut bool,
 ) -> Result<Output, String> {
     let host = cpal::default_host();
     let device = host
@@ -78,12 +99,31 @@ pub(crate) fn open_device(
         .map_err(|error| error.to_string());
     let config = choose_config(default, ranges)?;
     let stream_config = config.config();
-    let mixer = Mixer::new(stream_config.sample_rate, spatial);
+    let mixer = match steam_api {
+        Some(api) => match SteamBackend::new(api, stream_config.sample_rate, generation) {
+            Ok(backend) => Mixer::with_acoustic_backend(
+                stream_config.sample_rate,
+                spatial,
+                spatializer,
+                Box::new(backend),
+            ),
+            Err(error) => {
+                if !*backend_warning_reported {
+                    log::warn!("Steam Audio не запущен: {error}; используется встроенный микшер");
+                    *backend_warning_reported = true;
+                }
+                Mixer::new(stream_config.sample_rate, spatial)
+            }
+        },
+        None => Mixer::new(stream_config.sample_rate, spatial),
+    };
+    let (backend_return, backend_return_consumer) = RingBuffer::new(1);
     let state = CallbackState {
         mixer,
         commands: channels.commands,
         ended: channels.ended,
         retired: channels.retired,
+        backend_return,
     };
     let stream = match config.sample_format() {
         SampleFormat::F32 => build::<f32>(&device, stream_config, state, signals),
@@ -97,7 +137,10 @@ pub(crate) fn open_device(
     stream
         .play()
         .map_err(|error| format!("запуск потока: {error}"))?;
-    Ok(Output { _stream: stream })
+    Ok(Output {
+        stream: Some(stream),
+        backend_return: backend_return_consumer,
+    })
 }
 
 /// Выбирает конфигурацию вывода. Конфигурация по умолчанию берётся как есть, если её формат
@@ -251,6 +294,19 @@ struct CallbackState {
     commands: Consumer<MixerCommand>,
     ended: Producer<PlaybackEvent>,
     retired: Producer<RetiredStream>,
+    backend_return: Producer<Box<dyn AcousticBackend>>,
+}
+
+impl Drop for CallbackState {
+    fn drop(&mut self) {
+        if let Some(backend) = self.mixer.take_acoustic_backend()
+            && let Err(PushError::Full(backend)) = self.backend_return.push(backend)
+        {
+            // A single CallbackState can return only one backend. If that invariant is ever
+            // broken, keep FFI destruction off the CPAL worker thread.
+            std::mem::forget(backend);
+        }
+    }
 }
 
 fn build<T>(
@@ -270,15 +326,23 @@ where
         config,
         move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
             alive.store(true, Ordering::Release);
-            for _ in 0..COMMANDS_PER_CALLBACK {
-                match state.commands.pop() {
-                    Ok(command) => state.mixer.apply(command),
-                    Err(_) => break,
-                }
-            }
+            let mut commands_remaining = COMMANDS_PER_CALLBACK;
             for chunk in data.chunks_mut(SCRATCH_FRAMES * channels) {
                 let buffer = &mut scratch[..chunk.len()];
-                state.mixer.render(buffer, channels);
+                let CallbackState {
+                    mixer, commands, ..
+                } = &mut state;
+                mixer.render_with_commands(buffer, channels, |mixer| {
+                    while commands_remaining > 0 {
+                        match commands.pop() {
+                            Ok(command) => {
+                                mixer.apply(command);
+                                commands_remaining -= 1;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
                 for (sample, value) in chunk.iter_mut().zip(buffer.iter()) {
                     *sample = T::from_sample(*value);
                 }

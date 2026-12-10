@@ -1,0 +1,386 @@
+use super::ffi::*;
+use super::loader::SteamApi;
+use crate::acoustic::{ACOUSTIC_BLOCK_FRAMES, ACOUSTIC_DSP_SLOTS, AcousticBackend, Spatializer};
+use std::ptr;
+use std::sync::Arc;
+
+pub(crate) struct SteamBackend {
+    api: Arc<SteamApi>,
+    context: IPLContext,
+    hrtf: IPLHRTF,
+    direct_effects: [IPLDirectEffect; ACOUSTIC_DSP_SLOTS],
+    binaural_effects: [IPLBinauralEffect; ACOUSTIC_DSP_SLOTS],
+    panning_effects: [IPLPanningEffect; ACOUSTIC_DSP_SLOTS],
+    input: IPLAudioBuffer,
+    direct_output: IPLAudioBuffer,
+    stereo_output: IPLAudioBuffer,
+    sample_rate: u32,
+    generation: u64,
+}
+
+// The handles are uniquely owned by this backend. They are created on Core, used only by the
+// single output callback after the move, and released after that callback has stopped.
+unsafe impl Send for SteamBackend {}
+
+impl SteamBackend {
+    pub(crate) fn new(
+        api: Arc<SteamApi>,
+        sample_rate: u32,
+        generation: u64,
+    ) -> Result<Self, String> {
+        let mut backend = Self {
+            api,
+            context: ptr::null_mut(),
+            hrtf: ptr::null_mut(),
+            direct_effects: [ptr::null_mut(); ACOUSTIC_DSP_SLOTS],
+            binaural_effects: [ptr::null_mut(); ACOUSTIC_DSP_SLOTS],
+            panning_effects: [ptr::null_mut(); ACOUSTIC_DSP_SLOTS],
+            input: empty_buffer(),
+            direct_output: empty_buffer(),
+            stereo_output: empty_buffer(),
+            sample_rate,
+            generation,
+        };
+        backend.create_objects()?;
+        Ok(backend)
+    }
+
+    fn create_objects(&mut self) -> Result<(), String> {
+        let mut context_settings = IPLContextSettings {
+            version: STEAMAUDIO_VERSION,
+            log_callback: None,
+            allocate_callback: None,
+            free_callback: None,
+            simd_level: IPLSIMDLevel::IPL_SIMDLEVEL_SSE2,
+            flags: 0,
+        };
+        let status = unsafe { (self.api.context_create)(&mut context_settings, &mut self.context) };
+        check_status("iplContextCreate", status)?;
+
+        let mut audio_settings = IPLAudioSettings {
+            sampling_rate: self.sample_rate as i32,
+            frame_size: ACOUSTIC_BLOCK_FRAMES as i32,
+        };
+        let mut hrtf_settings = IPLHRTFSettings {
+            hrtf_type: IPLHRTFType::IPL_HRTFTYPE_DEFAULT,
+            sofa_file_name: ptr::null(),
+            sofa_data: ptr::null(),
+            sofa_data_size: 0,
+            volume: 1.0,
+            norm_type: IPLHRTFNormType::IPL_HRTFNORMTYPE_RMS,
+        };
+        let status = unsafe {
+            (self.api.hrtf_create)(
+                self.context,
+                &mut audio_settings,
+                &mut hrtf_settings,
+                &mut self.hrtf,
+            )
+        };
+        check_status("iplHRTFCreate", status)?;
+
+        allocate_buffer(&self.api, self.context, 1, &mut self.input)?;
+        allocate_buffer(&self.api, self.context, 1, &mut self.direct_output)?;
+        allocate_buffer(&self.api, self.context, 2, &mut self.stereo_output)?;
+
+        let direct_settings = IPLDirectEffectSettings { num_channels: 1 };
+        let binaural_settings = IPLBinauralEffectSettings { hrtf: self.hrtf };
+        let mut speakers = [
+            IPLVector3 {
+                x: -1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            IPLVector3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        ];
+        let panning_settings = IPLPanningEffectSettings {
+            speaker_layout: IPLSpeakerLayout {
+                layout_type: IPLSpeakerLayoutType::IPL_SPEAKERLAYOUTTYPE_STEREO,
+                num_speakers: 2,
+                speakers: speakers.as_mut_ptr(),
+            },
+        };
+        for slot in 0..ACOUSTIC_DSP_SLOTS {
+            let mut direct = direct_settings;
+            let status = unsafe {
+                (self.api.direct_effect_create)(
+                    self.context,
+                    &mut audio_settings,
+                    &mut direct,
+                    &mut self.direct_effects[slot],
+                )
+            };
+            check_status("iplDirectEffectCreate", status)?;
+
+            let mut binaural = binaural_settings;
+            let status = unsafe {
+                (self.api.binaural_effect_create)(
+                    self.context,
+                    &mut audio_settings,
+                    &mut binaural,
+                    &mut self.binaural_effects[slot],
+                )
+            };
+            check_status("iplBinauralEffectCreate", status)?;
+
+            let mut panning = panning_settings;
+            let status = unsafe {
+                (self.api.panning_effect_create)(
+                    self.context,
+                    &mut audio_settings,
+                    &mut panning,
+                    &mut self.panning_effects[slot],
+                )
+            };
+            check_status("iplPanningEffectCreate", status)?;
+        }
+        Ok(())
+    }
+}
+
+impl AcousticBackend for SteamBackend {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn device_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn reset_slot(&mut self, slot: usize) {
+        if slot >= ACOUSTIC_DSP_SLOTS {
+            return;
+        }
+        unsafe {
+            ptr::write_bytes(*self.input.data, 0, ACOUSTIC_BLOCK_FRAMES);
+        }
+        let mut direct_params = neutral_direct_params();
+        unsafe {
+            (self.api.direct_effect_apply)(
+                self.direct_effects[slot],
+                &mut direct_params,
+                &mut self.input,
+                &mut self.direct_output,
+            );
+        }
+        let mut binaural_params = IPLBinauralEffectParams {
+            direction: IPLVector3 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+            interpolation: IPLHRTFInterpolation::IPL_HRTFINTERPOLATION_BILINEAR,
+            spatial_blend: 1.0,
+            hrtf: self.hrtf,
+            peak_delays: ptr::null_mut(),
+        };
+        unsafe {
+            (self.api.binaural_effect_apply)(
+                self.binaural_effects[slot],
+                &mut binaural_params,
+                &mut self.direct_output,
+                &mut self.stereo_output,
+            );
+        }
+        let mut panning_params = IPLPanningEffectParams {
+            direction: binaural_params.direction,
+        };
+        unsafe {
+            (self.api.panning_effect_apply)(
+                self.panning_effects[slot],
+                &mut panning_params,
+                &mut self.direct_output,
+                &mut self.stereo_output,
+            );
+        }
+    }
+
+    fn process_voice(
+        &mut self,
+        slot: usize,
+        spatializer: Spatializer,
+        direction: [f32; 3],
+        input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        if slot >= ACOUSTIC_DSP_SLOTS {
+            output.fill(0.0);
+            return;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(input.as_ptr(), *self.input.data, ACOUSTIC_BLOCK_FRAMES);
+        }
+        let mut direct_params = neutral_direct_params();
+        unsafe {
+            (self.api.direct_effect_apply)(
+                self.direct_effects[slot],
+                &mut direct_params,
+                &mut self.input,
+                &mut self.direct_output,
+            );
+        }
+
+        let direction = IPLVector3 {
+            x: direction[0],
+            y: direction[1],
+            z: direction[2],
+        };
+        match spatializer {
+            Spatializer::Hrtf => {
+                let mut params = IPLBinauralEffectParams {
+                    direction,
+                    interpolation: IPLHRTFInterpolation::IPL_HRTFINTERPOLATION_BILINEAR,
+                    spatial_blend: 1.0,
+                    hrtf: self.hrtf,
+                    peak_delays: ptr::null_mut(),
+                };
+                unsafe {
+                    (self.api.binaural_effect_apply)(
+                        self.binaural_effects[slot],
+                        &mut params,
+                        &mut self.direct_output,
+                        &mut self.stereo_output,
+                    );
+                }
+            }
+            Spatializer::Panning => {
+                let mut params = IPLPanningEffectParams { direction };
+                unsafe {
+                    (self.api.panning_effect_apply)(
+                        self.panning_effects[slot],
+                        &mut params,
+                        &mut self.direct_output,
+                        &mut self.stereo_output,
+                    );
+                }
+            }
+        }
+        unsafe {
+            let left = std::slice::from_raw_parts(*self.stereo_output.data, ACOUSTIC_BLOCK_FRAMES);
+            let right =
+                std::slice::from_raw_parts(*self.stereo_output.data.add(1), ACOUSTIC_BLOCK_FRAMES);
+            for frame in 0..ACOUSTIC_BLOCK_FRAMES {
+                output[frame * 2] = left[frame];
+                output[frame * 2 + 1] = right[frame];
+            }
+        }
+    }
+}
+
+impl Drop for SteamBackend {
+    fn drop(&mut self) {
+        unsafe {
+            for effect in self.panning_effects.iter_mut().rev() {
+                if !effect.is_null() {
+                    (self.api.panning_effect_release)(effect);
+                }
+            }
+            for effect in self.binaural_effects.iter_mut().rev() {
+                if !effect.is_null() {
+                    (self.api.binaural_effect_release)(effect);
+                }
+            }
+            for effect in self.direct_effects.iter_mut().rev() {
+                if !effect.is_null() {
+                    (self.api.direct_effect_release)(effect);
+                }
+            }
+            if !self.stereo_output.data.is_null() {
+                (self.api.audio_buffer_free)(self.context, &mut self.stereo_output);
+            }
+            if !self.direct_output.data.is_null() {
+                (self.api.audio_buffer_free)(self.context, &mut self.direct_output);
+            }
+            if !self.input.data.is_null() {
+                (self.api.audio_buffer_free)(self.context, &mut self.input);
+            }
+            if !self.hrtf.is_null() {
+                (self.api.hrtf_release)(&mut self.hrtf);
+            }
+            if !self.context.is_null() {
+                (self.api.context_release)(&mut self.context);
+            }
+        }
+    }
+}
+
+fn empty_buffer() -> IPLAudioBuffer {
+    IPLAudioBuffer {
+        num_channels: 0,
+        num_samples: 0,
+        data: ptr::null_mut(),
+    }
+}
+
+fn neutral_direct_params() -> IPLDirectEffectParams {
+    IPLDirectEffectParams {
+        flags: IPL_DIRECTEFFECTFLAGS_APPLYDISTANCEATTENUATION
+            | IPL_DIRECTEFFECTFLAGS_APPLYAIRABSORPTION
+            | IPL_DIRECTEFFECTFLAGS_APPLYOCCLUSION
+            | IPL_DIRECTEFFECTFLAGS_APPLYTRANSMISSION,
+        transmission_type: IPL_TRANSMISSIONTYPE_FREQDEPENDENT,
+        distance_attenuation: 1.0,
+        air_absorption: [1.0; IPL_NUM_BANDS],
+        directivity: 1.0,
+        occlusion: 1.0,
+        transmission: [1.0; IPL_NUM_BANDS],
+    }
+}
+
+fn allocate_buffer(
+    api: &SteamApi,
+    context: IPLContext,
+    channels: i32,
+    buffer: &mut IPLAudioBuffer,
+) -> Result<(), String> {
+    let status = unsafe {
+        (api.audio_buffer_allocate)(context, channels, ACOUSTIC_BLOCK_FRAMES as i32, buffer)
+    };
+    check_status("iplAudioBufferAllocate", status)
+}
+
+fn check_status(function: &str, status: i32) -> Result<(), String> {
+    if status == IPL_STATUS_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!(
+            "Steam Audio {function} failed with status {status}"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::TAU;
+
+    #[test]
+    #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
+    fn steam_audio_hrtf_places_a_right_sine_in_the_right_channel() {
+        let path = std::env::var_os("RVE_STEAM_AUDIO_LIB")
+            .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
+        let api = Arc::new(SteamApi::load(std::path::Path::new(&path)).unwrap());
+        let mut backend = SteamBackend::new(api, 48_000, 1).unwrap();
+        let input = std::array::from_fn(|frame| (TAU * 440.0 * frame as f32 / 48_000.0).sin());
+        let mut output = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+        backend.process_voice(0, Spatializer::Hrtf, [1.0, 0.0, 0.0], &input, &mut output);
+
+        let left = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|frame| frame[0] * frame[0])
+            .sum::<f32>();
+        let right = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|frame| frame[1] * frame[1])
+            .sum::<f32>();
+        assert!(right > left, "right={right}, left={left}");
+    }
+}

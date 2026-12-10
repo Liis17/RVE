@@ -2936,6 +2936,7 @@ spatial = true
             resources: Some(resources.handle()),
             output: false,
             mono_output: false,
+            ..AudioConfig::default()
         };
         let mut session = PlaySession::start_with_world_limit(
             &scene,

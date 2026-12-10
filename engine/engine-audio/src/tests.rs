@@ -32,6 +32,7 @@ fn request(looping: bool) -> PlayRequest {
         looping,
         spatial: None,
         spatial_blend: 0.0,
+        reverb_send: 0.0,
         rolloff: Rolloff::Inverse,
         pitch: 1.0,
         force_mono: false,
@@ -744,6 +745,33 @@ fn failed_event_clip_releases_its_mix_snapshot() {
             .poll_events()
             .contains(&AudioEvent::VoiceEnded(parent))
     );
+}
+
+#[test]
+fn sound_event_reverb_send_is_carried_into_the_mixer_play_request() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/send.wav", 48_000, 48_000);
+    let parent = voice(509);
+    let event = sound_event(
+        "spatial_blend = 0.5\nreverb_send = 0.35\nroot = { clip = { path = \"/audio/send.wav\" } }",
+    );
+    h.handle
+        .play_event(
+            parent,
+            "events/send.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            Some([1.0, 0.0, 0.0]),
+        )
+        .unwrap();
+    h.step();
+    assert_eq!(h.core.event_voices[&parent].request.reverb_send, 0.35);
+    assert!(matches!(
+        h.sent().as_slice(),
+        [MixerCommand::Play { request, .. }] if request.reverb_send == 0.35
+    ));
 }
 
 #[test]
@@ -3645,6 +3673,7 @@ fn mixer_settings_are_restored_first_on_the_new_device() {
             [
                 MixerCommand::SetPaused(true),
                 MixerCommand::SetMonoOutput(true),
+                MixerCommand::SetSpatializer(Spatializer::Hrtf),
                 MixerCommand::SetGroupVolumeImmediate { group: AudioGroup::Music, volume },
                 MixerCommand::SetGroupEffects { group: AudioGroup::Music, effects: restored_effects },
             ] if *volume == 0.5 && *restored_effects == effects

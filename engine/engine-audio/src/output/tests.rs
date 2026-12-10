@@ -1,5 +1,8 @@
 use super::*;
+use crate::acoustic::{ACOUSTIC_BLOCK_FRAMES, AcousticBackend};
+use crate::mixer::Spatial;
 use cpal::{SampleFormat, SupportedBufferSize};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 fn range(
@@ -19,6 +22,76 @@ fn range(
 
 fn config(channels: u16, rate: u32, format: SampleFormat) -> SupportedStreamConfig {
     SupportedStreamConfig::new(channels, rate, SupportedBufferSize::Unknown, format)
+}
+
+struct DropProbeBackend {
+    dropped_on: mpsc::Sender<std::thread::ThreadId>,
+}
+
+impl Drop for DropProbeBackend {
+    fn drop(&mut self) {
+        let _ = self.dropped_on.send(std::thread::current().id());
+    }
+}
+
+impl AcousticBackend for DropProbeBackend {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn device_generation(&self) -> u64 {
+        1
+    }
+
+    fn reset_slot(&mut self, _slot: usize) {}
+
+    fn process_voice(
+        &mut self,
+        _slot: usize,
+        _spatializer: Spatializer,
+        _direction: [f32; 3],
+        _input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        output.fill(0.0);
+    }
+}
+
+#[test]
+fn callback_state_returns_acoustic_backend_for_core_thread_destruction() {
+    let (commands, command_rx) = RingBuffer::new(1);
+    let (ended_tx, ended) = RingBuffer::new(1);
+    let (retired_tx, retired) = RingBuffer::new(1);
+    let (backend_tx, mut backend_rx) = RingBuffer::new(1);
+    let (dropped_on_tx, dropped_on_rx) = mpsc::channel();
+    let mixer = Mixer::with_acoustic_backend(
+        48_000,
+        Arc::new(Spatial::new()),
+        Spatializer::Hrtf,
+        Box::new(DropProbeBackend {
+            dropped_on: dropped_on_tx,
+        }),
+    );
+    let state = CallbackState {
+        mixer,
+        commands: command_rx,
+        ended: ended_tx,
+        retired: retired_tx,
+        backend_return: backend_tx,
+    };
+    drop(commands);
+    drop(ended);
+    drop(retired);
+
+    let worker = std::thread::spawn(move || drop(state));
+    let worker_id = worker.thread().id();
+    worker.join().expect("callback state drop should complete");
+
+    let core_id = std::thread::current().id();
+    drop_returned_backend(&mut backend_rx);
+
+    assert_eq!(dropped_on_rx.recv().unwrap(), core_id);
+    assert_ne!(core_id, worker_id);
 }
 
 /// Конфигурация по умолчанию, которую микшер не понимает (24-битные сэмплы).

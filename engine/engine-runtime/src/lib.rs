@@ -357,6 +357,14 @@ fn run_from_args(
         Ok(project) => project,
         Err(error) => return fail(2, format!("ошибка проекта: {error}")),
     };
+    let steam_audio_library = match layout.steam_audio_library_path(&project.audio) {
+        Ok(path) => path,
+        Err(error) => return fail(2, format!("ошибка пути Steam Audio: {error}")),
+    };
+    let spatializer = match project.audio.spatializer {
+        engine_project::AudioSpatializer::Hrtf => engine_audio::Spatializer::Hrtf,
+        engine_project::AudioSpatializer::Panning => engine_audio::Spatializer::Panning,
+    };
     let role = if headless { Role::Server } else { Role::Player };
     let report_dir = crash::set_target(role, report_dir, &project.name);
     let prefab_list = match load_prefab_catalog(&prefab_catalog_location, &resource_handle) {
@@ -532,9 +540,13 @@ fn run_from_args(
         &mut modules,
         physics_driver,
         Arc::clone(&status),
-        resource_handle.clone(),
-        !headless,
-        project.audio.mono_output,
+        engine_audio::AudioConfig {
+            resources: Some(resource_handle.clone()),
+            output: !headless,
+            mono_output: project.audio.mono_output,
+            steam_audio_library,
+            spatializer,
+        },
         network_engine,
     ) {
         Ok(started) => started,
@@ -1042,16 +1054,10 @@ fn start_modules(
     modules: &mut ModuleHost,
     physics_driver: StepDriver,
     status: Arc<RuntimeStatus>,
-    resources: ResourceHandle,
-    audio_output: bool,
-    mono_output: bool,
+    audio_config: engine_audio::AudioConfig,
     network: Option<(NetworkEngine, NetworkHandle)>,
 ) -> std::io::Result<(PhysicsClient, engine_audio::AudioHandle)> {
-    let (audio, audio_handle) = engine_audio::AudioEngine::new(engine_audio::AudioConfig {
-        resources: Some(resources),
-        output: audio_output,
-        mono_output,
-    });
+    let (audio, audio_handle) = engine_audio::AudioEngine::new(audio_config);
     let audio_stop = audio_handle.clone();
     modules.spawn(
         "rve-audio",
@@ -1183,9 +1189,10 @@ mod tests {
             &mut modules,
             driver,
             Arc::new(RuntimeStatus::default()),
-            resources.handle(),
-            false,
-            false,
+            engine_audio::AudioConfig {
+                resources: Some(resources.handle()),
+                ..engine_audio::AudioConfig::default()
+            },
             None,
         )
         .expect("local modules start without an output device");
