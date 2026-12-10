@@ -116,7 +116,7 @@ fn node_label(path: &VirtualPath) -> String {
     }
 }
 
-fn kind_label(kind: &EdgeKind) -> &'static str {
+fn kind_label(kind: &EdgeKind) -> &str {
     match kind {
         EdgeKind::Declared => "[[assets]]",
         EdgeKind::Instance => "экземпляр префаба",
@@ -368,7 +368,7 @@ mod tests {
 
         let text = explain(root.path(), "/audio/step.ogg");
         assert!(
-            text.contains("сцена /scenes/main.rvescene → /audio/step.rvesound (audio_source → звуковое событие) → /audio/step.ogg (клип звукового события)"),
+            text.contains("сцена /scenes/main.rvescene → /audio/step.rvesound (объект speaker: audio_source → звуковое событие) → /audio/step.ogg (клип звукового события)"),
             "{text}"
         );
     }

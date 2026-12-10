@@ -317,11 +317,9 @@ pub fn is_prepared_audio(bytes: &[u8]) -> bool {
 /// Кодирует WAV или Ogg Vorbis в RVEAUDIO.
 pub fn encode(extension: &str, bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
     if bytes.len() > MAX_CLIP_FILE_BYTES as usize {
-        return Err(DecodeError::Unsupported(format!(
-            "исходный файл размером {} байт больше лимита {} байт",
-            bytes.len(),
-            MAX_CLIP_FILE_BYTES
-        )));
+        return Err(DecodeError::TooLargeFile {
+            bytes: bytes.len() as u64,
+        });
     }
     catch_unwind(AssertUnwindSafe(|| {
         match extension.to_ascii_lowercase().as_str() {
@@ -1592,9 +1590,9 @@ fn corrupt(message: &str) -> DecodeError {
 }
 
 fn too_large_file(bytes: usize) -> DecodeError {
-    DecodeError::Unsupported(format!(
-        "готовый аудиофайл размером {bytes} байт превышает лимит {MAX_PREPARED_AUDIO_BYTES} байт"
-    ))
+    DecodeError::TooLargeFile {
+        bytes: bytes as u64,
+    }
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, DecodeError> {

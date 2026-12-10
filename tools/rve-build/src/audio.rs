@@ -1,8 +1,9 @@
 use crate::error::BuildError;
 use crate::models::ModelPreparationMode;
 use crate::temporary::TempDir;
+use engine_audio::decode::DecodeError;
 use engine_audio::prepared::{
-    MAX_PREPARED_AUDIO_BYTES, PREPARED_AUDIO_VERSION, encode, is_prepared_audio,
+    MAX_PREPARED_AUDIO_BYTES, PREPARED_AUDIO_VERSION, PreparedAudioReader, encode,
 };
 use engine_files::VirtualPath;
 use std::collections::BTreeMap;
@@ -12,11 +13,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CACHE_MAGIC: &[u8; 8] = b"RVEACACH";
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 2;
 const CACHE_HEADER_BYTES: usize = 8 + 4 + 32 + 8 + 32;
 const CACHE_KEY_CONTEXT: &str = "RVE rve-build prepared audio cache key v1";
-const ENCODER_REVISION: &str = "engine-audio prepared encoder";
+const ENCODER_REVISION: &str = "engine-audio prepared encoder v2";
+const LEWTON_VERSION: &str = "0.10.2";
+const OGG_VERSION: &str = "0.8.0";
 const MAX_CACHE_RECORD_BYTES: u64 = (MAX_PREPARED_AUDIO_BYTES + CACHE_HEADER_BYTES) as u64;
+pub(crate) const AUDIO_CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -67,7 +71,7 @@ impl AudioPreparer {
         &mut self,
         path: &VirtualPath,
         source: &[u8],
-    ) -> Result<Vec<u8>, BuildError> {
+    ) -> Result<Option<Vec<u8>>, BuildError> {
         let asset_path = format!("/{path}");
         let extension = Path::new(path.as_str())
             .extension()
@@ -76,6 +80,13 @@ impl AudioPreparer {
         let prepared = match &mut self.cache {
             Some(cache) => cache.prepare(&asset_path, extension, source)?.0,
             None => convert(&asset_path, extension, source)?,
+        };
+
+        let Some(prepared) = prepared else {
+            eprintln!(
+                "info: аудиофайл {asset_path} превышает предел RVEAUDIO и оставлен в исходном формате для потокового чтения"
+            );
+            return Ok(None);
         };
 
         if self.mode == ModelPreparationMode::Build {
@@ -102,7 +113,13 @@ impl AudioPreparer {
             })?;
             self.files.insert(path.clone(), staged);
         }
-        Ok(prepared)
+        Ok(Some(prepared))
+    }
+
+    pub(crate) fn keep_raw_source(&self, path: &VirtualPath, source_bytes: u64) {
+        eprintln!(
+            "info: аудиофайл /{path} ({source_bytes} байт) превышает предел RVEAUDIO и оставлен в исходном формате для потокового чтения"
+        );
     }
 
     pub(crate) fn file_for(&self, path: &VirtualPath) -> Option<&Path> {
@@ -116,6 +133,10 @@ impl AudioPreparer {
 
 pub(crate) fn audio_cache_dir(project_dir: &Path) -> PathBuf {
     project_dir.join(".rve").join("audio-cache")
+}
+
+pub(crate) fn source_exceeds_prepared_limit(source_bytes: u64) -> bool {
+    source_bytes > MAX_PREPARED_AUDIO_BYTES as u64
 }
 
 struct AudioCache {
@@ -140,15 +161,17 @@ impl AudioCache {
         asset_path: &str,
         extension: &str,
         source: &[u8],
-    ) -> Result<(Vec<u8>, CacheOutcome), BuildError> {
+    ) -> Result<(Option<Vec<u8>>, CacheOutcome), BuildError> {
         let key = cache_key(asset_path, source);
         let path = self.entry_path(&key);
         let outcome = match self.read_entry(&path, &key) {
-            CacheRead::Hit(prepared) => return Ok((prepared, CacheOutcome::Hit)),
+            CacheRead::Hit(prepared) => return Ok((Some(prepared), CacheOutcome::Hit)),
             CacheRead::Miss => CacheOutcome::Miss,
             CacheRead::Rejected => CacheOutcome::Rejected,
         };
-        let prepared = convert(asset_path, extension, source)?;
+        let Some(prepared) = convert(asset_path, extension, source)? else {
+            return Ok((None, outcome));
+        };
         if self.writable
             && !self.write_disabled
             && let Err(error) = self.write_entry(&path, &key, &prepared)
@@ -156,7 +179,7 @@ impl AudioCache {
             self.warn_unavailable(&error);
             self.write_disabled = true;
         }
-        Ok((prepared, outcome))
+        Ok((Some(prepared), outcome))
     }
 
     fn read_entry(&mut self, path: &Path, key: &[u8; 32]) -> CacheRead {
@@ -174,7 +197,7 @@ impl AudioCache {
         let Some(prepared) = decode_cache_record(record, key) else {
             return CacheRead::Rejected;
         };
-        if !is_prepared_audio(&prepared) {
+        if PreparedAudioReader::new(&prepared).is_err() {
             return CacheRead::Rejected;
         }
         CacheRead::Hit(prepared)
@@ -211,9 +234,6 @@ impl AudioCache {
             file.write_all(blake3::hash(payload).as_bytes())?;
             file.write_all(payload)?;
             file.sync_all()?;
-            if path.exists() {
-                fs::remove_file(path)?;
-            }
             fs::rename(&temp, path)
         })();
         if result.is_err() {
@@ -238,19 +258,40 @@ impl AudioCache {
     }
 }
 
-fn convert(asset_path: &str, extension: &str, source: &[u8]) -> Result<Vec<u8>, BuildError> {
-    encode(extension, source)
-        .map_err(|error| BuildError::input(format!("аудиофайл {asset_path}: {error}")))
+fn convert(
+    asset_path: &str,
+    extension: &str,
+    source: &[u8],
+) -> Result<Option<Vec<u8>>, BuildError> {
+    handle_encode_result(asset_path, encode(extension, source))
+}
+
+fn handle_encode_result(
+    asset_path: &str,
+    result: Result<Vec<u8>, DecodeError>,
+) -> Result<Option<Vec<u8>>, BuildError> {
+    match result {
+        Ok(prepared) => Ok(Some(prepared)),
+        Err(DecodeError::TooLarge { .. } | DecodeError::TooLargeFile { .. }) => Ok(None),
+        Err(error) => Err(BuildError::input(format!(
+            "аудиофайл {asset_path}: {error}"
+        ))),
+    }
 }
 
 fn cache_key(asset_path: &str, source: &[u8]) -> [u8; 32] {
+    let encoder_revision = format!(
+        "{ENCODER_REVISION}-{};lewton-{LEWTON_VERSION};ogg-{OGG_VERSION}",
+        engine_audio::VERSION
+    );
+    cache_key_with_revision(asset_path, source, &encoder_revision)
+}
+
+fn cache_key_with_revision(asset_path: &str, source: &[u8], revision: &str) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key(CACHE_KEY_CONTEXT);
     hash_field(&mut hasher, &CACHE_SCHEMA_VERSION.to_le_bytes());
     hash_field(&mut hasher, &PREPARED_AUDIO_VERSION.to_le_bytes());
-    hash_field(
-        &mut hasher,
-        format!("{ENCODER_REVISION}-{}", engine_audio::VERSION).as_bytes(),
-    );
+    hash_field(&mut hasher, revision.as_bytes());
     hash_field(&mut hasher, asset_path.as_bytes());
     hash_field(&mut hasher, source);
     *hasher.finalize().as_bytes()
@@ -314,7 +355,9 @@ fn decode_cache_record(mut record: Vec<u8>, key: &[u8; 32]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioCache, CACHE_MAGIC, CacheOutcome, audio_cache_dir, cache_key, decode_cache_record,
+        AudioCache, CACHE_MAGIC, CacheOutcome, CacheRead, audio_cache_dir, cache_key,
+        cache_key_with_revision, decode_cache_record, handle_encode_result,
+        source_exceeds_prepared_limit,
     };
     use crate::models::ModelPreparationMode;
     use crate::temporary::TempDir;
@@ -354,10 +397,12 @@ mod tests {
         let source = wav_mono_16(&[0, 8192, -4096, 16384]);
         let (first, miss) = cache.prepare("/audio/test.wav", "wav", &source).unwrap();
         assert_eq!(miss, CacheOutcome::Miss);
+        let first = first.unwrap();
         let key = cache_key("/audio/test.wav", &source);
         let entry = cache.entry_path(&key);
         let (second, hit) = cache.prepare("/audio/test.wav", "wav", &source).unwrap();
         assert_eq!(hit, CacheOutcome::Hit);
+        let second = second.unwrap();
         assert_eq!(second, first);
         assert_eq!(
             prepared::decode(&second).unwrap().samples,
@@ -367,8 +412,43 @@ mod tests {
         fs::write(&entry, b"corrupt").unwrap();
         let (repaired, rejected) = cache.prepare("/audio/test.wav", "wav", &source).unwrap();
         assert_eq!(rejected, CacheOutcome::Rejected);
-        assert_eq!(repaired, first);
+        assert_eq!(repaired.unwrap(), first);
         assert!(fs::read(&entry).unwrap().starts_with(CACHE_MAGIC));
+    }
+
+    #[test]
+    fn audio_cache_rejects_magic_prefixed_payloads_with_invalid_headers() {
+        let root = temp_dir("rve-audio-cache-validation");
+        let mut cache = AudioCache::new(audio_cache_dir(root.path()), true);
+        let source = wav_mono_16(&[0, 8192]);
+        let key = cache_key("/audio/test.wav", &source);
+        let entry = cache.entry_path(&key);
+        cache.write_entry(&entry, &key, b"RVEAUDIOinvalid").unwrap();
+
+        let (prepared, outcome) = cache.prepare("/audio/test.wav", "wav", &source).unwrap();
+
+        assert_eq!(outcome, CacheOutcome::Rejected);
+        assert_eq!(prepared.unwrap(), prepared::encode("wav", &source).unwrap());
+    }
+
+    #[test]
+    fn audio_cache_rewrites_existing_entry_atomically() {
+        let root = temp_dir("rve-audio-cache-rewrite");
+        let mut cache = AudioCache::new(audio_cache_dir(root.path()), true);
+        let first_source = wav_mono_16(&[0, 1000]);
+        let second_source = wav_mono_16(&[0, 2000]);
+        let key = cache_key("/audio/test.wav", &first_source);
+        let entry = cache.entry_path(&key);
+        let first = prepared::encode("wav", &first_source).unwrap();
+        let second = prepared::encode("wav", &second_source).unwrap();
+
+        cache.write_entry(&entry, &key, &first).unwrap();
+        cache.write_entry(&entry, &key, &second).unwrap();
+
+        assert!(matches!(
+            cache.read_entry(&entry, &key),
+            CacheRead::Hit(actual) if actual == second
+        ));
     }
 
     #[test]
@@ -386,6 +466,54 @@ mod tests {
             cache_key("/audio/a.wav", &source),
             cache_key("/audio/a.wav", b"changed")
         );
+        assert_ne!(
+            cache_key_with_revision("/audio/a.wav", &source, "lewton-0.10.2;ogg-0.8.0"),
+            cache_key_with_revision("/audio/a.wav", &source, "lewton-0.10.3;ogg-0.8.0")
+        );
+    }
+
+    #[test]
+    fn audio_cache_encoder_dependency_versions_match_the_lockfile() {
+        let lockfile = include_str!("../../../Cargo.lock");
+        assert!(lockfile.contains(&format!(
+            "name = \"lewton\"\nversion = \"{}\"",
+            super::LEWTON_VERSION
+        )));
+        assert!(lockfile.contains(&format!(
+            "name = \"ogg\"\nversion = \"{}\"",
+            super::OGG_VERSION
+        )));
+    }
+
+    #[test]
+    fn oversized_audio_sources_and_encodings_stay_raw_for_streaming() {
+        assert!(!source_exceeds_prepared_limit(1));
+        assert!(!source_exceeds_prepared_limit(
+            prepared::MAX_PREPARED_AUDIO_BYTES as u64
+        ));
+        assert!(source_exceeds_prepared_limit(
+            prepared::MAX_PREPARED_AUDIO_BYTES as u64 + 1
+        ));
+        assert!(
+            handle_encode_result(
+                "/audio/long.wav",
+                Err(engine_audio::DecodeError::TooLarge {
+                    samples: engine_audio::decode::MAX_CLIP_SAMPLES as u64 + 1,
+                }),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            handle_encode_result(
+                "/audio/long.wav",
+                Err(engine_audio::DecodeError::TooLargeFile {
+                    bytes: prepared::MAX_PREPARED_AUDIO_BYTES as u64 + 1,
+                }),
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]
@@ -394,7 +522,7 @@ mod tests {
         let path = VirtualPath::parse("/audio/test.wav").unwrap();
         let source = wav_mono_16(&[0, 8192]);
         let mut build = super::AudioPreparer::new(root.path(), ModelPreparationMode::Build);
-        let prepared = build.prepare(&path, &source).unwrap();
+        let prepared = build.prepare(&path, &source).unwrap().unwrap();
         let staged = build.file_for(&path).unwrap();
         assert_eq!(fs::read(staged).unwrap(), prepared);
         assert!(prepared.starts_with(b"RVEAUDIO"));

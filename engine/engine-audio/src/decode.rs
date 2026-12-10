@@ -43,6 +43,9 @@ pub enum DecodeError {
     TooLarge {
         samples: u64,
     },
+    TooLargeFile {
+        bytes: u64,
+    },
     /// Декодирование прервано: приложение завершает звуковой поток.
     Cancelled,
 }
@@ -55,6 +58,10 @@ impl fmt::Display for DecodeError {
             Self::TooLarge { samples } => write!(
                 f,
                 "клип из {samples} сэмплов больше лимита {MAX_CLIP_SAMPLES}"
+            ),
+            Self::TooLargeFile { bytes } => write!(
+                f,
+                "аудиофайл размером {bytes} байт больше лимита {MAX_CLIP_FILE_BYTES} байт"
             ),
             Self::Cancelled => write!(f, "декодирование отменено"),
         }

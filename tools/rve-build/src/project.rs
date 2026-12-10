@@ -1,4 +1,4 @@
-use crate::audio::AudioPreparer;
+use crate::audio::{AudioPreparer, source_exceeds_prepared_limit};
 use crate::error::BuildError;
 use crate::models::{ModelPreparationMode, ModelPreparer};
 use crate::temporary::TempDir;
@@ -14,6 +14,8 @@ use engine_render::{ScreenShaderStage, compile_screen_shader};
 use engine_resources::{
     ResourceConfig, ResourceError, ResourceErrorKind, ResourceHandle, ResourceSystem, SourceMode,
 };
+use engine_scene::audio::AudioSourceComponent;
+use engine_scene::audio_zone::AudioZoneComponent;
 use engine_scene::{
     CameraSettings, ComponentKind, CubeLut, MaterialAsset, ParamKind, PhysicsMaterialSettings,
     PostProcessSettings, SoundEvent,
@@ -340,7 +342,7 @@ fn prepare_with_resources(
                 &mut preparers,
             );
             if let Some(reference) = audio_component_reference(&document, &path, &asset.path) {
-                result.map_err(|error| BuildError::input(format!("{reference}: {error}")))?;
+                result.map_err(|error| error.context(reference))?;
             } else {
                 result?;
             }
@@ -376,7 +378,7 @@ fn prepare_with_resources(
             BuildError::input(format!("тяжёлый префаб /{path} нельзя заспавнить: {error}"))
         })?;
         for asset in template.assets() {
-            record_asset(
+            let result = record_asset(
                 &mut usages,
                 &sources,
                 &asset.path,
@@ -384,7 +386,12 @@ fn prepare_with_resources(
                 entry.archive.as_deref(),
                 trace.as_deref_mut(),
                 &mut preparers,
-            )?;
+            );
+            if let Some(reference) = audio_template_reference(&template, &path, &asset.path) {
+                result.map_err(|error| error.context(reference))?;
+            } else {
+                result?;
+            }
             if let Some(archive) = &asset.archive {
                 add_explicit_archive(&mut usages, &asset.path, &owner, archive.clone());
             }
@@ -531,6 +538,9 @@ fn load_spawn_template(
             Ok(text)
         })
         .map_err(|error| BuildError::input(format!("ошибка префаба /{path}: {error}")))?;
+    if let Some(trace) = trace {
+        trace.record_template_objects(trace_owner, path, template.objects());
+    }
     let reference_objects = template
         .objects()
         .iter()
@@ -601,28 +611,79 @@ fn audio_component_reference(
     scene: &VirtualPath,
     asset: &VirtualPath,
 ) -> Option<String> {
+    let owner = format!("сцена /{scene}");
     for object in &document.objects {
-        if let Some(source) = &object.audio_source
-            && &source.clip == asset
-        {
+        if let Some(reference) = audio_object_reference(
+            &owner,
+            &object.id,
+            object.audio_source.as_ref(),
+            object.audio_zone.as_ref(),
+            asset,
+        ) {
+            return Some(reference);
+        }
+    }
+    for instance in &document.instances {
+        for override_ in &instance.overrides {
+            let object = format!("{}.{}", instance.id, override_.target);
+            if let Some(reference) = audio_object_reference(
+                &owner,
+                &object,
+                override_.audio_source.as_ref(),
+                override_.audio_zone.as_ref(),
+                asset,
+            ) {
+                return Some(reference);
+            }
+        }
+    }
+    None
+}
+
+fn audio_template_reference(
+    template: &PrefabTemplate,
+    prefab: &VirtualPath,
+    asset: &VirtualPath,
+) -> Option<String> {
+    let owner = format!("префаб /{prefab}");
+    template.objects().iter().find_map(|object| {
+        let object_id = if object.id.is_empty() {
+            "корень"
+        } else {
+            object.id.as_str()
+        };
+        audio_object_reference(
+            &owner,
+            object_id,
+            object.audio_source.as_ref(),
+            object.audio_zone.as_ref(),
+            asset,
+        )
+    })
+}
+
+fn audio_object_reference(
+    owner: &str,
+    object: &str,
+    source: Option<&AudioSourceComponent>,
+    zone: Option<&AudioZoneComponent>,
+    asset: &VirtualPath,
+) -> Option<String> {
+    if source.is_some_and(|source| &source.clip == asset) {
+        return Some(format!(
+            "{owner} → объект {object:?} → audio_source → /{asset}"
+        ));
+    }
+    if let Some(zone) = zone {
+        if zone.loop_clip.as_ref() == Some(asset) {
             return Some(format!(
-                "сцена /{scene} → объект {:?} → audio_source → /{asset}",
-                object.id
+                "{owner} → объект {object:?} → audio_zone.loop → /{asset}"
             ));
         }
-        if let Some(zone) = &object.audio_zone {
-            if zone.loop_clip.as_ref() == Some(asset) {
-                return Some(format!(
-                    "сцена /{scene} → объект {:?} → audio_zone.loop → /{asset}",
-                    object.id
-                ));
-            }
-            if zone.rules.iter().any(|rule| &rule.event == asset) {
-                return Some(format!(
-                    "сцена /{scene} → объект {:?} → audio_zone.rules[] → /{asset}",
-                    object.id
-                ));
-            }
+        if zone.rules.iter().any(|rule| &rule.event == asset) {
+            return Some(format!(
+                "{owner} → объект {object:?} → audio_zone.rules[] → /{asset}"
+            ));
         }
     }
     None
@@ -665,18 +726,25 @@ fn record_asset_recursive(
         .stat(format!("/{path}"))
         .and_then(|request| request.wait())
         .map_err(|error| resource_error(&format!("ресурс /{path}"), error))?;
-    require_asset_file(sources.assets_dir, path)?;
+    let asset_file = require_asset_file(sources.assets_dir, path)?;
 
     if walk.preparers.audio.converts_audio()
         && (extension_is(path.as_str(), "wav") || extension_is(path.as_str(), "ogg"))
     {
         let asset_path = format!("/{path}");
-        let bytes = sources
-            .handle
-            .read_all(asset_path.clone())
-            .and_then(|request| request.wait())
-            .map_err(|error| resource_error(&format!("аудиофайл {asset_path}"), error))?;
-        walk.preparers.audio.prepare(path, &bytes)?;
+        let size = fs::metadata(&asset_file)
+            .map_err(|error| asset_file_error(path, &asset_file, error))?
+            .len();
+        if source_exceeds_prepared_limit(size) {
+            walk.preparers.audio.keep_raw_source(path, size);
+        } else {
+            let bytes = sources
+                .handle
+                .read_all(asset_path.clone())
+                .and_then(|request| request.wait())
+                .map_err(|error| resource_error(&format!("аудиофайл {asset_path}"), error))?;
+            walk.preparers.audio.prepare(path, &bytes)?;
+        }
     }
 
     if extension_is(path.as_str(), "camerasettings") {
@@ -823,8 +891,8 @@ fn record_asset_recursive(
                 walk,
             )
             .map_err(|error| {
-                BuildError::input(format!(
-                    "цепочка звуковой зависимости /{path} → /{dependency}: {error}"
+                error.context(format!(
+                    "цепочка звуковой зависимости /{path} → /{dependency}"
                 ))
             })?;
         }
@@ -2389,6 +2457,36 @@ mod heavy_prefab_tests {
         assert_eq!(error.exit_code(), 2);
         assert!(error.to_string().contains(".rveprefab"), "{error}");
     }
+
+    #[test]
+    fn heavy_prefab_audio_dependency_error_names_its_object() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-heavy-audio-chain").unwrap();
+        project(
+            root.path(),
+            "",
+            Some("[[prefabs]]\npath = \"/prefabs/tower.rveprefab\"\n"),
+        );
+        write(
+            root.path(),
+            "prefabs/tower.rveprefab",
+            "[[assets]]\npath = \"/audio/event.rvesound\"\n[[objects]]\nid = \"tower\"\n[objects.audio_source]\nclip = \"/audio/event.rvesound\"\n",
+        );
+        write(
+            root.path(),
+            "audio/event.rvesound",
+            "root = { clip = { path = \"/audio/missing.ogg\" } }\n",
+        );
+
+        let error = prepare_project(root.path()).unwrap_err();
+
+        assert_eq!(error.exit_code(), 2);
+        assert!(
+            error.to_string().contains(
+                "префаб /prefabs/tower.rveprefab → объект \"корень\" → audio_source → /audio/event.rvesound"
+            ),
+            "{error}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2742,6 +2840,38 @@ mod material_asset_tests {
         let error = prepare_project(root.path()).unwrap_err();
         assert_eq!(error.exit_code(), 2);
         assert!(error.to_string().contains("audio/missing.wav"), "{error}");
+    }
+
+    #[test]
+    fn audio_dependency_from_a_prefab_override_names_its_object() {
+        let root =
+            TempDir::create(&std::env::temp_dir(), "rve-build-audio-override-chain").unwrap();
+        project(root.path(), "");
+        write(
+            root.path(),
+            "prefabs/zone.rveprefab",
+            "[[objects]]\nid = \"zone\"\n[objects.audio_zone]\n",
+        );
+        write(
+            root.path(),
+            "audio/event.rvesound",
+            "root = { clip = { path = \"/audio/missing.ogg\" } }\n",
+        );
+        write(
+            root.path(),
+            "scenes/main.rvescene",
+            "[[assets]]\npath = \"/prefabs/zone.rveprefab\"\n[[assets]]\npath = \"/audio/event.rvesound\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[instances]]\nid = \"room\"\nprefab = \"/prefabs/zone.rveprefab\"\n[[instances.overrides]]\ntarget = \"zone\"\naudio_zone = { rules = [{ event = \"/audio/event.rvesound\", per_minute = 2.0, burst = 1, height = 0.0 }] }\n",
+        );
+
+        let error = prepare_project(root.path()).unwrap_err();
+
+        assert_eq!(error.exit_code(), 2);
+        assert!(
+            error.to_string().contains(
+                "сцена /scenes/main.rvescene → объект \"room\" → audio_zone.rules[] → /audio/event.rvesound"
+            ),
+            "{error}"
+        );
     }
 
     #[test]
