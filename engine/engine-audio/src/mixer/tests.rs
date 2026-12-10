@@ -1227,9 +1227,9 @@ fn retired_rings_stay_queued_while_the_sink_is_full() {
 #[test]
 fn retired_overflow_never_drops_a_reader_in_the_callback() {
     let mut mixer = mixer();
-    for index in 0..RETIRED_CAPACITY {
+    for (index, slot) in mixer.retired.iter_mut().enumerate().take(RETIRED_CAPACITY) {
         let (_, reader) = crate::stream::test_reader(&[], RATE, true);
-        mixer.retired[index] = Some(RetiredStream {
+        *slot = Some(RetiredStream {
             playback_id: PlaybackId(index as u64),
             reader,
         });
