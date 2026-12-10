@@ -3,7 +3,9 @@
 //! Используется и runtime, и редактором в Play-режиме. Мир передаётся по ссылке в каждый вызов;
 //! объектный id бридж хранит как [`ObjectHandle`], поэтому после замены мира его нужно создать заново.
 
-use crate::{AudioError, AudioEvent, AudioHandle, Distances, PlayRequest, Rolloff};
+use crate::{
+    AudioError, AudioEvent, AudioHandle, Distances, MixId as AudioMixId, PlayRequest, Rolloff,
+};
 use engine_scene::world::ObjectHandle;
 use engine_scene::{
     AudioRequest, AudioRolloff, AudioSourceComponent, ClipParams, MixSnapshot,
@@ -35,6 +37,8 @@ pub struct AudioBridge {
     undeclared_warned: HashSet<String>,
     /// Голоса скриптов, излучатель которых ведёт объект сцены (`follow`).
     followers: HashMap<VoiceId, ObjectHandle>,
+    /// Сопоставление id скриптов с id, выделенными звуковым потоком.
+    mixes: HashMap<u64, AudioMixId>,
     /// Предупреждения для владельца моста (редактор показывает их в журнале). Копятся до
     /// `WARNING_LIMIT`, сверх лимита отбрасываются.
     warnings: Vec<String>,
@@ -55,6 +59,7 @@ impl AudioBridge {
             rejected: Vec::new(),
             undeclared_warned: HashSet::new(),
             followers: HashMap::new(),
+            mixes: HashMap::new(),
             warnings: Vec::new(),
         }
     }
@@ -151,10 +156,21 @@ impl AudioBridge {
                         self.note(result, "громкость источника");
                     }
                 }
+                AudioRequest::SetSourceParam {
+                    object,
+                    name,
+                    value,
+                } => {
+                    if let Some(&voice) = self.sources.get(&object) {
+                        let result = self.handle.set_param(voice, name, value);
+                        self.note(result, "параметр события источника");
+                    }
+                }
                 AudioRequest::PlayClip {
                     voice,
                     path,
                     params,
+                    event_params,
                 } => {
                     if !self.declared.contains(path.as_str())
                         && self.undeclared_warned.insert(path.as_str().to_owned())
@@ -164,7 +180,7 @@ impl AudioBridge {
                             path.as_str()
                         );
                     }
-                    self.play_clip(voice, path.as_str(), params, world);
+                    self.play_clip(voice, path.as_str(), params, event_params, world);
                 }
                 AudioRequest::StopVoice { voice, fade } => {
                     self.followers.remove(&voice);
@@ -178,6 +194,18 @@ impl AudioBridge {
                 AudioRequest::SetParam { voice, name, value } => {
                     let result = self.handle.set_param(voice, name, value);
                     self.note(result, "параметр звукового события");
+                }
+                AudioRequest::PushMix { id, path } => match self.handle.push_mix(path.as_str()) {
+                    Ok(mix) => {
+                        self.mixes.insert(id, mix);
+                    }
+                    Err(error) => self.note(Err(error), "подключение микс-снапшота"),
+                },
+                AudioRequest::PopMix { id } => {
+                    if let Some(mix) = self.mixes.remove(&id) {
+                        let result = self.handle.pop_mix(mix);
+                        self.note(result, "отключение микс-снапшота");
+                    }
                 }
                 AudioRequest::SetGroupVolume { group, volume } => {
                     let result = self.handle.set_group_volume(group, volume);
@@ -194,7 +222,14 @@ impl AudioBridge {
 
     /// Запускает клип скрипта. Без позиции и `follow` клип 2D; с ними он пространственный, если
     /// `spatial_blend` больше нуля. Клип на неактивном или удалённом `follow` не запускается.
-    fn play_clip(&mut self, voice: VoiceId, path: &str, params: ClipParams, world: &World) {
+    fn play_clip(
+        &mut self,
+        voice: VoiceId,
+        path: &str,
+        params: ClipParams,
+        event_params: std::collections::BTreeMap<String, f32>,
+        world: &World,
+    ) {
         let follow_position = match params.follow {
             Some(object) => {
                 if !world.is_alive(object) || world.active_in_hierarchy(object) != Some(true) {
@@ -218,7 +253,7 @@ impl AudioBridge {
                 event,
                 params.volume,
                 params.fade_in,
-                Default::default(),
+                event_params,
                 position,
                 mix_snapshot,
                 mix_error,
@@ -479,6 +514,11 @@ impl AudioBridge {
 
 impl Drop for AudioBridge {
     fn drop(&mut self) {
+        for (_, mix) in self.mixes.drain() {
+            if let Err(error) = self.handle.pop_mix(mix) {
+                log::warn!("сброс микс-снапшота AudioBridge: {error}");
+            }
+        }
         if let Err(error) = self.handle.clear_bridge_mixes() {
             log::warn!("сброс микс-снапшотов AudioBridge: {error}");
         }

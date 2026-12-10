@@ -3,6 +3,7 @@ use crate::{AudioHandle, Command};
 use engine_scene::{AudioGroup, ClipParams, SceneDocument, VoiceId, World};
 use flume::{Receiver, Sender};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 const SCENE: &str = r#"
 [[assets]]
@@ -238,6 +239,7 @@ fn clip_outside_assets_still_plays_at_its_position() {
                 position: Some([1.0, 2.0, 3.0]),
                 ..ClipParams::default()
             },
+            event_params: Default::default(),
         }],
         &world,
     );
@@ -463,6 +465,7 @@ fn clip_with_voice(voice: VoiceId, path: &str, params: ClipParams) -> AudioReque
         voice,
         path: engine_files::VirtualPath::parse(path).unwrap(),
         params,
+        event_params: Default::default(),
     }
 }
 
@@ -641,6 +644,56 @@ fn sound_event_source_uses_catalog_looping_and_tracks_position() {
 }
 
 #[test]
+fn sound_event_requests_forward_initial_and_live_source_parameters() {
+    let mut rig = Rig::new();
+    let mut scene = world(EVENT_SCENE);
+    scene.recalculate_world_matrices();
+    rig.bridge.start(&scene, &event_catalog(true));
+    let source = scene.handle("source").unwrap();
+    let source_voice = rig.bridge.sources[&source];
+    rig.take();
+
+    rig.bridge.apply(
+        [
+            AudioRequest::SetSourceParam {
+                object: source,
+                name: "gain".to_owned(),
+                value: 0.5,
+            },
+            AudioRequest::SetParam {
+                voice: voice(92),
+                name: "gain".to_owned(),
+                value: 0.75,
+            },
+            AudioRequest::PlayClip {
+                voice: voice(93),
+                path: engine_files::VirtualPath::parse("audio/step.rvesound").unwrap(),
+                params: ClipParams::default(),
+                event_params: BTreeMap::from([("gain".to_owned(), 0.25)]),
+            },
+        ],
+        &scene,
+    );
+    let commands = rig.take();
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [
+                Command::SetParam { voice: source_param, name: source_name, value: 0.5 },
+                Command::SetParam { voice: explicit_param, name: explicit_name, value: 0.75 },
+                Command::PlayEvent { voice: played, params, .. }
+            ] if *source_param == source_voice
+                && source_name == "gain"
+                && *explicit_param == voice(92)
+                && explicit_name == "gain"
+                && *played == voice(93)
+                && params == &BTreeMap::from([("gain".to_owned(), 0.25)])
+        ),
+        "{commands:?}"
+    );
+}
+
+#[test]
 fn stream_sources_are_not_preloaded_and_play_with_stream_and_fade_in() {
     let mut rig = Rig::new();
     let world = world(STREAM_SCENE);
@@ -676,6 +729,7 @@ fn stops_with_a_fade_and_group_effects_reach_the_handle() {
                 fade_in: 0.5,
                 ..ClipParams::default()
             },
+            event_params: Default::default(),
         }],
         &world,
     );
@@ -720,4 +774,14 @@ fn stops_with_a_fade_and_group_effects_reach_the_handle() {
         "{sent:?}"
     );
     assert!(rig.bridge.sources.is_empty());
+}
+
+#[test]
+fn popping_an_unknown_script_mix_id_is_a_safe_no_op() {
+    let mut rig = Rig::new();
+    let world = world(SCENE);
+    rig.bridge
+        .apply([AudioRequest::PopMix { id: 999999 }], &world);
+    assert!(rig.take().is_empty());
+    assert!(rig.bridge.take_warnings().is_empty());
 }

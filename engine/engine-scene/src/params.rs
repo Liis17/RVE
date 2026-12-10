@@ -29,6 +29,7 @@ pub enum ComponentKind {
     NetworkIdentity,
     NetworkTransform,
     UiCanvas,
+    AudioZone,
     Script(String),
 }
 
@@ -55,6 +56,7 @@ impl ComponentKind {
             "network_identity" => Self::NetworkIdentity,
             "network_transform" => Self::NetworkTransform,
             "ui_canvas" => Self::UiCanvas,
+            "audio_zone" => Self::AudioZone,
             _ => return None,
         })
     }
@@ -78,6 +80,7 @@ impl ComponentKind {
             Self::NetworkIdentity => "network_identity".to_owned(),
             Self::NetworkTransform => "network_transform".to_owned(),
             Self::UiCanvas => "ui_canvas".to_owned(),
+            Self::AudioZone => "audio_zone".to_owned(),
             Self::Script(script) => format!("script:{script}"),
         }
     }

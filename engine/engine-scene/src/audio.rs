@@ -85,11 +85,19 @@ pub enum AudioRequest {
     StopSource { object: ObjectHandle, fade: f32 },
     /// `obj:set_sound_volume(v)`: громкость текущего голоса и следующих запусков источника.
     SetSourceVolume { object: ObjectHandle, volume: f32 },
+    /// `obj:set_sound_param(name, value)`: меняет параметр текущего голоса источника.
+    SetSourceParam {
+        object: ObjectHandle,
+        name: String,
+        value: f32,
+    },
     /// `rve.audio.play(path, ...)`: клип без привязки к объекту.
     PlayClip {
         voice: VoiceId,
         path: VirtualPath,
         params: ClipParams,
+        /// Начальные параметры `.rvesound`; для обычных клипов игнорируются.
+        event_params: BTreeMap<String, f32>,
     },
     /// `rve.audio.stop(id, fade)`; `fade` как у [`AudioRequest::StopSource`].
     StopVoice { voice: VoiceId, fade: f32 },
@@ -101,6 +109,10 @@ pub enum AudioRequest {
         name: String,
         value: f32,
     },
+    /// Активирует микс-снапшот и связывает его с id, видимым скрипту.
+    PushMix { id: u64, path: VirtualPath },
+    /// Снимает микс по id, ранее возвращённому скрипту.
+    PopMix { id: u64 },
     /// `rve.audio.set_group_volume(group, v)`.
     SetGroupVolume { group: AudioGroup, volume: f32 },
     /// `rve.audio.set_group_effects(group, effects)`: фильтры и реверберация шины группы.

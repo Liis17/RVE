@@ -23,12 +23,13 @@ id = "silent"
 path = "/player.lua"
 "#;
 
-fn world() -> World {
-    World::from_document(&SceneDocument::parse("test.rvescene", PLAYER).unwrap()).unwrap()
+fn load(source: &str) -> (World, ScriptHost) {
+    load_scene(PLAYER, source)
 }
 
-fn load(source: &str) -> (World, ScriptHost) {
-    let world = world();
+fn load_scene(scene: &str, source: &str) -> (World, ScriptHost) {
+    let document = SceneDocument::parse("test.rvescene", scene).unwrap();
+    let world = World::from_document(&document).unwrap();
     let sources = BTreeMap::from([("player.lua".to_owned(), source.to_owned())]);
     let host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
     (world, host)
@@ -72,6 +73,154 @@ return Script
         host.drain_audio_requests().is_empty(),
         "очередь забирается один раз"
     );
+}
+
+#[test]
+fn lua_audio_event_params_source_settings_and_mix_calls_are_staged() {
+    let (mut world, mut host) = load_scene(
+        r#"
+[[assets]]
+path = "/audio/hum.wav"
+[[assets]]
+path = "/audio/event.rvesound"
+[[assets]]
+path = "/player.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "player"
+[objects.audio_source]
+clip = "/audio/event.rvesound"
+[objects.audio_source.params]
+gain = 0.25
+tone = 0.5
+[[objects]]
+id = "silent"
+[[objects.lite_scripts]]
+path = "/player.lua"
+"#,
+        r#"
+local Script = {}
+function Script:on_update()
+  local object = rve.find("player")
+  local source = object:get_audio_source()
+  assert(source.params.gain == 0.25 and source.params.tone == 0.5)
+  object:set_audio_source({volume = 0.75})
+  source = object:get_audio_source()
+  assert(source.params.gain == 0.25 and source.params.tone == 0.5)
+  object:set_audio_source({params = {gain = 0.75}})
+  source = object:get_audio_source()
+  assert(source.params.gain == 0.75 and source.params.tone == nil)
+  object:play_sound()
+  object:set_sound_param("gain", 0.625)
+  local voice = rve.audio.play("/audio/event.rvesound", {params = {gain = 0.7}})
+  rve.audio.set_param(voice, "gain", 0.375)
+  local mix = rve.audio.push_mix("/audio/theme.rvemix")
+  rve.audio.pop_mix(mix)
+  rve.audio.pop_mix(999999)
+  assert(not object:has_component("audio_zone"))
+end
+return Script
+"#,
+    );
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let requests = host.drain_audio_requests();
+    let events = host.drain_events();
+    assert_eq!(
+        requests.len(),
+        7,
+        "requests={requests:?}, events={events:?}"
+    );
+    assert!(matches!(requests[0], AudioRequest::PlaySource { .. }));
+    assert!(matches!(requests[1], AudioRequest::SetSourceParam { value, .. } if value == 0.625));
+    match &requests[2] {
+        AudioRequest::PlayClip { event_params, .. } => {
+            assert_eq!(event_params.get("gain"), Some(&0.7));
+        }
+        other => panic!("expected PlayClip, got {other:?}"),
+    }
+    assert!(matches!(requests[3], AudioRequest::SetParam { value, .. } if value == 0.375));
+    assert!(matches!(requests[4], AudioRequest::PushMix { .. }));
+    assert!(matches!(requests[5], AudioRequest::PopMix { id } if id != 999999));
+    assert!(matches!(requests[6], AudioRequest::PopMix { id: 999999 }));
+    assert!(events.is_empty(), "{events:?}");
+}
+
+#[test]
+fn lua_audio_event_parameter_calls_reject_bad_types_and_non_finite_values() {
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+function Script:on_update()
+  local object = rve.find("player")
+  local voice = rve.audio.play("/audio/hum.wav")
+  assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = "bad"}))
+  assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = {[1] = 0.5}}))
+  assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = {gain = "bad"}}))
+  assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = {gain = 0/0}}))
+  assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = {gain = math.huge}}))
+  assert(not pcall(rve.audio.play, "/audio/hum.wav", {params = {gain = -math.huge}}))
+  assert(not pcall(rve.audio.set_param, voice, "gain", "bad"))
+  assert(not pcall(rve.audio.set_param, voice, 123, 0.5))
+  assert(not pcall(rve.audio.set_param, voice, "gain", 0/0))
+  assert(not pcall(rve.audio.set_param, voice, "gain", math.huge))
+  assert(not pcall(rve.audio.set_param, voice, "gain", -math.huge))
+  assert(not pcall(rve.audio.set_param, 0, "gain", 0.5))
+  assert(not pcall(object.set_sound_param, object, "gain", "bad"))
+  assert(not pcall(object.set_sound_param, object, 123, 0.5))
+  assert(not pcall(object.set_sound_param, object, "gain", 0/0))
+  assert(not pcall(object.set_sound_param, object, "gain", math.huge))
+  assert(not pcall(object.set_sound_param, object, "gain", -math.huge))
+  assert(not pcall(object.set_audio_source, object, {params = "bad"}))
+  assert(not pcall(object.set_audio_source, object, {params = {[1] = 0.5}}))
+  assert(not pcall(object.set_audio_source, object, {params = {gain = false}}))
+  assert(not pcall(object.set_audio_source, object, {params = {gain = "bad"}}))
+  assert(not pcall(object.set_audio_source, object, {params = {gain = 0/0}}))
+  assert(not pcall(object.set_audio_source, object, {params = {gain = math.huge}}))
+  assert(not pcall(object.set_audio_source, object, {params = {gain = -math.huge}}))
+  assert(not pcall(rve.audio.push_mix, "../escape.rvemix"))
+  assert(not pcall(rve.audio.push_mix, 42))
+  assert(not pcall(rve.audio.pop_mix, 0))
+  assert(not pcall(rve.audio.pop_mix, "bad"))
+end
+return Script
+"#,
+    );
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let requests = host.drain_audio_requests();
+    let events = host.drain_events();
+    assert_eq!(
+        requests.len(),
+        1,
+        "requests={requests:?}, events={events:?}"
+    );
+    assert!(events.is_empty(), "{events:?}");
+}
+
+#[test]
+fn audio_v29_requests_share_the_256_request_transaction_limit() {
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+function Script:on_update()
+  local accepted = 0
+  for index = 1, 300 do
+    if pcall(rve.audio.set_param, 1, "gain", index) then
+      accepted = accepted + 1
+    end
+  end
+  assert(accepted == 256)
+end
+return Script
+"#,
+    );
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(
+        host.drain_audio_requests().len(),
+        crate::transaction::MAX_AUDIO_REQUESTS_PER_FRAME
+    );
+    assert!(host.drain_events().is_empty());
 }
 
 #[test]

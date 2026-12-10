@@ -1139,6 +1139,87 @@ impl Context<'_> {
         // SAFETY: host callback is valid during this script call.
         audio_status(unsafe { callback(self.host.call_ctx(), group.code(), volume) })
     }
+
+    /// Sets one live parameter of a `.rvesound` voice. Unknown names and out-of-range values are
+    /// reported asynchronously by the audio core. Needs ABI v29.
+    pub fn set_param(&mut self, voice: u64, name: &str, value: f32) -> Result<(), AudioError> {
+        if voice == 0 || !value.is_finite() {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = self.host.audio_set_param.ok_or(AudioError::Unavailable)?;
+        // SAFETY: name remains valid during this synchronous callback.
+        audio_status(unsafe {
+            callback(
+                self.host.call_ctx(),
+                voice,
+                abi::RveStr::from_str_ref(name),
+                value,
+            )
+        })
+    }
+
+    /// Pushes a `.rvemix` and returns the id used by [`Context::pop_mix`]. Needs ABI v29.
+    pub fn push_mix(&mut self, path: &str) -> Result<u64, AudioError> {
+        let callback = self.host.audio_push_mix.ok_or(AudioError::Unavailable)?;
+        let mut mix = 0;
+        // SAFETY: path and output storage remain valid during this synchronous callback.
+        audio_status(unsafe {
+            callback(
+                self.host.call_ctx(),
+                abi::RveStr::from_str_ref(path),
+                &mut mix,
+            )
+        })?;
+        Ok(mix)
+    }
+
+    /// Pops a script-visible mix id. Unknown nonzero ids are ignored by the host. Needs ABI v29.
+    pub fn pop_mix(&mut self, mix: u64) -> Result<(), AudioError> {
+        if mix == 0 {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = self.host.audio_pop_mix.ok_or(AudioError::Unavailable)?;
+        // SAFETY: host callback is valid during this script call.
+        audio_status(unsafe { callback(self.host.call_ctx(), mix) })
+    }
+
+    /// Starts a clip with playback options and initial `.rvesound` parameter values. Needs ABI v29.
+    pub fn play_clip_with_params(
+        &mut self,
+        path: &str,
+        params: &abi::RveAudioPlayExParams,
+        playback: &abi::RveAudioPlayback,
+        event_params: &BTreeMap<String, f32>,
+    ) -> Result<u64, AudioError> {
+        if event_params.values().any(|value| !value.is_finite()) {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = self
+            .host
+            .audio_play_clip_params
+            .ok_or(AudioError::Unavailable)?;
+        let event_params = event_params
+            .iter()
+            .map(|(name, value)| abi::RveAudioEventParam {
+                name: abi::RveStr::from_str_ref(name),
+                value: *value,
+            })
+            .collect::<Vec<_>>();
+        let mut voice = 0;
+        // SAFETY: path, options, params and output storage remain valid during this callback.
+        audio_status(unsafe {
+            callback(
+                self.host.call_ctx(),
+                abi::RveStr::from_str_ref(path),
+                params,
+                playback,
+                event_params.as_ptr(),
+                event_params.len(),
+                &mut voice,
+            )
+        })?;
+        Ok(voice)
+    }
 }
 
 /// Optional settings for [`Context::spawn`]. Unset fields keep the prefab's own values.

@@ -911,7 +911,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi20_and_abi21_descriptor_tables_use_the_historical_stride_on_the_current_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -966,7 +966,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi22_and_abi27_guest_descriptor_tables_use_the_historical_layout() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1021,6 +1021,28 @@ mod abi_compat_tests {
                 assert!(descriptor.animation_marker.is_none());
             }
         }
+    }
+
+    #[test]
+    fn abi28_guest_descriptor_table_loads_on_the_abi29_host() {
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
+        let current = rve_sdk::script_module! {
+            "Probe" => probe,
+            "SecondProbe" => second_probe,
+        };
+        let guest_v28 = Box::leak(Box::new(RveModule {
+            header: RveHeader {
+                abi_version: 28,
+                header_size: std::mem::size_of::<RveHeader>() as u32,
+            },
+            scripts: current.scripts,
+            script_count: current.script_count,
+        }));
+        // SAFETY: the v28 module and its SDK-owned descriptor table are process-lifetime values.
+        let library = unsafe { ScriptLibrary::from_module(std::ptr::from_ref(guest_v28)) }.unwrap();
+        assert_eq!(library.abi_version(), 28);
+        assert!(library.script("Probe").is_some());
+        assert!(library.script("SecondProbe").is_some());
     }
 }
 

@@ -4259,6 +4259,7 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::RigidBody => object.rigid_body.is_some(),
         ScriptComponentKind::CharacterController => object.character_controller.is_some(),
         ScriptComponentKind::AudioSource => object.audio_source.is_some(),
+        ScriptComponentKind::AudioZone => false,
         ScriptComponentKind::Animator => object.animator.is_some(),
         ScriptComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ScriptComponentKind::NetworkIdentity => object.network_identity.is_some(),
@@ -4599,6 +4600,14 @@ mod tests {
         assert!(camera(&state, &other).settings.is_none());
         assert!(state.scene.as_mut().unwrap().undo());
         assert!(camera(&state, &other).settings.is_some());
+    }
+
+    #[test]
+    fn audio_zone_component_reference_is_false_until_the_component_exists() {
+        assert!(!reference_matches(
+            &ParamKind::Component(ScriptComponentKind::AudioZone),
+            &SceneObject::default()
+        ));
     }
 
     #[test]

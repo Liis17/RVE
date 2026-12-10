@@ -1012,6 +1012,7 @@ fn has_component(object: &SceneObject, component: &ComponentKind) -> bool {
         ComponentKind::RigidBody => object.rigid_body.is_some(),
         ComponentKind::CharacterController => object.character_controller.is_some(),
         ComponentKind::AudioSource => object.audio_source.is_some(),
+        ComponentKind::AudioZone => false,
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ComponentKind::NetworkIdentity => object.network_identity.is_some(),
@@ -1591,6 +1592,7 @@ mod lite_params_tests {
             ..SceneObject::default()
         };
         assert!(super::has_component(&object, &ComponentKind::UiCanvas));
+        assert!(!super::has_component(&object, &ComponentKind::AudioZone));
     }
 
     fn project(root: &Path, params: &str) {
