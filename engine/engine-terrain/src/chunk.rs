@@ -1,8 +1,10 @@
 use crate::{CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, TerrainError};
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU16;
 
 pub const TERRAIN_PALETTE_SIZE: usize = 8;
-const VERTEX_COUNT: usize = CHUNK_VERTICES * CHUNK_VERTICES;
-const CELL_COUNT: usize = CHUNK_CELLS * CHUNK_CELLS;
+pub(crate) const VERTEX_COUNT: usize = CHUNK_VERTICES * CHUNK_VERTICES;
+pub(crate) const CELL_COUNT: usize = CHUNK_CELLS * CHUNK_CELLS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FoliageCell {
@@ -74,6 +76,18 @@ impl TerrainChunk {
         )
     }
 
+    pub fn set_layer_weight(
+        &mut self,
+        local_x: usize,
+        local_z: usize,
+        layer_id: u8,
+        value: u8,
+    ) -> Result<(), TerrainError> {
+        let index = vertex_offset(local_x, local_z).ok_or(TerrainError::InvalidRegion)?;
+        *self = self.updated_layer_weights(&[(index, layer_id, value)])?;
+        Ok(())
+    }
+
     pub fn foliage_at(&self, local_x: usize, local_z: usize) -> Option<FoliageCell> {
         let index = cell_offset(local_x, local_z)?;
         Some(self.foliage[index])
@@ -122,6 +136,151 @@ impl TerrainChunk {
             .map(|height| i64::from(self.base) + i64::from(*height))
             .collect()
     }
+
+    pub(crate) fn updated_layer_weights(
+        &self,
+        updates: &[(usize, u8, u8)],
+    ) -> Result<Self, TerrainError> {
+        if updates
+            .iter()
+            .any(|(index, layer_id, _)| *index >= VERTEX_COUNT || *layer_id == u8::MAX)
+        {
+            return Err(TerrainError::InvalidRegion);
+        }
+        if updates.is_empty() {
+            return Ok(self.clone());
+        }
+
+        let mut updated_values = BTreeMap::<usize, BTreeMap<u8, u8>>::new();
+        for (index, layer_id, value) in updates {
+            let original = &self.weights[*index];
+            let mut current = BTreeMap::new();
+            for (slot, id) in self.palette.iter().enumerate() {
+                if *id != u8::MAX && original[slot] != 0 {
+                    current.insert(*id, original[slot]);
+                }
+            }
+            updated_values.insert(
+                *index,
+                reweighted_values(&current, &self.palette, *layer_id, *value)?,
+            );
+        }
+
+        let mut used_ids = BTreeSet::new();
+        for index in 0..VERTEX_COUNT {
+            if let Some(values) = updated_values.get(&index) {
+                used_ids.extend(
+                    values
+                        .iter()
+                        .filter_map(|(id, value)| (*value != 0).then_some(*id)),
+                );
+            } else {
+                used_ids.extend(self.palette.iter().enumerate().filter_map(|(slot, id)| {
+                    (*id != u8::MAX && self.weights[index][slot] != 0).then_some(*id)
+                }));
+            }
+        }
+        if used_ids.len() > TERRAIN_PALETTE_SIZE {
+            return Err(TerrainError::LayerPaletteFull);
+        }
+
+        let mut palette = self.palette;
+        for id in &mut palette {
+            if *id != u8::MAX && !used_ids.contains(&*id) {
+                *id = u8::MAX;
+            }
+        }
+        for id in used_ids {
+            if !palette.contains(&id) {
+                let Some(slot) = palette.iter().position(|slot| *slot == u8::MAX) else {
+                    return Err(TerrainError::LayerPaletteFull);
+                };
+                palette[slot] = id;
+            }
+        }
+
+        let mut weights = self.weights.clone();
+        for (index, values) in updated_values {
+            let mut vertex = [0; TERRAIN_PALETTE_SIZE];
+            for (id, value) in values {
+                if value != 0 {
+                    let slot = palette
+                        .iter()
+                        .position(|slot_id| *slot_id == id)
+                        .ok_or(TerrainError::LayerPaletteFull)?;
+                    vertex[slot] = value;
+                }
+            }
+            weights[index] = vertex;
+        }
+
+        Ok(Self {
+            coord: self.coord,
+            base: self.base,
+            heights: self.heights.clone(),
+            palette,
+            weights,
+            foliage: self.foliage.clone(),
+        })
+    }
+}
+
+fn reweighted_values(
+    current: &BTreeMap<u8, u8>,
+    palette: &[u8; TERRAIN_PALETTE_SIZE],
+    target_id: u8,
+    target_weight: u8,
+) -> Result<BTreeMap<u8, u8>, TerrainError> {
+    if target_id == u8::MAX {
+        return Err(TerrainError::InvalidRegion);
+    }
+    let other_total = current
+        .iter()
+        .filter_map(|(id, weight)| (*id != target_id).then_some(u16::from(*weight)))
+        .sum::<u16>();
+    let remainder = u16::from(u8::MAX - target_weight);
+    let mut result = BTreeMap::new();
+    if target_weight != 0 {
+        result.insert(target_id, target_weight);
+    }
+
+    if let Some(other_total) = NonZeroU16::new(other_total) {
+        let mut allocations = Vec::new();
+        let mut allocated = 0_u16;
+        for (id, weight) in current.iter().filter(|(id, _)| **id != target_id) {
+            let slot = palette
+                .iter()
+                .position(|palette_id| palette_id == id)
+                .ok_or(TerrainError::LayerPaletteFull)?;
+            let product = remainder * u16::from(*weight);
+            let amount = product / other_total.get();
+            let residual = product % other_total.get();
+            allocated += amount;
+            allocations.push((*id, slot, amount, residual));
+        }
+        allocations.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
+        for allocation in allocations
+            .iter_mut()
+            .take((remainder - allocated) as usize)
+        {
+            allocation.2 += 1;
+        }
+        for (id, _, amount, _) in allocations {
+            if amount != 0 {
+                result.insert(id, amount as u8);
+            }
+        }
+    } else if remainder != 0 {
+        let fallback = current
+            .keys()
+            .next()
+            .copied()
+            .or_else(|| palette.iter().copied().filter(|id| *id != u8::MAX).min())
+            .ok_or(TerrainError::LayerPaletteFull)?;
+        let entry = result.entry(fallback).or_insert(0_u8);
+        *entry = entry.saturating_add(remainder as u8);
+    }
+    Ok(result)
 }
 
 pub(crate) fn encode_quantized_heights(values: &[i64]) -> Result<(i32, Vec<u16>), TerrainError> {
@@ -157,4 +316,78 @@ fn cell_offset(local_x: usize, local_z: usize) -> Option<usize> {
         return None;
     }
     Some(local_z * CHUNK_CELLS + local_x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TERRAIN_PALETTE_SIZE, TerrainChunk, VERTEX_COUNT};
+    use crate::{ChunkCoord, TerrainError};
+
+    #[test]
+    fn layer_weight_uses_largest_remainder_and_slot_order_for_ties() {
+        let mut chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 1).unwrap();
+        chunk.set_layer_weight(0, 0, 2, 127).unwrap();
+        chunk.set_layer_weight(0, 0, 3, 127).unwrap();
+        chunk.set_layer_weight(0, 0, 3, 1).unwrap();
+        assert_eq!(chunk.layer_weight(0, 0, 1), Some(127));
+        assert_eq!(chunk.layer_weight(0, 0, 2), Some(127));
+        assert_eq!(chunk.layer_weight(0, 0, 3), Some(1));
+
+        chunk.set_layer_weight(0, 0, 3, 254).unwrap();
+        assert_eq!(chunk.layer_weight(0, 0, 1), Some(1));
+        assert_eq!(chunk.layer_weight(0, 0, 2), Some(0));
+        assert_eq!(chunk.layer_weight(0, 0, 3), Some(254));
+        assert_eq!(
+            chunk.weights[0]
+                .iter()
+                .map(|value| u16::from(*value))
+                .sum::<u16>(),
+            255
+        );
+    }
+
+    #[test]
+    fn freed_palette_slot_is_reused_in_the_same_atomic_operation() {
+        let chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 4).unwrap();
+        let updates = (0..VERTEX_COUNT)
+            .map(|index| (index, 9, u8::MAX))
+            .collect::<Vec<_>>();
+        let updated = chunk.updated_layer_weights(&updates).unwrap();
+
+        assert_eq!(updated.palette()[0], 9);
+        assert_eq!(updated.layer_weight(100, 100, 4), Some(0));
+        assert_eq!(updated.layer_weight(100, 100, 9), Some(u8::MAX));
+        assert_eq!(updated.palette().len(), TERRAIN_PALETTE_SIZE);
+    }
+
+    #[test]
+    fn palette_overflow_rejects_without_mutating_the_chunk() {
+        let mut chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 0).unwrap();
+        for id in 1..=7 {
+            chunk.set_layer_weight(0, 0, id, 1).unwrap();
+        }
+        let before = chunk.clone();
+        assert!(matches!(
+            chunk.set_layer_weight(0, 0, 8, 1),
+            Err(TerrainError::LayerPaletteFull)
+        ));
+        assert_eq!(chunk, before);
+    }
+
+    #[test]
+    fn layer_weight_sums_stay_at_255_after_repeated_writes() {
+        let mut chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 0).unwrap();
+        for id in 1..=7 {
+            chunk.set_layer_weight(5, 6, id, 16 * id).unwrap();
+            let sum = chunk.weights[6 * 257 + 5]
+                .iter()
+                .map(|value| u16::from(*value))
+                .sum::<u16>();
+            assert_eq!(sum, 255);
+        }
+        assert_eq!(
+            chunk.palette().iter().filter(|id| **id != u8::MAX).count(),
+            8
+        );
+    }
 }
