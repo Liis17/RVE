@@ -171,6 +171,39 @@ mod tests {
     }
 
     #[test]
+    fn missing_sound_event_clip_is_a_project_error() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-check-missing-event-clip").unwrap();
+        let scene = format!("[[assets]]\npath = \"/audio/hit.rvesound\"\n{CAMERA}");
+        small_project(root.path(), "Game", &scene);
+        write_asset(
+            root.path(),
+            "audio/hit.rvesound",
+            "root = { clip = { path = \"/audio/missing.wav\" } }",
+        );
+
+        let error = check_project(root.path()).err().unwrap();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(error.to_string().contains("/audio/missing.wav"), "{error}");
+        assert!(error.to_string().contains("не найден"), "{error}");
+    }
+
+    #[test]
+    fn sound_event_clip_cannot_traverse_outside_assets() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-check-event-traversal").unwrap();
+        let scene = format!("[[assets]]\npath = \"/audio/hit.rvesound\"\n{CAMERA}");
+        small_project(root.path(), "Game", &scene);
+        write_asset(
+            root.path(),
+            "audio/hit.rvesound",
+            "root = { clip = { path = \"../outside.wav\" } }",
+        );
+
+        let error = check_project(root.path()).err().unwrap();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(error.to_string().contains("outside.wav"), "{error}");
+    }
+
+    #[test]
     fn missing_scene_file_is_reported_with_its_virtual_path() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-check-missing-scene").unwrap();
         create_demo_like_project(root.path());
