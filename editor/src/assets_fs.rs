@@ -5,6 +5,9 @@ pub use engine_scene::AssetKind;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TERRAIN_TRASH_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Папка или файл каталога ресурсов.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,13 +152,76 @@ impl AssetsDir {
         Ok(target_path.to_owned())
     }
 
+    /// Moves a terrain manifest and its sibling `.chunks` directory as one operation.
+    pub fn relocate_with_terrain_chunks(
+        &self,
+        path: &str,
+        target_path: &str,
+    ) -> io::Result<String> {
+        let Some(source_chunks) = terrain_chunks_path(path) else {
+            let source_parent = path.rsplit_once('/').map(|(parent, _)| parent);
+            let target_parent = target_path.rsplit_once('/').map(|(parent, _)| parent);
+            return if source_parent == target_parent {
+                self.rename(path, target_path.rsplit('/').next().unwrap_or(target_path))
+            } else {
+                self.relocate(path, target_path)
+            };
+        };
+        if path == target_path {
+            return Ok(target_path.to_owned());
+        }
+        let target_chunks = terrain_chunks_path(target_path)
+            .ok_or_else(|| invalid_input("terrain manifest destination must keep .rveterrain"))?;
+        let source_manifest_path = self.resolve(path)?;
+        let target_manifest_path = self.resolve(target_path)?;
+        if target_manifest_path.exists()
+            && !same_file_system_entry(&source_manifest_path, &target_manifest_path)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{target_path:?} уже существует"),
+            ));
+        }
+        let source_chunks_path = self.resolve(&source_chunks)?;
+        let target_chunks_path = self.resolve(&target_chunks)?;
+        if target_chunks_path.exists()
+            && !same_file_system_entry(&source_chunks_path, &target_chunks_path)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{target_chunks:?} already exists"),
+            ));
+        }
+
+        self.relocate(path, target_path)?;
+        if source_chunks_path.exists()
+            && let Err(error) = self.relocate(&source_chunks, &target_chunks)
+        {
+            let rollback = self.relocate(target_path, path);
+            return Err(match rollback {
+                Ok(_) => error,
+                Err(rollback) => io::Error::other(format!(
+                    "{error}; manifest rollback {target_path} -> {path} failed: {rollback}"
+                )),
+            });
+        }
+        Ok(target_path.to_owned())
+    }
+
     /// Готовит перенос выделения: вложенные выбранные элементы переносятся вместе с папкой.
     pub fn plan_moves(&self, paths: &[String], folder: &str) -> io::Result<Vec<(String, String)>> {
         if !self.resolve(folder)?.is_dir() {
             return Err(invalid_input("папка назначения не существует"));
         }
+        let terrain_companions = paths
+            .iter()
+            .filter_map(|path| terrain_chunks_path(path))
+            .collect::<std::collections::HashSet<_>>();
         let mut moves = Vec::new();
         for path in paths {
+            if terrain_companions.contains(path) {
+                continue;
+            }
             if path.is_empty() {
                 return Err(invalid_input("нельзя переместить корень ресурсов"));
             }
@@ -188,6 +254,20 @@ impl AssetsDir {
                     io::ErrorKind::AlreadyExists,
                     format!("{target} уже существует"),
                 ));
+            }
+            if let (Some(source_chunks), Some(target_chunks)) =
+                (terrain_chunks_path(path), terrain_chunks_path(&target))
+            {
+                let source_chunks_path = self.resolve(&source_chunks)?;
+                let target_chunks_path = self.resolve(&target_chunks)?;
+                if target_chunks_path.exists()
+                    && !same_file_system_entry(&source_chunks_path, &target_chunks_path)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{target_chunks} уже существует"),
+                    ));
+                }
             }
             moves.push((path.clone(), target));
         }
@@ -248,14 +328,96 @@ impl AssetsDir {
         mut recycle: impl FnMut(&Path) -> io::Result<()>,
     ) -> io::Result<TrashOutcome> {
         let plan = self.plan_trash(paths)?;
+        let terrain_companions = plan
+            .iter()
+            .filter_map(|(path, _)| terrain_chunks_path(path))
+            .collect::<std::collections::HashSet<_>>();
         let mut outcome = TrashOutcome::default();
         for (path, target) in plan {
-            match recycle(&target) {
+            if terrain_companions.contains(&path) {
+                continue;
+            }
+            let result = if terrain_chunks_path(&path).is_some() {
+                self.trash_terrain_with(&path, &target, &mut recycle)
+            } else {
+                recycle(&target)
+            };
+            match result {
                 Ok(()) => outcome.trashed.push(path),
                 Err(error) => outcome.errors.push(format!("{path}: {error}")),
             }
         }
         Ok(outcome)
+    }
+
+    fn trash_terrain_with(
+        &self,
+        path: &str,
+        manifest: &Path,
+        recycle: &mut impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let companion = terrain_chunks_path(path).expect("terrain path has .rveterrain suffix");
+        let companion_path = self.resolve(&companion)?;
+        let parent = manifest
+            .parent()
+            .ok_or_else(|| invalid_input("terrain manifest has no parent"))?;
+        let manifest_name = manifest
+            .file_name()
+            .ok_or_else(|| invalid_input("terrain manifest has no filename"))?;
+        let companion_name = Path::new(&companion)
+            .file_name()
+            .ok_or_else(|| invalid_input("terrain chunk folder has no filename"))?;
+
+        let stage = loop {
+            let id = NEXT_TERRAIN_TRASH_ID.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".rve-terrain-trash-{}-{id}", std::process::id());
+            let stage = parent.join(&name);
+            match fs::create_dir(&stage) {
+                Ok(()) => break stage,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let staged_manifest = stage.join(manifest_name);
+        let staged_companion = stage.join(companion_name);
+        if let Err(error) = fs::rename(manifest, &staged_manifest) {
+            let _ = fs::remove_dir(&stage);
+            return Err(error);
+        }
+        let moved_companion = if companion_path.exists() {
+            if let Err(error) = fs::rename(&companion_path, &staged_companion) {
+                let rollback = fs::rename(&staged_manifest, manifest);
+                let _ = fs::remove_dir(&stage);
+                return Err(match rollback {
+                    Ok(()) => error,
+                    Err(rollback) => {
+                        io::Error::other(format!("{error}; manifest rollback failed: {rollback}"))
+                    }
+                });
+            }
+            true
+        } else {
+            false
+        };
+
+        if let Err(error) = recycle(&stage) {
+            let companion_rollback = if moved_companion {
+                fs::rename(&staged_companion, &companion_path)
+            } else {
+                Ok(())
+            };
+            let manifest_rollback = fs::rename(&staged_manifest, manifest);
+            let _ = fs::remove_dir(&stage);
+            let mut message = error.to_string();
+            if let Err(rollback) = companion_rollback {
+                message.push_str(&format!("; chunk folder rollback failed: {rollback}"));
+            }
+            if let Err(rollback) = manifest_rollback {
+                message.push_str(&format!("; manifest rollback failed: {rollback}"));
+            }
+            return Err(io::Error::other(message));
+        }
+        Ok(())
     }
 
     /// Копирует внешний файл или папку в Assets; при совпадении имени добавляет номер.
@@ -393,6 +555,39 @@ fn copy_directory(source: &Path, target: &Path) -> io::Result<()> {
 pub fn renamed_path(path: &str, new_name: &str) -> String {
     let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
     join(parent, new_name)
+}
+
+fn terrain_chunks_path(path: &str) -> Option<String> {
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let (stem, extension) = name.rsplit_once('.')?;
+    if stem.is_empty() || !extension.eq_ignore_ascii_case("rveterrain") {
+        return None;
+    }
+    Some(join(parent, &format!("{stem}.chunks")))
+}
+
+fn same_file_system_entry(source: &Path, target: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(source), Ok(target)) = (fs::metadata(source), fs::metadata(target)) else {
+            return false;
+        };
+        source.dev() == target.dev() && source.ino() == target.ino()
+    }
+    #[cfg(windows)]
+    {
+        let (Ok(source), Ok(target)) = (source.canonicalize(), target.canonicalize()) else {
+            return false;
+        };
+        source
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&target.to_string_lossy())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        source.canonicalize().ok() == target.canonicalize().ok()
+    }
 }
 
 fn join(parent: &str, name: &str) -> String {
@@ -573,6 +768,90 @@ mod tests {
     }
 
     #[test]
+    fn terrain_relocation_moves_manifest_and_chunks_and_rejects_chunk_collisions() {
+        let temp = TempAssets::new();
+        temp.write("terrain/Island.rveterrain");
+        fs::create_dir_all(temp.assets.root().join("terrain/Island.chunks")).unwrap();
+        fs::write(
+            temp.assets.root().join("terrain/Island.chunks/chunk.bin"),
+            b"chunk",
+        )
+        .unwrap();
+        assert_eq!(
+            temp.assets
+                .relocate_with_terrain_chunks(
+                    "terrain/Island.rveterrain",
+                    "terrain/Coast.rveterrain"
+                )
+                .unwrap(),
+            "terrain/Coast.rveterrain"
+        );
+        assert!(
+            temp.assets
+                .root()
+                .join("terrain/Coast.rveterrain")
+                .is_file()
+        );
+        assert_eq!(
+            fs::read(temp.assets.root().join("terrain/Coast.chunks/chunk.bin")).unwrap(),
+            b"chunk"
+        );
+
+        fs::create_dir_all(temp.assets.root().join("terrain/Cliff.chunks")).unwrap();
+        let error = temp
+            .assets
+            .relocate_with_terrain_chunks("terrain/Coast.rveterrain", "terrain/Cliff.rveterrain")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            temp.assets
+                .root()
+                .join("terrain/Coast.rveterrain")
+                .is_file()
+        );
+        assert!(temp.assets.root().join("terrain/Coast.chunks").is_dir());
+    }
+
+    #[test]
+    fn move_plan_treats_a_selected_terrain_and_its_chunks_as_one_item() {
+        let temp = TempAssets::new();
+        temp.write("Island.rveterrain");
+        fs::create_dir(temp.assets.root().join("Island.chunks")).unwrap();
+        temp.assets.create_folder("", "destination").unwrap();
+        let moves = temp
+            .assets
+            .plan_moves(
+                &["Island.rveterrain".into(), "Island.chunks".into()],
+                "destination",
+            )
+            .unwrap();
+        assert_eq!(
+            moves,
+            [(
+                "Island.rveterrain".into(),
+                "destination/Island.rveterrain".into()
+            )]
+        );
+        temp.assets
+            .relocate_with_terrain_chunks(&moves[0].0, &moves[0].1)
+            .unwrap();
+        assert!(
+            temp.assets
+                .root()
+                .join("destination/Island.rveterrain")
+                .is_file()
+        );
+        assert!(
+            temp.assets
+                .root()
+                .join("destination/Island.chunks")
+                .is_dir()
+        );
+        assert!(!temp.assets.root().join("Island.rveterrain").exists());
+        assert!(!temp.assets.root().join("Island.chunks").exists());
+    }
+
+    #[test]
     fn moves_prune_selected_descendants_and_preserve_contents() {
         let temp = TempAssets::new();
         temp.write("source/nested/a.png");
@@ -715,6 +994,48 @@ mod tests {
         assert_eq!(outcome.errors, ["a.png: locked"]);
         assert_eq!(fs::read(temp.assets.root().join("a.png")).unwrap(), b"data");
         assert_eq!(fs::read(bin.join("b.png")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn terrain_trash_moves_manifest_and_chunks_together_and_rolls_back_on_failure() {
+        let temp = TempAssets::new();
+        temp.write("Island.rveterrain");
+        fs::create_dir(temp.assets.root().join("Island.chunks")).unwrap();
+        fs::write(temp.assets.root().join("Island.chunks/chunk.bin"), b"chunk").unwrap();
+
+        let failed = temp
+            .assets
+            .trash_with(
+                &["Island.rveterrain".into(), "Island.chunks".into()],
+                |_| Err(io::Error::other("injected trash failure")),
+            )
+            .unwrap();
+        assert_eq!(failed.errors.len(), 1);
+        assert!(failed.errors[0].contains("injected trash failure"));
+        assert!(temp.assets.root().join("Island.rveterrain").is_file());
+        assert_eq!(
+            fs::read(temp.assets.root().join("Island.chunks/chunk.bin")).unwrap(),
+            b"chunk"
+        );
+
+        let bin = temp.base.join("test-bin");
+        fs::create_dir(&bin).unwrap();
+        let outcome = temp
+            .assets
+            .trash_with(
+                &["Island.rveterrain".into(), "Island.chunks".into()],
+                |path| fs::rename(path, bin.join(path.file_name().unwrap())),
+            )
+            .unwrap();
+        assert_eq!(outcome.trashed, ["Island.rveterrain"]);
+        assert!(outcome.errors.is_empty());
+        assert!(!temp.assets.root().join("Island.rveterrain").exists());
+        let staged = fs::read_dir(&bin).unwrap().next().unwrap().unwrap().path();
+        assert!(staged.join("Island.rveterrain").is_file());
+        assert_eq!(
+            fs::read(staged.join("Island.chunks/chunk.bin")).unwrap(),
+            b"chunk"
+        );
     }
 
     #[cfg(windows)]

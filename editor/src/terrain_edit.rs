@@ -182,6 +182,18 @@ impl EditorTerrains {
         self.entries.get(&slot)
     }
 
+    pub fn load_path(&mut self, assets_root: &Path, path: &str) -> Result<u64, String> {
+        if let Some(slot) = self.by_path.get(path) {
+            return Ok(*slot);
+        }
+        let (entry, _) = load_entry(assets_root, path, self.next_slot)?;
+        let slot = entry.slot;
+        self.by_path.insert(path.to_owned(), slot);
+        self.entries.insert(slot, entry);
+        self.next_slot = self.next_slot.saturating_add(1);
+        Ok(slot)
+    }
+
     pub fn mark_render_synced(&mut self, slot: u64) {
         if let Some(entry) = self.entries.get_mut(&slot) {
             entry.mark_render_synced();
@@ -385,6 +397,56 @@ impl EditorTerrains {
         Ok(())
     }
 
+    pub fn remap_paths(&mut self, remap: &crate::asset_refs::PathRemap) -> Result<bool, String> {
+        let mut by_path = HashMap::new();
+        let mut updates = Vec::new();
+        for entry in self.entries.values() {
+            let path = remap
+                .map_asset_path(&entry.path)
+                .unwrap_or_else(|| entry.path.clone());
+            if by_path.insert(path.clone(), entry.slot).is_some() {
+                return Err(format!("terrain asset {path} is already open"));
+            }
+            let mut desc = entry.terrain.desc().clone();
+            for layer in &mut desc.layers {
+                layer.albedo = remap_manifest_path(remap, &layer.albedo)
+                    .unwrap_or_else(|| layer.albedo.clone());
+                layer.normal = layer
+                    .normal
+                    .as_deref()
+                    .and_then(|path| remap_manifest_path(remap, path))
+                    .or_else(|| layer.normal.clone());
+                layer.height = layer
+                    .height
+                    .as_deref()
+                    .and_then(|path| remap_manifest_path(remap, path))
+                    .or_else(|| layer.height.clone());
+            }
+            let changed = path != entry.path || desc != *entry.terrain.desc();
+            let terrain = if desc != *entry.terrain.desc() {
+                terrain_with_desc(&entry.terrain, desc)?
+            } else {
+                entry.terrain.clone()
+            };
+            updates.push((entry.slot, path, terrain, changed));
+        }
+        let changed = updates.iter().any(|(_, _, _, changed)| *changed);
+        if !changed {
+            return Ok(false);
+        }
+        for (slot, path, terrain, changed) in updates {
+            let entry = self.entries.get_mut(&slot).expect("entry was collected");
+            entry.path = path;
+            entry.terrain = terrain;
+            if changed {
+                entry.manifest_render_dirty = true;
+                entry.revision = entry.revision.saturating_add(1);
+            }
+        }
+        self.by_path = by_path;
+        Ok(true)
+    }
+
     pub fn save_dirty(&mut self, assets_root: &Path) -> Result<(), String> {
         let dirty = self
             .entries
@@ -448,6 +510,14 @@ fn terrain_with_desc(terrain: &Terrain, desc: TerrainDesc) -> Result<Terrain, St
     .map_err(|error| error.to_string())
 }
 
+fn remap_manifest_path(remap: &crate::asset_refs::PathRemap, path: &str) -> Option<String> {
+    if path.starts_with('/') {
+        remap.map(path)
+    } else {
+        remap.map_asset_path(path)
+    }
+}
+
 fn entry_touches_path(entry: &EditorTerrain, path: &str) -> bool {
     let path = path.trim_start_matches('/').replace('\\', "/");
     if entry.path == path || entry.path.starts_with(&format!("{path}/")) {
@@ -470,7 +540,10 @@ fn entry_touches_path(entry: &EditorTerrain, path: &str) -> bool {
         ]
         .into_iter()
         .flatten()
-        .any(|texture| texture.trim_start_matches('/') == path)
+        .any(|texture| {
+            let texture = texture.trim_start_matches('/');
+            texture == path || texture.starts_with(&format!("{path}/"))
+        })
     })
 }
 
@@ -991,6 +1064,39 @@ mod tests {
                 .is_none()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn path_remap_updates_loaded_manifest_paths_without_marking_terrain_dirty() {
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(
+            0,
+            "Default",
+            "/terrains/albedo.png",
+        )]);
+        desc.chunks.push(ChunkCoord::new(0, 0));
+        let mut terrains = EditorTerrains::default();
+        let slot = terrains
+            .add_loaded(
+                "terrains/island.rveterrain".to_owned(),
+                Terrain::new(desc).unwrap(),
+            )
+            .unwrap();
+
+        assert!(
+            terrains
+                .remap_paths(&crate::asset_refs::PathRemap::new("terrains", "world"))
+                .unwrap()
+        );
+        let terrain = terrains.by_slot(slot).unwrap();
+        assert_eq!(terrain.path(), "world/island.rveterrain");
+        assert_eq!(
+            terrain.terrain().desc().layers[0].albedo,
+            "/world/albedo.png"
+        );
+        assert!(!terrain.is_dirty());
+        assert!(terrain.manifest_render_dirty());
+        assert!(terrains.by_path("terrains/island.rveterrain").is_none());
+        assert!(terrains.by_path("world/island.rveterrain").is_some());
     }
 
     #[test]

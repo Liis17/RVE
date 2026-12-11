@@ -62,13 +62,13 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "set_component",
         "Merge component JSON over its current value by default, validate, and store one undoable edit.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -262,23 +262,36 @@ fn set_component(arguments: &Value, state: &mut EditorState) -> Result<Value, St
         })
         .transpose()?
         .unwrap_or(true);
-    let scene = scene_mut(state)?;
-    let value = if merge {
-        match scene
-            .object(id)
-            .and_then(|object| Component::read(object, kind))
-        {
-            Some(current) => {
-                let mut current = component_value(current)?;
-                merge_component_json(kind, &mut current, patch.clone());
-                current
+    let value = {
+        let scene = scene_mut(state)?;
+        if merge {
+            match scene
+                .object(id)
+                .and_then(|object| Component::read(object, kind))
+            {
+                Some(current) => {
+                    let mut current = component_value(current)?;
+                    merge_component_json(kind, &mut current, patch.clone());
+                    current
+                }
+                None => patch.clone(),
             }
-            None => patch.clone(),
+        } else {
+            patch.clone()
         }
-    } else {
-        patch.clone()
     };
     let component = component_from_value(kind, value)?;
+    if let Component::Terrain(terrain) = &component {
+        let root = state
+            .project
+            .as_ref()
+            .ok_or_else(|| "terrain components require an open project".to_owned())?
+            .assets_dir
+            .root()
+            .to_owned();
+        scene_mut(state)?.load_terrain_path(&root, terrain.terrain.as_str())?;
+    }
+    let scene = scene_mut(state)?;
     scene.end_continuous_edit();
     match component {
         Component::Camera(camera) => scene.set_camera_component(id, camera)?,
@@ -307,6 +320,10 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
     scene.end_continuous_edit();
     match kind {
         ComponentKind::Transform => return Err("transform cannot be removed".to_owned()),
+        ComponentKind::Terrain => scene.edit_object(id, None, |object| {
+            object.terrain = None;
+            Ok(())
+        })?,
         ComponentKind::Camera => scene.remove_camera(id)?,
         ComponentKind::MeshRenderer => scene.remove_mesh_renderer(id)?,
         ComponentKind::LodGroup => scene.set_lod_group(id, None)?,
@@ -488,6 +505,7 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
     }
     match kind {
         ComponentKind::Transform => parse!(SceneTransform, Transform),
+        ComponentKind::Terrain => parse!(engine_scene::TerrainComponent, Terrain),
         ComponentKind::Camera => parse!(CameraComponent, Camera),
         ComponentKind::MeshRenderer => parse!(MeshRenderer, MeshRenderer),
         ComponentKind::LodGroup => parse!(LodGroup, LodGroup),
@@ -569,6 +587,70 @@ mod tests {
         assert_eq!(value["layer"], 7);
         assert_eq!(value["visible"], false);
         assert!(component_from_value(kind, json!({"document":"../outside.rveui"})).is_err());
+    }
+
+    #[test]
+    fn terrain_component_can_be_read_set_removed_and_undone_through_mcp() {
+        let mut fixture = TempProject::new();
+        std::fs::write(
+            fixture.root.join("Fixture/Assets/terrain.rveterrain"),
+            "version = 2\ncell_size = 1.0\nheight_step = 0.015625\n\n[[layers]]\nid = 0\nname = \"Grass\"\nalbedo = \"/textures/grass.png\"\n",
+        )
+        .unwrap();
+
+        call(
+            "set_static",
+            &json!({"id":"camera","static":true}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        call(
+            "set_component",
+            &json!({"id":"camera","kind":"terrain","value":{"terrain":"/terrain.rveterrain"}}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let scene = fixture.state.scene.as_ref().unwrap();
+        let terrain = scene.object("camera").unwrap().terrain.as_ref().unwrap();
+        assert_eq!(terrain.terrain.as_str(), "terrain.rveterrain");
+        assert_eq!(
+            component_value(
+                Component::read(scene.object("camera").unwrap(), ComponentKind::Terrain).unwrap()
+            )
+            .unwrap()["terrain"],
+            "/terrain.rveterrain"
+        );
+        assert!(scene.terrains().by_path("terrain.rveterrain").is_some());
+
+        call(
+            "remove_component",
+            &json!({"id":"camera","kind":"terrain"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        assert!(
+            fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object("camera")
+                .unwrap()
+                .terrain
+                .is_none()
+        );
+        call("undo", &json!({}), &mut fixture.state).unwrap();
+        assert!(
+            fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object("camera")
+                .unwrap()
+                .terrain
+                .is_some()
+        );
     }
 
     #[test]

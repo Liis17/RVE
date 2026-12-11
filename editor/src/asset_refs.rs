@@ -1,4 +1,4 @@
-//! Ссылки сцен, префабов и `prefabs.rveprefabs` на файлы ресурсов: поиск перед переименованием
+//! Ссылки сцен, префабов, тирейнов и `prefabs.rveprefabs` на файлы ресурсов: поиск перед переименованием
 //! или удалением в панели Project и переписывание после переименования.
 //!
 //! Ссылкой считается любое строковое значение TOML, равное virtual path файла (`/a/b.fbx`) или
@@ -169,7 +169,7 @@ fn collect_documents(entries: &[AssetEntry], files: &mut Vec<String>) {
             collect_documents(&entry.children, files);
         } else if matches!(
             AssetKind::of(&entry.path),
-            AssetKind::Scene | AssetKind::Prefab
+            AssetKind::Scene | AssetKind::Prefab | AssetKind::Terrain
         ) {
             files.push(entry.path.clone());
         }
@@ -263,13 +263,9 @@ fn relocate_with_writer(
             .map_err(|error| format!("{}: {error}", reference.source))?;
         prepared.extend(rewrite);
     }
-    let parent = |path: &str| path.rsplit_once('/').map(|(parent, _)| parent.to_owned());
-    let target = if parent(path) == parent(target) {
-        assets.rename(path, target.rsplit('/').next().unwrap_or(target))
-    } else {
-        assets.relocate(path, target)
-    }
-    .map_err(|error| error.to_string())?;
+    let target = assets
+        .relocate_with_terrain_chunks(path, target)
+        .map_err(|error| error.to_string())?;
 
     let mut written: Vec<(&PreparedRewrite, std::path::PathBuf)> = Vec::new();
     for rewrite in &prepared {
@@ -288,7 +284,7 @@ fn relocate_with_writer(
                             .push_str(&format!("; не восстановлен {}: {error}", restored.source));
                     }
                 }
-                if let Err(error) = assets.relocate(&target, path) {
+                if let Err(error) = assets.relocate_with_terrain_chunks(&target, path) {
                     message.push_str(&format!(
                         "; {target} не переименован обратно в {path}: {error}"
                     ));
@@ -346,6 +342,11 @@ fn validate(source: &ReferenceSource, text: &str) -> Result<(), String> {
     match source {
         ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Prefab => {
             SceneDocument::parse_prefab(path, text)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        }
+        ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
+            engine_terrain::TerrainDesc::from_toml(text)
                 .map(drop)
                 .map_err(|error| error.to_string())
         }
@@ -469,6 +470,62 @@ mod tests {
             SCENE.replace("/prefabs/", "/dest/prefabs/")
         );
         assert!(!project.0.join("Assets/prefabs").exists());
+    }
+
+    #[test]
+    fn scan_finds_texture_paths_inside_terrain_manifests() {
+        let project = TempProject::new();
+        let assets = project.assets();
+        project.write(
+            "Assets/world.rveterrain",
+            "version = 2\ncell_size = 1.0\nheight_step = 0.015625\n\n[[layers]]\nid = 0\nname = \"Grass\"\nalbedo = \"/Textures/grass.png\"\n",
+        );
+        let scan = scan(
+            &project.0,
+            &assets,
+            &PathRemap::new("Textures/grass.png", "Textures/ground.png"),
+        );
+        assert_eq!(
+            scan.references,
+            [Reference {
+                source: ReferenceSource::Asset("world.rveterrain".into()),
+                count: 1,
+            }]
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+    }
+
+    #[test]
+    fn failed_terrain_reference_write_restores_manifest_and_chunk_folder() {
+        let project = TempProject::new();
+        let assets = project.assets();
+        let scene = "[[assets]]\npath = \"/Terrain/Island.rveterrain\"\n\n[[objects]]\nid = \"camera\"\nname = \"Camera\"\n[objects.transform]\nposition = [0.0, 1.0, 6.0]\n[objects.camera]\n";
+        let manifest = "version = 2\ncell_size = 1.0\nheight_step = 0.015625\n\n[[layers]]\nid = 0\nname = \"Grass\"\nalbedo = \"/Textures/grass.png\"\n";
+        project.write("Assets/main.rvescene", scene);
+        project.write("Assets/Terrain/Island.rveterrain", manifest);
+        project.write("Assets/Terrain/Island.chunks/chunk.bin", "chunk");
+        fs::create_dir(project.0.join("Assets/dest")).unwrap();
+        let remap = PathRemap::new("Terrain/Island.rveterrain", "dest/Island.rveterrain");
+        let references = scan(&project.0, &assets, &remap).references;
+
+        let error = relocate_with_writer(
+            &project.0,
+            &assets,
+            "Terrain/Island.rveterrain",
+            "dest/Island.rveterrain",
+            &references,
+            &mut |_, _| Err("injected write failure".into()),
+        )
+        .unwrap_err();
+        assert!(error.contains("injected write failure"), "{error}");
+        assert_eq!(project.read("Assets/main.rvescene"), scene);
+        assert_eq!(project.read("Assets/Terrain/Island.rveterrain"), manifest);
+        assert_eq!(
+            project.read("Assets/Terrain/Island.chunks/chunk.bin"),
+            "chunk"
+        );
+        assert!(!project.0.join("Assets/dest/Island.rveterrain").exists());
+        assert!(!project.0.join("Assets/dest/Island.chunks").exists());
     }
 
     #[test]

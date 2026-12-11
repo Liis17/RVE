@@ -88,6 +88,7 @@ pub enum NewObject {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ComponentKind {
     Transform,
+    Terrain,
     Camera,
     MeshRenderer,
     LodGroup,
@@ -113,6 +114,7 @@ pub enum ComponentKind {
 #[derive(Clone, Debug)]
 pub enum Component {
     Transform(SceneTransform),
+    Terrain(TerrainComponent),
     Camera(CameraComponent),
     MeshRenderer(MeshRenderer),
     LodGroup(LodGroup),
@@ -138,6 +140,7 @@ impl Component {
     pub fn kind(&self) -> ComponentKind {
         match self {
             Self::Transform(_) => ComponentKind::Transform,
+            Self::Terrain(_) => ComponentKind::Terrain,
             Self::Camera(_) => ComponentKind::Camera,
             Self::MeshRenderer(_) => ComponentKind::MeshRenderer,
             Self::LodGroup(_) => ComponentKind::LodGroup,
@@ -164,6 +167,7 @@ impl Component {
     pub fn read(object: &SceneObject, kind: ComponentKind) -> Option<Self> {
         Some(match kind {
             ComponentKind::Transform => Self::Transform(object.transform),
+            ComponentKind::Terrain => Self::Terrain(object.terrain.clone()?),
             ComponentKind::Camera => Self::Camera(object.camera.clone()?),
             ComponentKind::MeshRenderer => Self::MeshRenderer(object.mesh_renderer.clone()?),
             ComponentKind::LodGroup => Self::LodGroup(object.lod_group.clone()?),
@@ -195,6 +199,7 @@ impl Component {
     pub fn reset(object: &SceneObject, kind: ComponentKind) -> Option<Self> {
         Some(match kind {
             ComponentKind::Transform => Self::Transform(SceneTransform::default()),
+            ComponentKind::Terrain => Self::Terrain(object.terrain.clone()?),
             ComponentKind::Camera => Self::Camera(default_camera()),
             ComponentKind::MeshRenderer => Self::MeshRenderer(MeshRenderer {
                 model: object.mesh_renderer.as_ref()?.model.clone(),
@@ -245,6 +250,7 @@ impl Component {
     fn apply(self, object: &mut SceneObject) {
         match self {
             Self::Transform(value) => object.transform = value,
+            Self::Terrain(value) => object.terrain = Some(value),
             Self::Camera(value) => {
                 // Активность — состояние сцены, а не свойство компонента: вставка её не меняет.
                 let active = object.camera.as_ref().is_some_and(|camera| camera.active);
@@ -474,6 +480,10 @@ impl EditorScene {
         Ok(warnings)
     }
 
+    pub fn load_terrain_path(&mut self, assets_root: &Path, path: &str) -> Result<u64, String> {
+        self.terrains.load_path(assets_root, path)
+    }
+
     /// Внешнее изменение тирейна очищает историю, чтобы старые diff не применялись к новым данным.
     pub fn reload_terrain_from_disk(
         &mut self,
@@ -489,16 +499,50 @@ impl EditorScene {
     }
 
     pub fn apply_terrain_edit(&mut self, edit: TerrainEdit) -> Result<(), String> {
+        self.apply_terrain_edit_with_coalesce(edit, None)
+    }
+
+    fn apply_terrain_edit_with_coalesce(
+        &mut self,
+        edit: TerrainEdit,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
         self.terrains.apply_edit(&edit, true)?;
-        self.undo.push(HistoryEntry {
-            document: self.document.clone(),
-            terrain_edit: Some(edit),
-        });
-        if self.undo.len() > MAX_UNDO_DEPTH {
-            self.undo.remove(0);
+        let continues = coalesce.is_some() && coalesce == self.coalesce.as_deref();
+        let merged = if continues {
+            match (
+                self.undo
+                    .last_mut()
+                    .and_then(|entry| entry.terrain_edit.as_mut()),
+                &edit,
+            ) {
+                (
+                    Some(TerrainEdit::SetManifest {
+                        slot: previous_slot,
+                        after: previous_after,
+                        ..
+                    }),
+                    TerrainEdit::SetManifest { slot, after, .. },
+                ) if previous_slot == slot => {
+                    *previous_after = after.clone();
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !merged {
+            self.undo.push(HistoryEntry {
+                document: self.document.clone(),
+                terrain_edit: Some(edit),
+            });
+            if self.undo.len() > MAX_UNDO_DEPTH {
+                self.undo.remove(0);
+            }
         }
         self.redo.clear();
-        self.coalesce = None;
+        self.coalesce = coalesce.map(str::to_owned);
         self.revision += 1;
         Ok(())
     }
@@ -506,6 +550,79 @@ impl EditorScene {
     pub fn terrain_for_object(&self, id: &str) -> Option<&EditorTerrain> {
         let path = self.object(id)?.terrain.as_ref()?.terrain.as_str();
         self.terrains.by_path(path)
+    }
+
+    pub fn set_terrain_manifest_by_path(
+        &mut self,
+        path: &str,
+        after: TerrainDesc,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
+        let terrain = self
+            .terrains
+            .by_path(path)
+            .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
+        let before = terrain.terrain().desc().clone();
+        if before == after {
+            return Ok(());
+        }
+        self.apply_terrain_edit_with_coalesce(
+            TerrainEdit::SetManifest {
+                slot: terrain.slot(),
+                before,
+                after,
+            },
+            coalesce,
+        )
+    }
+
+    pub fn add_terrain_layer_by_path(
+        &mut self,
+        path: &str,
+        layer: TerrainLayer,
+    ) -> Result<(), String> {
+        let terrain = self
+            .terrains
+            .by_path(path)
+            .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
+        let slot = terrain.slot();
+        let before = terrain.terrain().desc().clone();
+        if before.layers.len() >= engine_terrain::MAX_TERRAIN_LAYERS {
+            return Err(format!(
+                "terrain already has {} layers",
+                engine_terrain::MAX_TERRAIN_LAYERS
+            ));
+        }
+        let mut after = before.clone();
+        after.layers.push(layer);
+        self.apply_terrain_edit(TerrainEdit::SetManifest {
+            slot,
+            before,
+            after,
+        })
+    }
+
+    pub fn remove_terrain_layer_by_path(&mut self, path: &str, layer_id: u8) -> Result<(), String> {
+        let terrain = self
+            .terrains
+            .by_path(path)
+            .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
+        let before = terrain.terrain().desc().clone();
+        if before.layers.len() == 1 {
+            return Err("a terrain must keep at least one layer".to_owned());
+        }
+        let slot = terrain.slot();
+        let chunks = terrain
+            .terrain()
+            .chunks()
+            .map(|(_, chunk)| chunk.clone())
+            .collect();
+        self.apply_terrain_edit(TerrainEdit::RemoveLayer {
+            slot,
+            before,
+            chunks,
+            layer_id,
+        })
     }
 
     pub fn add_terrain_chunk(&mut self, id: &str, coord: ChunkCoord) -> Result<(), String> {
@@ -2059,13 +2176,21 @@ impl EditorScene {
     }
 
     /// Переносит путь документа, если переименован его файл или папка с ним.
-    pub fn follow_rename(&mut self, remap: &crate::asset_refs::PathRemap) {
+    pub fn follow_rename(
+        &mut self,
+        remap: &crate::asset_refs::PathRemap,
+        update_references: bool,
+    ) -> Result<(), String> {
+        if update_references {
+            self.terrains.remap_paths(remap)?;
+        }
         if let Some(path) = self.path.as_ref()
             && let Some(moved) = remap.map_asset_path(path.as_str())
             && let Ok(moved) = VirtualPath::parse(&moved)
         {
             self.path = Some(moved);
         }
+        Ok(())
     }
 
     /// Переводит ссылки документа на переименованный ресурс отдельным шагом undo.
@@ -2296,6 +2421,9 @@ fn register_object_assets(
     document: &mut SceneDocument,
     object: &SceneObject,
 ) -> Result<(), String> {
+    if let Some(terrain) = &object.terrain {
+        ensure_asset(document, &terrain.terrain);
+    }
     if let Some(mesh) = &object.mesh_renderer {
         ensure_asset(document, &mesh.model);
         for path in mesh.materials.iter().flatten() {
@@ -4155,6 +4283,81 @@ mod tests {
         assert!(!scene.can_redo());
         assert!(!scene.undo());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn terrain_manifest_edits_coalesce_and_layer_removal_undoes_with_chunk_weights() {
+        use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
+
+        let mut desc = TerrainDesc::new(vec![
+            TerrainLayer::new(0, "Grass", "grass.png"),
+            TerrainLayer::new(1, "Rock", "rock.png"),
+        ]);
+        desc.chunks.push(ChunkCoord::new(0, 0));
+        let initial = Terrain::new(desc.clone()).unwrap();
+        let initial_chunk = initial.chunk(ChunkCoord::new(0, 0)).unwrap().clone();
+        let mut scene = scene();
+        scene
+            .terrains_mut()
+            .add_loaded("terrain.rveterrain".to_owned(), initial.clone())
+            .unwrap();
+
+        let mut first = desc.clone();
+        first.layers[0].name = "Ground".to_owned();
+        scene
+            .set_terrain_manifest_by_path("terrain.rveterrain", first, Some("terrain/manifest"))
+            .unwrap();
+        let mut latest = desc.clone();
+        latest.layers[0].name = "Ground".to_owned();
+        latest.layers[0].tiling = 2.0;
+        scene
+            .set_terrain_manifest_by_path(
+                "terrain.rveterrain",
+                latest.clone(),
+                Some("terrain/manifest"),
+            )
+            .unwrap();
+        assert!(scene.undo());
+        assert_eq!(
+            scene
+                .terrains()
+                .by_path("terrain.rveterrain")
+                .unwrap()
+                .terrain(),
+            &initial
+        );
+        assert!(scene.redo());
+        assert_eq!(
+            scene
+                .terrains()
+                .by_path("terrain.rveterrain")
+                .unwrap()
+                .terrain()
+                .desc(),
+            &latest
+        );
+
+        scene
+            .remove_terrain_layer_by_path("terrain.rveterrain", 0)
+            .unwrap();
+        let after_remove = scene
+            .terrains()
+            .by_path("terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .clone();
+        assert_eq!(after_remove.desc().layers.len(), 1);
+        assert!(scene.undo());
+        let restored = scene
+            .terrains()
+            .by_path("terrain.rveterrain")
+            .unwrap()
+            .terrain();
+        assert_eq!(restored.desc(), &latest);
+        assert_eq!(
+            restored.chunk(ChunkCoord::new(0, 0)).unwrap(),
+            &initial_chunk
+        );
     }
 
     #[test]

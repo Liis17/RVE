@@ -498,9 +498,10 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 20] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 21] {
     [
         (ComponentKind::Transform, "transform"),
+        (ComponentKind::Terrain, "terrain"),
         (ComponentKind::Camera, "camera"),
         (ComponentKind::MeshRenderer, "mesh_renderer"),
         (ComponentKind::LodGroup, "lod_group"),
@@ -526,6 +527,7 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 20] {
 pub(super) fn component_value(component: Component) -> Result<Value, String> {
     match component {
         Component::Transform(value) => serde_json::to_value(value),
+        Component::Terrain(value) => serde_json::to_value(value),
         Component::Camera(value) => serde_json::to_value(value),
         Component::MeshRenderer(value) => serde_json::to_value(value),
         Component::LodGroup(value) => serde_json::to_value(value),
@@ -978,7 +980,7 @@ mod tests {
 
         let described = call("describe_components", &json!({}), &mut state, permissions).unwrap();
         let described_components = described["components"].as_array().unwrap();
-        assert_eq!(described_components.len(), 20);
+        assert_eq!(described_components.len(), 21);
         for kind in ["acoustic_shape", "acoustic_probes"] {
             assert!(
                 described_components

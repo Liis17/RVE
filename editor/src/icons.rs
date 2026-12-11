@@ -118,7 +118,7 @@ pub fn component_icon(kind: ComponentKind) -> Option<&'static str> {
         ComponentKind::NetworkIdentity => Some("network-identity"),
         ComponentKind::NetworkTransform => Some("network-transform"),
         ComponentKind::UiCanvas => Some("ui-canvas"),
-        ComponentKind::LodGroup | ComponentKind::Environment => None,
+        ComponentKind::Terrain | ComponentKind::LodGroup | ComponentKind::Environment => None,
     }
 }
 
