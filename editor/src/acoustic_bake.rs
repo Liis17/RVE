@@ -537,6 +537,7 @@ mod tests {
             std::fs::write(root.join("Engine/phonon.dll"), b"fixture").unwrap();
             let mut project = OpenProject::open(&root).unwrap();
             project.settings.audio.steam_audio_windows = Some("Engine/phonon.dll".to_owned());
+            project.settings.audio.steam_audio_macos = Some("Engine/phonon.dll".to_owned());
 
             let mut state = EditorState::new(None);
             state.project = Some(project);
