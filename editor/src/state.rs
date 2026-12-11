@@ -57,6 +57,8 @@ pub enum Action {
     SaveAs,
     BakeAcoustics,
     CancelAcousticBake,
+    /// Acoustic material was saved and may invalidate a scene bake.
+    AcousticMaterialSaved(String),
     /// Сохранить в явно заданный путь без системного диалога.
     SaveAsAt(String),
     Exit,

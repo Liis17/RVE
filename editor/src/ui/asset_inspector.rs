@@ -307,7 +307,10 @@ fn show_settings(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
                     && let Ok(source) = acoustic_material_source(draft)
                 {
                     match project.save_acoustic_material(&virtual_path, &source) {
-                        Ok(()) => *saved = draft.clone(),
+                        Ok(()) => {
+                            *saved = draft.clone();
+                            state.action(Action::AcousticMaterialSaved(path.to_owned()));
+                        }
                         Err(error) => state.log.error(error),
                     }
                 }

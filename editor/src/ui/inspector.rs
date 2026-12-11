@@ -2413,6 +2413,7 @@ fn show_acoustic_shape(
     let field = OverrideField::AcousticShape;
     let mut shape = original.clone();
     let mut material_changed = false;
+    let mut selection_changed = false;
     let mut response = None;
     let action = component_header(
         ui,
@@ -2429,6 +2430,7 @@ fn show_acoustic_shape(
                 .num_columns(2)
                 .show(ui, |ui| {
                     ui.label("Shape");
+                    let original_shape = shape.shape;
                     let selected = acoustic_shape_kind_label(shape.shape);
                     let kind_response = egui::ComboBox::from_id_salt(("acoustic_shape_kind", id))
                         .selected_text(selected)
@@ -2446,6 +2448,7 @@ fn show_acoustic_shape(
                             );
                         })
                         .response;
+                    selection_changed |= shape.shape != original_shape;
                     merge_response(&mut response, kind_response);
                     ui.end_row();
 
@@ -2564,6 +2567,7 @@ fn show_acoustic_shape(
                         shape.role = None;
                     } else {
                         ui.label("Role");
+                        let original_role = shape.role;
                         let selected = match shape.role {
                             None | Some(AcousticShapeRole::Detail) => "Detail",
                             Some(AcousticShapeRole::Proxy) => "Proxy",
@@ -2584,6 +2588,7 @@ fn show_acoustic_shape(
                                     );
                                 })
                                 .response;
+                        selection_changed |= shape.role != original_role;
                         merge_response(&mut response, role_response);
                         ui.end_row();
                     }
@@ -2595,7 +2600,7 @@ fn show_acoustic_shape(
         },
     );
 
-    if material_changed {
+    if material_changed || selection_changed {
         state.edit_scene(|scene| scene.set_component(id, Component::AcousticShape(shape)));
     } else if let Some(response) = response {
         commit(state, id, "acoustic_shape", &response, |object| {

@@ -553,7 +553,7 @@ impl EditorApp {
     }
 
     pub(crate) fn mcp_start_acoustic_bake(&mut self) -> Result<(), String> {
-        if self.state.is_playing() {
+        if self.state.is_playing() || self.state.pending_play {
             return Err("stop Play before baking acoustic data".to_owned());
         }
         self.acoustic_bake
@@ -575,6 +575,13 @@ impl EditorApp {
     fn schedule_acoustic_bake_after_save(&mut self) {
         let request = crate::acoustic_bake::prepare_request(&self.state);
         self.acoustic_bake.schedule_after_save(request);
+        self.sync_acoustic_bake_state();
+    }
+
+    fn schedule_acoustic_bake_after_material_save(&mut self) {
+        let state = &self.state;
+        self.acoustic_bake
+            .schedule_after_material_save(|| crate::acoustic_bake::prepare_request(state));
         self.sync_acoustic_bake_state();
     }
 
@@ -1751,6 +1758,12 @@ impl EditorApp {
         if self.state.is_playing() {
             return;
         }
+        if self.acoustic_bake.is_running() {
+            self.state
+                .log
+                .error("Cancel the acoustic bake before starting Play");
+            return;
+        }
         let Some(scene) = &self.state.scene else {
             return;
         };
@@ -1771,6 +1784,12 @@ impl EditorApp {
 
     fn start_play_now(&mut self) {
         if self.state.project.is_none() {
+            return;
+        }
+        if self.acoustic_bake.is_running() {
+            self.state
+                .log
+                .error("Cancel the acoustic bake before starting Play");
             return;
         }
         self.write_autosave();
@@ -2133,7 +2152,7 @@ impl EditorApp {
                     }
                 }
                 Action::BakeAcoustics => {
-                    if self.state.is_playing() {
+                    if self.state.is_playing() || self.state.pending_play {
                         self.state
                             .log
                             .error("Stop Play before baking acoustic data");
@@ -2148,6 +2167,11 @@ impl EditorApp {
                 Action::CancelAcousticBake => {
                     self.acoustic_bake.cancel();
                     self.sync_acoustic_bake_state();
+                }
+                Action::AcousticMaterialSaved(path) => {
+                    if crate::acoustic_bake::scene_uses_acoustic_material(&self.state, &path) {
+                        self.schedule_acoustic_bake_after_material_save();
+                    }
                 }
                 Action::Play => self.start_play(),
                 Action::Stop => self.stop_play(),
@@ -3971,6 +3995,56 @@ mod tests {
         assert_eq!(objects, 2);
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn play_does_not_start_while_an_acoustic_bake_is_running() {
+        let root = project_without_bootstrap("play-during-acoustic-bake");
+        let scene_path = VirtualPath::parse("scenes/start.rvescene").unwrap();
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        app.state.scene = Some(
+            EditorScene::parse(
+                scene_path.clone(),
+                "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+                crate::scene_edit::no_prefabs(),
+            )
+            .unwrap(),
+        );
+        app.state
+            .create_object(&crate::scene_edit::NewObject::Empty, None);
+        app.state.play_in_process = false;
+        std::fs::remove_file(root.join("Assets/scenes/start.rvescene")).unwrap();
+        app.acoustic_bake.mark_running_for_test();
+
+        app.start_play_now();
+
+        assert!(!app.state.is_playing());
+        assert!(
+            AutosaveStore::for_project(&root)
+                .read(Some(&scene_path))
+                .copies
+                .is_empty(),
+            "Play must be rejected before writing its autosave"
+        );
+        assert!(app.state.log.entries().any(|entry| {
+            entry.level == LogLevel::Error
+                && entry.message == "Cancel the acoustic bake before starting Play"
+        }));
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mcp_acoustic_bake_is_rejected_while_play_is_pending() {
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.pending_play = true;
+
+        assert_eq!(
+            app.mcp_start_acoustic_bake().unwrap_err(),
+            "stop Play before baking acoustic data"
+        );
+        assert!(!app.acoustic_bake.is_running());
     }
 
     /// Временный проект без сцен; копии в нём пишутся через `AutosaveStore`.

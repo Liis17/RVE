@@ -855,6 +855,101 @@ fn audio_zone_inspector_commits_shape_fields_and_rule_edits() {
 }
 
 #[test]
+fn acoustic_shape_inspector_commits_shape_and_role_combo_selections() {
+    let mut harness = Harness::new();
+    harness
+        .scene_mut()
+        .set_component(
+            "camera",
+            crate::scene_edit::Component::AcousticShape(engine_scene::AcousticShapeComponent {
+                group: "walls".to_owned(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let source = harness.scene().document().to_toml().unwrap();
+    harness.state.scene = Some(
+        EditorScene::parse(
+            VirtualPath::parse("inspector.rvescene").unwrap(),
+            &source,
+            crate::scene_edit::no_prefabs(),
+        )
+        .unwrap(),
+    );
+    harness.scene_mut().select(Some("camera"));
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "Box"));
+    let menu = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&menu, "Sphere"));
+
+    let shape = harness
+        .scene()
+        .object("camera")
+        .unwrap()
+        .acoustic_shape
+        .as_ref()
+        .unwrap();
+    assert_eq!(shape.shape, engine_scene::AcousticShapeKind::Sphere);
+    assert!(harness.scene().is_dirty());
+    assert!(harness.scene().can_undo());
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "Detail"));
+    let menu = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&menu, "Proxy"));
+
+    assert_eq!(
+        harness
+            .scene()
+            .object("camera")
+            .unwrap()
+            .acoustic_shape
+            .as_ref()
+            .unwrap()
+            .role,
+        Some(engine_scene::AcousticShapeRole::Proxy)
+    );
+    assert!(harness.scene().is_dirty());
+    assert!(harness.scene().can_undo());
+    assert!(harness.scene_mut().undo());
+    assert_eq!(
+        harness
+            .scene()
+            .object("camera")
+            .unwrap()
+            .acoustic_shape
+            .as_ref()
+            .unwrap()
+            .role,
+        None
+    );
+    assert_eq!(
+        harness
+            .scene()
+            .object("camera")
+            .unwrap()
+            .acoustic_shape
+            .as_ref()
+            .unwrap()
+            .shape,
+        engine_scene::AcousticShapeKind::Sphere
+    );
+    assert!(harness.scene_mut().undo());
+    assert_eq!(
+        harness
+            .scene()
+            .object("camera")
+            .unwrap()
+            .acoustic_shape
+            .as_ref()
+            .unwrap()
+            .shape,
+        engine_scene::AcousticShapeKind::Box
+    );
+}
+
+#[test]
 fn showing_an_audio_source_places_pitch_and_loop_on_separate_rows() {
     let mut harness = Harness::new();
     let audio = engine_scene::AudioSourceComponent::with_clip(
@@ -3207,6 +3302,42 @@ fn camera_settings_selected_in_project_are_saved_from_the_inspector() {
     let inspector = inspector_frame(&mut harness, Vec::new());
     inspector_click(&mut harness, position_of(&inspector, "Save"));
     assert_eq!(read(), engine_scene::AntiAliasing::Taa);
+}
+
+#[test]
+fn saving_an_acoustic_material_notifies_the_editor_after_write() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("materials/wall.rveacoustic", "preset = \"brick\"\n");
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+    harness.state.inspected_asset = Some("materials/wall.rveacoustic".to_owned());
+
+    inspector_frame(&mut harness, Vec::new());
+    let Some(edit) = harness.state.asset_edit.as_mut() else {
+        panic!("acoustic material edit was not loaded");
+    };
+    let Ok(crate::ui::asset_inspector::AssetData::AcousticMaterial { draft, .. }) = &mut edit.data
+    else {
+        panic!("acoustic material draft was not loaded");
+    };
+    *draft = crate::ui::asset_inspector::AcousticMaterialDraft::Preset(
+        engine_scene::AcousticMaterialPreset::Generic,
+    );
+
+    let frame = inspector_frame(&mut harness, Vec::new());
+    inspector_click(&mut harness, position_of(&frame, "Save"));
+
+    assert!(
+        fixture
+            .0
+            .join("Assets/materials/wall.rveacoustic")
+            .is_file()
+    );
+    assert!(harness.state.actions.iter().any(|action| matches!(
+        action,
+        crate::state::Action::AcousticMaterialSaved(path)
+            if path == "materials/wall.rveacoustic"
+    )));
 }
 
 #[test]

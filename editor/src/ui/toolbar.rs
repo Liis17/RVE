@@ -531,7 +531,7 @@ fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
     ui.add(snap_step(&mut snap.scale_step, "Scale ", ""));
     ui.separator();
     let playing = state.is_playing();
-    let bake_enabled = !playing && state.acoustic_bake_unavailable.is_none();
+    let bake_enabled = !playing && !state.pending_play && state.acoustic_bake_unavailable.is_none();
     let bake_button = ui.add_enabled(bake_enabled, egui::Button::new("Bake acoustics"));
     let bake_clicked = bake_button.clicked();
     if let Some(reason) = &state.acoustic_bake_unavailable {
