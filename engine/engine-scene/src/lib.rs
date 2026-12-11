@@ -1,5 +1,7 @@
 //! Формат сцен `.rvescene`, runtime-граф `World` и математика камеры, трансформаций и света.
 
+pub mod acoustic_asset;
+pub mod acoustics;
 pub mod animation;
 pub mod asset_kind;
 pub mod audio;
@@ -27,6 +29,16 @@ pub mod world;
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub use acoustic_asset::{
+    ACOUSTIC_MATERIAL_EXTENSION, AcousticMaterialAsset, AcousticMaterialError,
+    AcousticMaterialPreset, MAX_ACOUSTIC_MATERIAL_BYTES,
+};
+pub use acoustics::{
+    AcousticGroupMode, AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind,
+    AcousticShapeRole, AudioSpatializer, MAX_ACOUSTIC_PROBE_COUNT, MAX_ACOUSTIC_PROBE_EXTENT,
+    MAX_ACOUSTIC_PROBE_HEIGHT, MAX_ACOUSTIC_PROBE_SPACING, MAX_ACOUSTIC_SHAPE_EXTENT,
+    acoustic_probes_problem, acoustic_shape_problem,
+};
 pub use animation::{
     AnimationMarker, AnimationRequest, AnimatorComponent, BlendTree, BlendTreePoint,
     MAX_BLEND_TREE_POINTS,

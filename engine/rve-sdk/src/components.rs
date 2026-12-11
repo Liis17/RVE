@@ -5,7 +5,7 @@
 //! change, so the world keeps its previous value.
 
 use crate::abi;
-use crate::{AudioError, Context, Object, audio_status};
+use crate::{AcousticGroupMode, AudioError, Context, Object, audio_status};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 
@@ -342,6 +342,32 @@ impl Object {
                 self.handle,
                 abi::RveStr::from_str_ref(name),
                 value,
+            )
+        })
+    }
+
+    /// Sets the mode of acoustic group `name` inside this object's top-level prefab instance.
+    /// The host rejects objects outside a prefab instance. Needs ABI v30.
+    pub fn set_acoustic_group(
+        &self,
+        ctx: &mut Context<'_>,
+        name: &str,
+        mode: AcousticGroupMode,
+    ) -> Result<(), AudioError> {
+        if name.is_empty() {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = ctx
+            .host
+            .object_set_acoustic_group
+            .ok_or(AudioError::Unavailable)?;
+        // SAFETY: name remains valid during this synchronous callback.
+        audio_status(unsafe {
+            callback(
+                ctx.host.call_ctx(),
+                self.handle,
+                abi::RveStr::from_str_ref(name),
+                mode.code(),
             )
         })
     }

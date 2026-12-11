@@ -1,7 +1,10 @@
 use super::ScriptHost;
-use crate::{ScriptEventLevel, ScriptTime};
-use engine_scene::{AudioGroup, AudioRequest, SceneDocument, World};
+use crate::lifecycle::{PrefabCatalog, PrefabKind, PrefabSpec};
+use crate::{ScriptEventLevel, ScriptLoadOptions, ScriptTime};
+use engine_files::VirtualPath;
+use engine_scene::{AudioGroup, AudioRequest, PrefabTemplate, SceneDocument, SpawnOptions, World};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 const PLAYER: &str = r#"
 [[assets]]
@@ -562,4 +565,554 @@ fn invalid_fades_and_group_effects_are_script_errors_and_queue_nothing() {
 #[test]
 fn sdk_and_scene_agree_on_the_fade_cap() {
     assert_eq!(rve_sdk::MAX_AUDIO_FADE, engine_scene::MAX_AUDIO_FADE);
+}
+
+const HALL_PREFAB: &str = r#"
+[[objects]]
+id = "frame"
+[[objects]]
+id = "wall"
+parent = "frame"
+[objects.acoustic_shape]
+half_extents = [1.0, 1.0, 0.1]
+group = "hall"
+"#;
+
+const ACOUSTIC_SCENE: &str = r#"
+[[assets]]
+path = "/prefabs/hall.rveprefab"
+[[assets]]
+path = "/player.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+
+[[objects]]
+id = "lobby_wall"
+[objects.acoustic_shape]
+half_extents = [1.0, 1.0, 0.1]
+group = "lobby"
+
+[[objects]]
+id = "silent"
+[[objects.lite_scripts]]
+path = "/player.lua"
+
+[[instances]]
+id = "hall1"
+prefab = "/prefabs/hall.rveprefab"
+"#;
+
+/// Мир сцены с раскрытым экземпляром `hall1` префаба с акустической группой `hall`.
+fn acoustic_world() -> World {
+    acoustic_world_with("")
+}
+
+/// [`acoustic_world`] with extra scene objects appended to the document.
+pub(super) fn acoustic_world_with(extra: &str) -> World {
+    let text = format!("{ACOUSTIC_SCENE}{extra}");
+    let document = SceneDocument::parse("test.rvescene", &text).unwrap();
+    let expanded = engine_scene::prefab::expand(&document, &mut |path| {
+        assert_eq!(path.as_str(), "prefabs/hall.rveprefab");
+        SceneDocument::parse_prefab("/prefabs/hall.rveprefab", HALL_PREFAB)
+    })
+    .unwrap()
+    .document;
+    World::from_document(&expanded).unwrap()
+}
+
+fn warnings(host: &mut ScriptHost) -> Vec<String> {
+    host.drain_events()
+        .into_iter()
+        .filter(|event| event.level == ScriptEventLevel::Warn)
+        .map(|event| event.message)
+        .collect()
+}
+
+#[test]
+fn lua_spatializer_reads_the_project_value_and_its_own_change() {
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+function Script:on_update()
+  rve.__before = rve.audio.get_spatializer()
+  if rve.__before == "panning" then
+    rve.audio.set_spatializer("hrtf")
+  else
+    rve.audio.set_spatializer("panning")
+  end
+  rve.__after = rve.audio.get_spatializer()
+end
+return Script
+"#,
+    );
+    host.set_audio_spatializer(engine_scene::AudioSpatializer::Panning);
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let rve: mlua::Table = host.lua.globals().get("rve").unwrap();
+    assert_eq!(rve.get::<String>("__before").unwrap(), "panning");
+    assert_eq!(rve.get::<String>("__after").unwrap(), "hrtf");
+    assert_eq!(
+        host.drain_audio_requests(),
+        [AudioRequest::SetSpatializer {
+            spatializer: engine_scene::AudioSpatializer::Hrtf
+        }]
+    );
+
+    // The committed change is what the next frame sees.
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(rve.get::<String>("__before").unwrap(), "hrtf");
+    assert_eq!(rve.get::<String>("__after").unwrap(), "panning");
+}
+
+#[test]
+fn lua_rejected_spatializer_is_a_script_error_and_a_failed_call_keeps_the_old_value() {
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+function Script:on_update()
+  rve.__seen = rve.audio.get_spatializer()
+  rve.audio.set_spatializer("panning")
+  rve.audio.set_spatializer("stereo")
+end
+return Script
+"#,
+    );
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let errors: Vec<_> = host
+        .drain_events()
+        .into_iter()
+        .filter(|event| event.level == ScriptEventLevel::Error)
+        .map(|event| event.message)
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.contains("spatializer must be hrtf or panning")),
+        "{errors:?}"
+    );
+    assert!(host.drain_audio_requests().is_empty());
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let rve: mlua::Table = host.lua.globals().get("rve").unwrap();
+    assert_eq!(rve.get::<String>("__seen").unwrap(), "hrtf");
+}
+
+#[test]
+fn lua_acoustic_groups_target_the_scene_or_the_objects_prefab_instance() {
+    let mut world = acoustic_world();
+    let sources = BTreeMap::from([(
+        "player.lua".to_owned(),
+        r#"
+local Script = {}
+function Script:on_update()
+  rve.audio.set_acoustic_group("lobby", "proxy")
+  rve.__child = rve.find("hall1.wall"):set_acoustic_group("hall", "off")
+  rve.audio.set_acoustic_group("hall", "detail")
+  rve.find("hall1"):set_acoustic_group("missing", "auto")
+end
+return Script
+"#
+        .to_owned(),
+    )]);
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    let hall = world.handle("hall1").unwrap();
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let mode = engine_scene::AcousticGroupMode::parse;
+    assert_eq!(
+        host.drain_audio_requests(),
+        [
+            AudioRequest::SetAcousticGroup {
+                instance: None,
+                name: "lobby".to_owned(),
+                mode: mode("proxy").unwrap(),
+            },
+            AudioRequest::SetAcousticGroup {
+                instance: Some(hall),
+                name: "hall".to_owned(),
+                mode: mode("off").unwrap(),
+            },
+            AudioRequest::SetAcousticGroup {
+                instance: None,
+                name: "hall".to_owned(),
+                mode: mode("detail").unwrap(),
+            },
+            AudioRequest::SetAcousticGroup {
+                instance: Some(hall),
+                name: "missing".to_owned(),
+                mode: mode("auto").unwrap(),
+            },
+        ]
+    );
+    let rve: mlua::Table = host.lua.globals().get("rve").unwrap();
+    assert!(rve.get::<bool>("__child").unwrap());
+    // The scene has no shapes of "hall" (they belong to hall1), and hall1 has no "missing".
+    let first = warnings(&mut host);
+    assert_eq!(first.len(), 2, "{first:?}");
+    assert!(first[0].contains("\"hall\"") && first[0].contains("the scene"));
+    assert!(first[1].contains("\"missing\"") && first[1].contains("prefab instance"));
+
+    // Every later frame repeats the calls without repeating the warnings.
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(host.drain_audio_requests().len(), 4);
+    assert!(warnings(&mut host).is_empty());
+}
+
+#[test]
+fn lua_acoustic_group_rejects_bad_modes_and_objects_outside_prefab_instances() {
+    for (call, expected) in [
+        (
+            r#"rve.audio.set_acoustic_group("lobby", "loud")"#,
+            "acoustic group mode must be auto, detail, proxy or off",
+        ),
+        (
+            r#"rve.find("hall1.wall"):set_acoustic_group("hall", "on")"#,
+            "acoustic group mode must be auto, detail, proxy or off",
+        ),
+        (
+            r#"rve.audio.set_acoustic_group("", "auto")"#,
+            "acoustic group name must not be empty",
+        ),
+        (
+            r#"rve.find("lobby_wall"):set_acoustic_group("lobby", "auto")"#,
+            "not part of a prefab instance",
+        ),
+    ] {
+        let mut world = acoustic_world();
+        let source = format!(
+            "local Script = {{}}\nfunction Script:on_update()\n  {call}\nend\nreturn Script\n"
+        );
+        let sources = BTreeMap::from([("player.lua".to_owned(), source)]);
+        let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+        host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+        let errors: Vec<_> = host
+            .drain_events()
+            .into_iter()
+            .filter(|event| event.level == ScriptEventLevel::Error)
+            .map(|event| event.message)
+            .collect();
+        assert!(
+            errors.iter().any(|message| message.contains(expected)),
+            "{call}: {errors:?}"
+        );
+        assert!(host.drain_audio_requests().is_empty(), "{call}");
+    }
+}
+
+#[test]
+fn lua_rejects_acoustic_group_names_over_256_utf8_bytes() {
+    let name = "x".repeat(257);
+    let source = format!(
+        "local Script = {{}}\nfunction Script:on_update()\n  rve.audio.set_acoustic_group(\"{name}\", \"off\")\nend\nreturn Script\n"
+    );
+    let (mut world, mut host) = load(&source);
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let errors: Vec<_> = host
+        .drain_events()
+        .into_iter()
+        .filter(|event| event.level == ScriptEventLevel::Error)
+        .map(|event| event.message)
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.contains("acoustic group name exceeds 256 UTF-8 bytes")),
+        "{errors:?}"
+    );
+    assert!(host.drain_audio_requests().is_empty());
+}
+
+#[test]
+fn lua_acoustic_group_reuses_validation_for_known_groups() {
+    let world = acoustic_world();
+    let sources = BTreeMap::from([(
+        "player.lua".to_owned(),
+        r#"
+local Script = {}
+function Script:on_update()
+  rve.audio.set_acoustic_group("lobby", "off")
+  rve.audio.set_acoustic_group("lobby", "proxy")
+end
+return Script
+"#
+        .to_owned(),
+    )]);
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    let mut world = world;
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(host.transaction.acoustic_group_world_scans(), 1);
+}
+
+#[test]
+fn spawning_acoustic_shapes_invalidates_cached_group_presence() {
+    let world = acoustic_world();
+    let sources = BTreeMap::from([(
+        "player.lua".to_owned(),
+        r#"
+local Script = {}
+function Script:on_update()
+  rve.audio.set_acoustic_group("lobby", "off")
+  rve.audio.set_acoustic_group("lobby", "proxy")
+  local spawned = rve.find("spawned")
+  if spawned then spawned:set_acoustic_group("hall", "off") end
+end
+return Script
+"#
+        .to_owned(),
+    )]);
+    let mut catalog = PrefabCatalog::default();
+    catalog.insert(
+        "prefabs/hall.rveprefab",
+        PrefabSpec {
+            kind: PrefabKind::Fast,
+            max_instances: None,
+        },
+    );
+    let mut host = ScriptHost::load_with_options(
+        &world,
+        "scene",
+        &sources,
+        None,
+        ScriptLoadOptions {
+            prefabs: catalog,
+            ..ScriptLoadOptions::default()
+        },
+    )
+    .unwrap();
+    let path = VirtualPath::parse("prefabs/hall.rveprefab").unwrap();
+    let mut read = |_: &VirtualPath| -> Result<String, String> { Ok(HALL_PREFAB.to_owned()) };
+    let template = Arc::new(PrefabTemplate::load(&path, &mut read).unwrap());
+    host.register_prefab(&world, "prefabs/hall.rveprefab", template, &sources)
+        .unwrap();
+    let mut world = world;
+
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(host.transaction.acoustic_group_world_scans(), 1);
+    assert!(warnings(&mut host).is_empty());
+
+    host.spawn_external(
+        &mut world,
+        "prefabs/hall.rveprefab",
+        SpawnOptions {
+            id: Some("spawned".to_owned()),
+            ..SpawnOptions::default()
+        },
+    )
+    .unwrap();
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+
+    assert_eq!(host.transaction.acoustic_group_world_scans(), 3);
+    assert!(warnings(&mut host).is_empty());
+}
+
+#[test]
+fn lua_acoustic_group_warning_cache_evicts_oldest_keys() {
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+local next_group = 1
+function Script:on_update()
+  if rve.__repeat_group then
+    rve.audio.set_acoustic_group("group-1", "off")
+    return
+  end
+  for i = 1, 256 do
+    rve.audio.set_acoustic_group("group-" .. next_group, "off")
+    next_group = next_group + 1
+  end
+end
+return Script
+"#,
+    );
+    for frame in 0..17 {
+        host.update(
+            &mut world,
+            1.0 / 60.0,
+            crate::ScriptTime {
+                frame,
+                ..ScriptTime::default()
+            },
+        );
+        host.drain_audio_requests();
+        warnings(&mut host);
+    }
+
+    let rve: mlua::Table = host.lua.globals().get("rve").unwrap();
+    rve.set("__repeat_group", true).unwrap();
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let repeated = warnings(&mut host);
+    assert_eq!(repeated.len(), 1, "oldest warning key should be evicted");
+}
+
+#[test]
+fn lua_acoustic_group_warning_is_retried_after_a_failed_callback() {
+    let source = r#"
+local Script = {}
+function Script:on_update()
+  rve.audio.set_acoustic_group("failed-group", "off")
+  error("abort callback")
+end
+return Script
+"#;
+    let success = r#"
+local Script = {}
+function Script:on_update()
+  rve.audio.set_acoustic_group("failed-group", "off")
+end
+return Script
+"#;
+    let scene = r#"
+[[assets]]
+path = "/failing.lua"
+[[assets]]
+path = "/success.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "first"
+[[objects.lite_scripts]]
+path = "/failing.lua"
+[[objects]]
+id = "second"
+[[objects.lite_scripts]]
+path = "/success.lua"
+"#;
+    let document = engine_scene::SceneDocument::parse("test.rvescene", scene).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let sources = BTreeMap::from([
+        ("failing.lua".to_owned(), source.to_owned()),
+        ("success.lua".to_owned(), success.to_owned()),
+    ]);
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let failed = host.drain_events();
+    assert!(
+        failed
+            .iter()
+            .any(|event| event.message.contains("abort callback"))
+    );
+    let retried: Vec<_> = failed
+        .into_iter()
+        .filter(|event| event.level == ScriptEventLevel::Warn)
+        .collect();
+    assert_eq!(retried.len(), 1, "the next callback must retry the warning");
+    assert!(retried[0].source.contains("second"), "{retried:?}");
+    assert_eq!(host.transaction.acoustic_group_world_scans(), 1);
+}
+
+#[test]
+fn lua_acoustic_group_warning_is_reissued_after_scene_replacement() {
+    let mut world = acoustic_world();
+    let sources = BTreeMap::from([(
+        "player.lua".to_owned(),
+        r#"
+local Script = {}
+function Script:on_update()
+  rve.audio.set_acoustic_group("missing-after-replacement", "off")
+end
+return Script
+"#
+        .to_owned(),
+    )]);
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(warnings(&mut host).len(), 1);
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert!(warnings(&mut host).is_empty());
+
+    host.replace_scene(
+        &mut world,
+        acoustic_world(),
+        &sources,
+        "next",
+        ScriptTime::default(),
+    )
+    .unwrap();
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(warnings(&mut host).len(), 1);
+}
+
+#[test]
+fn lua_acoustic_group_requests_share_the_per_frame_audio_limit() {
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+function Script:on_update()
+  for i = 1, 300 do
+    rve.audio.set_spatializer("panning")
+  end
+end
+return Script
+"#,
+    );
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let errors: Vec<_> = host
+        .drain_events()
+        .into_iter()
+        .filter(|event| event.level == ScriptEventLevel::Error)
+        .map(|event| event.message)
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.contains("audio requests limit")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn lua_has_component_reports_acoustic_components() {
+    let mut world = acoustic_world();
+    let sources = BTreeMap::from([(
+        "player.lua".to_owned(),
+        r#"
+local Script = {}
+function Script:on_update()
+  rve.__shape = rve.find("lobby_wall"):has_component("acoustic_shape")
+  rve.__probes = rve.find("lobby_wall"):has_component("acoustic_probes")
+end
+return Script
+"#
+        .to_owned(),
+    )]);
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let rve: mlua::Table = host.lua.globals().get("rve").unwrap();
+    assert!(rve.get::<bool>("__shape").unwrap());
+    assert!(!rve.get::<bool>("__probes").unwrap());
+}
+
+#[test]
+fn object_acoustic_group_targets_the_nearest_house_inside_a_street_prefab() {
+    let street = "[[assets]]\npath = \"/prefabs/hall.rveprefab\"\n[[objects]]\nid = \"street\"\n[[instances]]\nid = \"north\"\nparent = \"street\"\nprefab = \"/prefabs/hall.rveprefab\"\n[[instances]]\nid = \"south\"\nparent = \"street\"\nprefab = \"/prefabs/hall.rveprefab\"\n";
+    let text = "[[assets]]\npath = \"/prefabs/street.rveprefab\"\n[[assets]]\npath = \"/player.lua\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"silent\"\n[[objects.lite_scripts]]\npath = \"/player.lua\"\n[[instances]]\nid = \"main\"\nprefab = \"/prefabs/street.rveprefab\"\n";
+    let document = SceneDocument::parse("test.rvescene", text).unwrap();
+    let expanded = engine_scene::prefab::expand(&document, &mut |path| {
+        let (label, text) = match path.as_str() {
+            "prefabs/hall.rveprefab" => ("/prefabs/hall.rveprefab", HALL_PREFAB),
+            _ => ("/prefabs/street.rveprefab", street),
+        };
+        SceneDocument::parse_prefab(label, text)
+    })
+    .unwrap()
+    .document;
+    let mut world = World::from_document(&expanded).unwrap();
+    let sources = BTreeMap::from([(
+        "player.lua".to_owned(),
+        "local Script = {}\nfunction Script:on_update()\n  rve.find(\"main.north.wall\"):set_acoustic_group(\"hall\", \"off\")\nend\nreturn Script\n"
+            .to_owned(),
+    )]);
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(
+        host.drain_audio_requests(),
+        [AudioRequest::SetAcousticGroup {
+            instance: world.handle("main.north"),
+            name: "hall".to_owned(),
+            mode: engine_scene::AcousticGroupMode::Off,
+        }]
+    );
+    assert!(
+        warnings(&mut host).is_empty(),
+        "the north house has the group"
+    );
 }

@@ -1360,6 +1360,7 @@ impl ScriptHost {
                 .extend(replacement.removed.iter().copied());
             lifecycle.changes.scene_replaced = Some(replacement.clone());
         }
+        self.transaction.reset_acoustic_warnings();
         self.scene_state.borrow_mut().current = scene_name.to_owned();
         Ok(replacement)
     }
@@ -1417,6 +1418,12 @@ impl ScriptHost {
                 instance.source = format!("{next}/{rest}");
             }
         }
+    }
+
+    /// Начальный режим пространственного звука (`[audio] spatializer` проекта), который видит
+    /// `rve.audio.get_spatializer()` до первого `set_spatializer`.
+    pub fn set_audio_spatializer(&mut self, spatializer: engine_scene::AudioSpatializer) {
+        self.transaction.set_committed_spatializer(spatializer);
     }
 
     /// Изменения мира с прошлого вызова: созданные и удалённые объекты, запросы загрузки.
@@ -3745,8 +3752,9 @@ impl ScriptHost {
         };
         match (status, template) {
             (PrefabStatus::Resident | PrefabStatus::Loaded, Some(template)) => {
-                if let Err(message) = self.materialize(world, request, &template, template_index) {
-                    self.cancel_spawn(world, request, message);
+                match self.materialize(world, request, &template, template_index) {
+                    Ok(()) => self.transaction.clear_acoustic_group_checks(),
+                    Err(message) => self.cancel_spawn(world, request, message),
                 }
             }
             (PrefabStatus::Failed, _) => self.cancel_spawn(
@@ -4116,6 +4124,7 @@ impl ScriptHost {
             }
         };
         self.forget_despawned(&removed);
+        self.transaction.clear_acoustic_group_checks();
         Some(removed)
     }
 
@@ -4610,6 +4619,8 @@ fn has_component(object: &engine_scene::WorldObject, component: &ComponentKind) 
         ComponentKind::CharacterController => object.character_controller.is_some(),
         ComponentKind::AudioSource => object.audio_source.is_some(),
         ComponentKind::AudioZone => object.audio_zone.is_some(),
+        ComponentKind::AcousticShape => object.acoustic_shape.is_some(),
+        ComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ComponentKind::NetworkIdentity => object.network_identity.is_some(),

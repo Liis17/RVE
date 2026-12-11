@@ -81,7 +81,16 @@ max_substeps = 8
 
 ### Звук `[audio]`
 
-Секция `[audio]` необязательна. `mono_output = true` сводит весь звуковой вывод к моно в runtime и Play; значение по умолчанию (`false`) не сериализуется. Тип `AudioSettings` (`engine-project`) передаётся в `AudioConfig.mono_output` при запуске движка.
+Секция `[audio]` необязательна. `mono_output = true` сводит весь звуковой вывод к моно в runtime и Play; значение по умолчанию (`false`) не сериализуется. `spatializer` выбирает режим вывода пространственных голосов: `hrtf` (по умолчанию) или `panning`. В dev runtime и Play редактора `steam_audio_windows` и `steam_audio_macos` — необязательные относительные пути к библиотеке Steam Audio внутри каталога проекта; абсолютные пути, `..` и пути, разрешающиеся через symlink наружу, отклоняются. `engine-project::release_layout` задаёт общие имена библиотек для release: `phonon.dll` и `libphonon.dylib`; полный layout описан в [[Engine/EngineRuntime]]. Для сборки сцены с `acoustic_probes` `rve-build` требует соответствующую библиотеку Steam Audio 4.8.1 и проверяет её тем же загрузчиком, что и `engine-audio` ([[Engine/RveBuild]]). `acoustic_group_margin` — необязательный отступ границ акустической группы в метрах (0..=1000, по умолчанию 2), см. [[Engine/EngineAudio]]. Пример:
+
+```toml
+[audio]
+steam_audio_windows = "vendor/phonon.dll"
+steam_audio_macos = "vendor/libphonon.dylib"
+spatializer = "hrtf"
+```
+
+`AudioSettings` (`engine-project`) передаётся runtime и Play редактора в `AudioConfig`. Библиотека проверяется и загружается только при включённом выводе устройства; при ошибке используется встроенная панорама с одним предупреждением. Успешный backend обрабатывает до 32 самых слышимых пространственных голосов блоками по 256 кадров. `mono_output`, `hrtf` и отсутствующие пути не записываются как значения по умолчанию.
 
 ### Локализация
 

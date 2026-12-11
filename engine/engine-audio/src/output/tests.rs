@@ -1,5 +1,8 @@
 use super::*;
+use crate::acoustic::{ACOUSTIC_BLOCK_FRAMES, AcousticBackend};
+use crate::mixer::Spatial;
 use cpal::{SampleFormat, SupportedBufferSize};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 fn range(
@@ -19,6 +22,129 @@ fn range(
 
 fn config(channels: u16, rate: u32, format: SampleFormat) -> SupportedStreamConfig {
     SupportedStreamConfig::new(channels, rate, SupportedBufferSize::Unknown, format)
+}
+
+struct DropProbeBackend {
+    sample_rate: u32,
+    generation: u64,
+    dropped_on: mpsc::Sender<(u32, u64, std::thread::ThreadId)>,
+}
+
+impl Drop for DropProbeBackend {
+    fn drop(&mut self) {
+        let _ = self.dropped_on.send((
+            self.sample_rate,
+            self.generation,
+            std::thread::current().id(),
+        ));
+    }
+}
+
+impl AcousticBackend for DropProbeBackend {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn device_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn reset_slot(&mut self, _slot: usize) {}
+
+    fn reset_effect(&mut self, _slot: usize, _spatializer: Spatializer) {}
+
+    fn process_voice(
+        &mut self,
+        _slot: usize,
+        _spatializer: Spatializer,
+        _direction: [f32; 3],
+        _direct: &crate::acoustic::DirectParams,
+        _input: &[f32; ACOUSTIC_BLOCK_FRAMES],
+        output: &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    ) {
+        output.fill(0.0);
+    }
+
+    fn process_voice_pair(
+        &mut self,
+        slot: usize,
+        previous: Spatializer,
+        current: Spatializer,
+        direction: [f32; 3],
+        direct: &crate::acoustic::DirectParams,
+        inputs: (&[f32; ACOUSTIC_BLOCK_FRAMES], &[f32; ACOUSTIC_BLOCK_FRAMES]),
+        outputs: (
+            &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+            &mut [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+        ),
+    ) {
+        let (previous_input, current_input) = inputs;
+        let (previous_output, current_output) = outputs;
+        self.process_voice(
+            slot,
+            previous,
+            direction,
+            direct,
+            previous_input,
+            previous_output,
+        );
+        self.process_voice(
+            slot,
+            current,
+            direction,
+            direct,
+            current_input,
+            current_output,
+        );
+    }
+}
+
+#[test]
+fn callback_state_returns_each_reopened_backend_for_core_thread_destruction() {
+    let (dropped_on_tx, dropped_on_rx) = mpsc::channel();
+    let core_id = std::thread::current().id();
+    let mut generation = 0;
+    for sample_rate in [48_000, 44_100] {
+        generation += 1;
+        let (commands, command_rx) = RingBuffer::new(1);
+        let (ended_tx, ended) = RingBuffer::new(1);
+        let (retired_tx, retired) = RingBuffer::new(1);
+        let (backend_tx, mut backend_rx) = RingBuffer::new(1);
+        let mixer = Mixer::with_acoustic_backend(
+            sample_rate,
+            Arc::new(Spatial::new()),
+            Spatializer::Hrtf,
+            Box::new(DropProbeBackend {
+                sample_rate,
+                generation,
+                dropped_on: dropped_on_tx.clone(),
+            }),
+        );
+        let state = CallbackState {
+            mixer,
+            commands: command_rx,
+            ended: ended_tx,
+            retired: retired_tx,
+            backend_return: backend_tx,
+        };
+        drop(commands);
+        drop(ended);
+        drop(retired);
+
+        let worker = std::thread::spawn(move || drop(state));
+        let worker_id = worker.thread().id();
+        worker.join().expect("callback state drop should complete");
+        assert_ne!(core_id, worker_id);
+        assert!(dropped_on_rx.try_recv().is_err());
+
+        drop_returned_backend(&mut backend_rx);
+        assert_eq!(
+            dropped_on_rx.recv().unwrap(),
+            (sample_rate, generation, core_id),
+            "the previous device generation is released on the Core thread"
+        );
+    }
+    assert_eq!(generation, 2, "reopening advances the device generation");
 }
 
 /// Конфигурация по умолчанию, которую микшер не понимает (24-битные сэмплы).

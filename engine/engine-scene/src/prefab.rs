@@ -4,6 +4,10 @@
 //! `[[instances]]` вставляет раскрытое дерево префаба: корень получает id экземпляра,
 //! остальные объекты — `<экземпляр>.<id в префабе>`, у вложенных — `a.b.c`.
 
+use crate::acoustics::{
+    AcousticProbesComponent, AcousticShapeComponent, validate_acoustic_probes,
+    validate_acoustic_shape,
+};
 use crate::animation::{AnimatorComponent, validate_animator_fields};
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
@@ -87,6 +91,10 @@ pub struct PrefabOverride {
     pub audio_source: Option<AudioSourceComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_zone: Option<AudioZoneComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustic_shape: Option<AcousticShapeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustic_probes: Option<AcousticProbesComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
@@ -223,6 +231,7 @@ fn expand_with(
         source_label: document.source_label.clone(),
         kind: document.kind,
         expanded: true,
+        instance_roots: flat.instance_roots,
     };
     expanded.validate()?;
     Ok(Expansion {
@@ -326,6 +335,20 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .as_mut()
             .ok_or("override audio_zone: у объекта нет audio_zone")?;
         *target = zone.clone();
+    }
+    if let Some(shape) = &change.acoustic_shape {
+        let target = object
+            .acoustic_shape
+            .as_mut()
+            .ok_or("override acoustic_shape: у объекта нет acoustic_shape")?;
+        *target = shape.clone();
+    }
+    if let Some(probes) = change.acoustic_probes {
+        let target = object
+            .acoustic_probes
+            .as_mut()
+            .ok_or("override acoustic_probes: у объекта нет acoustic_probes")?;
+        *target = probes;
     }
     if let Some(animator) = &change.animator {
         let target = object
@@ -465,6 +488,9 @@ pub struct PrefabTemplate {
     /// Индексы `objects` в порядке «родитель раньше потомка».
     pub(crate) order: Vec<usize>,
     pub(crate) root: usize,
+    /// Индекс корня ближайшего объемлющего экземпляра префаба для каждого объекта:
+    /// корень вложенного экземпляра или `root`.
+    pub(crate) instance_roots: Vec<usize>,
     /// Причина, по которой префаб нельзя заспавнить; `None`, если ограничений нет.
     spawn_rejection: Option<SceneError>,
 }
@@ -498,6 +524,7 @@ impl PrefabTemplate {
             source_label: format!("/{}", path.as_str()),
             kind: DocumentKind::Prefab,
             expanded: false,
+            instance_roots: Default::default(),
         };
         let mut load = |child: &VirtualPath| -> Result<SceneDocument, SceneError> {
             let label = format!("/{}", child.as_str());
@@ -530,6 +557,16 @@ impl PrefabTemplate {
             .iter()
             .position(Option::is_none)
             .expect("проверенный префаб имеет корень");
+        let instance_roots = expanded
+            .objects
+            .iter()
+            .map(|object| {
+                expanded
+                    .instance_roots
+                    .get(&object.id)
+                    .map_or(root, |instance| index_of[instance.as_str()])
+            })
+            .collect();
         let objects = expanded
             .objects
             .iter()
@@ -566,6 +603,7 @@ impl PrefabTemplate {
             parents,
             order,
             root,
+            instance_roots,
             spawn_rejection,
         })
     }
@@ -787,6 +825,12 @@ pub(crate) fn validate_instances(
             if let Some(zone) = &change.audio_zone {
                 validate_audio_zone(source, id, assets, zone)?;
             }
+            if let Some(shape) = &change.acoustic_shape {
+                validate_acoustic_shape(source, id, assets, shape)?;
+            }
+            if let Some(probes) = &change.acoustic_probes {
+                validate_acoustic_probes(source, id, probes)?;
+            }
             if let Some(animator) = &change.animator {
                 validate_animator_fields(source, id, assets, animator)?;
             }
@@ -809,12 +853,16 @@ struct LocalPrefab {
     objects: Vec<SceneObject>,
     assets: Vec<SceneAsset>,
     root: String,
+    /// Объекты вложенных экземпляров → корень ближайшего из них, в локальных id.
+    instance_roots: BTreeMap<String, String>,
 }
 
 struct Flat {
     objects: Vec<SceneObject>,
     assets: Vec<SceneAsset>,
     origins: BTreeMap<String, ObjectOrigin>,
+    /// Объекты экземпляров → корень ближайшего объемлющего экземпляра.
+    instance_roots: BTreeMap<String, String>,
 }
 
 struct Expander<'a, 'b> {
@@ -835,6 +883,7 @@ impl Expander<'_, '_> {
         let mut objects = document.objects.clone();
         let mut assets = AssetMerge::new(&document.assets);
         let mut origins = BTreeMap::new();
+        let mut instance_roots = BTreeMap::new();
         for instance in &document.instances {
             let prefab = self.prefab(&instance.prefab, source)?;
             assets.merge(&prefab.assets, source)?;
@@ -898,6 +947,11 @@ impl Expander<'_, '_> {
                         ),
                     ));
                 }
+                let nearest = prefab.instance_roots.get(&target).map_or_else(
+                    || instance.id.clone(),
+                    |local| map_id(&instance.id, &prefab.root, local),
+                );
+                instance_roots.insert(object.id.clone(), nearest);
                 origins.insert(
                     object.id.clone(),
                     ObjectOrigin {
@@ -912,6 +966,7 @@ impl Expander<'_, '_> {
             objects,
             assets: assets.finish(),
             origins,
+            instance_roots,
         })
     }
 
@@ -956,6 +1011,7 @@ impl Expander<'_, '_> {
         let flat = self.flatten(&document, None);
         self.stack.pop();
         let flat = flat?;
+        let flat_instance_roots = flat.instance_roots;
         let checked = SceneDocument {
             assets: flat.assets,
             objects: flat.objects,
@@ -963,6 +1019,7 @@ impl Expander<'_, '_> {
             source_label: document.source_label().to_owned(),
             kind: DocumentKind::Prefab,
             expanded: true,
+            instance_roots: Default::default(),
         };
         checked.validate()?;
         let root = checked
@@ -975,6 +1032,7 @@ impl Expander<'_, '_> {
             objects: checked.objects,
             assets: checked.assets,
             root,
+            instance_roots: flat_instance_roots,
         });
         self.cache.insert(path.clone(), Rc::clone(&prefab));
         Ok(prefab)

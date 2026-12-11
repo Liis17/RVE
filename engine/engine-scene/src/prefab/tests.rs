@@ -1390,3 +1390,107 @@ fn always_relevant_survives_prefab_expansion_with_and_without_override() {
         "флаг, заданный в override, сохраняется"
     );
 }
+
+#[test]
+fn acoustic_components_round_trip_through_prefab_overrides() {
+    let prefab = "[[objects]]\nid = \"room\"\n[objects.acoustic_shape]\ngroup = \"room\"\n[objects.acoustic_probes]\nhalf_extents = [2.0, 2.0, 2.0]\nspacing = 1.0\nheight = 1.5\n";
+    let library = Library::new(&[("prefabs/room.rveprefab", prefab)]);
+    let assets = "[[assets]]\npath = \"/prefabs/room.rveprefab\"\n[[assets]]\npath = \"/materials/brick.rveacoustic\"\n";
+    let overridden = format!(
+        "{assets}{CAMERA}[[instances]]\nid = \"building\"\nprefab = \"/prefabs/room.rveprefab\"\n[[instances.overrides]]\ntarget = \"room\"\nacoustic_shape = {{ shape = \"sphere\", radius = 3.0, group = \"building\", role = \"proxy\", material = \"/materials/brick.rveacoustic\" }}\nacoustic_probes = {{ half_extents = [4.0, 3.0, 4.0], spacing = 2.0, height = 1.2 }}\n"
+    );
+    let expanded = library.expand(&scene(&overridden)).unwrap().document;
+    let room = object(&expanded, "building");
+    let shape = room.acoustic_shape.as_ref().unwrap();
+    assert_eq!(shape.shape, crate::AcousticShapeKind::Sphere);
+    assert_eq!(shape.radius, 3.0);
+    assert_eq!(shape.group, "building");
+    assert_eq!(shape.role, Some(crate::AcousticShapeRole::Proxy));
+    assert_eq!(
+        shape.material.as_ref().unwrap().as_str(),
+        "materials/brick.rveacoustic"
+    );
+    assert_eq!(
+        room.acoustic_probes,
+        Some(crate::AcousticProbesComponent {
+            half_extents: [4.0, 3.0, 4.0],
+            spacing: 2.0,
+            height: 1.2,
+        })
+    );
+
+    let missing_asset =
+        overridden.replace("[[assets]]\npath = \"/materials/brick.rveacoustic\"\n", "");
+    let error = SceneDocument::parse("scene.rvescene", &missing_asset).unwrap_err();
+    assert!(error.message.contains("[[assets]]"), "{error}");
+}
+
+#[test]
+fn world_maps_objects_to_their_top_level_prefab_instance_root() {
+    let library = Library::new(&[("prefabs/door.rveprefab", DOOR)]);
+    let text = format!(
+        "{}[[instances]]\nid = \"door2\"\nprefab = \"/prefabs/door.rveprefab\"\n",
+        door_scene("")
+    );
+    let expanded = library.expand(&scene(&text)).unwrap().document;
+    let world = World::from_document(&expanded).unwrap();
+    let handle = |id: &str| world.handle(id).unwrap();
+
+    assert_eq!(world.nearest_prefab_instance(handle("room")), None);
+    assert_eq!(world.nearest_prefab_instance(handle("camera")), None);
+    assert_eq!(
+        world.nearest_prefab_instance(handle("door1")),
+        Some(handle("door1"))
+    );
+    assert_eq!(
+        world.nearest_prefab_instance(handle("door1.handle")),
+        Some(handle("door1"))
+    );
+    assert_eq!(
+        world.nearest_prefab_instance(handle("door2.handle")),
+        Some(handle("door2"))
+    );
+}
+
+const HOUSE: &str = r#"
+[[objects]]
+id = "house"
+[[objects]]
+id = "wall"
+parent = "house"
+"#;
+
+const STREET: &str = r#"
+[[assets]]
+path = "/prefabs/house.rveprefab"
+[[objects]]
+id = "street"
+[[instances]]
+id = "north"
+parent = "street"
+prefab = "/prefabs/house.rveprefab"
+[[instances]]
+id = "south"
+parent = "street"
+prefab = "/prefabs/house.rveprefab"
+"#;
+
+#[test]
+fn world_maps_objects_to_their_nearest_enclosing_prefab_instance_root() {
+    let library = Library::new(&[
+        ("prefabs/house.rveprefab", HOUSE),
+        ("prefabs/street.rveprefab", STREET),
+    ]);
+    let text = format!(
+        "[[assets]]\npath = \"/prefabs/street.rveprefab\"\n{CAMERA}[[instances]]\nid = \"main\"\nprefab = \"/prefabs/street.rveprefab\"\n"
+    );
+    let expanded = library.expand(&scene(&text)).unwrap().document;
+    let world = World::from_document(&expanded).unwrap();
+    let handle = |id: &str| world.handle(id).unwrap();
+    let nearest = |id: &str| world.nearest_prefab_instance(handle(id));
+
+    assert_eq!(nearest("main"), Some(handle("main")));
+    assert_eq!(nearest("main.north"), Some(handle("main.north")));
+    assert_eq!(nearest("main.north.wall"), Some(handle("main.north")));
+    assert_eq!(nearest("main.south.wall"), Some(handle("main.south")));
+}

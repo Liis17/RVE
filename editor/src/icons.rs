@@ -112,6 +112,7 @@ pub fn component_icon(kind: ComponentKind) -> Option<&'static str> {
         ComponentKind::CharacterController => Some("character-controller"),
         ComponentKind::AudioSource => Some("audio-component"),
         ComponentKind::AudioZone => Some("audio-component"),
+        ComponentKind::AcousticShape | ComponentKind::AcousticProbes => Some("audio-component"),
         ComponentKind::Animator => Some("animation-controller"),
         ComponentKind::ParticleEmitter => Some("particle-system"),
         ComponentKind::NetworkIdentity => Some("network-identity"),
@@ -148,6 +149,8 @@ pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
         character_controller,
         audio_source,
         audio_zone,
+        acoustic_shape,
+        acoustic_probes,
         animator,
 
         particle_emitter,
@@ -175,6 +178,8 @@ pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
         && character_controller.is_none()
         && audio_source.is_none()
         && audio_zone.is_none()
+        && acoustic_shape.is_none()
+        && acoustic_probes.is_none()
         && animator.is_none()
         && particle_emitter.is_none()
         && network_identity.is_none()
@@ -353,6 +358,8 @@ mod tests {
             ComponentKind::CharacterController,
             ComponentKind::AudioSource,
             ComponentKind::AudioZone,
+            ComponentKind::AcousticShape,
+            ComponentKind::AcousticProbes,
             ComponentKind::Animator,
             ComponentKind::ParticleEmitter,
             ComponentKind::NetworkIdentity,

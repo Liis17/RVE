@@ -1,9 +1,14 @@
 use super::*;
 use crate::{AudioHandle, Command};
+use engine_files::VirtualPath;
+use engine_pak::{ArchiveWriter, WriterOptions};
+use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
 use engine_scene::{AudioGroup, ClipParams, SceneDocument, VoiceId, World};
 use flume::{Receiver, Sender};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const SCENE: &str = r#"
@@ -60,6 +65,8 @@ fn world(text: &str) -> World {
     let document = SceneDocument::parse("scenes/test.rvescene", text).unwrap();
     World::from_document(&document).unwrap()
 }
+
+static NEXT_BAKE_RESOURCE_ROOT: AtomicU64 = AtomicU64::new(0);
 
 fn voice(id: u64) -> VoiceId {
     VoiceId::from_raw(id).expect("тестовый id ненулевой")
@@ -134,6 +141,7 @@ fn start_preloads_clips_and_plays_on_start_sources() {
             assert_eq!(path, "audio/hum.wav");
             assert_eq!(request.group, AudioGroup::Ambient);
             assert!(request.looping);
+            assert_eq!(request.reverb_send, 1.0);
             assert_eq!(
                 request.spatial,
                 Some(Distances {
@@ -239,7 +247,11 @@ fn one_shot_source_replays_after_its_voice_ends_and_restarts_while_playing() {
     let shot = world.handle("shot").unwrap();
 
     rig.bridge.apply([play_source(shot, voice(1))], &world);
-    assert!(matches!(rig.take().as_slice(), [Command::Play { voice: v, .. }] if *v == voice(1)));
+    let first = rig.take();
+    assert!(
+        matches!(first.as_slice(), [Command::Play { voice: v, request, .. }]
+        if *v == voice(1) && request.spatial.is_none() && request.reverb_send == 0.0)
+    );
 
     // Повторный запуск во время игры перезапускает голос.
     rig.bridge.apply([play_source(shot, voice(2))], &world);
@@ -560,6 +572,7 @@ fn clip_without_position_or_follow_is_two_dimensional() {
         request.spatial, None,
         "без позиции клип не пространственный"
     );
+    assert_eq!(request.reverb_send, 0.0);
 }
 
 #[test]
@@ -587,6 +600,7 @@ fn follow_moves_the_emitter_and_stops_when_the_object_is_deactivated() {
         panic!("ожидался Play: {sent:?}");
     };
     assert_eq!(request.spatial, Some(SCRIPT_DISTANCES));
+    assert_eq!(request.reverb_send, 1.0);
     assert_eq!(rig.handle.spatial().emitter(*lane), Some([3.0, 0.0, 0.0]));
 
     let moved = world(&SCENE.replace("position = [3.0, 0.0, 0.0]", "position = [5.0, 0.0, 0.0]"));
@@ -935,7 +949,7 @@ fn zone_loop_forces_a_catalog_event_to_loop_and_spatialize() {
     catalog
         .parse_and_insert(
             "audio/birds.rvesound",
-            "group = \"effects\"\nlooping = false\nspatial_blend = 0.0\nroot = { clip = { path = \"/audio/wind.wav\" } }",
+            "group = \"effects\"\nlooping = false\nspatial_blend = 0.0\nreverb_send = 0.0\nroot = { clip = { path = \"/audio/wind.wav\" } }",
         )
         .unwrap();
     let mut rig = Rig::new();
@@ -962,10 +976,42 @@ fn zone_loop_forces_a_catalog_event_to_loop_and_spatialize() {
         "zone loop overrides the event's looping flag"
     );
     assert_eq!(event.spatial_blend, 1.0);
+    assert_eq!(event.reverb_send, Some(0.0));
     assert_eq!(
         rig.handle.spatial().emitter(*emitter),
         Some([1.0, 0.0, 0.0])
     );
+}
+
+#[test]
+fn zone_loop_defaults_an_unset_reverb_send_after_forcing_spatial_blend() {
+    let scene = world(&ZONE_SCENE.replace(
+        "loop = \"/audio/wind.wav\"",
+        "loop = \"/audio/birds.rvesound\"",
+    ));
+    let mut catalog = SoundEventCatalog::default();
+    catalog
+        .parse_and_insert(
+            "audio/birds.rvesound",
+            "group = \"effects\"\nlooping = false\nspatial_blend = 0.0\nroot = { clip = { path = \"/audio/wind.wav\" } }",
+        )
+        .unwrap();
+    let mut rig = Rig::new();
+    rig.bridge.start(&scene, &catalog);
+    rig.take();
+    rig.bridge.sync_positions_at(&scene, Duration::ZERO);
+
+    let commands = rig.take();
+    let [
+        Command::PlayEvent {
+            event: Some(event), ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected one spatial zone event");
+    };
+    assert_eq!(event.spatial_blend, 1.0);
+    assert_eq!(event.reverb_send, Some(1.0));
 }
 
 #[test]
@@ -1102,6 +1148,7 @@ fn zone_loop_retries_no_free_voice_after_backoff_and_warns_once() {
                     looping: false,
                     spatial: None,
                     spatial_blend: 0.0,
+                    reverb_send: 0.0,
                     rolloff: Rolloff::Inverse,
                     pitch: 1.0,
                     force_mono: false,
@@ -1333,4 +1380,287 @@ fn seeded_poisson_scatter_is_repeatable_and_has_the_configured_rate() {
             && (-0.5..=1.5).contains(&position[1])
             && (-1.0..=1.0).contains(&position[2])
     }));
+}
+
+const ACOUSTIC_SCENE: &str = r#"
+[[objects]]
+id = "camera"
+[objects.camera]
+
+[[objects]]
+id = "wall"
+[objects.transform]
+position = [0.0, 0.0, -2.0]
+[objects.acoustic_shape]
+half_extents = [2.0, 2.0, 0.1]
+group = "house"
+role = "detail"
+"#;
+
+fn acoustic_snapshots(
+    commands: &Receiver<crate::acoustics::AcousticCommand>,
+) -> Vec<Vec<crate::AcousticShapeInstance>> {
+    commands
+        .try_iter()
+        .filter_map(|command| match command {
+            crate::acoustics::AcousticCommand::Shapes(shapes) => Some(shapes),
+            crate::acoustics::AcousticCommand::Geometry { shapes, .. } => Some(shapes),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn acoustic_shapes_follow_moves_deactivation_and_bridge_drop() {
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    let mut world = world(ACOUSTIC_SCENE);
+    let wall = world.handle("wall").unwrap();
+
+    bridge.sync_positions(&world);
+    let snapshots = acoustic_snapshots(&commands);
+    assert_eq!(snapshots.len(), 1);
+    let shape = &snapshots[0][0];
+    assert_eq!(shape.object, wall);
+    assert_eq!(shape.instance, None);
+    assert_eq!(shape.shape.group, "house");
+    assert_eq!(shape.transform[12..15], [0.0, 0.0, -2.0]);
+
+    // An unchanged world sends nothing; a move sends the new transform.
+    bridge.sync_positions(&world);
+    assert!(acoustic_snapshots(&commands).is_empty());
+    let mut transform = world.object(wall).unwrap().transform;
+    transform.position.x = 1.0;
+    world.set_local_transform(wall, transform).unwrap();
+    world.recalculate_world_matrices();
+    bridge.sync_positions(&world);
+    let snapshots = acoustic_snapshots(&commands);
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0][0].transform[12], 1.0);
+
+    world.set_active(wall, false).unwrap();
+    bridge.sync_positions(&world);
+    assert_eq!(acoustic_snapshots(&commands), [Vec::new()]);
+
+    world.set_active(wall, true).unwrap();
+    bridge.sync_positions(&world);
+    assert_eq!(acoustic_snapshots(&commands).len(), 1);
+    drop(bridge);
+    assert_eq!(acoustic_snapshots(&commands), [Vec::new()]);
+}
+
+#[test]
+fn bridge_sends_probe_volumes_and_clears_previous_baked_data() {
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    let world = world(
+        "[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"probes\"\n[objects.acoustic_probes]\nhalf_extents = [2.0, 1.0, 2.0]\nspacing = 1.0\nheight = 1.5\n",
+    );
+    bridge.start(&world, &SoundEventCatalog::default());
+    bridge.sync_positions(&world);
+
+    let messages = commands.try_iter().collect::<Vec<_>>();
+    assert!(matches!(
+        messages.as_slice(),
+        [
+            crate::acoustics::AcousticCommand::WorldReplaced,
+            crate::acoustics::AcousticCommand::BakedData(None),
+            crate::acoustics::AcousticCommand::Geometry { shapes, probes }
+        ] if shapes.is_empty()
+            && probes.len() == 1
+            && probes[0].component.spacing == 1.0
+    ));
+}
+
+#[test]
+fn play_bridge_reads_sidecars_from_loose_and_packed_project_resources() {
+    const SOURCE: &str = "[[objects]]\nid = \"camera\"\n[objects.camera]\n";
+    let bytes = [9, 8, 7, 6, 5];
+    for packed in [false, true] {
+        let root = std::env::temp_dir().join(format!(
+            "rve-audio-bake-resource-{}-{}",
+            std::process::id(),
+            NEXT_BAKE_RESOURCE_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("scenes")).unwrap();
+        if packed {
+            let mut archive = ArchiveWriter::new(
+                File::create(root.join("assets.rvepak")).unwrap(),
+                WriterOptions::default(),
+            )
+            .unwrap();
+            archive
+                .add_local(
+                    VirtualPath::parse("scenes/test.rveacoustics").unwrap(),
+                    bytes.as_slice(),
+                    None,
+                )
+                .unwrap();
+            archive.finish().unwrap();
+        } else {
+            fs::write(root.join("scenes/test.rveacoustics"), bytes).unwrap();
+        }
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: root.clone(),
+            source_mode: if packed {
+                SourceMode::Auto
+            } else {
+                SourceMode::Loose
+            },
+            worker_count: 1,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let (handle, commands) = AudioHandle::detached_acoustics();
+        let mut bridge = AudioBridge::new_with_seed(handle, 1).with_resources(resources.handle());
+        let world = world(SOURCE);
+        bridge.start(&world, &SoundEventCatalog::default());
+        let loaded = commands.try_iter().find_map(|command| match command {
+            crate::acoustics::AcousticCommand::BakedData(Some(bytes)) => Some(bytes),
+            _ => None,
+        });
+        assert_eq!(loaded.as_deref(), Some(bytes.as_slice()));
+        drop(bridge);
+        resources.shutdown().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn bounded_baked_resource_read_requests_at_most_max_plus_one_bytes() {
+    let mut requested = None;
+    let result = read_bounded_resource(100, 4, |range| {
+        requested = Some(range.clone());
+        Ok(vec![0; range.end as usize])
+    });
+    assert!(result.is_err());
+    assert_eq!(requested, Some(0..5));
+}
+
+#[test]
+fn script_spatializer_and_acoustic_group_requests_reach_the_audio_handle() {
+    let mut rig = Rig::new();
+    let scene = world(SCENE);
+    rig.bridge.apply(
+        [AudioRequest::SetSpatializer {
+            spatializer: engine_scene::AudioSpatializer::Panning,
+        }],
+        &scene,
+    );
+    let sent = rig.take();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Command::SetSpatializer(crate::Spatializer::Panning)]
+        ),
+        "{sent:?}"
+    );
+
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    let world = world(ACOUSTIC_SCENE);
+    let wall = world.handle("wall").unwrap();
+    bridge.apply(
+        [
+            AudioRequest::SetAcousticGroup {
+                instance: None,
+                name: "house".to_owned(),
+                mode: engine_scene::AcousticGroupMode::Proxy,
+            },
+            AudioRequest::SetAcousticGroup {
+                instance: Some(wall),
+                name: "house".to_owned(),
+                mode: engine_scene::AcousticGroupMode::Off,
+            },
+        ],
+        &world,
+    );
+    let modes: Vec<_> = commands
+        .try_iter()
+        .filter_map(|command| match command {
+            crate::acoustics::AcousticCommand::GroupMode(key, mode) => Some((key, mode)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            (
+                crate::acoustic_scene::AcousticGroupKey {
+                    instance: None,
+                    name: "house".to_owned()
+                },
+                crate::AcousticGroupMode::Proxy
+            ),
+            (
+                crate::acoustic_scene::AcousticGroupKey {
+                    instance: Some("wall".to_owned()),
+                    name: "house".to_owned()
+                },
+                crate::AcousticGroupMode::Off
+            ),
+        ]
+    );
+}
+
+#[test]
+fn nested_house_prefabs_in_a_street_form_independent_acoustic_groups() {
+    let house = "[[objects]]\nid = \"house\"\n[[objects]]\nid = \"wall\"\nparent = \"house\"\n[objects.acoustic_shape]\nhalf_extents = [2.0, 2.0, 0.1]\ngroup = \"house\"\nrole = \"detail\"\n";
+    let street = "[[assets]]\npath = \"/prefabs/house.rveprefab\"\n[[objects]]\nid = \"street\"\n[[instances]]\nid = \"north\"\nparent = \"street\"\nprefab = \"/prefabs/house.rveprefab\"\n[[instances]]\nid = \"south\"\nparent = \"street\"\nprefab = \"/prefabs/house.rveprefab\"\n";
+    let scene = "[[assets]]\npath = \"/prefabs/street.rveprefab\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[instances]]\nid = \"main\"\nprefab = \"/prefabs/street.rveprefab\"\n";
+    let document = SceneDocument::parse("scenes/test.rvescene", scene).unwrap();
+    let expanded = engine_scene::prefab::expand(&document, &mut |path| {
+        let text = match path.as_str() {
+            "prefabs/house.rveprefab" => house,
+            _ => street,
+        };
+        SceneDocument::parse_prefab(format!("/{}", path.as_str()), text)
+    })
+    .unwrap()
+    .document;
+    let world = World::from_document(&expanded).unwrap();
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    bridge.sync_positions(&world);
+    let snapshots = acoustic_snapshots(&commands);
+    let groups: Vec<_> = snapshots[0]
+        .iter()
+        .map(|shape| crate::acoustics::group_key(shape.instance.clone(), &shape.shape.group))
+        .collect();
+    let house_of = |id: &str| Some(id.to_owned());
+    assert_eq!(
+        snapshots[0]
+            .iter()
+            .map(|shape| shape.instance.clone())
+            .collect::<Vec<_>>(),
+        [house_of("main.north"), house_of("main.south")]
+    );
+    assert_eq!(groups.len(), 2);
+    assert_ne!(groups[0], groups[1], "each house is its own group");
+}
+
+#[test]
+fn starting_or_replacing_a_world_clears_acoustic_group_modes() {
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    let world = world(ACOUSTIC_SCENE);
+    let catalog = SoundEventCatalog::default();
+    let clears = |commands: &Receiver<crate::acoustics::AcousticCommand>| {
+        commands
+            .try_iter()
+            .filter(|command| matches!(command, crate::acoustics::AcousticCommand::WorldReplaced))
+            .count()
+    };
+    bridge.start(&world, &catalog);
+    assert_eq!(clears(&commands), 1);
+    bridge.scene_replaced(&world, &catalog);
+    assert_eq!(clears(&commands), 1);
+}
+
+#[test]
+fn acoustic_shapes_are_not_collected_without_an_acoustics_thread() {
+    let (handle, _commands, _events) = AudioHandle::detached();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    bridge.sync_positions(&world(ACOUSTIC_SCENE));
+    assert!(bridge.acoustic_shapes.is_empty());
 }

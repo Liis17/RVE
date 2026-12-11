@@ -5,15 +5,19 @@
 
 use crate::zones::{ZoneRng, closest_point_world as zone_closest_point_world, sample_point};
 use crate::{
-    AudioError, AudioEvent, AudioHandle, Distances, MixId as AudioMixId, PlayRequest, Rolloff,
+    AcousticBakeProbeVolume, AcousticShapeInstance, AudioError, AudioEvent, AudioHandle, Distances,
+    MixId as AudioMixId, PlayRequest, Rolloff,
 };
+use engine_resources::{ResourceErrorKind, ResourceHandle};
 use engine_scene::world::ObjectHandle;
 use engine_scene::{
     AudioGroup, AudioRequest, AudioRolloff, AudioSourceComponent, AudioZoneComponent, ClipParams,
     MixSnapshot, PrefabTemplate, SOUND_EVENT_EXTENSION, SoundEvent, SoundEventCatalog, VoiceId,
-    World,
+    World, acoustic_probes_problem, acoustic_shape_problem,
 };
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -82,10 +86,48 @@ pub struct AudioBridge {
     /// Предупреждения для владельца моста (редактор показывает их в журнале). Копятся до
     /// `WARNING_LIMIT`, сверх лимита отбрасываются.
     warnings: Vec<String>,
+    /// Acoustic shapes last sent to the audio thread; a new snapshot is sent only on change.
+    acoustic_shapes: Vec<AcousticShapeInstance>,
+    acoustic_probes: Vec<AcousticBakeProbeVolume>,
+    acoustic_geometry_sent: bool,
+    resources: Option<ResourceHandle>,
 }
 
 /// Сколько предупреждений моста хранится до того, как их заберёт владелец.
 const WARNING_LIMIT: usize = 32;
+
+fn read_baked_resource(resources: &ResourceHandle, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let stat = match resources
+        .stat(path)
+        .map_err(|error| error.to_string())?
+        .wait()
+    {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == ResourceErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let bytes = read_bounded_resource(stat.size, crate::acoustic_bake::MAX_FILE_BYTES, |range| {
+        resources
+            .read_range(path, range)
+            .map_err(|error| error.to_string())?
+            .wait()
+            .map_err(|error| error.to_string())
+    })?;
+    Ok(Some(bytes))
+}
+
+fn read_bounded_resource(
+    size: u64,
+    max_bytes: usize,
+    read_range: impl FnOnce(Range<u64>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let max_bytes = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let bytes = read_range(0..size.min(max_bytes.saturating_add(1)))?;
+    if size > max_bytes || bytes.len() as u64 > max_bytes {
+        return Err(".rveacoustics exceeds the supported file size".to_owned());
+    }
+    Ok(bytes)
+}
 
 impl AudioBridge {
     pub fn new(handle: AudioHandle) -> Self {
@@ -114,12 +156,24 @@ impl AudioBridge {
             zone_time: Duration::ZERO,
             mixes: HashMap::new(),
             warnings: Vec::new(),
+            acoustic_shapes: Vec::new(),
+            acoustic_probes: Vec::new(),
+            acoustic_geometry_sent: false,
+            resources: None,
         }
+    }
+
+    /// Reads scene sidecars through the project's resource source, including RVEPAK releases.
+    pub fn with_resources(mut self, resources: ResourceHandle) -> Self {
+        self.resources = Some(resources);
+        self
     }
 
     /// Запоминает `[[assets]]`, предзагружает клипы источников и запускает `play_on_start`.
     /// Позиции берутся из мировых матриц: вызывающий пересчитывает их до `start`.
     pub fn start(&mut self, world: &World, sound_events: &SoundEventCatalog) {
+        self.handle.acoustic_world_replaced();
+        self.reset_acoustic_world(world);
         self.sound_events = sound_events.clone();
         self.declared = world
             .asset_paths()
@@ -149,6 +203,9 @@ impl AudioBridge {
     /// сохраняемых объектов продолжают играть; запуск `play_on_start` добавленных объектов
     /// делает вызывающий код через [`Self::apply`].
     pub fn scene_replaced(&mut self, world: &World, sound_events: &SoundEventCatalog) {
+        // Handles of the new world may repeat handles of the old one with other objects.
+        self.handle.acoustic_world_replaced();
+        self.reset_acoustic_world(world);
         self.sound_events.extend(sound_events);
         self.declared.extend(
             world
@@ -301,6 +358,30 @@ impl AudioBridge {
                     let result = self.handle.set_group_effects(group, effects);
                     self.note(result, "эффекты группы");
                 }
+                AudioRequest::SetSpatializer { spatializer } => {
+                    let spatializer = match spatializer {
+                        engine_scene::AudioSpatializer::Hrtf => crate::Spatializer::Hrtf,
+                        engine_scene::AudioSpatializer::Panning => crate::Spatializer::Panning,
+                    };
+                    let result = self.handle.set_spatializer(spatializer);
+                    self.note(result, "режим пространственного звука");
+                }
+                AudioRequest::SetAcousticGroup {
+                    instance,
+                    name,
+                    mode,
+                } => {
+                    let mode = match mode {
+                        engine_scene::AcousticGroupMode::Auto => crate::AcousticGroupMode::Auto,
+                        engine_scene::AcousticGroupMode::Detail => crate::AcousticGroupMode::Detail,
+                        engine_scene::AcousticGroupMode::Proxy => crate::AcousticGroupMode::Proxy,
+                        engine_scene::AcousticGroupMode::Off => crate::AcousticGroupMode::Off,
+                    };
+                    let instance = instance
+                        .and_then(|handle| world.object(handle))
+                        .map(|object| object.id.clone());
+                    self.handle.set_acoustic_group(instance, &name, mode);
+                }
             }
         }
         self.flush_rejected();
@@ -362,6 +443,7 @@ impl AudioBridge {
             looping: params.looping,
             spatial,
             spatial_blend: params.spatial_blend,
+            reverb_send: if spatial.is_some() { 1.0 } else { 0.0 },
             rolloff: Rolloff::Inverse,
             pitch: 1.0,
             force_mono: params.force_mono,
@@ -571,7 +653,97 @@ impl AudioBridge {
             }
         }
         self.sync_zones(world, listener, elapsed);
+        self.sync_acoustic_shapes(world);
         self.flush_rejected();
+    }
+
+    /// Sends the active objects' acoustic shapes with world transforms when anything changed:
+    /// spawned, removed, (de)activated, moved or edited shapes.
+    /// Without a running `rve-acoustics` thread nothing is built. An unchanged world is
+    /// compared in place, without cloning shapes.
+    fn sync_acoustic_shapes(&mut self, world: &World) {
+        if !self.handle.acoustics_running() {
+            return;
+        }
+        let mut shapes = Vec::new();
+        let mut probes = Vec::new();
+        for object in world.objects() {
+            if world.active_in_hierarchy(object.handle) != Some(true) {
+                continue;
+            }
+            if let Some(shape) = &object.acoustic_shape
+                && acoustic_shape_problem(shape).is_none()
+                && let Some(matrix) = world.world_matrix(object.handle)
+            {
+                let transform = matrix.to_cols_array();
+                if transform.iter().all(|value| value.is_finite()) {
+                    shapes.push(AcousticShapeInstance {
+                        object: object.handle,
+                        instance: world
+                            .nearest_prefab_instance(object.handle)
+                            .and_then(|instance| world.object(instance))
+                            .map(|instance| instance.id.clone()),
+                        shape: shape.clone(),
+                        transform,
+                    });
+                }
+            }
+            if let Some(component) = object.acoustic_probes
+                && acoustic_probes_problem(&component).is_none()
+                && let Some(matrix) = world.world_matrix(object.handle)
+            {
+                let transform = matrix.to_cols_array();
+                if transform.iter().all(|value| value.is_finite()) {
+                    probes.push(AcousticBakeProbeVolume {
+                        object: object.handle,
+                        component,
+                        transform,
+                    });
+                }
+            }
+        }
+        if self.acoustic_geometry_sent
+            && shapes == self.acoustic_shapes
+            && probes == self.acoustic_probes
+        {
+            return;
+        }
+        self.handle
+            .set_acoustic_geometry(shapes.clone(), probes.clone());
+        self.acoustic_shapes = shapes;
+        self.acoustic_probes = probes;
+        self.acoustic_geometry_sent = true;
+    }
+
+    fn reset_acoustic_world(&mut self, world: &World) {
+        self.acoustic_shapes.clear();
+        self.acoustic_probes.clear();
+        self.acoustic_geometry_sent = false;
+        let bytes = match (
+            self.resources.as_ref(),
+            crate::acoustic_bake::acoustic_bake_sidecar_path(Path::new(world.source_label())),
+        ) {
+            (Some(resources), Some(path)) => {
+                let path = format!(
+                    "/{}",
+                    path.to_string_lossy()
+                        .replace('\\', "/")
+                        .trim_start_matches('/')
+                );
+                match read_baked_resource(resources, &path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let message =
+                            format!("failed to read {path}: {error}; using real-time reverb");
+                        log::warn!("запечённая акустика недоступна: {message}");
+                        self.keep_warning(message);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        self.handle.set_acoustic_baked_data(bytes);
     }
 
     fn sync_zones(&mut self, world: &World, listener: Option<[f32; 3]>, elapsed: Duration) {
@@ -784,6 +956,9 @@ impl AudioBridge {
                 let mut event = (*event).clone();
                 event.looping = looping;
                 event.spatial_blend = 1.0;
+                if event.reverb_send.is_none() {
+                    event.reverb_send = Some(1.0);
+                }
                 Arc::new(event)
             });
             let (mix_snapshot, mix_error) = self.resolved_mix(event.as_deref());
@@ -808,6 +983,7 @@ impl AudioBridge {
                     looping,
                     spatial: Some(SCRIPT_DISTANCES),
                     spatial_blend: 1.0,
+                    reverb_send: 1.0,
                     rolloff: Rolloff::Inverse,
                     pitch: 1.0,
                     force_mono: false,
@@ -863,6 +1039,9 @@ impl AudioBridge {
 
 impl Drop for AudioBridge {
     fn drop(&mut self) {
+        if self.acoustic_geometry_sent {
+            self.handle.set_acoustic_geometry(Vec::new(), Vec::new());
+        }
         if let Err(error) = self.handle.clear_bridge_mixes() {
             log::warn!("сброс микс-снапшотов AudioBridge: {error}");
         }
@@ -1022,6 +1201,7 @@ fn source_request(audio: &AudioSourceComponent, volume: f32) -> PlayRequest {
         looping: audio.looping,
         spatial: spatial_distances(audio),
         spatial_blend: audio.spatial_blend,
+        reverb_send: if audio.spatial_blend > 0.0 { 1.0 } else { 0.0 },
         rolloff: match audio.rolloff {
             AudioRolloff::Inverse => Rolloff::Inverse,
             AudioRolloff::Linear => Rolloff::Linear,

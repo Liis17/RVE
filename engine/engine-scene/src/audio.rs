@@ -1,5 +1,6 @@
 //! Звуковые компоненты сцены. Модуль не зависит от аудио-бэкенда: воспроизведение и микширование — в `engine-audio`.
 
+use crate::acoustics::{AcousticGroupMode, AudioSpatializer};
 use crate::document::{SceneError, require_asset_path, virtual_path_serde};
 use crate::world::{ObjectHandle, World};
 use engine_files::VirtualPath;
@@ -119,6 +120,16 @@ pub enum AudioRequest {
     SetGroupEffects {
         group: AudioGroup,
         effects: AudioGroupEffects,
+    },
+    /// `rve.audio.set_spatializer(mode)`: HRTF or speaker panning for spatial voices.
+    SetSpatializer { spatializer: AudioSpatializer },
+    /// `rve.audio.set_acoustic_group(name, mode)` (`instance = None`) or
+    /// `obj:set_acoustic_group(name, mode)` (`instance` is the object's top-level prefab instance
+    /// from [`World::prefab_instance`]).
+    SetAcousticGroup {
+        instance: Option<ObjectHandle>,
+        name: String,
+        mode: AcousticGroupMode,
     },
 }
 

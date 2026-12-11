@@ -973,6 +973,55 @@ impl AudioGroup {
     }
 }
 
+/// Spatial output mode for [`Context::set_spatializer`]. Needs ABI v30.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Spatializer {
+    /// HRTF binaural output, intended for headphones.
+    Hrtf,
+    /// Speaker panning.
+    Panning,
+}
+
+impl Spatializer {
+    fn code(self) -> u32 {
+        match self {
+            Self::Hrtf => abi::RVE_SPATIALIZER_HRTF,
+            Self::Panning => abi::RVE_SPATIALIZER_PANNING,
+        }
+    }
+
+    fn from_code(code: u32) -> Option<Self> {
+        match code {
+            abi::RVE_SPATIALIZER_HRTF => Some(Self::Hrtf),
+            abi::RVE_SPATIALIZER_PANNING => Some(Self::Panning),
+            _ => None,
+        }
+    }
+}
+
+/// Mode of an acoustic group for [`Context::set_acoustic_group`] and
+/// [`Object::set_acoustic_group`]. Needs ABI v30.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcousticGroupMode {
+    /// Detail while the listener is inside the group's bounds, otherwise proxy.
+    Auto,
+    Detail,
+    Proxy,
+    /// No shapes of the group are simulated.
+    Off,
+}
+
+impl AcousticGroupMode {
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Self::Auto => abi::RVE_ACOUSTIC_GROUP_AUTO,
+            Self::Detail => abi::RVE_ACOUSTIC_GROUP_DETAIL,
+            Self::Proxy => abi::RVE_ACOUSTIC_GROUP_PROXY,
+            Self::Off => abi::RVE_ACOUSTIC_GROUP_OFF,
+        }
+    }
+}
+
 /// Options for [`Context::play_clip`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipOptions {
@@ -1181,6 +1230,50 @@ impl Context<'_> {
         let callback = self.host.audio_pop_mix.ok_or(AudioError::Unavailable)?;
         // SAFETY: host callback is valid during this script call.
         audio_status(unsafe { callback(self.host.call_ctx(), mix) })
+    }
+
+    /// Selects HRTF or speaker panning for spatial voices. Needs ABI v30.
+    pub fn set_spatializer(&mut self, spatializer: Spatializer) -> Result<(), AudioError> {
+        let callback = self
+            .host
+            .audio_set_spatializer
+            .ok_or(AudioError::Unavailable)?;
+        // SAFETY: host callback is valid during this script call.
+        audio_status(unsafe { callback(self.host.call_ctx(), spatializer.code()) })
+    }
+
+    /// Spatializer visible to this call, including a change made earlier in it. Needs ABI v30.
+    pub fn spatializer(&mut self) -> Option<Spatializer> {
+        let callback = self.host.audio_get_spatializer?;
+        let mut code = 0;
+        // SAFETY: the output slot is valid during this synchronous callback.
+        unsafe { callback(self.host.call_ctx(), &mut code) }
+            .then(|| Spatializer::from_code(code))
+            .flatten()
+    }
+
+    /// Sets the mode of the scene acoustic group `name`. A group without shapes in the scene
+    /// gets a one-time host warning; the mode still applies to shapes added later. Needs ABI v30.
+    pub fn set_acoustic_group(
+        &mut self,
+        name: &str,
+        mode: AcousticGroupMode,
+    ) -> Result<(), AudioError> {
+        if name.is_empty() {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = self
+            .host
+            .audio_set_acoustic_group
+            .ok_or(AudioError::Unavailable)?;
+        // SAFETY: name remains valid during this synchronous callback.
+        audio_status(unsafe {
+            callback(
+                self.host.call_ctx(),
+                abi::RveStr::from_str_ref(name),
+                mode.code(),
+            )
+        })
     }
 
     /// Starts a clip with playback options and initial `.rvesound` parameter values. Needs ABI v29.

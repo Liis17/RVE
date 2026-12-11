@@ -15,6 +15,10 @@
 // хотя production-путь не использует callback и его приватные команды.
 #![cfg_attr(not(feature = "device"), allow(dead_code))]
 
+pub mod acoustic;
+pub mod acoustic_bake;
+mod acoustic_scene;
+mod acoustics;
 pub mod bridge;
 pub mod decode;
 mod effects;
@@ -23,10 +27,24 @@ pub mod mixer;
 #[cfg(feature = "device")]
 pub mod output;
 pub mod prepared;
+mod steam;
 pub mod stream;
 pub mod virtual_voices;
 mod zones;
 
+pub use acoustic::{AcousticBackend, Spatializer};
+pub use acoustic_bake::{
+    ACOUSTIC_BAKE_FORMAT_VERSION, AcousticBakeCancellation, AcousticBakeInputs,
+    AcousticBakeProbeVolume, AcousticBakeSettings, AcousticBakeShape, AcousticBakeStateKey,
+    BakedAcoustics, BakedProbeBatch, acoustic_bake_sidecar_path, bake_acoustics,
+    bake_acoustics_to_file, load_validated_probe_batches, read_baked_acoustics_file,
+    select_baked_reverb_state, snapshot_acoustic_bake_inputs, validate_steam_audio_library,
+    write_baked_acoustics_atomic,
+};
+pub use acoustic_scene::{
+    ACOUSTIC_GROUP_HYSTERESIS, AcousticGroupMode, AcousticShapeInstance,
+    DEFAULT_ACOUSTIC_GROUP_MARGIN,
+};
 pub use bridge::AudioBridge;
 pub use decode::{Clip, DecodeError};
 pub use mixer::{Distances, PlayRequest, Rolloff};
@@ -95,6 +113,13 @@ pub struct AudioConfig {
     pub output: bool,
     /// Сводить весь вывод к моно (настройка проекта `mono_output`).
     pub mono_output: bool,
+    /// Steam Audio library to load when device output is enabled.
+    pub steam_audio_library: Option<std::path::PathBuf>,
+    /// HRTF or speaker-panning output mode.
+    pub spatializer: Spatializer,
+    /// `[audio] acoustic_group_margin` in meters; `None` uses
+    /// [`DEFAULT_ACOUSTIC_GROUP_MARGIN`].
+    pub acoustic_group_margin: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +183,7 @@ pub(crate) enum Command {
     StopAll,
     SetPaused(bool),
     SetMonoOutput(bool),
+    SetSpatializer(Spatializer),
     SetVoiceVolume {
         voice: VoiceId,
         volume: f32,
@@ -204,11 +230,13 @@ impl Default for Lanes {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LaneSlot {
     voice: VoiceId,
+    /// Голос пространственный: только такие полосы получают direct-симуляцию.
+    spatial: bool,
 }
 
 impl Lanes {
     /// Выделяет слот излучателя, не вытесняя уже живой логический голос.
-    fn allocate(&mut self, voice: VoiceId) -> Result<usize, AudioError> {
+    fn allocate(&mut self, voice: VoiceId, spatial: bool) -> Result<usize, AudioError> {
         if self.slots.iter().flatten().any(|slot| slot.voice == voice) {
             return Err(AudioError::NoFreeVoice);
         }
@@ -217,7 +245,7 @@ impl Lanes {
             .iter()
             .position(Option::is_none)
             .ok_or(AudioError::NoFreeVoice)?;
-        self.slots[index] = Some(LaneSlot { voice });
+        self.slots[index] = Some(LaneSlot { voice, spatial });
         Ok(index)
     }
 
@@ -233,6 +261,14 @@ impl Lanes {
         let index = self.slot_of(voice)?;
         self.slots[index] = None;
         Some(index)
+    }
+
+    /// Lanes held by spatial logical voices.
+    pub(crate) fn spatial_lanes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(lane, slot)| slot.filter(|slot| slot.spatial).map(|_| lane))
     }
 
     fn slot_of(&self, voice: VoiceId) -> Option<usize> {
@@ -252,6 +288,8 @@ pub struct AudioHandle {
     spatial: Arc<Spatial>,
     stopping: Arc<AtomicBool>,
     next_mix_id: Arc<AtomicU64>,
+    /// Commands for `rve-acoustics`; dropped silently when Steam Audio is not running.
+    acoustics: Sender<acoustics::AcousticCommand>,
 }
 
 impl AudioHandle {
@@ -304,7 +342,9 @@ impl AudioHandle {
         mix_error: Option<String>,
     ) -> Result<(), AudioError> {
         let mut lanes = self.locked();
-        let emitter = lanes.allocate(voice)?;
+        let spatial = position.is_some();
+        let emitter = lanes.allocate(voice, spatial)?;
+        self.spatial.renew_lane(emitter);
         if let Some(position) = position {
             self.spatial.set_emitter(emitter, position);
         }
@@ -322,6 +362,10 @@ impl AudioHandle {
         });
         if sent.is_err() {
             lanes.rollback(emitter, voice);
+        } else if spatial {
+            let _ = self
+                .acoustics
+                .send(acoustics::AcousticCommand::SourceStarted);
         }
         sent
     }
@@ -357,7 +401,9 @@ impl AudioHandle {
         position: Option<[f32; 3]>,
     ) -> Result<(), AudioError> {
         let mut lanes = self.locked();
-        let emitter = lanes.allocate(voice)?;
+        let spatial = request.spatial.is_some();
+        let emitter = lanes.allocate(voice, spatial)?;
+        self.spatial.renew_lane(emitter);
         if let Some(position) = position {
             self.spatial.set_emitter(emitter, position);
         }
@@ -369,6 +415,10 @@ impl AudioHandle {
         });
         if sent.is_err() {
             lanes.rollback(emitter, voice);
+        } else if spatial {
+            let _ = self
+                .acoustics
+                .send(acoustics::AcousticCommand::SourceStarted);
         }
         sent
     }
@@ -397,6 +447,11 @@ impl AudioHandle {
     /// Сводит весь вывод к моно или возвращает стерео. Применяется со следующего блока микшера.
     pub fn set_mono_output(&self, mono: bool) -> Result<(), AudioError> {
         self.send(Command::SetMonoOutput(mono))
+    }
+
+    /// Changes HRTF or speaker-panning mode with a one-block crossfade when Steam Audio is active.
+    pub fn set_spatializer(&self, spatializer: Spatializer) -> Result<(), AudioError> {
+        self.send(Command::SetSpatializer(spatializer))
     }
 
     pub fn set_voice_volume(&self, voice: VoiceId, volume: f32) -> Result<(), AudioError> {
@@ -457,6 +512,58 @@ impl AudioHandle {
         self.spatial.set_listener(position, right, forward);
     }
 
+    /// Replaces the acoustic geometry with this snapshot of shapes in world space. Changed,
+    /// moved, added and removed shapes rebuild their group meshes between simulation runs.
+    /// Without Steam Audio the call does nothing.
+    pub fn set_acoustic_shapes(&self, shapes: Vec<AcousticShapeInstance>) {
+        let _ = self
+            .acoustics
+            .send(acoustics::AcousticCommand::Shapes(shapes));
+    }
+
+    pub(crate) fn set_acoustic_geometry(
+        &self,
+        shapes: Vec<AcousticShapeInstance>,
+        probes: Vec<acoustic_bake::AcousticBakeProbeVolume>,
+    ) {
+        let _ = self
+            .acoustics
+            .send(acoustics::AcousticCommand::Geometry { shapes, probes });
+    }
+
+    pub(crate) fn set_acoustic_baked_data(&self, bytes: Option<Vec<u8>>) {
+        let _ = self
+            .acoustics
+            .send(acoustics::AcousticCommand::BakedData(bytes));
+    }
+
+    /// Sets the mode of the acoustic group `name` inside prefab instance `instance` (`None`:
+    /// the scene's own objects). The mode also applies to shapes that appear later.
+    pub fn set_acoustic_group(
+        &self,
+        instance: Option<String>,
+        name: &str,
+        mode: AcousticGroupMode,
+    ) {
+        let _ = self.acoustics.send(acoustics::AcousticCommand::GroupMode(
+            acoustics::group_key(instance, name),
+            mode,
+        ));
+    }
+
+    /// Whether a `rve-acoustics` thread receives acoustic commands.
+    pub(crate) fn acoustics_running(&self) -> bool {
+        !self.acoustics.is_disconnected()
+    }
+
+    /// After the world is replaced: every acoustic group returns to `auto` and materials are
+    /// read again.
+    pub(crate) fn acoustic_world_replaced(&self) {
+        let _ = self
+            .acoustics
+            .send(acoustics::AcousticCommand::WorldReplaced);
+    }
+
     /// Забирает накопившиеся события. Вызывать из одного владельца.
     pub fn poll_events(&self) -> Vec<AudioEvent> {
         self.events.try_iter().collect()
@@ -498,6 +605,12 @@ impl AudioHandle {
         let (engine, handle) = AudioEngine::new(AudioConfig::default());
         (handle, engine.commands, engine.events_tx)
     }
+
+    #[cfg(test)]
+    pub(crate) fn detached_acoustics() -> (Self, Receiver<acoustics::AcousticCommand>) {
+        let (engine, handle) = AudioEngine::new(AudioConfig::default());
+        (handle, engine.acoustics_rx)
+    }
 }
 
 /// Поток `rve-audio`. Создаётся вместе с [`AudioHandle`], запускается через [`AudioEngine::run`].
@@ -509,6 +622,8 @@ pub struct AudioEngine {
     spatial: Arc<Spatial>,
     stopping: Arc<AtomicBool>,
     random_seed: u64,
+    acoustics_tx: Sender<acoustics::AcousticCommand>,
+    acoustics_rx: Receiver<acoustics::AcousticCommand>,
 }
 
 impl AudioEngine {
@@ -526,7 +641,9 @@ impl AudioEngine {
         let lanes = Arc::new(Mutex::new(Lanes::default()));
         let spatial = Arc::new(Spatial::new());
         let stopping = Arc::new(AtomicBool::new(false));
+        let (acoustics_tx, acoustics_rx) = flume::unbounded();
         let handle = AudioHandle {
+            acoustics: acoustics_tx.clone(),
             commands: command_tx,
             events: events_rx,
             lanes: Arc::clone(&lanes),
@@ -546,6 +663,8 @@ impl AudioEngine {
             spatial,
             stopping,
             random_seed,
+            acoustics_tx,
+            acoustics_rx,
         };
         (engine, handle)
     }
@@ -561,7 +680,10 @@ impl AudioEngine {
             spatial,
             stopping,
             random_seed,
+            acoustics_tx,
+            acoustics_rx,
         } = self;
+        let initial_spatializer = config.spatializer;
         let (decode_tx, decode_rx) = flume::unbounded::<DecodeJob>();
         let (decoded_tx, decoded_rx) = flume::unbounded::<Decoded>();
         let keepalive_decoded = decoded_tx.clone();
@@ -590,14 +712,84 @@ impl AudioEngine {
             log::warn!("поток стриминга звука не запущен: {error}; стрим-клипы не зазвучат");
         }
 
+        #[cfg(feature = "device")]
+        let acoustic_resources = config.resources.clone();
         let read = read_source(config.resources.clone(), MAX_CLIP_FILE_BYTES);
         let mix_read = read_source(config.resources, MAX_MIX_SNAPSHOT_BYTES as u64);
         // Открытие устройства передаётся замыканием: тесты подставляют своё.
         #[cfg(feature = "device")]
+        let steam_api = if config.output {
+            config.steam_audio_library.as_deref().and_then(|path| {
+                match steam::loader::SteamApi::load(path) {
+                    Ok(api) => Some(Arc::new(api)),
+                    Err(error) => {
+                        log::warn!(
+                            "Steam Audio не запущен: {error}; используется встроенный микшер"
+                        );
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        #[cfg(feature = "device")]
+        let steam_context =
+            steam_api.and_then(|api| match steam::backend::SteamContext::new(api) {
+                Ok(context) => Some(context),
+                Err(error) => {
+                    log::warn!("Steam Audio не запущен: {error}; используется встроенный микшер");
+                    None
+                }
+            });
+        #[cfg(feature = "device")]
+        let acoustics_thread = steam_context.as_ref().and_then(|context| {
+            let simulation = acoustics::Simulation::new(
+                config
+                    .acoustic_group_margin
+                    .unwrap_or(DEFAULT_ACOUSTIC_GROUP_MARGIN),
+                steam_simulator_factory(Arc::clone(context)),
+                acoustic_material_loader(acoustic_resources),
+                Arc::clone(&spatial),
+                Arc::clone(&lanes),
+                Instant::now(),
+            );
+            match acoustics::spawn(simulation, acoustics_rx.clone()) {
+                Ok(thread) => Some(thread),
+                Err(error) => {
+                    log::warn!("поток rve-acoustics не запущен: {error}; акустика выключена");
+                    None
+                }
+            }
+        });
+        // Поток держит свой клон; без него команды акустики не копятся в очереди.
+        drop(acoustics_rx);
+        #[cfg(feature = "device")]
         let open: Option<OpenOutput<output::Output>> = config.output.then(|| {
             let spatial = Arc::clone(&spatial);
+            let api = steam_context.clone();
+            let acoustics = acoustics_tx.clone();
+            let spatializer = initial_spatializer;
+            let mut generation = 0u64;
+            let mut backend_warning_reported = false;
             Box::new(move |channels: Channels, signals: Signals| {
-                output::open_device(channels, Arc::clone(&spatial), signals)
+                generation = generation.wrapping_add(1);
+                let output = output::open_device(
+                    channels,
+                    Arc::clone(&spatial),
+                    signals,
+                    api.clone(),
+                    spatializer,
+                    generation,
+                    &mut backend_warning_reported,
+                )?;
+                if let Some(sample_rate) = output.acoustic_rate() {
+                    let _ = acoustics.send(acoustics::AcousticCommand::Device {
+                        sample_rate,
+                        generation,
+                    });
+                }
+                Ok(output)
             }) as OpenOutput<output::Output>
         });
 
@@ -613,6 +805,7 @@ impl AudioEngine {
             now,
             random_seed,
         );
+        core.settings.spatializer = initial_spatializer;
         #[cfg(feature = "device")]
         let mut device = Device::new(open, events_tx.clone(), now);
         loop {
@@ -668,6 +861,13 @@ impl AudioEngine {
         stream_cancel.store(true, Ordering::Relaxed);
         #[cfg(feature = "device")]
         drop(device);
+        // Callback stopped: now `rve-acoustics` may release the IR sources it still holds.
+        #[cfg(feature = "device")]
+        if let Some(thread) = acoustics_thread {
+            let _ = acoustics_tx.send(acoustics::AcousticCommand::Stop);
+            let _ = thread.join();
+        }
+        drop(acoustics_tx);
         drop(core);
         drop(keepalive_decoded);
         drop(keepalive_stream_events);
@@ -902,6 +1102,7 @@ struct Core {
 struct MixerSettings {
     paused: bool,
     mono: bool,
+    spatializer: Spatializer,
     volumes: Vec<(AudioGroup, f32)>,
     effects: Vec<(AudioGroup, AudioGroupEffects)>,
 }
@@ -925,6 +1126,7 @@ impl MixerSettings {
         let mut commands = vec![
             MixerCommand::SetPaused(self.paused),
             MixerCommand::SetMonoOutput(self.mono),
+            MixerCommand::SetSpatializer(self.spatializer),
         ];
         commands.extend(
             self.volumes
@@ -1115,6 +1317,10 @@ impl Core {
             Command::SetMonoOutput(mono) => {
                 self.settings.mono = mono;
                 self.send_mixer(MixerCommand::SetMonoOutput(mono));
+            }
+            Command::SetSpatializer(spatializer) => {
+                self.settings.spatializer = spatializer;
+                self.send_mixer(MixerCommand::SetSpatializer(spatializer));
             }
             Command::SetVoiceVolume { voice, volume } => {
                 if let Some(event) = self.event_voices.get_mut(&voice) {
@@ -1534,6 +1740,11 @@ impl Core {
                 max: event.max_distance,
             }),
             spatial_blend: event.spatial_blend,
+            reverb_send: event.reverb_send.unwrap_or(if event.spatial_blend > 0.0 {
+                1.0
+            } else {
+                0.0
+            }),
             rolloff: match event.rolloff {
                 AudioRolloff::Inverse => Rolloff::Inverse,
                 AudioRolloff::Linear => Rolloff::Linear,
@@ -3072,8 +3283,50 @@ fn poll_request(mut request: ResourceRequest<Vec<u8>>) -> ReadPoll {
     })
 }
 
+#[cfg(feature = "device")]
+fn steam_simulator_factory(
+    context: Arc<steam::backend::SteamContext>,
+) -> acoustics::SimulatorFactory {
+    Box::new(move |sample_rate, generation| {
+        steam::simulation::SteamSimulator::new(Arc::clone(&context), sample_rate, generation)
+            .map(|simulator| Box::new(simulator) as Box<dyn acoustics::AcousticSimulator>)
+    })
+}
+
+/// Reads `.rveacoustic` materials for `rve-acoustics`; blocking is fine off the callback.
+#[cfg(feature = "device")]
+fn acoustic_material_loader(resources: Option<ResourceHandle>) -> acoustics::MaterialLoader {
+    Box::new(move |path: &str| {
+        let resources = resources
+            .as_ref()
+            .ok_or_else(|| "ресурсы проекта не подключены".to_owned())?;
+        let bytes = resources
+            .read_all(path)
+            .and_then(|request| request.wait())
+            .map_err(|error| error.to_string())?;
+        if bytes.len() > engine_scene::MAX_ACOUSTIC_MATERIAL_BYTES {
+            return Err(format!(
+                "файл больше {} байт",
+                engine_scene::MAX_ACOUSTIC_MATERIAL_BYTES
+            ));
+        }
+        let text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+        engine_scene::AcousticMaterialAsset::parse(format!("/{path}"), &text)
+            .map_err(|error| error.to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn steam_audio_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    // Parallel native SDK tests intermittently returned unoccluded direct output or an empty
+    // reflection IR from independent contexts; keep the ignored Steam Audio tests deterministic.
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

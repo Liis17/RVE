@@ -489,6 +489,8 @@ pub(crate) struct ScriptThreadConfig {
     pub sources: std::collections::BTreeMap<String, String>,
     pub sound_events: engine_scene::SoundEventCatalog,
     pub input_settings: engine_project::InputSettings,
+    /// `[audio] spatializer` проекта: начальное значение `rve.audio.get_spatializer()`.
+    pub spatializer: engine_scene::AudioSpatializer,
     pub scripts_library: Option<PathBuf>,
     #[cfg(test)]
     pub script_module: Option<&'static rve_sdk::abi::RveModule>,
@@ -507,7 +509,7 @@ pub(crate) struct ScriptThreadConfig {
     pub physics_client: Option<PhysicsClient>,
     pub physics_initialization: Option<PhysicsInitialization>,
     /// Sound subsystem handle; `None` disables audio for this scripts thread.
-    pub audio: Option<engine_audio::AudioHandle>,
+    pub audio: Option<(engine_audio::AudioHandle, ResourceHandle)>,
     /// Быстрые префабы сцены: шаблоны для регистрации в скриптах и лимиты создания.
     pub prefabs: PreparedPrefabs,
     /// Геометрия моделей для коллайдеров spawn-объектов.

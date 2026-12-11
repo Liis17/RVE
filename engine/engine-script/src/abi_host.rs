@@ -446,6 +446,10 @@ impl<'a> AbiCallContext<'a> {
             audio_get_source_params: Some(components::host_audio_get_source_params),
             audio_set_source_params: Some(components::host_audio_set_source_params),
             audio_set_source_param: Some(components::host_audio_set_source_param),
+            audio_set_spatializer: Some(components::host_audio_set_spatializer),
+            audio_get_spatializer: Some(components::host_audio_get_spatializer),
+            audio_set_acoustic_group: Some(components::host_audio_set_acoustic_group),
+            object_set_acoustic_group: Some(components::host_object_set_acoustic_group),
         }
     }
 

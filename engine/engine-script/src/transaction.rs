@@ -45,7 +45,7 @@ pub(crate) struct ScreenShaderState {
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +54,23 @@ use std::sync::{Arc, OnceLock};
 pub(crate) const MAX_MESSAGES_PER_FRAME: usize = 4096;
 /// Звуковых запросов за кадр, включая уже зафиксированные скриптами; сверх лимита скрипт получает ошибку.
 pub(crate) const MAX_AUDIO_REQUESTS_PER_FRAME: usize = 256;
+/// Maximum UTF-8 byte length of a script-selected acoustic group name.
+pub(crate) const MAX_ACOUSTIC_GROUP_NAME_BYTES: usize = 256;
+/// Maximum checked and warned acoustic group keys retained by one script host.
+pub(crate) const MAX_TRACKED_ACOUSTIC_GROUPS: usize = 4096;
+
+pub(crate) fn validate_acoustic_group_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("acoustic group name must not be empty".to_owned());
+    }
+    if name.len() > MAX_ACOUSTIC_GROUP_NAME_BYTES {
+        return Err(format!(
+            "acoustic group name exceeds {MAX_ACOUSTIC_GROUP_NAME_BYTES} UTF-8 bytes"
+        ));
+    }
+    Ok(())
+}
+
 static NEXT_AUDIO_MIX_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn allocate_audio_mix_id() -> u64 {
@@ -74,6 +91,66 @@ pub(crate) const MAX_MESSAGE_TARGET_ID_BYTES: usize = 256;
 const MAX_SAVE_KEY_BYTES: usize = 128;
 const MAX_SAVE_KEYS: usize = 4_096;
 const MAX_SAVE_BYTES: usize = 1_048_576;
+
+type AcousticGroupCacheKey = (Option<ObjectHandle>, String);
+
+#[derive(Default)]
+struct AcousticGroupCache {
+    checked: HashMap<AcousticGroupCacheKey, bool>,
+    checked_order: VecDeque<AcousticGroupCacheKey>,
+    warned: HashSet<AcousticGroupCacheKey>,
+    warned_order: VecDeque<AcousticGroupCacheKey>,
+}
+
+impl AcousticGroupCache {
+    fn checked(&self, key: &AcousticGroupCacheKey) -> Option<bool> {
+        self.checked.get(key).copied()
+    }
+
+    fn remember_checked(&mut self, key: AcousticGroupCacheKey, known: bool) {
+        if self.checked.contains_key(&key) {
+            return;
+        }
+        self.checked.insert(key.clone(), known);
+        self.checked_order.push_back(key);
+        while self.checked_order.len() > MAX_TRACKED_ACOUSTIC_GROUPS {
+            let oldest = self
+                .checked_order
+                .pop_front()
+                .expect("checked group order exceeds its limit");
+            self.checked.remove(&oldest);
+        }
+    }
+
+    fn was_warned(&self, key: &AcousticGroupCacheKey) -> bool {
+        self.warned.contains(key)
+    }
+
+    fn mark_warned(&mut self, key: AcousticGroupCacheKey) {
+        if !self.warned.insert(key.clone()) {
+            return;
+        }
+        self.warned_order.push_back(key);
+        while self.warned_order.len() > MAX_TRACKED_ACOUSTIC_GROUPS {
+            let oldest = self
+                .warned_order
+                .pop_front()
+                .expect("warned group order exceeds its limit");
+            self.warned.remove(&oldest);
+        }
+    }
+
+    fn clear_checked(&mut self) {
+        self.checked.clear();
+        self.checked_order.clear();
+    }
+
+    fn clear(&mut self) {
+        self.clear_checked();
+        self.warned.clear();
+        self.warned_order.clear();
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct ScriptObjectRef {
@@ -283,6 +360,12 @@ pub(crate) struct ScriptTransaction {
     /// Пространственность голосов по `VoiceId::get`, как её записал последний зафиксированный
     /// `play`. Хост переиспользует транзакцию между вызовами, поэтому таблица живёт весь сеанс.
     voice_spatial: BTreeMap<u64, bool>,
+    /// Режим пространственного звука после зафиксированных вызовов; живёт весь сеанс.
+    spatializer: engine_scene::AudioSpatializer,
+    /// Результаты проверки и выданные предупреждения; результаты проверки сбрасываются при смене форм.
+    acoustic_group_cache: AcousticGroupCache,
+    /// Группы, предупреждение о которых выдано в текущем вызове; фиксируются на commit.
+    pending_acoustic_warned: Vec<(Option<ObjectHandle>, String)>,
     pending_rumble: Vec<RumbleRequest>,
     pending_animation: Vec<AnimationRequest>,
     net: Rc<RefCell<NetScriptState>>,
@@ -340,6 +423,8 @@ pub(crate) struct ScriptTransaction {
     frame_time: crate::types::ScriptFrameTime,
     #[cfg(test)]
     peak_pending_bytes: usize,
+    #[cfg(test)]
+    acoustic_group_world_scans: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -733,6 +818,9 @@ impl Default for ScriptTransaction {
             pending_cursor_locked: None,
             pending_audio: Vec::new(),
             voice_spatial: BTreeMap::new(),
+            spatializer: engine_scene::AudioSpatializer::default(),
+            acoustic_group_cache: AcousticGroupCache::default(),
+            pending_acoustic_warned: Vec::new(),
             pending_rumble: Vec::new(),
             pending_animation: Vec::new(),
             net: Rc::new(RefCell::new(NetScriptState::default())),
@@ -773,7 +861,50 @@ impl Default for ScriptTransaction {
             frame_time: crate::types::ScriptFrameTime::default(),
             #[cfg(test)]
             peak_pending_bytes: 0,
+            #[cfg(test)]
+            acoustic_group_world_scans: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod acoustic_group_cache_tests {
+    use super::{AcousticGroupCache, MAX_TRACKED_ACOUSTIC_GROUPS};
+
+    #[test]
+    fn checked_and_warned_group_keys_evict_oldest_entries_at_the_limit() {
+        let mut cache = AcousticGroupCache::default();
+        for index in 0..=MAX_TRACKED_ACOUSTIC_GROUPS {
+            let key = (None, format!("group-{index}"));
+            cache.remember_checked(key.clone(), index % 2 == 0);
+            cache.mark_warned(key);
+        }
+
+        assert_eq!(cache.checked.len(), MAX_TRACKED_ACOUSTIC_GROUPS);
+        assert_eq!(cache.warned.len(), MAX_TRACKED_ACOUSTIC_GROUPS);
+        assert_eq!(cache.checked(&(None, "group-0".to_owned())), None);
+        assert!(!cache.was_warned(&(None, "group-0".to_owned())));
+        assert_eq!(
+            cache.checked(&(None, format!("group-{MAX_TRACKED_ACOUSTIC_GROUPS}"))),
+            Some(true)
+        );
+        assert_eq!(
+            cache.checked(&(None, format!("group-{}", MAX_TRACKED_ACOUSTIC_GROUPS - 1))),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn shape_change_clears_checked_presence_without_clearing_scene_warnings() {
+        let mut cache = AcousticGroupCache::default();
+        let key = (None, "group".to_owned());
+        cache.remember_checked(key.clone(), false);
+        cache.mark_warned(key.clone());
+
+        cache.clear_checked();
+
+        assert_eq!(cache.checked(&key), None);
+        assert!(cache.was_warned(&key));
     }
 }
 
@@ -990,6 +1121,7 @@ impl ScriptTransaction {
         self.pending_cursor_visible = None;
         self.pending_cursor_locked = None;
         self.pending_audio.clear();
+        self.pending_acoustic_warned.clear();
         self.pending_rumble.clear();
         self.pending_platform.clear();
         self.pending_dialog_reads.clear();
@@ -1144,6 +1276,108 @@ impl ScriptTransaction {
         }
         self.pending_audio.push(request);
         Ok(())
+    }
+
+    /// Режим пространственного звука, видимый вызову: последний `set_spatializer` этого вызова
+    /// или зафиксированное значение.
+    pub(crate) fn audio_spatializer(&self) -> engine_scene::AudioSpatializer {
+        self.pending_audio
+            .iter()
+            .rev()
+            .find_map(|request| match request {
+                AudioRequest::SetSpatializer { spatializer } => Some(*spatializer),
+                _ => None,
+            })
+            .unwrap_or(self.spatializer)
+    }
+
+    /// Начальный режим пространственного звука из настроек проекта.
+    pub(crate) fn set_committed_spatializer(
+        &mut self,
+        spatializer: engine_scene::AudioSpatializer,
+    ) {
+        self.spatializer = spatializer;
+    }
+
+    /// Ставит режим акустической группы. `instance` — верхний префаб-экземпляр, `None` — группы
+    /// сцены. Группу без форм в мире запрос всё равно получает (режим действует и на формы,
+    /// появившиеся позже), но неизвестный ключ предупреждается один раз, пока хранится в кеше.
+    pub(crate) fn stage_acoustic_group(
+        &mut self,
+        instance: Option<ObjectHandle>,
+        name: &str,
+        mode: engine_scene::AcousticGroupMode,
+    ) -> Result<(), String> {
+        validate_acoustic_group_name(name)?;
+        self.stage_audio(AudioRequest::SetAcousticGroup {
+            instance,
+            name: name.to_owned(),
+            mode,
+        })?;
+        let key = (instance, name.to_owned());
+        if self.acoustic_group_cache.was_warned(&key) || self.pending_acoustic_warned.contains(&key)
+        {
+            return Ok(());
+        }
+        let known = if let Some(known) = self.acoustic_group_cache.checked(&key) {
+            known
+        } else {
+            #[cfg(test)]
+            {
+                self.acoustic_group_world_scans += 1;
+            }
+            let known = self.world().is_some_and(|world| {
+                world.objects().iter().any(|object| {
+                    object
+                        .acoustic_shape
+                        .as_ref()
+                        .is_some_and(|shape| shape.group == name)
+                        && world.nearest_prefab_instance(object.handle) == instance
+                })
+            });
+            self.acoustic_group_cache
+                .remember_checked(key.clone(), known);
+            known
+        };
+        if !known {
+            let scope = if instance.is_some() {
+                "this prefab instance"
+            } else {
+                "the scene"
+            };
+            self.pending_warnings.push(format!(
+                "acoustic group {name:?} has no acoustic shapes in {scope}; the mode applies to shapes added later"
+            ));
+            self.pending_acoustic_warned.push(key);
+        }
+        Ok(())
+    }
+
+    /// `obj:set_acoustic_group`: группа ближайшего объемлющего префаб-экземпляра объекта.
+    pub(crate) fn stage_object_acoustic_group(
+        &mut self,
+        object: ObjectHandle,
+        name: &str,
+        mode: engine_scene::AcousticGroupMode,
+    ) -> Result<(), String> {
+        let instance = self
+            .world()
+            .and_then(|world| world.nearest_prefab_instance(object))
+            .ok_or_else(|| {
+                "set_acoustic_group: the object is not part of a prefab instance; use rve.audio.set_acoustic_group for scene groups"
+                    .to_owned()
+            })?;
+        self.stage_acoustic_group(Some(instance), name, mode)
+    }
+
+    /// Новая сцена: группы прежней сцены больше не известны, предупреждения выдаются заново.
+    pub(crate) fn reset_acoustic_warnings(&mut self) {
+        self.acoustic_group_cache.clear();
+    }
+
+    /// Invalidates cached group presence after spawn or despawn changes acoustic shapes.
+    pub(crate) fn clear_acoustic_group_checks(&mut self) {
+        self.acoustic_group_cache.clear_checked();
     }
 
     /// Голос известен как 2D: его последний `play` (в этом вызове или зафиксированный раньше) не
@@ -3540,8 +3774,14 @@ impl ScriptTransaction {
                 AudioRequest::StopVoice { voice, .. } => {
                     self.voice_spatial.remove(&voice.get());
                 }
+                AudioRequest::SetSpatializer { spatializer } => {
+                    self.spatializer = *spatializer;
+                }
                 _ => {}
             }
+        }
+        for key in self.pending_acoustic_warned.drain(..) {
+            self.acoustic_group_cache.mark_warned(key);
         }
         while self.voice_spatial.len() > MAX_TRACKED_VOICES {
             self.voice_spatial.pop_first();
@@ -3680,6 +3920,7 @@ impl ScriptTransaction {
         self.pending_cursor_visible = None;
         self.pending_cursor_locked = None;
         self.pending_audio.clear();
+        self.pending_acoustic_warned.clear();
         self.pending_rumble.clear();
         self.pending_platform.clear();
         self.pending_dialog_reads.clear();
@@ -3692,6 +3933,11 @@ impl ScriptTransaction {
     #[cfg(test)]
     pub(crate) fn peak_pending_bytes(&self) -> usize {
         self.peak_pending_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acoustic_group_world_scans(&self) -> usize {
+        self.acoustic_group_world_scans
     }
 }
 

@@ -362,6 +362,8 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
             ),
             (object.audio_source.is_some(), "audio_source"),
             (object.audio_zone.is_some(), "audio_zone"),
+            (object.acoustic_shape.is_some(), "acoustic_shape"),
+            (object.acoustic_probes.is_some(), "acoustic_probes"),
             (object.animator.is_some(), "animator"),
             (object.particle_emitter.is_some(), "particle_emitter"),
             (object.network_identity.is_some(), "network_identity"),
@@ -399,6 +401,8 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "character_controller": object.character_controller,
         "audio_source": object.audio_source,
         "audio_zone": object.audio_zone,
+        "acoustic_shape": object.acoustic_shape,
+        "acoustic_probes": object.acoustic_probes,
         "animator": object.animator,
         "particle_emitter": object.particle_emitter,
         "network_identity": object.network_identity,
@@ -468,6 +472,12 @@ fn component_sample() -> SceneObject {
             "audio/example.wav",
         ))),
         audio_zone: Some(AudioZoneComponent::default()),
+        acoustic_shape: Some(engine_scene::AcousticShapeComponent::default()),
+        acoustic_probes: Some(engine_scene::AcousticProbesComponent {
+            half_extents: [5.0, 3.0, 5.0],
+            spacing: 1.0,
+            height: 1.0,
+        }),
         animator: Some(AnimatorComponent::new()),
         particle_emitter: Some(ParticleEmitterComponent::default()),
         network_identity: Some(NetworkIdentityComponent::default()),
@@ -488,7 +498,7 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 18] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 20] {
     [
         (ComponentKind::Transform, "transform"),
         (ComponentKind::Camera, "camera"),
@@ -503,6 +513,8 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 18] {
         (ComponentKind::CharacterController, "character_controller"),
         (ComponentKind::AudioSource, "audio_source"),
         (ComponentKind::AudioZone, "audio_zone"),
+        (ComponentKind::AcousticShape, "acoustic_shape"),
+        (ComponentKind::AcousticProbes, "acoustic_probes"),
         (ComponentKind::Animator, "animator"),
         (ComponentKind::ParticleEmitter, "particle_emitter"),
         (ComponentKind::NetworkIdentity, "network_identity"),
@@ -526,6 +538,8 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::CharacterController(value) => serde_json::to_value(value),
         Component::AudioSource(value) => serde_json::to_value(value),
         Component::AudioZone(value) => serde_json::to_value(value),
+        Component::AcousticShape(value) => serde_json::to_value(value),
+        Component::AcousticProbes(value) => serde_json::to_value(value),
         Component::Animator(value) => serde_json::to_value(value),
         Component::ParticleEmitter(value) => serde_json::to_value(value),
         Component::NetworkIdentity(value) => serde_json::to_value(value),
@@ -961,7 +975,15 @@ mod tests {
         assert_eq!(component["value"]["active"], false);
 
         let described = call("describe_components", &json!({}), &mut state, permissions).unwrap();
-        assert_eq!(described["components"].as_array().unwrap().len(), 18);
+        let described_components = described["components"].as_array().unwrap();
+        assert_eq!(described_components.len(), 20);
+        for kind in ["acoustic_shape", "acoustic_probes"] {
+            assert!(
+                described_components
+                    .iter()
+                    .any(|component| component["kind"] == kind)
+            );
+        }
 
         let settings = call(
             "get_asset_settings",

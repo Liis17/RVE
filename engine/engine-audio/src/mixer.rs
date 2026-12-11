@@ -6,13 +6,17 @@
 //! загрузчика хранит ту же ссылку. Кольцо стрим-голоса возвращается потоку `rve-audio`
 //! через [`Mixer::drain_retired`]. Граница с потоком `rve-audio` — SPSC-кольца `rtrb`.
 
+use crate::acoustic::{
+    ACOUSTIC_BLOCK_FRAMES, ACOUSTIC_DSP_SLOTS, AcousticBackend, DirectParams,
+    MAX_STEAM_AUDIO_VOICES, ReverbIr, Spatializer,
+};
 use crate::decode::Clip;
 use crate::effects::Bus;
 use crate::stream::{Frame, PlaybackId, Pull, StreamReader};
 use crate::virtual_voices::{MAX_TRANSITIONS_PER_TICK, MAX_VIRTUAL_VOICES};
 use engine_scene::{AudioGroup, AudioGroupEffects, VoiceId};
 use std::f32::consts::FRAC_PI_4;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Число голосов, одновременно звучащих в callback.
@@ -30,6 +34,8 @@ pub const RETIRED_CAPACITY: usize = VOICE_SLOTS + TAIL_SLOTS;
 const GROUPS: usize = 4;
 /// Сколько раз callback перечитывает позицию, пока писатель её меняет; дальше берётся прежняя.
 const SEQ_READ_ATTEMPTS: usize = 4;
+/// An existing acoustic voice stays selected until a newcomer is 10% louder, avoiding threshold churn.
+const ACOUSTIC_SELECTION_HYSTERESIS: f32 = 0.10;
 /// Очередь завершённых попыток, которую callback держит, пока кольцо к потоку `rve-audio` полно.
 /// Core ограничивает незавершённые попытки ёмкостью пула возврата; здесь остаётся запас на две
 /// волны голосов и переходы, не выделяя память и не блокируя callback.
@@ -62,6 +68,8 @@ pub struct PlayRequest {
     pub spatial: Option<Distances>,
     /// Доля 3D-микширования `0..=1` при заданных `spatial`: `0` — 2D, `1` — полностью 3D.
     pub spatial_blend: f32,
+    /// Share of the spatial signal sent to the acoustic reverb bus, `0..=1`.
+    pub reverb_send: f32,
     pub rolloff: Rolloff,
     /// Множитель скорости воспроизведения (и высоты тона), конечный и больше нуля.
     pub pitch: f32,
@@ -131,6 +139,7 @@ pub(crate) enum MixerCommand {
     },
     /// Сводит весь вывод к моно; применяется к следующему блоку.
     SetMonoOutput(bool),
+    SetSpatializer(Spatializer),
     /// Фильтры и реверберация шины группы; `Master` обрабатывает общую сумму.
     SetGroupEffects {
         group: AudioGroup,
@@ -173,26 +182,33 @@ impl<const N: usize> SeqSlot<N> {
     }
 
     fn store(&self, values: [f32; N]) {
+        self.store_bits(values.map(f32::to_bits));
+    }
+
+    fn store_bits(&self, values: [u32; N]) {
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
         for (cell, value) in self.data.iter().zip(values) {
-            cell.store(value.to_bits(), Ordering::Relaxed);
+            cell.store(value, Ordering::Relaxed);
         }
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
     /// Возвращает согласованное значение или `None`, если писатель не успел закончить запись.
     fn try_load(&self) -> Option<[f32; N]> {
+        self.try_load_bits()
+            .map(|values| values.map(f32::from_bits))
+    }
+
+    fn try_load_bits(&self) -> Option<[u32; N]> {
         for _ in 0..SEQ_READ_ATTEMPTS {
             let before = self.seq.load(Ordering::Acquire);
             if before & 1 != 0 {
                 std::hint::spin_loop();
                 continue;
             }
-            let values = std::array::from_fn(|index| {
-                f32::from_bits(self.data[index].load(Ordering::Relaxed))
-            });
+            let values = std::array::from_fn(|index| self.data[index].load(Ordering::Relaxed));
             fence(Ordering::Acquire);
             if self.seq.load(Ordering::Relaxed) == before {
                 return Some(values);
@@ -202,9 +218,39 @@ impl<const N: usize> SeqSlot<N> {
     }
 }
 
+/// Tag that ties a direct-path result to one lane owner and one output device. A lane owner
+/// is a logical voice; every clip it plays (including `.rvesound` children) shares the lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DirectTag {
+    pub lane_generation: u32,
+    pub device_generation: u64,
+}
+
+const DIRECT_WORDS: usize = 10;
+const REVERB_WORDS: usize = 8;
+
+fn split(value: u64) -> [u32; 2] {
+    [value as u32, (value >> 32) as u32]
+}
+
+fn join(low: u32, high: u32) -> u64 {
+    u64::from(low) | (u64::from(high) << 32)
+}
+
 /// Последние позиции излучателей и слушателя. Не очередь: новые значения перезаписывают старые.
+/// Здесь же лежат последние результаты акустической симуляции для callback.
 pub struct Spatial {
     emitters: [SeqSlot<3>; MAX_VIRTUAL_VOICES],
+    /// Растёт при каждом выделении полосы; отсекает результаты прежнего владельца.
+    lane_generations: [AtomicU32; MAX_VIRTUAL_VOICES],
+    /// Позиция излучателя записана после последнего выделения полосы.
+    positioned: [AtomicBool; MAX_VIRTUAL_VOICES],
+    /// Direct-path results per lane; the only writer is `rve-acoustics`.
+    direct: [SeqSlot<DIRECT_WORDS>; MAX_VIRTUAL_VOICES],
+    /// Latest reverb IR; the only writer is `rve-acoustics`.
+    reverb: SeqSlot<REVERB_WORDS>,
+    /// Serial of the newest reverb IR the callback has switched to.
+    reverb_ack: AtomicU64,
     /// Позиция слушателя, его правая и передняя оси (`[px, py, pz, rx, ry, rz, fx, fy, fz]`).
     listener: SeqSlot<9>,
     /// Писатели (игровой поток, редактор, любые клоны хендла) выстраиваются в очередь здесь.
@@ -216,6 +262,11 @@ impl Spatial {
     pub fn new() -> Self {
         Self {
             emitters: std::array::from_fn(|_| SeqSlot::new()),
+            lane_generations: std::array::from_fn(|_| AtomicU32::new(0)),
+            positioned: std::array::from_fn(|_| AtomicBool::new(false)),
+            direct: std::array::from_fn(|_| SeqSlot::new()),
+            reverb: SeqSlot::new(),
+            reverb_ack: AtomicU64::new(0),
             listener: SeqSlot::new(),
             writers: Mutex::new(()),
         }
@@ -226,7 +277,16 @@ impl Spatial {
         let _writer = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = self.emitters.get(lane) {
             slot.store(position);
+            self.positioned[lane].store(true, Ordering::Release);
         }
+    }
+
+    /// Позиция излучателя, если её записали после последнего выделения полосы.
+    pub(crate) fn fresh_emitter(&self, lane: usize) -> Option<[f32; 3]> {
+        if !self.positioned.get(lane)?.load(Ordering::Acquire) {
+            return None;
+        }
+        self.emitter(lane)
     }
 
     /// Позиция излучателя; `None`, если писатель сейчас меняет её (вызывающий берёт прежнюю).
@@ -253,6 +313,91 @@ impl Spatial {
     pub(crate) fn listener(&self) -> Option<Listener> {
         let [px, py, pz, rx, ry, rz, fx, fy, fz] = self.listener.try_load()?;
         Some(([px, py, pz], [rx, ry, rz], [fx, fy, fz]))
+    }
+
+    /// Marks a lane as newly allocated; results for its previous owner become stale.
+    pub(crate) fn renew_lane(&self, lane: usize) {
+        if let Some(generation) = self.lane_generations.get(lane) {
+            self.positioned[lane].store(false, Ordering::Release);
+            generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn lane_generation(&self, lane: usize) -> u32 {
+        self.lane_generations
+            .get(lane)
+            .map_or(0, |generation| generation.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn publish_direct(&self, lane: usize, tag: DirectTag, params: DirectParams) {
+        let Some(slot) = self.direct.get(lane) else {
+            return;
+        };
+        let [device_low, device_high] = split(tag.device_generation);
+        slot.store_bits([
+            params.occlusion.to_bits(),
+            params.transmission[0].to_bits(),
+            params.transmission[1].to_bits(),
+            params.transmission[2].to_bits(),
+            params.air_absorption[0].to_bits(),
+            params.air_absorption[1].to_bits(),
+            params.air_absorption[2].to_bits(),
+            tag.lane_generation,
+            device_low,
+            device_high,
+        ]);
+    }
+
+    pub(crate) fn direct(&self, lane: usize) -> Option<(DirectTag, DirectParams)> {
+        let words = self.direct.get(lane)?.try_load_bits()?;
+        let float = |index: usize| f32::from_bits(words[index]);
+        Some((
+            DirectTag {
+                lane_generation: words[7],
+                device_generation: join(words[8], words[9]),
+            },
+            DirectParams {
+                occlusion: float(0),
+                transmission: [float(1), float(2), float(3)],
+                air_absorption: [float(4), float(5), float(6)],
+            },
+        ))
+    }
+
+    pub(crate) fn publish_reverb(&self, ir: ReverbIr) {
+        let [ir_low, ir_high] = split(ir.ir as u64);
+        let [serial_low, serial_high] = split(ir.serial);
+        let [device_low, device_high] = split(ir.device_generation);
+        self.reverb.store_bits([
+            ir_low,
+            ir_high,
+            ir.num_channels as u32,
+            ir.ir_size as u32,
+            serial_low,
+            serial_high,
+            device_low,
+            device_high,
+        ]);
+    }
+
+    pub(crate) fn reverb(&self) -> Option<ReverbIr> {
+        let words = self.reverb.try_load_bits()?;
+        let serial = join(words[4], words[5]);
+        (serial != 0).then(|| ReverbIr {
+            ir: join(words[0], words[1]) as usize,
+            num_channels: words[2] as i32,
+            ir_size: words[3] as i32,
+            serial,
+            device_generation: join(words[6], words[7]),
+        })
+    }
+
+    pub(crate) fn acknowledge_reverb(&self, serial: u64) {
+        self.reverb_ack.fetch_max(serial, Ordering::AcqRel);
+    }
+
+    pub(crate) fn reverb_acknowledged(&self) -> u64 {
+        self.reverb_ack.load(Ordering::Acquire)
     }
 }
 
@@ -290,13 +435,26 @@ struct Voice {
     volume: f32,
     distances: Option<Distances>,
     spatial_blend: f32,
+    reverb_send: f32,
     rolloff: Rolloff,
     force_mono: bool,
+    /// DSP slot belongs to the voice and follows it into the virtual fade-out tail.
+    dsp_slot: usize,
+    /// Whether this voice used the acoustic route in the previous rendered block.
+    acoustic_selected: bool,
+    /// Latest direct-path simulation result accepted for this voice.
+    direct: DirectParams,
+    /// Whether the voice has produced any output, so its first acoustic block has no route fade.
+    has_rendered: bool,
     emitter_slot: usize,
+    /// Lane generation when the voice started; matches direct results for this lane owner.
+    lane_generation: u32,
     /// Текущий (сглаженный) множитель громкости; меняется линейно внутри блока.
     gain: f32,
     /// Состояние one-pole low-pass по левому и правому каналу за спиной слушателя.
     lowpass: [f32; 2],
+    /// Состояние low-pass для dry-доли стерео-источника в панорамном акустическом пути.
+    dry_lowpass: [f32; 2],
     /// Fade-in при запуске и fade-out при остановке.
     envelope: Envelope,
     /// Последняя прочитанная позиция излучателя: используется, пока писатель её меняет.
@@ -372,6 +530,7 @@ impl Envelope {
 /// Завершённые голоса, которые ещё не переданы потоку `rve-audio`.
 struct EndedQueue {
     items: [Option<PlaybackEvent>; ENDED_CAPACITY],
+    deadlines: [u64; ENDED_CAPACITY],
     len: usize,
 }
 
@@ -431,6 +590,17 @@ pub struct Mixer {
     bus_buffers: [[f32; BLOCK_FRAMES * 2]; GROUPS],
     paused: bool,
     mono_output: bool,
+    spatializer: Spatializer,
+    previous_spatializer: Spatializer,
+    spatializer_crossfade: usize,
+    acoustic: Option<Box<dyn AcousticBackend>>,
+    acoustic_fifo: [f32; ACOUSTIC_BLOCK_FRAMES * 2],
+    acoustic_fifo_read: usize,
+    acoustic_sample_position: u64,
+    /// Mono reverb send of spatial voices for the current block.
+    reverb_bus: [f32; ACOUSTIC_BLOCK_FRAMES],
+    /// Reverb IR the callback currently uses; its source is held by `rve-acoustics`.
+    reverb_ir: Option<ReverbIr>,
     ended: EndedQueue,
     /// Кольца стрим-голосов, которые ждут возврата потоку `rve-audio`.
     retired: [Option<RetiredStream>; RETIRED_CAPACITY],
@@ -457,8 +627,18 @@ impl Mixer {
             bus_buffers: [[0.0; BLOCK_FRAMES * 2]; GROUPS],
             paused: false,
             mono_output: false,
+            spatializer: Spatializer::Hrtf,
+            previous_spatializer: Spatializer::Hrtf,
+            spatializer_crossfade: 0,
+            acoustic: None,
+            acoustic_fifo: [0.0; ACOUSTIC_BLOCK_FRAMES * 2],
+            acoustic_fifo_read: ACOUSTIC_BLOCK_FRAMES,
+            acoustic_sample_position: 0,
+            reverb_bus: [0.0; ACOUSTIC_BLOCK_FRAMES],
+            reverb_ir: None,
             ended: EndedQueue {
                 items: [None; ENDED_CAPACITY],
+                deadlines: [0; ENDED_CAPACITY],
                 len: 0,
             },
             retired: std::array::from_fn(|_| None),
@@ -468,6 +648,113 @@ impl Mixer {
             #[cfg(test)]
             ended_overflows: 0,
         }
+    }
+
+    /// Builds a mixer with pre-created DSP objects; this constructor is called on `rve-audio` Core.
+    pub(crate) fn with_acoustic_backend(
+        device_rate: u32,
+        spatial: Arc<Spatial>,
+        spatializer: Spatializer,
+        acoustic: Box<dyn AcousticBackend>,
+    ) -> Self {
+        debug_assert_eq!(acoustic.sample_rate(), device_rate);
+        let mut mixer = Self::new(device_rate, spatial);
+        mixer.spatializer = spatializer;
+        mixer.previous_spatializer = spatializer;
+        mixer.acoustic = Some(acoustic);
+        mixer
+    }
+
+    pub(crate) fn has_acoustic_backend(&self) -> bool {
+        self.acoustic.is_some()
+    }
+
+    pub(crate) fn acoustic_fifo_empty(&self) -> bool {
+        self.acoustic_fifo_read == ACOUSTIC_BLOCK_FRAMES
+    }
+
+    pub(crate) fn render_with_commands(
+        &mut self,
+        out: &mut [f32],
+        channels: usize,
+        mut apply_commands: impl FnMut(&mut Self),
+    ) {
+        if self.acoustic.is_none() {
+            apply_commands(self);
+            self.render_legacy(out, channels);
+            return;
+        }
+        if channels == 0 {
+            return;
+        }
+        out.fill(0.0);
+        let frames = out.len() / channels;
+        let mut done = 0;
+        while done < frames {
+            if self.acoustic_fifo_empty() {
+                apply_commands(self);
+                self.render_acoustic_block();
+            }
+            let available = ACOUSTIC_BLOCK_FRAMES - self.acoustic_fifo_read;
+            let count = (frames - done).min(available);
+            for index in 0..count {
+                let source = (self.acoustic_fifo_read + index) * 2;
+                let (mut left, mut right) =
+                    (self.acoustic_fifo[source], self.acoustic_fifo[source + 1]);
+                if self.mono_output || channels == 1 {
+                    left = (left + right) * 0.5;
+                    right = left;
+                }
+                let start = (done + index) * channels;
+                let frame = &mut out[start..start + channels];
+                frame[0] = sanitize(left);
+                if channels > 1 {
+                    frame[1] = sanitize(right);
+                }
+            }
+            self.acoustic_fifo_read += count;
+            self.acoustic_sample_position =
+                self.acoustic_sample_position.saturating_add(count as u64);
+            done += count;
+        }
+    }
+
+    fn render_legacy(&mut self, out: &mut [f32], channels: usize) {
+        if channels == 0 {
+            return;
+        }
+        out.fill(0.0);
+        let frames = out.len() / channels;
+        let mut scratch = [0.0f32; BLOCK_FRAMES * 2];
+        let mut done = 0;
+        while done < frames {
+            let count = (frames - done).min(BLOCK_FRAMES);
+            let stereo = &mut scratch[..count * 2];
+            self.render_block(stereo);
+            for index in 0..count {
+                let (mut left, mut right) = (stereo[index * 2], stereo[index * 2 + 1]);
+                if self.mono_output || channels == 1 {
+                    left = (left + right) * 0.5;
+                    right = left;
+                }
+                let start = (done + index) * channels;
+                let frame = &mut out[start..start + channels];
+                if channels == 1 {
+                    frame[0] = sanitize(left);
+                } else {
+                    frame[0] = sanitize(left);
+                    frame[1] = sanitize(right);
+                }
+            }
+            done += count;
+        }
+    }
+
+    fn render_acoustic_block(&mut self) {
+        let mut block = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+        self.render_block(&mut block);
+        self.acoustic_fifo.copy_from_slice(&block);
+        self.acoustic_fifo_read = 0;
     }
 
     /// Применяет команду потока `rve-audio`.
@@ -550,6 +837,18 @@ impl Mixer {
                     .set_with_fade(effects, seconds_to_frames(fade_seconds, self.device_rate));
             }
             MixerCommand::SetMonoOutput(mono) => self.mono_output = mono,
+            MixerCommand::SetSpatializer(spatializer) => {
+                if self.spatializer != spatializer {
+                    if self.spatializer_crossfade > 0 && spatializer == self.previous_spatializer {
+                        self.spatializer = spatializer;
+                        self.spatializer_crossfade = 0;
+                    } else {
+                        self.previous_spatializer = self.spatializer;
+                        self.spatializer = spatializer;
+                        self.spatializer_crossfade = ACOUSTIC_BLOCK_FRAMES;
+                    }
+                }
+            }
             MixerCommand::SetGroupEffects { group, effects } => {
                 self.buses[group_index(group)].set(effects);
             }
@@ -569,6 +868,14 @@ impl Mixer {
             self.push_rejected(playback_id);
             return;
         };
+        let Some(dsp_slot) = self.free_acoustic_slot() else {
+            self.retire_source(playback_id, source);
+            self.push_rejected(playback_id);
+            return;
+        };
+        if let Some(acoustic) = self.acoustic.as_deref_mut() {
+            acoustic.reset_slot(dsp_slot);
+        }
         // Некорректный pitch не должен сделать шаг NaN: голос без конца. Вызовы его уже отклоняют.
         let pitch = if request.pitch.is_finite() && request.pitch > 0.0 {
             request.pitch
@@ -592,11 +899,18 @@ impl Mixer {
             volume: request.volume,
             distances: request.spatial,
             spatial_blend: request.spatial_blend.clamp(0.0, 1.0),
+            reverb_send: request.reverb_send.clamp(0.0, 1.0),
             rolloff: request.rolloff,
             force_mono: request.force_mono,
+            dsp_slot,
+            acoustic_selected: false,
+            direct: DirectParams::NEUTRAL,
+            has_rendered: false,
             emitter_slot: emitter,
+            lane_generation: self.spatial.lane_generation(emitter),
             gain: 0.0,
             lowpass: [0.0; 2],
+            dry_lowpass: [0.0; 2],
             envelope: Envelope::start(fade_in),
             emitter_position: [0.0; 3],
         });
@@ -617,6 +931,14 @@ impl Mixer {
         voice.envelope.stop(self.fade_frames);
         voice.emitter_slot = NO_EMITTER;
         self.tails[tail_slot] = Some(voice);
+    }
+
+    fn free_acoustic_slot(&self) -> Option<usize> {
+        let mut used = [false; ACOUSTIC_DSP_SLOTS];
+        for voice in self.voices.iter().chain(self.tails.iter()).flatten() {
+            used[voice.dsp_slot] = true;
+        }
+        used.iter().position(|used| !used)
     }
 
     fn begin_fade(&mut self, playback_id: PlaybackId, frames: u32) {
@@ -686,33 +1008,136 @@ impl Mixer {
 
     /// Заполняет interleaved-буфер устройства. Моно получает `(L+R)/2`, каналы сверх двух — нули.
     pub fn render(&mut self, out: &mut [f32], channels: usize) {
-        if channels == 0 {
-            return;
-        }
-        out.fill(0.0);
-        let frames = out.len() / channels;
-        let mut scratch = [0.0f32; BLOCK_FRAMES * 2];
-        let mut done = 0;
-        while done < frames {
-            let count = (frames - done).min(BLOCK_FRAMES);
-            let stereo = &mut scratch[..count * 2];
-            self.render_block(stereo);
-            for index in 0..count {
-                let (mut left, mut right) = (stereo[index * 2], stereo[index * 2 + 1]);
-                if self.mono_output || channels == 1 {
-                    left = (left + right) * 0.5;
-                    right = left;
+        self.render_with_commands(out, channels, |_| {});
+    }
+
+    fn select_acoustic_voices(
+        &mut self,
+        listener: Listener,
+    ) -> ([bool; VOICE_SLOTS], [bool; TAIL_SLOTS]) {
+        let mut selected_voices = [false; VOICE_SLOTS];
+        let mut selected_tails = [false; TAIL_SLOTS];
+        let mut best_scores = [f32::NEG_INFINITY; MAX_STEAM_AUDIO_VOICES];
+        let mut best_slots = [(false, 0usize); MAX_STEAM_AUDIO_VOICES];
+        for (is_tail, voices) in [(false, &mut self.voices), (true, &mut self.tails)] {
+            for (slot, voice) in voices.iter_mut().enumerate() {
+                let Some(voice) = voice else { continue };
+                if voice.spatial_blend <= 0.0 || voice.distances.is_none() {
+                    continue;
                 }
-                let start = (done + index) * channels;
-                let frame = &mut out[start..start + channels];
-                if channels == 1 {
-                    frame[0] = sanitize(left);
-                } else {
-                    frame[0] = sanitize(left);
-                    frame[1] = sanitize(right);
+                if let Some(emitter) = self.spatial.emitter(voice.emitter_slot) {
+                    voice.emitter_position = emitter;
+                }
+                let gains = spatial_gains(
+                    voice.emitter_position,
+                    listener,
+                    voice.distances.expect("spatial voice checked above"),
+                    voice.spatial_blend,
+                    voice.rolloff,
+                );
+                let offset = [
+                    voice.emitter_position[0] - listener.0[0],
+                    voice.emitter_position[1] - listener.0[1],
+                    voice.emitter_position[2] - listener.0[2],
+                ];
+                let distance =
+                    (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
+                let hrtf_attenuation = 1.0
+                    + (distance_curve(
+                        distance,
+                        voice.distances.expect("spatial voice checked above"),
+                        voice.rolloff,
+                    ) - 1.0)
+                        * voice.spatial_blend;
+                let attenuation = match self.spatializer {
+                    Spatializer::Hrtf => hrtf_attenuation,
+                    Spatializer::Panning => gains.attenuation,
+                };
+                let score =
+                    (voice.volume * voice.envelope.level * attenuation * voice.direct.audibility())
+                        .max(0.0)
+                        * if voice.acoustic_selected {
+                            1.0 + ACOUSTIC_SELECTION_HYSTERESIS
+                        } else {
+                            1.0
+                        };
+                if let Some(index) = best_scores.iter().position(|best| score > *best) {
+                    for next in (index + 1..MAX_STEAM_AUDIO_VOICES).rev() {
+                        best_scores[next] = best_scores[next - 1];
+                        best_slots[next] = best_slots[next - 1];
+                    }
+                    best_scores[index] = score;
+                    best_slots[index] = (is_tail, slot);
                 }
             }
-            done += count;
+        }
+        for (index, &(is_tail, slot)) in best_slots.iter().enumerate() {
+            if best_scores[index] == f32::NEG_INFINITY {
+                break;
+            }
+            if is_tail {
+                selected_tails[slot] = true;
+            } else {
+                selected_voices[slot] = true;
+            }
+        }
+        (selected_voices, selected_tails)
+    }
+
+    /// Takes the latest direct-path results and reverb IR published by `rve-acoustics`.
+    /// Results for another voice, lane owner or output device are ignored.
+    fn receive_simulation(&mut self) {
+        let Some(backend) = self.acoustic.as_deref() else {
+            return;
+        };
+        let device_generation = backend.device_generation();
+        for voice in self.voices.iter_mut().flatten() {
+            if voice.distances.is_none() || voice.emitter_slot == NO_EMITTER {
+                continue;
+            }
+            let Some((tag, params)) = self.spatial.direct(voice.emitter_slot) else {
+                continue;
+            };
+            if tag
+                == (DirectTag {
+                    lane_generation: voice.lane_generation,
+                    device_generation,
+                })
+            {
+                voice.direct = params;
+            }
+        }
+        if let Some(ir) = self.spatial.reverb()
+            && ir.device_generation == device_generation
+            && self.reverb_ir.map(|current| current.serial) != Some(ir.serial)
+        {
+            self.reverb_ir = Some(ir);
+            self.spatial.acknowledge_reverb(ir.serial);
+        }
+    }
+
+    /// Sends the block's reverb bus through the listener-centric IR into the master mix.
+    fn mix_reverb(&mut self, stereo: &mut [f32], listener: Listener) {
+        let (Some(backend), Some(ir)) = (self.acoustic.as_deref_mut(), self.reverb_ir) else {
+            return;
+        };
+        let right = listener.1;
+        let ahead = listener.2;
+        let up = [
+            right[1] * ahead[2] - right[2] * ahead[1],
+            right[2] * ahead[0] - right[0] * ahead[2],
+            right[0] * ahead[1] - right[1] * ahead[0],
+        ];
+        let mut wet = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+        backend.process_reverb(
+            &ir,
+            self.spatializer,
+            (right, up, ahead),
+            &self.reverb_bus,
+            &mut wet,
+        );
+        for (out, value) in stereo.iter_mut().zip(wet) {
+            *out += value;
         }
     }
 
@@ -727,36 +1152,149 @@ impl Mixer {
             self.listener = listener;
         }
         let listener = self.listener;
+        let acoustic_active = self.acoustic.is_some() && frames == ACOUSTIC_BLOCK_FRAMES;
+        if acoustic_active {
+            self.receive_simulation();
+        }
+        self.reverb_bus.fill(0.0);
+        let (selected_voices, selected_tails) = if acoustic_active {
+            self.select_acoustic_voices(listener)
+        } else {
+            ([false; VOICE_SLOTS], [false; TAIL_SLOTS])
+        };
+        let spatializer = self.spatializer;
         for buffer in &mut self.bus_buffers {
             buffer[..samples].fill(0.0);
         }
-        for slot in 0..VOICE_SLOTS {
+        for (slot, &selected) in selected_voices.iter().enumerate() {
             let Some(voice) = self.voices[slot].as_mut() else {
                 continue;
             };
+            let dsp_slot = voice.dsp_slot;
             let group = group_index(voice.group);
+            let group_gain = send_group_gain(&self.group_gains, group);
             let bus = &mut self.bus_buffers[group][..samples];
-            if mix_voice(voice, bus, frames, 1.0, &self.spatial, listener) {
+            let route_transition = if acoustic_active {
+                self.acoustic.as_deref_mut().and_then(|backend| {
+                    update_acoustic_route(voice, selected, backend, spatializer)
+                })
+            } else {
+                None
+            }
+            .filter(|_| voice.has_rendered);
+            let ended_at = if selected || route_transition.is_some() {
+                mix_voice_acoustic(
+                    voice,
+                    bus,
+                    &self.spatial,
+                    listener,
+                    self.acoustic.as_deref_mut().expect("backend selected"),
+                    &mut self.reverb_bus,
+                    AcousticMixConfig {
+                        slot: dsp_slot,
+                        spatializer: self.spatializer,
+                        previous_spatializer: self.previous_spatializer,
+                        crossfade_remaining: self.spatializer_crossfade,
+                        route_transition,
+                        group_gain,
+                    },
+                )
+            } else if acoustic_active && voice.distances.is_some() {
+                let direct = voice.direct.audibility();
+                let reverb = Some((&mut self.reverb_bus, group_gain));
+                mix_voice(
+                    voice,
+                    bus,
+                    frames,
+                    Some(direct),
+                    &self.spatial,
+                    listener,
+                    reverb,
+                )
+            } else {
+                mix_voice(voice, bus, frames, None, &self.spatial, listener, None)
+            };
+            voice.has_rendered = true;
+            if let Some(ended_at) = ended_at {
                 let voice = self.voices[slot].take().expect("голос найден выше");
-                self.push_ended(voice.playback_id);
+                if acoustic_active {
+                    self.push_ended_after(voice.playback_id, ended_at + 1);
+                } else {
+                    self.push_ended(voice.playback_id);
+                }
                 self.retire(voice);
             }
         }
-        for slot in 0..TAIL_SLOTS {
+        for (slot, &selected) in selected_tails.iter().enumerate() {
             let Some(voice) = self.tails[slot].as_mut() else {
                 continue;
             };
+            let dsp_slot = voice.dsp_slot;
             let group = group_index(voice.group);
+            let group_gain = send_group_gain(&self.group_gains, group);
             let bus = &mut self.bus_buffers[group][..samples];
-            if mix_voice(voice, bus, frames, 1.0, &self.spatial, listener) {
+            let route_transition = if acoustic_active {
+                self.acoustic.as_deref_mut().and_then(|backend| {
+                    update_acoustic_route(voice, selected, backend, spatializer)
+                })
+            } else {
+                None
+            }
+            .filter(|_| voice.has_rendered);
+            let ended_at = if selected || route_transition.is_some() {
+                mix_voice_acoustic(
+                    voice,
+                    bus,
+                    &self.spatial,
+                    listener,
+                    self.acoustic.as_deref_mut().expect("backend selected"),
+                    &mut self.reverb_bus,
+                    AcousticMixConfig {
+                        slot: dsp_slot,
+                        spatializer: self.spatializer,
+                        previous_spatializer: self.previous_spatializer,
+                        crossfade_remaining: self.spatializer_crossfade,
+                        route_transition,
+                        group_gain,
+                    },
+                )
+            } else if acoustic_active && voice.distances.is_some() {
+                let direct = voice.direct.audibility();
+                let reverb = Some((&mut self.reverb_bus, group_gain));
+                mix_voice(
+                    voice,
+                    bus,
+                    frames,
+                    Some(direct),
+                    &self.spatial,
+                    listener,
+                    reverb,
+                )
+            } else {
+                mix_voice(voice, bus, frames, None, &self.spatial, listener, None)
+            };
+            voice.has_rendered = true;
+            if let Some(ended_at) = ended_at {
                 let voice = self.tails[slot].take().expect("хвост найден выше");
-                self.push_ended(voice.playback_id);
+                if acoustic_active {
+                    self.push_ended_after(voice.playback_id, ended_at + 1);
+                } else {
+                    self.push_ended(voice.playback_id);
+                }
                 self.retire(voice);
             }
+        }
+        if acoustic_active {
+            self.spatializer_crossfade = self
+                .spatializer_crossfade
+                .saturating_sub(ACOUSTIC_BLOCK_FRAMES);
         }
         // Голоса группы Master идут прямо в сумму; шина Master обрабатывает её целиком.
         for (out, value) in stereo.iter_mut().zip(&self.bus_buffers[0][..samples]) {
             *out += value;
+        }
+        if acoustic_active {
+            self.mix_reverb(stereo, listener);
         }
         for group in 1..GROUPS {
             let bus = &mut self.bus_buffers[group][..samples];
@@ -780,8 +1318,25 @@ impl Mixer {
 
     fn push_ended(&mut self, id: PlaybackId) {
         if self.ended.len < ENDED_CAPACITY {
-            self.ended.items[self.ended.len] = Some(PlaybackEvent::Ended(id));
-            self.ended.len += 1;
+            let index = self.ended.len;
+            self.ended.items[index] = Some(PlaybackEvent::Ended(id));
+            self.ended.deadlines[index] = 0;
+            self.ended.len = index + 1;
+        } else {
+            #[cfg(test)]
+            {
+                self.ended_overflows += 1;
+            }
+        }
+    }
+
+    fn push_ended_after(&mut self, id: PlaybackId, frames: usize) {
+        if self.ended.len < ENDED_CAPACITY {
+            let index = self.ended.len;
+            self.ended.items[index] = Some(PlaybackEvent::Ended(id));
+            self.ended.deadlines[index] =
+                self.acoustic_sample_position.saturating_add(frames as u64);
+            self.ended.len = index + 1;
         } else {
             #[cfg(test)]
             {
@@ -792,8 +1347,10 @@ impl Mixer {
 
     fn push_rejected(&mut self, id: PlaybackId) {
         if self.ended.len < ENDED_CAPACITY {
-            self.ended.items[self.ended.len] = Some(PlaybackEvent::StartRejected(id));
-            self.ended.len += 1;
+            let index = self.ended.len;
+            self.ended.items[index] = Some(PlaybackEvent::StartRejected(id));
+            self.ended.deadlines[index] = self.acoustic_sample_position;
+            self.ended.len = index + 1;
         } else {
             #[cfg(test)]
             {
@@ -804,21 +1361,26 @@ impl Mixer {
 
     /// Передаёт завершённые голоса в `send`, пока тот возвращает `true`. Непереданные остаются в очереди.
     pub(crate) fn drain_ended(&mut self, mut send: impl FnMut(PlaybackEvent) -> bool) {
-        let mut sent = 0;
-        while sent < self.ended.len {
-            let Some(id) = self.ended.items[sent] else {
-                break;
-            };
-            if !send(id) {
-                break;
+        let mut read = 0;
+        let mut write = 0;
+        let mut can_send = true;
+        while read < self.ended.len {
+            let event = self.ended.items[read].expect("occupied ended queue slot");
+            let eligible = self.ended.deadlines[read] <= self.acoustic_sample_position;
+            let sent = eligible && can_send && send(event);
+            if eligible && !sent {
+                can_send = false;
             }
-            sent += 1;
+            if !sent {
+                self.ended.items[write] = Some(event);
+                self.ended.deadlines[write] = self.ended.deadlines[read];
+                write += 1;
+            }
+            read += 1;
         }
-        self.ended.items.copy_within(sent..self.ended.len, 0);
-        for item in &mut self.ended.items[self.ended.len - sent..self.ended.len] {
-            *item = None;
-        }
-        self.ended.len -= sent;
+        self.ended.items[write..self.ended.len].fill(None);
+        self.ended.deadlines[write..self.ended.len].fill(0);
+        self.ended.len = write;
     }
 
     /// Текущий множитель группы для тестов и отладки.
@@ -846,6 +1408,10 @@ impl Mixer {
     pub(crate) fn ended_overflows(&self) -> usize {
         self.ended_overflows
     }
+
+    pub(crate) fn take_acoustic_backend(&mut self) -> Option<Box<dyn AcousticBackend>> {
+        self.acoustic.take()
+    }
 }
 
 fn seconds_to_frames(seconds: f32, rate: u32) -> u32 {
@@ -864,15 +1430,28 @@ fn pull_frame(reader: &mut StreamReader) -> Frame {
     }
 }
 
-/// Mixes one voice into `stereo` and reports whether it has finished.
+/// Множитель группы голоса для посыла в reverb: wet-сигнал минует шины групп, кроме Master,
+/// которая обрабатывает общую сумму вместе с ним.
+fn send_group_gain(group_gains: &[GainRamp; GROUPS], group: usize) -> f32 {
+    if group == 0 {
+        1.0
+    } else {
+        group_gains[group].current
+    }
+}
+
+/// Mixes one voice into `stereo` and reports whether it has finished. With acoustics active,
+/// `spatial_direct` attenuates only the spatial share; the gain ramp stays before the direct
+/// effect and `reverb` takes the same send whether the voice is in the acoustic pool or not.
 fn mix_voice(
     voice: &mut Voice,
     stereo: &mut [f32],
     frames: usize,
-    base_gain: f32,
+    spatial_direct: Option<f32>,
     spatial: &Spatial,
     listener: Listener,
-) -> bool {
+    mut reverb: Option<(&mut [f32; ACOUSTIC_BLOCK_FRAMES], f32)>,
+) -> Option<usize> {
     let gains = match voice.distances {
         Some(distances) => {
             if let Some(emitter) = spatial.emitter(voice.emitter_slot) {
@@ -888,10 +1467,10 @@ fn mix_voice(
         }
         None => SpatialGains::FLAT,
     };
-    let target = base_gain * voice.volume * gains.attenuation;
+    let target = voice.volume * gains.attenuation;
     let start_gain = voice.gain;
     if voice.envelope.silent() {
-        return true;
+        return Some(0);
     }
     // Доля моно-сведения до панорамы: force_mono — полностью; пространственный голос — по
     // spatial_blend, чтобы стерео плавно переходило в моно; 2D-голос сохраняет стерео.
@@ -902,27 +1481,275 @@ fn mix_voice(
     } else {
         0.0
     };
-    let mut finished = false;
-
+    let blend = if voice.distances.is_some() {
+        voice.spatial_blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     for index in 0..frames {
         let ramp = (index + 1) as f32 / frames as f32;
         let gain = (start_gain + (target - start_gain) * ramp) * voice.envelope.level;
         let ((source_left, source_right), ended) = voice.next_frame();
         let mono = (source_left + source_right) * 0.5;
-        let mut left = source_left + (mono - source_left) * mono_mix;
-        let mut right = source_right + (mono - source_right) * mono_mix;
-        left = voice.lowpass_step(0, left, gains.lowpass);
-        right = voice.lowpass_step(1, right, gains.lowpass);
-        stereo[index * 2] += left * gain * gains.left;
-        stereo[index * 2 + 1] += right * gain * gains.right;
+        let left = source_left + (mono - source_left) * mono_mix;
+        let right = source_right + (mono - source_right) * mono_mix;
+        if let Some(direct_gain) = spatial_direct {
+            let dry_left = if voice.force_mono { mono } else { source_left };
+            let dry_right = if voice.force_mono { mono } else { source_right };
+            let (dry_left, pan_left) = voice.lowpass_step_pair(0, dry_left, left, gains.lowpass);
+            let (dry_right, pan_right) =
+                voice.lowpass_step_pair(1, dry_right, right, gains.lowpass);
+            let pan_mono = (pan_left + pan_right) * 0.5;
+            stereo[index * 2] += dry_left * (1.0 - blend) * gain
+                + pan_mono * blend * gain * gains.pan_left * direct_gain;
+            stereo[index * 2 + 1] += dry_right * (1.0 - blend) * gain
+                + pan_mono * blend * gain * gains.pan_right * direct_gain;
+        } else {
+            let left = voice.lowpass_step(0, left, gains.lowpass);
+            let right = voice.lowpass_step(1, right, gains.lowpass);
+            stereo[index * 2] += left * gain * gains.left;
+            stereo[index * 2 + 1] += right * gain * gains.right;
+        }
+        if let Some((reverb, group_gain)) = reverb.as_mut() {
+            reverb[index] += mono
+                * voice.spatial_blend
+                * voice.volume
+                * gains.attenuation
+                * voice.envelope.level
+                * *group_gain
+                * voice.reverb_send;
+        }
 
         if ended || voice.envelope.advance() {
-            finished = true;
+            voice.gain = target;
+            return Some(index);
+        }
+    }
+    voice.gain = target;
+    None
+}
+
+#[derive(Clone, Copy)]
+struct AcousticRouteTransition {
+    from: bool,
+    to: bool,
+}
+
+fn update_acoustic_route(
+    voice: &mut Voice,
+    selected: bool,
+    backend: &mut dyn AcousticBackend,
+    spatializer: Spatializer,
+) -> Option<AcousticRouteTransition> {
+    let from = voice.acoustic_selected;
+    if from == selected {
+        return None;
+    }
+    if selected {
+        backend.reset_effect(voice.dsp_slot, spatializer);
+    }
+    voice.acoustic_selected = selected;
+    Some(AcousticRouteTransition { from, to: selected })
+}
+
+#[derive(Clone, Copy)]
+struct AcousticMixConfig {
+    slot: usize,
+    spatializer: Spatializer,
+    previous_spatializer: Spatializer,
+    crossfade_remaining: usize,
+    route_transition: Option<AcousticRouteTransition>,
+    /// Group gain of the voice for its reverb send.
+    group_gain: f32,
+}
+
+fn mix_voice_acoustic(
+    voice: &mut Voice,
+    stereo: &mut [f32],
+    spatial: &Spatial,
+    listener: Listener,
+    backend: &mut dyn AcousticBackend,
+    reverb: &mut [f32; ACOUSTIC_BLOCK_FRAMES],
+    config: AcousticMixConfig,
+) -> Option<usize> {
+    let distances = voice.distances?;
+    if let Some(emitter) = spatial.emitter(voice.emitter_slot) {
+        voice.emitter_position = emitter;
+    }
+    let gains = spatial_gains(
+        voice.emitter_position,
+        listener,
+        distances,
+        voice.spatial_blend,
+        voice.rolloff,
+    );
+    let offset = [
+        voice.emitter_position[0] - listener.0[0],
+        voice.emitter_position[1] - listener.0[1],
+        voice.emitter_position[2] - listener.0[2],
+    ];
+    let distance = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
+    let up = [
+        listener.1[1] * listener.2[2] - listener.1[2] * listener.2[1],
+        listener.1[2] * listener.2[0] - listener.1[0] * listener.2[2],
+        listener.1[0] * listener.2[1] - listener.1[1] * listener.2[0],
+    ];
+    let direction = if distance > f32::EPSILON && distance.is_finite() {
+        [
+            dot(offset, listener.1) / distance,
+            dot(offset, up) / distance,
+            -dot(offset, listener.2) / distance,
+        ]
+    } else {
+        [0.0, 0.0, -1.0]
+    };
+    let blend = voice.spatial_blend.clamp(0.0, 1.0);
+    let hrtf_curve = distance_curve(distance, distances, voice.rolloff);
+    let hrtf_target = voice.volume * (1.0 + (hrtf_curve - 1.0) * blend);
+    // Simulated occlusion is applied by the backend on the acoustic route; the panning
+    // crossfade signal takes it as a scalar, like `mix_voice` outside the Steam Audio pool.
+    let panning_target = voice.volume * gains.attenuation;
+    let direct_gain = voice.direct.audibility();
+    let acoustic_target = match config.spatializer {
+        Spatializer::Hrtf => hrtf_target,
+        Spatializer::Panning => panning_target,
+    };
+    let target = config
+        .route_transition
+        .filter(|transition| !transition.to)
+        .map_or(acoustic_target, |_| panning_target);
+    let start_gain = voice.gain;
+    if voice.envelope.silent() {
+        return Some(0);
+    }
+
+    let frames = stereo.len() / 2;
+    let mut hrtf_input = [0.0; ACOUSTIC_BLOCK_FRAMES];
+    let mut panning_input = [0.0; ACOUSTIC_BLOCK_FRAMES];
+    let mut hrtf_dry = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    let mut panning_dry = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    let mut panning = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    let mut finished_at = None;
+    for index in 0..frames {
+        let ramp = (index + 1) as f32 / frames as f32;
+        let hrtf_gain = (start_gain + (hrtf_target - start_gain) * ramp) * voice.envelope.level;
+        let panning_gain =
+            (start_gain + (panning_target - start_gain) * ramp) * voice.envelope.level;
+        let ((source_left, source_right), ended) = voice.next_frame();
+        let mono = (source_left + source_right) * 0.5;
+        let dry_left = if voice.force_mono { mono } else { source_left };
+        let dry_right = if voice.force_mono { mono } else { source_right };
+        let mono_mix = if voice.force_mono { 1.0 } else { blend };
+        let pan_source_left = source_left + (mono - source_left) * mono_mix;
+        let pan_source_right = source_right + (mono - source_right) * mono_mix;
+        let (dry_pan_left, pan_left) =
+            voice.lowpass_step_pair(0, dry_left, pan_source_left, gains.lowpass);
+        let (dry_pan_right, pan_right) =
+            voice.lowpass_step_pair(1, dry_right, pan_source_right, gains.lowpass);
+        let pan_mono = (pan_left + pan_right) * 0.5;
+        panning[index * 2] = dry_pan_left * (1.0 - blend) * panning_gain
+            + pan_mono * blend * panning_gain * gains.pan_left * direct_gain;
+        panning[index * 2 + 1] = dry_pan_right * (1.0 - blend) * panning_gain
+            + pan_mono * blend * panning_gain * gains.pan_right * direct_gain;
+        hrtf_input[index] = mono * blend * hrtf_gain;
+        hrtf_dry[index * 2] = dry_left * (1.0 - blend) * hrtf_gain;
+        hrtf_dry[index * 2 + 1] = dry_right * (1.0 - blend) * hrtf_gain;
+        panning_input[index] = pan_mono * blend * panning_gain;
+        panning_dry[index * 2] = dry_pan_left * (1.0 - blend) * panning_gain;
+        panning_dry[index * 2 + 1] = dry_pan_right * (1.0 - blend) * panning_gain;
+        reverb[index] += mono
+            * blend
+            * panning_target
+            * voice.envelope.level
+            * config.group_gain
+            * voice.reverb_send;
+        if ended || voice.envelope.advance() {
+            finished_at = Some(index);
             break;
         }
     }
     voice.gain = target;
-    finished
+
+    let spatializer_transition =
+        config.crossfade_remaining > 0 && config.previous_spatializer != config.spatializer;
+    if spatializer_transition
+        && !config
+            .route_transition
+            .is_some_and(|transition| !transition.from && transition.to)
+    {
+        backend.reset_effect(config.slot, config.spatializer);
+    }
+    let mut processed = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    let mut previous = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    let (previous_input, previous_dry) = match config.previous_spatializer {
+        Spatializer::Hrtf => (&hrtf_input, &hrtf_dry),
+        Spatializer::Panning => (&panning_input, &panning_dry),
+    };
+    let (current_input, current_dry) = match config.spatializer {
+        Spatializer::Hrtf => (&hrtf_input, &hrtf_dry),
+        Spatializer::Panning => (&panning_input, &panning_dry),
+    };
+    if spatializer_transition {
+        backend.process_voice_pair(
+            config.slot,
+            config.previous_spatializer,
+            config.spatializer,
+            direction,
+            &voice.direct,
+            (previous_input, current_input),
+            (&mut previous, &mut processed),
+        );
+    } else {
+        backend.process_voice(
+            config.slot,
+            config.spatializer,
+            direction,
+            &voice.direct,
+            current_input,
+            &mut processed,
+        );
+    }
+    let audible_frames = finished_at.map_or(frames, |frame| frame + 1);
+    for index in 0..audible_frames {
+        let spatializer_amount = if spatializer_transition {
+            (ACOUSTIC_BLOCK_FRAMES - config.crossfade_remaining + index + 1) as f32
+                / ACOUSTIC_BLOCK_FRAMES as f32
+        } else {
+            1.0
+        };
+        let dry_left = if spatializer_transition {
+            previous_dry[index * 2]
+                + (current_dry[index * 2] - previous_dry[index * 2]) * spatializer_amount
+        } else {
+            current_dry[index * 2]
+        };
+        let dry_right = if spatializer_transition {
+            previous_dry[index * 2 + 1]
+                + (current_dry[index * 2 + 1] - previous_dry[index * 2 + 1]) * spatializer_amount
+        } else {
+            current_dry[index * 2 + 1]
+        };
+        let acoustic_left = previous[index * 2]
+            + (processed[index * 2] - previous[index * 2]) * spatializer_amount
+            + dry_left;
+        let acoustic_right = previous[index * 2 + 1]
+            + (processed[index * 2 + 1] - previous[index * 2 + 1]) * spatializer_amount
+            + dry_right;
+        let route_amount = config.route_transition.map_or(1.0, |transition| {
+            let amount = (index + 1) as f32 / ACOUSTIC_BLOCK_FRAMES as f32;
+            match (transition.from, transition.to) {
+                (false, true) => amount,
+                (true, false) => 1.0 - amount,
+                _ if transition.to => 1.0,
+                _ => 0.0,
+            }
+        });
+        stereo[index * 2] +=
+            panning[index * 2] + (acoustic_left - panning[index * 2]) * route_amount;
+        stereo[index * 2 + 1] +=
+            panning[index * 2 + 1] + (acoustic_right - panning[index * 2 + 1]) * route_amount;
+    }
+    finished_at
 }
 
 fn sample(clip: &Clip, channels: usize, position: f64, looping: bool) -> (f32, f32) {
@@ -956,6 +1783,8 @@ fn sample(clip: &Clip, channels: usize, position: f64, looping: bool) -> (f32, f
 pub(crate) struct SpatialGains {
     pub(crate) left: f32,
     pub(crate) right: f32,
+    pub(crate) pan_left: f32,
+    pub(crate) pan_right: f32,
     pub(crate) attenuation: f32,
     /// Коэффициент one-pole фильтра; `1` — без фильтрации.
     lowpass: f32,
@@ -966,6 +1795,8 @@ impl SpatialGains {
     const FLAT: Self = Self {
         left: 1.0,
         right: 1.0,
+        pan_left: std::f32::consts::FRAC_1_SQRT_2,
+        pan_right: std::f32::consts::FRAC_1_SQRT_2,
         attenuation: 1.0,
         lowpass: 1.0,
     };
@@ -987,10 +1818,7 @@ pub(crate) fn spatial_gains(
         emitter[2] - position[2],
     ];
     let distance = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]).sqrt();
-    let curve = match rolloff {
-        Rolloff::Inverse => attenuation(distance, distances),
-        Rolloff::Linear => linear_attenuation(distance, distances),
-    };
+    let curve = distance_curve(distance, distances, rolloff);
     let (pan_left, pan_right, attenuated, lowpass) =
         if distance <= f32::EPSILON || distance.is_nan() {
             (
@@ -1020,8 +1848,17 @@ pub(crate) fn spatial_gains(
     SpatialGains {
         left: mix(pan_left),
         right: mix(pan_right),
+        pan_left,
+        pan_right,
         attenuation: mix(attenuated),
         lowpass: mix(lowpass),
+    }
+}
+
+fn distance_curve(distance: f32, distances: Distances, rolloff: Rolloff) -> f32 {
+    match rolloff {
+        Rolloff::Inverse => attenuation(distance, distances),
+        Rolloff::Linear => linear_attenuation(distance, distances),
     }
 }
 
@@ -1105,6 +1942,28 @@ impl Voice {
             *state += alpha * (input - *state);
         }
         *state
+    }
+
+    /// Фильтрует dry-долю собственным состоянием `dry_lowpass`, панорамную — состоянием `lowpass`.
+    /// Так установившийся dry не сходится к уровню панорамы с моно-смесью.
+    fn lowpass_step_pair(
+        &mut self,
+        channel: usize,
+        dry_input: f32,
+        panning_input: f32,
+        alpha: f32,
+    ) -> (f32, f32) {
+        let dry_state = &mut self.dry_lowpass[channel];
+        if !dry_state.is_finite() {
+            *dry_state = dry_input;
+        }
+        if alpha >= 1.0 {
+            *dry_state = dry_input;
+        } else {
+            *dry_state += alpha * (dry_input - *dry_state);
+        }
+        let dry = *dry_state;
+        (dry, self.lowpass_step(channel, panning_input, alpha))
     }
 }
 

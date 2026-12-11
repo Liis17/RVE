@@ -1,6 +1,10 @@
 #[cfg(windows)]
 use engine_files::strip_windows_verbatim_prefix;
-use engine_project::{PREFAB_CATALOG_FILE_NAME, PREFAB_CATALOG_RELEASE_PATH};
+#[cfg(target_os = "macos")]
+use engine_project::STEAM_AUDIO_MACOS_LIBRARY_FILE_NAME;
+#[cfg(windows)]
+use engine_project::STEAM_AUDIO_WINDOWS_LIBRARY_FILE_NAME;
+use engine_project::{AudioSettings, PREFAB_CATALOG_FILE_NAME, PREFAB_CATALOG_RELEASE_PATH};
 use engine_resources::SourceMode;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -177,6 +181,31 @@ impl Layout {
             None
         }
     }
+
+    pub fn steam_audio_library_path(
+        &self,
+        settings: &AudioSettings,
+    ) -> Result<Option<PathBuf>, String> {
+        let root = self
+            .bootstrap
+            .parent()
+            .ok_or_else(|| "Steam Audio library project root is unavailable".to_owned())?;
+        if self.source_mode == SourceMode::Registry {
+            #[cfg(windows)]
+            return Ok(settings
+                .steam_audio_windows
+                .as_ref()
+                .map(|_| root.join(STEAM_AUDIO_WINDOWS_LIBRARY_FILE_NAME)));
+            #[cfg(target_os = "macos")]
+            return Ok(settings
+                .steam_audio_macos
+                .as_ref()
+                .map(|_| root.join(STEAM_AUDIO_MACOS_LIBRARY_FILE_NAME)));
+            #[cfg(not(any(windows, target_os = "macos")))]
+            return Ok(None);
+        }
+        settings.steam_audio_library_path(root)
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +214,7 @@ mod tests {
         Layout, PrefabCatalogLocation, ProjectSettingsLocation, app_bundle_resources,
         server_release_root,
     };
+    use engine_project::AudioSettings;
     use engine_resources::SourceMode;
     use std::path::Path;
 
@@ -243,6 +273,87 @@ mod tests {
             layout.prefab_catalog,
             PrefabCatalogLocation::Resource("/rve/prefabs.toml")
         );
+    }
+
+    #[test]
+    fn steam_audio_library_path_stays_inside_the_project_directory() {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("rve-steam-audio-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let layout = Layout::dev(&root);
+        let mut settings = AudioSettings::default();
+        if cfg!(windows) {
+            settings.steam_audio_windows = Some("vendor/phonon.dll".to_owned());
+        } else {
+            settings.steam_audio_macos = Some("vendor/libphonon.dylib".to_owned());
+        }
+        let path = layout
+            .steam_audio_library_path(&settings)
+            .unwrap()
+            .expect("configured library path");
+        let expected_name = if cfg!(windows) {
+            "vendor/phonon.dll"
+        } else {
+            "vendor/libphonon.dylib"
+        };
+        assert_eq!(
+            path,
+            std::fs::canonicalize(&root).unwrap().join(expected_name)
+        );
+
+        if cfg!(windows) {
+            settings.steam_audio_windows = Some("../phonon.dll".to_owned());
+        } else {
+            settings.steam_audio_macos = Some("../libphonon.dylib".to_owned());
+        }
+        assert!(layout.steam_audio_library_path(&settings).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn release_steam_audio_path_uses_the_platform_filename() {
+        let layout = Layout::release(Path::new("/opt/game"));
+        let settings = AudioSettings {
+            steam_audio_windows: Some("vendor/custom.dll".to_owned()),
+            steam_audio_macos: Some("vendor/custom.dylib".to_owned()),
+            ..AudioSettings::default()
+        };
+
+        #[cfg(windows)]
+        assert_eq!(
+            layout.steam_audio_library_path(&settings).unwrap(),
+            Some(Path::new("/opt/game/Engine/phonon.dll").into())
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            layout.steam_audio_library_path(&settings).unwrap(),
+            Some(Path::new("/opt/game/Engine/libphonon.dylib").into())
+        );
+        #[cfg(not(any(windows, target_os = "macos")))]
+        assert_eq!(layout.steam_audio_library_path(&settings).unwrap(), None);
+    }
+
+    #[test]
+    fn release_steam_audio_path_is_absent_without_the_platform_setting() {
+        let layout = Layout::release(Path::new("/opt/game"));
+        let mut settings = AudioSettings::default();
+
+        assert_eq!(layout.steam_audio_library_path(&settings).unwrap(), None);
+
+        #[cfg(windows)]
+        {
+            settings.steam_audio_macos = Some("vendor/libphonon.dylib".to_owned());
+            assert_eq!(layout.steam_audio_library_path(&settings).unwrap(), None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            settings.steam_audio_windows = Some("vendor/phonon.dll".to_owned());
+            assert_eq!(layout.steam_audio_library_path(&settings).unwrap(), None);
+        }
     }
 
     #[test]

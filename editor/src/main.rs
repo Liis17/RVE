@@ -2,6 +2,7 @@
 // Release-сборка на Windows запускается без отдельного окна консоли.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod acoustic_bake;
 mod app;
 mod asset_refs;
 mod asset_watch;

@@ -1,6 +1,10 @@
 //! TOML-документы сцен и их проверенная схема, независимая от renderer.
 
 use crate::CameraSettings;
+use crate::acoustics::{
+    AcousticProbesComponent, AcousticShapeComponent, validate_acoustic_probes,
+    validate_acoustic_shape,
+};
 use crate::animation::{AnimatorComponent, validate_animator};
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
@@ -71,6 +75,9 @@ pub struct SceneDocument {
     /// Результат [`crate::prefab::expand`]: id объектов могут содержать точки.
     #[serde(skip)]
     pub(crate) expanded: bool,
+    /// Id объекта раскрытого документа → id корня его ближайшего объемлющего экземпляра.
+    #[serde(skip)]
+    pub(crate) instance_roots: std::collections::BTreeMap<String, String>,
 }
 
 /// Вид документа: сцена или префаб `.rveprefab`.
@@ -363,6 +370,12 @@ impl SceneDocument {
             }
             if let Some(zone) = &object.audio_zone {
                 validate_audio_zone(source, &object.id, &asset_paths, zone)?;
+            }
+            if let Some(shape) = &object.acoustic_shape {
+                validate_acoustic_shape(source, &object.id, &asset_paths, shape)?;
+            }
+            if let Some(probes) = &object.acoustic_probes {
+                validate_acoustic_probes(source, &object.id, probes)?;
             }
             if let Some(animator) = &object.animator {
                 validate_animator(source, object, &asset_paths, animator)?;
@@ -702,6 +715,10 @@ pub struct SceneObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_zone: Option<AudioZoneComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustic_shape: Option<AcousticShapeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustic_probes: Option<AcousticProbesComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -741,6 +758,8 @@ impl Default for SceneObject {
             character_controller: None,
             audio_source: None,
             audio_zone: None,
+            acoustic_shape: None,
+            acoustic_probes: None,
             animator: None,
             particle_emitter: None,
             network_identity: None,

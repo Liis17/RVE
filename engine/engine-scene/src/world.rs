@@ -1,6 +1,7 @@
 //! Runtime-данные сцены и подготовка кадра без зависимости от renderer.
 
 use crate::CameraSettings;
+use crate::acoustics::{AcousticProbesComponent, AcousticShapeComponent};
 use crate::animation::AnimatorComponent;
 use crate::audio::AudioSourceComponent;
 use crate::audio_zone::AudioZoneComponent;
@@ -270,6 +271,8 @@ pub struct WorldObject {
     pub character_controller: Option<CharacterControllerComponent>,
     pub audio_source: Option<AudioSourceComponent>,
     pub audio_zone: Option<AudioZoneComponent>,
+    pub acoustic_shape: Option<AcousticShapeComponent>,
+    pub acoustic_probes: Option<AcousticProbesComponent>,
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
     pub network_identity: Option<NetworkIdentityComponent>,
@@ -411,6 +414,9 @@ pub struct World {
     asset_paths: Vec<VirtualPath>,
     /// Material assets declared by each spawned prefab instance, shared by its objects.
     spawned_material_paths: HashMap<ObjectHandle, Arc<[VirtualPath]>>,
+    /// Object → root of its nearest enclosing prefab instance (document `[[instances]]`, a
+    /// nested instance inside a prefab, or a spawn).
+    prefab_instances: HashMap<ObjectHandle, ObjectHandle>,
     /// Слоты и поколения. Резервирование меняет их через `&self`.
     slots: RefCell<SlotTable>,
     objects: Vec<WorldObject>,
@@ -526,6 +532,13 @@ impl World {
                 .map(|asset| asset.path.clone())
                 .collect(),
             spawned_material_paths: HashMap::new(),
+            prefab_instances: document
+                .instance_roots
+                .iter()
+                .filter_map(|(object, root)| {
+                    Some((*indices_by_id.get(object)?, *indices_by_id.get(root)?))
+                })
+                .collect(),
             world_matrices,
             world_rotations,
             dirty: vec![false; object_count],
@@ -550,6 +563,18 @@ impl World {
 
     pub fn objects(&self) -> &[WorldObject] {
         &self.objects
+    }
+
+    /// Source label passed to the document loader, used to find scene-adjacent sidecars.
+    pub fn source_label(&self) -> &str {
+        &self.source_label
+    }
+
+    /// Root of the nearest prefab instance that encloses `object`: a document `[[instances]]`
+    /// entry, an instance nested inside a prefab, or a runtime spawn. The root of a nested
+    /// instance belongs to that instance; own scene objects return `None`.
+    pub fn nearest_prefab_instance(&self, object: ObjectHandle) -> Option<ObjectHandle> {
+        self.prefab_instances.get(&object).copied()
     }
 
     pub fn handle(&self, id: &str) -> Option<ObjectHandle> {
@@ -728,6 +753,9 @@ impl World {
                 self.spawned_material_paths
                     .insert(object.handle, Arc::clone(paths));
             }
+            if let Some(&root) = previous.prefab_instances.get(&object.handle) {
+                self.prefab_instances.insert(object.handle, root);
+            }
             self.objects.push(object.clone());
             appended.push(object.handle);
         }
@@ -871,6 +899,13 @@ impl World {
                 .map(|parent| handles[parent]);
             self.indices_by_id
                 .insert(adopted.id.clone(), adopted.handle);
+            if let Some(root) = scene
+                .prefab_instances
+                .get(&object.handle)
+                .and_then(|root| scene.dense(*root))
+            {
+                self.prefab_instances.insert(adopted.handle, handles[root]);
+            }
             self.objects.push(adopted);
             self.world_matrices.push(scene.world_matrices[index]);
             self.world_rotations.push(scene.world_rotations[index]);
@@ -1000,6 +1035,16 @@ impl World {
     /// Звуковая зона объекта, если у него есть `audio_zone`.
     pub fn audio_zone(&self, handle: ObjectHandle) -> Option<&AudioZoneComponent> {
         self.object(handle)?.audio_zone.as_ref()
+    }
+
+    /// Acoustic shape of an object, if it has `acoustic_shape`.
+    pub fn acoustic_shape(&self, handle: ObjectHandle) -> Option<&AcousticShapeComponent> {
+        self.object(handle)?.acoustic_shape.as_ref()
+    }
+
+    /// Probe volume of an object, if it has `acoustic_probes`.
+    pub fn acoustic_probes(&self, handle: ObjectHandle) -> Option<&AcousticProbesComponent> {
+        self.object(handle)?.acoustic_probes.as_ref()
     }
 
     /// Аниматор объекта, если у него есть `animator`.
@@ -1795,6 +1840,8 @@ impl World {
             let handle = reserved[local];
             self.spawned_material_paths
                 .insert(handle, Arc::clone(&material_paths));
+            self.prefab_instances
+                .insert(handle, reserved[template.instance_roots[local]]);
             let mut scene_object = object.clone();
             scene_object.id = ids[local].clone();
             remap_script_object_refs(&mut scene_object, &spawned_refs);
@@ -1904,6 +1951,7 @@ impl World {
             .collect::<Vec<_>>();
         for handle in &removed_handles {
             self.spawned_material_paths.remove(handle);
+            self.prefab_instances.remove(handle);
         }
         let mut new_index = vec![usize::MAX; removed.len()];
         let mut kept = 0;
@@ -2072,6 +2120,8 @@ fn world_object(
         character_controller: object.character_controller,
         audio_source: object.audio_source.clone(),
         audio_zone: object.audio_zone.clone(),
+        acoustic_shape: object.acoustic_shape.clone(),
+        acoustic_probes: object.acoustic_probes,
         animator: object.animator.clone(),
         particle_emitter: object.particle_emitter.clone(),
         network_identity: object.network_identity,

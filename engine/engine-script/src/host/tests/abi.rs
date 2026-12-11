@@ -447,6 +447,49 @@ impl Script for AudioV29Probe {
     }
 }
 
+struct AcousticV30Probe;
+
+fn acoustic_v30_probe_factory(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(AcousticV30Probe))
+}
+
+impl Script for AcousticV30Probe {
+    fn on_update(&mut self, ctx: &mut rve_sdk::Context<'_>, _: f32) {
+        use rve_sdk::{AcousticGroupMode, AudioError, Spatializer};
+        let before = ctx.spatializer();
+        let next = if before == Some(Spatializer::Panning) {
+            Spatializer::Hrtf
+        } else {
+            Spatializer::Panning
+        };
+        ctx.set_spatializer(next).unwrap();
+        assert_eq!(ctx.spatializer(), Some(next));
+
+        ctx.set_acoustic_group("lobby", AcousticGroupMode::Proxy)
+            .unwrap();
+        let wall = ctx.find("hall1.wall").expect("prefab child exists");
+        wall.set_acoustic_group(ctx, "hall", AcousticGroupMode::Off)
+            .unwrap();
+        ctx.set_acoustic_group("hall", AcousticGroupMode::Detail)
+            .unwrap();
+        let hall = ctx.find("hall1").expect("prefab root exists");
+        hall.set_acoustic_group(ctx, "missing", AcousticGroupMode::Auto)
+            .unwrap();
+
+        assert!(wall.has_component(ctx, "acoustic_shape"));
+        assert!(!wall.has_component(ctx, "acoustic_probes"));
+        assert_eq!(
+            ctx.set_acoustic_group("", AcousticGroupMode::Auto),
+            Err(AudioError::InvalidInput)
+        );
+        let lobby = ctx.find("lobby_wall").expect("scene shape exists");
+        assert_eq!(
+            lobby.set_acoustic_group(ctx, "lobby", AcousticGroupMode::Auto),
+            Err(AudioError::Rejected)
+        );
+    }
+}
+
 struct AudioPlaybackProbe;
 
 fn audio_playback_probe_factory(_: &Params) -> Result<Box<dyn Script>, String> {
@@ -1126,6 +1169,7 @@ fn sdk_module() -> &'static RveModule {
         "JumpProbe" => jump_probe_factory,
         "AudioProbe" => audio_probe_factory,
         "AudioV29Probe" => audio_v29_probe_factory,
+        "AcousticV30Probe" => acoustic_v30_probe_factory,
         "AudioRejected" => audio_rejected_factory,
         "AudioPlaybackProbe" => audio_playback_probe_factory,
         "RumbleProbe" => rumble_probe_factory,
@@ -6991,4 +7035,88 @@ name = "PlatformProbe"
     assert!(message_list(&mut host).contains(&"picked 2".to_owned()));
     host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
     assert!(message_list(&mut host).contains(&"fullscreen true".to_owned()));
+}
+
+#[test]
+fn abi_v30_acoustic_callbacks_match_lua_behavior() {
+    let _lock = test_lock();
+    let mut world = crate::host::audio_tests::acoustic_world_with(
+        "[[objects]]\nid = \"actor\"\n[[objects.heavy_scripts]]\nname = \"AcousticV30Probe\"\n",
+    );
+    let library = library();
+    let mut host = ScriptHost::load(
+        &world,
+        "scene",
+        &sources(&[("player.lua", "return {}")]),
+        Some(&library),
+    )
+    .unwrap();
+    host.set_audio_spatializer(engine_scene::AudioSpatializer::Panning);
+    let hall = world.handle("hall1").unwrap();
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+
+    let events = host.drain_events();
+    let errors: Vec<_> = events
+        .iter()
+        .filter(|event| event.level == ScriptEventLevel::Error)
+        .map(|event| event.message.clone())
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("not part of a prefab instance"),
+        "{errors:?}"
+    );
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|event| event.level == ScriptEventLevel::Warn)
+        .map(|event| event.message.clone())
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("\"hall\"") && warnings[0].contains("the scene"));
+    assert!(warnings[1].contains("\"missing\""));
+
+    use engine_scene::{AcousticGroupMode, AudioSpatializer};
+    assert_eq!(
+        host.drain_audio_requests(),
+        [
+            AudioRequest::SetSpatializer {
+                spatializer: AudioSpatializer::Hrtf
+            },
+            AudioRequest::SetAcousticGroup {
+                instance: None,
+                name: "lobby".to_owned(),
+                mode: AcousticGroupMode::Proxy,
+            },
+            AudioRequest::SetAcousticGroup {
+                instance: Some(hall),
+                name: "hall".to_owned(),
+                mode: AcousticGroupMode::Off,
+            },
+            AudioRequest::SetAcousticGroup {
+                instance: None,
+                name: "hall".to_owned(),
+                mode: AcousticGroupMode::Detail,
+            },
+            AudioRequest::SetAcousticGroup {
+                instance: Some(hall),
+                name: "missing".to_owned(),
+                mode: AcousticGroupMode::Auto,
+            },
+        ]
+    );
+
+    // Second frame: the committed spatializer flips back and the warnings are not repeated.
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let requests = host.drain_audio_requests();
+    assert_eq!(
+        requests[0],
+        AudioRequest::SetSpatializer {
+            spatializer: AudioSpatializer::Panning
+        }
+    );
+    assert!(
+        host.drain_events()
+            .iter()
+            .all(|event| event.level != ScriptEventLevel::Warn)
+    );
 }

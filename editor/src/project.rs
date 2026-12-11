@@ -264,6 +264,38 @@ impl OpenProject {
             .map_err(|error| format!("{name}: {error}"))
     }
 
+    /// Saves a validated `.rveacoustic` asset without creating a missing file.
+    pub fn save_acoustic_material(&self, path: &VirtualPath, source: &str) -> Result<(), String> {
+        if !path.as_str().to_ascii_lowercase().ends_with(".rveacoustic") {
+            return Err(format!("{path}: expected a .rveacoustic asset"));
+        }
+        engine_scene::AcousticMaterialAsset::parse(path.as_str(), source)
+            .map_err(|error| error.to_string())?;
+        let file = self
+            .assets_dir
+            .resolve(path.as_str())
+            .map_err(|error| format!("{path}: {error}"))?;
+        if !file.is_file() {
+            return Err(format!("{path}: acoustic material was not found"));
+        }
+        std::fs::write(file, source).map_err(|error| format!("{path}: {error}"))
+    }
+
+    /// Creates a validated `.rveacoustic` asset from a preset or explicit coefficients.
+    pub fn create_acoustic_material(
+        &self,
+        folder: &str,
+        name: &str,
+        source: &str,
+    ) -> Result<String, String> {
+        let name = with_extension(name, ".rveacoustic");
+        engine_scene::AcousticMaterialAsset::parse(&name, source)
+            .map_err(|error| error.to_string())?;
+        self.assets_dir
+            .create_file(folder, &name, source)
+            .map_err(|error| format!("{name}: {error}"))
+    }
+
     /// Создаёт настройки камеры со значениями по умолчанию.
     pub fn create_camera_settings(&self, folder: &str, name: &str) -> Result<String, String> {
         let name = with_extension(name, ".camerasettings");
@@ -509,6 +541,44 @@ impl OpenProject {
         } else {
             Ok(BootstrapConfig::default())
         }
+    }
+}
+
+pub(crate) fn acoustic_material_preset_name(
+    preset: engine_scene::AcousticMaterialPreset,
+) -> &'static str {
+    use engine_scene::AcousticMaterialPreset as Preset;
+    match preset {
+        Preset::Generic => "generic",
+        Preset::Brick => "brick",
+        Preset::Concrete => "concrete",
+        Preset::Ceramic => "ceramic",
+        Preset::Gravel => "gravel",
+        Preset::Carpet => "carpet",
+        Preset::Glass => "glass",
+        Preset::Plaster => "plaster",
+        Preset::Wood => "wood",
+        Preset::Metal => "metal",
+        Preset::Rock => "rock",
+    }
+}
+
+pub(crate) fn acoustic_material_preset_label(
+    preset: engine_scene::AcousticMaterialPreset,
+) -> &'static str {
+    use engine_scene::AcousticMaterialPreset as Preset;
+    match preset {
+        Preset::Generic => "Generic",
+        Preset::Brick => "Brick",
+        Preset::Concrete => "Concrete",
+        Preset::Ceramic => "Ceramic",
+        Preset::Gravel => "Gravel",
+        Preset::Carpet => "Carpet",
+        Preset::Glass => "Glass",
+        Preset::Plaster => "Plaster",
+        Preset::Wood => "Wood",
+        Preset::Metal => "Metal",
+        Preset::Rock => "Rock",
     }
 }
 
@@ -1001,5 +1071,43 @@ mod tests {
 
         let missing = VirtualPath::parse("cameras/missing.camerasettings").unwrap();
         assert!(project.save_camera_settings(&missing, &settings).is_err());
+    }
+
+    #[test]
+    fn acoustic_material_assets_create_from_presets_and_save_only_valid_values() {
+        let temp = TempProject::new(Some(SETTINGS), true);
+        fs::create_dir_all(temp.0.join("Assets/materials")).unwrap();
+        let project = OpenProject::open(&temp.0).unwrap();
+        let created = project
+            .create_acoustic_material("materials", "Brick", "preset = \"brick\"\n")
+            .unwrap();
+        assert_eq!(created, "materials/Brick.rveacoustic");
+        let path = VirtualPath::parse(&created).unwrap();
+        let preset_source = project.read_text(&created).unwrap();
+        assert_eq!(
+            engine_scene::AcousticMaterialAsset::parse(&created, &preset_source).unwrap(),
+            engine_scene::AcousticMaterialPreset::Brick.properties()
+        );
+
+        let explicit =
+            "absorption = [0.2, 0.3, 0.4]\nscattering = 0.1\ntransmission = [0.01, 0.02, 0.03]\n";
+        project.save_acoustic_material(&path, explicit).unwrap();
+        assert_eq!(project.read_text(&created).unwrap(), explicit);
+        assert!(
+            project
+                .save_acoustic_material(&path, "absorption = [-1.0, 0.0, 0.0]")
+                .is_err()
+        );
+        assert_eq!(project.read_text(&created).unwrap(), explicit);
+        assert!(
+            project
+                .create_acoustic_material("materials", "Brick", "preset = \"brick\"\n")
+                .is_err()
+        );
+        let explicit_path = project
+            .create_acoustic_material("materials", "Custom", explicit)
+            .unwrap();
+        assert_eq!(explicit_path, "materials/Custom.rveacoustic");
+        assert_eq!(project.read_text(&explicit_path).unwrap(), explicit);
     }
 }
