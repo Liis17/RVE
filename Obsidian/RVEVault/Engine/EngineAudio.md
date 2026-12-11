@@ -1,6 +1,6 @@
 # Engine Audio
 
-`engine/engine-audio` воспроизводит клипы `.wav` и `.ogg` из ресурсов проекта. Крейт не зависит от renderer и script runtime: микшер, декодеры и мост к сцене тестируются без устройства. `cpal` — опциональная зависимость feature `device`, включённой по умолчанию. Зависимости: `engine-scene` (типы компонентов и раскрытый `World`), `engine-resources` (чтение байт), `blake3` (хеш входов запекания), `lewton`, `ogg`, `rtrb`, `flume`, `log`, `libloading`, `sha2`. Потребители: `engine-runtime` и `rve-editor`; snapshot и bake API собираются также без feature `device`.
+`engine/engine-audio` воспроизводит клипы `.wav` и `.ogg` из ресурсов проекта. Крейт не зависит от renderer и script runtime: микшер, декодеры и мост к сцене тестируются без устройства. `cpal` — опциональная зависимость feature `device`, включённой по умолчанию. Зависимости: `engine-scene` (типы компонентов и раскрытый `World`), `engine-resources` (чтение байт), `blake3` (хеш входов запекания), `lewton`, `ogg`, `rtrb`, `flume`, `log`, `libloading`, `sha2`. Потребители: `engine-runtime`, `rve-editor` и `rve-build`; snapshot и bake API собираются также без feature `device`.
 
 ## Steam Audio
 
