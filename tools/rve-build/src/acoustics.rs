@@ -234,12 +234,7 @@ impl AcousticPreparer {
                 .open(&temp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            fs::rename(&temp, &path)
+            publish_cache_file(&temp, &path, input_hash, || {})
         })();
         if let Err(error) = result {
             let _ = fs::remove_file(&temp);
@@ -248,7 +243,76 @@ impl AcousticPreparer {
                 path.display()
             )));
         }
+        let _ = fs::remove_file(&temp);
         Ok(path)
+    }
+}
+
+fn publish_cache_file(
+    temp: &Path,
+    path: &Path,
+    input_hash: [u8; 32],
+    before_publish: impl FnOnce(),
+) -> io::Result<()> {
+    before_publish();
+    if cache_file_is_valid(path, input_hash)? {
+        return Ok(());
+    }
+    match atomic_replace_file(temp, path) {
+        Ok(()) => Ok(()),
+        Err(_error) if cache_file_is_valid(path, input_hash)? => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn cache_file_is_valid(path: &Path, input_hash: [u8; 32]) -> io::Result<bool> {
+    match read_baked_acoustics_file(path) {
+        Ok(bytes) => Ok(BakedAcoustics::decode(&bytes, input_hash).is_ok()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(temp, path)
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let temp = temp
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let result = unsafe {
+        MoveFileExW(
+            temp.as_ptr(),
+            path.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -351,7 +415,8 @@ pub(crate) fn current_release_platform() -> Option<ReleasePlatform> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AcousticBakeBackend, ReleasePlatform, release_library_path, validate_steam_audio_library,
+        AcousticBakeBackend, ReleasePlatform, publish_cache_file, release_library_path,
+        validate_steam_audio_library,
     };
     use crate::archives::build_project_archives;
     use crate::project::{
@@ -366,6 +431,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
 
     const PROBE_SCENE: &str = "[[assets]]\npath = \"/materials/wall.rveacoustic\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"wall\"\n[objects.transform]\nposition = [0.0, -1.5, 0.0]\n[objects.acoustic_shape]\nhalf_extents = [4.0, 0.1, 4.0]\nmaterial = \"/materials/wall.rveacoustic\"\n[[objects]]\nid = \"probes\"\n[objects.acoustic_probes]\nhalf_extents = [1.0, 1.0, 1.0]\nspacing = 1.0\nheight = 1.0\n";
     const SHAPE_SCENE: &str = "[[assets]]\npath = \"/materials/wall.rveacoustic\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"wall\"\n[objects.acoustic_shape]\nhalf_extents = [4.0, 0.5, 4.0]\nmaterial = \"/materials/wall.rveacoustic\"\n";
@@ -512,6 +579,52 @@ mod tests {
     }
 
     #[test]
+    fn cache_publish_keeps_an_existing_result_available_to_a_competing_writer() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-acoustic-publish").unwrap();
+        let input_hash = [11; 32];
+        let bytes = BakedAcoustics::new(
+            input_hash,
+            vec![BakedProbeBatch {
+                state_key: AcousticBakeStateKey::from_bytes([7; 32]),
+                data: vec![1, 2, 3],
+            }],
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let path = root.path().join("cache.rveacoustics");
+        let first_temp = root.path().join("first.tmp");
+        let second_temp = root.path().join("second.tmp");
+        fs::write(&path, &bytes).unwrap();
+        fs::write(&first_temp, &bytes).unwrap();
+        fs::write(&second_temp, &bytes).unwrap();
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first_path = path.clone();
+        let first_publisher = thread::spawn(move || {
+            publish_cache_file(&first_temp, &first_path, input_hash, || {
+                ready_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        });
+
+        ready_rx.recv().unwrap();
+        let available = fs::read(&path).expect("published cache remains available");
+        assert!(BakedAcoustics::decode(&available, input_hash).is_ok());
+        publish_cache_file(&second_temp, &path, input_hash, || {})
+            .expect("a competing writer accepts an already published valid result");
+        release_tx.send(()).unwrap();
+        first_publisher
+            .join()
+            .unwrap()
+            .expect("both cache publishers complete");
+
+        let final_bytes = fs::read(path).unwrap();
+        assert!(BakedAcoustics::decode(&final_bytes, input_hash).is_ok());
+    }
+
+    #[test]
     fn probes_without_a_configured_library_are_a_code_two_error() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-build-acoustic-no-library").unwrap();
         create_project(root.path(), PROBE_SCENE, false);
@@ -576,6 +689,57 @@ mod tests {
                 .assignments
                 .contains_key(&scene_path("/materials/wall.rveacoustic"))
         );
+    }
+
+    #[test]
+    fn server_only_ignores_explicit_archives_for_acoustic_assets() {
+        let root =
+            TempDir::create(&std::env::temp_dir(), "rve-build-acoustic-server-archive").unwrap();
+        let scene = PROBE_SCENE.replace(
+            "[[assets]]\npath = \"/materials/wall.rveacoustic\"",
+            "[[assets]]\npath = \"/materials/wall.rveacoustic\"\narchive = \"audio\"",
+        );
+        create_project(root.path(), &scene, false);
+
+        let prefab = root.path().join("Assets/prefabs/acoustic.rveprefab");
+        fs::create_dir_all(prefab.parent().unwrap()).unwrap();
+        fs::write(
+            &prefab,
+            "[[assets]]\npath = \"/materials/prefab.rveacoustic\"\narchive = \"prefab-audio\"\n[[objects]]\nid = \"prop\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("prefabs.rveprefabs"),
+            "[[prefabs]]\npath = \"/prefabs/acoustic.rveprefab\"\nmax_instances = 3\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("Assets/materials/prefab.rveacoustic"),
+            "preset = \"brick\"\n",
+        )
+        .unwrap();
+
+        let project = prepare_project_for_server_build(root.path())
+            .expect("server-only build skips explicitly archived acoustic resources");
+        for path in [
+            "/materials/wall.rveacoustic",
+            "/materials/prefab.rveacoustic",
+        ] {
+            let path = scene_path(path);
+            assert!(!project.files.contains_key(&path));
+            assert!(!project.assignments.contains_key(&path));
+        }
+        assert!(
+            !project
+                .archives
+                .iter()
+                .any(|archive| { archive == "audio" || archive == "prefab-audio" })
+        );
+
+        fs::remove_file(root.path().join("Assets/materials/wall.rveacoustic")).unwrap();
+        fs::remove_file(root.path().join("Assets/materials/prefab.rveacoustic")).unwrap();
+        prepare_project_for_server_build(root.path())
+            .expect("missing acoustic resources are skipped by server-only builds");
     }
 
     #[cfg(any(windows, unix))]

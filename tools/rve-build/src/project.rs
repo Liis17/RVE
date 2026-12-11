@@ -465,7 +465,9 @@ fn prepare_with_resources(
             } else {
                 result?;
             }
-            if let Some(archive) = asset.archive {
+            if let Some(archive) = asset.archive
+                && !preparers.acoustics.should_ignore_asset(&asset.path)
+            {
                 add_explicit_archive(&mut usages, &asset.path, &owner, archive);
             }
         }
@@ -511,7 +513,9 @@ fn prepare_with_resources(
             } else {
                 result?;
             }
-            if let Some(archive) = &asset.archive {
+            if let Some(archive) = &asset.archive
+                && !preparers.acoustics.should_ignore_asset(&asset.path)
+            {
                 add_explicit_archive(&mut usages, &asset.path, &owner, archive.clone());
             }
         }
