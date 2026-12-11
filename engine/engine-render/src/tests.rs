@@ -1765,6 +1765,7 @@ fn triangle_clip_space_camera_without_local_lights_can_prepare_a_frame() {
         projection[1][1] = if aspect < 1.0 { aspect } else { 1.0 };
         let frame = Frame {
             particles: &[],
+            terrains: &[],
             particle_step: 0.0,
             clear_color: [0.0; 4],
             camera: FrameCamera {
@@ -3202,6 +3203,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     let cascades = [matrix(17.0), matrix(33.0), matrix(49.0), matrix(65.0)];
     let frame = Frame {
         particles: &[],
+        terrains: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {
@@ -3289,6 +3291,7 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
     let plan = state.plan(key, current, false);
     let frame = Frame {
         particles: &[],
+        terrains: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {
@@ -3344,6 +3347,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
             matches!(
                 frame_uniform_bytes(&Frame {
                     particles: &[],
+                    terrains: &[],
                     particle_step: 0.0,
                     clear_color: [0.0; 4],
                     camera: FrameCamera {
@@ -3376,6 +3380,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
     let invalid_cascades = [invalid];
     let frame = Frame {
         particles: &[],
+        terrains: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {
@@ -3408,6 +3413,7 @@ fn frame_uniforms_reject_more_than_four_shadow_cascades() {
     let too_many = [IDENTITY; 5];
     let frame = Frame {
         particles: &[],
+        terrains: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {

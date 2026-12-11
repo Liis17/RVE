@@ -3113,6 +3113,7 @@ fn render_scene_frame(
         view: ViewSettings::default(),
         reset_history: true,
         particles: &[],
+        terrains: &[],
         particle_step: 0.0,
     });
     let mut scenes = Vec::with_capacity(4);

@@ -158,7 +158,7 @@ pub struct FrameProfile {
     pub draws: DrawStats,
 }
 
-/// Счётчики mesh draw'ов одного вызова `render_frame*`, суммарно по видам и проходам.
+/// Счётчики draw'ов одного вызова `render_frame*`, суммарно по видам и проходам.
 ///
 /// Draw одного [`DrawCommand`] считается в каждом проходе, который его записал или отсёк:
 /// depth prepass, opaque/mask, blend и wireframe — в `scene_*`, каждый каскад и слой
@@ -173,25 +173,55 @@ pub struct DrawStats {
     pub shadow_draw_calls: u32,
     /// Shadow casters, пропущенные по frustum источника.
     pub shadow_culled: u32,
+    /// Terrain `vkCmdDrawIndexed` calls recorded in scene and shadow passes.
+    pub terrain_draw_calls: u32,
+    /// Terrain patch instances recorded in scene and shadow passes.
+    pub terrain_patches: u32,
 }
 
 impl DrawStats {
     /// Подписи значений [`DrawStats::values`] для профайлеров.
-    pub const LABELS: [&'static str; 4] = [
+    pub const LABELS: [&'static str; 6] = [
         "scene draw calls",
         "scene culled",
         "shadow draw calls",
         "shadow culled",
+        "terrain draw calls",
+        "terrain patches",
     ];
 
     /// Значения в порядке [`DrawStats::LABELS`].
-    pub fn values(&self) -> [u32; 4] {
+    pub fn values(&self) -> [u32; 6] {
         [
             self.scene_draw_calls,
             self.scene_culled,
             self.shadow_draw_calls,
             self.shadow_culled,
+            self.terrain_draw_calls,
+            self.terrain_patches,
         ]
+    }
+
+    pub(crate) fn record_terrain_draw(&mut self, patch_count: u32) {
+        debug_assert!(patch_count > 0);
+        self.terrain_draw_calls += 1;
+        self.terrain_patches += patch_count;
+    }
+}
+
+#[cfg(test)]
+mod draw_stats_tests {
+    use super::DrawStats;
+
+    #[test]
+    fn draw_stats_count_terrain_draw_calls_and_patch_instances() {
+        let mut stats = DrawStats::default();
+        stats.record_terrain_draw(3);
+        stats.record_terrain_draw(2);
+        assert_eq!(stats.terrain_draw_calls, 2);
+        assert_eq!(stats.terrain_patches, 5);
+        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5]);
+        assert_eq!(DrawStats::LABELS.len(), stats.values().len());
     }
 }
 

@@ -96,7 +96,7 @@ Vault: `Obsidian/RVEVault` — актуальное описание устро�
 
 Перед завершением задачи определяй компоненты, которые могут зависеть от изменений.
 
-- В engine-core, engine-window и engine-render проверяй публичный API и его использование в engine/sandbox. Sandbox также использует engine-assets, engine-files, engine-physics, engine-platform, engine-project, engine-resources и engine-scene.
+- В engine-core, engine-window и engine-render проверяй публичный API и его использование в engine/sandbox. Sandbox также использует engine-assets, engine-files, engine-physics, engine-platform, engine-project, engine-resources, engine-scene, engine-terrain и png.
 - Изменения engine-window, engine-render, engine-platform, engine-scene, engine-audio, engine-script, engine-resources, engine-project, engine-physics, engine-input, engine-network и engine-animation проверяй также на потребителях engine-runtime/rve-player и rve-build, если они используют изменённый крейт. Прямые workspace-зависимости:
   - engine-runtime: engine-core, engine-animation, engine-assets, engine-files, engine-audio, engine-network, engine-input, engine-gui, engine-physics, engine-platform, engine-project, engine-render, engine-resources, engine-scene, engine-scene-render, engine-script, engine-window, engine-console, engine-ui, rve-crash-monitor, rve-play-ipc; за feature `crash-dumps` на Windows x86_64 и macOS также crash-handler и minidumper, а getrandom нужен для имени IPC-каталога.
   - rve-build: engine-render, engine-assets, engine-audio, engine-files, engine-pak, engine-project, engine-resources, engine-scene, engine-script, engine-gui, rve-sdk. Собирает и кладёт рядом с игроком и сервером `rve-crash-monitor`.
@@ -110,7 +110,7 @@ Vault: `Obsidian/RVEVault` — актуальное описание устро�
   - engine-mcp (потребитель rve-editor): tiny_http, base64, getrandom, flume, serde_json.
   - engine-scene-render (потребители engine-runtime и rve-editor): engine-scene, engine-render.
   - engine-pak (потребители engine-resources, rve-build и утилита rvepak): engine-files.
-  - engine-terrain (потребителей пока нет): glam, zstd, serde, toml, engine-files.
+  - engine-terrain (потребитель sandbox): glam, zstd, serde, toml, engine-files.
   - rve-player: engine-runtime (feature `crash-dumps` включена по умолчанию).
   - rve-crash-monitor (потребители: engine-runtime как библиотека без зависимостей с именами и хранением файлов `crash-*`, rve-build как сборка бинарника): бинарник за feature `server`, зависит от minidumper, на Windows — от windows-sys, на macOS — от libc; только на Windows x86_64 и macOS.
   - rve-server: engine-runtime (headless-путь без окна и renderer; feature `crash-dumps` включена по умолчанию).

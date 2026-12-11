@@ -129,7 +129,9 @@ impl Renderer {
             next_capture_ticket: 0,
             frame_slot: 0,
             submission_generation: 0,
+            completed_frame_generation: 0,
             swapchain_generation: 0,
+            terrains: TerrainSystem::default(),
             #[cfg(windows)]
             fsr_api: None,
             #[cfg(windows)]
@@ -625,6 +627,7 @@ impl Renderer {
         self.create_frame_resources()?;
         self.create_shadow_resources()?;
         self.create_descriptor_resources()?;
+        self.create_terrain_set_layout()?;
         self.create_cluster_pipeline()?;
         self.create_skin_pipeline()?;
         self.create_particle_pipelines()?;
@@ -632,6 +635,7 @@ impl Renderer {
         self.create_default_environment()?;
         self.create_identity_color_lut()?;
         self.create_mesh_pipeline()?;
+        self.create_terrain_pipelines()?;
         self.create_skybox_pipeline()?;
         self.create_shadow_pipeline()?;
         self.create_local_shadow_pipeline()?;

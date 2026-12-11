@@ -24,6 +24,12 @@ impl Renderer {
         }
         validate_debug_view(frame.debug_view, self.capabilities.wireframe)?;
         validate_draws(frame.draws, &self.meshes, &self.materials)?;
+        terrain::validate_terrain_frames(frame.terrains, |id| {
+            self.terrains
+                .resources
+                .get(id.0)
+                .is_some_and(Option::is_some)
+        })?;
         self.validate_skin_draws(frame)?;
         validate_overlay(frame.overlay)?;
         validate_frame_ui(frame.ui)?;
@@ -99,6 +105,7 @@ impl Renderer {
         let uploads_started = Instant::now();
         self.poll_uploads()?;
         self.flush_uploads()?;
+        self.complete_frame_slot(frame_slot);
         let uploads = uploads_started.elapsed();
         let mut cpu = RenderCpuTimings {
             prepare,
@@ -107,6 +114,16 @@ impl Renderer {
             ..RenderCpuTimings::default()
         };
         let draw_stats = Cell::new(DrawStats::default());
+        let terrain_sources = [TerrainFrameSource {
+            frame,
+            local_shadow_matrices: &prepared.local_shadow_matrices,
+            culling_padding: [
+                temporal_plan.jitter_ndc[0].abs(),
+                temporal_plan.jitter_ndc[1].abs(),
+            ],
+        }];
+        let terrain_draws = self.prepare_terrain_views(&terrain_sources, frame_slot)?;
+        let terrain_draws = &terrain_draws[0];
         self.retired.slot_completed(frame_slot);
         self.retired_swapchains
             .slot_completed(frame_slot, self.frames[frame_slot].submission_generation);
@@ -636,6 +653,8 @@ impl Renderer {
                 local_pipeline: local_shadow_pipeline,
                 pipeline_layout,
                 frame_set,
+                environment_set,
+                terrain: terrain_draws,
                 meshes: &self.meshes,
                 materials: &self.materials,
                 draws: frame.draws,
@@ -696,6 +715,7 @@ impl Renderer {
                 occlusion: occlusion_pipelines,
                 projection_scale: [frame.camera.projection[0][0], frame.camera.projection[1][1]],
                 particles: particle_pass,
+                terrain: terrain_draws,
                 stats: &draw_stats,
             };
             let frame_resources = &mut self.frames[frame_slot];
@@ -886,6 +906,7 @@ impl Renderer {
             timings: &mut cpu,
             temporal_submissions: &temporal_submissions,
             capture_submissions: window_captures,
+            terrain_ids: frame.terrains.iter().map(|terrain| terrain.id).collect(),
             shadow_layout,
             local_shadow_layout,
             skin: skin_plan.as_ref(),

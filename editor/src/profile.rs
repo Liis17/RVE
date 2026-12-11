@@ -344,6 +344,8 @@ mod tests {
             scene_culled: 2,
             shadow_draw_calls: 8,
             shadow_culled: 1,
+            terrain_draw_calls: 0,
+            terrain_patches: 0,
         };
         profile.record_draws(draws(3));
         profile.record_draws(draws(5));

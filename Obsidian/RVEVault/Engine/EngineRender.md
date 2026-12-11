@@ -11,6 +11,7 @@ Parent: [[Index]]
 | Файл | Значимый символ | Роль |
 |---|---|---|
 | `engine/engine-render/src/lib.rs` и модули из раздела «Структура модулей», `engine/engine-render/src/environment.rs` | `RendererConfig`, `Capabilities`, `DeviceReport`, `probe_devices`, `RenderError`, `FrameStatus`, `FrameOutcome`, `Renderer`, `EnvironmentSource`, `ProceduralSky`, `EnvironmentId`, `LocalLight`, `LocalLightShadow`, `LocalLightShadowMatrices`, `FrameCamera`, `FrameEnvironment`, `Frame`, ресурсы и UI-типы | Публичный контракт renderer, headless-проверка Vulkan-устройств, IBL и реализация Vulkan-пути |
+| `engine/engine-render/src/terrain.rs` | `TerrainId`, `TerrainDesc`, `TerrainLayerDesc`, `TerrainTileVariation`, `TerrainChunkData`, `TerrainFrame` | Публичные CPU-типы тирейна и чистые вычисления terrain: валидация, normals, CDLOD, материал, layout и accounting ресурсов |
 | engine/engine-render/src/surface_shader.rs | SurfaceShaderSource, compile_surface_shader | Runtime compile пользовательского surface GLSL в SPIR-V с naga и диагностикой строки исходника |
 | `engine/engine-render/src/culling.rs` | `LocalBounds`, `Frustum`, `back_to_front_order` | Pure math для frustum culling и стабильной сортировки blend draws по центру мирового AABB, без glam и GPU |
 | `engine/engine-render/src/occlusion.rs`, `engine/engine-render/shaders/hiz.comp`, `engine/engine-render/shaders/occlusion.comp` | `OcclusionPipelines`, `OcclusionTarget`, `hiz_mip_extents`, `pack_draw_inputs` | GPU two-phase occlusion culling вида: Hi-Z пирамида глубины, тест мировых AABB и indirect-аргументы draw'ов |
@@ -47,6 +48,8 @@ Parent: [[Index]]
 | `pipelines/` | Shader modules, pipeline cache и создание конвейеров сцены и экранных проходов |
 | `resources/` | Публичное API ресурсов (`api.rs`), буферы, изображения, staging-загрузка, дескрипторы, материалы, GPU-окружение, цели кадра и viewport |
 | `capture.rs`, `lights.rs`, `temporal_views.rs`, `validation.rs`, `math.rs` | Захват изображений, отбор локального света, история TAA/FSR/DLSS по видам, проверка входных данных и матричная арифметика |
+| `terrain.rs` | CPU-контракт тирейна: проверка descriptor/chunk invariants, selection и балансировка CDLOD, edge modes, culling, высоты и material sampling; без зависимости от `engine-terrain` и Vulkan. Тесты зеркалят shader-математику |
+| `terrain_gpu.rs` | GPU-массивы данных чанков и слоёв, публикация групп чанков, сохранённые при загрузке диапазоны высот узлов, повторно используемые таблицы кадра, статический patch mesh и terrain descriptors; видимые патчи упаковываются не более чем в пять draws на тирейн и проход |
 
 Тесты корня лежат в `tests.rs`, `fxaa_reference_tests.rs` и `capture/tests.rs`.
 
@@ -69,6 +72,8 @@ Parent: [[Index]]
 | `PresentMode`, `Renderer::present_mode()` | Renderer повторно выбирает режим при создании swapchain; использует запрошенный FIFO/Mailbox/Immediate, если он поддерживается, иначе FIFO. Getter возвращает фактически выбранный режим |
 | `Renderer::pipeline_cache_data()` | Возвращает сериализованные Vulkan cache bytes; входной cache проверяется по размеру, версии заголовка, vendor/device id и pipeline cache UUID до `vkCreatePipelineCache` |
 | `Capabilities` | Публичные поля `device_name: String`, `vendor_id: u32`, `api_version: u32`, `discrete: bool`, `tessellation_shader: bool`, `wireframe: bool`, `fsr: bool`, `dlss: bool`, `low_latency: bool` (Reflex поддержан и создан; см. раздел NVIDIA Reflex) и `present_fence: bool` (maintenance1 и present fences включены для подтверждённого освобождения swapchain; см. «Retirement swapchain»), `transfer_queue: bool` (загрузки выбрали отдельное семейство transfer queue; см. «Загрузка через transfer queue»). FSR отражает загруженный Windows loader/effect и совместимый exposure format; DLSS становится `true` только с Windows feature/runtime после NGX extension, requirement и init checks. Отсутствие `fillModeNonSolid` не делает устройство непригодным; запрос `DebugView::Wireframe` тогда даёт `InvalidConfig` |
+| `TerrainId`, `TerrainDesc`, `TerrainLayerDesc`, `TerrainTileVariation`, `TerrainChunkData`, `TerrainFrame` | Экспортированные типы тирейна. `TerrainDesc` описывает spacing, CDLOD, material transitions, общий размер карт слоёв и фиксированную ёмкость чанков; `TerrainChunkData` хранит абсолютные кванты высоты с border и две RGBA8 карты весов с палитрой из восьми слотов. Chunk normals билинейно выбираются во fragment stage по морфированной локальной позиции. Материальные texture arrays остаются `2D_ARRAY` при одном слое; `Off` выполняет один plain sample без Voronoi поиска; `TerrainDesc::variation_projections` (`All` по умолчанию или `TopOnly`) при `TopOnly` оставляет Voronoi только для xz-проекции, а боковые проекции берут plain sample как `Off`. `Renderer::create_terrain` создаёт GPU-массивы и таблицы; `set_terrain_chunks`/`remove_terrain_chunks` публикуют группы, а `Frame::terrains` задаёт ресурсы и начала чанков для отрисовки. Renderer не зависит от `engine-terrain` |
+| `RenderError::InvalidTerrain(String)` | Ошибка некорректного descriptor, chunk или CPU-входа тирейна |
 | `DeviceReport` | Имя, vendor ID, Vulkan API version, тип discrete, `suitable` и причины непригодности для одного физического устройства |
 | `probe_devices() -> Result<Vec<DeviceReport>, RenderError>` | Загружает Vulkan и создаёт instance без окна/surface, используя `engine_platform::INSTANCE_EXTENSIONS` и `INSTANCE_FLAGS`. Проверяет API ≥ 1.3, dynamic rendering, synchronization2, `extendedDynamicState`, graphics+compute queue, расширенные storage image formats, cluster dispatch/SSBO/descriptor limits, `maxVertexInputAttributes` не менее 17 (location 16 — tangent; `vertex_input_attribute_reasons`), push constants не менее 16 байт и обязательные device extensions (platform + swapchain). Проверяет D32 depth/sample/linear-comparison support и image limits для shadow arrays, сочетание color-attachment+sampled usage для `R16G16_SFLOAT` velocity и storage-image возможность `R16G16B16A16_SFLOAT`. Эти причины совпадают с выбором устройства в `Renderer::new`. Возможность present и surface formats не проверяются. `RenderError::Loader` означает, что loader недоступен; `Ok(Vec::new())` означает, что instance не создан из-за `ERROR_INCOMPATIBLE_DRIVER`/`ERROR_INITIALIZATION_FAILED` либо физических устройств нет. Если устройства есть, но ни одно не подходит, возвращаются отчёты с `suitable == false`. Прочие ошибки probe возвращаются как `RenderError`. Instance уничтожается до возврата и при ошибке после создания |
 | `Renderer::new<W>(window: Arc<W>, width: u32, height: u32, config: RendererConfig) -> Result<Renderer, RenderError>` | Загружает loader и создаёт renderer; `W` реализует `HasDisplayHandle + HasWindowHandle + Send + Sync + 'static`. Renderer удерживает `Arc` окна |
@@ -117,7 +122,7 @@ Parent: [[Index]]
 | `FrameStatus::Presented` | `queue_present` вернул успех, в том числе при suboptimal; это не подтверждение фактического сканирования кадра монитором |
 | `FrameStatus::Skipped` | Нулевой размер, пересоздание swapchain, `OUT_OF_DATE` или `TIMEOUT`/`NOT_READY` от acquire, либо `OUT_OF_DATE` от present без успешной презентации |
 | `Renderer::render_frame_with_outcome` и `render_frame_with_ui_outcome` | Расширенные варианты render API возвращают `FrameOutcome { status, submitted }`; `submitted` истинно после успешного `vkQueueSubmit2`, даже если `queue_present` затем сообщил `OUT_OF_DATE`. Это позволяет runtime продвигать temporal model history только для кадров, действительно отправленных в очередь. Исходные `render_frame` и `render_frame_with_ui` сохраняют контракт `FrameStatus` |
-| RenderError | Варианты InvalidConfig, Loader, Handle, Vulkan, Unsupported, NoSuitableDevice, InvalidState, InvalidMesh, InvalidTexture, InvalidMaterial, InvalidShader и InvalidEnvironment. InvalidShader покрывает compile, shader id/layout и удаление shader, на который ещё ссылается material; реализует Display и Error |
+| RenderError | Варианты InvalidConfig, Loader, Handle, Vulkan, Unsupported, NoSuitableDevice, InvalidState, InvalidMesh, InvalidTexture, InvalidMaterial, InvalidShader, InvalidEnvironment и InvalidTerrain. InvalidShader покрывает compile, shader id/layout и удаление shader, на который ещё ссылается material; InvalidTerrain сообщает ошибку CPU-входов тирейна; реализует Display и Error |
 
 ## Захват viewport
 
@@ -257,6 +262,75 @@ Parent: [[Index]]
 - Atomic-free кольцевой пул с CPU-учётом слотов: naga 30 GLSL frontend не поддерживает atomics. Живые частицы не перезаписываются: слот освобождается, когда его batch гарантированно умер (`retire_time = конец шага + max lifetime`). Draw range — непрерывный кольцевой отрезок, поэтому instance count известен без readback.
 - GLSL `barrier()` в naga лоуэрится с subgroup-барьером, который валидируется только при subgroup-capabilities. `build.rs` снимает бит `SUB_GROUP` до валидации. Раньше барьеров в шейдерах не было, поэтому обход не затрагивает существующие проходы.
 - Шейдеры остаются GLSL → naga в `build.rs` (проектное решение «без Vulkan SDK»). Частицы используют `DEPTH_STENCIL_READ_ONLY_OPTIMAL`, а не `DEPTH_READ_ONLY_OPTIMAL`, потому что `separateDepthStencilLayouts` не включён.
+
+## Тирейн
+
+Renderer рисует тирейн из чанков, которые получает как сырые срезы. Данные `Terrain` и формат чанка описаны в [[Engine/EngineTerrain]]; перевод в срезы делает вызывающая сторона.
+
+### Контракт
+
+- `Renderer::create_terrain` создаёт ресурс с фиксированной ёмкостью `chunk_capacity`; она задаётся при создании и не растёт. Ёмкость ограничена `min(maxImageArrayLayers, 1024)`. `destroy_terrain` откладывает освобождение через `RetiredResource::Terrain`.
+- `TerrainDesc` задаёт размер ячейки, шаг высоты (сужается до f32), `lod_base_distance`, `height_blend_depth` (по умолчанию 0.2, допустимо (0, 1]), `triplanar_threshold` (по умолчанию 0.7, сравнивается с `normal.y`), `variation_projections` и от 1 до 32 слоёв.
+- Слой: albedo (sRGB), normal (необязательно), height (необязательно, u8 на тексель), `tiling` в метрах на повтор, `roughness` и `variation`. Все текстуры слоя одного размера. Средний цвет albedo считается при создании в линейном пространстве; он нужен смешиванию с сохранением дисперсии.
+- Чанк (`TerrainChunkData`): 259×259 квантов высоты с рамкой в одну вершину, палитра из 8 индексов слоёв (0xFF — пустой слот) и две карты весов RGBA8 257². Рамку вызывающий берёт у соседей; без соседа краевая вершина повторяется. Совпадение общих рёбер гарантирует вызывающий: renderer его не сверяет.
+- Валидация группы: повтор координаты, `|coord| ≤ 32767`, длины срезов, палитра без повторов и с индексами меньше числа слоёв, нулевые веса пустых слотов, сумма весов вершины 255, перепад квантов ≤ 65535, конечность `q·height_step`. Форматы и сочетания usage проверяются через `vkGetPhysicalDeviceFormatProperties` и `vkGetPhysicalDeviceImageFormatProperties`; отказ — `Unsupported`.
+- Кадр: `Frame.terrains` содержит `TerrainFrame { id, origin, casts_shadow }`. Origin задаёт только сдвиг. Неизвестный id или неконечный origin дают `InvalidConfig`; ошибки данных — `RenderError::InvalidTerrain`.
+
+### Протокол публикации групп
+
+`set_terrain_chunks` и `remove_terrain_chunks` публикуют группу атомарно: либо все чанки, либо ни один.
+
+1. Группа валидируется целиком; ошибка ничего не меняет.
+2. Слои с завершённым отложенным освобождением становятся свободными. Каждому чанку группы выделяется новый слой. Если слоёв нет, возвращается `InvalidTerrain("ёмкость исчерпана")`, и состояние не меняется.
+3. Staging для всей группы резервируется до записи первой команды. Поэтому после резервирования запись не падает из-за нехватки места.
+4. Ошибка Vulkan после первой команды отправляет зарезервированные слои в отложенное освобождение по upload serial; прежние чанки остаются.
+5. CPU-состояние переключается на новые слои одним шагом; таблица чанков следующего кадра уже указывает на них.
+6. Слои заменённых и удалённых чанков уходят в отложенное освобождение: нужны завершённые fence всех кадров, которые их читали, и upload serial.
+
+Вызывающий отправляет в группе изменённый чанк вместе с соседями, у которых изменилась рамка (до восьми). В sandbox группу собирает `replacement_group` по набору изменённых чанков.
+
+Массивы чанков целиком переводятся в `GENERAL` и очищаются при создании, поэтому layout видимых подресурсов не меняется. Видимость обеспечивают барьеры памяти. Таблица чанков — host-visible SSBO на слот кадра и пересобирается каждый кадр.
+
+### Выбор, балансировка и рёбра (CDLOD)
+
+- Патч 16×16 квадов. Узел уровня L — квадрат `16·2^L` ячеек; уровни 0–4, узел уровня 4 — весь чанк.
+- Метрика `d = sqrt(dxz² + h_cam²)` одна для выбора и для morph. `h_cam` — высота камеры над тирейном, не ниже нуля.
+- Дальности `range[L] = lod_base_distance·2^L`; у корня дальность бесконечна. Валидация требует `lod_base_distance ≥ 2.5·√2·16·cell_size`, условие Strugar.
+- Выбор выполняется один раз на вид по всем чанкам без frustum. Отсечение идёт после выбора отдельно для каждого прохода: сначала AABB чанка, затем AABB листа.
+- Балансировка 2:1 — страховка. На допустимой дальности она ничего не меняет, это проверяет тест; при малой дальности дробит листья.
+- Ребро листа делится на сегменты по четыре квада (у четверти патча — два). На сегмент хранятся два бита: `Same`, `Larger` или `Smaller`; на экземпляр — 32 бита.
+- Для тирейна и прохода рисуется до пяти instanced draw: полный патч и четыре четверти.
+
+### Morph
+
+- Сеточная координата целая. Цель — `g − (g & 1)`. Неподвижные вершины (углы, границы сегментов, чётные при k = 0) берут каноническую позицию без смешивания.
+- На ребре режим сегмента задаёт k: при `Larger` k = 1, при `Smaller` k = 0. Иначе `k = clamp((d − 0.7·range)/(0.3·range))`.
+- Тени используют тот же выбор, режимы рёбер и k камеры вида, поэтому стыки в тенях совпадают с основным проходом.
+
+### Проходы
+
+- Depth prepass: тирейн рисуется первым, до Hi-Z, и служит окклюдером для late-теста мешей. Сам тирейн Hi-Z не отсекает. GTAO получает тирейн через prepass.
+- Opaque: `LESS_OR_EQUAL` без prepass и `EQUAL` после него. Prepass, opaque, overdraw и wireframe используют один вариант вершинного шейдера. Velocity пишется в основном проходе.
+- Каскады солнца и локальные источники: тирейн с `casts_shadow` рисуется в каждом слое с отсечением по frustum слоя.
+- Layout тирейна несовместим с мешевым по push constants (32 байта). После бинда пайплайна тирейна заново биндятся наборы 0–2.
+- Счётчики `DrawStats.terrain_draw_calls` и `terrain_patches` считают вызовы и экземпляры во всех проходах и видах.
+
+### Вариация тайлинга (Voronoi)
+
+- `TerrainTileVariation` задаётся на слой: `Off` — обычный повтор; `Offset` — только сдвиг; `QuarterTurns` — сдвиг и поворот на k·90°; `Free` — сдвиг и любой угол. По умолчанию `Free`.
+- `TerrainVariationProjections::All` (по умолчанию) применяет Voronoi во всех трёх проекциях. `TopOnly` тайлит боковые проекции обычно и оставляет Voronoi на верхней. Переключение — uniform-ветка в шейдере, отдельного варианта нет.
+- Ячейка совпадает с `tiling` слоя. Хеш целочисленный, периодичен с периодом 256 и не использует `sin`. Jitter 0.45 даёт точный поиск в окрестности 3×3 для полосы 0.2. Веса полосы непрерывны; albedo смешивается с сохранением дисперсии относительно среднего цвета слоя; нормали поворачиваются `Rᵀ`; градиенты для `textureGrad` поворачиваются `R`.
+- Triplanar: боковые проекции плавно выключаются в полосе 0.1 у порога. Высота смешивается по методу height-blend с `height_blend_depth`.
+- Выбор `TopOnly` выполняется только в GLSL по `terrain_params.w`. CPU-тесты покрывают зеркала отдельных проекций и упаковку флага, но не сам выбор.
+
+### Замеры и ограничения
+
+- Стоимость фрагмента, sandbox `--scene terrain`, slope, Opaque, RTX 5070 Ti, 720p: plain 0.35 мс; Voronoi `All` 0.90 мс; `TopOnly` 0.60 мс. Замер сделан на одной траектории камеры.
+- Velocity при morph не учитывает сдвиг вершины от смены морфа: при TAA возможен лёгкий ghosting на границе LOD.
+- Координаты и высоты в f32 до фазы 10: camera-relative не сделан, тирейн рисуется в тех же мировых координатах, что и остальная сцена.
+- Память: слой чанка ≈ 774 KiB (высота R16 257², нормаль R8G8 257² и две карты весов RGBA8 257²). Потолок ёмкости 1024 даёт ≈ 774 MiB. При загрузке нужен staging около 0.8 MiB на чанк. Sandbox использует ёмкость 27 (≈ 20.4 MiB): худший `advance` в sandbox требует 26 слоёв без освобождения (9 стартовых, 9 при замене, 8 при удалении).
+- Validation layer на этих прогонах не запускался. Проверено: сборка всех вариантов шейдеров через naga в `build.rs`, юнит-тесты CPU-зеркал и GPU-прогон sandbox на Windows.
+- macOS и MoltenVK: форматы и сочетания проверяются при создании, runtime не проверялся.
 
 ## Игровой UI
 
