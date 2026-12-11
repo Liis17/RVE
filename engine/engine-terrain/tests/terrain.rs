@@ -142,6 +142,37 @@ fn terrain_raycast_hits_when_the_ray_enters_the_loaded_extent() {
 }
 
 #[test]
+fn terrain_raycast_skips_sparse_chunk_gaps_and_still_hits_distant_chunks() {
+    let far_chunk_x = 1_000_000_000;
+    let far_chunk_start = f64::from(far_chunk_x) * 256.0;
+    let terrain = terrain(&[ChunkCoord::new(0, 0), ChunkCoord::new(far_chunk_x, 0)], 1);
+    let hit_t = far_chunk_start + 100.0 - 300.0;
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let hit = terrain.raycast(
+            DVec3::new(300.0, hit_t * 1e-9, 10.0),
+            DVec3::new(1.0, -1e-9, 0.0),
+            1e12,
+        );
+        let miss = terrain.raycast(
+            DVec3::new(300.0, 1.0, 10.0),
+            DVec3::new(1.0, 0.0, 0.0),
+            1e12,
+        );
+        sender.send((hit, miss)).unwrap();
+    });
+
+    let (hit, miss) = receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("sparse raycasts should finish quickly");
+    let (hit_t, point) = hit.expect("ray should hit the far loaded chunk");
+    assert!((hit_t - (far_chunk_start + 100.0 - 300.0)).abs() < 1e-4);
+    assert!((point.x - (far_chunk_start + 100.0)).abs() < 1e-4);
+    assert_eq!(miss, None);
+}
+
+#[test]
 fn terrain_raycast_handles_chunk_edges_negative_coordinates_and_horizontal_dda() {
     let mut terrain = terrain(&[ChunkCoord::new(-1, -1), ChunkCoord::new(0, -1)], 1);
     terrain

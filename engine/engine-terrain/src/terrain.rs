@@ -773,32 +773,46 @@ impl Terrain {
             return None;
         }
 
-        let (min_chunk_x, max_chunk_x, min_chunk_z, max_chunk_z) = self.chunks.keys().fold(
-            (i32::MAX, i32::MIN, i32::MAX, i32::MIN),
-            |(min_x, max_x, min_z, max_z), coord| {
-                (
-                    min_x.min(coord.x),
-                    max_x.max(coord.x),
-                    min_z.min(coord.z),
-                    max_z.max(coord.z),
-                )
-            },
-        );
         let chunk_size = CHUNK_CELLS as f64 * self.desc.cell_size;
-        let (start_t, end_t) = ray_xz_interval(
-            DVec2::new(origin.x, origin.z),
-            DVec2::new(direction.x, direction.z),
-            DVec2::new(
-                f64::from(min_chunk_x) * chunk_size,
-                f64::from(min_chunk_z) * chunk_size,
-            ),
-            DVec2::new(
-                (f64::from(max_chunk_x) + 1.0) * chunk_size,
-                (f64::from(max_chunk_z) + 1.0) * chunk_size,
-            ),
-            max_t,
-        )?;
+        let origin_xz = DVec2::new(origin.x, origin.z);
+        let direction_xz = DVec2::new(direction.x, direction.z);
+        let mut intervals = self
+            .chunks
+            .keys()
+            .filter_map(|coord| {
+                ray_xz_interval(
+                    origin_xz,
+                    direction_xz,
+                    DVec2::new(
+                        f64::from(coord.x) * chunk_size,
+                        f64::from(coord.z) * chunk_size,
+                    ),
+                    DVec2::new(
+                        (f64::from(coord.x) + 1.0) * chunk_size,
+                        (f64::from(coord.z) + 1.0) * chunk_size,
+                    ),
+                    max_t,
+                )
+            })
+            .collect::<Vec<_>>();
+        intervals.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+        for (start_t, end_t) in intervals {
+            if let Some(hit) = self.raycast_chunk_interval(origin, direction, max_t, start_t, end_t)
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
 
+    fn raycast_chunk_interval(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        max_t: f64,
+        start_t: f64,
+        end_t: f64,
+    ) -> Option<(f64, DVec3)> {
         let cell_size = self.desc.cell_size;
         let ray_start = origin + direction * start_t;
         let grid_x = ray_start.x / cell_size;
@@ -821,7 +835,7 @@ impl Terrain {
             return self.raycast_cells(
                 origin,
                 direction,
-                end_t,
+                max_t,
                 initial_x
                     .iter()
                     .flat_map(|x| initial_z.iter().map(move |z| (*x, *z))),
@@ -832,7 +846,7 @@ impl Terrain {
         if let Some(hit) = self.raycast_cells(
             origin,
             direction,
-            end_t,
+            max_t,
             initial_x
                 .iter()
                 .flat_map(|x| initial_z.iter().map(move |z| (*x, *z))),
@@ -883,7 +897,7 @@ impl Terrain {
             if let Some(hit) = self.raycast_cells(
                 origin,
                 direction,
-                end_t,
+                max_t,
                 x_cells
                     .into_iter()
                     .flatten()
@@ -907,7 +921,7 @@ impl Terrain {
                 if let Some(hit) = self.raycast_cells(
                     origin,
                     direction,
-                    end_t,
+                    max_t,
                     side_cells.into_iter().flatten(),
                     current_t,
                     next_t,
