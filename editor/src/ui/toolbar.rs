@@ -546,6 +546,9 @@ fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
                 state.action(Action::CancelAcousticBake);
             }
         }
+        crate::acoustic_bake::AcousticBakeStatus::Cancelling => {
+            ui.label("Cancelling bake…");
+        }
         crate::acoustic_bake::AcousticBakeStatus::UpToDate => {
             ui.label("Acoustics up to date");
         }

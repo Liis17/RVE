@@ -8,7 +8,7 @@ use engine_audio::{
 use engine_scene::{AcousticMaterialAsset, World};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, atomic::Ordering as AtomicOrdering};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -17,6 +17,7 @@ pub(crate) enum AcousticBakeStatus {
     Idle,
     UpToDate,
     Running(f32),
+    Cancelling,
     Succeeded,
     Cancelled,
     Failed(String),
@@ -128,6 +129,8 @@ pub(crate) struct AcousticBakeManager {
     receiver: Receiver<WorkerEvent>,
     active_cancellation: Option<AcousticBakeCancellation>,
     current_generation: Arc<AtomicU64>,
+    active_workers: usize,
+    status_after_workers: Option<AcousticBakeStatus>,
     status: AcousticBakeStatus,
 }
 
@@ -140,6 +143,8 @@ impl Default for AcousticBakeManager {
             receiver,
             active_cancellation: None,
             current_generation: Arc::new(AtomicU64::new(0)),
+            active_workers: 0,
+            status_after_workers: None,
             status: AcousticBakeStatus::Idle,
         }
     }
@@ -151,22 +156,34 @@ impl AcousticBakeManager {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.scheduler.running.is_some()
+        self.active_workers > 0
     }
 
     #[cfg(test)]
-    pub(crate) fn mark_running_for_test(&mut self) {
+    pub(crate) fn mark_running_for_test(&mut self) -> u64 {
         let ScheduleAction::Start { generation, .. } = self.scheduler.start() else {
             unreachable!();
         };
         self.current_generation.store(generation, Ordering::Release);
+        self.active_workers += 1;
         self.status = AcousticBakeStatus::Running(0.0);
+        generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_worker_for_test(&self, generation: u64) {
+        self.sender
+            .send(WorkerEvent::Finished(
+                generation,
+                Ok(BakeOutcome::Cancelled),
+            ))
+            .unwrap();
     }
 
     pub(crate) fn set_unavailable(&mut self, reason: String) {
         let action = self.scheduler.on_save(false);
         self.apply_action(action);
-        self.status = AcousticBakeStatus::Unavailable(reason);
+        self.settle_after_workers(AcousticBakeStatus::Unavailable(reason));
     }
 
     pub(crate) fn schedule_after_save(&mut self, request: Result<BakeRequest, String>) {
@@ -201,7 +218,7 @@ impl AcousticBakeManager {
             Err(reason) => {
                 let action = self.scheduler.cancel();
                 self.apply_action(action);
-                self.status = AcousticBakeStatus::Unavailable(reason);
+                self.settle_after_workers(AcousticBakeStatus::Unavailable(reason));
             }
         }
     }
@@ -220,42 +237,59 @@ impl AcousticBakeManager {
         let action = self.scheduler.cancel();
         if action != ScheduleAction::None {
             self.apply_action(action);
-            self.status = AcousticBakeStatus::Cancelled;
+            self.settle_after_workers(AcousticBakeStatus::Cancelled);
         }
     }
 
     pub(crate) fn reset(&mut self) {
         let action = self.scheduler.cancel();
         self.apply_action(action);
-        self.status = AcousticBakeStatus::Idle;
+        self.settle_after_workers(AcousticBakeStatus::Idle);
     }
 
     pub(crate) fn poll(&mut self) -> bool {
         let mut changed = false;
-        loop {
-            match self.receiver.try_recv() {
-                Ok(WorkerEvent::Progress(generation, progress)) => {
-                    if self.scheduler.running == Some(generation) {
-                        self.status = AcousticBakeStatus::Running(progress.clamp(0.0, 1.0));
-                        changed = true;
-                    }
-                }
-                Ok(WorkerEvent::Finished(generation, result)) => {
-                    if self.scheduler.finish(generation) {
-                        self.active_cancellation = None;
-                        self.status = match result {
-                            Ok(BakeOutcome::Succeeded) => AcousticBakeStatus::Succeeded,
-                            Ok(BakeOutcome::Cancelled) => AcousticBakeStatus::Cancelled,
-                            Ok(BakeOutcome::UpToDate) => AcousticBakeStatus::UpToDate,
-                            Err(error) => AcousticBakeStatus::Failed(error),
-                        };
-                        changed = true;
-                    }
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
+        while let Ok(event) = self.receiver.try_recv() {
+            changed |= self.handle_worker_event(event);
         }
         changed
+    }
+
+    fn handle_worker_event(&mut self, event: WorkerEvent) -> bool {
+        match event {
+            WorkerEvent::Progress(generation, progress) => {
+                if self.scheduler.running == Some(generation) {
+                    self.status = AcousticBakeStatus::Running(progress.clamp(0.0, 1.0));
+                    true
+                } else {
+                    false
+                }
+            }
+            WorkerEvent::Finished(generation, result) => {
+                self.active_workers = self.active_workers.saturating_sub(1);
+                if self.scheduler.finish(generation) {
+                    self.active_cancellation = None;
+                    let status = match result {
+                        Ok(BakeOutcome::Succeeded) => AcousticBakeStatus::Succeeded,
+                        Ok(BakeOutcome::Cancelled) => AcousticBakeStatus::Cancelled,
+                        Ok(BakeOutcome::UpToDate) => AcousticBakeStatus::UpToDate,
+                        Err(error) => AcousticBakeStatus::Failed(error),
+                    };
+                    self.settle_after_workers(status);
+                    true
+                } else if self.active_workers == 0
+                    && matches!(self.status, AcousticBakeStatus::Cancelling)
+                {
+                    self.status = self
+                        .status_after_workers
+                        .take()
+                        .unwrap_or(AcousticBakeStatus::Cancelled);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     fn start(&mut self, request: BakeRequest, action: ScheduleAction, check_freshness: bool) {
@@ -266,6 +300,7 @@ impl AcousticBakeManager {
         else {
             return;
         };
+        self.status_after_workers = None;
         if cancel_previous && let Some(previous) = self.active_cancellation.take() {
             previous.cancel();
         }
@@ -273,6 +308,7 @@ impl AcousticBakeManager {
         let cancellation = AcousticBakeCancellation::new();
         self.active_cancellation = Some(cancellation.clone());
         self.status = AcousticBakeStatus::Running(0.0);
+        self.active_workers += 1;
 
         let sender = self.sender.clone();
         let current_generation = Arc::clone(&self.current_generation);
@@ -308,9 +344,21 @@ impl AcousticBakeManager {
         if let Err(error) = spawn {
             self.scheduler.finish(generation);
             self.active_cancellation = None;
-            self.status = AcousticBakeStatus::Failed(format!(
+            self.active_workers = self.active_workers.saturating_sub(1);
+            let failure = AcousticBakeStatus::Failed(format!(
                 "could not start Steam Audio bake worker: {error}"
             ));
+            self.settle_after_workers(failure);
+        }
+    }
+
+    fn settle_after_workers(&mut self, status: AcousticBakeStatus) {
+        if self.active_workers > 0 {
+            self.status_after_workers = Some(status);
+            self.status = AcousticBakeStatus::Cancelling;
+        } else {
+            self.status_after_workers = None;
+            self.status = status;
         }
     }
 
@@ -370,8 +418,8 @@ pub(crate) fn unavailable_reason(state: &crate::state::EditorState) -> Option<St
 
 pub(crate) fn prepare_request(state: &crate::state::EditorState) -> Result<BakeRequest, String> {
     prepare_request_with_sidecar_check(state, |scene_path, input_hash| {
-        acoustic_bake_sidecar_path(scene_path)
-            .and_then(|path| read_baked_acoustics_file(&path).ok())
+        read_baked_acoustics_file(scene_path)
+            .ok()
             .is_some_and(|bytes| BakedAcoustics::decode(&bytes, input_hash).is_ok())
     })
 }
@@ -454,10 +502,14 @@ pub(crate) fn scene_uses_acoustic_material(state: &crate::state::EditorState, pa
 
 #[cfg(test)]
 mod tests {
-    use super::{BakeScheduler, ScheduleAction, prepare_request_with_sidecar_check};
+    use super::{
+        BakeScheduler, BakedAcoustics, ScheduleAction, prepare_request,
+        prepare_request_with_sidecar_check,
+    };
     use crate::project::OpenProject;
     use crate::scene_edit::{EditorScene, no_prefabs};
     use crate::state::EditorState;
+    use engine_audio::{AcousticBakeStateKey, BakedProbeBatch};
     use engine_files::VirtualPath;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -539,6 +591,38 @@ mod tests {
                 .0
                 .join("Fixture/Assets/scenes/main.rveacoustics")
         );
+        drop(state);
+        drop(temporary_project);
+    }
+
+    #[test]
+    fn production_sidecar_check_accepts_an_encoded_current_sidecar() {
+        let (temporary_project, state) = TemporaryProject::new();
+        let request = prepare_request(&state).unwrap();
+        let sidecar_path = super::acoustic_bake_sidecar_path(&request.scene_path).unwrap();
+        let sidecar = BakedAcoustics::new(
+            request.inputs.input_hash(),
+            vec![BakedProbeBatch {
+                state_key: AcousticBakeStateKey::from_bytes([7; 32]),
+                data: vec![1, 2, 3],
+            }],
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        std::fs::create_dir_all(sidecar_path.parent().unwrap()).unwrap();
+        std::fs::write(sidecar_path, sidecar).unwrap();
+
+        let mut manager = super::AcousticBakeManager::default();
+        manager.schedule_after_save(Ok(request));
+        let event = manager
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(manager.handle_worker_event(event));
+        assert_eq!(manager.status(), &super::AcousticBakeStatus::UpToDate);
+        assert!(!manager.is_running());
+
         drop(state);
         drop(temporary_project);
     }
@@ -648,5 +732,42 @@ mod tests {
             manager.status(),
             &super::AcousticBakeStatus::Failed("native bake failed".to_owned())
         );
+    }
+
+    #[test]
+    fn cancellation_and_reset_wait_for_the_blocked_worker_completion() {
+        let mut manager = super::AcousticBakeManager::default();
+        let generation = manager.mark_running_for_test();
+        let sender = manager.sender.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            sender
+                .send(super::WorkerEvent::Finished(
+                    generation,
+                    Ok(super::BakeOutcome::Cancelled),
+                ))
+                .unwrap();
+        });
+        started_rx.recv().unwrap();
+
+        manager.cancel();
+        let cancel_status = manager.status() == &super::AcousticBakeStatus::Cancelling;
+        let running_after_cancel = manager.is_running();
+        manager.reset();
+        let reset_status = manager.status() == &super::AcousticBakeStatus::Cancelling;
+        let running_after_reset = manager.is_running();
+
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(cancel_status);
+        assert!(running_after_cancel);
+        assert!(reset_status);
+        assert!(running_after_reset);
+        assert!(manager.poll());
+        assert_eq!(manager.status(), &super::AcousticBakeStatus::Idle);
+        assert!(!manager.is_running());
     }
 }

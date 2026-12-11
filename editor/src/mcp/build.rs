@@ -86,6 +86,7 @@ pub(super) fn call(app: &mut EditorApp, tool: &str, arguments: &Value) -> Result
                 AcousticBakeStatus::Running(progress) => {
                     json!({"status": "running", "progress": progress})
                 }
+                AcousticBakeStatus::Cancelling => json!({"status": "cancelling"}),
                 AcousticBakeStatus::Succeeded => json!({"status": "succeeded"}),
                 AcousticBakeStatus::Cancelled => json!({"status": "cancelled"}),
                 AcousticBakeStatus::Failed(error) => {

@@ -25,21 +25,23 @@ const BAKE_THREADS: i32 = 2;
 /// Steam Audio's native baker has process-wide in-progress and cancel state.
 static NATIVE_BAKE_GATE: Mutex<()> = Mutex::new(());
 
-fn run_native_bake_exclusive(
-    cancellation: &AcousticBakeCancellation,
-    cancel_bake: IplReflectionsBakerCancelBakeFn,
-    context: *mut c_void,
-    bake: impl FnOnce(),
-) {
+fn with_native_bake_lifetime<T>(bake: impl FnOnce() -> T) -> T {
     let _gate = NATIVE_BAKE_GATE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if !cancellation.is_cancelled() {
-        cancellation.run_native_bake(cancel_bake, context, bake);
-    }
+    bake()
 }
 
 pub(crate) fn bake(
+    library_path: &Path,
+    inputs: &AcousticBakeInputs,
+    cancellation: &AcousticBakeCancellation,
+    progress: impl FnMut(f32),
+) -> Result<BakedAcoustics, String> {
+    with_native_bake_lifetime(|| bake_locked(library_path, inputs, cancellation, progress))
+}
+
+fn bake_locked(
     library_path: &Path,
     inputs: &AcousticBakeInputs,
     cancellation: &AcousticBakeCancellation,
@@ -118,8 +120,7 @@ pub(crate) fn bake(
             panicked: false,
         };
         let user_data = (&mut progress_state as *mut ProgressState<'_>).cast::<c_void>();
-        run_native_bake_exclusive(
-            cancellation,
+        cancellation.run_native_bake(
             api.reflections_baker_cancel_bake,
             context.handle,
             || unsafe {
@@ -477,53 +478,42 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    struct FakeBackend {
-        cancel_gate_held: mpsc::Sender<bool>,
-        release: mpsc::Sender<()>,
-    }
-
-    unsafe extern "C" fn fake_cancel(context: *mut c_void) {
-        // SAFETY: the test keeps this boxed fake backend alive until the bake worker joins.
-        let backend = unsafe { &*context.cast::<FakeBackend>() };
-        let gate_held = NATIVE_BAKE_GATE.try_lock().is_err();
-        let _ = backend.cancel_gate_held.send(gate_held);
-        let _ = backend.release.send(());
-    }
-
     #[test]
-    fn native_bake_gate_covers_the_fake_bake_and_its_cancel() {
-        let cancellation = AcousticBakeCancellation::new();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (cancel_gate_tx, cancel_gate_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let backend = Box::new(FakeBackend {
-            cancel_gate_held: cancel_gate_tx,
-            release: release_tx,
+    fn native_bake_gate_excludes_a_second_worker_for_the_full_lifetime() {
+        let (first_entered_tx, first_entered_rx) = mpsc::channel();
+        let (release_first_tx, release_first_rx) = mpsc::channel();
+        let first = std::thread::spawn(move || {
+            with_native_bake_lifetime(|| {
+                first_entered_tx.send(()).unwrap();
+                release_first_rx.recv().unwrap();
+            });
         });
-        let context = (&*backend as *const FakeBackend)
-            .cast_mut()
-            .cast::<c_void>() as usize;
-        let worker_cancellation = cancellation.clone();
-        let worker = std::thread::spawn(move || {
-            let bake_cancellation = worker_cancellation.clone();
-            run_native_bake_exclusive(
-                &worker_cancellation,
-                fake_cancel,
-                context as *mut c_void,
-                move || {
-                    bake_cancellation.native_bake_started();
-                    started_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                },
-            );
-        });
+        first_entered_rx.recv().unwrap();
 
-        started_rx.recv().unwrap();
-        let gate_held_during_bake = NATIVE_BAKE_GATE.try_lock().is_err();
-        cancellation.cancel();
-        let gate_held_during_cancel = cancel_gate_rx.recv().unwrap();
-        worker.join().unwrap();
-        assert!(gate_held_during_bake);
-        assert!(gate_held_during_cancel);
+        let gate_is_held = match NATIVE_BAKE_GATE.try_lock() {
+            Ok(gate) => {
+                drop(gate);
+                false
+            }
+            Err(_) => true,
+        };
+
+        let (second_attempt_tx, second_attempt_rx) = mpsc::channel();
+        let (second_entered_tx, second_entered_rx) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            second_attempt_tx.send(()).unwrap();
+            with_native_bake_lifetime(|| second_entered_tx.send(()).unwrap());
+        });
+        second_attempt_rx.recv().unwrap();
+        let second_entered_before_release = second_entered_rx.try_recv().is_ok();
+
+        release_first_tx.send(()).unwrap();
+        if !second_entered_before_release {
+            second_entered_rx.recv().unwrap();
+        }
+        first.join().unwrap();
+        second.join().unwrap();
+        assert!(gate_is_held, "native lifetime must hold the process gate");
+        assert!(!second_entered_before_release);
     }
 }

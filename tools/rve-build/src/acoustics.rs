@@ -367,7 +367,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const PROBE_SCENE: &str = "[[assets]]\npath = \"/materials/wall.rveacoustic\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"wall\"\n[objects.acoustic_shape]\nhalf_extents = [4.0, 0.5, 4.0]\nmaterial = \"/materials/wall.rveacoustic\"\n[[objects]]\nid = \"probes\"\n[objects.acoustic_probes]\nhalf_extents = [1.0, 1.0, 1.0]\nspacing = 1.0\nheight = 1.0\n";
+    const PROBE_SCENE: &str = "[[assets]]\npath = \"/materials/wall.rveacoustic\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"wall\"\n[objects.transform]\nposition = [0.0, -1.5, 0.0]\n[objects.acoustic_shape]\nhalf_extents = [4.0, 0.1, 4.0]\nmaterial = \"/materials/wall.rveacoustic\"\n[[objects]]\nid = \"probes\"\n[objects.acoustic_probes]\nhalf_extents = [1.0, 1.0, 1.0]\nspacing = 1.0\nheight = 1.0\n";
     const SHAPE_SCENE: &str = "[[assets]]\npath = \"/materials/wall.rveacoustic\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"wall\"\n[objects.acoustic_shape]\nhalf_extents = [4.0, 0.5, 4.0]\nmaterial = \"/materials/wall.rveacoustic\"\n";
     const PLAIN_SCENE: &str = "[[objects]]\nid = \"camera\"\n[objects.camera]\n";
 
@@ -653,10 +653,20 @@ mod tests {
         .unwrap();
 
         let project = crate::project::prepare_project_for_build(&project_root).unwrap();
-        assert!(
-            project
-                .files
-                .contains_key(&scene_path("/scenes/main.rveacoustics"))
+        let sidecar = scene_path("/scenes/main.rveacoustics");
+        let cache_file = project
+            .files
+            .get(&sidecar)
+            .expect("build generated an acoustic sidecar");
+        assert!(cache_file.starts_with(project_root.join(".rve/acoustics-cache")));
+        let sidecar_size = fs::metadata(cache_file).unwrap().len();
+        assert!(sidecar_size > 0);
+
+        let second_project = crate::project::prepare_project_for_build(&project_root).unwrap();
+        assert_eq!(second_project.files.get(&sidecar), Some(cache_file));
+        eprintln!(
+            "Steam Audio sidecar: {sidecar_size} bytes; second build reused cache file {}",
+            cache_file.display()
         );
     }
 }

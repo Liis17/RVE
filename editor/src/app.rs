@@ -1754,14 +1754,17 @@ impl EditorApp {
         }
     }
 
+    fn acoustic_bake_play_block_reason(&self) -> Option<&'static str> {
+        (!self.state.play_in_process && self.acoustic_bake.is_running())
+            .then_some("Wait for the acoustic bake to finish before starting embedded Play")
+    }
+
     fn start_play(&mut self) {
         if self.state.is_playing() {
             return;
         }
-        if self.acoustic_bake.is_running() {
-            self.state
-                .log
-                .error("Cancel the acoustic bake before starting Play");
+        if let Some(message) = self.acoustic_bake_play_block_reason() {
+            self.state.log.error(message);
             return;
         }
         let Some(scene) = &self.state.scene else {
@@ -1786,10 +1789,8 @@ impl EditorApp {
         if self.state.project.is_none() {
             return;
         }
-        if self.acoustic_bake.is_running() {
-            self.state
-                .log
-                .error("Cancel the acoustic bake before starting Play");
+        if let Some(message) = self.acoustic_bake_play_block_reason() {
+            self.state.log.error(message);
             return;
         }
         self.write_autosave();
@@ -4015,7 +4016,8 @@ mod tests {
             .create_object(&crate::scene_edit::NewObject::Empty, None);
         app.state.play_in_process = false;
         std::fs::remove_file(root.join("Assets/scenes/start.rvescene")).unwrap();
-        app.acoustic_bake.mark_running_for_test();
+        let generation = app.acoustic_bake.mark_running_for_test();
+        app.acoustic_bake.cancel();
 
         app.start_play_now();
 
@@ -4029,10 +4031,38 @@ mod tests {
         );
         assert!(app.state.log.entries().any(|entry| {
             entry.level == LogLevel::Error
-                && entry.message == "Cancel the acoustic bake before starting Play"
+                && entry.message
+                    == "Wait for the acoustic bake to finish before starting embedded Play"
         }));
+
+        app.acoustic_bake.finish_worker_for_test(generation);
+        assert!(app.acoustic_bake.poll());
+        assert!(!app.acoustic_bake.is_running());
+        app.start_play_now();
+        assert!(
+            !AutosaveStore::for_project(&root)
+                .read(Some(&scene_path))
+                .copies
+                .is_empty(),
+            "embedded Play may proceed after worker completion"
+        );
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn process_play_is_allowed_during_an_acoustic_bake() {
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.play_in_process = true;
+        app.acoustic_bake.mark_running_for_test();
+
+        assert_eq!(app.acoustic_bake_play_block_reason(), None);
+
+        app.state.play_in_process = false;
+        assert_eq!(
+            app.acoustic_bake_play_block_reason(),
+            Some("Wait for the acoustic bake to finish before starting embedded Play")
+        );
     }
 
     #[test]
