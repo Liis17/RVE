@@ -283,6 +283,12 @@ pub(crate) struct ScriptTransaction {
     /// Пространственность голосов по `VoiceId::get`, как её записал последний зафиксированный
     /// `play`. Хост переиспользует транзакцию между вызовами, поэтому таблица живёт весь сеанс.
     voice_spatial: BTreeMap<u64, bool>,
+    /// Режим пространственного звука после зафиксированных вызовов; живёт весь сеанс.
+    spatializer: engine_scene::AudioSpatializer,
+    /// Акустические группы, о неизвестности которых уже предупреждали; сбрасывается сменой сцены.
+    warned_acoustic_groups: HashSet<(Option<ObjectHandle>, String)>,
+    /// Группы, предупреждение о которых выдано в текущем вызове; фиксируются на commit.
+    pending_acoustic_warned: Vec<(Option<ObjectHandle>, String)>,
     pending_rumble: Vec<RumbleRequest>,
     pending_animation: Vec<AnimationRequest>,
     net: Rc<RefCell<NetScriptState>>,
@@ -733,6 +739,9 @@ impl Default for ScriptTransaction {
             pending_cursor_locked: None,
             pending_audio: Vec::new(),
             voice_spatial: BTreeMap::new(),
+            spatializer: engine_scene::AudioSpatializer::default(),
+            warned_acoustic_groups: HashSet::new(),
+            pending_acoustic_warned: Vec::new(),
             pending_rumble: Vec::new(),
             pending_animation: Vec::new(),
             net: Rc::new(RefCell::new(NetScriptState::default())),
@@ -990,6 +999,7 @@ impl ScriptTransaction {
         self.pending_cursor_visible = None;
         self.pending_cursor_locked = None;
         self.pending_audio.clear();
+        self.pending_acoustic_warned.clear();
         self.pending_rumble.clear();
         self.pending_platform.clear();
         self.pending_dialog_reads.clear();
@@ -1144,6 +1154,94 @@ impl ScriptTransaction {
         }
         self.pending_audio.push(request);
         Ok(())
+    }
+
+    /// Режим пространственного звука, видимый вызову: последний `set_spatializer` этого вызова
+    /// или зафиксированное значение.
+    pub(crate) fn audio_spatializer(&self) -> engine_scene::AudioSpatializer {
+        self.pending_audio
+            .iter()
+            .rev()
+            .find_map(|request| match request {
+                AudioRequest::SetSpatializer { spatializer } => Some(*spatializer),
+                _ => None,
+            })
+            .unwrap_or(self.spatializer)
+    }
+
+    /// Начальный режим пространственного звука из настроек проекта.
+    pub(crate) fn set_committed_spatializer(
+        &mut self,
+        spatializer: engine_scene::AudioSpatializer,
+    ) {
+        self.spatializer = spatializer;
+    }
+
+    /// Ставит режим акустической группы. `instance` — верхний префаб-экземпляр, `None` — группы
+    /// сцены. Группу без форм в мире запрос всё равно получает (режим действует и на формы,
+    /// появившиеся позже), но один раз за сцену выдаётся предупреждение.
+    pub(crate) fn stage_acoustic_group(
+        &mut self,
+        instance: Option<ObjectHandle>,
+        name: &str,
+        mode: engine_scene::AcousticGroupMode,
+    ) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("acoustic group name must not be empty".to_owned());
+        }
+        self.stage_audio(AudioRequest::SetAcousticGroup {
+            instance,
+            name: name.to_owned(),
+            mode,
+        })?;
+        let key = (instance, name.to_owned());
+        if self.warned_acoustic_groups.contains(&key) || self.pending_acoustic_warned.contains(&key)
+        {
+            return Ok(());
+        }
+        let known = self.world().is_some_and(|world| {
+            world.objects().iter().any(|object| {
+                object
+                    .acoustic_shape
+                    .as_ref()
+                    .is_some_and(|shape| shape.group == name)
+                    && world.prefab_instance(object.handle) == instance
+            })
+        });
+        if !known {
+            let scope = if instance.is_some() {
+                "this prefab instance"
+            } else {
+                "the scene"
+            };
+            self.pending_warnings.push(format!(
+                "acoustic group {name:?} has no acoustic shapes in {scope}; the mode applies to shapes added later"
+            ));
+            self.pending_acoustic_warned.push(key);
+        }
+        Ok(())
+    }
+
+    /// `obj:set_acoustic_group`: группа верхнего префаб-экземпляра объекта.
+    pub(crate) fn stage_object_acoustic_group(
+        &mut self,
+        object: ObjectHandle,
+        name: &str,
+        mode: engine_scene::AcousticGroupMode,
+    ) -> Result<(), String> {
+        let instance = self
+            .world()
+            .and_then(|world| world.prefab_instance(object))
+            .ok_or_else(|| {
+                "set_acoustic_group: the object is not part of a prefab instance; use rve.audio.set_acoustic_group for scene groups"
+                    .to_owned()
+            })?;
+        self.stage_acoustic_group(Some(instance), name, mode)
+    }
+
+    /// Новая сцена: группы прежней сцены больше не известны, предупреждения выдаются заново.
+    pub(crate) fn reset_acoustic_warnings(&mut self) {
+        self.warned_acoustic_groups.clear();
     }
 
     /// Голос известен как 2D: его последний `play` (в этом вызове или зафиксированный раньше) не
@@ -3540,9 +3638,14 @@ impl ScriptTransaction {
                 AudioRequest::StopVoice { voice, .. } => {
                     self.voice_spatial.remove(&voice.get());
                 }
+                AudioRequest::SetSpatializer { spatializer } => {
+                    self.spatializer = *spatializer;
+                }
                 _ => {}
             }
         }
+        self.warned_acoustic_groups
+            .extend(self.pending_acoustic_warned.drain(..));
         while self.voice_spatial.len() > MAX_TRACKED_VOICES {
             self.voice_spatial.pop_first();
         }
@@ -3680,6 +3783,7 @@ impl ScriptTransaction {
         self.pending_cursor_visible = None;
         self.pending_cursor_locked = None;
         self.pending_audio.clear();
+        self.pending_acoustic_warned.clear();
         self.pending_rumble.clear();
         self.pending_platform.clear();
         self.pending_dialog_reads.clear();

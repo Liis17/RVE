@@ -34,6 +34,59 @@ pub enum AcousticShapeRole {
     Proxy,
 }
 
+/// Spatial output mode a script selects for spatial voices (`rve.audio.set_spatializer`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AudioSpatializer {
+    /// HRTF binaural output, intended for headphones.
+    #[default]
+    Hrtf,
+    /// Speaker panning.
+    Panning,
+}
+
+impl AudioSpatializer {
+    /// Parses the script name: `hrtf` or `panning`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "hrtf" => Some(Self::Hrtf),
+            "panning" => Some(Self::Panning),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hrtf => "hrtf",
+            Self::Panning => "panning",
+        }
+    }
+}
+
+/// Which shapes of an acoustic group a script selects (`set_acoustic_group`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AcousticGroupMode {
+    /// Detail while the listener is inside the group's bounds, otherwise proxy.
+    #[default]
+    Auto,
+    Detail,
+    Proxy,
+    /// No shapes of the group are simulated.
+    Off,
+}
+
+impl AcousticGroupMode {
+    /// Parses the script name: `auto`, `detail`, `proxy` or `off`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "auto" => Some(Self::Auto),
+            "detail" => Some(Self::Detail),
+            "proxy" => Some(Self::Proxy),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// Local acoustic geometry attached to an object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -178,6 +231,26 @@ pub(crate) fn validate_acoustic_probes(
 mod tests {
     use super::*;
     use crate::{ComponentKind, SceneDocument, World};
+
+    #[test]
+    fn script_mode_names_parse_and_round_trip() {
+        for spatializer in [AudioSpatializer::Hrtf, AudioSpatializer::Panning] {
+            assert_eq!(
+                AudioSpatializer::parse(spatializer.as_str()),
+                Some(spatializer)
+            );
+        }
+        assert_eq!(AudioSpatializer::parse("stereo"), None);
+        assert_eq!(
+            AcousticGroupMode::parse("proxy"),
+            Some(AcousticGroupMode::Proxy)
+        );
+        assert_eq!(
+            AcousticGroupMode::parse("off"),
+            Some(AcousticGroupMode::Off)
+        );
+        assert_eq!(AcousticGroupMode::parse("Detail"), None);
+    }
 
     const CAMERA: &str = "[[objects]]\nid = \"camera\"\n[objects.camera]\n";
 

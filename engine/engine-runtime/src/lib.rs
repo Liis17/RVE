@@ -643,6 +643,12 @@ fn run_from_args(
             sources,
             sound_events,
             input_settings: project.input.clone(),
+            spatializer: match project.audio.spatializer {
+                engine_project::AudioSpatializer::Hrtf => engine_scene::AudioSpatializer::Hrtf,
+                engine_project::AudioSpatializer::Panning => {
+                    engine_scene::AudioSpatializer::Panning
+                }
+            },
             scripts_library,
             #[cfg(test)]
             script_module: None,

@@ -34,10 +34,10 @@ pub use acoustic_asset::{
     AcousticMaterialPreset, MAX_ACOUSTIC_MATERIAL_BYTES,
 };
 pub use acoustics::{
-    AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
-    MAX_ACOUSTIC_PROBE_COUNT, MAX_ACOUSTIC_PROBE_EXTENT, MAX_ACOUSTIC_PROBE_HEIGHT,
-    MAX_ACOUSTIC_PROBE_SPACING, MAX_ACOUSTIC_SHAPE_EXTENT, acoustic_probes_problem,
-    acoustic_shape_problem,
+    AcousticGroupMode, AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind,
+    AcousticShapeRole, AudioSpatializer, MAX_ACOUSTIC_PROBE_COUNT, MAX_ACOUSTIC_PROBE_EXTENT,
+    MAX_ACOUSTIC_PROBE_HEIGHT, MAX_ACOUSTIC_PROBE_SPACING, MAX_ACOUSTIC_SHAPE_EXTENT,
+    acoustic_probes_problem, acoustic_shape_problem,
 };
 pub use animation::{
     AnimationMarker, AnimationRequest, AnimatorComponent, BlendTree, BlendTreePoint,

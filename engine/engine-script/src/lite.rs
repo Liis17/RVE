@@ -2241,6 +2241,7 @@ fn add_audio_object_api(
         })?,
     )?;
 
+    let group_active = active_call.clone();
     object.set(
         "set_sound_param",
         lua.create_function(move |lua, arguments: MultiValue| {
@@ -2268,7 +2269,38 @@ fn add_audio_object_api(
             })
         })?,
     )?;
+
+    object.set(
+        "set_acoustic_group",
+        lua.create_function(move |lua, arguments: MultiValue| {
+            let arguments = method_arguments(lua, arguments, handle)?;
+            let [Value::String(name), Value::String(mode)] = arguments.as_slice() else {
+                return Err(LuaError::runtime(
+                    "object.set_acoustic_group expects a group name and mode strings",
+                ));
+            };
+            let name = name.to_str()?.to_owned();
+            let mode = acoustic_group_mode(&mode.to_str()?)?;
+            if !object_alive(&group_active, handle)? {
+                return Ok(false);
+            }
+            with_active_call(&group_active, |transaction| {
+                transaction
+                    .stage_object_acoustic_group(handle, &name, mode)
+                    .map_err(LuaError::runtime)?;
+                Ok(true)
+            })
+        })?,
+    )?;
     Ok(())
+}
+
+fn acoustic_group_mode(mode: &str) -> mlua::Result<engine_scene::AcousticGroupMode> {
+    engine_scene::AcousticGroupMode::parse(mode).ok_or_else(|| {
+        LuaError::runtime(format!(
+            "acoustic group mode must be auto, detail, proxy or off, got {mode:?}"
+        ))
+    })
 }
 
 /// Методы аниматора объекта: `play_animation`, `set_animation_weight`, `set_animation_parameter`,
@@ -2883,6 +2915,53 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
             with_active_call(&pop_mix_active, |transaction| {
                 transaction
                     .stage_audio(AudioRequest::PopMix { id })
+                    .map_err(LuaError::runtime)
+            })
+        })?,
+    )?;
+    let spatializer_active = active_call.clone();
+    audio.set(
+        "set_spatializer",
+        lua.create_function(move |_, mode: Value| {
+            let Value::String(mode) = mode else {
+                return Err(LuaError::runtime(
+                    "rve.audio.set_spatializer expects \"hrtf\" or \"panning\"",
+                ));
+            };
+            let mode = mode.to_str()?.to_owned();
+            let spatializer = engine_scene::AudioSpatializer::parse(&mode).ok_or_else(|| {
+                LuaError::runtime(format!("spatializer must be hrtf or panning, got {mode:?}"))
+            })?;
+            with_active_call(&spatializer_active, |transaction| {
+                transaction
+                    .stage_audio(AudioRequest::SetSpatializer { spatializer })
+                    .map_err(LuaError::runtime)
+            })
+        })?,
+    )?;
+    let get_spatializer_active = active_call.clone();
+    audio.set(
+        "get_spatializer",
+        lua.create_function(move |_, ()| {
+            with_active_call(&get_spatializer_active, |transaction| {
+                Ok(transaction.audio_spatializer().as_str())
+            })
+        })?,
+    )?;
+    let acoustic_group_active = active_call.clone();
+    audio.set(
+        "set_acoustic_group",
+        lua.create_function(move |_, (name, mode): (Value, Value)| {
+            let (Value::String(name), Value::String(mode)) = (name, mode) else {
+                return Err(LuaError::runtime(
+                    "rve.audio.set_acoustic_group expects a group name and mode strings",
+                ));
+            };
+            let name = name.to_str()?.to_owned();
+            let mode = acoustic_group_mode(&mode.to_str()?)?;
+            with_active_call(&acoustic_group_active, |transaction| {
+                transaction
+                    .stage_acoustic_group(None, &name, mode)
                     .map_err(LuaError::runtime)
             })
         })?,

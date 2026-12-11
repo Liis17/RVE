@@ -67,6 +67,7 @@ pub(crate) fn scripts_thread(
         sources,
         sound_events,
         input_settings,
+        spatializer,
         scripts_library,
         #[cfg(test)]
         script_module,
@@ -131,6 +132,7 @@ pub(crate) fn scripts_thread(
             return;
         }
     };
+    scripts.set_audio_spatializer(spatializer);
     if let Some(path) = save_path
         && let Err(error) = scripts.load_save_file(&path, &save_schema)
     {

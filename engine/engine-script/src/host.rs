@@ -1360,6 +1360,7 @@ impl ScriptHost {
                 .extend(replacement.removed.iter().copied());
             lifecycle.changes.scene_replaced = Some(replacement.clone());
         }
+        self.transaction.reset_acoustic_warnings();
         self.scene_state.borrow_mut().current = scene_name.to_owned();
         Ok(replacement)
     }
@@ -1417,6 +1418,12 @@ impl ScriptHost {
                 instance.source = format!("{next}/{rest}");
             }
         }
+    }
+
+    /// Начальный режим пространственного звука (`[audio] spatializer` проекта), который видит
+    /// `rve.audio.get_spatializer()` до первого `set_spatializer`.
+    pub fn set_audio_spatializer(&mut self, spatializer: engine_scene::AudioSpatializer) {
+        self.transaction.set_committed_spatializer(spatializer);
     }
 
     /// Изменения мира с прошлого вызова: созданные и удалённые объекты, запросы загрузки.

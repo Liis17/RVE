@@ -1002,6 +1002,10 @@ impl PlaySession {
         let (physics, initial_snapshot) =
             PlayPhysics::start(&world, driver, bindings, model_geometry)?;
         host.set_physics_snapshot(initial_snapshot, physics.sync.bindings());
+        host.set_audio_spatializer(match audio.spatializer {
+            engine_audio::Spatializer::Hrtf => engine_scene::AudioSpatializer::Hrtf,
+            engine_audio::Spatializer::Panning => engine_scene::AudioSpatializer::Panning,
+        });
         let mut audio = PlayAudio::start(audio)?;
         // Матрицы до первого кадра не посчитаны; play_on_start берёт позиции из них.
         world.recalculate_world_matrices();

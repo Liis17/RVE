@@ -778,3 +778,56 @@ fn ui_language_callbacks_read_switch_and_reject_unknown_languages() {
     }
     assert_eq!(read_language(&mut context).as_deref(), Some("ru"));
 }
+
+#[test]
+fn acoustic_callbacks_reject_unknown_codes_and_null_output_without_staging() {
+    let world = world(SKY_SCENE);
+    let sky = world.handle("sky").unwrap().to_abi().unwrap();
+    let events = EventQueue::default();
+    let mut transaction = writable_transaction(&world);
+    let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene/camera/Probe");
+    let host = context.host(ScriptTime::default());
+    let set_spatializer = host.audio_set_spatializer.unwrap();
+    let get_spatializer = host.audio_get_spatializer.unwrap();
+    let set_group = host.audio_set_acoustic_group.unwrap();
+    let set_object_group = host.object_set_acoustic_group.unwrap();
+    let name = RveStr::from_str_ref("lobby");
+    // SAFETY: the name and output pointers are valid for each synchronous callback.
+    unsafe {
+        assert_eq!(set_spatializer(host.ctx, 7), RveStatus::Error as u32);
+        assert_eq!(set_group(host.ctx, name, 9), RveStatus::Error as u32);
+        assert_eq!(
+            set_object_group(host.ctx, sky, name, rve_sdk::abi::RVE_ACOUSTIC_GROUP_AUTO),
+            RveStatus::Error as u32,
+            "a scene object is outside any prefab instance"
+        );
+        assert!(!get_spatializer(host.ctx, std::ptr::null_mut()));
+        let mut code = u32::MAX;
+        assert!(get_spatializer(host.ctx, &mut code));
+        assert_eq!(code, rve_sdk::abi::RVE_SPATIALIZER_HRTF);
+        assert_eq!(
+            set_spatializer(host.ctx, rve_sdk::abi::RVE_SPATIALIZER_PANNING),
+            RveStatus::Ok as u32
+        );
+        assert!(get_spatializer(host.ctx, &mut code));
+        assert_eq!(code, rve_sdk::abi::RVE_SPATIALIZER_PANNING);
+    }
+    drop(context);
+    let messages: Vec<_> = events
+        .borrow()
+        .iter()
+        .map(|event| event.message.clone())
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("unknown spatializer code 7")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("unknown acoustic group mode code 9")),
+        "{messages:?}"
+    );
+}

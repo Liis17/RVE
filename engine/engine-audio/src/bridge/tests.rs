@@ -1440,3 +1440,69 @@ fn acoustic_shapes_follow_moves_deactivation_and_bridge_drop() {
     drop(bridge);
     assert_eq!(acoustic_snapshots(&commands), [Vec::new()]);
 }
+
+#[test]
+fn script_spatializer_and_acoustic_group_requests_reach_the_audio_handle() {
+    let mut rig = Rig::new();
+    let scene = world(SCENE);
+    rig.bridge.apply(
+        [AudioRequest::SetSpatializer {
+            spatializer: engine_scene::AudioSpatializer::Panning,
+        }],
+        &scene,
+    );
+    let sent = rig.take();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [Command::SetSpatializer(crate::Spatializer::Panning)]
+        ),
+        "{sent:?}"
+    );
+
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    let world = world(ACOUSTIC_SCENE);
+    let wall = world.handle("wall").unwrap();
+    bridge.apply(
+        [
+            AudioRequest::SetAcousticGroup {
+                instance: None,
+                name: "house".to_owned(),
+                mode: engine_scene::AcousticGroupMode::Proxy,
+            },
+            AudioRequest::SetAcousticGroup {
+                instance: Some(wall),
+                name: "house".to_owned(),
+                mode: engine_scene::AcousticGroupMode::Off,
+            },
+        ],
+        &world,
+    );
+    let modes: Vec<_> = commands
+        .try_iter()
+        .filter_map(|command| match command {
+            crate::acoustics::AcousticCommand::GroupMode(key, mode) => Some((key, mode)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            (
+                crate::acoustic_scene::AcousticGroupKey {
+                    instance: None,
+                    name: "house".to_owned()
+                },
+                crate::AcousticGroupMode::Proxy
+            ),
+            (
+                crate::acoustic_scene::AcousticGroupKey {
+                    instance: Some(wall),
+                    name: "house".to_owned()
+                },
+                crate::AcousticGroupMode::Off
+            ),
+        ]
+    );
+}

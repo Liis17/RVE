@@ -6,12 +6,14 @@ use super::*;
 use engine_scene::audio::{AudioRolloff, AudioSourceComponent};
 use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
-    DirectionalLightComponent, MAX_SOUND_EVENT_PARAMETERS, PointLightComponent,
-    ProceduralSkyComponent, SpotLightComponent,
+    AcousticGroupMode, AudioSpatializer, DirectionalLightComponent, MAX_SOUND_EVENT_PARAMETERS,
+    PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
 };
 use rve_sdk::abi::{
-    RVE_AUDIO_ROLLOFF_INVERSE, RVE_AUDIO_ROLLOFF_LINEAR, RVE_LIGHT_DIRECTIONAL, RVE_LIGHT_POINT,
-    RVE_LIGHT_SPOT, RVE_PARTICLE_BURST, RVE_PARTICLE_RESTART, RveAudioEventParam,
+    RVE_ACOUSTIC_GROUP_AUTO, RVE_ACOUSTIC_GROUP_DETAIL, RVE_ACOUSTIC_GROUP_OFF,
+    RVE_ACOUSTIC_GROUP_PROXY, RVE_AUDIO_ROLLOFF_INVERSE, RVE_AUDIO_ROLLOFF_LINEAR,
+    RVE_LIGHT_DIRECTIONAL, RVE_LIGHT_POINT, RVE_LIGHT_SPOT, RVE_PARTICLE_BURST,
+    RVE_PARTICLE_RESTART, RVE_SPATIALIZER_HRTF, RVE_SPATIALIZER_PANNING, RveAudioEventParam,
     RveAudioGroupEffects, RveAudioPlayExParams, RveAudioPlayback, RveAudioSourceState,
     RveEnvironmentState, RveLightState, RveMeshMaterialParams, RveProceduralSky, RveStr,
 };
@@ -1009,4 +1011,93 @@ pub(super) unsafe extern "C" fn host_particles_get_playing(
     out: *mut bool,
 ) -> bool {
     object_bool(ctx, object, out, ScriptTransaction::particles_playing)
+}
+
+fn acoustic_group_args(name: RveStr, mode: u32) -> Result<(String, AcousticGroupMode), String> {
+    // SAFETY: the guest keeps the name alive for this synchronous callback.
+    let name = unsafe { read_abi_str(name) }
+        .map_err(|_| "acoustic group name is not valid UTF-8".to_owned())?
+        .to_owned();
+    let mode = match mode {
+        RVE_ACOUSTIC_GROUP_AUTO => AcousticGroupMode::Auto,
+        RVE_ACOUSTIC_GROUP_DETAIL => AcousticGroupMode::Detail,
+        RVE_ACOUSTIC_GROUP_PROXY => AcousticGroupMode::Proxy,
+        RVE_ACOUSTIC_GROUP_OFF => AcousticGroupMode::Off,
+        _ => return Err(format!("unknown acoustic group mode code {mode}")),
+    };
+    Ok((name, mode))
+}
+
+pub(super) unsafe extern "C" fn host_audio_set_spatializer(ctx: *mut c_void, code: u32) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        let result = match code {
+            RVE_SPATIALIZER_HRTF => Ok(AudioSpatializer::Hrtf),
+            RVE_SPATIALIZER_PANNING => Ok(AudioSpatializer::Panning),
+            _ => Err(format!("unknown spatializer code {code}")),
+        }
+        .and_then(|spatializer| {
+            context
+                .transaction
+                .stage_audio(AudioRequest::SetSpatializer { spatializer })
+        });
+        audio_result(context, result)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_audio_get_spatializer(
+    ctx: *mut c_void,
+    out: *mut u32,
+) -> bool {
+    guarded(ctx, false, |context| {
+        if out.is_null() {
+            context.error = Some("audio_get_spatializer received a null output pointer".to_owned());
+            return false;
+        }
+        let code = match context.transaction.audio_spatializer() {
+            AudioSpatializer::Hrtf => RVE_SPATIALIZER_HRTF,
+            AudioSpatializer::Panning => RVE_SPATIALIZER_PANNING,
+        };
+        // SAFETY: out was checked non-null and is writable for this callback.
+        unsafe { *out = code };
+        true
+    })
+}
+
+pub(super) unsafe extern "C" fn host_audio_set_acoustic_group(
+    ctx: *mut c_void,
+    name: RveStr,
+    mode: u32,
+) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        let result = acoustic_group_args(name, mode)
+            .and_then(|(name, mode)| context.transaction.stage_acoustic_group(None, &name, mode));
+        audio_result(context, result)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_object_set_acoustic_group(
+    ctx: *mut c_void,
+    object: u64,
+    name: RveStr,
+    mode: u32,
+) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        let (name, mode) = match acoustic_group_args(name, mode) {
+            Ok(args) => args,
+            Err(message) => return audio_result(context, Err(message)),
+        };
+        let handle = match context.transaction.abi_object(object) {
+            AbiObject::Alive(handle) => handle,
+            // A dead or pending object: like other object calls, nothing happens.
+            AbiObject::Unavailable => return RveStatus::Error as u32,
+            AbiObject::Malformed => {
+                let message = "set_acoustic_group received an unknown object handle".to_owned();
+                return audio_result(context, Err(message));
+            }
+        };
+        let result = context
+            .transaction
+            .stage_object_acoustic_group(handle, &name, mode);
+        audio_result(context, result)
+    })
 }

@@ -33,7 +33,8 @@ pub const RVE_SCRIPT_ABI_MIN_VERSION: u32 = 3;
 /// Version 27 appends the UI language callbacks after the v26 audio tail.
 /// Version 28 appends the nullable animation-marker callback after the v22 descriptor tail.
 /// Version 29 appends sound-event parameter and mix callbacks after the v27 host tail.
-pub const RVE_SCRIPT_ABI_VERSION: u32 = 29;
+/// Version 30 appends spatializer and acoustic group callbacks after the v29 audio tail.
+pub const RVE_SCRIPT_ABI_VERSION: u32 = 30;
 
 /// Validate an external property write before any `Script::set_property` hook runs.
 pub const RVE_PROPERTY_PHASE_VALIDATE: u32 = 0;
@@ -1365,6 +1366,18 @@ pub const RVE_AUDIO_GROUP_MUSIC: u32 = 1;
 pub const RVE_AUDIO_GROUP_EFFECTS: u32 = 2;
 /// Audio group code; see [`RVE_AUDIO_GROUP_MASTER`].
 pub const RVE_AUDIO_GROUP_AMBIENT: u32 = 3;
+/// Spatializer code for `audio_set_spatializer` / `audio_get_spatializer` (ABI v30): HRTF.
+pub const RVE_SPATIALIZER_HRTF: u32 = 0;
+/// Spatializer code (ABI v30): speaker panning.
+pub const RVE_SPATIALIZER_PANNING: u32 = 1;
+/// Acoustic group mode code (ABI v30): detail inside the group's bounds, otherwise proxy.
+pub const RVE_ACOUSTIC_GROUP_AUTO: u32 = 0;
+/// Acoustic group mode code (ABI v30): detail shapes only.
+pub const RVE_ACOUSTIC_GROUP_DETAIL: u32 = 1;
+/// Acoustic group mode code (ABI v30): proxy shapes only.
+pub const RVE_ACOUSTIC_GROUP_PROXY: u32 = 2;
+/// Acoustic group mode code (ABI v30): no shapes of the group are simulated.
+pub const RVE_ACOUSTIC_GROUP_OFF: u32 = 3;
 
 /// Clip parameters for `audio_play_clip`. Appended in ABI v7.
 #[repr(C)]
@@ -2049,6 +2062,14 @@ pub struct RveHost {
     pub audio_set_source_params: Option<RveAudioSetSourceParamsFn>,
     /// Sets one live parameter on an audio source's current voice; appended in ABI v29.
     pub audio_set_source_param: Option<RveAudioSetSourceParamFn>,
+    /// Selects HRTF or speaker panning (`RVE_SPATIALIZER_*`); appended in ABI v30.
+    pub audio_set_spatializer: Option<RveAudioSetSpatializerFn>,
+    /// Writes the current `RVE_SPATIALIZER_*` code; appended in ABI v30.
+    pub audio_get_spatializer: Option<RveAudioGetSpatializerFn>,
+    /// Sets the mode of a scene acoustic group; appended in ABI v30.
+    pub audio_set_acoustic_group: Option<RveAudioSetAcousticGroupFn>,
+    /// Sets the mode of an acoustic group in the object's prefab instance; appended in ABI v30.
+    pub object_set_acoustic_group: Option<RveObjectSetAcousticGroupFn>,
 }
 
 impl RveHost {
@@ -2934,6 +2955,17 @@ pub type RveAudioSetSourceParamsFn = unsafe extern "C" fn(
 /// Sets one live parameter on an audio source's current voice; returns `RveStatus` as a `u32`.
 pub type RveAudioSetSourceParamFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, name: RveStr, value: f32) -> u32;
+/// Selects a spatializer by `RVE_SPATIALIZER_*` code; returns `RveStatus` as a `u32`.
+pub type RveAudioSetSpatializerFn = unsafe extern "C" fn(ctx: *mut c_void, spatializer: u32) -> u32;
+/// Writes the spatializer code visible to this call; `false` when unavailable.
+pub type RveAudioGetSpatializerFn = unsafe extern "C" fn(ctx: *mut c_void, out: *mut u32) -> bool;
+/// Sets a scene acoustic group to an `RVE_ACOUSTIC_GROUP_*` mode; returns `RveStatus` as a `u32`.
+pub type RveAudioSetAcousticGroupFn =
+    unsafe extern "C" fn(ctx: *mut c_void, name: RveStr, mode: u32) -> u32;
+/// Sets an acoustic group of the object's top-level prefab instance; returns `RveStatus` as a
+/// `u32`. A dead or pending object is a no-op success.
+pub type RveObjectSetAcousticGroupFn =
+    unsafe extern "C" fn(ctx: *mut c_void, object: u64, name: RveStr, mode: u32) -> u32;
 
 impl RveModule {
     /// Constructs a module header around a process-lifetime descriptor slice.
@@ -3099,7 +3131,7 @@ mod tests {
 
     #[test]
     fn post_process_settings_are_c_layout_and_appended_to_host_in_v12() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
         assert_eq!(RVE_EXPOSURE_MODE_AUTO, 1);
         assert_eq!(RVE_AO_QUALITY_HIGH, 2);
         assert_eq!(std::mem::align_of::<RvePostProcessSettings>(), 4);
@@ -3153,7 +3185,7 @@ mod tests {
     fn runtime_physics_callbacks_follow_the_hierarchy_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
         assert_eq!(RVE_TRIGGER_STAY, 4);
         assert_eq!(
             offset_of!(RveHost, physics_get_collider),
@@ -3180,7 +3212,7 @@ mod tests {
     fn abi20_clock_and_script_callbacks_append_to_the_v19_prefixes() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(size_of::<super::RveScriptTime>(), 40);
         assert_eq!(align_of::<super::RveScriptTime>(), 8);
@@ -3258,7 +3290,7 @@ mod tests {
     fn abi21_callbacks_append_after_the_abi20_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
         assert_eq!(
             offset_of!(super::RveHost, save_set),
             offset_of!(super::RveHost, save_get) + size_of::<Option<super::RveSaveGetFn>>()
@@ -3329,7 +3361,7 @@ mod tests {
     fn abi23_app_quit_callback_appends_after_the_scene_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(
             offset_of!(super::RveHost, app_quit),
@@ -3346,7 +3378,7 @@ mod tests {
     fn abi24_window_and_dialog_callbacks_append_after_the_abi23_quit_callback() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveWindowFullscreenFn>>(), pointer);
         assert_eq!(
@@ -3375,7 +3407,7 @@ mod tests {
     fn abi25_interrupt_flag_appends_after_the_abi24_dialog_callbacks() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
         let pointer = size_of::<usize>();
         assert_eq!(
             offset_of!(super::RveHost, interrupt),
@@ -3391,7 +3423,7 @@ mod tests {
     fn abi26_audio_callbacks_append_after_the_abi25_interrupt_flag() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_stop_source_fade),
@@ -3416,7 +3448,7 @@ mod tests {
     fn abi27_ui_language_callbacks_append_after_the_abi26_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 29);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveUiLanguageFn>>(), pointer);
         assert_eq!(
@@ -3459,7 +3491,7 @@ mod tests {
             assert_eq!(pair[1], pair[0] + pointer);
         }
         assert_eq!(
-            size_of::<super::RveHost>(),
+            offset_of!(super::RveHost, audio_set_spatializer),
             tail[6] + size_of::<Option<super::RveAudioSetSourceParamFn>>()
         );
 
@@ -3473,5 +3505,43 @@ mod tests {
         assert_eq!(offset_of!(super::RveAudioPlayback, fade_in), 4);
         assert_eq!(size_of::<super::RveAudioEventParam>(), 24);
         assert_eq!(offset_of!(super::RveAudioEventParam, value), 16);
+    }
+
+    #[test]
+    fn abi30_appends_acoustic_callbacks_after_the_abi29_audio_tail() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 30);
+        let pointer = size_of::<usize>();
+        let tail = [
+            offset_of!(super::RveHost, audio_set_spatializer),
+            offset_of!(super::RveHost, audio_get_spatializer),
+            offset_of!(super::RveHost, audio_set_acoustic_group),
+            offset_of!(super::RveHost, object_set_acoustic_group),
+        ];
+        assert_eq!(
+            tail[0],
+            offset_of!(super::RveHost, audio_set_source_param) + pointer
+        );
+        for pair in tail.windows(2) {
+            assert_eq!(pair[1], pair[0] + pointer);
+        }
+        assert_eq!(
+            size_of::<super::RveHost>(),
+            tail[3] + size_of::<Option<super::RveObjectSetAcousticGroupFn>>()
+        );
+        assert_eq!(
+            [super::RVE_SPATIALIZER_HRTF, super::RVE_SPATIALIZER_PANNING],
+            [0, 1]
+        );
+        assert_eq!(
+            [
+                super::RVE_ACOUSTIC_GROUP_AUTO,
+                super::RVE_ACOUSTIC_GROUP_DETAIL,
+                super::RVE_ACOUSTIC_GROUP_PROXY,
+                super::RVE_ACOUSTIC_GROUP_OFF,
+            ],
+            [0, 1, 2, 3]
+        );
     }
 }

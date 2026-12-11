@@ -71,6 +71,10 @@ enum HostCapability {
     AudioGetSourceParams,
     AudioSetSourceParams,
     AudioSetSourceParam,
+    AudioSetSpatializer,
+    AudioGetSpatializer,
+    AudioSetAcousticGroup,
+    ObjectSetAcousticGroup,
     TimeScale,
     TimerAfter,
     TimerEvery,
@@ -257,6 +261,26 @@ const CAPABILITIES: &[(&str, &str, HostCapability)] = &[
         "set_voice_position",
         HostCapability::AudioSetVoicePosition,
     ),
+    (
+        "audio",
+        "set_spatializer",
+        HostCapability::AudioSetSpatializer,
+    ),
+    (
+        "audio",
+        "get_spatializer",
+        HostCapability::AudioGetSpatializer,
+    ),
+    (
+        "audio",
+        "set_acoustic_group",
+        HostCapability::AudioSetAcousticGroup,
+    ),
+    (
+        "object",
+        "set_acoustic_group",
+        HostCapability::ObjectSetAcousticGroup,
+    ),
 ];
 
 #[test]
@@ -393,6 +417,10 @@ path = "/api.lua"
             HostCapability::AudioGetSourceParams => abi.audio_get_source_params.is_some(),
             HostCapability::AudioSetSourceParams => abi.audio_set_source_params.is_some(),
             HostCapability::AudioSetSourceParam => abi.audio_set_source_param.is_some(),
+            HostCapability::AudioSetSpatializer => abi.audio_set_spatializer.is_some(),
+            HostCapability::AudioGetSpatializer => abi.audio_get_spatializer.is_some(),
+            HostCapability::AudioSetAcousticGroup => abi.audio_set_acoustic_group.is_some(),
+            HostCapability::ObjectSetAcousticGroup => abi.object_set_acoustic_group.is_some(),
             HostCapability::TimeScale => {
                 abi.script_time.fixed_dt > 0.0 && abi.set_time_scale.is_some()
             }

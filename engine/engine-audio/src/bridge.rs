@@ -305,6 +305,27 @@ impl AudioBridge {
                     let result = self.handle.set_group_effects(group, effects);
                     self.note(result, "эффекты группы");
                 }
+                AudioRequest::SetSpatializer { spatializer } => {
+                    let spatializer = match spatializer {
+                        engine_scene::AudioSpatializer::Hrtf => crate::Spatializer::Hrtf,
+                        engine_scene::AudioSpatializer::Panning => crate::Spatializer::Panning,
+                    };
+                    let result = self.handle.set_spatializer(spatializer);
+                    self.note(result, "режим пространственного звука");
+                }
+                AudioRequest::SetAcousticGroup {
+                    instance,
+                    name,
+                    mode,
+                } => {
+                    let mode = match mode {
+                        engine_scene::AcousticGroupMode::Auto => crate::AcousticGroupMode::Auto,
+                        engine_scene::AcousticGroupMode::Detail => crate::AcousticGroupMode::Detail,
+                        engine_scene::AcousticGroupMode::Proxy => crate::AcousticGroupMode::Proxy,
+                        engine_scene::AcousticGroupMode::Off => crate::AcousticGroupMode::Off,
+                    };
+                    self.handle.set_acoustic_group(instance, &name, mode);
+                }
             }
         }
         self.flush_rejected();
