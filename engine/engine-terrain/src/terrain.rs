@@ -3,7 +3,7 @@ use crate::coord::vertex_offset;
 use crate::format::validate_storage;
 use crate::{
     CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, FoliageCell, GridRect, TerrainChunk, TerrainDesc,
-    TerrainError,
+    TerrainError, TerrainLayer,
 };
 use glam::DVec3;
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,6 +78,62 @@ impl Terrain {
 
     pub fn chunks(&self) -> impl ExactSizeIterator<Item = (&ChunkCoord, &TerrainChunk)> {
         self.chunks.iter()
+    }
+
+    pub fn add_layer(&mut self, layer: TerrainLayer) -> Result<(), TerrainError> {
+        let mut desc = self.desc.clone();
+        desc.layers.push(layer);
+        desc.validate()?;
+        self.desc = desc;
+        Ok(())
+    }
+
+    pub fn set_layer(&mut self, layer: TerrainLayer) -> Result<(), TerrainError> {
+        let Some(index) = self
+            .desc
+            .layers
+            .iter()
+            .position(|existing| existing.id == layer.id)
+        else {
+            return Err(TerrainError::UnknownLayerId(layer.id));
+        };
+        let mut desc = self.desc.clone();
+        desc.layers[index] = layer;
+        desc.validate()?;
+        self.desc = desc;
+        Ok(())
+    }
+
+    pub fn remove_layer(&mut self, layer_id: u8) -> Result<(), TerrainError> {
+        if self.desc.layers.len() == 1 {
+            return Err(TerrainError::InvalidManifest(
+                "a terrain must keep at least one layer".into(),
+            ));
+        }
+        let Some(index) = self
+            .desc
+            .layers
+            .iter()
+            .position(|layer| layer.id == layer_id)
+        else {
+            return Err(TerrainError::UnknownLayerId(layer_id));
+        };
+
+        let mut desc = self.desc.clone();
+        desc.layers.remove(index);
+        desc.validate()?;
+        let fallback_layer = desc.layers.iter().map(|layer| layer.id).min().unwrap();
+        let mut chunks = BTreeMap::new();
+        for (coord, chunk) in &self.chunks {
+            let updated = remove_layer_from_chunk(chunk, layer_id, fallback_layer)?;
+            validate_chunk(&desc, &updated)?;
+            chunks.insert(*coord, updated);
+        }
+        validate_seams(&desc, &chunks)?;
+
+        self.desc = desc;
+        self.chunks = chunks;
+        Ok(())
     }
 
     pub fn height_q_at(&self, global_x: i64, global_z: i64) -> Option<i64> {
@@ -621,6 +677,44 @@ impl Terrain {
         Ok(())
     }
 
+    /// Reinserts a removed chunk without regenerating its saved heights, weights, or foliage.
+    pub fn insert_chunk(&mut self, chunk: TerrainChunk) -> Result<(), TerrainError> {
+        let coord = chunk.coord();
+        if self.chunks.contains_key(&coord) {
+            return Err(TerrainError::ChunkExists(coord));
+        }
+        validate_chunk(&self.desc, &chunk)?;
+
+        let mut desc = self.desc.clone();
+        desc.chunks.push(coord);
+        desc.chunks.sort_unstable();
+        desc.validate()?;
+        let mut seam_chunks = BTreeMap::from([(coord, chunk.clone())]);
+        for (dx, dz) in [
+            (-1, -1),
+            (-1, 0),
+            (-1, 1),
+            (0, -1),
+            (0, 1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+        ] {
+            let (Some(x), Some(z)) = (coord.x.checked_add(dx), coord.z.checked_add(dz)) else {
+                continue;
+            };
+            let neighbor = ChunkCoord::new(x, z);
+            if let Some(existing) = self.chunks.get(&neighbor) {
+                seam_chunks.insert(neighbor, existing.clone());
+            }
+        }
+        validate_seams(&desc, &seam_chunks)?;
+
+        self.desc = desc;
+        self.chunks.insert(coord, chunk);
+        Ok(())
+    }
+
     pub fn height_at(&self, world_x: f64, world_z: f64) -> Option<f64> {
         let (grid_x, fx) = grid_coordinate(world_x, self.desc.cell_size)?;
         let (grid_z, fz) = grid_coordinate(world_z, self.desc.cell_size)?;
@@ -665,6 +759,181 @@ impl Terrain {
             }
         }
         None
+    }
+
+    /// Casts a ray through terrain cells in local terrain coordinates.
+    pub fn raycast(&self, origin: DVec3, direction: DVec3, max_t: f64) -> Option<(f64, DVec3)> {
+        if self.chunks.is_empty()
+            || !origin.is_finite()
+            || !direction.is_finite()
+            || direction.length_squared() == 0.0
+            || !max_t.is_finite()
+            || max_t < 0.0
+        {
+            return None;
+        }
+
+        let cell_size = self.desc.cell_size;
+        let grid_x = origin.x / cell_size;
+        let grid_z = origin.z / cell_size;
+        let (base_x, fraction_x) = grid_coordinate(origin.x, cell_size)?;
+        let (base_z, fraction_z) = grid_coordinate(origin.z, cell_size)?;
+        let initial_x = adjacent_cells(base_x, fraction_x)
+            .into_iter()
+            .flatten()
+            .map(|(cell, _)| cell)
+            .collect::<Vec<_>>();
+        let initial_z = adjacent_cells(base_z, fraction_z)
+            .into_iter()
+            .flatten()
+            .map(|(cell, _)| cell)
+            .collect::<Vec<_>>();
+        let direction_x = direction.x / cell_size;
+        let direction_z = direction.z / cell_size;
+        if direction_x == 0.0 && direction_z == 0.0 {
+            return self.raycast_cells(
+                origin,
+                direction,
+                max_t,
+                initial_x
+                    .iter()
+                    .flat_map(|x| initial_z.iter().map(move |z| (*x, *z))),
+                0.0,
+                max_t,
+            );
+        }
+        if let Some(hit) = self.raycast_cells(
+            origin,
+            direction,
+            max_t,
+            initial_x
+                .iter()
+                .flat_map(|x| initial_z.iter().map(move |z| (*x, *z))),
+            0.0,
+            0.0,
+        ) {
+            return Some(hit);
+        }
+
+        let step_x = if direction_x > 0.0 {
+            1_i64
+        } else if direction_x < 0.0 {
+            -1_i64
+        } else {
+            0_i64
+        };
+        let step_z = if direction_z > 0.0 {
+            1_i64
+        } else if direction_z < 0.0 {
+            -1_i64
+        } else {
+            0_i64
+        };
+        let mut cell_x = base_x;
+        let mut cell_z = base_z;
+        if fraction_x == 0.0 && step_x < 0 {
+            cell_x = cell_x.checked_sub(1)?;
+        }
+        if fraction_z == 0.0 && step_z < 0 {
+            cell_z = cell_z.checked_sub(1)?;
+        }
+
+        let mut current_t = 0.0;
+        loop {
+            let next_x = next_cell_t(grid_x, direction_x, cell_x, step_x);
+            let next_z = next_cell_t(grid_z, direction_z, cell_z, step_z);
+            let next_t = next_x.min(next_z).min(max_t);
+            let x_cells = if step_x == 0 && fraction_x == 0.0 {
+                [cell_x.checked_sub(1), Some(cell_x)]
+            } else {
+                [Some(cell_x), None]
+            };
+            let z_cells = if step_z == 0 && fraction_z == 0.0 {
+                [cell_z.checked_sub(1), Some(cell_z)]
+            } else {
+                [Some(cell_z), None]
+            };
+            if let Some(hit) = self.raycast_cells(
+                origin,
+                direction,
+                max_t,
+                x_cells
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|x| z_cells.into_iter().flatten().map(move |z| (x, z))),
+                current_t,
+                next_t,
+            ) {
+                return Some(hit);
+            }
+
+            if next_t >= max_t {
+                return None;
+            }
+            let crosses_x = next_x <= next_z;
+            let crosses_z = next_z <= next_x;
+            if crosses_x && crosses_z {
+                let side_cells = [
+                    cell_x.checked_add(step_x).map(|x| (x, cell_z)),
+                    cell_z.checked_add(step_z).map(|z| (cell_x, z)),
+                ];
+                if let Some(hit) = self.raycast_cells(
+                    origin,
+                    direction,
+                    max_t,
+                    side_cells.into_iter().flatten(),
+                    current_t,
+                    next_t,
+                ) {
+                    return Some(hit);
+                }
+            }
+            if crosses_x {
+                cell_x = cell_x.checked_add(step_x)?;
+            }
+            if crosses_z {
+                cell_z = cell_z.checked_add(step_z)?;
+            }
+            current_t = next_t;
+        }
+    }
+
+    fn raycast_cells(
+        &self,
+        origin: DVec3,
+        direction: DVec3,
+        max_t: f64,
+        cells: impl IntoIterator<Item = (i64, i64)>,
+        min_t: f64,
+        max_cell_t: f64,
+    ) -> Option<(f64, DVec3)> {
+        let mut closest = None;
+        for (cell_x, cell_z) in cells {
+            let Some(heights) = self.cell_heights(cell_x, cell_z) else {
+                continue;
+            };
+            let x = cell_x as f64 * self.desc.cell_size;
+            let z = cell_z as f64 * self.desc.cell_size;
+            let step = self.desc.height_step;
+            let size = self.desc.cell_size;
+            let p00 = DVec3::new(x, heights[0] as f64 * step, z);
+            let p10 = DVec3::new(x + size, heights[1] as f64 * step, z);
+            let p01 = DVec3::new(x, heights[2] as f64 * step, z + size);
+            let p11 = DVec3::new(x + size, heights[3] as f64 * step, z + size);
+            for (a, b, c) in [(p00, p11, p10), (p00, p01, p11)] {
+                let Some(t) = ray_triangle_intersection(origin, direction, a, b, c) else {
+                    continue;
+                };
+                let tolerance = 1e-10 * t.abs().max(1.0);
+                if t < min_t - tolerance || t > max_cell_t + tolerance || t > max_t {
+                    continue;
+                }
+                if closest.is_none_or(|(closest_t, _)| t < closest_t) {
+                    closest = Some((t, origin + direction * t));
+                }
+            }
+        }
+        closest
     }
 
     fn vertex_chunk_candidates(
@@ -824,6 +1093,59 @@ fn layer_weights(chunk: &TerrainChunk, x: usize, z: usize) -> Vec<LayerWeight> {
     weights
 }
 
+fn remove_layer_from_chunk(
+    chunk: &TerrainChunk,
+    removed_layer: u8,
+    fallback_layer: u8,
+) -> Result<TerrainChunk, TerrainError> {
+    let mut updates = BTreeMap::new();
+    for (index, weights) in chunk.weights.iter().enumerate() {
+        let mut vertex = BTreeMap::new();
+        for (slot, layer_id) in chunk.palette.iter().enumerate() {
+            if *layer_id != u8::MAX && weights[slot] != 0 {
+                vertex.insert(*layer_id, weights[slot]);
+            }
+        }
+        let removed_weight = vertex.remove(&removed_layer).unwrap_or(0);
+        if removed_weight != 0 {
+            let total = vertex
+                .values()
+                .map(|weight| u16::from(*weight))
+                .sum::<u16>();
+            if total == 0 {
+                vertex.insert(fallback_layer, u8::MAX);
+            } else {
+                let mut allocations = vertex
+                    .iter()
+                    .map(|(layer_id, weight)| {
+                        let product = u16::from(u8::MAX) * u16::from(*weight);
+                        (*layer_id, product / total, product % total)
+                    })
+                    .collect::<Vec<_>>();
+                let assigned = allocations.iter().map(|(_, value, _)| *value).sum::<u16>();
+                allocations.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+                for (_, value, _) in allocations
+                    .iter_mut()
+                    .take((u16::from(u8::MAX) - assigned) as usize)
+                {
+                    *value += 1;
+                }
+                vertex = allocations
+                    .into_iter()
+                    .filter_map(|(layer_id, weight, _)| {
+                        (weight != 0).then_some((layer_id, weight as u8))
+                    })
+                    .collect();
+            }
+        }
+        if vertex.is_empty() {
+            vertex.insert(fallback_layer, u8::MAX);
+        }
+        updates.insert(index, vertex);
+    }
+    chunk.updated_layer_values(&updates)
+}
+
 fn axis_vertex_locations(index: i64) -> [Option<(i32, usize)>; 2] {
     let chunk = index.div_euclid(CHUNK_CELLS as i64);
     let local = index.rem_euclid(CHUNK_CELLS as i64) as usize;
@@ -854,6 +1176,51 @@ fn grid_coordinate(world: f64, cell_size: f64) -> Option<(i64, f64)> {
     }
     let lower = grid.floor();
     Some((lower as i64, grid - lower))
+}
+
+fn next_cell_t(grid_origin: f64, grid_direction: f64, cell: i64, step: i64) -> f64 {
+    if step == 0 {
+        return f64::INFINITY;
+    }
+    let boundary = if step > 0 {
+        cell as f64 + 1.0
+    } else {
+        cell as f64
+    };
+    ((boundary - grid_origin) / grid_direction).max(0.0)
+}
+
+fn ray_triangle_intersection(
+    origin: DVec3,
+    direction: DVec3,
+    a: DVec3,
+    b: DVec3,
+    c: DVec3,
+) -> Option<f64> {
+    let edge_ab = b - a;
+    let edge_ac = c - a;
+    let p = direction.cross(edge_ac);
+    let determinant = edge_ab.dot(p);
+    let parallel_tolerance =
+        f64::EPSILON * edge_ab.length() * edge_ac.length() * direction.length();
+    if !determinant.is_finite() || determinant.abs() <= parallel_tolerance {
+        return None;
+    }
+
+    let inverse = determinant.recip();
+    let from_a = origin - a;
+    let u = from_a.dot(p) * inverse;
+    let barycentric_tolerance = 1e-10;
+    if !u.is_finite() || u < -barycentric_tolerance || u > 1.0 + barycentric_tolerance {
+        return None;
+    }
+    let q = from_a.cross(edge_ab);
+    let v = direction.dot(q) * inverse;
+    if !v.is_finite() || v < -barycentric_tolerance || u + v > 1.0 + barycentric_tolerance {
+        return None;
+    }
+    let t = edge_ac.dot(q) * inverse;
+    (t.is_finite() && t >= -barycentric_tolerance).then_some(t.max(0.0))
 }
 
 fn adjacent_cells(lower: i64, fraction: f64) -> [Option<(i64, f64)>; 2] {

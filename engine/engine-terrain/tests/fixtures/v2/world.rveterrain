@@ -1,4 +1,4 @@
-version = 1
+version = 2
 cell_size = 1.0
 height_step = 0.015625
 chunks = [[-1, 2]]
@@ -7,13 +7,11 @@ chunks = [[-1, 2]]
 id = 2
 name = "Grass"
 albedo = "textures/grass.png"
-tiling = [1.0, 1.0]
 
 [[layers]]
 id = 4
 name = "Rock"
 albedo = "textures/rock.png"
-tiling = [1.0, 1.0]
 
 [[foliage_types]]
 id = 7

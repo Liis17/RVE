@@ -4,8 +4,8 @@ use engine_terrain::{
 use std::fs;
 
 #[test]
-#[ignore = "writes the checked-in v1 format fixtures"]
-fn generate_v1_fixtures() {
+#[ignore = "writes the checked-in v2 manifest and chunk fixtures"]
+fn generate_v2_fixtures() {
     let coord = ChunkCoord::new(-1, 2);
     let mut desc = TerrainDesc::new(vec![
         TerrainLayer::new(2, "Grass", "textures/grass.png"),
@@ -35,7 +35,7 @@ fn generate_v1_fixtures() {
         )
         .unwrap();
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v2");
     fs::create_dir_all(root.join("world.chunks")).unwrap();
     fs::write(root.join("world.rveterrain"), desc.to_toml().unwrap()).unwrap();
     fs::write(

@@ -11,7 +11,7 @@ fn layer(id: u8) -> TerrainLayer {
 
 fn valid_manifest() -> String {
     r#"
-version = 1
+version = 2
 cell_size = 1.0
 height_step = 0.015625
 chunks = [[-1, 2], [3, -4]]
@@ -20,7 +20,7 @@ chunks = [[-1, 2], [3, -4]]
 id = 2
 name = "Grass"
 albedo = "textures/grass.png"
-tiling = [1.0, 1.0]
+tiling = 1.0
 
 [[foliage_types]]
 id = 7
@@ -45,6 +45,25 @@ fn manifest_toml_round_trip_and_defaults() {
     assert_eq!(TerrainDesc::from_toml(&encoded).unwrap(), desc);
 
     let defaults = TerrainDesc::from_toml(
+        r#"version = 2
+[[layers]]
+id = 0
+name = "Default"
+albedo = "textures/default.png"
+tiling = 1.0
+"#,
+    )
+    .unwrap();
+    assert_eq!(defaults.cell_size, DEFAULT_CELL_SIZE);
+    assert_eq!(defaults.height_step, DEFAULT_HEIGHT_STEP);
+    assert_eq!(defaults.layers[0].tiling, 1.0);
+    assert!(!defaults.to_toml().unwrap().contains("tiling"));
+    assert!(!defaults.to_toml().unwrap().contains("[render]"));
+}
+
+#[test]
+fn manifest_v1_is_rejected_with_a_migration_message() {
+    let error = TerrainDesc::from_toml(
         r#"version = 1
 [[layers]]
 id = 0
@@ -53,9 +72,82 @@ albedo = "textures/default.png"
 tiling = [1.0, 1.0]
 "#,
     )
+    .unwrap_err();
+    assert_eq!(error, TerrainError::UnsupportedVersion(1));
+    assert!(
+        error
+            .to_string()
+            .contains("resave the terrain using format v2")
+    );
+}
+
+#[test]
+fn manifest_v2_layer_and_render_fields_parse_and_omit_defaults() {
+    let desc = TerrainDesc::from_toml(
+        r#"version = 2
+cell_size = 1.0
+
+[[layers]]
+id = 0
+name = "Grass"
+albedo = "textures/grass.png"
+height = "textures/grass-height.png"
+tiling = 12.0
+roughness = 0.65
+variation = "quarter_turns"
+
+[render]
+height_blend_depth = 0.4
+variation_projections = "top_only"
+"#,
+    )
     .unwrap();
-    assert_eq!(defaults.cell_size, DEFAULT_CELL_SIZE);
-    assert_eq!(defaults.height_step, DEFAULT_HEIGHT_STEP);
+    assert_eq!(
+        desc.layers[0].height.as_deref(),
+        Some("textures/grass-height.png")
+    );
+    assert_eq!(
+        desc.layers[0].variation,
+        engine_terrain::TerrainTileVariation::QuarterTurns
+    );
+    let render = desc.render.as_ref().unwrap().resolve(desc.cell_size);
+    assert_eq!(render.height_blend_depth, 0.4);
+    assert_eq!(
+        render.variation_projections,
+        engine_terrain::TerrainVariationProjections::TopOnly
+    );
+
+    let mut defaults = desc.clone();
+    defaults.render = Some(engine_terrain::TerrainRenderSettings {
+        lod_base_distance: Some(60.0),
+        height_blend_depth: Some(0.2),
+        triplanar_threshold: Some(0.7),
+        variation_projections: Some(engine_terrain::TerrainVariationProjections::All),
+    });
+    let encoded = defaults.to_toml().unwrap();
+    assert!(!encoded.contains("[render]"));
+    defaults.render = None;
+    assert_eq!(TerrainDesc::from_toml(&encoded).unwrap(), defaults);
+}
+
+#[test]
+fn manifest_lod_base_distance_uses_cell_size_boundaries() {
+    for cell_size in [0.25, 4.0] {
+        let minimum = engine_terrain::minimum_lod_base_distance(cell_size) as f32;
+        let source = format!(
+            "version = 2\ncell_size = {cell_size}\n[[layers]]\nid = 0\nname = \"Default\"\nalbedo = \"default.png\"\n[render]\nlod_base_distance = {minimum}\n"
+        );
+        assert!(TerrainDesc::from_toml(&source).is_ok());
+
+        let below = format!(
+            "version = 2\ncell_size = {cell_size}\n[[layers]]\nid = 0\nname = \"Default\"\nalbedo = \"default.png\"\n[render]\nlod_base_distance = {}\n",
+            minimum - 0.01
+        );
+        assert!(matches!(
+            TerrainDesc::from_toml(&below),
+            Err(TerrainError::InvalidManifest(message)) if message.contains("lod_base_distance")
+        ));
+    }
 }
 
 #[test]
@@ -76,7 +168,7 @@ fn manifest_rejects_invalid_numbers_duplicates_unknown_fields_and_limits() {
         .is_err()
     );
     let duplicate_layer = format!(
-        "{}\n[[layers]]\nid = 2\nname = \"Duplicate\"\nalbedo = \"textures/other.png\"\ntiling = [1.0, 1.0]\n",
+        "{}\n[[layers]]\nid = 2\nname = \"Duplicate\"\nalbedo = \"textures/other.png\"\ntiling = 1.0\n",
         valid_manifest()
     );
     assert!(TerrainDesc::from_toml(&duplicate_layer).is_err());
@@ -120,7 +212,7 @@ fn manifest_rejects_non_finite_height_steps_and_layer_tiling() {
     ));
 
     let mut invalid_tiling = TerrainDesc::new(vec![layer(0)]);
-    invalid_tiling.layers[0].tiling = [f64::NEG_INFINITY, 1.0];
+    invalid_tiling.layers[0].tiling = f64::NEG_INFINITY;
     assert!(matches!(
         invalid_tiling.validate(),
         Err(TerrainError::InvalidManifest(_))
