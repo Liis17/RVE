@@ -397,6 +397,49 @@ fn a_new_source_gets_its_direct_path_before_the_period_ends() {
 }
 
 #[test]
+fn a_reused_lane_gets_a_new_direct_result_without_waiting_for_the_period() {
+    let mut fixture = fixture(0.25);
+    fixture.simulation.apply(AcousticCommand::Device {
+        sample_rate: 48_000,
+        generation: 1,
+    });
+    let old_owner = VoiceId::allocate();
+    let lane = fixture
+        .lanes
+        .lock()
+        .unwrap()
+        .allocate(old_owner, true)
+        .unwrap();
+    fixture.spatial.renew_lane(lane);
+    fixture.spatial.set_emitter(lane, [0.0, 0.0, -3.0]);
+    fixture.step();
+    let old_tag = fixture.spatial.direct(lane).unwrap().0;
+
+    let new_owner = VoiceId::allocate();
+    {
+        let mut lanes = fixture.lanes.lock().unwrap();
+        assert_eq!(lanes.release(old_owner), Some(lane));
+        assert_eq!(lanes.allocate(new_owner, true).unwrap(), lane);
+    }
+    fixture.spatial.renew_lane(lane);
+    fixture.spatial.set_emitter(lane, [1.0, 0.0, -3.0]);
+    fixture.simulation.apply(AcousticCommand::SourceStarted);
+    fixture
+        .simulation
+        .step(fixture.now + Duration::from_millis(1));
+
+    let (new_tag, params) = fixture.spatial.direct(lane).unwrap();
+    assert_ne!(new_tag.lane_generation, old_tag.lane_generation);
+    assert_eq!(
+        new_tag.lane_generation,
+        fixture.spatial.lane_generation(lane)
+    );
+    assert_eq!(new_tag.device_generation, 1);
+    assert_eq!(params.occlusion, 0.25);
+    assert!(fixture.events().contains(&SimEvent::Sources(vec![lane])));
+}
+
+#[test]
 fn failed_and_edited_materials_are_read_again() {
     let mut fixture = fixture(1.0);
     fixture.simulation.apply(AcousticCommand::Device {

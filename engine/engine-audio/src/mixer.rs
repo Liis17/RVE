@@ -1202,9 +1202,17 @@ impl Mixer {
             } else if acoustic_active && voice.distances.is_some() {
                 let direct = voice.direct.audibility();
                 let reverb = Some((&mut self.reverb_bus, group_gain));
-                mix_voice(voice, bus, frames, direct, &self.spatial, listener, reverb)
+                mix_voice(
+                    voice,
+                    bus,
+                    frames,
+                    Some(direct),
+                    &self.spatial,
+                    listener,
+                    reverb,
+                )
             } else {
-                mix_voice(voice, bus, frames, 1.0, &self.spatial, listener, None)
+                mix_voice(voice, bus, frames, None, &self.spatial, listener, None)
             };
             voice.has_rendered = true;
             if let Some(ended_at) = ended_at {
@@ -1253,9 +1261,17 @@ impl Mixer {
             } else if acoustic_active && voice.distances.is_some() {
                 let direct = voice.direct.audibility();
                 let reverb = Some((&mut self.reverb_bus, group_gain));
-                mix_voice(voice, bus, frames, direct, &self.spatial, listener, reverb)
+                mix_voice(
+                    voice,
+                    bus,
+                    frames,
+                    Some(direct),
+                    &self.spatial,
+                    listener,
+                    reverb,
+                )
             } else {
-                mix_voice(voice, bus, frames, 1.0, &self.spatial, listener, None)
+                mix_voice(voice, bus, frames, None, &self.spatial, listener, None)
             };
             voice.has_rendered = true;
             if let Some(ended_at) = ended_at {
@@ -1425,14 +1441,13 @@ fn send_group_gain(group_gains: &[GainRamp; GROUPS], group: usize) -> f32 {
 }
 
 /// Mixes one voice into `stereo` and reports whether it has finished. With acoustics active,
-/// `base_gain` is the voice's simulated direct-path audibility and `reverb` takes its send
-/// (with the group gain), so a voice outside the Steam Audio pool stays occluded and keeps
-/// feeding the room reverb.
+/// `spatial_direct` attenuates only the spatial share; the gain ramp stays before the direct
+/// effect and `reverb` takes the same send whether the voice is in the acoustic pool or not.
 fn mix_voice(
     voice: &mut Voice,
     stereo: &mut [f32],
     frames: usize,
-    base_gain: f32,
+    spatial_direct: Option<f32>,
     spatial: &Spatial,
     listener: Listener,
     mut reverb: Option<(&mut [f32; ACOUSTIC_BLOCK_FRAMES], f32)>,
@@ -1452,7 +1467,7 @@ fn mix_voice(
         }
         None => SpatialGains::FLAT,
     };
-    let target = base_gain * voice.volume * gains.attenuation;
+    let target = voice.volume * gains.attenuation;
     let start_gain = voice.gain;
     if voice.envelope.silent() {
         return Some(0);
@@ -1466,17 +1481,35 @@ fn mix_voice(
     } else {
         0.0
     };
+    let blend = if voice.distances.is_some() {
+        voice.spatial_blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     for index in 0..frames {
         let ramp = (index + 1) as f32 / frames as f32;
         let gain = (start_gain + (target - start_gain) * ramp) * voice.envelope.level;
         let ((source_left, source_right), ended) = voice.next_frame();
         let mono = (source_left + source_right) * 0.5;
-        let mut left = source_left + (mono - source_left) * mono_mix;
-        let mut right = source_right + (mono - source_right) * mono_mix;
-        left = voice.lowpass_step(0, left, gains.lowpass);
-        right = voice.lowpass_step(1, right, gains.lowpass);
-        stereo[index * 2] += left * gain * gains.left;
-        stereo[index * 2 + 1] += right * gain * gains.right;
+        let left = source_left + (mono - source_left) * mono_mix;
+        let right = source_right + (mono - source_right) * mono_mix;
+        if let Some(direct_gain) = spatial_direct {
+            let dry_left = if voice.force_mono { mono } else { source_left };
+            let dry_right = if voice.force_mono { mono } else { source_right };
+            let (dry_left, pan_left) = voice.lowpass_step_pair(0, dry_left, left, gains.lowpass);
+            let (dry_right, pan_right) =
+                voice.lowpass_step_pair(1, dry_right, right, gains.lowpass);
+            let pan_mono = (pan_left + pan_right) * 0.5;
+            stereo[index * 2] += dry_left * (1.0 - blend) * gain
+                + pan_mono * blend * gain * gains.pan_left * direct_gain;
+            stereo[index * 2 + 1] += dry_right * (1.0 - blend) * gain
+                + pan_mono * blend * gain * gains.pan_right * direct_gain;
+        } else {
+            let left = voice.lowpass_step(0, left, gains.lowpass);
+            let right = voice.lowpass_step(1, right, gains.lowpass);
+            stereo[index * 2] += left * gain * gains.left;
+            stereo[index * 2 + 1] += right * gain * gains.right;
+        }
         if let Some((reverb, group_gain)) = reverb.as_mut() {
             reverb[index] += mono
                 * voice.spatial_blend
@@ -1584,7 +1617,7 @@ fn mix_voice_acoustic(
     let target = config
         .route_transition
         .filter(|transition| !transition.to)
-        .map_or(acoustic_target, |_| panning_target * direct_gain);
+        .map_or(acoustic_target, |_| panning_target);
     let start_gain = voice.gain;
     if voice.envelope.silent() {
         return Some(0);
@@ -1613,20 +1646,23 @@ fn mix_voice_acoustic(
             voice.lowpass_step_pair(0, dry_left, pan_source_left, gains.lowpass);
         let (dry_pan_right, pan_right) =
             voice.lowpass_step_pair(1, dry_right, pan_source_right, gains.lowpass);
-        panning[index * 2] = pan_left * panning_gain * gains.left * direct_gain;
-        panning[index * 2 + 1] = pan_right * panning_gain * gains.right * direct_gain;
         let pan_mono = (pan_left + pan_right) * 0.5;
+        panning[index * 2] = dry_pan_left * (1.0 - blend) * panning_gain
+            + pan_mono * blend * panning_gain * gains.pan_left * direct_gain;
+        panning[index * 2 + 1] = dry_pan_right * (1.0 - blend) * panning_gain
+            + pan_mono * blend * panning_gain * gains.pan_right * direct_gain;
         hrtf_input[index] = mono * blend * hrtf_gain;
         hrtf_dry[index * 2] = dry_left * (1.0 - blend) * hrtf_gain;
         hrtf_dry[index * 2 + 1] = dry_right * (1.0 - blend) * hrtf_gain;
         panning_input[index] = pan_mono * blend * panning_gain;
         panning_dry[index * 2] = dry_pan_left * (1.0 - blend) * panning_gain;
         panning_dry[index * 2 + 1] = dry_pan_right * (1.0 - blend) * panning_gain;
-        let send_gain = match config.spatializer {
-            Spatializer::Hrtf => hrtf_gain,
-            Spatializer::Panning => panning_gain,
-        };
-        reverb[index] += mono * blend * send_gain * config.group_gain * voice.reverb_send;
+        reverb[index] += mono
+            * blend
+            * panning_target
+            * voice.envelope.level
+            * config.group_gain
+            * voice.reverb_send;
         if ended || voice.envelope.advance() {
             finished_at = Some(index);
             break;
@@ -1747,6 +1783,8 @@ fn sample(clip: &Clip, channels: usize, position: f64, looping: bool) -> (f32, f
 pub(crate) struct SpatialGains {
     pub(crate) left: f32,
     pub(crate) right: f32,
+    pub(crate) pan_left: f32,
+    pub(crate) pan_right: f32,
     pub(crate) attenuation: f32,
     /// Коэффициент one-pole фильтра; `1` — без фильтрации.
     lowpass: f32,
@@ -1757,6 +1795,8 @@ impl SpatialGains {
     const FLAT: Self = Self {
         left: 1.0,
         right: 1.0,
+        pan_left: std::f32::consts::FRAC_1_SQRT_2,
+        pan_right: std::f32::consts::FRAC_1_SQRT_2,
         attenuation: 1.0,
         lowpass: 1.0,
     };
@@ -1808,6 +1848,8 @@ pub(crate) fn spatial_gains(
     SpatialGains {
         left: mix(pan_left),
         right: mix(pan_right),
+        pan_left,
+        pan_right,
         attenuation: mix(attenuated),
         lowpass: mix(lowpass),
     }

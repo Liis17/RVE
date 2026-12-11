@@ -2171,6 +2171,242 @@ fn occluded(occlusion: f32) -> DirectParams {
     }
 }
 
+struct PoolBoundaryRig {
+    mixer: Mixer,
+    challenger_slot: usize,
+}
+
+fn pool_boundary_rig(
+    spatializer: Spatializer,
+    blend: f32,
+    initially_selected: bool,
+    reverb_send: f32,
+) -> PoolBoundaryRig {
+    let spatial = Arc::new(Spatial::new());
+    spatial.set_listener([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let (backend, _, _, _) = TestAcousticBackend::new(RATE, 1);
+    let mut mixer = Mixer::with_acoustic_backend(RATE, spatial, spatializer, Box::new(backend));
+    let audible = clip(RATE, 1, vec![0.5; ACOUSTIC_BLOCK_FRAMES * 16]);
+    let silent = clip(RATE, 1, vec![0.0; ACOUSTIC_BLOCK_FRAMES * 16]);
+    for lane in 0..=MAX_STEAM_AUDIO_VOICES {
+        mixer.spatial.renew_lane(lane);
+        mixer.spatial.set_emitter(lane, [0.0, 0.0, -3.0]);
+        play(
+            &mut mixer,
+            lane as u64 + 1,
+            lane,
+            if lane == 0 {
+                Arc::clone(&audible)
+            } else {
+                Arc::clone(&silent)
+            },
+            PlayRequest {
+                spatial_blend: blend,
+                reverb_send: if lane == 0 { reverb_send } else { 0.0 },
+                ..spatial_request(true)
+            },
+        );
+    }
+    mixer.voices[1]
+        .as_mut()
+        .expect("challenger is the second voice")
+        .volume = if initially_selected { 0.0 } else { 1.0 };
+    publish_direct(&mixer, 0, 1, occluded(0.1));
+    PoolBoundaryRig {
+        mixer,
+        challenger_slot: 1,
+    }
+}
+
+fn pool_boundary_transition(
+    rig: &mut PoolBoundaryRig,
+    enter: bool,
+) -> (f32, f32, f32, f32, f32, f32) {
+    let mut before = (0.0, 0.0);
+    for _ in 0..3 {
+        let output = render_stereo(&mut rig.mixer, ACOUSTIC_BLOCK_FRAMES);
+        before = (rms(&output), rms(&rig.mixer.reverb_bus));
+    }
+    assert_eq!(
+        rig.mixer.voices[0]
+            .as_ref()
+            .expect("candidate voice")
+            .acoustic_selected,
+        !enter,
+        "candidate starts on the expected side of the pool"
+    );
+    rig.mixer.voices[rig.challenger_slot]
+        .as_mut()
+        .expect("challenger voice")
+        .volume = if enter { 0.0 } else { 1.0 };
+    let transition = render_stereo(&mut rig.mixer, ACOUSTIC_BLOCK_FRAMES);
+    let transition_level = rms(&transition);
+    let transition_send = rms(&rig.mixer.reverb_bus);
+    let after = render_stereo(&mut rig.mixer, ACOUSTIC_BLOCK_FRAMES);
+    let after_level = rms(&after);
+    let after_send = rms(&rig.mixer.reverb_bus);
+    assert_eq!(
+        rig.mixer.voices[0]
+            .as_ref()
+            .expect("candidate voice")
+            .acoustic_selected,
+        enter,
+        "candidate crossed the pool boundary"
+    );
+    (
+        before.0,
+        transition_level,
+        after_level,
+        before.1,
+        transition_send,
+        after_send,
+    )
+}
+
+fn assert_pool_boundary_level(
+    spatializer: Spatializer,
+    blend: f32,
+    enter: bool,
+) -> Result<(), String> {
+    let mut rig = pool_boundary_rig(spatializer, blend, !enter, 0.0);
+    let mut failures = Vec::new();
+    let metrics = pool_boundary_transition(&mut rig, enter);
+    if let Err(error) = check_pool_boundary_level(spatializer, blend, enter, metrics) {
+        failures.push(error);
+    }
+    if !enter {
+        let metrics = pool_boundary_transition(&mut rig, true);
+        if let Err(error) = check_pool_boundary_level(spatializer, blend, true, metrics) {
+            failures.push(format!("after exit: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn check_pool_boundary_level(
+    spatializer: Spatializer,
+    blend: f32,
+    enter: bool,
+    (before, transition, after, _, _, _): (f32, f32, f32, f32, f32, f32),
+) -> Result<(), String> {
+    let hrtf_gain = if spatializer == Spatializer::Hrtf {
+        0.75
+    } else {
+        1.0
+    };
+    let expected_after_ratio =
+        (1.0 - blend + blend * 0.1 * hrtf_gain) / (1.0 - blend + blend * 0.1);
+    let expected_after = if enter {
+        before * expected_after_ratio
+    } else {
+        before / expected_after_ratio
+    };
+    let expected_transition =
+        ((before * before + before * expected_after + expected_after * expected_after) / 3.0)
+            .sqrt();
+    if (after - expected_after).abs() > expected_after * 0.05 {
+        return Err(format!(
+            "{spatializer:?}, blend {blend}, enter {enter}: after {after}, expected {expected_after}"
+        ));
+    }
+    if (transition - expected_transition).abs() > expected_transition * 0.1 {
+        return Err(format!(
+            "{spatializer:?}, blend {blend}, enter {enter}: transition {transition}, expected {expected_transition}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn entering_the_acoustic_pool_keeps_full_spatial_level_continuous() {
+    let failures: Vec<_> = [Spatializer::Hrtf, Spatializer::Panning]
+        .into_iter()
+        .filter_map(|spatializer| assert_pool_boundary_level(spatializer, 1.0, true).err())
+        .collect();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn entering_the_acoustic_pool_keeps_partial_dry_level_continuous() {
+    let failures: Vec<_> = [Spatializer::Hrtf, Spatializer::Panning]
+        .into_iter()
+        .filter_map(|spatializer| assert_pool_boundary_level(spatializer, 0.5, true).err())
+        .collect();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn leaving_the_acoustic_pool_keeps_full_spatial_level_continuous() {
+    let failures: Vec<_> = [Spatializer::Hrtf, Spatializer::Panning]
+        .into_iter()
+        .filter_map(|spatializer| assert_pool_boundary_level(spatializer, 1.0, false).err())
+        .collect();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn leaving_the_acoustic_pool_keeps_partial_dry_level_continuous() {
+    let failures: Vec<_> = [Spatializer::Hrtf, Spatializer::Panning]
+        .into_iter()
+        .filter_map(|spatializer| assert_pool_boundary_level(spatializer, 0.5, false).err())
+        .collect();
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn reverb_send_stays_constant_across_acoustic_pool_boundaries() {
+    let mut failures = Vec::new();
+    for spatializer in [Spatializer::Hrtf, Spatializer::Panning] {
+        for blend in [1.0, 0.5] {
+            for enter in [true, false] {
+                let mut rig = pool_boundary_rig(spatializer, blend, !enter, 1.0);
+                rig.mixer.spatial.set_emitter(0, [0.0, 0.0, 3.0]);
+                let (_, _, _, send_before, send_transition, send_after) =
+                    pool_boundary_transition(&mut rig, enter);
+                let tolerance = send_before * 1e-5;
+                if send_before == 0.0
+                    || (send_transition - send_before).abs() > tolerance
+                    || (send_after - send_before).abs() > tolerance
+                {
+                    failures.push(format!(
+                        "{spatializer:?}, blend {blend}, enter {enter}: send {send_before} -> {send_transition} -> {send_after}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn acoustic_pool_switches_do_not_allocate_in_the_callback() {
+    for enter in [true, false] {
+        let mut rig = pool_boundary_rig(Spatializer::Hrtf, 0.5, !enter, 0.0);
+        for _ in 0..3 {
+            let _ = render_stereo(&mut rig.mixer, ACOUSTIC_BLOCK_FRAMES);
+        }
+        rig.mixer.voices[rig.challenger_slot]
+            .as_mut()
+            .expect("challenger voice")
+            .volume = if enter { 0.0 } else { 1.0 };
+        let mut output = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+        CALLBACK_ALLOCATIONS.with(|allocations| allocations.set(0));
+        TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(true));
+        rig.mixer.render_with_commands(&mut output, 2, |_| {});
+        TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(false));
+        assert_eq!(CALLBACK_ALLOCATIONS.with(Cell::get), 0);
+        CALLBACK_ALLOCATIONS.with(|allocations| allocations.set(0));
+        TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(true));
+        rig.mixer.render_with_commands(&mut output, 2, |_| {});
+        TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(false));
+        assert_eq!(CALLBACK_ALLOCATIONS.with(Cell::get), 0);
+    }
+}
+
 fn publish_direct(mixer: &Mixer, lane: usize, device_generation: u64, params: DirectParams) {
     mixer.spatial.publish_direct(
         lane,

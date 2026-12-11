@@ -78,7 +78,7 @@ pub(crate) enum AcousticCommand {
 struct Active {
     simulator: Box<dyn AcousticSimulator>,
     meshes: HashMap<MeshKey, u64>,
-    sources: Vec<usize>,
+    sources: Vec<(usize, u32)>,
 }
 
 /// Simulation state; [`Self::step`] is one iteration of the `rve-acoustics` loop.
@@ -228,13 +228,20 @@ impl Simulation {
             }
         }
 
-        let lanes = sources.iter().map(|source| source.0).collect::<Vec<_>>();
         // A new source gets its direct path in this step instead of after the period: a
         // one-shot behind a wall is otherwise heard unoccluded until the next run.
-        let sources_changed = lanes != active.sources;
+        let sources_changed = sources
+            .iter()
+            .map(|source| (source.0, source.1))
+            .ne(active.sources.iter().copied());
         if sources_changed {
+            let owners = sources
+                .iter()
+                .map(|source| (source.0, source.1))
+                .collect::<Vec<_>>();
+            let lanes = owners.iter().map(|source| source.0).collect::<Vec<_>>();
             match active.simulator.set_sources(&lanes) {
-                Ok(()) => active.sources = lanes,
+                Ok(()) => active.sources = owners,
                 Err(error) => log::warn!("источники акустики не созданы: {error}"),
             }
             changed = true;
@@ -248,7 +255,7 @@ impl Simulation {
             self.next_direct = now + DIRECT_INTERVAL;
             let positions = sources
                 .iter()
-                .filter(|source| active.sources.contains(&source.0))
+                .filter(|source| active.sources.contains(&(source.0, source.1)))
                 .map(|source| (source.0, source.2))
                 .collect::<Vec<_>>();
             self.results.clear();

@@ -3978,8 +3978,9 @@ fn steam_audio_sound_event_behind_a_wall_is_occluded() {
     let level = |wall: bool| {
         let mut h = Harness::new();
         h.cache_clip("audio/wall.wav", 96_000, 48_000);
-        let event =
-            sound_event("spatial_blend = 1.0\nroot = { clip = { path = \"/audio/wall.wav\" } }");
+        let event = sound_event(
+            "spatial_blend = 1.0\nreverb_send = 0.0\nroot = { clip = { path = \"/audio/wall.wav\" } }",
+        );
         h.handle
             .play_event(
                 voice(513),
@@ -4045,5 +4046,5 @@ fn steam_audio_sound_event_behind_a_wall_is_occluded() {
     let walled = level(true);
     eprintln!("event level: open {open}, behind a wall {walled}");
     assert!(open > 0.0);
-    assert!(walled < open * 0.5, "open {open}, walled {walled}");
+    assert!(walled < open * 0.1, "open {open}, walled {walled}");
 }
