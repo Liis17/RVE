@@ -1016,8 +1016,7 @@ pub(super) unsafe extern "C" fn host_particles_get_playing(
 fn acoustic_group_args(name: RveStr, mode: u32) -> Result<(String, AcousticGroupMode), String> {
     // SAFETY: the guest keeps the name alive for this synchronous callback.
     let name = unsafe { read_abi_str(name) }
-        .map_err(|_| "acoustic group name is not valid UTF-8".to_owned())?
-        .to_owned();
+        .map_err(|_| "acoustic group name is not valid UTF-8".to_owned())?;
     let mode = match mode {
         RVE_ACOUSTIC_GROUP_AUTO => AcousticGroupMode::Auto,
         RVE_ACOUSTIC_GROUP_DETAIL => AcousticGroupMode::Detail,
@@ -1025,7 +1024,8 @@ fn acoustic_group_args(name: RveStr, mode: u32) -> Result<(String, AcousticGroup
         RVE_ACOUSTIC_GROUP_OFF => AcousticGroupMode::Off,
         _ => return Err(format!("unknown acoustic group mode code {mode}")),
     };
-    Ok((name, mode))
+    crate::transaction::validate_acoustic_group_name(name)?;
+    Ok((name.to_owned(), mode))
 }
 
 pub(super) unsafe extern "C" fn host_audio_set_spatializer(ctx: *mut c_void, code: u32) -> u32 {

@@ -2963,7 +2963,7 @@ pub type RveAudioGetSpatializerFn = unsafe extern "C" fn(ctx: *mut c_void, out: 
 pub type RveAudioSetAcousticGroupFn =
     unsafe extern "C" fn(ctx: *mut c_void, name: RveStr, mode: u32) -> u32;
 /// Sets an acoustic group of the object's top-level prefab instance; returns `RveStatus` as a
-/// `u32`. A dead or pending object is a no-op success.
+/// `u32`. A dead or pending object returns `RveStatus::Error` without emitting an event.
 pub type RveObjectSetAcousticGroupFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, name: RveStr, mode: u32) -> u32;
 

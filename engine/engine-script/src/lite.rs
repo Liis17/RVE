@@ -7,7 +7,7 @@ use crate::script_refs::normalize_script_key;
 use crate::transaction::ScreenShaderState;
 use crate::transaction::{
     MAX_MESSAGE_NAME_BYTES, MAX_MESSAGE_TARGET_ID_BYTES, MessageValueBudget, QueueMessageError,
-    ScriptObjectRef, ScriptTransaction, allocate_audio_mix_id,
+    ScriptObjectRef, ScriptTransaction, allocate_audio_mix_id, validate_acoustic_group_name,
 };
 use crate::types::ScriptFrameTime;
 use crate::types::{
@@ -2279,11 +2279,13 @@ fn add_audio_object_api(
                     "object.set_acoustic_group expects a group name and mode strings",
                 ));
             };
-            let name = name.to_str()?.to_owned();
+            let name = name.to_str()?;
             let mode = acoustic_group_mode(&mode.to_str()?)?;
             if !object_alive(&group_active, handle)? {
                 return Ok(false);
             }
+            validate_acoustic_group_name(&name).map_err(LuaError::runtime)?;
+            let name = name.to_owned();
             with_active_call(&group_active, |transaction| {
                 transaction
                     .stage_object_acoustic_group(handle, &name, mode)
@@ -2957,8 +2959,10 @@ fn audio_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
                     "rve.audio.set_acoustic_group expects a group name and mode strings",
                 ));
             };
-            let name = name.to_str()?.to_owned();
+            let name = name.to_str()?;
             let mode = acoustic_group_mode(&mode.to_str()?)?;
+            validate_acoustic_group_name(&name).map_err(LuaError::runtime)?;
+            let name = name.to_owned();
             with_active_call(&acoustic_group_active, |transaction| {
                 transaction
                     .stage_acoustic_group(None, &name, mode)

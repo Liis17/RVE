@@ -3,9 +3,11 @@
 
 use super::*;
 use crate::actions::ActionFrame;
+use crate::host::ScriptHost;
 use crate::lifecycle::Lifecycle;
 use crate::physics::PhysicsScriptState;
 use crate::types::{ScriptCursor, ScriptInput};
+use crate::{ScriptEventLevel, ScriptTime};
 use engine_scene::{MAX_SOUND_EVENT_PARAMETERS, SceneDocument, World};
 use rve_sdk::abi::{
     RVE_AUDIO_GROUP_EFFECTS, RVE_LIGHT_POINT, RVE_LIGHT_SPOT, RVE_MAX_PARTICLE_BURST,
@@ -14,6 +16,7 @@ use rve_sdk::abi::{
     RveMeshMaterialParams, RveProceduralSky, RveStatus, RveStr,
 };
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -830,4 +833,63 @@ fn acoustic_callbacks_reject_unknown_codes_and_null_output_without_staging() {
             .any(|m| m.contains("unknown acoustic group mode code 9")),
         "{messages:?}"
     );
+}
+
+#[test]
+fn lua_and_abi_report_the_same_error_for_an_overlong_acoustic_group_name() {
+    let name = "x".repeat(257);
+    let mut lua_world = world(
+        r#"
+[[assets]]
+path = "/long.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "script"
+[[objects.lite_scripts]]
+path = "/long.lua"
+"#,
+    );
+    let sources = BTreeMap::from([(
+        "long.lua".to_owned(),
+        format!(
+            "local Script = {{}}\nfunction Script:on_update()\n  rve.audio.set_acoustic_group(\"{name}\", \"off\")\nend\nreturn Script\n"
+        ),
+    )]);
+    let mut lua_host = ScriptHost::load(&lua_world, "scene", &sources, None).unwrap();
+    lua_host.update(&mut lua_world, 1.0 / 60.0, ScriptTime::default());
+    let lua_error = lua_host
+        .drain_events()
+        .into_iter()
+        .find(|event| event.level == ScriptEventLevel::Error)
+        .map(|event| event.message)
+        .expect("Lua should reject an overlong acoustic group name");
+
+    let abi_world = world(SKY_SCENE);
+    let events = EventQueue::default();
+    let mut transaction = writable_transaction(&abi_world);
+    let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene/camera/Probe");
+    let host = context.host(ScriptTime::default());
+    let set_group = host.audio_set_acoustic_group.unwrap();
+    // SAFETY: the name points to valid UTF-8 for the duration of the synchronous callback.
+    let status = unsafe {
+        set_group(
+            host.ctx,
+            RveStr::from_str_ref(&name),
+            rve_sdk::abi::RVE_ACOUSTIC_GROUP_OFF,
+        )
+    };
+    assert_eq!(status, RveStatus::Error as u32);
+    drop(context);
+    let abi_error = events
+        .borrow()
+        .iter()
+        .find(|event| event.message.contains("acoustic group name"))
+        .map(|event| event.message.clone())
+        .expect("ABI should reject an overlong acoustic group name");
+
+    let expected = "acoustic group name exceeds 256 UTF-8 bytes";
+    assert!(lua_error.contains(expected), "{lua_error}");
+    assert!(abi_error.contains(expected), "{abi_error}");
 }

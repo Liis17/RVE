@@ -1730,7 +1730,8 @@ fn sdk_audio_v26_api_is_unavailable_on_an_older_host() {
         ),
         Err(crate::AudioError::Unavailable)
     );
-    // A v29 host has no acoustic callbacks: the v30 API degrades without reading past its prefix.
+    // A v30 module on a v29 host is rejected by ABI compatibility checks. This fixture is a
+    // compatible host with optional acoustic callbacks omitted, so these calls report Unavailable.
     assert_eq!(
         context.set_spatializer(crate::Spatializer::Panning),
         Err(crate::AudioError::Unavailable)

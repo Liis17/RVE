@@ -5,11 +5,13 @@ use engine_scene::{
     AcousticMaterialAsset, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
     ObjectHandle,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Default `[audio] acoustic_group_margin`: distance around a group's shapes, in meters, inside
 /// which an `auto` group switches to its detail shapes.
 pub const DEFAULT_ACOUSTIC_GROUP_MARGIN: f32 = 2.0;
+/// Maximum number of explicitly selected acoustic group modes retained without a scene reset.
+pub(crate) const MAX_ACOUSTIC_GROUP_MODES: usize = 4096;
 /// Extra distance the listener must move out of an `auto` group before it returns to proxy.
 pub const ACOUSTIC_GROUP_HYSTERESIS: f32 = 0.5;
 /// Sphere tessellation: latitude rings and longitude segments.
@@ -96,6 +98,7 @@ pub(crate) struct AcousticModel {
     margin: f32,
     shapes: HashMap<ObjectHandle, (AcousticShapeInstance, AcousticMaterialAsset)>,
     groups: HashMap<AcousticGroupKey, GroupState>,
+    group_mode_order: VecDeque<AcousticGroupKey>,
     /// World-space bounds of each group's shapes, computed when the shapes change.
     bounds: HashMap<AcousticGroupKey, ([f32; 3], [f32; 3])>,
     /// Built meshes and the shapes they were built from.
@@ -115,6 +118,7 @@ impl AcousticModel {
             },
             shapes: HashMap::new(),
             groups: HashMap::new(),
+            group_mode_order: VecDeque::new(),
             bounds: HashMap::new(),
             built: HashMap::new(),
             dirty: HashSet::new(),
@@ -168,6 +172,38 @@ impl AcousticModel {
 
     /// Sets a group's mode; unknown groups keep the mode until their shapes appear.
     pub fn set_group_mode(&mut self, key: AcousticGroupKey, mode: AcousticGroupMode) {
+        if mode == AcousticGroupMode::Auto {
+            self.group_mode_order.retain(|existing| existing != &key);
+            if self.bounds.contains_key(&key) {
+                if let Some(state) = self.groups.get_mut(&key) {
+                    state.mode = AcousticGroupMode::Auto;
+                }
+            } else {
+                self.groups.remove(&key);
+            }
+            return;
+        }
+
+        let already_explicit = self
+            .groups
+            .get(&key)
+            .is_some_and(|state| state.mode != AcousticGroupMode::Auto);
+        if !already_explicit {
+            if self.group_mode_order.len() == MAX_ACOUSTIC_GROUP_MODES {
+                let oldest = self
+                    .group_mode_order
+                    .pop_front()
+                    .expect("group mode order is at the limit");
+                if self.bounds.contains_key(&oldest) {
+                    if let Some(state) = self.groups.get_mut(&oldest) {
+                        state.mode = AcousticGroupMode::Auto;
+                    }
+                } else {
+                    self.groups.remove(&oldest);
+                }
+            }
+            self.group_mode_order.push_back(key.clone());
+        }
         self.groups
             .entry(key)
             .or_insert(GroupState {
@@ -180,6 +216,7 @@ impl AcousticModel {
     /// Returns every group to `auto`; the next plan switches their meshes accordingly.
     pub fn clear_group_modes(&mut self) {
         self.groups.clear();
+        self.group_mode_order.clear();
     }
 
     /// Forgets built meshes so the next plan creates every active mesh for a new simulator.

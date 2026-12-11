@@ -3752,8 +3752,9 @@ impl ScriptHost {
         };
         match (status, template) {
             (PrefabStatus::Resident | PrefabStatus::Loaded, Some(template)) => {
-                if let Err(message) = self.materialize(world, request, &template, template_index) {
-                    self.cancel_spawn(world, request, message);
+                match self.materialize(world, request, &template, template_index) {
+                    Ok(()) => self.transaction.clear_acoustic_group_checks(),
+                    Err(message) => self.cancel_spawn(world, request, message),
                 }
             }
             (PrefabStatus::Failed, _) => self.cancel_spawn(
@@ -4123,6 +4124,7 @@ impl ScriptHost {
             }
         };
         self.forget_despawned(&removed);
+        self.transaction.clear_acoustic_group_checks();
         Some(removed)
     }
 

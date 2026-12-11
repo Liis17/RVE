@@ -320,3 +320,49 @@ fn clearing_group_modes_returns_a_switched_off_group_to_auto() {
         HashSet::from([MeshKey::Group(group(Some(7), "house"), Role::Proxy)])
     );
 }
+
+#[test]
+fn unknown_group_modes_are_bounded_and_evict_the_oldest_mode() {
+    let mode_limit = MAX_ACOUSTIC_GROUP_MODES;
+    let mut model = AcousticModel::new(2.0);
+    for index in 0..mode_limit {
+        model.set_group_mode(
+            group(None, &format!("group-{index}")),
+            AcousticGroupMode::Off,
+        );
+    }
+    let oldest = group(None, "group-0");
+    let newest = group(None, "overflow");
+    model.set_group_mode(newest.clone(), AcousticGroupMode::Off);
+
+    assert_eq!(model.groups.len(), mode_limit);
+    assert!(!model.groups.contains_key(&oldest));
+    assert!(model.groups.contains_key(&newest));
+}
+
+#[test]
+fn evicting_a_mode_for_a_shaped_group_returns_it_to_auto() {
+    let mut model = AcousticModel::new(2.0);
+    let known = group(None, "known");
+    model.set_shapes(
+        vec![shape(
+            1,
+            None,
+            "known",
+            Some(AcousticShapeRole::Proxy),
+            [0.0; 3],
+        )],
+        generic,
+    );
+    model.plan();
+    model.set_group_mode(known.clone(), AcousticGroupMode::Off);
+    for index in 0..MAX_ACOUSTIC_GROUP_MODES - 1 {
+        model.set_group_mode(
+            group(None, &format!("group-{index}")),
+            AcousticGroupMode::Detail,
+        );
+    }
+    model.set_group_mode(group(None, "overflow"), AcousticGroupMode::Off);
+
+    assert_eq!(model.groups[&known].mode, AcousticGroupMode::Auto);
+}
