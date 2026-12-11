@@ -1079,8 +1079,15 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         with_object,
     } = dialog
     {
-        match project.create_terrain_asset(folder, name) {
-            Ok((path, terrain)) => {
+        match project.create_terrain_asset_with_writes(folder, name) {
+            Ok(asset) => {
+                let path = asset.path;
+                let terrain = asset.terrain;
+                if let Some(scene) = &mut state.scene {
+                    scene
+                        .terrains_mut()
+                        .register_expected_writes(asset.expected_writes);
+                }
                 if *with_object {
                     let Some(virtual_path) = engine_files::VirtualPath::parse(&path).ok() else {
                         state

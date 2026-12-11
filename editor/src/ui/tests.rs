@@ -3638,7 +3638,10 @@ fn game_object_terrain_dialog_creates_files_and_one_undoable_object() {
     let fixture = ProjectFixture::new("");
     let mut harness = Harness::new();
     harness.state.project = Some(OpenProject::open(&fixture.0).unwrap());
-    assert!(!harness.scene().can_undo());
+    let earlier = harness
+        .scene_mut()
+        .create_object(&NewObject::Empty, None)
+        .unwrap();
     harness.state.project_dialog = Some(project_panel::ProjectDialog::NewTerrain {
         folder: String::new(),
         name: "Island".to_owned(),
@@ -3672,8 +3675,33 @@ fn game_object_terrain_dialog_creates_files_and_one_undoable_object() {
         Some(object.id.as_str())
     );
 
+    let mut changes = crate::asset_watch::AssetChanges::default();
+    changes.paths.extend(
+        [
+            "Island.rveterrain",
+            "Island.chunks/c_0_0.rvetchunk",
+            "Island.layers/default.png",
+        ]
+        .into_iter()
+        .map(|path| VirtualPath::parse(path).unwrap()),
+    );
+    changes
+        .directory_paths
+        .insert(VirtualPath::parse("Island.chunks").unwrap());
+    changes
+        .directory_paths
+        .insert(VirtualPath::parse("Island.layers").unwrap());
+    let root = assets.clone();
+    let scene = harness.state.scene.as_mut().unwrap();
+    let affected = scene
+        .terrains_mut()
+        .affected_by_asset_changes(&changes, &root);
+    for slot in affected {
+        scene.reload_terrain_from_disk(slot, &root).unwrap();
+    }
+    assert!(scene.can_undo(), "asset-creation events must be suppressed");
+
     assert!(harness.scene_mut().undo());
-    assert!(!harness.scene().can_undo());
     assert!(
         !harness
             .scene()
@@ -3690,7 +3718,57 @@ fn game_object_terrain_dialog_creates_files_and_one_undoable_object() {
             .is_none()
     );
     assert!(assets.join("Island.rveterrain").is_file());
+    assert!(harness.scene().object(&earlier).is_some());
+    assert!(harness.scene_mut().undo());
+    assert!(harness.scene().object(&earlier).is_none());
     assert!(harness.scene_mut().redo());
+}
+
+#[test]
+fn project_terrain_creation_registers_writes_before_the_asset_is_loaded() {
+    let fixture = ProjectFixture::new("");
+    let mut harness = Harness::new();
+    harness.state.project = Some(OpenProject::open(&fixture.0).unwrap());
+    let earlier = harness
+        .scene_mut()
+        .create_object(&NewObject::Empty, None)
+        .unwrap();
+    harness.state.project_dialog = Some(project_panel::ProjectDialog::NewTerrain {
+        folder: String::new(),
+        name: "Island".to_owned(),
+        with_object: false,
+    });
+
+    let input = harness.input(vec![key(egui::Key::Enter)]);
+    let state = &mut harness.state;
+    let mut output = harness
+        .ctx
+        .run_ui(input, |ui| project_panel::show_dialog(ui.ctx(), state));
+    output.textures_delta.clear();
+
+    let assets = fixture.0.join("Assets");
+    let scene = harness.state.scene.as_mut().unwrap();
+    scene
+        .terrains_mut()
+        .load_path(&assets, "Island.rveterrain")
+        .unwrap();
+    let mut changes = crate::asset_watch::AssetChanges::default();
+    changes
+        .paths
+        .insert(VirtualPath::parse("Island.rveterrain").unwrap());
+    changes
+        .paths
+        .insert(VirtualPath::parse("Island.chunks/c_0_0.rvetchunk").unwrap());
+    changes
+        .directory_paths
+        .insert(VirtualPath::parse("Island.chunks").unwrap());
+    let affected = scene
+        .terrains_mut()
+        .affected_by_asset_changes(&changes, &assets);
+    assert!(affected.is_empty());
+    assert!(scene.can_undo());
+    assert!(scene.undo());
+    assert!(scene.object(&earlier).is_none());
 }
 
 #[test]
@@ -3773,6 +3851,97 @@ fn terrain_variation_combos_commit_to_history_and_persist() {
         saved.render.unwrap().variation_projections,
         Some(engine_terrain::TerrainVariationProjections::TopOnly)
     );
+}
+
+#[test]
+fn terrain_texture_path_commits_only_after_typing_finishes() {
+    let fixture = ProjectFixture::new("");
+    let mut harness = Harness::new();
+    harness.state.project = Some(OpenProject::open(&fixture.0).unwrap());
+    harness
+        .scene_mut()
+        .create_terrain(
+            VirtualPath::parse("Terrain.rveterrain").unwrap(),
+            VirtualPath::parse("Terrain.layers/default.png").unwrap(),
+            crate::terrain_edit::grey_albedo_png().unwrap(),
+            [0.0; 3],
+        )
+        .unwrap();
+
+    let label_at = |labels: &[(String, Rect)], text: &str| {
+        labels
+            .iter()
+            .find(|(label, _)| label == text)
+            .unwrap_or_else(|| panic!("{text:?} not found in {labels:?}"))
+            .1
+            .center()
+    };
+    let labels = harness.labels(Vec::new(), terrain_manifest_panel);
+    harness.click(label_at(&labels, "Layers (1)"), terrain_manifest_panel);
+    let labels = harness.labels(Vec::new(), terrain_manifest_panel);
+    harness.click(label_at(&labels, "0 — Default"), terrain_manifest_panel);
+    let labels = harness.labels(Vec::new(), terrain_manifest_panel);
+    let normal_label = labels
+        .iter()
+        .find(|(label, _)| label == "Normal")
+        .unwrap()
+        .1
+        .center();
+    harness.click(pos2(140.0, normal_label.y), terrain_manifest_panel);
+
+    let revision = harness
+        .scene()
+        .terrains()
+        .by_path("Terrain.rveterrain")
+        .unwrap()
+        .revision();
+    harness.panel(vec![Event::Text("/T".to_owned())], terrain_manifest_panel);
+    assert_eq!(
+        harness
+            .scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .desc()
+            .layers[0]
+            .normal,
+        None
+    );
+    assert_eq!(
+        harness
+            .scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .revision(),
+        revision
+    );
+
+    harness.panel(
+        vec![Event::Text("errain.layers/normal.png".to_owned())],
+        terrain_manifest_panel,
+    );
+    assert_eq!(
+        harness
+            .scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .revision(),
+        revision
+    );
+    harness.panel(vec![key(egui::Key::Enter)], terrain_manifest_panel);
+    let terrain = harness
+        .scene()
+        .terrains()
+        .by_path("Terrain.rveterrain")
+        .unwrap();
+    assert_eq!(
+        terrain.terrain().desc().layers[0].normal.as_deref(),
+        Some("/Terrain.layers/normal.png")
+    );
+    assert_eq!(terrain.revision(), revision + 1);
 }
 
 #[test]

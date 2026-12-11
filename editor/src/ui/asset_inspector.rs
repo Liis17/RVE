@@ -17,7 +17,7 @@ use engine_terrain::{
     TerrainDesc, TerrainLayer, TerrainRenderSettings, TerrainTileVariation,
     TerrainVariationProjections, minimum_lod_base_distance,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Файл настроек, открытый в Inspector: значения прочитаны с диска при выборе в Project.
 #[derive(Clone, Debug, PartialEq)]
@@ -133,6 +133,38 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
 struct TerrainManifestDraft {
     revision: u64,
     desc: TerrainDesc,
+    paths: BTreeMap<u8, TerrainLayerPathDraft>,
+}
+
+#[derive(Clone)]
+struct TerrainLayerPathDraft {
+    albedo: String,
+    normal: String,
+    height: String,
+}
+
+impl TerrainManifestDraft {
+    fn new(revision: u64, desc: TerrainDesc) -> Self {
+        let paths = desc
+            .layers
+            .iter()
+            .map(|layer| {
+                (
+                    layer.id,
+                    TerrainLayerPathDraft {
+                        albedo: layer.albedo.clone(),
+                        normal: layer.normal.clone().unwrap_or_default(),
+                        height: layer.height.clone().unwrap_or_default(),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            revision,
+            desc,
+            paths,
+        }
+    }
 }
 
 pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
@@ -196,7 +228,7 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
     let mut draft = ui
         .data_mut(|data| data.get_temp::<TerrainManifestDraft>(draft_id))
         .filter(|draft| draft.revision == revision)
-        .unwrap_or(TerrainManifestDraft { revision, desc });
+        .unwrap_or_else(|| TerrainManifestDraft::new(revision, desc));
     let key = format!("terrain/{path}/manifest");
     let mut changed = false;
     let mut finished = false;
@@ -205,6 +237,7 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
     let mut remove_layer = None;
 
     ui.add_enabled_ui(!state.is_playing(), |ui| {
+        let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
         egui::Grid::new(("terrain_manifest_geometry", path))
             .num_columns(2)
             .show(ui, |ui| {
@@ -234,6 +267,15 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
             egui::CollapsingHeader::new(format!("{} — {}", layer.id, layer.name))
                 .id_salt(("terrain_layer", path, layer.id))
                 .show(ui, |ui| {
+                    let path_draft =
+                        draft
+                            .paths
+                            .entry(layer.id)
+                            .or_insert_with(|| TerrainLayerPathDraft {
+                                albedo: layer.albedo.clone(),
+                                normal: layer.normal.clone().unwrap_or_default(),
+                                height: layer.height.clone().unwrap_or_default(),
+                            });
                     egui::Grid::new(("terrain_layer_fields", path, layer.id))
                         .num_columns(2)
                         .show(ui, |ui| {
@@ -242,24 +284,38 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
                             note_terrain_response(&response, &mut changed, &mut finished);
                             ui.end_row();
                             ui.label("Albedo");
-                            let response = ui.text_edit_singleline(&mut layer.albedo);
-                            note_terrain_response(&response, &mut changed, &mut finished);
+                            let response = ui.text_edit_singleline(&mut path_draft.albedo);
+                            let commit =
+                                response.lost_focus() || (response.has_focus() && enter_pressed);
+                            if commit && path_draft.albedo != layer.albedo {
+                                layer.albedo = path_draft.albedo.clone();
+                                changed = true;
+                            }
+                            finished |= commit;
                             ui.end_row();
                             ui.label("Normal");
-                            let mut normal = layer.normal.clone().unwrap_or_default();
-                            let response = ui.text_edit_singleline(&mut normal);
-                            if response.changed() {
-                                layer.normal = (!normal.trim().is_empty()).then_some(normal);
+                            let response = ui.text_edit_singleline(&mut path_draft.normal);
+                            let commit =
+                                response.lost_focus() || (response.has_focus() && enter_pressed);
+                            let normal = (!path_draft.normal.trim().is_empty())
+                                .then(|| path_draft.normal.clone());
+                            if commit && normal != layer.normal {
+                                layer.normal = normal;
+                                changed = true;
                             }
-                            note_terrain_response(&response, &mut changed, &mut finished);
+                            finished |= commit;
                             ui.end_row();
                             ui.label("Height");
-                            let mut height = layer.height.clone().unwrap_or_default();
-                            let response = ui.text_edit_singleline(&mut height);
-                            if response.changed() {
-                                layer.height = (!height.trim().is_empty()).then_some(height);
+                            let response = ui.text_edit_singleline(&mut path_draft.height);
+                            let commit =
+                                response.lost_focus() || (response.has_focus() && enter_pressed);
+                            let height = (!path_draft.height.trim().is_empty())
+                                .then(|| path_draft.height.clone());
+                            if commit && height != layer.height {
+                                layer.height = height;
+                                changed = true;
                             }
-                            note_terrain_response(&response, &mut changed, &mut finished);
+                            finished |= commit;
                             ui.end_row();
                             ui.label("Tiling");
                             let response = ui.add(

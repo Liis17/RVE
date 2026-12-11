@@ -31,6 +31,12 @@ pub struct OpenProject {
     resources: ResourceSystem,
 }
 
+pub(crate) struct CreatedTerrainAsset {
+    pub(crate) path: String,
+    pub(crate) terrain: engine_terrain::Terrain,
+    pub(crate) expected_writes: HashMap<String, Option<Vec<u8>>>,
+}
+
 /// Разобранные префабы проекта по пути; изменённый документ заменяется после успешного разбора.
 struct PrefabCache {
     handle: ResourceHandle,
@@ -330,11 +336,21 @@ impl OpenProject {
     }
 
     /// Creates a `.rveterrain` asset, its initial chunk, and the default layer texture.
+    #[allow(dead_code)]
     pub fn create_terrain_asset(
         &self,
         folder: &str,
         name: &str,
     ) -> Result<(String, engine_terrain::Terrain), String> {
+        let asset = self.create_terrain_asset_with_writes(folder, name)?;
+        Ok((asset.path, asset.terrain))
+    }
+
+    pub(crate) fn create_terrain_asset_with_writes(
+        &self,
+        folder: &str,
+        name: &str,
+    ) -> Result<CreatedTerrainAsset, String> {
         let manifest_name = with_extension(name, ".rveterrain");
         let virtual_path = VirtualPath::parse(&manifest_name).map_err(|error| error.to_string())?;
         let stem = engine_terrain::TerrainDesc::manifest_stem(&virtual_path)
@@ -384,7 +400,12 @@ impl OpenProject {
             .terrain()
             .clone();
         scene.terrains_mut().save_dirty(self.assets_dir.root())?;
-        Ok((manifest_path, terrain))
+        let expected_writes = scene.terrains_mut().take_expected_writes();
+        Ok(CreatedTerrainAsset {
+            path: manifest_path,
+            terrain,
+            expected_writes,
+        })
     }
 
     /// Creates a default `.rvemat` without replacing an existing asset.

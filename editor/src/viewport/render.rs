@@ -973,7 +973,7 @@ impl SceneRenderer {
                 Ok(gpu) => {
                     self.terrains.insert(path.clone(), gpu);
                     self.failed_terrain_revisions.remove(&path);
-                    scene.terrains_mut().mark_render_synced(slot);
+                    scene.mark_terrain_render_synced(slot);
                 }
                 Err(error) => {
                     let rolled_back = scene
