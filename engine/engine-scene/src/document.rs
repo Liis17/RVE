@@ -16,6 +16,7 @@ use crate::network::{
 use crate::particles::{ParticleEmitterComponent, validate_particle_emitter};
 use crate::physics_material::PhysicsMaterialSettings;
 use crate::prefab::{PREFAB_EXTENSION, PrefabInstance};
+use crate::terrain::TerrainComponent;
 use crate::ui_canvas::{UiCanvasComponent, validate_ui_canvas};
 use crate::world::{LocalTransform, calculate_world_matrices};
 use engine_files::VirtualPath;
@@ -295,6 +296,57 @@ impl SceneDocument {
                 ));
             }
             validate_transform(source, object)?;
+            if let Some(terrain) = &object.terrain {
+                if self.kind == DocumentKind::Prefab {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        "префаб не может содержать terrain",
+                    ));
+                }
+                if object.parent.is_some() {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        "terrain должен находиться на корневом объекте",
+                    ));
+                }
+                if !object.is_static {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        "terrain должен находиться на статическом объекте",
+                    ));
+                }
+                if object.transform.rotation != [0.0; 3] || object.transform.scale != [1.0; 3] {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        "terrain требует нулевой rotation и единичный scale",
+                    ));
+                }
+                if object.keep_on_load {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        "terrain не может иметь keep_on_load",
+                    ));
+                }
+                require_asset_path(
+                    source,
+                    &object.id,
+                    &asset_paths,
+                    &terrain.terrain,
+                    "terrain",
+                )?;
+                require_extension(
+                    source,
+                    &object.id,
+                    &terrain.terrain,
+                    "rveterrain",
+                    "terrain",
+                )?;
+            }
             validate_static_object(source, object)?;
             validate_physics_components(source, object)?;
             validate_network_object(source, object)?;
@@ -695,6 +747,8 @@ pub struct SceneObject {
     #[serde(default)]
     pub mesh_renderer: Option<MeshRenderer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<TerrainComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lod_group: Option<LodGroup>,
     #[serde(default)]
     pub directional_light: Option<DirectionalLightComponent>,
@@ -748,6 +802,7 @@ impl Default for SceneObject {
             transform: SceneTransform::default(),
             camera: None,
             mesh_renderer: None,
+            terrain: None,
             lod_group: None,
             directional_light: None,
             point_light: None,
@@ -1823,6 +1878,14 @@ fn validate_raw_virtual_paths(value: &toml::Value, source: &str) -> Result<(), S
                     .map(|path| (object_id, "collider.material", path)),
             );
         }
+        if let Some(terrain) = object.get("terrain").and_then(toml::Value::as_table) {
+            paths.extend(
+                terrain
+                    .get("terrain")
+                    .and_then(toml::Value::as_str)
+                    .map(|path| (object_id, "terrain.terrain", path)),
+            );
+        }
         if let Some(camera) = object.get("camera").and_then(toml::Value::as_table) {
             paths.extend(
                 camera
@@ -2302,6 +2365,61 @@ id = "camera"
         error(
             "[[objects]]\nid = \"root\"\n[objects.camera]\n[[objects]]\nid = \"child\"\nparent = \"root\"\nkeep_on_load = true\n",
             "root object",
+        );
+    }
+
+    #[test]
+    fn terrain_component_requires_an_declared_static_untransformed_root_asset() {
+        const ASSET: &str = "[[assets]]\npath = \"/terrain/island.rveterrain\"\n";
+        let terrain = |fields: &str| {
+            format!(
+                "{ASSET}{VALID}[[objects]]\nid = \"terrain\"\n{fields}[objects.terrain]\nterrain = \"/terrain/island.rveterrain\"\n"
+            )
+        };
+
+        let document = parse(&terrain("static = true\n")).unwrap();
+        let component = document.objects[1].terrain.as_ref().unwrap();
+        assert!(component.casts_shadow);
+        let saved = document.to_toml().unwrap();
+        assert!(!saved.contains("casts_shadow"), "{saved}");
+        assert_eq!(
+            parse(&saved).unwrap().objects[1].terrain,
+            document.objects[1].terrain
+        );
+
+        error(&terrain(""), "статическом объекте");
+        error(
+            &terrain("static = true\n[objects.transform]\nrotation = [0.0, 90.0, 0.0]\n"),
+            "нулевой rotation",
+        );
+        error(
+            &terrain("static = true\n[objects.transform]\nscale = [1.0, 2.0, 1.0]\n"),
+            "единичный scale",
+        );
+        error(
+            &terrain("static = true\nkeep_on_load = true\n"),
+            "keep_on_load",
+        );
+
+        let child = format!(
+            "{ASSET}{VALID}[[objects]]\nid = \"anchor\"\nstatic = true\n[objects.transform]\nscale = [2.0, 2.0, 2.0]\n[[objects]]\nid = \"terrain\"\nparent = \"anchor\"\nstatic = true\n[objects.terrain]\nterrain = \"/terrain/island.rveterrain\"\n"
+        );
+        error(&child, "корневом объекте");
+
+        let missing = terrain("static = true\n").replace(ASSET, "");
+        error(&missing, "[[assets]]");
+        let wrong_extension = terrain("static = true\n")
+            .replace("/terrain/island.rveterrain", "/terrain/island.toml");
+        error(&wrong_extension, "должен иметь расширение .rveterrain");
+    }
+
+    #[test]
+    fn terrain_component_is_rejected_in_prefabs() {
+        let prefab = "[[assets]]\npath = \"/terrain/island.rveterrain\"\n[[objects]]\nid = \"terrain\"\nstatic = true\n[objects.terrain]\nterrain = \"/terrain/island.rveterrain\"\n";
+        let error = SceneDocument::parse_prefab("prefabs/terrain.rveprefab", prefab).unwrap_err();
+        assert!(
+            error.message.contains("префаб не может содержать terrain"),
+            "{error}"
         );
     }
 

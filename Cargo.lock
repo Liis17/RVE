@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "blake3",
  "engine-files",

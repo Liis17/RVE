@@ -139,6 +139,7 @@ pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
         transform: _,
         camera,
         mesh_renderer,
+        terrain,
         lod_group,
         directional_light,
         point_light,
@@ -184,6 +185,7 @@ pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
         && particle_emitter.is_none()
         && network_identity.is_none()
         && network_transform.is_none()
+        && terrain.is_none()
         && ui_canvas.is_none()
         && lite_scripts.is_empty()
         && heavy_scripts.is_empty()

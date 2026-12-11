@@ -156,6 +156,7 @@ pub fn kind_title(kind: AssetKind) -> &'static str {
         AssetKind::Ui => "UI Canvas",
         AssetKind::Scene => "Scene",
         AssetKind::Prefab => "Prefab",
+        AssetKind::Terrain => "Terrain",
         AssetKind::CameraSettings => "Camera Settings",
         AssetKind::PostProcess => "Post Process",
         AssetKind::ScreenShader => "Screen Shader",

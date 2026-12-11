@@ -713,6 +713,7 @@ fn parse_asset_kind(input: &str) -> Result<AssetKind, String> {
     match input {
         "scene" => Ok(AssetKind::Scene),
         "prefab" => Ok(AssetKind::Prefab),
+        "terrain" => Ok(AssetKind::Terrain),
         "camera_settings" => Ok(AssetKind::CameraSettings),
         "post_process" => Ok(AssetKind::PostProcess),
         "screen_shader" => Ok(AssetKind::ScreenShader),
@@ -733,6 +734,7 @@ fn asset_kind_name(kind: AssetKind) -> &'static str {
     match kind {
         AssetKind::Scene => "scene",
         AssetKind::Prefab => "prefab",
+        AssetKind::Terrain => "terrain",
         AssetKind::CameraSettings => "camera_settings",
         AssetKind::PostProcess => "post_process",
         AssetKind::ScreenShader => "screen_shader",

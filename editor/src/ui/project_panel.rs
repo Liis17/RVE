@@ -522,6 +522,7 @@ fn kind_label(entry: &AssetEntry) -> &'static str {
         AssetKind::Scene => "SCENE",
         AssetKind::Ui => "UI",
         AssetKind::Prefab => "PREFAB",
+        AssetKind::Terrain => "TERRAIN",
         AssetKind::CameraSettings => "CAMERA",
         AssetKind::PostProcess => "POST",
         AssetKind::ScreenShader => "GLSL",

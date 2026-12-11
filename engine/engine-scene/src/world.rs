@@ -20,6 +20,7 @@ use crate::particles::ParticleEmitterComponent;
 use crate::physics_material::resolve_collider_material;
 use crate::post_process::PostProcessSettings;
 use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate};
+use crate::terrain::{TerrainComponent, TerrainInstance};
 use crate::ui_canvas::UiCanvasComponent;
 use engine_files::VirtualPath;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
@@ -257,6 +258,7 @@ pub struct WorldObject {
     pub is_static: bool,
     pub transform: LocalTransform,
     pub mesh_renderer: Option<crate::document::MeshRenderer>,
+    pub terrain: Option<TerrainComponent>,
     pub lod_group: Option<LodGroup>,
     pub camera: Option<CameraComponent>,
     pub camera_settings: Option<CameraSettings>,
@@ -371,6 +373,8 @@ pub struct SceneFrame {
     pub meshes: Vec<MeshInstance>,
     /// Эмиттеры частиц в порядке объектов сцены.
     pub particle_emitters: Vec<ParticleEmitterInstance>,
+    /// Active terrain objects in scene order.
+    pub terrains: Vec<TerrainInstance>,
 }
 
 /// Текущий источник окружения, мировая ориентация владельца и направление солнечного света.
@@ -624,12 +628,13 @@ impl World {
         self.object(handle).map(|object| object.keep_on_load)
     }
 
-    /// Sets whether an object is marked as a persistent root for scene loads.
+    /// Sets whether an object is marked as a persistent root for scene loads; terrain objects
+    /// cannot be made persistent.
     pub fn set_keep_on_load(&mut self, handle: ObjectHandle, keep: bool) -> bool {
         let Some(index) = self.dense(handle) else {
             return false;
         };
-        if keep && self.objects[index].parent.is_some() {
+        if keep && (self.objects[index].parent.is_some() || self.objects[index].terrain.is_some()) {
             return false;
         }
         self.objects[index].keep_on_load = keep;
@@ -1569,6 +1574,20 @@ impl World {
                 model: self.world_matrices[index],
             })
             .collect();
+        let terrains = self
+            .objects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, object)| {
+                let component = object.terrain.as_ref()?;
+                active[index].then(|| TerrainInstance {
+                    object: object.handle,
+                    path: component.terrain.clone(),
+                    origin: self.world_matrices[index].w_axis.truncate().to_array(),
+                    casts_shadow: component.casts_shadow,
+                })
+            })
+            .collect();
         let has_light = directional_active;
         let environment_owner = self
             .objects
@@ -1613,6 +1632,7 @@ impl World {
                 environment,
                 meshes,
                 particle_emitters,
+                terrains,
             },
             warnings,
         )
@@ -2104,6 +2124,7 @@ fn world_object(
         is_static: object.is_static,
         transform: object.transform.into(),
         mesh_renderer: object.mesh_renderer.clone(),
+        terrain: object.terrain.clone(),
         lod_group: object.lod_group.clone(),
         camera: object.camera.clone(),
         camera_settings: object.camera.as_ref().map(|_| CameraSettings::default()),
