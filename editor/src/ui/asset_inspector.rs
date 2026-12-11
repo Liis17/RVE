@@ -8,8 +8,9 @@ use crate::project::OpenProject;
 use crate::state::{Action, EditorState};
 use engine_files::VirtualPath;
 use engine_scene::{
-    CameraSettings, CombineMode, MaterialAlphaMode, MaterialAsset, PhysicsMaterialSettings,
-    PostProcessSettings, ShaderProperty, ShaderPropertyDefault, ShaderPropertyKind,
+    AcousticMaterialAsset, AcousticMaterialPreset, CameraSettings, CombineMode, MaterialAlphaMode,
+    MaterialAsset, PhysicsMaterialSettings, PostProcessSettings, ShaderProperty,
+    ShaderPropertyDefault, ShaderPropertyKind,
 };
 use std::collections::BTreeSet;
 
@@ -34,11 +35,36 @@ pub enum AssetData {
         saved: PostProcessSettings,
         draft: Box<PostProcessSettings>,
     },
+    /// Черновик .rveacoustic сохраняется явно, чтобы не менять материал во время редактирования.
+    AcousticMaterial {
+        saved: AcousticMaterialDraft,
+        draft: AcousticMaterialDraft,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AcousticMaterialDraft {
+    Preset(AcousticMaterialPreset),
+    Explicit(AcousticMaterialAsset),
 }
 
 impl AssetEdit {
     /// Читает файл настроек; для остальных видов ресурсов — `None`.
     pub fn load(project: &OpenProject, path: &str) -> Option<Self> {
+        if is_acoustic_material_path(path) {
+            let data = project.read_text(path).and_then(|source| {
+                load_acoustic_material(path, &source)
+                    .map(|material| AssetData::AcousticMaterial {
+                        saved: material.clone(),
+                        draft: material,
+                    })
+                    .map_err(|error| error.to_string())
+            });
+            return Some(Self {
+                path: path.to_owned(),
+                data,
+            });
+        }
         let kind = AssetKind::of(path);
         if !matches!(
             kind,
@@ -77,6 +103,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
         .auto_shrink(false)
         .show(ui, |ui| match kind {
             _ if is_dir => show_folder(ui, state, path),
+            _ if is_acoustic_material_path(path) => {
+                asset_header(ui, state, path, kind);
+                show_acoustic_material_settings(ui, state, path);
+            }
             AssetKind::Material => show_material(ui, state, path),
             AssetKind::Shader => show_shader(ui, state, path),
             AssetKind::PhysicsMaterial | AssetKind::CameraSettings | AssetKind::PostProcess => {
@@ -107,7 +137,11 @@ fn asset_header(ui: &mut egui::Ui, state: &EditorState, path: &str, kind: AssetK
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Type");
-            ui.label(kind_title(kind));
+            ui.label(if is_acoustic_material_path(path) {
+                "Acoustic Material"
+            } else {
+                kind_title(kind)
+            });
             ui.end_row();
             ui.label("Path");
             ui.label(format!("Assets/{path}"));
@@ -263,8 +297,148 @@ fn show_settings(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
                 }
             }
         }
+        Ok(AssetData::AcousticMaterial { saved, draft }) => {
+            ui.add_enabled_ui(enabled, |ui| acoustic_material_fields(ui, path, draft));
+            if let Some(save) = save_revert(ui, enabled, draft != saved) {
+                if !save {
+                    *draft = saved.clone();
+                } else if let (Some(project), Ok(virtual_path)) =
+                    (state.project.as_ref(), VirtualPath::parse(path))
+                    && let Ok(source) = acoustic_material_source(draft)
+                {
+                    match project.save_acoustic_material(&virtual_path, &source) {
+                        Ok(()) => *saved = draft.clone(),
+                        Err(error) => state.log.error(error),
+                    }
+                }
+            }
+        }
     }
     state.asset_edit = Some(edit);
+}
+
+fn show_acoustic_material_settings(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    if state
+        .asset_edit
+        .as_ref()
+        .is_none_or(|edit| edit.path != path)
+    {
+        state.asset_edit = state
+            .project
+            .as_ref()
+            .and_then(|project| AssetEdit::load(project, path));
+    }
+    show_settings(ui, state, path);
+}
+
+pub(super) fn acoustic_material_fields(
+    ui: &mut egui::Ui,
+    path: &str,
+    draft: &mut AcousticMaterialDraft,
+) {
+    let explicit = match draft {
+        AcousticMaterialDraft::Preset(preset) => preset.properties(),
+        AcousticMaterialDraft::Explicit(material) => *material,
+    };
+    egui::Grid::new(("acoustic_material_mode_grid", path))
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Material");
+            egui::ComboBox::from_id_salt(("acoustic_material_mode", path))
+                .selected_text(match draft {
+                    AcousticMaterialDraft::Preset(preset) => format!(
+                        "Preset: {}",
+                        crate::project::acoustic_material_preset_label(*preset)
+                    ),
+                    AcousticMaterialDraft::Explicit(_) => "Explicit values".to_owned(),
+                })
+                .show_ui(ui, |ui| {
+                    for preset in acoustic_material_presets() {
+                        ui.selectable_value(
+                            draft,
+                            AcousticMaterialDraft::Preset(preset),
+                            crate::project::acoustic_material_preset_label(preset),
+                        );
+                    }
+                    ui.selectable_value(
+                        draft,
+                        AcousticMaterialDraft::Explicit(explicit),
+                        "Explicit values",
+                    );
+                });
+            ui.end_row();
+        });
+    if let AcousticMaterialDraft::Explicit(material) = draft {
+        egui::Grid::new(("acoustic_material_coefficients", path))
+            .num_columns(2)
+            .show(ui, |ui| {
+                for (axis, label) in ["Low", "Mid", "High"].into_iter().enumerate() {
+                    field_drag(
+                        ui,
+                        &format!("Absorption {label}"),
+                        &mut material.absorption[axis],
+                        0.0..=1.0,
+                    );
+                }
+                field_drag(ui, "Scattering", &mut material.scattering, 0.0..=1.0);
+                for (axis, label) in ["Low", "Mid", "High"].into_iter().enumerate() {
+                    field_drag(
+                        ui,
+                        &format!("Transmission {label}"),
+                        &mut material.transmission[axis],
+                        0.0..=1.0,
+                    );
+                }
+            });
+    }
+}
+
+fn load_acoustic_material(
+    path: &str,
+    source: &str,
+) -> Result<AcousticMaterialDraft, engine_scene::AcousticMaterialError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PresetFile {
+        preset: AcousticMaterialPreset,
+    }
+    if let Ok(parsed) = toml::from_str::<PresetFile>(source) {
+        return Ok(AcousticMaterialDraft::Preset(parsed.preset));
+    }
+    AcousticMaterialAsset::parse(path, source).map(AcousticMaterialDraft::Explicit)
+}
+
+pub(super) fn acoustic_material_source(
+    draft: &AcousticMaterialDraft,
+) -> Result<String, engine_scene::AcousticMaterialError> {
+    match draft {
+        AcousticMaterialDraft::Preset(preset) => Ok(format!(
+            "preset = \"{}\"\n",
+            crate::project::acoustic_material_preset_name(*preset)
+        )),
+        AcousticMaterialDraft::Explicit(material) => material.to_toml(),
+    }
+}
+
+pub(crate) fn is_acoustic_material_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".rveacoustic")
+}
+
+fn acoustic_material_presets() -> [AcousticMaterialPreset; 11] {
+    use AcousticMaterialPreset as Preset;
+    [
+        Preset::Generic,
+        Preset::Brick,
+        Preset::Concrete,
+        Preset::Ceramic,
+        Preset::Gravel,
+        Preset::Carpet,
+        Preset::Glass,
+        Preset::Plaster,
+        Preset::Wood,
+        Preset::Metal,
+        Preset::Rock,
+    ]
 }
 
 /// Кнопки Save и Revert черновика; `Some(true)` — Save, `Some(false)` — Revert.
@@ -778,4 +952,47 @@ fn open_external(state: &mut EditorState, path: &str) {
 fn request_preview(state: &mut EditorState, path: &str) {
     state.material_preview_asset = Some(path.to_owned());
     state.preview_requested = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AcousticMaterialDraft, acoustic_material_source, load_acoustic_material};
+    use engine_scene::{AcousticMaterialAsset, AcousticMaterialPreset};
+
+    #[test]
+    fn acoustic_material_inspector_preserves_preset_and_explicit_forms() {
+        let preset =
+            load_acoustic_material("materials/wall.rveacoustic", "preset = \"brick\"\n").unwrap();
+        assert_eq!(
+            preset,
+            AcousticMaterialDraft::Preset(AcousticMaterialPreset::Brick)
+        );
+        assert_eq!(
+            load_acoustic_material(
+                "materials/wall.rveacoustic",
+                &acoustic_material_source(&preset).unwrap()
+            )
+            .unwrap(),
+            preset
+        );
+
+        let explicit = AcousticMaterialAsset {
+            absorption: [0.2, 0.3, 0.4],
+            scattering: 0.15,
+            transmission: [0.01, 0.02, 0.03],
+        };
+        let draft = AcousticMaterialDraft::Explicit(explicit);
+        let source = acoustic_material_source(&draft).unwrap();
+        assert_eq!(
+            load_acoustic_material("materials/wall.rveacoustic", &source).unwrap(),
+            draft
+        );
+        assert!(
+            load_acoustic_material(
+                "materials/wall.rveacoustic",
+                "preset = \"brick\"\nunknown = true\n"
+            )
+            .is_err()
+        );
+    }
 }

@@ -531,6 +531,33 @@ fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
     ui.add(snap_step(&mut snap.scale_step, "Scale ", ""));
     ui.separator();
     let playing = state.is_playing();
+    let bake_enabled = !playing && state.acoustic_bake_unavailable.is_none();
+    let bake_button = ui.add_enabled(bake_enabled, egui::Button::new("Bake acoustics"));
+    let bake_clicked = bake_button.clicked();
+    if let Some(reason) = &state.acoustic_bake_unavailable {
+        bake_button.on_hover_text(reason);
+    } else if bake_clicked {
+        state.action(Action::BakeAcoustics);
+    }
+    match &state.acoustic_bake_status {
+        crate::acoustic_bake::AcousticBakeStatus::Running(progress) => {
+            ui.add(egui::ProgressBar::new(*progress).desired_width(100.0));
+            if ui.button("Cancel bake").clicked() {
+                state.action(Action::CancelAcousticBake);
+            }
+        }
+        crate::acoustic_bake::AcousticBakeStatus::UpToDate => {
+            ui.label("Acoustics up to date");
+        }
+        crate::acoustic_bake::AcousticBakeStatus::Succeeded => {
+            ui.label("Acoustics baked");
+        }
+        crate::acoustic_bake::AcousticBakeStatus::Failed(error) => {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        _ => {}
+    }
+    ui.separator();
     let play_pending = state.pending_play;
     let can_stop = playing || play_pending;
     if ui.selectable_label(can_stop, "Play").clicked() {

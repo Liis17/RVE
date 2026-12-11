@@ -1,5 +1,6 @@
 //! Приложение редактора: окно, цикл кадра egui + renderer и выполнение действий.
 
+use crate::acoustic_bake::{AcousticBakeManager, AcousticBakeStatus};
 use crate::asset_watch::{AssetChanges, AssetWatcher, ChangeBatch};
 use crate::autosave::{AUTOSAVE_INTERVAL, AutosaveStore, autosave_due};
 use crate::console::LogLevel;
@@ -209,6 +210,7 @@ fn apply_play_scene_request(state: &mut EditorState) {
 
 pub struct EditorApp {
     state: EditorState,
+    acoustic_bake: AcousticBakeManager,
     control_click: bool,
     /// Окно в фокусе по событиям winit; без фокуса Play не захватывает курсор.
     window_focused: bool,
@@ -267,6 +269,7 @@ impl EditorApp {
         let user_settings = UserSettings::default();
         Self {
             state,
+            acoustic_bake: AcousticBakeManager::default(),
             control_click: false,
             window_focused: false,
             modifiers: ModifiersState::empty(),
@@ -336,6 +339,7 @@ impl EditorApp {
         preferences.set_ide(user.ide.clone());
         Self {
             state,
+            acoustic_bake: AcousticBakeManager::default(),
             control_click: false,
             window_focused: false,
             modifiers: ModifiersState::empty(),
@@ -546,6 +550,32 @@ impl EditorApp {
 
     pub(crate) fn mcp_state_mut(&mut self) -> &mut EditorState {
         &mut self.state
+    }
+
+    pub(crate) fn mcp_start_acoustic_bake(&mut self) -> Result<(), String> {
+        if self.state.is_playing() {
+            return Err("stop Play before baking acoustic data".to_owned());
+        }
+        self.acoustic_bake
+            .start_manual(crate::acoustic_bake::prepare_request(&self.state))?;
+        self.sync_acoustic_bake_state();
+        Ok(())
+    }
+
+    pub(crate) fn mcp_acoustic_bake_status(&self) -> &AcousticBakeStatus {
+        self.acoustic_bake.status()
+    }
+
+    fn sync_acoustic_bake_state(&mut self) {
+        self.state.acoustic_bake_status = self.acoustic_bake.status().clone();
+        self.state.acoustic_bake_unavailable =
+            crate::acoustic_bake::unavailable_reason(&self.state);
+    }
+
+    fn schedule_acoustic_bake_after_save(&mut self) {
+        let request = crate::acoustic_bake::prepare_request(&self.state);
+        self.acoustic_bake.schedule_after_save(request);
+        self.sync_acoustic_bake_state();
     }
 
     /// Renderer и рендер сцены для захвата; `None`, пока окно и renderer не созданы.
@@ -775,6 +805,7 @@ impl EditorApp {
     }
 
     fn cancel_project_jobs(&mut self) {
+        self.acoustic_bake.reset();
         if let Some(job) = self.state.build.take() {
             job.kill();
         }
@@ -881,6 +912,7 @@ impl EditorApp {
     fn background_pending(&self) -> bool {
         self.state.previews.has_pending()
             || self.state.model_loader.has_pending()
+            || self.acoustic_bake.is_running()
             || self
                 .gpu
                 .as_ref()
@@ -1283,9 +1315,11 @@ impl EditorApp {
     }
 
     fn set_scene(&mut self, scene: EditorScene) {
+        self.acoustic_bake.reset();
         self.state.advance_mcp_generation();
         self.state.scene = Some(scene);
         self.state.scene_replaced();
+        self.sync_acoustic_bake_state();
         self.state.recovery_prompt = None;
         self.autosaved_revision = None;
         self.last_autosave = Instant::now();
@@ -1700,6 +1734,7 @@ impl EditorApp {
         self.refresh_tree_only();
         self.remove_autosave(existing.as_ref());
         self.remove_autosave(Some(&target));
+        self.schedule_acoustic_bake_after_save();
         Ok(())
     }
 
@@ -2096,6 +2131,23 @@ impl EditorApp {
                     {
                         self.state.log.error(error);
                     }
+                }
+                Action::BakeAcoustics => {
+                    if self.state.is_playing() {
+                        self.state
+                            .log
+                            .error("Stop Play before baking acoustic data");
+                    } else if let Err(error) = self
+                        .acoustic_bake
+                        .start_manual(crate::acoustic_bake::prepare_request(&self.state))
+                    {
+                        self.state.log.error(error);
+                    }
+                    self.sync_acoustic_bake_state();
+                }
+                Action::CancelAcousticBake => {
+                    self.acoustic_bake.cancel();
+                    self.sync_acoustic_bake_state();
                 }
                 Action::Play => self.start_play(),
                 Action::Stop => self.stop_play(),
@@ -2653,6 +2705,7 @@ fn spawn_play_process(
             temp_files.first().map(PathBuf::as_path),
             network_args,
         ),
+        current_dir: Some(root.join("Assets")),
         password,
         temp_files: temp_files.clone(),
         env: Vec::new(),
@@ -3451,6 +3504,8 @@ impl WindowHandler for EditorApp {
         let scripts_output = self.poll_scripts_build();
         let repair_pending = self.project_repair_tick();
         let play_output = self.poll_play_process(now);
+        let acoustic_bake_changed = self.acoustic_bake.poll();
+        self.sync_acoustic_bake_state();
         let background_pending = self.background_pending();
         if let Some(deadline) = self.repaint_at
             && Instant::now() >= deadline
@@ -3462,6 +3517,7 @@ impl WindowHandler for EditorApp {
             || scripts_output
             || repair_pending
             || play_output
+            || acoustic_bake_changed
             || background_pending
         {
             window.request_redraw();
@@ -3490,6 +3546,10 @@ impl WindowHandler for EditorApp {
             .mcp_capture
             .is_some()
             .then(|| Instant::now() + CAPTURE_POLL);
+        let acoustic_bake = self
+            .acoustic_bake
+            .is_running()
+            .then(|| Instant::now() + PREVIEW_POLL);
         // Процесс Play не даёт кадров: опрос идёт по таймеру, пока он жив, и к его срокам.
         let play_process = self
             .state
@@ -3508,6 +3568,7 @@ impl WindowHandler for EditorApp {
             scripts,
             idle_pads,
             capture,
+            acoustic_bake,
             play_process,
             play_deadline,
             self.mcp_host.next_wakeup(),
@@ -4537,6 +4598,7 @@ return S
         let root = std::env::temp_dir().join(format!("rve-play-snapshot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join("Assets")).unwrap();
         std::fs::write(root.join("prefabs.rveprefabs"), "").unwrap();
         let list = ProjectPrefabs::open(&root);
         let play_dir = root.join(".rve/editor/play");

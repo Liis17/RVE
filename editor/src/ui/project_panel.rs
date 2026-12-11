@@ -4,6 +4,7 @@ use crate::asset_refs::{self, PathRemap, Reference, ReferenceSource};
 use crate::assets_fs::{AssetEntry, AssetKind};
 use crate::icons::{file_icon, folder_icon};
 use crate::state::{Action, AssetDrag, EditorState};
+use engine_scene::AcousticMaterialPreset;
 
 const TILE_SIZE: f32 = 88.0;
 
@@ -54,7 +55,7 @@ impl FileSelection {
 }
 
 /// Открытый диалог файловой операции.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ProjectDialog {
     NewFolder {
         folder: String,
@@ -77,6 +78,11 @@ pub enum ProjectDialog {
     NewPhysicsMaterial {
         folder: String,
         name: String,
+    },
+    NewAcousticMaterial {
+        folder: String,
+        name: String,
+        draft: super::asset_inspector::AcousticMaterialDraft,
     },
     NewMaterial {
         folder: String,
@@ -874,6 +880,16 @@ pub(super) fn create_menu(ui: &mut egui::Ui, state: &mut EditorState, folder: St
             });
             ui.close();
         }
+        if ui.button("Acoustic Material").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewAcousticMaterial {
+                folder: folder.clone(),
+                name: "New Acoustic Material".into(),
+                draft: super::asset_inspector::AcousticMaterialDraft::Preset(
+                    AcousticMaterialPreset::Generic,
+                ),
+            });
+            ui.close();
+        }
         if ui.button("Material").clicked() {
             state.project_dialog = Some(ProjectDialog::NewMaterial {
                 folder: folder.clone(),
@@ -919,6 +935,15 @@ pub fn show_dialog(ctx: &egui::Context, state: &mut EditorState) {
             ProjectDialog::NewPhysicsMaterial { name, .. } => {
                 ui.heading("New Physics Material");
                 ui.text_edit_singleline(name).request_focus();
+            }
+            ProjectDialog::NewAcousticMaterial { name, draft, .. } => {
+                ui.heading("New Acoustic Material");
+                ui.text_edit_singleline(name).request_focus();
+                super::asset_inspector::acoustic_material_fields(
+                    ui,
+                    "new_acoustic_material",
+                    draft,
+                );
             }
             ProjectDialog::NewCameraSettings { name, .. }
             | ProjectDialog::NewPostProcess { name, .. }
@@ -1027,6 +1052,30 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         }
         return;
     }
+    if let ProjectDialog::NewAcousticMaterial {
+        folder,
+        name,
+        draft,
+    } = dialog
+    {
+        let source = match super::asset_inspector::acoustic_material_source(draft) {
+            Ok(source) => source,
+            Err(error) => {
+                state.log.error(error.to_string());
+                return;
+            }
+        };
+        match project.create_acoustic_material(folder, name, &source) {
+            Ok(path) => {
+                state
+                    .log
+                    .info(format!("Создан акустический материал {path}"));
+                state.action(Action::RefreshTree);
+            }
+            Err(error) => state.log.error(error),
+        }
+        return;
+    }
     if let ProjectDialog::NewMaterial { folder, name } = dialog {
         match project.create_material(folder, name) {
             Ok(path) => {
@@ -1093,7 +1142,9 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
             }
             Err(error) => Err(std::io::Error::other(error)),
         },
-        ProjectDialog::NewPhysicsMaterial { .. } | ProjectDialog::NewUi { .. } => return,
+        ProjectDialog::NewPhysicsMaterial { .. }
+        | ProjectDialog::NewAcousticMaterial { .. }
+        | ProjectDialog::NewUi { .. } => return,
         ProjectDialog::NewMaterial { .. } | ProjectDialog::NewShader { .. } => return,
         ProjectDialog::Delete { .. } => return,
     };

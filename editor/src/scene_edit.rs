@@ -3,13 +3,13 @@
 use engine_files::VirtualPath;
 use engine_scene::document::MaterialOverride;
 use engine_scene::{
-    AnimatorComponent, AudioSourceComponent, AudioZoneComponent, CameraComponent, CameraCursor,
-    CharacterControllerComponent, ColliderComponent, DirectionalLightComponent,
-    EnvironmentComponent, Expansion, LodGroup, MeshRenderer, NetworkIdentityComponent,
-    NetworkTransformComponent, ObjectOrigin, ParamValue, ParticleEmitterComponent,
-    PointLightComponent, PrefabInstance, PrefabOverride, ProceduralSkyComponent,
-    RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject, SceneTransform,
-    SpotLightComponent,
+    AcousticProbesComponent, AcousticShapeComponent, AnimatorComponent, AudioSourceComponent,
+    AudioZoneComponent, CameraComponent, CameraCursor, CharacterControllerComponent,
+    ColliderComponent, DirectionalLightComponent, EnvironmentComponent, Expansion, LodGroup,
+    MeshRenderer, NetworkIdentityComponent, NetworkTransformComponent, ObjectOrigin, ParamValue,
+    ParticleEmitterComponent, PointLightComponent, PrefabInstance, PrefabOverride,
+    ProceduralSkyComponent, RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject,
+    SceneTransform, SpotLightComponent,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -37,6 +37,14 @@ use std::path::Path;
 /// Глубина истории; снимки документа малы, поэтому простота важнее экономии памяти.
 const MAX_UNDO_DEPTH: usize = 128;
 const MAX_ID_LENGTH: usize = 64;
+
+fn default_acoustic_probes() -> AcousticProbesComponent {
+    AcousticProbesComponent {
+        half_extents: [5.0, 3.0, 5.0],
+        spacing: 1.0,
+        height: 1.0,
+    }
+}
 
 const NEW_SCENE: &str = r#"
 [[objects]]
@@ -88,6 +96,8 @@ pub enum ComponentKind {
     CharacterController,
     AudioSource,
     AudioZone,
+    AcousticShape,
+    AcousticProbes,
     Animator,
     ParticleEmitter,
     NetworkIdentity,
@@ -111,6 +121,8 @@ pub enum Component {
     CharacterController(CharacterControllerComponent),
     AudioSource(AudioSourceComponent),
     AudioZone(AudioZoneComponent),
+    AcousticShape(AcousticShapeComponent),
+    AcousticProbes(AcousticProbesComponent),
     Animator(AnimatorComponent),
     ParticleEmitter(ParticleEmitterComponent),
     NetworkIdentity(NetworkIdentityComponent),
@@ -134,6 +146,8 @@ impl Component {
             Self::CharacterController(_) => ComponentKind::CharacterController,
             Self::AudioSource(_) => ComponentKind::AudioSource,
             Self::AudioZone(_) => ComponentKind::AudioZone,
+            Self::AcousticShape(_) => ComponentKind::AcousticShape,
+            Self::AcousticProbes(_) => ComponentKind::AcousticProbes,
             Self::Animator(_) => ComponentKind::Animator,
             Self::ParticleEmitter(_) => ComponentKind::ParticleEmitter,
             Self::NetworkIdentity(_) => ComponentKind::NetworkIdentity,
@@ -160,6 +174,8 @@ impl Component {
             }
             ComponentKind::AudioSource => Self::AudioSource(object.audio_source.clone()?),
             ComponentKind::AudioZone => Self::AudioZone(object.audio_zone.clone()?),
+            ComponentKind::AcousticShape => Self::AcousticShape(object.acoustic_shape.clone()?),
+            ComponentKind::AcousticProbes => Self::AcousticProbes(object.acoustic_probes?),
             ComponentKind::Animator => Self::Animator(object.animator.clone()?),
             ComponentKind::ParticleEmitter => {
                 Self::ParticleEmitter(object.particle_emitter.clone()?)
@@ -197,6 +213,8 @@ impl Component {
                 object.audio_source.as_ref()?.clip.clone(),
             )),
             ComponentKind::AudioZone => Self::AudioZone(AudioZoneComponent::default()),
+            ComponentKind::AcousticShape => Self::AcousticShape(AcousticShapeComponent::default()),
+            ComponentKind::AcousticProbes => Self::AcousticProbes(default_acoustic_probes()),
             // Клипы сохраняются, как у источника звука: без них аниматор пустой.
             ComponentKind::Animator => {
                 let clips = object.animator.as_ref()?.clips.clone();
@@ -239,6 +257,8 @@ impl Component {
             Self::CharacterController(value) => object.character_controller = Some(value),
             Self::AudioSource(value) => object.audio_source = Some(value),
             Self::AudioZone(value) => object.audio_zone = Some(value),
+            Self::AcousticShape(value) => object.acoustic_shape = Some(value),
+            Self::AcousticProbes(value) => object.acoustic_probes = Some(value),
             Self::Animator(value) => object.animator = Some(value),
             Self::ParticleEmitter(value) => object.particle_emitter = Some(value),
             Self::NetworkIdentity(value) => object.network_identity = Some(value),
@@ -1691,6 +1711,22 @@ impl EditorScene {
         })
     }
 
+    /// Удаляет акустическую форму объекта.
+    pub fn remove_acoustic_shape(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.acoustic_shape = None;
+            Ok(())
+        })
+    }
+
+    /// Удаляет объём зондов объекта.
+    pub fn remove_acoustic_probes(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.acoustic_probes = None;
+            Ok(())
+        })
+    }
+
     /// Удаляет аниматор объекта; клипы в `[[assets]]` остаются объявленными.
     pub fn remove_animator(&mut self, id: &str) -> Result<(), String> {
         self.edit_object(id, None, |object| {
@@ -2128,6 +2164,13 @@ fn register_object_assets(
         for rule in &zone.rules {
             ensure_asset(document, &rule.event);
         }
+    }
+    if let Some(path) = object
+        .acoustic_shape
+        .as_ref()
+        .and_then(|shape| shape.material.as_ref())
+    {
+        ensure_asset(document, path);
     }
     if let Some(animator) = &object.animator {
         for clip in &animator.clips {
@@ -3558,6 +3601,60 @@ mod tests {
         assert!(scene.object(&id).unwrap().audio_zone.is_none());
         assert!(scene.undo());
         assert!(scene.object(&id).unwrap().audio_zone.is_some());
+    }
+
+    #[test]
+    fn acoustic_components_round_trip_assets_and_support_undo_redo_and_removal() {
+        let mut scene = scene();
+        let id = scene.create_object(&NewObject::Empty, None).unwrap();
+        let material = path("/materials/brick.rveacoustic");
+        let shape = AcousticShapeComponent {
+            shape: engine_scene::AcousticShapeKind::Capsule,
+            radius: 0.75,
+            height: 1.5,
+            offset: [0.0, 0.5, 0.0],
+            material: Some(material.clone()),
+            group: "walls".to_owned(),
+            role: Some(engine_scene::AcousticShapeRole::Proxy),
+            ..AcousticShapeComponent::default()
+        };
+        let probes = AcousticProbesComponent {
+            half_extents: [4.0, 2.0, 5.0],
+            spacing: 1.5,
+            height: 0.8,
+        };
+        scene
+            .set_component(&id, Component::AcousticShape(shape.clone()))
+            .unwrap();
+        assert!(
+            scene
+                .view()
+                .assets
+                .iter()
+                .any(|asset| asset.path == material)
+        );
+        scene
+            .set_component(&id, Component::AcousticProbes(probes))
+            .unwrap();
+
+        let source = scene.document().to_toml().unwrap();
+        let round_trip = SceneDocument::parse("round-trip.rvescene", &source).unwrap();
+        let object = round_trip
+            .objects
+            .iter()
+            .find(|object| object.id == id)
+            .unwrap();
+        assert_eq!(object.acoustic_shape, Some(shape));
+        assert_eq!(object.acoustic_probes, Some(probes));
+
+        assert!(scene.undo());
+        assert!(scene.object(&id).unwrap().acoustic_probes.is_none());
+        assert!(scene.redo());
+        assert_eq!(scene.object(&id).unwrap().acoustic_probes, Some(probes));
+        scene.remove_acoustic_shape(&id).unwrap();
+        scene.remove_acoustic_probes(&id).unwrap();
+        assert!(scene.object(&id).unwrap().acoustic_shape.is_none());
+        assert!(scene.object(&id).unwrap().acoustic_probes.is_none());
     }
 
     #[test]

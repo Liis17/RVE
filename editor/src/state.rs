@@ -55,6 +55,8 @@ pub enum Action {
     },
     Save,
     SaveAs,
+    BakeAcoustics,
+    CancelAcousticBake,
     /// Сохранить в явно заданный путь без системного диалога.
     SaveAsAt(String),
     Exit,
@@ -169,6 +171,8 @@ pub struct SceneViewInfo {
     pub show_colliders: bool,
     /// Рисовать аудиозоны всех объектов; выделенная зона рисуется всегда.
     pub show_audio_zones: bool,
+    /// Рисовать акустические формы и объёмы зондов всех объектов; выделенные — всегда.
+    pub show_acoustics: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -270,8 +274,12 @@ pub struct EditorState {
     pub project_selection: Option<String>,
     pub project_files: crate::ui::project_panel::FileSelection,
     pub project_dialog: Option<crate::ui::project_panel::ProjectDialog>,
-    /// Значения `.rvephysmat`, `.camerasettings` или `.postprocess`, открытого в Inspector.
+    /// Значения `.rvephysmat`, `.rveacoustic`, `.camerasettings` или `.postprocess` в Inspector.
     pub asset_edit: Option<crate::ui::asset_inspector::AssetEdit>,
+    /// Progress/status for the editor's background Steam Audio scene bake.
+    pub acoustic_bake_status: crate::acoustic_bake::AcousticBakeStatus,
+    /// Why the Bake Acoustics command is disabled, if the current project cannot bake.
+    pub acoustic_bake_unavailable: Option<String>,
     /// Файл или папка из Project, свойства которых показывает Inspector.
     pub inspected_asset: Option<String>,
     pub materials: MaterialLibrary,
@@ -394,6 +402,8 @@ impl EditorState {
             project_files: Default::default(),
             project_dialog: None,
             asset_edit: None,
+            acoustic_bake_status: Default::default(),
+            acoustic_bake_unavailable: Some("Open a saved scene to bake acoustic data".to_owned()),
             inspected_asset: None,
             materials: MaterialLibrary::default(),
             external_editor: ExternalEditor::default(),

@@ -923,6 +923,8 @@ pub enum OverrideField {
     CharacterController,
     AudioSource,
     AudioZone,
+    AcousticShape,
+    AcousticProbes,
     Animator,
     ParticleEmitter,
     NetworkIdentity,
@@ -960,6 +962,8 @@ impl EditorScene {
             OverrideField::CharacterController => change.character_controller.is_some(),
             OverrideField::AudioSource => change.audio_source.is_some(),
             OverrideField::AudioZone => change.audio_zone.is_some(),
+            OverrideField::AcousticShape => change.acoustic_shape.is_some(),
+            OverrideField::AcousticProbes => change.acoustic_probes.is_some(),
             OverrideField::Animator => change.animator.is_some(),
             OverrideField::ParticleEmitter => change.particle_emitter.is_some(),
             OverrideField::NetworkIdentity => change.network_identity.is_some(),
@@ -1009,6 +1013,8 @@ impl EditorScene {
                     OverrideField::CharacterController => change.character_controller = None,
                     OverrideField::AudioSource => change.audio_source = None,
                     OverrideField::AudioZone => change.audio_zone = None,
+                    OverrideField::AcousticShape => change.acoustic_shape = None,
+                    OverrideField::AcousticProbes => change.acoustic_probes = None,
                     OverrideField::Animator => change.animator = None,
                     OverrideField::ParticleEmitter => change.particle_emitter = None,
                     OverrideField::NetworkIdentity => change.network_identity = None,
@@ -1744,6 +1750,8 @@ mod tests {
             scene.object("building").unwrap().acoustic_probes,
             Some(original_probes)
         );
+        assert!(scene.is_overridden("building", &OverrideField::AcousticShape));
+        assert!(scene.is_overridden("building", &OverrideField::AcousticProbes));
 
         let mut transform = scene.object("building").unwrap().transform;
         transform.position = [3.0, 2.0, 1.0];
@@ -1759,6 +1767,16 @@ mod tests {
 
         let saved = scene.document().to_toml().unwrap();
         let reopened = SceneDocument::parse("scenes/acoustics.rvescene", &saved).unwrap();
+        let reopened_editor =
+            EditorScene::parse(path("scenes/acoustics.rvescene"), &saved, files.loader()).unwrap();
+        assert_eq!(
+            reopened_editor.object("building").unwrap().acoustic_shape,
+            Some(original_shape.clone())
+        );
+        assert_eq!(
+            reopened_editor.object("building").unwrap().acoustic_probes,
+            Some(original_probes)
+        );
         assert_eq!(
             reopened.instances[0].overrides[0].acoustic_shape,
             Some(original_shape.clone())
@@ -1770,6 +1788,35 @@ mod tests {
         assert_eq!(
             reopened.instances[0].transform.unwrap().position,
             [3.0, 2.0, 1.0]
+        );
+
+        scene
+            .revert_field("building", &OverrideField::AcousticShape)
+            .unwrap();
+        assert!(!scene.is_overridden("building", &OverrideField::AcousticShape));
+        assert!(scene.is_overridden("building", &OverrideField::AcousticProbes));
+        assert_eq!(
+            scene
+                .object("building")
+                .unwrap()
+                .acoustic_shape
+                .as_ref()
+                .unwrap()
+                .group,
+            "room"
+        );
+        scene
+            .revert_field("building", &OverrideField::AcousticProbes)
+            .unwrap();
+        assert!(!scene.is_overridden("building", &OverrideField::AcousticProbes));
+        assert_eq!(
+            scene
+                .object("building")
+                .unwrap()
+                .acoustic_probes
+                .unwrap()
+                .half_extents,
+            [2.0; 3]
         );
 
         let replacement = AcousticShapeComponent {

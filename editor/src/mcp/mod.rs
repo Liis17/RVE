@@ -316,7 +316,10 @@ fn execute_call(
     if let Some(error) = error {
         return error;
     }
-    if call.permission != Permission::Read && call.name != "build_status" {
+    if call.permission != Permission::Read
+        && call.name != "build_status"
+        && call.name != "acoustic_bake_status"
+    {
         app.mcp_state_mut().log.info(format!("[MCP] {}", call.name));
     }
     match app.mcp_execute_tool(call.name, call.arguments, permissions) {
@@ -363,7 +366,11 @@ pub(crate) fn dispatch(
         "play_start" | "play_stop" | "play_pause" | "play_resume" | "console_command" => {
             play::call(app, tool, arguments, permissions)
         }
-        "build_scripts" | "build_player" | "build_status" => build::call(app, tool, arguments),
+        "build_scripts"
+        | "build_player"
+        | "build_status"
+        | "bake_acoustics"
+        | "acoustic_bake_status" => build::call(app, tool, arguments),
         _ => Err(format!("unknown or unimplemented tool: {tool}")),
     }
 }
@@ -434,7 +441,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
-                    "kind": {"type": "string", "enum": ["transform", "camera", "mesh_renderer", "lod_group", "directional_light", "point_light", "spot_light", "environment", "collider", "rigid_body", "character_controller", "audio_source", "animator", "particle_emitter", "network_identity", "network_transform"]}
+                    "kind": {"type": "string", "enum": ["transform", "camera", "mesh_renderer", "lod_group", "directional_light", "point_light", "spot_light", "environment", "collider", "rigid_body", "character_controller", "audio_source", "acoustic_shape", "acoustic_probes", "animator", "particle_emitter", "network_identity", "network_transform"]}
                 },
                 "required": ["id", "kind"], "additionalProperties": false
             }),
@@ -536,7 +543,7 @@ mod tests {
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 48);
+        assert_eq!(names.len(), 50);
         assert!(names.contains(&"editor_status"));
         assert!(names.contains(&"get_console_log"));
         assert!(names.contains(&"capture_view"));
@@ -551,6 +558,8 @@ mod tests {
             ("console_command", Permission::Play),
             ("build_player", Permission::Build),
             ("build_status", Permission::Build),
+            ("bake_acoustics", Permission::Build),
+            ("acoustic_bake_status", Permission::Build),
         ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             assert_eq!(tool.permission, permission);

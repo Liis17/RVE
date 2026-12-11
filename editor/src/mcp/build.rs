@@ -23,6 +23,18 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
             json!({"type":"object","properties":{},"additionalProperties":false}),
             Permission::Build,
         ),
+        ToolSpec::new(
+            "bake_acoustics",
+            "Start a Steam Audio bake for the open scene in the background.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+            Permission::Build,
+        ),
+        ToolSpec::new(
+            "acoustic_bake_status",
+            "Return the current Steam Audio bake status and progress.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+            Permission::Build,
+        ),
     ]
 }
 
@@ -61,6 +73,29 @@ pub(super) fn call(app: &mut EditorApp, tool: &str, arguments: &Value) -> Result
                 "status": status,
                 "output_tail": state.build_output_tail,
             }))
+        }
+        "bake_acoustics" => {
+            app.mcp_start_acoustic_bake()?;
+            Ok(json!({"status": "running"}))
+        }
+        "acoustic_bake_status" => {
+            use crate::acoustic_bake::AcousticBakeStatus;
+            let result = match app.mcp_acoustic_bake_status() {
+                AcousticBakeStatus::Idle => json!({"status": "idle"}),
+                AcousticBakeStatus::UpToDate => json!({"status": "up_to_date"}),
+                AcousticBakeStatus::Running(progress) => {
+                    json!({"status": "running", "progress": progress})
+                }
+                AcousticBakeStatus::Succeeded => json!({"status": "succeeded"}),
+                AcousticBakeStatus::Cancelled => json!({"status": "cancelled"}),
+                AcousticBakeStatus::Failed(error) => {
+                    json!({"status": "failed", "error": error})
+                }
+                AcousticBakeStatus::Unavailable(reason) => {
+                    json!({"status": "unavailable", "reason": reason})
+                }
+            };
+            Ok(result)
         }
         _ => Err(format!("unknown Build tool: {tool}")),
     }

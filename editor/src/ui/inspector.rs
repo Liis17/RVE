@@ -10,15 +10,18 @@ use engine_files::VirtualPath;
 use engine_scene::ComponentKind as ScriptComponentKind;
 use engine_scene::document::MaterialOverride;
 use engine_scene::{
-    AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff, AudioSourceComponent,
-    AudioZoneComponent, AudioZoneRule, AudioZoneShape, CameraComponent,
+    AcousticMaterialPreset, AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind,
+    AcousticShapeRole, AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff,
+    AudioSourceComponent, AudioZoneComponent, AudioZoneRule, AudioZoneShape, CameraComponent,
     CharacterControllerComponent, ColliderComponent, ColliderShape, EnvironmentComponent,
-    HeavyScript, LAYER_COUNT, LodGroup, LodLevel, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT,
-    MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE,
-    MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS, MaterialAlphaMode, NetAuthority,
-    NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
-    ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind,
-    SceneObject, SceneTransform, SpotLightComponent,
+    HeavyScript, LAYER_COUNT, LodGroup, LodLevel, MAX_ACOUSTIC_PROBE_COUNT,
+    MAX_ACOUSTIC_PROBE_EXTENT, MAX_ACOUSTIC_PROBE_HEIGHT, MAX_ACOUSTIC_PROBE_SPACING,
+    MAX_ACOUSTIC_SHAPE_EXTENT, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT, MAX_AUDIO_ZONE_HEIGHT,
+    MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS,
+    MaterialAlphaMode, NetAuthority, NetworkIdentityComponent, NetworkTransformComponent,
+    ParamKind, ParamSchema, ParamSpec, ParamValue, PointLightComponent, ProceduralSkyComponent,
+    RigidBodyComponent, RigidBodyKind, SceneObject, SceneTransform, SpotLightComponent,
+    acoustic_probes_problem, acoustic_shape_problem,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -235,6 +238,12 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
     if let Some(zone) = &object.audio_zone {
         show_audio_zone(ui, state, id, zone);
+    }
+    if let Some(shape) = &object.acoustic_shape {
+        show_acoustic_shape(ui, state, id, shape);
+    }
+    if let Some(probes) = object.acoustic_probes {
+        show_acoustic_probes(ui, state, id, probes);
     }
     if let Some(animator) = &object.animator {
         show_animator(ui, state, id, animator);
@@ -2391,6 +2400,357 @@ fn show_audio_zone(
         state.edit_scene(|scene| scene.remove_audio_zone(id));
     }
     run_menu_action(state, id, ComponentKind::AudioZone, action);
+}
+
+const DEFAULT_ACOUSTIC_MATERIAL: &str = "Steam Audio Generic (built-in)";
+
+fn show_acoustic_shape(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    original: &AcousticShapeComponent,
+) {
+    let field = OverrideField::AcousticShape;
+    let mut shape = original.clone();
+    let mut material_changed = false;
+    let mut response = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Acoustic Shape",
+            icon: component_icon(state, ComponentKind::AcousticShape),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(component_menu(state, id, ComponentKind::AcousticShape)),
+        true,
+        |ui| {
+            egui::Grid::new(("acoustic_shape", id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Shape");
+                    let selected = acoustic_shape_kind_label(shape.shape);
+                    let kind_response = egui::ComboBox::from_id_salt(("acoustic_shape_kind", id))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut shape.shape, AcousticShapeKind::Box, "Box");
+                            ui.selectable_value(
+                                &mut shape.shape,
+                                AcousticShapeKind::Sphere,
+                                "Sphere",
+                            );
+                            ui.selectable_value(
+                                &mut shape.shape,
+                                AcousticShapeKind::Capsule,
+                                "Capsule",
+                            );
+                        })
+                        .response;
+                    merge_response(&mut response, kind_response);
+                    ui.end_row();
+
+                    match shape.shape {
+                        AcousticShapeKind::Box => {
+                            for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                                ui.label(format!("Half extent {name}"));
+                                merge_response(
+                                    &mut response,
+                                    ui.add(
+                                        egui::DragValue::new(&mut shape.half_extents[axis])
+                                            .speed(0.05)
+                                            .range(0.001..=MAX_ACOUSTIC_SHAPE_EXTENT)
+                                            .suffix(" m"),
+                                    ),
+                                );
+                                ui.end_row();
+                            }
+                        }
+                        AcousticShapeKind::Sphere => {
+                            ui.label("Radius");
+                            merge_response(
+                                &mut response,
+                                ui.add(
+                                    egui::DragValue::new(&mut shape.radius)
+                                        .speed(0.05)
+                                        .range(0.001..=MAX_ACOUSTIC_SHAPE_EXTENT)
+                                        .suffix(" m"),
+                                ),
+                            );
+                            ui.end_row();
+                        }
+                        AcousticShapeKind::Capsule => {
+                            for (label, value) in [
+                                ("Radius", &mut shape.radius),
+                                ("Cylinder height", &mut shape.height),
+                            ] {
+                                ui.label(label);
+                                merge_response(
+                                    &mut response,
+                                    ui.add(
+                                        egui::DragValue::new(value)
+                                            .speed(0.05)
+                                            .range(0.001..=MAX_ACOUSTIC_SHAPE_EXTENT)
+                                            .suffix(" m"),
+                                    ),
+                                );
+                                ui.end_row();
+                            }
+                        }
+                    }
+
+                    for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        ui.label(format!("Offset {name}"));
+                        merge_response(
+                            &mut response,
+                            ui.add(
+                                egui::DragValue::new(&mut shape.offset[axis])
+                                    .speed(0.05)
+                                    .range(-MAX_ACOUSTIC_SHAPE_EXTENT..=MAX_ACOUSTIC_SHAPE_EXTENT)
+                                    .suffix(" m"),
+                            ),
+                        );
+                        ui.end_row();
+                    }
+
+                    ui.label("Material");
+                    let current = shape
+                        .material
+                        .as_ref()
+                        .map_or(DEFAULT_ACOUSTIC_MATERIAL, |path| path.as_str());
+                    let mut material_options = acoustic_material_options(state);
+                    if let Some(path) = shape.material.as_ref().map(|path| path.as_str())
+                        && !material_options.iter().any(|option| option == path)
+                    {
+                        material_options.push(path.to_owned());
+                        material_options[1..].sort();
+                    }
+                    if let Some(choice) =
+                        asset_picker(ui, "acoustic_shape_material", current, &material_options)
+                        && choice != current
+                    {
+                        if choice == DEFAULT_ACOUSTIC_MATERIAL {
+                            shape.material = None;
+                            material_changed = true;
+                        } else if is_acoustic_material_path(&choice)
+                            && let Some(path) = parse_path(state, &choice)
+                        {
+                            shape.material = Some(path);
+                            material_changed = true;
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            state.project.is_some(),
+                            egui::Button::new("Create…").small(),
+                        )
+                        .on_disabled_hover_text("Откройте проект, чтобы создать материал")
+                        .clicked()
+                    {
+                        state.project_dialog =
+                            Some(super::project_panel::ProjectDialog::NewAcousticMaterial {
+                                folder: state.current_folder.clone(),
+                                name: "Acoustic Material".to_owned(),
+                                draft: super::asset_inspector::AcousticMaterialDraft::Preset(
+                                    AcousticMaterialPreset::Generic,
+                                ),
+                            });
+                    }
+                    ui.end_row();
+
+                    ui.label("Group");
+                    merge_response(&mut response, ui.text_edit_singleline(&mut shape.group));
+                    ui.end_row();
+                    if shape.group.is_empty() {
+                        shape.role = None;
+                    } else {
+                        ui.label("Role");
+                        let selected = match shape.role {
+                            None | Some(AcousticShapeRole::Detail) => "Detail",
+                            Some(AcousticShapeRole::Proxy) => "Proxy",
+                        };
+                        let role_response =
+                            egui::ComboBox::from_id_salt(("acoustic_shape_role", id))
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut shape.role,
+                                        Some(AcousticShapeRole::Detail),
+                                        "Detail",
+                                    );
+                                    ui.selectable_value(
+                                        &mut shape.role,
+                                        Some(AcousticShapeRole::Proxy),
+                                        "Proxy",
+                                    );
+                                })
+                                .response;
+                        merge_response(&mut response, role_response);
+                        ui.end_row();
+                    }
+                });
+
+            if let Some(problem) = acoustic_shape_problem(&shape) {
+                ui.colored_label(ui.visuals().warn_fg_color, problem);
+            }
+        },
+    );
+
+    if material_changed {
+        state.edit_scene(|scene| scene.set_component(id, Component::AcousticShape(shape)));
+    } else if let Some(response) = response {
+        commit(state, id, "acoustic_shape", &response, |object| {
+            object.acoustic_shape = Some(shape.clone());
+        });
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_acoustic_shape(id));
+    }
+    run_menu_action(state, id, ComponentKind::AcousticShape, action);
+}
+
+fn acoustic_shape_kind_label(kind: AcousticShapeKind) -> &'static str {
+    match kind {
+        AcousticShapeKind::Box => "Box",
+        AcousticShapeKind::Sphere => "Sphere",
+        AcousticShapeKind::Capsule => "Capsule",
+    }
+}
+
+fn acoustic_material_options(state: &EditorState) -> Vec<String> {
+    let mut options = vec![DEFAULT_ACOUSTIC_MATERIAL.to_owned()];
+    options.extend(
+        state
+            .assets_of_kind(AssetKind::Other)
+            .into_iter()
+            .filter(|path| is_acoustic_material_path(path)),
+    );
+    options
+}
+
+fn is_acoustic_material_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rveacoustic"))
+}
+
+fn show_acoustic_probes(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    original: AcousticProbesComponent,
+) {
+    let field = OverrideField::AcousticProbes;
+    let mut probes = original;
+    let mut response = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Acoustic Probes",
+            icon: component_icon(state, ComponentKind::AcousticProbes),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(component_menu(state, id, ComponentKind::AcousticProbes)),
+        true,
+        |ui| {
+            egui::Grid::new(("acoustic_probes", id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        ui.label(format!("Half extent {name}"));
+                        merge_response(
+                            &mut response,
+                            ui.add(
+                                egui::DragValue::new(&mut probes.half_extents[axis])
+                                    .speed(0.05)
+                                    .range(0.001..=MAX_ACOUSTIC_PROBE_EXTENT)
+                                    .suffix(" m"),
+                            ),
+                        );
+                        ui.end_row();
+                    }
+                    ui.label("Spacing");
+                    merge_response(
+                        &mut response,
+                        ui.add(
+                            egui::DragValue::new(&mut probes.spacing)
+                                .speed(0.05)
+                                .range(0.001..=MAX_ACOUSTIC_PROBE_SPACING)
+                                .suffix(" m"),
+                        ),
+                    );
+                    ui.end_row();
+                    ui.label("Height");
+                    merge_response(
+                        &mut response,
+                        ui.add(
+                            egui::DragValue::new(&mut probes.height)
+                                .speed(0.05)
+                                .range(0.0..=MAX_ACOUSTIC_PROBE_HEIGHT)
+                                .suffix(" m"),
+                        ),
+                    );
+                    ui.end_row();
+                });
+            let estimate = estimated_probe_count(&probes);
+            match estimate {
+                Some(count) => {
+                    ui.label(format!("Estimated probes: {count}"));
+                    if count > MAX_ACOUSTIC_PROBE_COUNT {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!(
+                                "Estimated count exceeds the limit of {MAX_ACOUSTIC_PROBE_COUNT}; increase spacing or reduce the volume"
+                            ),
+                        );
+                    }
+                }
+                None => {
+                    ui.label("Estimated probes: unavailable");
+                }
+            };
+            if let Some(problem) = acoustic_probes_problem(&probes)
+                && estimate.is_none_or(|count| count <= MAX_ACOUSTIC_PROBE_COUNT)
+            {
+                ui.colored_label(ui.visuals().warn_fg_color, problem);
+            }
+        },
+    );
+
+    if let Some(response) = response {
+        commit(state, id, "acoustic_probes", &response, |object| {
+            object.acoustic_probes = Some(probes);
+        });
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_acoustic_probes(id));
+    }
+    run_menu_action(state, id, ComponentKind::AcousticProbes, action);
+}
+
+fn estimated_probe_count(probes: &AcousticProbesComponent) -> Option<usize> {
+    if !probes.spacing.is_finite()
+        || probes.spacing <= 0.0
+        || probes.half_extents.iter().any(|value| !value.is_finite())
+    {
+        return None;
+    }
+    let spacing = f64::from(probes.spacing);
+    let axis_count = |extent: f32| ((2.0 * f64::from(extent) / spacing).ceil() + 1.0).max(0.0);
+    let estimate = axis_count(probes.half_extents[0]) * axis_count(probes.half_extents[2]);
+    if !estimate.is_finite() {
+        None
+    } else {
+        Some(estimate.min(usize::MAX as f64) as usize)
+    }
 }
 
 fn audio_zone_shape_label(shape: AudioZoneShape) -> &'static str {
@@ -4782,6 +5142,26 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
         if object.audio_zone.is_none() && ui.button("Audio Zone").clicked() {
             state.edit_scene(|scene| {
                 scene.set_component(id, Component::AudioZone(AudioZoneComponent::default()))
+            });
+        }
+        if object.acoustic_shape.is_none() && ui.button("Acoustic Shape").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(
+                    id,
+                    Component::AcousticShape(AcousticShapeComponent::default()),
+                )
+            });
+        }
+        if object.acoustic_probes.is_none() && ui.button("Acoustic Probes").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(
+                    id,
+                    Component::AcousticProbes(AcousticProbesComponent {
+                        half_extents: [5.0, 3.0, 5.0],
+                        spacing: 1.0,
+                        height: 1.0,
+                    }),
+                )
             });
         }
         if object.network_identity.is_none() && ui.button("Network Identity").clicked() {

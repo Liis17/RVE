@@ -5,7 +5,8 @@ use crate::play_cursor::MotionSource;
 use crate::state::{AssetDrag, EditorState, ViewCommand};
 use crate::viewport::camera::{Ray, ground_point, project_point, screen_ray};
 use crate::viewport::colliders::{
-    ColliderWire, WireSource, WireStyle, audio_zone_wire, source_wires,
+    ColliderWire, WireSource, WireStyle, acoustic_probes_wire, acoustic_shape_wire,
+    audio_zone_wire, source_wires,
 };
 use crate::viewport::gizmo::{DragTarget, GizmoDrag, GizmoTool, gizmo_axes};
 use crate::viewport::picking::{nearest_hit, ray_model_cached};
@@ -64,6 +65,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         );
         ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
         ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
+        ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
     });
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -315,6 +317,7 @@ fn box_corners(matrix: Mat4, (min, max): ([f32; 3], [f32; 3])) -> [Vec3; 8] {
 fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
     let show_all = state.scene_view.show_colliders;
     let show_all_zones = state.scene_view.show_audio_zones;
+    let show_all_acoustics = state.scene_view.show_acoustics;
     let selected: Vec<String> = state
         .scene
         .as_ref()
@@ -354,6 +357,27 @@ fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
             ))
         })
         .collect::<Vec<_>>();
+    let acoustic_shapes = world
+        .objects()
+        .iter()
+        .filter(|object| world.active_in_hierarchy(object.handle) == Some(true))
+        .filter(|object| object.acoustic_shape.is_some())
+        .filter(|object| show_all_acoustics || selected.contains(&object.id))
+        .filter_map(|object| {
+            Some((
+                world.world_matrix(object.handle)?,
+                object.acoustic_shape.clone()?,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let probe_volumes = world
+        .objects()
+        .iter()
+        .filter(|object| world.active_in_hierarchy(object.handle) == Some(true))
+        .filter(|object| object.acoustic_probes.is_some())
+        .filter(|object| show_all_acoustics || selected.contains(&object.id))
+        .filter_map(|object| Some((world.world_matrix(object.handle)?, object.acoustic_probes?)))
+        .collect::<Vec<_>>();
     let mut wires = Vec::new();
     for source in &sources {
         if let Ok(found) = source_wires(&mut state.collider_cache, &state.models, source) {
@@ -364,6 +388,16 @@ fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
         zone_sources
             .iter()
             .map(|(transform, shape)| audio_zone_wire(*transform, *shape)),
+    );
+    wires.extend(
+        acoustic_shapes
+            .iter()
+            .map(|(transform, shape)| acoustic_shape_wire(*transform, shape)),
+    );
+    wires.extend(
+        probe_volumes
+            .iter()
+            .map(|(transform, probes)| acoustic_probes_wire(*transform, *probes)),
     );
     wires
 }
@@ -376,6 +410,9 @@ fn draw_colliders(ui: &egui::Ui, wires: &[ColliderWire], view_projection: Mat4, 
             WireStyle::Trigger => Color32::from_rgb(110, 210, 255),
             WireStyle::Character => Color32::from_rgb(255, 170, 90),
             WireStyle::AudioZone => Color32::from_rgb(210, 125, 255),
+            WireStyle::AcousticDetail => Color32::from_rgb(255, 190, 90),
+            WireStyle::AcousticProxy => Color32::from_rgb(100, 210, 255),
+            WireStyle::AcousticProbes => Color32::from_rgb(190, 225, 110),
         };
         let stroke = Stroke::new(1.0, color);
         for [a, b] in &wire.segments {
