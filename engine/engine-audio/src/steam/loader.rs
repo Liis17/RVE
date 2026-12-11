@@ -94,8 +94,8 @@ pub(crate) struct SteamApi {
 
 impl SteamApi {
     pub(crate) fn load(path: &Path) -> Result<Self, String> {
-        let expected_sha256 = expected_sha256_for_current_platform()?;
-        Self::load_with_expected_sha256(path, expected_sha256)
+        let absolute_path = validate_library_file(path)?;
+        Self::load_verified(&absolute_path)
     }
 
     fn load_with_expected_sha256(path: &Path, expected_sha256: &str) -> Result<Self, String> {
@@ -108,9 +108,13 @@ impl SteamApi {
             ));
         }
 
+        Self::load_verified(&absolute_path)
+    }
+
+    fn load_verified(absolute_path: &Path) -> Result<Self, String> {
         // SAFETY: the caller opts into loading a binary whose digest matches the SDK version
         // accepted by this module. All required entry points are checked before returning.
-        let library = unsafe { Library::new(&absolute_path) }.map_err(|error| {
+        let library = unsafe { Library::new(absolute_path) }.map_err(|error| {
             format!(
                 "failed to load Steam Audio library {}: {error}",
                 absolute_path.display()
@@ -281,6 +285,23 @@ impl SteamApi {
             _library: library,
         })
     }
+}
+
+pub(crate) fn validate_library(path: &Path) -> Result<(), String> {
+    validate_library_file(path).map(|_| ())
+}
+
+fn validate_library_file(path: &Path) -> Result<std::path::PathBuf, String> {
+    let expected_sha256 = expected_sha256_for_current_platform()?;
+    let absolute_path = resolve_library_path(path)?;
+    let actual_sha256 = sha256_file(&absolute_path)?;
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "Steam Audio library {} has SHA-256 {actual_sha256}; expected {expected_sha256}",
+            absolute_path.display()
+        ));
+    }
+    Ok(absolute_path)
 }
 
 fn resolve_library_path(path: &Path) -> Result<std::path::PathBuf, String> {

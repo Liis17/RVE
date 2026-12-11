@@ -230,6 +230,11 @@ pub fn bake_acoustics(
     crate::steam::baker::bake(library_path, inputs, cancellation, progress)
 }
 
+/// Validates the Steam Audio 4.8.1 library digest for this build platform without loading it.
+pub fn validate_steam_audio_library(path: &Path) -> Result<(), String> {
+    crate::steam::loader::validate_library(path)
+}
+
 /// Bakes to the scene-adjacent `.rveacoustics` path and publishes only while the input
 /// generation remains current.
 pub fn bake_acoustics_to_file(

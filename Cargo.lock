@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "engine-audio"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "blake3",
  "cpal",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "engine-project"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "engine-files",
  "rve-sdk",
@@ -3909,7 +3909,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "blake3",
  "engine-assets",

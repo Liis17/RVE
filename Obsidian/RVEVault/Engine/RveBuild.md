@@ -29,7 +29,7 @@ macOS SDK — с host stable toolchain и Vulkan runtime из Homebrew.
 повторный запуск заменяет assets того же релиза. При падении одной платформы
 публикация не выполняется. Проверка не запускает GUI или GPU.
 
-`rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server] [--compression none|lz4|zstd]` читает
+`rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server | --server-only] [--compression none|lz4|zstd]` читает
 `project.rveproject` и `bootstrap.rves`, открывает `<project>/Assets` через
 `ResourceSystem` в `SourceMode::Loose`, затем проверяет каждую включённую сцену с
 помощью `SceneDocument`. Выключенные сцены не открываются. В сборку попадают файлы
@@ -39,6 +39,8 @@ asset `.camerasettings` проверяется как UTF-8/TOML с диапаз
 Иконка должна
 иметь расширение `.png` и успешно загружаться через `Assets::load_texture`.
 Неиспользуемые файлы каталога Assets не копируются.
+
+Акустические материалы `.rveacoustic` входят в граф зависимостей сцен и раскрытых префабов. Для сцены с `acoustic_probes` builder добавляет её `<scene>.rveacoustics` как неявную зависимость до назначения архивов; `explain` показывает ребро от сцены к sidecar и рёбра от `acoustic_shape.material` к материалам. Если в сцене есть зонды, `check` и `build` требуют настроенную библиотеку Steam Audio 4.8.1 и проверяют её SHA-256; `check` не запекает. При `build` отсутствующий или устаревший sidecar запекается через общий API `engine-audio`; библиотека берётся из `[audio]` проекта для платформы машины сборки. `.rve/acoustics-cache/<2 hex>/<64 hex>.rveacoustics` хранит результат по хешу снимка входов, поэтому неизменённая сцена повторно не запекается. Отсутствующая или неверная библиотека при наличии зондов — ошибка проекта с кодом 2. Формы без зондов и библиотеки игнорируются с предупреждением. Библиотека включается в player release по общему layout: `Engine/phonon.dll` на Windows и `Contents/Resources/Engine/libphonon.dylib` в macOS app. `--server-only` собирает только сервер и пропускает акустические материалы, sidecar, bake и библиотеку.
 
 Перед упаковкой `build` преобразует каждый включённый FBX в [[Glossary#Готовая модель|готовую модель]] и помещает её в архив под прежним виртуальным путём `.fbx`; назначение архива и внешние PNG-зависимости остаются прежними. FBX читается один раз, а этот снимок одновременно хешируется и преобразуется. Предел 256 МиБ применяется к готовому артефакту при кодировании и декодировании; размер исходного FBX в `Assets::new` этим лимитом не ограничен.
 

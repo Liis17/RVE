@@ -81,7 +81,7 @@ max_substeps = 8
 
 ### Звук `[audio]`
 
-Секция `[audio]` необязательна. `mono_output = true` сводит весь звуковой вывод к моно в runtime и Play; значение по умолчанию (`false`) не сериализуется. `spatializer` выбирает режим вывода пространственных голосов: `hrtf` (по умолчанию) или `panning`. В dev runtime и Play редактора `steam_audio_windows` и `steam_audio_macos` — необязательные относительные пути к библиотеке Steam Audio внутри каталога проекта; абсолютные пути, `..` и пути, разрешающиеся через symlink наружу, отклоняются. Release layout использует фиксированные имена платформы, описанные в [[Engine/EngineRuntime]]. `acoustic_group_margin` — необязательный отступ границ акустической группы в метрах (0..=1000, по умолчанию 2), см. [[Engine/EngineAudio]]. Пример:
+Секция `[audio]` необязательна. `mono_output = true` сводит весь звуковой вывод к моно в runtime и Play; значение по умолчанию (`false`) не сериализуется. `spatializer` выбирает режим вывода пространственных голосов: `hrtf` (по умолчанию) или `panning`. В dev runtime и Play редактора `steam_audio_windows` и `steam_audio_macos` — необязательные относительные пути к библиотеке Steam Audio внутри каталога проекта; абсолютные пути, `..` и пути, разрешающиеся через symlink наружу, отклоняются. `engine-project::release_layout` задаёт общие имена библиотек для release: `phonon.dll` и `libphonon.dylib`; полный layout описан в [[Engine/EngineRuntime]]. Для сборки сцены с `acoustic_probes` `rve-build` требует соответствующую библиотеку Steam Audio 4.8.1 и проверяет её тем же загрузчиком, что и `engine-audio` ([[Engine/RveBuild]]). `acoustic_group_margin` — необязательный отступ границ акустической группы в метрах (0..=1000, по умолчанию 2), см. [[Engine/EngineAudio]]. Пример:
 
 ```toml
 [audio]

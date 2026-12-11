@@ -1,3 +1,6 @@
+use crate::acoustics::{
+    AcousticBakeBackend, AcousticPreparationMode, AcousticPreparer, SteamAudioBakeBackend,
+};
 use crate::audio::{AudioPreparer, source_exceeds_prepared_limit};
 use crate::error::BuildError;
 use crate::models::{ModelPreparationMode, ModelPreparer};
@@ -17,8 +20,8 @@ use engine_resources::{
 use engine_scene::audio::AudioSourceComponent;
 use engine_scene::audio_zone::AudioZoneComponent;
 use engine_scene::{
-    CameraSettings, ComponentKind, CubeLut, MaterialAsset, ParamKind, PhysicsMaterialSettings,
-    PostProcessSettings, SoundEvent,
+    AcousticMaterialAsset, CameraSettings, ComponentKind, CubeLut, MaterialAsset, ParamKind,
+    PhysicsMaterialSettings, PostProcessSettings, SoundEvent, World,
 };
 use engine_scene::{
     ParamSchema, ParamValue, PrefabTemplate, SceneAsset, SceneDocument, SceneError, SceneObject,
@@ -43,6 +46,7 @@ pub(crate) struct ProjectBuild {
     pub(crate) files: BTreeMap<VirtualPath, PathBuf>,
     pub(crate) assignments: BTreeMap<VirtualPath, String>,
     pub(crate) archives: Vec<String>,
+    pub(crate) steam_audio_library: Option<PathBuf>,
     #[cfg(windows)]
     pub(crate) icon: Option<VirtualPath>,
     pub(crate) heavy_scripts: Vec<HeavyScriptUse>,
@@ -109,6 +113,7 @@ struct AssetWalk<'trace, 'preparers> {
 struct AssetPreparers {
     models: ModelPreparer,
     audio: AudioPreparer,
+    acoustics: AcousticPreparer,
 }
 
 #[derive(Clone)]
@@ -118,15 +123,41 @@ struct EnabledScene {
 }
 
 pub(crate) fn prepare_project(project_dir: &Path) -> Result<ProjectBuild, BuildError> {
-    prepare_project_with_trace(project_dir, None, ModelPreparationMode::Direct)
+    prepare_project_with_trace(
+        project_dir,
+        None,
+        ModelPreparationMode::Direct,
+        AcousticPreparationMode::Direct,
+    )
 }
 
 pub(crate) fn prepare_project_for_build(project_dir: &Path) -> Result<ProjectBuild, BuildError> {
-    prepare_project_with_trace(project_dir, None, ModelPreparationMode::Build)
+    prepare_project_with_trace(
+        project_dir,
+        None,
+        ModelPreparationMode::Build,
+        AcousticPreparationMode::Build,
+    )
+}
+
+pub(crate) fn prepare_project_for_server_build(
+    project_dir: &Path,
+) -> Result<ProjectBuild, BuildError> {
+    prepare_project_with_trace(
+        project_dir,
+        None,
+        ModelPreparationMode::Build,
+        AcousticPreparationMode::ServerOnly,
+    )
 }
 
 pub(crate) fn prepare_project_for_check(project_dir: &Path) -> Result<ProjectBuild, BuildError> {
-    prepare_project_with_trace(project_dir, None, ModelPreparationMode::ReadOnly)
+    prepare_project_with_trace(
+        project_dir,
+        None,
+        ModelPreparationMode::ReadOnly,
+        AcousticPreparationMode::Check,
+    )
 }
 
 /// Как [`prepare_project`], но дополнительно собирает трассу ссылок и причин архивов для `explain`.
@@ -138,6 +169,7 @@ pub(crate) fn prepare_project_traced(
         project_dir,
         Some(&mut trace),
         ModelPreparationMode::ReadOnly,
+        AcousticPreparationMode::Check,
     )?;
     Ok((project, trace))
 }
@@ -146,6 +178,53 @@ fn prepare_project_with_trace(
     project_dir: &Path,
     trace: Option<&mut BuildTrace>,
     model_mode: ModelPreparationMode,
+    acoustic_mode: AcousticPreparationMode,
+) -> Result<ProjectBuild, BuildError> {
+    prepare_project_with_backend(
+        project_dir,
+        trace,
+        model_mode,
+        acoustic_mode,
+        Arc::new(SteamAudioBakeBackend),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_project_for_build_with_backend(
+    project_dir: &Path,
+    backend: Arc<dyn AcousticBakeBackend>,
+) -> Result<ProjectBuild, BuildError> {
+    prepare_project_with_backend(
+        project_dir,
+        None,
+        ModelPreparationMode::Build,
+        AcousticPreparationMode::Build,
+        backend,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_project_traced_with_backend(
+    project_dir: &Path,
+    backend: Arc<dyn AcousticBakeBackend>,
+) -> Result<(ProjectBuild, BuildTrace), BuildError> {
+    let mut trace = BuildTrace::default();
+    let project = prepare_project_with_backend(
+        project_dir,
+        Some(&mut trace),
+        ModelPreparationMode::ReadOnly,
+        AcousticPreparationMode::Check,
+        backend,
+    )?;
+    Ok((project, trace))
+}
+
+fn prepare_project_with_backend(
+    project_dir: &Path,
+    trace: Option<&mut BuildTrace>,
+    model_mode: ModelPreparationMode,
+    acoustic_mode: AcousticPreparationMode,
+    acoustic_backend: Arc<dyn AcousticBakeBackend>,
 ) -> Result<ProjectBuild, BuildError> {
     let project_dir = fs::canonicalize(project_dir).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -195,6 +274,8 @@ fn prepare_project_with_trace(
         &mut resources,
         trace,
         model_mode,
+        acoustic_mode,
+        acoustic_backend,
     );
     let shutdown = resources.shutdown().map_err(|error| {
         BuildError::operational(format!("не удалось остановить ResourceSystem: {error}"))
@@ -206,6 +287,7 @@ fn prepare_project_with_trace(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_with_resources(
     project_dir: PathBuf,
     settings: ProjectSettings,
@@ -214,6 +296,8 @@ fn prepare_with_resources(
     resources: &mut ResourceSystem,
     mut trace: Option<&mut BuildTrace>,
     model_mode: ModelPreparationMode,
+    acoustic_mode: AcousticPreparationMode,
+    acoustic_backend: Arc<dyn AcousticBakeBackend>,
 ) -> Result<ProjectBuild, BuildError> {
     let assets_dir = project_dir.join("Assets");
     let bootstrap_path = project_dir.join("bootstrap.rves");
@@ -227,6 +311,12 @@ fn prepare_with_resources(
     let mut preparers = AssetPreparers {
         models: ModelPreparer::new(&project_dir, model_mode),
         audio: AudioPreparer::new(&project_dir, model_mode),
+        acoustics: AcousticPreparer::new(
+            &project_dir,
+            &settings.audio,
+            acoustic_mode,
+            acoustic_backend,
+        )?,
     };
     let mut enabled_scenes = Vec::new();
     let mut heavy_scripts = Vec::new();
@@ -269,6 +359,35 @@ fn prepare_with_resources(
         })
         .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
         let document = expansion.document;
+        let sidecar = if preparers.acoustics.needs_scene_snapshot() {
+            let world = World::from_document(&document).map_err(|error| {
+                BuildError::input(format!("ошибка мира сцены /{path}: {error}"))
+            })?;
+            preparers.acoustics.prepare_scene(
+                &path,
+                &world,
+                &settings.audio,
+                |material_path| {
+                    let material_path = VirtualPath::parse(material_path)
+                        .map_err(|error| format!("неверный путь материала: {error}"))?;
+                    require_asset_file(&assets_dir, &material_path)
+                        .map_err(|error| error.to_string())?;
+                    let source = read_asset_text(&sources, &material_path, "акустический материал")
+                        .map_err(|error| error.to_string())?;
+                    AcousticMaterialAsset::parse(format!("/{material_path}"), &source)
+                        .map_err(|error| error.to_string())
+                },
+                &assets_dir,
+            )?
+        } else {
+            None
+        };
+        if let Some(sidecar) = sidecar {
+            usages.entry(sidecar.clone()).or_default().add_owner(&owner);
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.add_dependency(&owner, &path, &sidecar, "запечённая акустика");
+            }
+        }
         validate_lite_params(
             &document.objects,
             &document.objects,
@@ -454,12 +573,19 @@ fn prepare_with_resources(
                 source.to_path_buf()
             } else if let Some(source) = preparers.audio.file_for(path) {
                 source.to_path_buf()
+            } else if let Some(source) = preparers.acoustics.file_for(path) {
+                source.to_path_buf()
+            } else if preparers.acoustics.is_implicit_path(path) {
+                return Ok(None);
             } else {
                 require_asset_file(&assets_dir, path)?
             };
-            Ok((path.clone(), source))
+            Ok(Some((path.clone(), source)))
         })
-        .collect::<Result<BTreeMap<_, _>, BuildError>>()?;
+        .collect::<Result<Vec<_>, BuildError>>()?
+        .into_iter()
+        .flatten()
+        .collect::<BTreeMap<_, _>>();
     let (assignments, reasons) =
         assign_archives(&enabled_scenes, &usages, &base_paths, &base_reasons)?;
     if let Some(trace) = trace {
@@ -479,6 +605,7 @@ fn prepare_with_resources(
         files,
         assignments,
         archives,
+        steam_audio_library: preparers.acoustics.library_path().map(Path::to_path_buf),
         #[cfg(windows)]
         icon,
         heavy_scripts,
@@ -711,6 +838,9 @@ fn record_asset_recursive(
     visited: &mut BTreeSet<VirtualPath>,
     walk: &mut AssetWalk<'_, '_>,
 ) -> Result<(), BuildError> {
+    if walk.preparers.acoustics.should_ignore_asset(path) {
+        return Ok(());
+    }
     usages.entry(path.clone()).or_default().add_owner(owner);
     if let Some(archive) = list_archive {
         add_explicit_archive(usages, path, owner, archive.to_owned());
@@ -822,6 +952,12 @@ fn record_asset_recursive(
             ))
         })?;
         PhysicsMaterialSettings::parse(format!("/{path}"), &source)
+            .map_err(|error| BuildError::input(error.to_string()))?;
+    }
+
+    if extension_is(path.as_str(), "rveacoustic") {
+        let source = read_asset_text(sources, path, "акустический материал")?;
+        AcousticMaterialAsset::parse(format!("/{path}"), &source)
             .map_err(|error| BuildError::input(error.to_string()))?;
     }
 

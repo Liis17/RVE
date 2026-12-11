@@ -1,5 +1,9 @@
 #[cfg(windows)]
 use engine_files::strip_windows_verbatim_prefix;
+#[cfg(target_os = "macos")]
+use engine_project::STEAM_AUDIO_MACOS_LIBRARY_FILE_NAME;
+#[cfg(windows)]
+use engine_project::STEAM_AUDIO_WINDOWS_LIBRARY_FILE_NAME;
 use engine_project::{AudioSettings, PREFAB_CATALOG_FILE_NAME, PREFAB_CATALOG_RELEASE_PATH};
 use engine_resources::SourceMode;
 use std::io;
@@ -191,12 +195,12 @@ impl Layout {
             return Ok(settings
                 .steam_audio_windows
                 .as_ref()
-                .map(|_| root.join("phonon.dll")));
+                .map(|_| root.join(STEAM_AUDIO_WINDOWS_LIBRARY_FILE_NAME)));
             #[cfg(target_os = "macos")]
             return Ok(settings
                 .steam_audio_macos
                 .as_ref()
-                .map(|_| root.join("libphonon.dylib")));
+                .map(|_| root.join(STEAM_AUDIO_MACOS_LIBRARY_FILE_NAME)));
             #[cfg(not(any(windows, target_os = "macos")))]
             return Ok(None);
         }

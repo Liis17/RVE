@@ -5,7 +5,7 @@ use crate::project::Owner;
 use engine_files::VirtualPath;
 use engine_scene::audio::AudioSourceComponent;
 use engine_scene::audio_zone::AudioZoneComponent;
-use engine_scene::{SceneDocument, SceneObject};
+use engine_scene::{AcousticShapeComponent, SceneDocument, SceneObject};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -97,6 +97,7 @@ impl BuildTrace {
                 &object.id,
                 object.audio_source.as_ref(),
                 object.audio_zone.as_ref(),
+                object.acoustic_shape.as_ref(),
             );
         }
         for asset in &document.assets {
@@ -116,6 +117,7 @@ impl BuildTrace {
                     &format!("{}.{}", instance.id, override_.target),
                     override_.audio_source.as_ref(),
                     override_.audio_zone.as_ref(),
+                    override_.acoustic_shape.as_ref(),
                 );
             }
         }
@@ -140,6 +142,7 @@ impl BuildTrace {
                 object_id,
                 object.audio_source.as_ref(),
                 object.audio_zone.as_ref(),
+                object.acoustic_shape.as_ref(),
             );
         }
     }
@@ -151,6 +154,7 @@ impl BuildTrace {
         object: &str,
         source: Option<&AudioSourceComponent>,
         zone: Option<&AudioZoneComponent>,
+        acoustic_shape: Option<&AcousticShapeComponent>,
     ) {
         if let Some(source) = source {
             let kind = if extension(&source.clip) == Some("rvesound") {
@@ -189,6 +193,16 @@ impl BuildTrace {
                     )),
                 );
             }
+        }
+        if let Some(material) = acoustic_shape.and_then(|shape| shape.material.as_ref()) {
+            self.push_edge(
+                owner,
+                path,
+                material.clone(),
+                EdgeKind::Dependency(format!(
+                    "объект {object}: acoustic_shape.material → акустический материал"
+                )),
+            );
         }
     }
 

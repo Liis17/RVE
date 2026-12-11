@@ -38,7 +38,8 @@ pub use acoustic_bake::{
     AcousticBakeProbeVolume, AcousticBakeSettings, AcousticBakeShape, AcousticBakeStateKey,
     BakedAcoustics, BakedProbeBatch, acoustic_bake_sidecar_path, bake_acoustics,
     bake_acoustics_to_file, load_validated_probe_batches, read_baked_acoustics_file,
-    select_baked_reverb_state, snapshot_acoustic_bake_inputs, write_baked_acoustics_atomic,
+    select_baked_reverb_state, snapshot_acoustic_bake_inputs, validate_steam_audio_library,
+    write_baked_acoustics_atomic,
 };
 pub use acoustic_scene::{
     ACOUSTIC_GROUP_HYSTERESIS, AcousticGroupMode, AcousticShapeInstance,

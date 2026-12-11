@@ -1,3 +1,4 @@
+use crate::acoustics::{ReleasePlatform, current_release_platform, release_library_path};
 use crate::archives::{build_project_archives, open_pak_cache};
 use crate::error::BuildError;
 #[cfg(windows)]
@@ -5,7 +6,7 @@ use crate::ico::png_to_ico;
 use crate::platform;
 use crate::project::{
     HeavyScriptUse, ProjectBuild, prepare_project, prepare_project_for_build,
-    validate_script_references,
+    prepare_project_for_server_build, validate_script_references,
 };
 use crate::sdk::{self, PlayerLocation};
 use crate::temporary::TempDir;
@@ -88,30 +89,48 @@ pub(crate) fn build_distribution(
     output: &Path,
     vulkan_sdk: Option<&Path>,
     with_server: bool,
+    server_only: bool,
     compression: BuildCompression,
 ) -> Result<(), BuildError> {
     let output = absolute_output_path(output)?;
     ensure_output_missing(&output)?;
-    let project = prepare_project_for_build(project_dir)?;
+    let project = if server_only {
+        prepare_project_for_server_build(project_dir)?
+    } else {
+        prepare_project_for_build(project_dir)?
+    };
     let scripts_library = build_game_scripts(&project, true)?;
-    let executable_name = player_file_name(&project.settings.name, &project.settings.id)?;
+    let player_flavor = if server_only {
+        PlayerFlavor::Server
+    } else {
+        PlayerFlavor::Distribution
+    };
+    let executable_name = if server_only {
+        sdk::player_filename(PlayerFlavor::Server).to_owned()
+    } else {
+        player_file_name(&project.settings.name, &project.settings.id)?
+    };
     #[cfg(target_os = "macos")]
-    let vulkan_files = platform::find_macos_vulkan_files(vulkan_sdk)?;
+    let vulkan_files = if server_only {
+        None
+    } else {
+        Some(platform::find_macos_vulkan_files(vulkan_sdk)?)
+    };
     #[cfg(not(target_os = "macos"))]
     let _ = vulkan_sdk;
 
     #[cfg(windows)]
     let player = locate_player(
-        PlayerFlavor::Distribution,
-        project.settings.runtime.dlss_library.is_some(),
+        player_flavor,
+        !server_only && project.settings.runtime.dlss_library.is_some(),
     )?;
     #[cfg(not(windows))]
-    let player = locate_player(PlayerFlavor::Distribution, false)?;
+    let player = locate_player(player_flavor, false)?;
     let executable = player.executable;
     let mut monitor_warnings = Vec::new();
     let player_monitor =
         select_crash_monitor(player.crash_monitor, &executable, &mut monitor_warnings);
-    let (server_executable, server_monitor) = match with_server
+    let (server_executable, server_monitor) = match (with_server && !server_only)
         .then(|| locate_player(PlayerFlavor::Server, false))
         .transpose()?
     {
@@ -153,7 +172,9 @@ pub(crate) fn build_distribution(
 
     let staging = TempDir::create(&output_parent, "rve-build-output")?;
     #[cfg(target_os = "macos")]
-    let (resources_dir, binary_dir) = {
+    let (resources_dir, binary_dir) = if server_only {
+        (staging.path().to_owned(), staging.path().to_owned())
+    } else {
         let contents = staging
             .path()
             .join(format!("{executable_name}.app"))
@@ -178,16 +199,22 @@ pub(crate) fn build_distribution(
         copy_file(library, &engine_dir.join(scripts_library_filename()))?;
     }
     #[cfg(windows)]
-    copy_fsr_runtime(&project, &engine_dir)?;
-    #[cfg(windows)]
-    copy_dlss_runtime(&project, &engine_dir)?;
+    if !server_only {
+        copy_fsr_runtime(&project, &engine_dir)?;
+        copy_dlss_runtime(&project, &engine_dir)?;
+    }
+    if !server_only {
+        copy_steam_audio_library(&project, &resources_dir)?;
+    }
     let assets_dir = resources_dir.join("Assets");
     let mut pak_cache = open_pak_cache(&project.project_dir);
     build_project_archives(&project, &assets_dir, compression, pak_cache.as_mut())?;
     validate_staged_archives(&assets_dir)?;
 
     #[cfg(target_os = "macos")]
-    platform::copy_macos_vulkan_files(&vulkan_files, &engine_dir)?;
+    if let Some(vulkan_files) = &vulkan_files {
+        platform::copy_macos_vulkan_files(vulkan_files, &engine_dir)?;
+    }
 
     let output_binary = binary_dir.join(&executable_name);
     copy_file(&executable, &output_binary)?;
@@ -195,7 +222,7 @@ pub(crate) fn build_distribution(
     stage_server(server_executable.as_deref(), staging.path())?;
     stage_crash_monitor(server_monitor.as_deref(), staging.path())?;
     #[cfg(windows)]
-    if let Some(icon_path) = &project.icon {
+    if !server_only && let Some(icon_path) = &project.icon {
         let source = project
             .files
             .get(icon_path)
@@ -230,6 +257,33 @@ fn stage_server(server_executable: Option<&Path>, release_root: &Path) -> Result
         ),
         None => Ok(()),
     }
+}
+
+fn copy_steam_audio_library(
+    project: &ProjectBuild,
+    resources_dir: &Path,
+) -> Result<(), BuildError> {
+    let Some(library) = &project.steam_audio_library else {
+        return Ok(());
+    };
+    engine_audio::validate_steam_audio_library(library).map_err(|error| {
+        BuildError::input(format!(
+            "библиотека Steam Audio {} недействительна: {error}; требуется официальная библиотека Steam Audio 4.8.1 для платформы сборки",
+            library.display()
+        ))
+    })?;
+    let platform = current_release_platform().ok_or_else(|| {
+        BuildError::input("Steam Audio 4.8.1 поддерживается только на Windows x64 и macOS")
+    })?;
+    stage_steam_audio_library_file(library, resources_dir, platform)
+}
+
+fn stage_steam_audio_library_file(
+    library: &Path,
+    resources_dir: &Path,
+    platform: ReleasePlatform,
+) -> Result<(), BuildError> {
+    copy_file(library, &release_library_path(resources_dir, platform))
 }
 
 pub(crate) fn run_project(project_dir: &Path, player_args: &[OsString]) -> Result<i32, BuildError> {
@@ -1237,11 +1291,13 @@ pub(crate) fn normalize_build_path(path: &Path) -> Result<PathBuf, BuildError> {
 mod tests {
     use super::{
         CargoArtifact, CargoFailure, PlayerFlavor, build_distribution, checkout_player_target_dir,
-        copy_dlss_runtime, copy_fsr_runtime, crash_monitor_from_cargo_output,
-        heavy_scripts_manifest, missing_crash_monitor_warning, parse_cargo_output,
-        parse_cdylib_target, player_file_name, sdk_build_command, select_crash_monitor,
-        select_library_file, stage_crash_monitor, validate_heavy_scripts, validate_staged_archives,
+        copy_dlss_runtime, copy_fsr_runtime, copy_steam_audio_library,
+        crash_monitor_from_cargo_output, heavy_scripts_manifest, missing_crash_monitor_warning,
+        parse_cargo_output, parse_cdylib_target, player_file_name, sdk_build_command,
+        select_crash_monitor, select_library_file, stage_crash_monitor,
+        stage_steam_audio_library_file, validate_heavy_scripts, validate_staged_archives,
     };
+    use crate::acoustics::ReleasePlatform;
     use crate::archives::tests::create_demo_like_project;
     use crate::error::BuildError;
     use crate::project::{HeavyScriptUse, ProjectBuild, ScriptReferenceContext, prepare_project};
@@ -1602,6 +1658,7 @@ mod tests {
             files: BTreeMap::new(),
             assignments: BTreeMap::new(),
             archives: vec!["base".to_owned()],
+            steam_audio_library: None,
             #[cfg(windows)]
             icon: None,
             heavy_scripts: Vec::new(),
@@ -2061,6 +2118,35 @@ id = "plain"
     }
 
     #[test]
+    fn stages_steam_audio_library_at_the_windows_release_path() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-stage-steam-audio").unwrap();
+        let source = root.path().join("vendor/phonon.dll");
+        let resources = root.path().join("release");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(resources.join("Engine")).unwrap();
+        fs::write(&source, b"verified test library").unwrap();
+
+        stage_steam_audio_library_file(&source, &resources, ReleasePlatform::Windows).unwrap();
+
+        assert_eq!(
+            fs::read(resources.join("Engine/phonon.dll")).unwrap(),
+            b"verified test library"
+        );
+    }
+
+    #[test]
+    fn server_project_without_a_steam_audio_library_stages_none() {
+        let root =
+            TempDir::create(&std::env::temp_dir(), "rve-build-server-no-steam-audio").unwrap();
+        let project = sample_project(root.path(), None);
+
+        copy_steam_audio_library(&project, root.path()).unwrap();
+
+        assert!(!root.path().join("Engine/phonon.dll").exists());
+        assert!(!root.path().join("Engine/libphonon.dylib").exists());
+    }
+
+    #[test]
     fn existing_output_fails_before_touching_project_or_output_contents() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-build-output-exists").unwrap();
         let output = root.path().join("existing-output");
@@ -2070,6 +2156,7 @@ id = "plain"
             &root.path().join("missing-project"),
             &output,
             None,
+            false,
             false,
             BuildCompression::default(),
         )
