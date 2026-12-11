@@ -457,6 +457,7 @@ mod tests {
     #[test]
     #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
     fn steam_audio_4_8_1_context_hrtf_direct_and_binaural_smoke() {
+        let _test_guard = crate::steam_audio_test_guard();
         use std::f32::consts::TAU;
         use std::ptr;
         use std::slice;

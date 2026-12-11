@@ -698,6 +698,7 @@ mod tests {
     #[test]
     #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
     fn steam_audio_hrtf_distinguishes_front_and_rear_directions() {
+        let _test_guard = crate::steam_audio_test_guard();
         let path = std::env::var_os("RVE_STEAM_AUDIO_LIB")
             .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
         let api = Arc::new(SteamApi::load(std::path::Path::new(&path)).unwrap());
@@ -757,6 +758,7 @@ mod tests {
     #[test]
     #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
     fn steam_audio_hrtf_places_a_right_sine_in_the_right_channel() {
+        let _test_guard = crate::steam_audio_test_guard();
         let path = std::env::var_os("RVE_STEAM_AUDIO_LIB")
             .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
         let api = Arc::new(SteamApi::load(std::path::Path::new(&path)).unwrap());

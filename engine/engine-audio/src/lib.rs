@@ -3318,5 +3318,14 @@ fn acoustic_material_loader(resources: Option<ResourceHandle>) -> acoustics::Mat
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) fn steam_audio_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    // Parallel native SDK tests intermittently returned unoccluded direct output or an empty
+    // reflection IR from independent contexts; keep the ignored Steam Audio tests deterministic.
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

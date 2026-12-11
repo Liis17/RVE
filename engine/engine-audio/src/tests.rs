@@ -3970,6 +3970,7 @@ fn sound_event_behind_a_wall_is_occluded_through_its_parent_lane() {
 #[test]
 #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
 fn steam_audio_sound_event_behind_a_wall_is_occluded() {
+    let _test_guard = crate::steam_audio_test_guard();
     let path = std::env::var_os("RVE_STEAM_AUDIO_LIB")
         .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
     let api = Arc::new(steam::loader::SteamApi::load(std::path::Path::new(&path)).unwrap());

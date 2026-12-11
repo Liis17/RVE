@@ -489,6 +489,7 @@ mod tests {
     #[test]
     #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
     fn steam_audio_wall_between_source_and_listener_lowers_the_level() {
+        let _test_guard = crate::steam_audio_test_guard();
         let context = context();
         let mut simulator = SteamSimulator::new(Arc::clone(&context), RATE, 1).unwrap();
         let mut backend = SteamBackend::new(context, RATE, 1).unwrap();
@@ -546,6 +547,7 @@ mod tests {
     #[test]
     #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
     fn steam_audio_closed_room_produces_a_reverb_tail() {
+        let _test_guard = crate::steam_audio_test_guard();
         let context = context();
         let mut simulator = SteamSimulator::new(Arc::clone(&context), RATE, 1).unwrap();
         let mut backend = SteamBackend::new(context, RATE, 1).unwrap();
@@ -596,6 +598,7 @@ mod tests {
     #[test]
     #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
     fn steam_audio_baked_room_roundtrip_produces_a_reverb_tail() {
+        let _test_guard = crate::steam_audio_test_guard();
         let library = std::env::var_os("RVE_STEAM_AUDIO_LIB")
             .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
         let mut shapes = Vec::new();
