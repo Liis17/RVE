@@ -1,6 +1,6 @@
 [package]
 name = "sandbox"
-version = "0.10.0"
+version = "0.10.1"
 edition.workspace = true
 license.workspace = true
 
@@ -12,6 +12,7 @@ engine-render = { path = "../engine-render" }
 engine-assets = { path = "../engine-assets" }
 engine-resources = { path = "../engine-resources" }
 engine-scene = { path = "../engine-scene" }
+engine-scene-render = { path = "../engine-scene-render" }
 engine-project = { path = "../engine-project" }
 engine-physics = { path = "../engine-physics" }
 engine-platform = { path = "../engine-platform" }

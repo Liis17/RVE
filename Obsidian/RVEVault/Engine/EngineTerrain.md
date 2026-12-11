@@ -4,7 +4,7 @@ Parent: [[Index]]
 
 ## Назначение
 
-`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; потребитель — `sandbox` (сцена `--scene terrain`). Версию `0.2.0` публикует `engine_terrain::VERSION`.
+`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; потребители — `sandbox` (сцена `--scene terrain`) и `engine-scene-render` (перевод чанков и материалов в renderer types). Версию `0.2.0` публикует `engine_terrain::VERSION`.
 
 ## Источники
 

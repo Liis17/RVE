@@ -1343,10 +1343,11 @@ dependencies = [
 
 [[package]]
 name = "engine-scene-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "engine-render",
  "engine-scene",
+ "engine-terrain",
 ]
 
 [[package]]
@@ -4031,7 +4032,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "engine-assets",
  "engine-core",
@@ -4043,6 +4044,7 @@ dependencies = [
  "engine-render",
  "engine-resources",
  "engine-scene",
+ "engine-scene-render",
  "engine-terrain",
  "engine-window",
  "font8x8",
