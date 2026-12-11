@@ -3946,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.60.0"
+version = "0.61.0"
 dependencies = [
  "base64",
  "blake3",
@@ -3972,6 +3972,7 @@ dependencies = [
  "engine-scene",
  "engine-scene-render",
  "engine-script",
+ "engine-terrain",
  "engine-ui",
  "engine-window",
  "flume",

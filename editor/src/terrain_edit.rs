@@ -1,0 +1,895 @@
+//! Terrain data owned by the open editor scene and its transactional file persistence.
+
+use engine_files::VirtualPath;
+use engine_scene::SceneDocument;
+use engine_terrain::{ChunkCoord, Terrain, TerrainChunk, TerrainDesc};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const SAVE_JOURNAL: &str = ".save-journal";
+const MAX_TERRAIN_CHUNKS: usize = 1024;
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum TerrainEdit {
+    AddChunk {
+        slot: u64,
+        coord: ChunkCoord,
+    },
+    RemoveChunk {
+        slot: u64,
+        chunk: TerrainChunk,
+    },
+    SetManifest {
+        slot: u64,
+        before: TerrainDesc,
+        after: TerrainDesc,
+    },
+    #[allow(dead_code)]
+    RemoveLayer {
+        slot: u64,
+        before: TerrainDesc,
+        chunks: Vec<TerrainChunk>,
+        layer_id: u8,
+    },
+}
+
+impl TerrainEdit {
+    pub fn slot(&self) -> u64 {
+        match self {
+            Self::AddChunk { slot, .. }
+            | Self::RemoveChunk { slot, .. }
+            | Self::SetManifest { slot, .. }
+            | Self::RemoveLayer { slot, .. } => *slot,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EditorTerrain {
+    slot: u64,
+    path: String,
+    terrain: Terrain,
+    dirty: bool,
+    revision: u64,
+    disk_chunks: BTreeSet<ChunkCoord>,
+}
+
+impl EditorTerrain {
+    pub fn slot(&self) -> u64 {
+        self.slot
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    #[allow(dead_code)]
+    pub fn terrain(&self) -> &Terrain {
+        &self.terrain
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[allow(dead_code)]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+#[derive(Default)]
+pub struct EditorTerrains {
+    entries: BTreeMap<u64, EditorTerrain>,
+    by_path: HashMap<String, u64>,
+    expected_writes: HashMap<String, Option<Vec<u8>>>,
+    next_slot: u64,
+}
+
+impl EditorTerrains {
+    pub fn load_for_document(
+        document: &SceneDocument,
+        assets_root: &Path,
+    ) -> Result<(Self, Vec<String>), String> {
+        let paths = document
+            .objects
+            .iter()
+            .filter_map(|object| object.terrain.as_ref())
+            .map(|terrain| terrain.terrain.as_str().to_owned())
+            .collect::<BTreeSet<_>>();
+        let mut result = Self::default();
+        let mut warnings = Vec::new();
+        for path in paths {
+            let (entry, recovered) = load_entry(assets_root, &path, result.next_slot)?;
+            if recovered {
+                warnings.push(format!("{}: восстановлен незавершённый Save тирейна", path));
+            }
+            result.by_path.insert(path, entry.slot);
+            result.entries.insert(entry.slot, entry);
+            result.next_slot += 1;
+        }
+        Ok((result, warnings))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &EditorTerrain> {
+        self.entries.values()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.entries.values().any(EditorTerrain::is_dirty)
+    }
+
+    #[allow(dead_code)]
+    pub fn by_path(&self, path: &str) -> Option<&EditorTerrain> {
+        let slot = self.by_path.get(path)?;
+        self.entries.get(slot)
+    }
+
+    pub fn by_slot(&self, slot: u64) -> Option<&EditorTerrain> {
+        self.entries.get(&slot)
+    }
+
+    #[allow(dead_code)]
+    pub fn slot_for_path(&self, path: &str) -> Option<u64> {
+        self.by_path.get(path).copied()
+    }
+
+    pub fn apply_edit(&mut self, edit: &TerrainEdit, forward: bool) -> Result<(), String> {
+        let entry = self
+            .entries
+            .get_mut(&edit.slot())
+            .ok_or_else(|| format!("terrain slot {} is not loaded", edit.slot()))?;
+        match edit {
+            TerrainEdit::AddChunk { coord, .. } if forward => {
+                entry
+                    .terrain
+                    .add_chunk(*coord)
+                    .map_err(|error| error.to_string())?;
+            }
+            TerrainEdit::AddChunk { coord, .. } => {
+                entry
+                    .terrain
+                    .remove_chunk(*coord)
+                    .map_err(|error| error.to_string())?;
+            }
+            TerrainEdit::RemoveChunk { chunk, .. } if forward => {
+                entry
+                    .terrain
+                    .remove_chunk(chunk.coord())
+                    .map_err(|error| error.to_string())?;
+            }
+            TerrainEdit::RemoveChunk { chunk, .. } => {
+                entry
+                    .terrain
+                    .insert_chunk(chunk.clone())
+                    .map_err(|error| error.to_string())?;
+            }
+            TerrainEdit::SetManifest { before, after, .. } => {
+                let desc = if forward { after } else { before };
+                entry.terrain = terrain_with_desc(&entry.terrain, desc.clone())?;
+            }
+            TerrainEdit::RemoveLayer { layer_id, .. } if forward => {
+                entry
+                    .terrain
+                    .remove_layer(*layer_id)
+                    .map_err(|error| error.to_string())?;
+            }
+            TerrainEdit::RemoveLayer { before, chunks, .. } => {
+                entry.terrain = Terrain::from_parts(before.clone(), chunks.clone())
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        entry.dirty = true;
+        entry.revision = entry.revision.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn touched_by(&self, relative_path: &str) -> Vec<u64> {
+        self.entries
+            .values()
+            .filter(|entry| entry_touches_path(entry, relative_path))
+            .map(EditorTerrain::slot)
+            .collect()
+    }
+
+    pub fn is_expected_write(&mut self, relative_path: &str, assets_root: &Path) -> bool {
+        let key = relative_path.trim_start_matches('/').replace('\\', "/");
+        if let Some(expected) = self.expected_writes.get(&key) {
+            let matches = expected_write_matches(expected, &assets_root.join(&key));
+            if !matches {
+                self.expected_writes.remove(&key);
+            }
+            return matches;
+        }
+        let prefix = format!("{key}/");
+        let descendants = self
+            .expected_writes
+            .iter()
+            .filter(|(path, _)| path.starts_with(&prefix))
+            .map(|(path, expected)| (path.clone(), expected.clone()))
+            .collect::<Vec<_>>();
+        if descendants.is_empty() {
+            return false;
+        }
+        let mut all_match = true;
+        for (path, expected) in descendants {
+            if !expected_write_matches(&expected, &assets_root.join(&path)) {
+                self.expected_writes.remove(&path);
+                all_match = false;
+            }
+        }
+        all_match
+    }
+
+    pub fn reload(&mut self, slot: u64, assets_root: &Path) -> Result<(), String> {
+        let current = self
+            .entries
+            .get(&slot)
+            .ok_or_else(|| format!("terrain slot {slot} is not loaded"))?;
+        let (mut loaded, _) = load_entry(assets_root, &current.path, slot)?;
+        loaded.revision = current.revision.saturating_add(1);
+        self.entries.insert(slot, loaded);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn remap_path(&mut self, old: &str, new: &str) -> Result<(), String> {
+        let Some(slot) = self.by_path.get(old).copied() else {
+            return Ok(());
+        };
+        if self.by_path.contains_key(new) {
+            return Err(format!("terrain asset {new} is already open"));
+        }
+        self.by_path.remove(old);
+        self.by_path.insert(new.to_owned(), slot);
+        if let Some(entry) = self.entries.get_mut(&slot) {
+            entry.path = new.to_owned();
+        }
+        Ok(())
+    }
+
+    pub fn save_dirty(&mut self, assets_root: &Path) -> Result<(), String> {
+        let dirty = self
+            .entries
+            .values()
+            .filter(|entry| entry.dirty)
+            .map(|entry| entry.slot)
+            .collect::<Vec<_>>();
+        for slot in dirty {
+            let entry = self.entries.get(&slot).expect("slot collected above");
+            let (writes, deletes, current_chunks) = serialized_changes(entry)?;
+            let journal = journal_path(&entry.path)?;
+            write_transaction(assets_root, &journal, writes.clone(), deletes.clone(), None)
+                .map_err(|error| format!("{}: {error}", entry.path))?;
+            for (path, bytes) in writes {
+                self.expected_writes.insert(path, Some(bytes));
+            }
+            for path in deletes {
+                self.expected_writes.insert(path, None);
+            }
+            let entry = self.entries.get_mut(&slot).expect("slot collected above");
+            entry.disk_chunks = current_chunks;
+            entry.dirty = false;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn add_loaded(&mut self, path: String, terrain: Terrain) -> Result<u64, String> {
+        if let Some(slot) = self.by_path.get(&path) {
+            return Ok(*slot);
+        }
+        let slot = self.next_slot;
+        self.next_slot = self.next_slot.saturating_add(1);
+        let disk_chunks = terrain.desc().chunks.iter().copied().collect();
+        self.entries.insert(
+            slot,
+            EditorTerrain {
+                slot,
+                path: path.clone(),
+                terrain,
+                dirty: false,
+                revision: 0,
+                disk_chunks,
+            },
+        );
+        self.by_path.insert(path, slot);
+        Ok(slot)
+    }
+}
+
+fn terrain_with_desc(terrain: &Terrain, desc: TerrainDesc) -> Result<Terrain, String> {
+    Terrain::from_parts(
+        desc,
+        terrain.chunks().map(|(_, chunk)| chunk.clone()).collect(),
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn entry_touches_path(entry: &EditorTerrain, path: &str) -> bool {
+    let path = path.trim_start_matches('/').replace('\\', "/");
+    if entry.path == path || entry.path.starts_with(&format!("{path}/")) {
+        return true;
+    }
+    let Some(stem) = entry.path.strip_suffix(".rveterrain") else {
+        return false;
+    };
+    if path == format!("{stem}.chunks")
+        || path.starts_with(&format!("{stem}.chunks/"))
+        || format!("{stem}.chunks").starts_with(&format!("{path}/"))
+    {
+        return true;
+    }
+    entry.terrain.desc().layers.iter().any(|layer| {
+        [
+            Some(layer.albedo.as_str()),
+            layer.normal.as_deref(),
+            layer.height.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|texture| texture.trim_start_matches('/') == path)
+    })
+}
+
+fn load_entry(assets_root: &Path, path: &str, slot: u64) -> Result<(EditorTerrain, bool), String> {
+    let virtual_path = VirtualPath::parse(path).map_err(|error| format!("{path}: {error}"))?;
+    let relative_path = virtual_path.as_str().trim_start_matches('/');
+    let file = assets_root.join(relative_path);
+    let journal = journal_path(path)?;
+    let journal_file = assets_root.join(&journal);
+    let recovered = if journal_file.exists() {
+        recover_transaction(assets_root, &journal_file)?;
+        true
+    } else {
+        false
+    };
+    let source = fs::read_to_string(&file).map_err(|error| format!("{path}: {error}"))?;
+    let desc = TerrainDesc::from_toml(&source).map_err(|error| format!("{path}: {error}"))?;
+    if desc.chunks.len() > MAX_TERRAIN_CHUNKS {
+        return Err(format!(
+            "{path}: тирейн содержит {} чанков, максимум {MAX_TERRAIN_CHUNKS}",
+            desc.chunks.len()
+        ));
+    }
+    let mut chunks = Vec::with_capacity(desc.chunks.len());
+    for &coord in &desc.chunks {
+        let chunk_path = TerrainDesc::chunk_path(&virtual_path, coord)
+            .map_err(|error| format!("{path}: {error}"))?;
+        let chunk_relative = chunk_path.as_str().trim_start_matches('/');
+        let bytes = fs::read(assets_root.join(chunk_relative))
+            .map_err(|error| format!("{chunk_relative}: {error}"))?;
+        chunks.push(
+            TerrainChunk::decode(&bytes, coord)
+                .map_err(|error| format!("{chunk_relative}: {error}"))?,
+        );
+    }
+    let terrain = Terrain::from_parts(desc, chunks).map_err(|error| format!("{path}: {error}"))?;
+    let disk_chunks = terrain.desc().chunks.iter().copied().collect();
+    Ok((
+        EditorTerrain {
+            slot,
+            path: path.to_owned(),
+            terrain,
+            dirty: false,
+            revision: 0,
+            disk_chunks,
+        },
+        recovered,
+    ))
+}
+
+fn serialized_changes(entry: &EditorTerrain) -> Result<SerializedChanges, String> {
+    let manifest_path = entry.path.trim_start_matches('/').to_owned();
+    let manifest = entry
+        .terrain
+        .desc()
+        .to_toml()
+        .map_err(|error| error.to_string())?
+        .into_bytes();
+    let virtual_path = VirtualPath::parse(&entry.path).map_err(|error| error.to_string())?;
+    let current_chunks = entry
+        .terrain
+        .desc()
+        .chunks
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut writes = vec![(manifest_path, manifest)];
+    for (coord, chunk) in entry.terrain.chunks() {
+        let path = TerrainDesc::chunk_path(&virtual_path, *coord).map_err(|e| e.to_string())?;
+        writes.push((
+            path.as_str().trim_start_matches('/').to_owned(),
+            chunk.encode().map_err(|error| error.to_string())?,
+        ));
+    }
+    let mut deletes = Vec::new();
+    for coord in entry.disk_chunks.difference(&current_chunks) {
+        let path = TerrainDesc::chunk_path(&virtual_path, *coord).map_err(|e| e.to_string())?;
+        deletes.push(path.as_str().trim_start_matches('/').to_owned());
+    }
+    Ok((writes, deletes, current_chunks))
+}
+
+type SerializedChanges = (Vec<(String, Vec<u8>)>, Vec<String>, BTreeSet<ChunkCoord>);
+
+fn expected_write_matches(expected: &Option<Vec<u8>>, path: &Path) -> bool {
+    match (expected, fs::read(path)) {
+        (Some(expected), Ok(actual)) => expected == &actual,
+        (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => true,
+        _ => false,
+    }
+}
+
+fn journal_path(manifest_path: &str) -> Result<String, String> {
+    let stem = manifest_path
+        .trim_start_matches('/')
+        .strip_suffix(".rveterrain")
+        .ok_or_else(|| format!("{manifest_path}: некорректный путь тирейна"))?;
+    Ok(format!("{stem}.chunks/{SAVE_JOURNAL}"))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Journal {
+    entries: Vec<JournalEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct JournalEntry {
+    target: String,
+    temporary: Option<String>,
+    backup: String,
+    had_target: bool,
+}
+
+struct FileOps {
+    fail_after: Option<usize>,
+    count: usize,
+    failed: bool,
+}
+
+impl FileOps {
+    fn new(fail_after: Option<usize>) -> Self {
+        Self {
+            fail_after,
+            count: 0,
+            failed: false,
+        }
+    }
+
+    fn after(&mut self, operation: &str) -> Result<(), String> {
+        self.count += 1;
+        if !self.failed && self.fail_after == Some(self.count) {
+            self.failed = true;
+            return Err(format!("injected failure after {operation}"));
+        }
+        Ok(())
+    }
+
+    fn create_dir_all(&mut self, path: &Path) -> Result<(), String> {
+        fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        self.after("create_dir_all")
+    }
+
+    fn write(&mut self, path: &Path, contents: &[u8]) -> Result<(), String> {
+        fs::write(path, contents).map_err(|error| format!("{}: {error}", path.display()))?;
+        self.after("write")
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<(), String> {
+        fs::rename(from, to)
+            .map_err(|error| format!("{} → {}: {error}", from.display(), to.display()))?;
+        self.after("rename")
+    }
+
+    fn remove_file(&mut self, path: &Path) -> Result<(), String> {
+        fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        self.after("remove_file")
+    }
+}
+
+fn write_transaction(
+    assets_root: &Path,
+    journal_relative: &str,
+    writes: Vec<(String, Vec<u8>)>,
+    deletes: Vec<String>,
+    fail_after: Option<usize>,
+) -> Result<(), String> {
+    let journal_file = assets_root.join(journal_relative);
+    if journal_file.exists() {
+        return Err(format!(
+            "{}: незавершённый Save требует восстановления",
+            journal_file.display()
+        ));
+    }
+    let transaction_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let mut content = BTreeMap::<String, Vec<u8>>::new();
+    for (path, bytes) in writes {
+        if content.insert(path.clone(), bytes).is_some() {
+            return Err(format!("duplicate terrain Save path {path}"));
+        }
+    }
+    if deletes.iter().any(|path| content.contains_key(path)) {
+        return Err("terrain Save both replaces and deletes a file".to_owned());
+    }
+
+    let mut entries = Vec::with_capacity(content.len() + deletes.len());
+    for target in content.keys().chain(deletes.iter()) {
+        let file = assets_root.join(target);
+        let parent = file
+            .parent()
+            .ok_or_else(|| format!("{}: нет родительского каталога", file.display()))?;
+        let suffix = format!("{}.{}", std::process::id(), transaction_id);
+        let temporary = content
+            .contains_key(target)
+            .then(|| sibling_name(&file, &format!("save-tmp-{suffix}")));
+        let backup = sibling_name(&file, &format!("save-bak-{suffix}"));
+        if backup.exists() || temporary.as_ref().is_some_and(|path| path.exists()) {
+            return Err(format!("{}: временный путь уже существует", file.display()));
+        }
+        entries.push(JournalEntry {
+            target: target.clone(),
+            temporary: temporary
+                .map(|path| relative_to_root(assets_root, &path))
+                .transpose()?,
+            backup: relative_to_root(assets_root, &backup)?,
+            had_target: file.exists(),
+        });
+        if !parent.exists() {
+            // Parent directories are created before the journal; an interrupted directory creation
+            // cannot have changed any terrain file.
+        }
+    }
+    let journal = Journal { entries };
+    let journal_text = serde_json::to_vec(&journal).map_err(|error| error.to_string())?;
+    let journal_tmp = sibling_name(
+        &journal_file,
+        &format!("save-tmp-{}.{}", std::process::id(), transaction_id),
+    );
+    let mut ops = FileOps::new(fail_after);
+    let operation = (|| {
+        for entry in &journal.entries {
+            let target = assets_root.join(&entry.target);
+            let parent = target
+                .parent()
+                .ok_or_else(|| "missing parent directory".to_owned())?;
+            if !parent.exists() {
+                ops.create_dir_all(parent)?;
+            }
+        }
+        for entry in &journal.entries {
+            if let (Some(temporary), Some(contents)) =
+                (&entry.temporary, content.get(&entry.target))
+            {
+                ops.write(&assets_root.join(temporary), contents)?;
+            }
+        }
+        if let Some(parent) = journal_file.parent()
+            && !parent.exists()
+        {
+            ops.create_dir_all(parent)?;
+        }
+        ops.write(&journal_tmp, &journal_text)?;
+        ops.rename(&journal_tmp, &journal_file)?;
+        for entry in &journal.entries {
+            if entry.had_target {
+                ops.rename(
+                    &assets_root.join(&entry.target),
+                    &assets_root.join(&entry.backup),
+                )?;
+            }
+        }
+        for entry in &journal.entries {
+            if let Some(temporary) = &entry.temporary {
+                ops.rename(
+                    &assets_root.join(temporary),
+                    &assets_root.join(&entry.target),
+                )?;
+            }
+        }
+        ops.remove_file(&journal_file)?;
+        Ok(())
+    })();
+    if let Err(error) = operation {
+        let rollback = rollback(assets_root, &journal, &journal_file, &journal_tmp);
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(format!(
+                "{error}; откат Save завершился ошибкой: {rollback_error}"
+            )),
+        };
+    }
+    for entry in &journal.entries {
+        let backup = assets_root.join(&entry.backup);
+        if backup.exists() {
+            let _ = fs::remove_file(backup);
+        }
+    }
+    let _ = fs::remove_file(journal_tmp);
+    Ok(())
+}
+
+fn sibling_name(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{suffix}"));
+    path.with_file_name(name)
+}
+
+fn relative_to_root(root: &Path, path: &Path) -> Result<String, String> {
+    path.strip_prefix(root)
+        .map_err(|_| format!("{} is outside Assets", path.display()))
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+}
+
+fn rollback(
+    assets_root: &Path,
+    journal: &Journal,
+    journal_file: &Path,
+    journal_tmp: &Path,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for entry in journal.entries.iter().rev() {
+        let target = assets_root.join(&entry.target);
+        let backup = assets_root.join(&entry.backup);
+        if backup.exists() {
+            if target.exists()
+                && let Err(error) = fs::remove_file(&target)
+            {
+                errors.push(format!("{}: {error}", target.display()));
+                continue;
+            }
+            if let Err(error) = fs::rename(&backup, &target) {
+                errors.push(format!(
+                    "{} → {}: {error}",
+                    backup.display(),
+                    target.display()
+                ));
+            }
+        } else if !entry.had_target
+            && target.exists()
+            && let Err(error) = fs::remove_file(&target)
+        {
+            errors.push(format!("{}: {error}", target.display()));
+        }
+        if let Some(temporary) = &entry.temporary {
+            remove_if_exists(&assets_root.join(temporary), &mut errors);
+        }
+    }
+    remove_if_exists(journal_tmp, &mut errors);
+    remove_if_exists(journal_file, &mut errors);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn remove_if_exists(path: &Path, errors: &mut Vec<String>) {
+    if path.exists()
+        && let Err(error) = fs::remove_file(path)
+    {
+        errors.push(format!("{}: {error}", path.display()));
+    }
+}
+
+fn recover_transaction(assets_root: &Path, journal_file: &Path) -> Result<(), String> {
+    let bytes =
+        fs::read(journal_file).map_err(|error| format!("{}: {error}", journal_file.display()))?;
+    let journal: Journal = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("{}: повреждён журнал Save: {error}", journal_file.display()))?;
+    rollback(assets_root, &journal, journal_file, Path::new(""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_terrain::{TerrainLayer, TerrainRenderSettings};
+
+    fn root(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "rve-terrain-edit-{name}-{}-{}",
+            std::process::id(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn terrain() -> Terrain {
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Default", "default.png")]);
+        desc.chunks.push(ChunkCoord::new(0, 0));
+        Terrain::new(desc).unwrap()
+    }
+
+    fn write_fixture(root: &Path, path: &str, terrain: &Terrain) {
+        let manifest = terrain.desc().to_toml().unwrap();
+        let virtual_path = VirtualPath::parse(path).unwrap();
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), manifest).unwrap();
+        for (coord, chunk) in terrain.chunks() {
+            let chunk_path = TerrainDesc::chunk_path(&virtual_path, *coord).unwrap();
+            let file = root.join(chunk_path.as_str().trim_start_matches('/'));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, chunk.encode().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn loads_each_shared_path_once_and_recovers_a_save_journal() {
+        let root = root("load");
+        let path = "terrains/island.rveterrain";
+        let original = terrain();
+        write_fixture(&root, path, &original);
+        let manifest = root.join(path);
+        let backup = root.join("terrains/island.rveterrain.save-bak-test");
+        fs::rename(&manifest, &backup).unwrap();
+        let journal = Journal {
+            entries: vec![JournalEntry {
+                target: path.to_owned(),
+                temporary: None,
+                backup: "terrains/island.rveterrain.save-bak-test".to_owned(),
+                had_target: true,
+            }],
+        };
+        let journal_file = root.join(journal_path(path).unwrap());
+        fs::create_dir_all(journal_file.parent().unwrap()).unwrap();
+        fs::write(&journal_file, serde_json::to_vec(&journal).unwrap()).unwrap();
+        let doc = SceneDocument::parse(
+            "main.rvescene",
+            &format!(
+                "[[assets]]\npath = \"/{path}\"\n\n[[objects]]\nid = \"a\"\nstatic = true\n[objects.terrain]\nterrain = \"/{path}\"\n\n[[objects]]\nid = \"b\"\nstatic = true\n[objects.terrain]\nterrain = \"/{path}\"\n\n[[objects]]\nid = \"camera\"\n[objects.camera]\n"
+            ),
+        )
+        .unwrap();
+        let (loaded, warnings) = EditorTerrains::load_for_document(&doc, &root).unwrap();
+        assert_eq!(loaded.iter().count(), 1);
+        assert_eq!(loaded.by_path(path).unwrap().terrain(), &original);
+        assert_eq!(warnings.len(), 1);
+        assert!(!journal_file.exists());
+        assert!(!backup.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_save_after_every_precommit_operation_restores_the_old_file_set() {
+        for fail_after in 1..=9 {
+            let root = root(&format!("rollback-{fail_after}"));
+            let path = "island.rveterrain";
+            let old = terrain();
+            write_fixture(&root, path, &old);
+            let mut new = terrain();
+            new.remove_chunk(ChunkCoord::new(0, 0)).unwrap();
+            new.add_chunk(ChunkCoord::new(0, 1)).unwrap();
+            let entry = EditorTerrain {
+                slot: 0,
+                path: path.to_owned(),
+                terrain: new,
+                dirty: true,
+                revision: 1,
+                disk_chunks: old.desc().chunks.iter().copied().collect(),
+            };
+            let (writes, deletes, _) = serialized_changes(&entry).unwrap();
+            let result = write_transaction(
+                &root,
+                &journal_path(path).unwrap(),
+                writes,
+                deletes,
+                Some(fail_after),
+            );
+            assert!(result.is_err(), "failure point {fail_after} did not fail");
+            let (reloaded, recovered) = load_entry(&root, path, 0).unwrap();
+            assert!(!recovered);
+            assert_eq!(reloaded.terrain(), &old, "failure point {fail_after}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn manifest_edits_save_and_reload_with_the_expected_values() {
+        let root = root("history");
+        let path = "island.rveterrain";
+        write_fixture(&root, path, &terrain());
+        let doc = SceneDocument::parse(
+            "main.rvescene",
+            "[[assets]]\npath = \"/island.rveterrain\"\n[[objects]]\nid = \"terrain\"\nstatic = true\n[objects.terrain]\nterrain = \"/island.rveterrain\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+        )
+        .unwrap();
+        let (mut terrains, _) = EditorTerrains::load_for_document(&doc, &root).unwrap();
+        let slot = terrains.slot_for_path(path).unwrap();
+        let before = terrains.by_slot(slot).unwrap().terrain().desc().clone();
+        let mut after = before.clone();
+        after.render = Some(TerrainRenderSettings {
+            lod_base_distance: Some(90.0),
+            ..TerrainRenderSettings::default()
+        });
+        let edit = TerrainEdit::SetManifest {
+            slot,
+            before,
+            after,
+        };
+        terrains.apply_edit(&edit, true).unwrap();
+        assert!(terrains.is_dirty());
+        terrains.save_dirty(&root).unwrap();
+        assert!(!terrains.is_dirty());
+        assert!(terrains.is_expected_write(path, &root));
+        assert!(terrains.is_expected_write("island.chunks", &root));
+        terrains.reload(slot, &root).unwrap();
+        assert_eq!(
+            terrains
+                .by_slot(slot)
+                .unwrap()
+                .terrain()
+                .desc()
+                .render
+                .as_ref()
+                .unwrap()
+                .lod_base_distance,
+            Some(90.0)
+        );
+        terrains.apply_edit(&edit, false).unwrap();
+        assert!(
+            terrains
+                .by_slot(slot)
+                .unwrap()
+                .terrain()
+                .desc()
+                .render
+                .is_none()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn add_and_remove_chunk_edits_restore_the_exact_chunk() {
+        let root = root("chunk-history");
+        let mut terrains = EditorTerrains::default();
+        let slot = terrains
+            .add_loaded("island.rveterrain".to_owned(), terrain())
+            .unwrap();
+        let coord = ChunkCoord::new(1, 0);
+        let add = TerrainEdit::AddChunk { slot, coord };
+        terrains.apply_edit(&add, true).unwrap();
+        let chunk = terrains
+            .by_slot(slot)
+            .unwrap()
+            .terrain()
+            .chunk(coord)
+            .unwrap()
+            .clone();
+        terrains.apply_edit(&add, false).unwrap();
+        assert!(
+            terrains
+                .by_slot(slot)
+                .unwrap()
+                .terrain()
+                .chunk(coord)
+                .is_none()
+        );
+        terrains.apply_edit(&add, true).unwrap();
+        assert_eq!(
+            terrains.by_slot(slot).unwrap().terrain().chunk(coord),
+            Some(&chunk)
+        );
+        let remove = TerrainEdit::RemoveChunk { slot, chunk };
+        terrains.apply_edit(&remove, true).unwrap();
+        assert!(
+            terrains
+                .by_slot(slot)
+                .unwrap()
+                .terrain()
+                .chunk(coord)
+                .is_none()
+        );
+        terrains.apply_edit(&remove, false).unwrap();
+        assert_eq!(
+            terrains.by_slot(slot).unwrap().terrain().chunk(coord),
+            Some(&TerrainChunk::new(coord, 0).unwrap())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}

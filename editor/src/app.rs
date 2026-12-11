@@ -86,7 +86,9 @@ fn load_project_starting_scene(project: &OpenProject) -> Result<EditorScene, Str
         .ok_or_else(|| "В проекте не указана стартовая сцена".to_owned())?;
     project.read_text(starting_scene).and_then(|text| {
         let path = VirtualPath::parse(starting_scene).map_err(|error| error.to_string())?;
-        EditorScene::parse(path, &text, project.prefab_loader())
+        let mut scene = EditorScene::parse(path, &text, project.prefab_loader())?;
+        scene.load_terrains(project.assets_dir.root())?;
+        Ok(scene)
     })
 }
 
@@ -988,6 +990,7 @@ impl EditorApp {
         if scene_file_changed {
             self.state.check_scene_file();
         }
+        self.apply_terrain_asset_changes(&changes);
         if let (Some(editor), Some(project)) = (&mut self.state.ui_document, &self.state.project) {
             editor.refresh_external(project, &changes);
         }
@@ -1067,6 +1070,57 @@ impl EditorApp {
             )
         {
             self.fail(&error);
+        }
+    }
+
+    fn apply_terrain_asset_changes(&mut self, changes: &AssetChanges) {
+        if self.state.is_playing() {
+            return;
+        }
+        let Some(root) = self
+            .state
+            .project
+            .as_ref()
+            .map(|project| project.assets_dir.root().to_owned())
+        else {
+            return;
+        };
+        let Some(scene) = self.state.scene.as_mut() else {
+            return;
+        };
+        let mut affected = std::collections::BTreeSet::new();
+        if changes.rescan {
+            affected.extend(scene.terrains().iter().map(|entry| entry.slot()));
+        } else {
+            for path in changes.paths.iter().chain(changes.directory_paths.iter()) {
+                if scene.terrains_mut().is_expected_write(path.as_str(), &root) {
+                    continue;
+                }
+                affected.extend(scene.terrains().touched_by(path.as_str()));
+            }
+        }
+        for slot in affected {
+            let Some(entry) = scene.terrains().by_slot(slot) else {
+                continue;
+            };
+            if entry.is_dirty() {
+                self.state.log.push(
+                    LogLevel::Warn,
+                    format!(
+                        "{}: тирейн изменён на диске, но содержит несохранённые правки",
+                        entry.path()
+                    ),
+                );
+                continue;
+            }
+            let path = entry.path().to_owned();
+            match scene.reload_terrain_from_disk(slot, &root) {
+                Ok(()) => self.state.log.push(
+                    LogLevel::Warn,
+                    format!("{path}: тирейн перечитан, история отмены очищена"),
+                ),
+                Err(error) => self.state.log.error(error),
+            }
         }
     }
 
@@ -1193,7 +1247,7 @@ impl EditorApp {
         let revision = scene.revision();
         if self.state.is_playing()
             || !autosave_due(
-                scene.is_dirty(),
+                scene.document_is_dirty(),
                 revision,
                 self.autosaved_revision,
                 self.last_autosave.elapsed(),
@@ -1213,7 +1267,7 @@ impl EditorApp {
         let revision = scene.revision();
         // Пока решение о копии прошлого сеанса не принято, её нельзя перезаписать.
         if self.state.recovery_prompt.is_some()
-            || !scene.is_dirty()
+            || !scene.document_is_dirty()
             || self.autosaved_revision == Some(revision)
         {
             return;
@@ -1250,7 +1304,7 @@ impl EditorApp {
     /// Срок следующего автосохранения, если в сцене есть незаписанные изменения.
     fn autosave_deadline(&self) -> Option<Instant> {
         let scene = self.state.scene.as_ref()?;
-        let waiting = scene.is_dirty()
+        let waiting = scene.document_is_dirty()
             && !self.state.is_playing()
             && self.state.recovery_prompt.is_none()
             && self.autosaved_revision != Some(scene.revision());
@@ -1273,7 +1327,20 @@ impl EditorApp {
             None => EditorScene::recover(scene, &contents),
         };
         match recovered {
-            Ok(scene) => {
+            Ok(mut scene) => {
+                if let Some(project) = &self.state.project {
+                    match scene.load_terrains(project.assets_dir.root()) {
+                        Ok(warnings) => {
+                            for warning in warnings {
+                                self.state.log.push(LogLevel::Warn, warning);
+                            }
+                        }
+                        Err(error) => {
+                            self.state.log.error(error);
+                            return;
+                        }
+                    }
+                }
                 self.set_scene(scene);
                 self.state.log.info("Восстановлено автосохранение");
             }
@@ -1307,10 +1374,15 @@ impl EditorApp {
             .map_err(|_| format!("{path}: некорректный путь сцены"))
             .and_then(|path| {
                 let contents = project.read_text(path.as_str())?;
-                EditorScene::parse(path, &contents, project.prefab_loader())
+                let mut scene = EditorScene::parse(path, &contents, project.prefab_loader())?;
+                let warnings = scene.load_terrains(project.assets_dir.root())?;
+                Ok((scene, warnings))
             });
         match result {
-            Ok(scene) => {
+            Ok((scene, warnings)) => {
+                for warning in warnings {
+                    self.state.log.push(LogLevel::Warn, warning);
+                }
                 self.set_scene(scene);
                 if offer_recovery {
                     self.offer_recovery();
@@ -1731,6 +1803,7 @@ impl EditorApp {
             .assets_dir
             .resolve(target.as_str())
             .map_err(|error| error.to_string())?;
+        scene.terrains_mut().save_dirty(project.assets_dir.root())?;
         scene.save(&file, target.clone())?;
         self.state
             .log

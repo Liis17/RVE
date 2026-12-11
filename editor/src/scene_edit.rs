@@ -1,5 +1,6 @@
 //! Редактируемая сцена: команды над документом, undo/redo и сохранение.
 
+use crate::terrain_edit::{EditorTerrains, TerrainEdit};
 use engine_files::VirtualPath;
 use engine_scene::document::MaterialOverride;
 use engine_scene::{
@@ -280,8 +281,8 @@ pub struct EditorScene {
     dirty: bool,
     /// Выделенные объекты в порядке выбора; последний — активный, его показывает Inspector.
     selection: Vec<String>,
-    undo: Vec<SceneDocument>,
-    redo: Vec<SceneDocument>,
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
     /// Ключ незавершённой непрерывной правки, например перетаскивания значения.
     coalesce: Option<String>,
     /// Растёт при каждом изменении документа; потребители по нему обновляют производные данные.
@@ -289,6 +290,13 @@ pub struct EditorScene {
     /// Текст файла на диске на момент открытия, сохранения или последнего перечитывания;
     /// `None` — неизвестен (новая сцена или восстановление из автосохранения).
     disk_text: Option<String>,
+    /// CPU-модели тирейнов сцены; история обращается к ним по стабильному id слота.
+    terrains: EditorTerrains,
+}
+
+struct HistoryEntry {
+    document: SceneDocument,
+    terrain_edit: Option<TerrainEdit>,
 }
 
 impl EditorScene {
@@ -348,6 +356,7 @@ impl EditorScene {
             coalesce: None,
             revision: 0,
             disk_text: None,
+            terrains: EditorTerrains::default(),
         })
     }
 
@@ -440,7 +449,56 @@ impl EditorScene {
     }
 
     pub fn is_dirty(&self) -> bool {
+        self.dirty || self.terrains.is_dirty()
+    }
+
+    pub fn document_is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    pub fn terrains(&self) -> &EditorTerrains {
+        &self.terrains
+    }
+
+    pub fn terrains_mut(&mut self) -> &mut EditorTerrains {
+        &mut self.terrains
+    }
+
+    /// Загружает тирейны, указанные объектами сцены, включая восстановление незавершённого Save.
+    pub fn load_terrains(&mut self, assets_root: &Path) -> Result<Vec<String>, String> {
+        let (terrains, warnings) = EditorTerrains::load_for_document(&self.document, assets_root)?;
+        self.terrains = terrains;
+        Ok(warnings)
+    }
+
+    /// Внешнее изменение тирейна очищает историю, чтобы старые diff не применялись к новым данным.
+    pub fn reload_terrain_from_disk(
+        &mut self,
+        slot: u64,
+        assets_root: &Path,
+    ) -> Result<(), String> {
+        self.terrains.reload(slot, assets_root)?;
+        self.undo.clear();
+        self.redo.clear();
+        self.coalesce = None;
+        self.revision += 1;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn apply_terrain_edit(&mut self, edit: TerrainEdit) -> Result<(), String> {
+        self.terrains.apply_edit(&edit, true)?;
+        self.undo.push(HistoryEntry {
+            document: self.document.clone(),
+            terrain_edit: Some(edit),
+        });
+        if self.undo.len() > MAX_UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.coalesce = None;
+        self.revision += 1;
+        Ok(())
     }
 
     pub fn revision(&self) -> u64 {
@@ -532,21 +590,39 @@ impl EditorScene {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(document) = self.undo.pop() else {
+        let Some(entry) = self.undo.pop() else {
             return false;
         };
-        self.redo
-            .push(std::mem::replace(&mut self.document, document));
+        if let Some(edit) = &entry.terrain_edit
+            && let Err(error) = self.terrains.apply_edit(edit, false)
+        {
+            eprintln!("terrain undo failed: {error}");
+            self.undo.push(entry);
+            return false;
+        }
+        self.redo.push(HistoryEntry {
+            document: std::mem::replace(&mut self.document, entry.document),
+            terrain_edit: entry.terrain_edit,
+        });
         self.after_history_change();
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(document) = self.redo.pop() else {
+        let Some(entry) = self.redo.pop() else {
             return false;
         };
-        self.undo
-            .push(std::mem::replace(&mut self.document, document));
+        if let Some(edit) = &entry.terrain_edit
+            && let Err(error) = self.terrains.apply_edit(edit, true)
+        {
+            eprintln!("terrain redo failed: {error}");
+            self.redo.push(entry);
+            return false;
+        }
+        self.undo.push(HistoryEntry {
+            document: std::mem::replace(&mut self.document, entry.document),
+            terrain_edit: entry.terrain_edit,
+        });
         self.after_history_change();
         true
     }
@@ -598,7 +674,10 @@ impl EditorScene {
         self.expansion = expansion;
         let continues = coalesce.is_some() && coalesce == self.coalesce.as_deref();
         if !continues {
-            self.undo.push(std::mem::replace(&mut self.document, next));
+            self.undo.push(HistoryEntry {
+                document: std::mem::replace(&mut self.document, next),
+                terrain_edit: None,
+            });
             if self.undo.len() > MAX_UNDO_DEPTH {
                 self.undo.remove(0);
             }
@@ -3921,6 +4000,69 @@ mod tests {
         scene.create_object(&NewObject::Empty, None).unwrap();
         assert!(!scene.can_redo());
         assert!(!scene.redo());
+    }
+
+    #[test]
+    fn terrain_chunk_history_round_trips_and_external_reload_clears_it() {
+        use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
+
+        let root = std::env::temp_dir().join(format!(
+            "rve-editor-terrain-history-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Default", "default.png")]);
+        desc.chunks.push(ChunkCoord::new(0, 0));
+        let original = Terrain::new(desc).unwrap();
+        let mut scene = scene();
+        let slot = scene
+            .terrains_mut()
+            .add_loaded("terrain.rveterrain".to_owned(), original.clone())
+            .unwrap();
+        let added = ChunkCoord::new(1, 0);
+        scene
+            .apply_terrain_edit(TerrainEdit::AddChunk { slot, coord: added })
+            .unwrap();
+        assert!(scene.is_dirty());
+        let expanded = scene.terrains().by_slot(slot).unwrap().terrain().clone();
+        assert!(scene.undo());
+        assert_eq!(scene.terrains().by_slot(slot).unwrap().terrain(), &original);
+        assert!(scene.redo());
+        assert_eq!(scene.terrains().by_slot(slot).unwrap().terrain(), &expanded);
+
+        let removed_chunk = scene
+            .terrains()
+            .by_slot(slot)
+            .unwrap()
+            .terrain()
+            .chunk(added)
+            .unwrap()
+            .clone();
+        scene
+            .apply_terrain_edit(TerrainEdit::RemoveChunk {
+                slot,
+                chunk: removed_chunk,
+            })
+            .unwrap();
+        let without_chunk = scene.terrains().by_slot(slot).unwrap().terrain().clone();
+        assert!(scene.undo());
+        assert_eq!(scene.terrains().by_slot(slot).unwrap().terrain(), &expanded);
+        assert!(scene.redo());
+        assert_eq!(
+            scene.terrains().by_slot(slot).unwrap().terrain(),
+            &without_chunk
+        );
+
+        scene.terrains_mut().save_dirty(&root).unwrap();
+        assert!(scene.can_undo());
+        scene.reload_terrain_from_disk(slot, &root).unwrap();
+        assert!(!scene.can_undo());
+        assert!(!scene.can_redo());
+        assert!(!scene.undo());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
