@@ -16,7 +16,6 @@ use crate::profile::EditorProfile;
 use crate::project::OpenProject;
 use crate::project_prefabs::ProjectPrefabs;
 use crate::scene_edit::{Component, EditorScene, NewObject};
-use crate::terrain_edit::EditorTerrains;
 use crate::viewport::animation::{AnimationPreview, PreviewStatus};
 use crate::viewport::camera::{EditorCamera, View};
 use crate::viewport::colliders::ColliderCache;
@@ -196,7 +195,7 @@ pub struct MaterialPreviewViewInfo {
 /// Раздельные заимствования состояния для подготовки кадра сцены.
 pub struct FrameParts<'a> {
     pub world: &'a mut World,
-    pub terrains: &'a mut EditorTerrains,
+    pub scene: &'a mut EditorScene,
     pub project: &'a OpenProject,
     pub materials: &'a MaterialLibrary,
     pub models: &'a mut HashMap<String, Arc<Model>>,
@@ -571,10 +570,10 @@ impl EditorState {
             .as_ref()
             .and_then(|scene| scene.selected_object())
             .map(|object| object.id.clone());
-        let terrains = self.scene.as_mut()?.terrains_mut();
+        let scene = self.scene.as_mut()?;
         Some(FrameParts {
             world,
-            terrains,
+            scene,
             project: self.project.as_ref()?,
             materials: &self.materials,
             models: &mut self.models,
@@ -724,6 +723,7 @@ impl EditorState {
         let (Some(project), Some(scene)) = (self.project.as_ref(), self.scene.as_mut()) else {
             return;
         };
+        let assets_root = project.assets_dir.root().to_owned();
         let Some(path) = scene.path().cloned() else {
             return;
         };
@@ -741,11 +741,16 @@ impl EditorState {
             self.external_scene_prompt = Some(text);
             return;
         }
-        match scene.reload_from_disk(&text) {
-            Ok(()) => self.log.info(format!(
-                "/{}: перечитана после изменения на диске",
-                path.as_str()
-            )),
+        match scene.reload_from_disk(&text, &assets_root) {
+            Ok(warnings) => {
+                self.log.info(format!(
+                    "/{}: перечитана после изменения на диске",
+                    path.as_str()
+                ));
+                for warning in warnings {
+                    self.log.push(crate::console::LogLevel::Warn, warning);
+                }
+            }
             Err(error) => {
                 // Повреждённый файл не заменяет сцену; повтор того же текста не сообщается снова.
                 scene.acknowledge_disk_text(&text);
@@ -767,14 +772,28 @@ impl EditorState {
         let Some(scene) = self.scene.as_mut() else {
             return;
         };
+        let Some(assets_root) = self
+            .project
+            .as_ref()
+            .map(|project| project.assets_dir.root().to_owned())
+        else {
+            return;
+        };
         if !reload {
             scene.acknowledge_disk_text(&text);
             return;
         }
-        if let Err(error) = scene.reload_from_disk(&text) {
-            scene.acknowledge_disk_text(&text);
-            self.log
-                .error(format!("Сцена не перечитана, правки сохранены: {error}"));
+        match scene.reload_from_disk(&text, &assets_root) {
+            Ok(warnings) => {
+                for warning in warnings {
+                    self.log.push(crate::console::LogLevel::Warn, warning);
+                }
+            }
+            Err(error) => {
+                scene.acknowledge_disk_text(&text);
+                self.log
+                    .error(format!("Сцена не перечитана, правки сохранены: {error}"));
+            }
         }
         self.advance_mcp_generation();
     }
@@ -837,75 +856,64 @@ impl EditorState {
 
     pub fn create_object(&mut self, kind: &NewObject, parent: Option<&str>) {
         if matches!(kind, NewObject::Terrain) {
-            self.create_terrain_object();
+            if self.project.is_some() && self.scene.is_some() && !self.is_playing() {
+                self.project_dialog = Some(crate::ui::project_panel::ProjectDialog::NewTerrain {
+                    folder: String::new(),
+                    name: "Terrain".to_owned(),
+                    with_object: true,
+                });
+            } else {
+                self.log
+                    .error("Тирейн можно создать только в проекте с открытой сценой");
+            }
             return;
         }
         self.edit_scene(|scene| scene.create_object(kind, parent));
     }
 
-    fn create_terrain_object(&mut self) {
-        if self.is_playing() {
-            return;
-        }
-        let Some(assets_root) = self
-            .project
-            .as_ref()
-            .map(|project| project.assets_dir.root().to_owned())
-        else {
-            self.log
-                .error("Тирейн можно создать только в открытом проекте");
-            return;
-        };
-        let Some(scene) = self.scene.as_ref() else {
-            return;
-        };
-        let mut candidate = None;
-        for suffix in 1.. {
-            let name = if suffix == 1 {
-                "Terrain".to_owned()
-            } else {
-                format!("Terrain_{suffix}")
-            };
-            let terrain_path = format!("Terrains/{name}.rveterrain");
-            let albedo_path = format!("Terrains/{name}_Albedo.png");
-            let chunk_dir = format!("Terrains/{name}.chunks");
-            if !assets_root.join(&terrain_path).exists()
-                && !assets_root.join(&albedo_path).exists()
-                && !assets_root.join(&chunk_dir).exists()
-                && scene.terrains().slot_for_path(&terrain_path).is_none()
-            {
-                candidate = Some((terrain_path, albedo_path));
-                break;
-            }
-        }
-        let Some((terrain_path, albedo_path)) = candidate else {
-            return;
-        };
-        let result = (|| -> Result<String, String> {
-            let terrain_path = VirtualPath::parse(&terrain_path).map_err(|e| e.to_string())?;
-            let albedo_path = VirtualPath::parse(&albedo_path).map_err(|e| e.to_string())?;
-            let png = crate::terrain_edit::grey_albedo_png()?;
-            let position = self.camera.target.to_array();
-            let Some(result) = self
-                .edit_scene(|scene| scene.create_terrain(terrain_path, albedo_path, png, position))
-            else {
-                return Err("не удалось создать тирейн".to_owned());
-            };
-            Ok(result)
-        })();
-        match result {
-            Ok(id) => self.log.info(format!("Создан объект Terrain {id}")),
-            Err(error) => self.log.error(error),
-        }
-    }
-
-    /// Создаёт объект из перетащенного ресурса: модель или экземпляр префаба;
+    /// Создаёт объект из перетащенного ресурса: модель, префаб или тирейн;
     /// `position` — локальная позиция.
     pub fn create_from_asset(&mut self, path: &str, parent: Option<&str>, position: [f32; 3]) {
         let asset_kind = AssetKind::of(path);
+        if asset_kind == AssetKind::Terrain {
+            let Ok(virtual_path) = VirtualPath::parse(path) else {
+                self.log.error(format!("{path}: некорректный путь ресурса"));
+                return;
+            };
+            let terrain = self
+                .scene
+                .as_ref()
+                .and_then(|scene| scene.terrains().by_path(virtual_path.as_str()))
+                .map(|terrain| terrain.terrain().clone())
+                .or_else(|| {
+                    let assets_root = self.project.as_ref()?.assets_dir.root().to_owned();
+                    let mut terrains = crate::terrain_edit::EditorTerrains::default();
+                    let slot = terrains
+                        .load_path(&assets_root, virtual_path.as_str())
+                        .ok()?;
+                    terrains
+                        .by_slot(slot)
+                        .map(|terrain| terrain.terrain().clone())
+                });
+            let Some(terrain) = terrain else {
+                self.log
+                    .error(format!("{path}: тирейн не удалось загрузить"));
+                return;
+            };
+            let object_name = path
+                .rsplit('/')
+                .next()
+                .unwrap_or(path)
+                .strip_suffix(".rveterrain")
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
+            self.pending_frame = self.edit_scene(|scene| {
+                scene.create_terrain_from_asset(virtual_path, terrain, position, object_name)
+            });
+            return;
+        }
         if !matches!(asset_kind, AssetKind::Model | AssetKind::Prefab) {
             self.log.error(format!(
-                "{path}: на сцену можно перетащить только .fbx или .rveprefab"
+                "{path}: на сцену можно перетащить только .fbx, .rveprefab или .rveterrain"
             ));
             return;
         }
@@ -1329,6 +1337,60 @@ settings = "/cameras/problem.camerasettings"
     }
 
     #[test]
+    fn dropping_a_terrain_asset_creates_a_static_root_object_with_one_undo() {
+        let temp = TempProject::new(None);
+        let mut state = state_with_scene();
+        state.project = Some(OpenProject::open(&temp.0).unwrap());
+        state
+            .project
+            .as_ref()
+            .unwrap()
+            .create_terrain_asset("", "Island")
+            .unwrap();
+
+        state.create_from_asset("Island.rveterrain", Some("ignored-parent"), [2.0, 0.0, 3.0]);
+
+        let scene = state.scene.as_mut().unwrap();
+        let id = state.pending_frame.as_deref().unwrap();
+        let object = scene.object(id).unwrap();
+        assert!(object.is_static);
+        assert_eq!(object.parent, None);
+        assert_eq!(object.name.as_deref(), Some("Island"));
+        assert_eq!(object.transform.position, [2.0, 0.0, 3.0]);
+        assert_eq!(
+            object.terrain.as_ref().unwrap().terrain.as_str(),
+            "Island.rveterrain"
+        );
+        assert!(scene.undo());
+        assert!(scene.object(id).is_none());
+        assert!(scene.redo());
+        assert!(scene.object(id).is_some());
+    }
+
+    #[test]
+    fn game_object_terrain_opens_a_named_creation_dialog() {
+        let temp = TempProject::new(None);
+        let mut state = state_with_scene();
+        state.project = Some(OpenProject::open(&temp.0).unwrap());
+        let object_count = state.scene.as_ref().unwrap().document().objects.len();
+
+        state.create_object(&NewObject::Terrain, Some("ignored-parent"));
+
+        assert!(matches!(
+            state.project_dialog,
+            Some(crate::ui::project_panel::ProjectDialog::NewTerrain {
+                folder,
+                name,
+                with_object: true,
+            }) if folder.is_empty() && name == "Terrain"
+        ));
+        assert_eq!(
+            state.scene.as_ref().unwrap().document().objects.len(),
+            object_count
+        );
+    }
+
+    #[test]
     fn assets_are_filtered_by_kind_through_nested_folders() {
         let mut state = EditorState::new(None);
         let file = |path: &str| AssetEntry {
@@ -1563,6 +1625,81 @@ settings = "/cameras/problem.camerasettings"
         assert!(!state.scene.as_ref().unwrap().is_dirty());
         assert!(state.scene.as_mut().unwrap().undo());
         assert_eq!(scene_ids(&state), edited);
+    }
+
+    #[test]
+    fn external_scene_reload_reconciles_terrains_and_undo_restores_the_previous_registry() {
+        let temp = TempProject::new(None);
+        let assets_root = temp.0.join("Assets");
+        let png = crate::terrain_edit::grey_albedo_png().unwrap();
+        let old_path = VirtualPath::parse("Terrains/Old.rveterrain").unwrap();
+        let old_albedo = VirtualPath::parse("Terrains/Old.layers/default.png").unwrap();
+        let mut old_source = EditorScene::new_untitled().unwrap();
+        old_source
+            .create_terrain(old_path.clone(), old_albedo, png.clone(), [0.0; 3])
+            .unwrap();
+        old_source.terrains_mut().save_dirty(&assets_root).unwrap();
+
+        let new_path = VirtualPath::parse("Terrains/New.rveterrain").unwrap();
+        let new_albedo = VirtualPath::parse("Terrains/New.layers/default.png").unwrap();
+        let mut new_source = EditorScene::new_untitled().unwrap();
+        new_source
+            .create_terrain(new_path.clone(), new_albedo, png, [0.0; 3])
+            .unwrap();
+        new_source.terrains_mut().save_dirty(&assets_root).unwrap();
+        let new_text = new_source.document().to_toml().unwrap();
+
+        let scene_path = VirtualPath::parse("main.rvescene").unwrap();
+        old_source
+            .save(&temp.0.join("Assets/main.rvescene"), scene_path.clone())
+            .unwrap();
+        let old_text = std::fs::read_to_string(temp.0.join("Assets/main.rvescene")).unwrap();
+        let mut state = EditorState::new(None);
+        state.project = Some(OpenProject::open(&temp.0).unwrap());
+        let mut scene = EditorScene::parse(scene_path, &old_text, no_prefabs()).unwrap();
+        scene.load_terrains(&assets_root).unwrap();
+        let terrain_object = scene
+            .document()
+            .objects
+            .iter()
+            .find(|object| object.terrain.is_some())
+            .unwrap()
+            .id
+            .clone();
+        scene
+            .add_terrain_chunk(&terrain_object, ChunkCoord::new(1, 0))
+            .unwrap();
+        state.scene = Some(scene);
+
+        let missing_terrain_text =
+            new_text.replace("/Terrains/New.rveterrain", "/Terrains/Missing.rveterrain");
+        let scene = state.scene.as_mut().unwrap();
+        let previous_document = scene.document().to_toml().unwrap();
+        assert!(
+            scene
+                .reload_from_disk(&missing_terrain_text, &assets_root)
+                .is_err()
+        );
+        assert_eq!(scene.document().to_toml().unwrap(), previous_document);
+        let retained = scene.terrains().by_path(old_path.as_str()).unwrap();
+        assert!(retained.is_dirty());
+        assert!(retained.terrain().chunk(ChunkCoord::new(1, 0)).is_some());
+
+        std::fs::write(temp.0.join("Assets/main.rvescene"), &new_text).unwrap();
+        state.check_scene_file();
+        assert!(state.external_scene_prompt.is_some());
+        state.resolve_external_scene(true);
+
+        let scene = state.scene.as_mut().unwrap();
+        assert!(scene.terrains().by_path(old_path.as_str()).is_none());
+        assert!(scene.terrains().by_path(new_path.as_str()).is_some());
+        assert!(scene.undo());
+        let restored = scene.terrains().by_path(old_path.as_str()).unwrap();
+        assert!(restored.terrain().chunk(ChunkCoord::new(1, 0)).is_some());
+        assert!(restored.is_dirty());
+        assert!(scene.redo());
+        assert!(scene.terrains().by_path(old_path.as_str()).is_none());
+        assert!(scene.terrains().by_path(new_path.as_str()).is_some());
     }
 
     #[test]

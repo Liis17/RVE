@@ -105,6 +105,71 @@ pub fn rewrite_text(text: &str, remap: &PathRemap) -> Result<Option<String>, Str
     }))
 }
 
+fn count_terrain_layer_references(text: &str, remap: &PathRemap) -> Result<usize, String> {
+    let mut document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| error.to_string())?;
+    Ok(rewrite_terrain_layer_paths(&mut document, remap, false))
+}
+
+fn rewrite_terrain_layer_references(
+    text: &str,
+    remap: &PathRemap,
+) -> Result<Option<String>, String> {
+    let mut document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| error.to_string())?;
+    if rewrite_terrain_layer_paths(&mut document, remap, true) == 0 {
+        return Ok(None);
+    }
+    let rewritten = document.to_string();
+    Ok(Some(if text.contains("\r\n") {
+        rewritten.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        rewritten
+    }))
+}
+
+fn rewrite_terrain_layer_paths(
+    document: &mut toml_edit::DocumentMut,
+    remap: &PathRemap,
+    replace: bool,
+) -> usize {
+    let Some(layers) = document
+        .as_table_mut()
+        .get_mut("layers")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+    else {
+        return 0;
+    };
+    let mut count = 0;
+    for layer in layers.iter_mut() {
+        for key in ["albedo", "normal", "height"] {
+            let Some(value) = layer.get_mut(key).and_then(toml_edit::Item::as_value_mut) else {
+                continue;
+            };
+            let Some(path) = value.as_str() else {
+                continue;
+            };
+            let mapped = if path.starts_with('/') {
+                remap.map(path)
+            } else {
+                remap.map_asset_path(path)
+            };
+            let Some(mapped) = mapped else {
+                continue;
+            };
+            count += 1;
+            if replace {
+                let decor = value.decor().clone();
+                *value = mapped.into();
+                *value.decor_mut() = decor;
+            }
+        }
+    }
+    count
+}
+
 struct Rewrite<'a> {
     remap: &'a PathRemap,
     replace: bool,
@@ -147,7 +212,12 @@ pub fn scan(project_root: &Path, assets: &AssetsDir, remap: &PathRemap) -> ScanR
     for (source, file) in sources {
         let counted = std::fs::read_to_string(&file)
             .map_err(|error| error.to_string())
-            .and_then(|text| count_in_text(&text, remap));
+            .and_then(|text| match &source {
+                ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
+                    count_terrain_layer_references(&text, remap)
+                }
+                _ => count_in_text(&text, remap),
+            });
         match counted {
             Ok(0) => {}
             Ok(count) => result.references.push(Reference { source, count }),
@@ -309,7 +379,13 @@ fn prepare_rewrite(
 ) -> Result<Option<PreparedRewrite>, String> {
     let file = source_file(project_root, assets, source)?;
     let original = std::fs::read_to_string(&file).map_err(|error| error.to_string())?;
-    let Some(rewritten) = rewrite_text(&original, remap)? else {
+    let rewritten = match source {
+        ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
+            rewrite_terrain_layer_references(&original, remap)?
+        }
+        _ => rewrite_text(&original, remap)?,
+    };
+    let Some(rewritten) = rewritten else {
         return Ok(None);
     };
     // Файл внутри переименованной папки после переименования лежит по новому пути.
@@ -410,6 +486,90 @@ mod tests {
             "# c\r\npath = \"/models/b.fbx\"\r\n",
             "окончания строк Windows сохраняются"
         );
+    }
+
+    #[test]
+    fn terrain_layer_paths_are_scanned_and_rewritten_with_or_without_leading_slash() {
+        let project = TempProject::new();
+        let assets = project.assets();
+        let manifest_path = engine_files::VirtualPath::parse("Terrains/World.rveterrain").unwrap();
+        let texture_path =
+            engine_files::VirtualPath::parse("Terrains/World.layers/default.png").unwrap();
+        let mut scene = crate::scene_edit::EditorScene::new_untitled().unwrap();
+        let png = crate::terrain_edit::grey_albedo_png().unwrap();
+        scene
+            .create_terrain(
+                manifest_path.clone(),
+                texture_path.clone(),
+                png.clone(),
+                [0.0; 3],
+            )
+            .unwrap();
+        let generated = scene
+            .terrains()
+            .by_path(manifest_path.as_str())
+            .unwrap()
+            .terrain()
+            .desc()
+            .to_toml()
+            .unwrap();
+        assert!(generated.contains("/Terrains/World.layers/default.png"));
+        project.write("Assets/Terrains/World.rveterrain", &generated);
+        project.write(
+            "Assets/Terrains/Relative.rveterrain",
+            &generated.replace(
+                "/Terrains/World.layers/default.png",
+                "Terrains/World.layers/default.png",
+            ),
+        );
+        fs::create_dir_all(project.0.join("Assets/Terrains/World.layers")).unwrap();
+        fs::write(
+            project.0.join("Assets/Terrains/World.layers/default.png"),
+            png,
+        )
+        .unwrap();
+
+        let remap = PathRemap::new(
+            "Terrains/World.layers/default.png",
+            "Terrains/World.layers/renamed.png",
+        );
+        let references = scan(&project.0, &assets, &remap).references;
+        assert_eq!(references.len(), 2);
+        assert!(references.iter().all(|reference| reference.count == 1));
+        assert!(references.iter().any(|reference| {
+            reference.source == ReferenceSource::Asset("Terrains/World.rveterrain".to_owned())
+        }));
+
+        rename_with_references(
+            &project.0,
+            &assets,
+            "Terrains/World.layers/default.png",
+            "renamed.png",
+            &references,
+            true,
+        )
+        .unwrap();
+        assert!(
+            project
+                .read("Assets/Terrains/World.rveterrain")
+                .contains("/Terrains/World.layers/renamed.png")
+        );
+        assert!(
+            project
+                .read("Assets/Terrains/Relative.rveterrain")
+                .contains("Terrains/World.layers/renamed.png")
+        );
+
+        let delete_references = scan(
+            &project.0,
+            &assets,
+            &PathRemap::new(
+                "Terrains/World.layers/renamed.png",
+                "Terrains/World.layers/deleted.png",
+            ),
+        );
+        assert_eq!(delete_references.references.len(), 2);
+        assert!(delete_references.errors.is_empty());
     }
 
     struct TempProject(PathBuf);

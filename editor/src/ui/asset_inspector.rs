@@ -135,7 +135,7 @@ struct TerrainManifestDraft {
     desc: TerrainDesc,
 }
 
-fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
     let Some(assets_root) = state
         .project
         .as_ref()
@@ -278,7 +278,8 @@ fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, path: &str)
                             note_terrain_response(&response, &mut changed, &mut finished);
                             ui.end_row();
                             ui.label("Variation");
-                            let response = egui::ComboBox::from_id_salt((
+                            let before_variation = layer.variation;
+                            egui::ComboBox::from_id_salt((
                                 "terrain_layer_variation",
                                 path,
                                 layer.id,
@@ -306,8 +307,9 @@ fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, path: &str)
                                     "Free",
                                 );
                             });
-                            changed |= response.response.changed();
-                            discrete_changed |= response.response.changed();
+                            let value_changed = before_variation != layer.variation;
+                            changed |= value_changed;
+                            discrete_changed |= value_changed;
                             ui.end_row();
                         });
                     if can_remove_layer && ui.small_button("Remove Layer").clicked() {
@@ -385,7 +387,8 @@ fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, path: &str)
                 let current = render
                     .variation_projections
                     .unwrap_or(TerrainVariationProjections::All);
-                let response = egui::ComboBox::from_id_salt(("terrain_variation_projection", path))
+                let before_variation_projections = render.variation_projections;
+                egui::ComboBox::from_id_salt(("terrain_variation_projection", path))
                     .selected_text(match current {
                         TerrainVariationProjections::All => "All",
                         TerrainVariationProjections::TopOnly => "Top Only",
@@ -402,8 +405,9 @@ fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, path: &str)
                             "Top Only",
                         );
                     });
-                changed |= response.response.changed();
-                discrete_changed |= response.response.changed();
+                let value_changed = before_variation_projections != render.variation_projections;
+                changed |= value_changed;
+                discrete_changed |= value_changed;
                 ui.end_row();
             });
     });

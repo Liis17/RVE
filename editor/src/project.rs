@@ -329,6 +329,62 @@ impl OpenProject {
             .map_err(|error| error.to_string())
     }
 
+    /// Creates a `.rveterrain` asset, its initial chunk, and the default layer texture.
+    pub fn create_terrain_asset(
+        &self,
+        folder: &str,
+        name: &str,
+    ) -> Result<(String, engine_terrain::Terrain), String> {
+        let manifest_name = with_extension(name, ".rveterrain");
+        let stem = &manifest_name[..manifest_name.len() - ".rveterrain".len()];
+        let join = |parent: &str, child: &str| {
+            if parent.is_empty() {
+                child.to_owned()
+            } else {
+                format!("{parent}/{child}")
+            }
+        };
+        if !self
+            .assets_dir
+            .resolve(folder)
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            return Err(format!("папка Assets/{folder} не найдена"));
+        }
+        let manifest_path = join(folder, &manifest_name);
+        let chunks_path = join(folder, &format!("{stem}.chunks"));
+        let layers_path = join(folder, &format!("{stem}.layers"));
+        for path in [&manifest_path, &chunks_path, &layers_path] {
+            if self
+                .assets_dir
+                .resolve(path)
+                .map_err(|error| error.to_string())?
+                .exists()
+            {
+                return Err(format!("{path} уже существует"));
+            }
+        }
+
+        let path = VirtualPath::parse(&manifest_path).map_err(|error| error.to_string())?;
+        let albedo_path = VirtualPath::parse(&join(folder, &format!("{stem}.layers/default.png")))
+            .map_err(|error| error.to_string())?;
+        let mut scene = crate::scene_edit::EditorScene::new_untitled()?;
+        let id = scene.create_terrain(
+            path,
+            albedo_path,
+            crate::terrain_edit::grey_albedo_png()?,
+            [0.0; 3],
+        )?;
+        let terrain = scene
+            .terrain_for_object(&id)
+            .ok_or_else(|| "new terrain was not registered".to_owned())?
+            .terrain()
+            .clone();
+        scene.terrains_mut().save_dirty(self.assets_dir.root())?;
+        Ok((manifest_path, terrain))
+    }
+
     /// Creates a default `.rvemat` without replacing an existing asset.
     pub fn create_material(&self, folder: &str, name: &str) -> Result<String, String> {
         let name = with_extension(name, ".rvemat");
@@ -977,6 +1033,44 @@ mod tests {
         assert!(project.create_shader("materials", "stone").is_err());
         let shader_source = fs::read_to_string(temp.0.join("Assets").join(&shader_path)).unwrap();
         ShaderAsset::parse(&shader_path, &shader_source).unwrap();
+    }
+
+    #[test]
+    fn terrain_asset_creation_writes_manifest_chunk_and_grey_grid_without_overwriting() {
+        let temp = TempProject::new(Some(SETTINGS), true);
+        fs::create_dir_all(temp.0.join("Assets/Terrains")).unwrap();
+        let project = OpenProject::open(&temp.0).unwrap();
+        let (path, terrain) = project.create_terrain_asset("Terrains", "Island").unwrap();
+        assert_eq!(path, "Terrains/Island.rveterrain");
+        assert_eq!(
+            terrain.desc().chunks,
+            [engine_terrain::ChunkCoord::new(0, 0)]
+        );
+        let manifest = fs::read_to_string(temp.0.join("Assets").join(&path)).unwrap();
+        let desc = engine_terrain::TerrainDesc::from_toml(&manifest).unwrap();
+        assert_eq!(desc.layers[0].albedo, "/Terrains/Island.layers/default.png");
+        let chunk_path = temp.0.join("Assets/Terrains/Island.chunks/c_0_0.rvetchunk");
+        let chunk = engine_terrain::TerrainChunk::decode(
+            &fs::read(chunk_path).unwrap(),
+            engine_terrain::ChunkCoord::new(0, 0),
+        )
+        .unwrap();
+        assert_eq!(chunk.coord(), engine_terrain::ChunkCoord::new(0, 0));
+        let image = engine_assets::decode_png(
+            &fs::read(temp.0.join("Assets/Terrains/Island.layers/default.png")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((image.width, image.height), (256, 256));
+        let pixel = |x: usize, y: usize| &image.rgba[(y * image.width as usize + x) * 4..][..4];
+        assert_eq!(pixel(0, 1), &[96, 96, 96, 255]);
+        assert_eq!(pixel(1, 1), &[128, 128, 128, 255]);
+        assert_eq!(pixel(32, 1), &[96, 96, 96, 255]);
+
+        assert!(project.create_terrain_asset("Terrains", "Island").is_err());
+        assert_eq!(
+            fs::read_to_string(temp.0.join("Assets").join(&path)).unwrap(),
+            manifest
+        );
     }
 
     #[test]

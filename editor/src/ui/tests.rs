@@ -3530,6 +3530,10 @@ fn material_preview_panel(ui: &mut egui::Ui, state: &mut EditorState) {
     crate::ui::material_preview::show(ui, state);
 }
 
+fn terrain_manifest_panel(ui: &mut egui::Ui, state: &mut EditorState) {
+    crate::ui::asset_inspector::show_terrain_manifest(ui, state, "Terrain.rveterrain");
+}
+
 #[test]
 fn material_preview_without_a_selected_asset_shows_a_hint_instead_of_an_old_image() {
     let mut harness = Harness::new();
@@ -3565,6 +3569,7 @@ fn create_menu_opens_material_and_shader_items_without_a_second_create_level() {
     for name in [
         "Folder",
         "Scene",
+        "Terrain",
         "Camera Settings",
         "Post Processing",
         "Physics Material",
@@ -3582,7 +3587,7 @@ fn create_menu_opens_material_and_shader_items_without_a_second_create_level() {
     };
     assert!(y("Folder") < y("Scene"));
     assert!(
-        y("Scene") - y("Folder") > y("Camera Settings") - y("Scene"),
+        y("Scene") - y("Folder") > y("Terrain") - y("Scene"),
         "separator follows Folder"
     );
 }
@@ -3592,6 +3597,7 @@ fn create_context_menu_writes_new_asset_types_into_its_target_folder() {
     for (item, file) in [
         ("Folder", "New Folder"),
         ("Scene", "New Scene.rvescene"),
+        ("Terrain", "New Terrain.rveterrain"),
         ("Camera Settings", "New Camera Settings.camerasettings"),
         ("Post Processing", "New Post Processing.postprocess"),
         ("Physics Material", "New Physics Material.rvephysmat"),
@@ -3628,6 +3634,148 @@ fn create_context_menu_writes_new_asset_types_into_its_target_folder() {
 }
 
 #[test]
+fn game_object_terrain_dialog_creates_files_and_one_undoable_object() {
+    let fixture = ProjectFixture::new("");
+    let mut harness = Harness::new();
+    harness.state.project = Some(OpenProject::open(&fixture.0).unwrap());
+    assert!(!harness.scene().can_undo());
+    harness.state.project_dialog = Some(project_panel::ProjectDialog::NewTerrain {
+        folder: String::new(),
+        name: "Island".to_owned(),
+        with_object: true,
+    });
+
+    let input = harness.input(vec![key(egui::Key::Enter)]);
+    let state = &mut harness.state;
+    let mut output = harness
+        .ctx
+        .run_ui(input, |ui| project_panel::show_dialog(ui.ctx(), state));
+    output.textures_delta.clear();
+
+    let assets = fixture.0.join("Assets");
+    assert!(assets.join("Island.rveterrain").is_file());
+    assert!(assets.join("Island.chunks/c_0_0.rvetchunk").is_file());
+    assert!(assets.join("Island.layers/default.png").is_file());
+    let scene = harness.scene();
+    assert!(scene.can_undo());
+    let object = scene
+        .document()
+        .objects
+        .iter()
+        .find(|object| object.terrain.is_some())
+        .unwrap();
+    assert!(object.is_static);
+    assert!(object.parent.is_none());
+    assert_eq!(object.name.as_deref(), Some("Island"));
+    assert_eq!(
+        harness.state.pending_frame.as_deref(),
+        Some(object.id.as_str())
+    );
+
+    assert!(harness.scene_mut().undo());
+    assert!(!harness.scene().can_undo());
+    assert!(
+        !harness
+            .scene()
+            .document()
+            .objects
+            .iter()
+            .any(|object| object.terrain.is_some())
+    );
+    assert!(
+        harness
+            .scene()
+            .terrains()
+            .by_path("Island.rveterrain")
+            .is_none()
+    );
+    assert!(assets.join("Island.rveterrain").is_file());
+    assert!(harness.scene_mut().redo());
+}
+
+#[test]
+fn terrain_variation_combos_commit_to_history_and_persist() {
+    let fixture = ProjectFixture::new("");
+    let mut harness = Harness::new();
+    harness.state.project = Some(OpenProject::open(&fixture.0).unwrap());
+    let mut scene = harness.state.scene.take().unwrap();
+    scene
+        .create_terrain(
+            VirtualPath::parse("Terrain.rveterrain").unwrap(),
+            VirtualPath::parse("Terrain.layers/default.png").unwrap(),
+            crate::terrain_edit::grey_albedo_png().unwrap(),
+            [0.0; 3],
+        )
+        .unwrap();
+    harness.state.scene = Some(scene);
+
+    let label_at = |labels: &[(String, Rect)], text: &str| {
+        labels
+            .iter()
+            .find(|(label, _)| label == text)
+            .unwrap_or_else(|| panic!("{text:?} not found in {labels:?}"))
+            .1
+            .center()
+    };
+    let labels = harness.labels(Vec::new(), terrain_manifest_panel);
+    harness.click(label_at(&labels, "Layers (1)"), terrain_manifest_panel);
+    let labels = harness.labels(Vec::new(), terrain_manifest_panel);
+    harness.click(label_at(&labels, "0 — Default"), terrain_manifest_panel);
+    let labels = harness.labels(Vec::new(), terrain_manifest_panel);
+    harness.click(label_at(&labels, "Free"), terrain_manifest_panel);
+    let labels = harness.labels(Vec::new(), terrain_manifest_panel);
+    harness.click(label_at(&labels, "Offset"), terrain_manifest_panel);
+    assert_eq!(
+        harness
+            .scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .desc()
+            .layers[0]
+            .variation,
+        engine_terrain::TerrainTileVariation::Offset
+    );
+    assert!(harness.scene().can_undo());
+
+    let labels = harness.labels(Vec::new(), terrain_manifest_panel);
+    harness.click(label_at(&labels, "All"), terrain_manifest_panel);
+    let labels = harness.labels(Vec::new(), terrain_manifest_panel);
+    harness.click(label_at(&labels, "Top Only"), terrain_manifest_panel);
+    assert_eq!(
+        harness
+            .scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .desc()
+            .render
+            .as_ref()
+            .unwrap()
+            .variation_projections,
+        Some(engine_terrain::TerrainVariationProjections::TopOnly)
+    );
+
+    harness
+        .scene_mut()
+        .terrains_mut()
+        .save_dirty(&fixture.0.join("Assets"))
+        .unwrap();
+    let source = std::fs::read_to_string(fixture.0.join("Assets/Terrain.rveterrain")).unwrap();
+    let saved = engine_terrain::TerrainDesc::from_toml(&source).unwrap();
+    assert_eq!(
+        saved.layers[0].variation,
+        engine_terrain::TerrainTileVariation::Offset
+    );
+    assert_eq!(
+        saved.render.unwrap().variation_projections,
+        Some(engine_terrain::TerrainVariationProjections::TopOnly)
+    );
+}
+
+#[test]
 fn renaming_a_folder_in_project_updates_references_in_files_and_the_open_scene() {
     let fixture =
         ProjectFixture::new("# каталог\n[[prefabs]]\npath = \"/prefabs/crate.rveprefab\"\n");
@@ -3640,14 +3788,24 @@ fn renaming_a_folder_in_project_updates_references_in_files_and_the_open_scene()
     let project = OpenProject::open(&fixture.0).unwrap();
     let loader = project.prefab_loader();
     harness.state.project = Some(project);
-    harness.state.scene = Some(
-        EditorScene::parse(
+    let mut scene = EditorScene::parse(
+        VirtualPath::parse("scenes/main.rvescene").unwrap(),
+        scene_text,
+        loader,
+    )
+    .unwrap();
+    scene
+        .create_object(&NewObject::Empty, None)
+        .expect("fixture edit adds a history entry");
+    scene
+        .save(
+            &fixture.0.join("Assets/scenes/main.rvescene"),
             VirtualPath::parse("scenes/main.rvescene").unwrap(),
-            scene_text,
-            loader,
         )
-        .unwrap(),
-    );
+        .unwrap();
+    let scene_text =
+        std::fs::read_to_string(fixture.0.join("Assets/scenes/main.rvescene")).unwrap();
+    harness.state.scene = Some(scene);
 
     let references = project_panel::find_references(&mut harness.state, "prefabs");
     let mut files = references
@@ -3700,7 +3858,38 @@ fn renaming_a_folder_in_project_updates_references_in_files_and_the_open_scene()
             .iter()
             .any(|object| object.id == "crate")
     );
-    assert!(harness.scene_mut().undo(), "обновление ссылок — шаг undo");
+    assert!(
+        harness.scene_mut().undo(),
+        "сохранённая правка остаётся undoable"
+    );
+    assert_eq!(
+        harness.scene().document().instances[0].prefab.as_str(),
+        "heavy/crate.rveprefab",
+        "Undo keeps the irreversible path remap"
+    );
+    let scene_file = fixture.0.join("Assets/scenes/main.rvescene");
+    harness
+        .scene_mut()
+        .save(
+            &scene_file,
+            VirtualPath::parse("scenes/main.rvescene").unwrap(),
+        )
+        .unwrap();
+    let saved = std::fs::read_to_string(&scene_file).unwrap();
+    assert!(saved.contains("/heavy/crate.rveprefab"));
+    assert!(!saved.contains("/prefabs/crate.rveprefab"));
+    assert!(harness.scene_mut().redo());
+    assert_eq!(
+        harness.scene().document().instances[0].prefab.as_str(),
+        "heavy/crate.rveprefab"
+    );
+    harness
+        .scene_mut()
+        .save(
+            &scene_file,
+            VirtualPath::parse("scenes/main.rvescene").unwrap(),
+        )
+        .unwrap();
 }
 
 const CAMERA_SCENE: &str = "[[objects]]\nid = \"cam\"\n[objects.camera]\n";

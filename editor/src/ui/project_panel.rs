@@ -100,6 +100,11 @@ pub enum ProjectDialog {
         folder: String,
         name: String,
     },
+    NewTerrain {
+        folder: String,
+        name: String,
+        with_object: bool,
+    },
     NewShader {
         folder: String,
         name: String,
@@ -873,6 +878,14 @@ pub(super) fn create_menu(ui: &mut egui::Ui, state: &mut EditorState, folder: St
             });
             ui.close();
         }
+        if ui.button("Terrain").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewTerrain {
+                folder: folder.clone(),
+                name: "New Terrain".into(),
+                with_object: false,
+            });
+            ui.close();
+        }
         if ui.button("Camera Settings").clicked() {
             state.project_dialog = Some(ProjectDialog::NewCameraSettings {
                 folder: folder.clone(),
@@ -941,6 +954,10 @@ pub fn show_dialog(ctx: &egui::Context, state: &mut EditorState) {
             ProjectDialog::NewUi { name, .. } => {
                 ui.heading("New UI Canvas");
                 ui.text_edit_singleline(name);
+            }
+            ProjectDialog::NewTerrain { name, .. } => {
+                ui.heading("New Terrain");
+                ui.text_edit_singleline(name).request_focus();
             }
             ProjectDialog::NewFolder { name, .. } => {
                 ui.heading("New Folder");
@@ -1053,6 +1070,46 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
                 crate::ui_editor::open(state, &path);
             }
             Err(error) => state.log.error(error.to_string()),
+        }
+        return;
+    }
+    if let ProjectDialog::NewTerrain {
+        folder,
+        name,
+        with_object,
+    } = dialog
+    {
+        match project.create_terrain_asset(folder, name) {
+            Ok((path, terrain)) => {
+                if *with_object {
+                    let Some(virtual_path) = engine_files::VirtualPath::parse(&path).ok() else {
+                        state
+                            .log
+                            .error(format!("{path}: некорректный путь тирейна"));
+                        return;
+                    };
+                    let object_name = name.strip_suffix(".rveterrain").unwrap_or(name);
+                    let position = state.camera.target.to_array();
+                    match state.edit_scene(|scene| {
+                        scene.create_terrain_from_asset(
+                            virtual_path,
+                            terrain,
+                            position,
+                            object_name,
+                        )
+                    }) {
+                        Some(id) => {
+                            state.pending_frame = Some(id.clone());
+                            state.log.info(format!("Создан объект Terrain {id}"));
+                        }
+                        None => state.log.error("Не удалось добавить тирейн в сцену"),
+                    }
+                } else {
+                    state.log.info(format!("Создан тирейн {path}"));
+                }
+                state.action(Action::RefreshTree);
+            }
+            Err(error) => state.log.error(error),
         }
         return;
     }
@@ -1169,6 +1226,7 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         }
         ProjectDialog::NewPhysicsMaterial { .. }
         | ProjectDialog::NewAcousticMaterial { .. }
+        | ProjectDialog::NewTerrain { .. }
         | ProjectDialog::NewUi { .. } => return,
         ProjectDialog::NewMaterial { .. } | ProjectDialog::NewShader { .. } => return,
         ProjectDialog::Delete { .. } => return,

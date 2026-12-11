@@ -224,6 +224,14 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
     if object.terrain.is_some() {
         show_terrain_chunks(ui, state, id);
+        if let Some(path) = state
+            .scene
+            .as_ref()
+            .and_then(|scene| scene.terrain_for_object(id))
+            .map(|terrain| terrain.path().to_owned())
+        {
+            super::asset_inspector::show_terrain_manifest(ui, state, &path);
+        }
     }
     if object.lod_group.is_some() {
         show_lod_group(ui, state, object);
