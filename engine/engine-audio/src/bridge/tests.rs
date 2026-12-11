@@ -1506,3 +1506,65 @@ fn script_spatializer_and_acoustic_group_requests_reach_the_audio_handle() {
         ]
     );
 }
+
+#[test]
+fn nested_house_prefabs_in_a_street_form_independent_acoustic_groups() {
+    let house = "[[objects]]\nid = \"house\"\n[[objects]]\nid = \"wall\"\nparent = \"house\"\n[objects.acoustic_shape]\nhalf_extents = [2.0, 2.0, 0.1]\ngroup = \"house\"\nrole = \"detail\"\n";
+    let street = "[[assets]]\npath = \"/prefabs/house.rveprefab\"\n[[objects]]\nid = \"street\"\n[[instances]]\nid = \"north\"\nparent = \"street\"\nprefab = \"/prefabs/house.rveprefab\"\n[[instances]]\nid = \"south\"\nparent = \"street\"\nprefab = \"/prefabs/house.rveprefab\"\n";
+    let scene = "[[assets]]\npath = \"/prefabs/street.rveprefab\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[instances]]\nid = \"main\"\nprefab = \"/prefabs/street.rveprefab\"\n";
+    let document = SceneDocument::parse("scenes/test.rvescene", scene).unwrap();
+    let expanded = engine_scene::prefab::expand(&document, &mut |path| {
+        let text = match path.as_str() {
+            "prefabs/house.rveprefab" => house,
+            _ => street,
+        };
+        SceneDocument::parse_prefab(format!("/{}", path.as_str()), text)
+    })
+    .unwrap()
+    .document;
+    let world = World::from_document(&expanded).unwrap();
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    bridge.sync_positions(&world);
+    let snapshots = acoustic_snapshots(&commands);
+    let groups: Vec<_> = snapshots[0]
+        .iter()
+        .map(|shape| crate::acoustics::group_key(shape.instance, &shape.shape.group))
+        .collect();
+    let house_of = |id: &str| Some(world.handle(id).unwrap());
+    assert_eq!(
+        snapshots[0]
+            .iter()
+            .map(|shape| shape.instance)
+            .collect::<Vec<_>>(),
+        [house_of("main.north"), house_of("main.south")]
+    );
+    assert_eq!(groups.len(), 2);
+    assert_ne!(groups[0], groups[1], "each house is its own group");
+}
+
+#[test]
+fn starting_or_replacing_a_world_clears_acoustic_group_modes() {
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    let world = world(ACOUSTIC_SCENE);
+    let catalog = SoundEventCatalog::default();
+    let clears = |commands: &Receiver<crate::acoustics::AcousticCommand>| {
+        commands
+            .try_iter()
+            .filter(|command| matches!(command, crate::acoustics::AcousticCommand::WorldReplaced))
+            .count()
+    };
+    bridge.start(&world, &catalog);
+    assert_eq!(clears(&commands), 1);
+    bridge.scene_replaced(&world, &catalog);
+    assert_eq!(clears(&commands), 1);
+}
+
+#[test]
+fn acoustic_shapes_are_not_collected_without_an_acoustics_thread() {
+    let (handle, _commands, _events) = AudioHandle::detached();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    bridge.sync_positions(&world(ACOUSTIC_SCENE));
+    assert!(bridge.acoustic_shapes.is_empty());
+}

@@ -2171,17 +2171,10 @@ fn occluded(occlusion: f32) -> DirectParams {
     }
 }
 
-fn publish_direct(
-    mixer: &Mixer,
-    id: u64,
-    lane: usize,
-    device_generation: u64,
-    params: DirectParams,
-) {
+fn publish_direct(mixer: &Mixer, lane: usize, device_generation: u64, params: DirectParams) {
     mixer.spatial.publish_direct(
         lane,
         DirectTag {
-            voice: voice(id).get(),
             lane_generation: mixer.spatial.lane_generation(lane),
             device_generation,
         },
@@ -2203,20 +2196,18 @@ fn simulated_occlusion_reaches_its_voice_and_stale_results_are_ignored() {
     let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES * 2);
     let open = rms(&render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES));
 
-    // Wrong device generation, wrong lane generation and another voice are all stale.
-    publish_direct(&mixer, 1, 0, 6, occluded(0.1));
+    // Wrong device generation and another lane owner's generation are stale.
+    publish_direct(&mixer, 0, 6, occluded(0.1));
     let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
     mixer.spatial.publish_direct(
         0,
         DirectTag {
-            voice: voice(1).get(),
             lane_generation: mixer.spatial.lane_generation(0) + 1,
             device_generation: 7,
         },
         occluded(0.1),
     );
     let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
-    publish_direct(&mixer, 2, 0, 7, occluded(0.1));
     let stale = rms(&render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES));
     assert!(
         (stale - open).abs() < open * 0.01,
@@ -2227,7 +2218,7 @@ fn simulated_occlusion_reaches_its_voice_and_stale_results_are_ignored() {
         DirectParams::NEUTRAL
     );
 
-    publish_direct(&mixer, 1, 0, 7, occluded(0.25));
+    publish_direct(&mixer, 0, 7, occluded(0.25));
     let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
     let blocked = rms(&render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES));
     assert!(
@@ -2252,7 +2243,7 @@ fn occlusion_lowers_a_voice_in_acoustic_voice_selection() {
             spatial_request(true),
         );
     }
-    publish_direct(&mixer, 1, 1, 1, occluded(0.1));
+    publish_direct(&mixer, 1, 1, occluded(0.1));
     probe.clear_events();
     let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
     let occluded_slot = mixer.voices[0].as_ref().unwrap().dsp_slot;
@@ -2325,12 +2316,126 @@ fn reverb_bus_carries_only_the_send_and_acknowledges_the_ir_it_uses() {
     assert_eq!(other_device.spatial.reverb_acknowledged(), 0);
 }
 
+fn reverb_peak(value: &std::sync::atomic::AtomicU32) -> f32 {
+    f32::from_bits(value.load(AtomicOrdering::Relaxed))
+}
+
+/// Mixer with `MAX_STEAM_AUDIO_VOICES` voices on lanes 2.. and, when `extra`, voice 1 on lane 1.
+fn crowded_mixer(extra: bool) -> (Mixer, Arc<std::sync::atomic::AtomicU32>) {
+    let spatial = Arc::new(Spatial::new());
+    spatial.set_listener([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let (backend, _, _, _) = TestAcousticBackend::new(RATE, 1);
+    let reverb_input = Arc::clone(&backend.reverb_input_peak);
+    let mut mixer =
+        Mixer::with_acoustic_backend(RATE, spatial, Spatializer::Hrtf, Box::new(backend));
+    let clip = clip(RATE, 1, vec![0.1; ACOUSTIC_BLOCK_FRAMES * 16]);
+    let first = if extra { 1 } else { 2 };
+    for id in first..=MAX_STEAM_AUDIO_VOICES + 1 {
+        mixer.spatial.renew_lane(id);
+        mixer.spatial.set_emitter(id, [0.0, 0.0, -3.0]);
+        play(
+            &mut mixer,
+            id as u64,
+            id,
+            Arc::clone(&clip),
+            PlayRequest {
+                reverb_send: 1.0,
+                ..spatial_request(true)
+            },
+        );
+    }
+    (mixer, reverb_input)
+}
+
+#[test]
+fn occluded_voice_outside_the_steam_audio_pool_stays_occluded_and_feeds_the_reverb() {
+    let (mut with_wall, wall_reverb) = crowded_mixer(true);
+    let (mut without, plain_reverb) = crowded_mixer(false);
+    // Voice 1 is fully occluded, so the selection leaves it to the non-acoustic path.
+    publish_direct(&with_wall, 1, 1, occluded(0.0));
+    // Without a reverb IR the output is the dry mix only.
+    for _ in 0..3 {
+        let walled = render_stereo(&mut with_wall, ACOUSTIC_BLOCK_FRAMES);
+        let plain = render_stereo(&mut without, ACOUSTIC_BLOCK_FRAMES);
+        let difference = walled
+            .iter()
+            .zip(&plain)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            difference < 1e-4,
+            "the occluded voice must be silent outside the pool too: {difference}"
+        );
+    }
+    publish_reverb(&with_wall, 3, 1);
+    publish_reverb(&without, 3, 1);
+    let _ = render_stereo(&mut without, ACOUSTIC_BLOCK_FRAMES);
+    let mut output = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+    CALLBACK_ALLOCATIONS.with(|allocations| allocations.set(0));
+    TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(true));
+    with_wall.render_with_commands(&mut output, 2, |_| {});
+    TRACK_CALLBACK_ALLOCATIONS.with(|tracking| tracking.set(false));
+    assert_eq!(CALLBACK_ALLOCATIONS.with(Cell::get), 0);
+    assert!(
+        reverb_peak(&wall_reverb) > reverb_peak(&plain_reverb) * 1.01,
+        "the occluded voice still sends to the room reverb: {} vs {}",
+        reverb_peak(&wall_reverb),
+        reverb_peak(&plain_reverb)
+    );
+}
+
+#[test]
+fn group_volume_mutes_the_reverb_send_too() {
+    let spatial = Arc::new(Spatial::new());
+    spatial.set_listener([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    spatial.set_emitter(0, [0.0, 0.0, -2.0]);
+    let (backend, _, _, _) = TestAcousticBackend::new(RATE, 1);
+    let reverb_input = Arc::clone(&backend.reverb_input_peak);
+    let mut mixer =
+        Mixer::with_acoustic_backend(RATE, spatial, Spatializer::Panning, Box::new(backend));
+    // Voice 1 goes through Steam Audio, voices 2..=33 fill the pool so voice 34 does not.
+    let clip = clip(RATE, 1, vec![0.5; ACOUSTIC_BLOCK_FRAMES * 16]);
+    for id in 1..=MAX_STEAM_AUDIO_VOICES + 1 {
+        mixer.spatial.renew_lane(id);
+        mixer
+            .spatial
+            .set_emitter(id, [0.0, 0.0, -2.0 - id as f32 * 0.01]);
+        play(
+            &mut mixer,
+            id as u64,
+            id,
+            Arc::clone(&clip),
+            PlayRequest {
+                reverb_send: 1.0,
+                ..spatial_request(true)
+            },
+        );
+    }
+    publish_reverb(&mixer, 4, 1);
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    assert!(reverb_peak(&reverb_input) > 0.0);
+    mixer.apply(MixerCommand::SetGroupVolume {
+        group: AudioGroup::Effects,
+        volume: 0.0,
+    });
+    let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    let output = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
+    assert_eq!(
+        reverb_peak(&reverb_input),
+        0.0,
+        "muted group sends nothing to reverb"
+    );
+    assert!(
+        output.iter().all(|sample| sample.abs() < 1e-6),
+        "muted group is silent, wet included"
+    );
+}
+
 #[test]
 fn occluded_and_reverberant_render_does_not_allocate_in_the_callback_path() {
     let (mut mixer, _) = reverb_mixer(1.0);
-    mixer.spatial.renew_lane(0);
     let _ = render_stereo(&mut mixer, ACOUSTIC_BLOCK_FRAMES);
-    publish_direct(&mixer, 1, 0, 1, occluded(0.3));
+    publish_direct(&mixer, 0, 1, occluded(0.3));
     publish_reverb(&mixer, 9, 1);
     let mut output = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
     CALLBACK_ALLOCATIONS.with(|allocations| allocations.set(0));

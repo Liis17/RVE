@@ -414,7 +414,8 @@ pub struct World {
     asset_paths: Vec<VirtualPath>,
     /// Material assets declared by each spawned prefab instance, shared by its objects.
     spawned_material_paths: HashMap<ObjectHandle, Arc<[VirtualPath]>>,
-    /// Object → root of its top-level prefab instance (document `[[instances]]` or a spawn).
+    /// Object → root of its nearest enclosing prefab instance (document `[[instances]]`, a
+    /// nested instance inside a prefab, or a spawn).
     prefab_instances: HashMap<ObjectHandle, ObjectHandle>,
     /// Слоты и поколения. Резервирование меняет их через `&self`.
     slots: RefCell<SlotTable>,
@@ -564,10 +565,10 @@ impl World {
         &self.objects
     }
 
-    /// Root of the top-level prefab instance that produced `object`: a document `[[instances]]`
-    /// entry or a runtime spawn. Objects of nested prefabs belong to their top-level instance;
-    /// own scene objects return `None`.
-    pub fn prefab_instance(&self, object: ObjectHandle) -> Option<ObjectHandle> {
+    /// Root of the nearest prefab instance that encloses `object`: a document `[[instances]]`
+    /// entry, an instance nested inside a prefab, or a runtime spawn. The root of a nested
+    /// instance belongs to that instance; own scene objects return `None`.
+    pub fn nearest_prefab_instance(&self, object: ObjectHandle) -> Option<ObjectHandle> {
         self.prefab_instances.get(&object).copied()
     }
 
@@ -1835,7 +1836,7 @@ impl World {
             self.spawned_material_paths
                 .insert(handle, Arc::clone(&material_paths));
             self.prefab_instances
-                .insert(handle, reserved[template.root]);
+                .insert(handle, reserved[template.instance_roots[local]]);
             let mut scene_object = object.clone();
             scene_object.id = ids[local].clone();
             remap_script_object_refs(&mut scene_object, &spawned_refs);

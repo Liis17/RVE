@@ -96,6 +96,8 @@ pub(crate) struct AcousticModel {
     margin: f32,
     shapes: HashMap<ObjectHandle, (AcousticShapeInstance, AcousticMaterialAsset)>,
     groups: HashMap<AcousticGroupKey, GroupState>,
+    /// World-space bounds of each group's shapes, computed when the shapes change.
+    bounds: HashMap<AcousticGroupKey, ([f32; 3], [f32; 3])>,
     /// Built meshes and the shapes they were built from.
     built: HashMap<MeshKey, Vec<ObjectHandle>>,
     /// Meshes whose shapes changed since they were built.
@@ -113,6 +115,7 @@ impl AcousticModel {
             },
             shapes: HashMap::new(),
             groups: HashMap::new(),
+            bounds: HashMap::new(),
             built: HashMap::new(),
             dirty: HashSet::new(),
             listener: [0.0; 3],
@@ -147,13 +150,20 @@ impl AcousticModel {
             }
         }
         self.shapes = next;
-        let live = self
-            .shapes
-            .values()
-            .filter_map(|(shape, _)| group_key(shape))
-            .collect::<HashSet<_>>();
+        self.bounds.clear();
+        for (shape, _) in self.shapes.values() {
+            if let Some(key) = group_key(shape) {
+                let (min, max) = shape_bounds(shape);
+                let entry = self.bounds.entry(key).or_insert((min, max));
+                for axis in 0..3 {
+                    entry.0[axis] = entry.0[axis].min(min[axis]);
+                    entry.1[axis] = entry.1[axis].max(max[axis]);
+                }
+            }
+        }
+        let bounds = &self.bounds;
         self.groups
-            .retain(|key, state| live.contains(key) || state.mode != AcousticGroupMode::Auto);
+            .retain(|key, state| bounds.contains_key(key) || state.mode != AcousticGroupMode::Auto);
     }
 
     /// Sets a group's mode; unknown groups keep the mode until their shapes appear.
@@ -165,6 +175,11 @@ impl AcousticModel {
                 auto_detail: false,
             })
             .mode = mode;
+    }
+
+    /// Returns every group to `auto`; the next plan switches their meshes accordingly.
+    pub fn clear_group_modes(&mut self) {
+        self.groups.clear();
     }
 
     /// Forgets built meshes so the next plan creates every active mesh for a new simulator.
@@ -182,18 +197,7 @@ impl AcousticModel {
     /// Computes which meshes must be removed and (re)created to match the current state.
     pub fn plan(&mut self) -> MeshPlan {
         let mut members: HashMap<MeshKey, Vec<ObjectHandle>> = HashMap::new();
-        let mut bounds: HashMap<AcousticGroupKey, ([f32; 3], [f32; 3])> = HashMap::new();
-        for (shape, _) in self.shapes.values() {
-            if let Some(key) = group_key(shape) {
-                let (min, max) = shape_bounds(shape);
-                let entry = bounds.entry(key).or_insert((min, max));
-                for axis in 0..3 {
-                    entry.0[axis] = entry.0[axis].min(min[axis]);
-                    entry.1[axis] = entry.1[axis].max(max[axis]);
-                }
-            }
-        }
-        for (key, (min, max)) in &bounds {
+        for (key, (min, max)) in &self.bounds {
             let state = self.groups.entry(key.clone()).or_insert(GroupState {
                 mode: AcousticGroupMode::Auto,
                 auto_detail: false,

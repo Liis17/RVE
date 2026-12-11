@@ -358,6 +358,8 @@ pub(crate) struct TestAcousticBackend {
     device_generation: u64,
     /// Serial of the last reverb IR applied, `0` before the first.
     pub(crate) reverb_serial: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Peak of the last reverb bus block (`f32` bits).
+    pub(crate) reverb_input_peak: std::sync::Arc<std::sync::atomic::AtomicU32>,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     last_block_frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     resets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -382,6 +384,7 @@ impl TestAcousticBackend {
                 sample_rate,
                 device_generation,
                 reverb_serial: std::sync::Arc::default(),
+                reverb_input_peak: std::sync::Arc::default(),
                 calls: std::sync::Arc::clone(&calls),
                 last_block_frames: std::sync::Arc::clone(&last_block_frames),
                 resets: std::sync::Arc::clone(&resets),
@@ -485,6 +488,11 @@ impl AcousticBackend for TestAcousticBackend {
     ) {
         self.reverb_serial
             .store(ir.serial, std::sync::atomic::Ordering::Relaxed);
+        let peak = input
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        self.reverb_input_peak
+            .store(peak.to_bits(), std::sync::atomic::Ordering::Relaxed);
         for (frame, sample) in input.iter().enumerate() {
             output[frame * 2] = sample * 0.5;
             output[frame * 2 + 1] = sample * 0.5;

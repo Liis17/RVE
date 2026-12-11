@@ -1436,18 +1436,61 @@ fn world_maps_objects_to_their_top_level_prefab_instance_root() {
     let world = World::from_document(&expanded).unwrap();
     let handle = |id: &str| world.handle(id).unwrap();
 
-    assert_eq!(world.prefab_instance(handle("room")), None);
-    assert_eq!(world.prefab_instance(handle("camera")), None);
+    assert_eq!(world.nearest_prefab_instance(handle("room")), None);
+    assert_eq!(world.nearest_prefab_instance(handle("camera")), None);
     assert_eq!(
-        world.prefab_instance(handle("door1")),
+        world.nearest_prefab_instance(handle("door1")),
         Some(handle("door1"))
     );
     assert_eq!(
-        world.prefab_instance(handle("door1.handle")),
+        world.nearest_prefab_instance(handle("door1.handle")),
         Some(handle("door1"))
     );
     assert_eq!(
-        world.prefab_instance(handle("door2.handle")),
+        world.nearest_prefab_instance(handle("door2.handle")),
         Some(handle("door2"))
     );
+}
+
+const HOUSE: &str = r#"
+[[objects]]
+id = "house"
+[[objects]]
+id = "wall"
+parent = "house"
+"#;
+
+const STREET: &str = r#"
+[[assets]]
+path = "/prefabs/house.rveprefab"
+[[objects]]
+id = "street"
+[[instances]]
+id = "north"
+parent = "street"
+prefab = "/prefabs/house.rveprefab"
+[[instances]]
+id = "south"
+parent = "street"
+prefab = "/prefabs/house.rveprefab"
+"#;
+
+#[test]
+fn world_maps_objects_to_their_nearest_enclosing_prefab_instance_root() {
+    let library = Library::new(&[
+        ("prefabs/house.rveprefab", HOUSE),
+        ("prefabs/street.rveprefab", STREET),
+    ]);
+    let text = format!(
+        "[[assets]]\npath = \"/prefabs/street.rveprefab\"\n{CAMERA}[[instances]]\nid = \"main\"\nprefab = \"/prefabs/street.rveprefab\"\n"
+    );
+    let expanded = library.expand(&scene(&text)).unwrap().document;
+    let world = World::from_document(&expanded).unwrap();
+    let handle = |id: &str| world.handle(id).unwrap();
+    let nearest = |id: &str| world.nearest_prefab_instance(handle(id));
+
+    assert_eq!(nearest("main"), Some(handle("main")));
+    assert_eq!(nearest("main.north"), Some(handle("main.north")));
+    assert_eq!(nearest("main.north.wall"), Some(handle("main.north")));
+    assert_eq!(nearest("main.south.wall"), Some(handle("main.south")));
 }

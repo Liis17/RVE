@@ -87,24 +87,30 @@ fn wav_bytes(frames: usize) -> Vec<u8> {
 fn logical_pool_fills_without_evicting_live_voices() {
     let mut table = Lanes::default();
     for id in 1..=MAX_VIRTUAL_VOICES as u64 {
-        assert_eq!(table.allocate(voice(id)), Ok((id - 1) as usize));
+        assert_eq!(table.allocate(voice(id), false), Ok((id - 1) as usize));
     }
-    assert_eq!(table.allocate(voice(1025)), Err(AudioError::NoFreeVoice));
+    assert_eq!(
+        table.allocate(voice(1025), false),
+        Err(AudioError::NoFreeVoice)
+    );
     assert_eq!(table.slot_of(voice(1)), Some(0));
 }
 
 #[test]
 fn duplicate_logical_voice_is_rejected_without_replacing_its_slot() {
     let mut table = Lanes::default();
-    table.allocate(voice(1)).unwrap();
-    assert_eq!(table.allocate(voice(1)), Err(AudioError::NoFreeVoice));
+    table.allocate(voice(1), false).unwrap();
+    assert_eq!(
+        table.allocate(voice(1), false),
+        Err(AudioError::NoFreeVoice)
+    );
     assert_eq!(table.slot_of(voice(1)), Some(0));
 }
 
 #[test]
 fn release_frees_only_the_lane_owned_by_that_voice() {
     let mut table = Lanes::default();
-    table.allocate(voice(1)).unwrap();
+    table.allocate(voice(1), false).unwrap();
     assert_eq!(table.release(voice(2)), None);
     assert_eq!(table.slot_of(voice(1)), Some(0));
     assert_eq!(table.release(voice(1)), Some(0));
@@ -3855,4 +3861,189 @@ fn a_loss_keeps_logical_voices_and_ignores_late_reports() {
         assert_eq!(voice_ended_count(&events, voice(id)), 0, "голос {id}");
         assert!(h.handle.lane_of(voice(id)).is_some(), "голос {id} жив");
     }
+}
+
+/// Simulator that blocks every direct path completely, like a solid wall.
+struct WallSimulator;
+
+impl acoustics::AcousticSimulator for WallSimulator {
+    fn device_generation(&self) -> u64 {
+        1
+    }
+
+    fn add_mesh(&mut self, _mesh: &acoustic_scene::MeshData) -> Result<u64, String> {
+        Ok(1)
+    }
+
+    fn remove_mesh(&mut self, _mesh: u64) {}
+
+    fn set_sources(&mut self, _lanes: &[usize]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn commit(&mut self) {}
+
+    fn run_direct(
+        &mut self,
+        _listener: mixer::Listener,
+        sources: &[(usize, [f32; 3])],
+        results: &mut Vec<(usize, acoustic::DirectParams)>,
+    ) {
+        for &(lane, _) in sources {
+            results.push((
+                lane,
+                acoustic::DirectParams {
+                    occlusion: 0.0,
+                    transmission: [0.0; 3],
+                    air_absorption: [1.0; 3],
+                },
+            ));
+        }
+    }
+
+    fn run_reflections(&mut self, _listener: mixer::Listener) -> Option<(usize, i32, i32)> {
+        None
+    }
+}
+
+#[test]
+fn sound_event_behind_a_wall_is_occluded_through_its_parent_lane() {
+    let mut h = Harness::new();
+    h.cache_clip("audio/wall.wav", 48_000, 48_000);
+    let parent = voice(512);
+    let event =
+        sound_event("spatial_blend = 1.0\nroot = { clip = { path = \"/audio/wall.wav\" } }");
+    h.handle
+        .play_event(
+            parent,
+            "events/wall.rvesound",
+            Some(event),
+            1.0,
+            0.0,
+            BTreeMap::new(),
+            Some([0.0, 0.0, -3.0]),
+        )
+        .unwrap();
+    h.step();
+    let spatial = Arc::clone(&h.handle.spatial);
+    spatial.set_listener([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let (backend, _, _, _) = acoustic::TestAcousticBackend::new(48_000, 1);
+    let mut mixer = mixer::Mixer::with_acoustic_backend(
+        48_000,
+        Arc::clone(&spatial),
+        Spatializer::Hrtf,
+        Box::new(backend),
+    );
+    for command in h.sent() {
+        mixer.apply(command);
+    }
+    let mut render = |blocks: usize| {
+        let mut out = vec![0.0; acoustic::ACOUSTIC_BLOCK_FRAMES * 2 * blocks];
+        mixer.render(&mut out, 2);
+        out.iter().map(|sample| sample.abs()).fold(0.0, f32::max)
+    };
+    let open = render(4);
+    assert!(open > 0.05, "the event plays before simulation: {open}");
+
+    let mut simulation = acoustics::Simulation::new(
+        2.0,
+        Box::new(|_, _| Ok(Box::new(WallSimulator) as Box<dyn acoustics::AcousticSimulator>)),
+        Box::new(|_| Ok(engine_scene::AcousticMaterialAsset::default())),
+        Arc::clone(&spatial),
+        Arc::clone(&h.handle.lanes),
+        Instant::now(),
+    );
+    simulation.apply(acoustics::AcousticCommand::Device {
+        sample_rate: 48_000,
+        generation: 1,
+    });
+    simulation.step(Instant::now());
+    let _ = render(2);
+    let walled = render(4);
+    assert!(
+        walled < open * 0.01,
+        "the event's clip takes the lane owner's occlusion: {walled} vs {open}"
+    );
+}
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
+fn steam_audio_sound_event_behind_a_wall_is_occluded() {
+    let path = std::env::var_os("RVE_STEAM_AUDIO_LIB")
+        .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
+    let api = Arc::new(steam::loader::SteamApi::load(std::path::Path::new(&path)).unwrap());
+    let context = Arc::new(steam::backend::SteamContext::new(api).unwrap());
+
+    let level = |wall: bool| {
+        let mut h = Harness::new();
+        h.cache_clip("audio/wall.wav", 96_000, 48_000);
+        let event =
+            sound_event("spatial_blend = 1.0\nroot = { clip = { path = \"/audio/wall.wav\" } }");
+        h.handle
+            .play_event(
+                voice(513),
+                "events/wall.rvesound",
+                Some(event),
+                1.0,
+                0.0,
+                BTreeMap::new(),
+                Some([0.0, 0.0, -6.0]),
+            )
+            .unwrap();
+        h.step();
+        let spatial = Arc::clone(&h.handle.spatial);
+        spatial.set_listener([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+        let backend = steam::backend::SteamBackend::new(Arc::clone(&context), 48_000, 1).unwrap();
+        let mut mixer = mixer::Mixer::with_acoustic_backend(
+            48_000,
+            Arc::clone(&spatial),
+            Spatializer::Hrtf,
+            Box::new(backend),
+        );
+        for command in h.sent() {
+            mixer.apply(command);
+        }
+        let mut simulation = acoustics::Simulation::new(
+            2.0,
+            steam_simulator_factory(Arc::clone(&context)),
+            Box::new(|_| Ok(engine_scene::AcousticMaterialPreset::Concrete.properties())),
+            Arc::clone(&spatial),
+            Arc::clone(&h.handle.lanes),
+            Instant::now(),
+        );
+        simulation.apply(acoustics::AcousticCommand::Device {
+            sample_rate: 48_000,
+            generation: 1,
+        });
+        if wall {
+            let mut transform = [0.0; 16];
+            transform[0] = 1.0;
+            transform[5] = 1.0;
+            transform[10] = 1.0;
+            transform[15] = 1.0;
+            transform[14] = -3.0;
+            simulation.apply(acoustics::AcousticCommand::Shapes(vec![
+                AcousticShapeInstance {
+                    object: engine_scene::ObjectHandle::from_abi(1).unwrap(),
+                    instance: None,
+                    shape: engine_scene::AcousticShapeComponent {
+                        half_extents: [5.0, 5.0, 0.2],
+                        ..engine_scene::AcousticShapeComponent::default()
+                    },
+                    transform,
+                },
+            ]));
+        }
+        simulation.step(Instant::now());
+        let mut out = vec![0.0; acoustic::ACOUSTIC_BLOCK_FRAMES * 2 * 8];
+        mixer.render(&mut out, 2);
+        let tail = &out[out.len() / 2..];
+        (tail.iter().map(|sample| sample * sample).sum::<f32>() / tail.len() as f32).sqrt()
+    };
+    let open = level(false);
+    let walled = level(true);
+    eprintln!("event level: open {open}, behind a wall {walled}");
+    assert!(open > 0.0);
+    assert!(walled < open * 0.5, "open {open}, walled {walled}");
 }

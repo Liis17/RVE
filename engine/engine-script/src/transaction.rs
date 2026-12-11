@@ -1205,7 +1205,7 @@ impl ScriptTransaction {
                     .acoustic_shape
                     .as_ref()
                     .is_some_and(|shape| shape.group == name)
-                    && world.prefab_instance(object.handle) == instance
+                    && world.nearest_prefab_instance(object.handle) == instance
             })
         });
         if !known {
@@ -1222,7 +1222,7 @@ impl ScriptTransaction {
         Ok(())
     }
 
-    /// `obj:set_acoustic_group`: группа верхнего префаб-экземпляра объекта.
+    /// `obj:set_acoustic_group`: группа ближайшего объемлющего префаб-экземпляра объекта.
     pub(crate) fn stage_object_acoustic_group(
         &mut self,
         object: ObjectHandle,
@@ -1231,7 +1231,7 @@ impl ScriptTransaction {
     ) -> Result<(), String> {
         let instance = self
             .world()
-            .and_then(|world| world.prefab_instance(object))
+            .and_then(|world| world.nearest_prefab_instance(object))
             .ok_or_else(|| {
                 "set_acoustic_group: the object is not part of a prefab instance; use rve.audio.set_acoustic_group for scene groups"
                     .to_owned()

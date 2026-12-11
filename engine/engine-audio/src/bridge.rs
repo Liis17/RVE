@@ -124,6 +124,8 @@ impl AudioBridge {
     /// Запоминает `[[assets]]`, предзагружает клипы источников и запускает `play_on_start`.
     /// Позиции берутся из мировых матриц: вызывающий пересчитывает их до `start`.
     pub fn start(&mut self, world: &World, sound_events: &SoundEventCatalog) {
+        self.handle.acoustic_world_replaced();
+        self.acoustic_shapes.clear();
         self.sound_events = sound_events.clone();
         self.declared = world
             .asset_paths()
@@ -153,6 +155,9 @@ impl AudioBridge {
     /// сохраняемых объектов продолжают играть; запуск `play_on_start` добавленных объектов
     /// делает вызывающий код через [`Self::apply`].
     pub fn scene_replaced(&mut self, world: &World, sound_events: &SoundEventCatalog) {
+        // Handles of the new world may repeat handles of the old one with other objects.
+        self.handle.acoustic_world_replaced();
+        self.acoustic_shapes.clear();
         self.sound_events.extend(sound_events);
         self.declared.extend(
             world
@@ -603,11 +608,14 @@ impl AudioBridge {
 
     /// Sends the active objects' acoustic shapes with world transforms when anything changed:
     /// spawned, removed, (de)activated, moved or edited shapes.
+    /// Without a running `rve-acoustics` thread nothing is built. An unchanged world is
+    /// compared in place, without cloning shapes.
     fn sync_acoustic_shapes(&mut self, world: &World) {
-        let shapes = world
-            .objects()
-            .iter()
-            .filter_map(|object| {
+        if !self.handle.acoustics_running() {
+            return;
+        }
+        let current = || {
+            world.objects().iter().filter_map(|object| {
                 let shape = object.acoustic_shape.as_ref()?;
                 if acoustic_shape_problem(shape).is_some()
                     || world.active_in_hierarchy(object.handle) != Some(true)
@@ -615,21 +623,40 @@ impl AudioBridge {
                     return None;
                 }
                 let transform = world.world_matrix(object.handle)?.to_cols_array();
-                transform
-                    .iter()
-                    .all(|value| value.is_finite())
-                    .then(|| AcousticShapeInstance {
-                        object: object.handle,
-                        instance: world.prefab_instance(object.handle),
-                        shape: shape.clone(),
+                transform.iter().all(|value| value.is_finite()).then(|| {
+                    (
+                        object.handle,
+                        world.nearest_prefab_instance(object.handle),
+                        shape,
                         transform,
-                    })
+                    )
+                })
             })
-            .collect::<Vec<_>>();
-        if shapes != self.acoustic_shapes {
-            self.handle.set_acoustic_shapes(shapes.clone());
-            self.acoustic_shapes = shapes;
+        };
+        let mut sent = self.acoustic_shapes.iter();
+        let unchanged = current().all(|(object, instance, shape, transform)| {
+            sent.next().is_some_and(|sent| {
+                object == sent.object
+                    && instance == sent.instance
+                    && *shape == sent.shape
+                    && transform == sent.transform
+            })
+        }) && sent.next().is_none();
+        if unchanged {
+            return;
         }
+        let shapes = current()
+            .map(
+                |(object, instance, shape, transform)| AcousticShapeInstance {
+                    object,
+                    instance,
+                    shape: shape.clone(),
+                    transform,
+                },
+            )
+            .collect::<Vec<_>>();
+        self.handle.set_acoustic_shapes(shapes.clone());
+        self.acoustic_shapes = shapes;
     }
 
     fn sync_zones(&mut self, world: &World, listener: Option<[f32; 3]>, elapsed: Duration) {

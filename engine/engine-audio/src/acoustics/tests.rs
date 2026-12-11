@@ -314,7 +314,7 @@ fn occlusion_is_published_with_the_voice_lane_and_device_tag() {
         generation: 3,
     });
     let voice = VoiceId::allocate();
-    let lane = fixture.lanes.lock().unwrap().allocate(voice).unwrap();
+    let lane = fixture.lanes.lock().unwrap().allocate(voice, true).unwrap();
     fixture.spatial.renew_lane(lane);
     fixture.spatial.set_emitter(lane, [0.0, 0.0, -5.0]);
     fixture.step();
@@ -325,7 +325,6 @@ fn occlusion_is_published_with_the_voice_lane_and_device_tag() {
     assert_eq!(
         tag,
         DirectTag {
-            voice: voice.get(),
             lane_generation: fixture.spatial.lane_generation(lane),
             device_generation: 3,
         }
@@ -337,6 +336,122 @@ fn occlusion_is_published_with_the_voice_lane_and_device_tag() {
 }
 
 #[test]
+fn direct_sources_skip_2d_lanes_and_spatial_lanes_without_a_fresh_position() {
+    let mut fixture = fixture(0.5);
+    fixture.simulation.apply(AcousticCommand::Device {
+        sample_rate: 48_000,
+        generation: 1,
+    });
+    let mut lanes = fixture.lanes.lock().unwrap();
+    let flat = lanes.allocate(VoiceId::allocate(), false).unwrap();
+    let unplaced = lanes.allocate(VoiceId::allocate(), true).unwrap();
+    let placed = lanes.allocate(VoiceId::allocate(), true).unwrap();
+    drop(lanes);
+    for lane in [flat, unplaced, placed] {
+        // Every slot still holds a position from a previous owner.
+        fixture.spatial.set_emitter(lane, [0.0, 0.0, -1.0]);
+        fixture.spatial.renew_lane(lane);
+    }
+    fixture.spatial.set_emitter(flat, [0.0, 0.0, -2.0]);
+    fixture.spatial.set_emitter(placed, [0.0, 0.0, -3.0]);
+    fixture.step();
+    assert!(fixture.events().contains(&SimEvent::Sources(vec![placed])));
+    // Device generation 0: nothing was ever published for these lanes.
+    assert_eq!(fixture.spatial.direct(flat).unwrap().0.device_generation, 0);
+    assert_eq!(
+        fixture
+            .spatial
+            .direct(unplaced)
+            .unwrap()
+            .0
+            .device_generation,
+        0
+    );
+    assert_eq!(
+        fixture.spatial.direct(placed).unwrap().0.device_generation,
+        1
+    );
+}
+
+#[test]
+fn a_new_source_gets_its_direct_path_before_the_period_ends() {
+    let mut fixture = fixture(0.5);
+    fixture.simulation.apply(AcousticCommand::Device {
+        sample_rate: 48_000,
+        generation: 1,
+    });
+    fixture.step();
+    let lane = fixture
+        .lanes
+        .lock()
+        .unwrap()
+        .allocate(VoiceId::allocate(), true)
+        .unwrap();
+    fixture.spatial.renew_lane(lane);
+    fixture.spatial.set_emitter(lane, [0.0, 0.0, -3.0]);
+    // One millisecond later, far inside the direct period.
+    fixture
+        .simulation
+        .step(fixture.now + Duration::from_millis(1));
+    assert_eq!(fixture.spatial.direct(lane).unwrap().0.device_generation, 1);
+}
+
+#[test]
+fn failed_and_edited_materials_are_read_again() {
+    let mut fixture = fixture(1.0);
+    fixture.simulation.apply(AcousticCommand::Device {
+        sample_rate: 48_000,
+        generation: 1,
+    });
+    let file: Arc<Mutex<Result<AcousticMaterialAsset, String>>> =
+        Arc::new(Mutex::new(Err("not found".to_owned())));
+    let reads = Arc::new(Mutex::new(0));
+    let (loader_file, loader_reads) = (Arc::clone(&file), Arc::clone(&reads));
+    fixture.simulation.materials = Box::new(move |_| {
+        *loader_reads.lock().unwrap() += 1;
+        loader_file.lock().unwrap().clone()
+    });
+    let walls = |x: f32| {
+        let mut wall = shape(1, None, "", None, [x, 0.0, 0.0]);
+        wall.shape.material =
+            Some(engine_files::VirtualPath::parse("materials/brick.rveacoustic").unwrap());
+        vec![wall]
+    };
+    fixture
+        .simulation
+        .apply(AcousticCommand::Shapes(walls(0.0)));
+    fixture.step();
+    // A failed read is not cached: the next shape change reads the file again.
+    *file.lock().unwrap() = Ok(AcousticMaterialAsset::default());
+    fixture
+        .simulation
+        .apply(AcousticCommand::Shapes(walls(1.0)));
+    assert_eq!(*reads.lock().unwrap(), 2);
+    fixture.step();
+    let _ = fixture.events();
+
+    // An edited file applies after the world is replaced, even with unchanged shapes.
+    let edited = AcousticMaterialAsset {
+        absorption: [0.9; 3],
+        ..AcousticMaterialAsset::default()
+    };
+    *file.lock().unwrap() = Ok(edited);
+    fixture.simulation.apply(AcousticCommand::WorldReplaced);
+    fixture
+        .simulation
+        .apply(AcousticCommand::Shapes(walls(1.0)));
+    assert_eq!(*reads.lock().unwrap(), 3);
+    fixture.step();
+    assert!(
+        fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event, SimEvent::AddMesh(_))),
+        "the wall is rebuilt with the edited material"
+    );
+}
+
+#[test]
 fn scene_replacement_device_change_and_shutdown_release_every_object() {
     let mut fixture = fixture(1.0);
     fixture.simulation.apply(AcousticCommand::Device {
@@ -344,7 +459,7 @@ fn scene_replacement_device_change_and_shutdown_release_every_object() {
         generation: 1,
     });
     let voice = VoiceId::allocate();
-    let lane = fixture.lanes.lock().unwrap().allocate(voice).unwrap();
+    let lane = fixture.lanes.lock().unwrap().allocate(voice, true).unwrap();
     fixture.spatial.set_emitter(lane, [1.0, 0.0, 0.0]);
     let house = fixture.house();
     fixture

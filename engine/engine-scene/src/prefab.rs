@@ -231,11 +231,7 @@ fn expand_with(
         source_label: document.source_label.clone(),
         kind: document.kind,
         expanded: true,
-        instance_roots: flat
-            .origins
-            .iter()
-            .map(|(id, origin)| (id.clone(), origin.instance.clone()))
-            .collect(),
+        instance_roots: flat.instance_roots,
     };
     expanded.validate()?;
     Ok(Expansion {
@@ -492,6 +488,9 @@ pub struct PrefabTemplate {
     /// Индексы `objects` в порядке «родитель раньше потомка».
     pub(crate) order: Vec<usize>,
     pub(crate) root: usize,
+    /// Индекс корня ближайшего объемлющего экземпляра префаба для каждого объекта:
+    /// корень вложенного экземпляра или `root`.
+    pub(crate) instance_roots: Vec<usize>,
     /// Причина, по которой префаб нельзя заспавнить; `None`, если ограничений нет.
     spawn_rejection: Option<SceneError>,
 }
@@ -558,6 +557,16 @@ impl PrefabTemplate {
             .iter()
             .position(Option::is_none)
             .expect("проверенный префаб имеет корень");
+        let instance_roots = expanded
+            .objects
+            .iter()
+            .map(|object| {
+                expanded
+                    .instance_roots
+                    .get(&object.id)
+                    .map_or(root, |instance| index_of[instance.as_str()])
+            })
+            .collect();
         let objects = expanded
             .objects
             .iter()
@@ -594,6 +603,7 @@ impl PrefabTemplate {
             parents,
             order,
             root,
+            instance_roots,
             spawn_rejection,
         })
     }
@@ -843,12 +853,16 @@ struct LocalPrefab {
     objects: Vec<SceneObject>,
     assets: Vec<SceneAsset>,
     root: String,
+    /// Объекты вложенных экземпляров → корень ближайшего из них, в локальных id.
+    instance_roots: BTreeMap<String, String>,
 }
 
 struct Flat {
     objects: Vec<SceneObject>,
     assets: Vec<SceneAsset>,
     origins: BTreeMap<String, ObjectOrigin>,
+    /// Объекты экземпляров → корень ближайшего объемлющего экземпляра.
+    instance_roots: BTreeMap<String, String>,
 }
 
 struct Expander<'a, 'b> {
@@ -869,6 +883,7 @@ impl Expander<'_, '_> {
         let mut objects = document.objects.clone();
         let mut assets = AssetMerge::new(&document.assets);
         let mut origins = BTreeMap::new();
+        let mut instance_roots = BTreeMap::new();
         for instance in &document.instances {
             let prefab = self.prefab(&instance.prefab, source)?;
             assets.merge(&prefab.assets, source)?;
@@ -932,6 +947,11 @@ impl Expander<'_, '_> {
                         ),
                     ));
                 }
+                let nearest = prefab.instance_roots.get(&target).map_or_else(
+                    || instance.id.clone(),
+                    |local| map_id(&instance.id, &prefab.root, local),
+                );
+                instance_roots.insert(object.id.clone(), nearest);
                 origins.insert(
                     object.id.clone(),
                     ObjectOrigin {
@@ -946,6 +966,7 @@ impl Expander<'_, '_> {
             objects,
             assets: assets.finish(),
             origins,
+            instance_roots,
         })
     }
 
@@ -990,6 +1011,7 @@ impl Expander<'_, '_> {
         let flat = self.flatten(&document, None);
         self.stack.pop();
         let flat = flat?;
+        let flat_instance_roots = flat.instance_roots;
         let checked = SceneDocument {
             assets: flat.assets,
             objects: flat.objects,
@@ -1010,6 +1032,7 @@ impl Expander<'_, '_> {
             objects: checked.objects,
             assets: checked.assets,
             root,
+            instance_roots: flat_instance_roots,
         });
         self.cache.insert(path.clone(), Rc::clone(&prefab));
         Ok(prefab)

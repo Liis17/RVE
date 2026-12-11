@@ -16,7 +16,7 @@ use crate::stream::{Frame, PlaybackId, Pull, StreamReader};
 use crate::virtual_voices::{MAX_TRANSITIONS_PER_TICK, MAX_VIRTUAL_VOICES};
 use engine_scene::{AudioGroup, AudioGroupEffects, VoiceId};
 use std::f32::consts::FRAC_PI_4;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Число голосов, одновременно звучащих в callback.
@@ -218,15 +218,15 @@ impl<const N: usize> SeqSlot<N> {
     }
 }
 
-/// Tag that ties a direct-path result to one voice on one lane and one output device.
+/// Tag that ties a direct-path result to one lane owner and one output device. A lane owner
+/// is a logical voice; every clip it plays (including `.rvesound` children) shares the lane.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DirectTag {
-    pub voice: u64,
     pub lane_generation: u32,
     pub device_generation: u64,
 }
 
-const DIRECT_WORDS: usize = 12;
+const DIRECT_WORDS: usize = 10;
 const REVERB_WORDS: usize = 8;
 
 fn split(value: u64) -> [u32; 2] {
@@ -243,6 +243,8 @@ pub struct Spatial {
     emitters: [SeqSlot<3>; MAX_VIRTUAL_VOICES],
     /// Растёт при каждом выделении полосы; отсекает результаты прежнего владельца.
     lane_generations: [AtomicU32; MAX_VIRTUAL_VOICES],
+    /// Позиция излучателя записана после последнего выделения полосы.
+    positioned: [AtomicBool; MAX_VIRTUAL_VOICES],
     /// Direct-path results per lane; the only writer is `rve-acoustics`.
     direct: [SeqSlot<DIRECT_WORDS>; MAX_VIRTUAL_VOICES],
     /// Latest reverb IR; the only writer is `rve-acoustics`.
@@ -261,6 +263,7 @@ impl Spatial {
         Self {
             emitters: std::array::from_fn(|_| SeqSlot::new()),
             lane_generations: std::array::from_fn(|_| AtomicU32::new(0)),
+            positioned: std::array::from_fn(|_| AtomicBool::new(false)),
             direct: std::array::from_fn(|_| SeqSlot::new()),
             reverb: SeqSlot::new(),
             reverb_ack: AtomicU64::new(0),
@@ -274,7 +277,16 @@ impl Spatial {
         let _writer = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = self.emitters.get(lane) {
             slot.store(position);
+            self.positioned[lane].store(true, Ordering::Release);
         }
+    }
+
+    /// Позиция излучателя, если её записали после последнего выделения полосы.
+    pub(crate) fn fresh_emitter(&self, lane: usize) -> Option<[f32; 3]> {
+        if !self.positioned.get(lane)?.load(Ordering::Acquire) {
+            return None;
+        }
+        self.emitter(lane)
     }
 
     /// Позиция излучателя; `None`, если писатель сейчас меняет её (вызывающий берёт прежнюю).
@@ -306,6 +318,7 @@ impl Spatial {
     /// Marks a lane as newly allocated; results for its previous owner become stale.
     pub(crate) fn renew_lane(&self, lane: usize) {
         if let Some(generation) = self.lane_generations.get(lane) {
+            self.positioned[lane].store(false, Ordering::Release);
             generation.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -320,7 +333,6 @@ impl Spatial {
         let Some(slot) = self.direct.get(lane) else {
             return;
         };
-        let [voice_low, voice_high] = split(tag.voice);
         let [device_low, device_high] = split(tag.device_generation);
         slot.store_bits([
             params.occlusion.to_bits(),
@@ -330,8 +342,6 @@ impl Spatial {
             params.air_absorption[0].to_bits(),
             params.air_absorption[1].to_bits(),
             params.air_absorption[2].to_bits(),
-            voice_low,
-            voice_high,
             tag.lane_generation,
             device_low,
             device_high,
@@ -343,9 +353,8 @@ impl Spatial {
         let float = |index: usize| f32::from_bits(words[index]);
         Some((
             DirectTag {
-                voice: join(words[7], words[8]),
-                lane_generation: words[9],
-                device_generation: join(words[10], words[11]),
+                lane_generation: words[7],
+                device_generation: join(words[8], words[9]),
             },
             DirectParams {
                 occlusion: float(0),
@@ -438,6 +447,8 @@ struct Voice {
     /// Whether the voice has produced any output, so its first acoustic block has no route fade.
     has_rendered: bool,
     emitter_slot: usize,
+    /// Lane generation when the voice started; matches direct results for this lane owner.
+    lane_generation: u32,
     /// Текущий (сглаженный) множитель громкости; меняется линейно внутри блока.
     gain: f32,
     /// Состояние one-pole low-pass по левому и правому каналу за спиной слушателя.
@@ -896,6 +907,7 @@ impl Mixer {
             direct: DirectParams::NEUTRAL,
             has_rendered: false,
             emitter_slot: emitter,
+            lane_generation: self.spatial.lane_generation(emitter),
             gain: 0.0,
             lowpass: [0.0; 2],
             dry_lowpass: [0.0; 2],
@@ -1088,8 +1100,7 @@ impl Mixer {
             };
             if tag
                 == (DirectTag {
-                    voice: voice.id.get(),
-                    lane_generation: self.spatial.lane_generation(voice.emitter_slot),
+                    lane_generation: voice.lane_generation,
                     device_generation,
                 })
             {
@@ -1161,6 +1172,7 @@ impl Mixer {
             };
             let dsp_slot = voice.dsp_slot;
             let group = group_index(voice.group);
+            let group_gain = send_group_gain(&self.group_gains, group);
             let bus = &mut self.bus_buffers[group][..samples];
             let route_transition = if acoustic_active {
                 self.acoustic.as_deref_mut().and_then(|backend| {
@@ -1184,10 +1196,15 @@ impl Mixer {
                         previous_spatializer: self.previous_spatializer,
                         crossfade_remaining: self.spatializer_crossfade,
                         route_transition,
+                        group_gain,
                     },
                 )
+            } else if acoustic_active && voice.distances.is_some() {
+                let direct = voice.direct.audibility();
+                let reverb = Some((&mut self.reverb_bus, group_gain));
+                mix_voice(voice, bus, frames, direct, &self.spatial, listener, reverb)
             } else {
-                mix_voice(voice, bus, frames, 1.0, &self.spatial, listener)
+                mix_voice(voice, bus, frames, 1.0, &self.spatial, listener, None)
             };
             voice.has_rendered = true;
             if let Some(ended_at) = ended_at {
@@ -1206,6 +1223,7 @@ impl Mixer {
             };
             let dsp_slot = voice.dsp_slot;
             let group = group_index(voice.group);
+            let group_gain = send_group_gain(&self.group_gains, group);
             let bus = &mut self.bus_buffers[group][..samples];
             let route_transition = if acoustic_active {
                 self.acoustic.as_deref_mut().and_then(|backend| {
@@ -1229,10 +1247,15 @@ impl Mixer {
                         previous_spatializer: self.previous_spatializer,
                         crossfade_remaining: self.spatializer_crossfade,
                         route_transition,
+                        group_gain,
                     },
                 )
+            } else if acoustic_active && voice.distances.is_some() {
+                let direct = voice.direct.audibility();
+                let reverb = Some((&mut self.reverb_bus, group_gain));
+                mix_voice(voice, bus, frames, direct, &self.spatial, listener, reverb)
             } else {
-                mix_voice(voice, bus, frames, 1.0, &self.spatial, listener)
+                mix_voice(voice, bus, frames, 1.0, &self.spatial, listener, None)
             };
             voice.has_rendered = true;
             if let Some(ended_at) = ended_at {
@@ -1391,7 +1414,20 @@ fn pull_frame(reader: &mut StreamReader) -> Frame {
     }
 }
 
-/// Mixes one voice into `stereo` and reports whether it has finished.
+/// Множитель группы голоса для посыла в reverb: wet-сигнал минует шины групп, кроме Master,
+/// которая обрабатывает общую сумму вместе с ним.
+fn send_group_gain(group_gains: &[GainRamp; GROUPS], group: usize) -> f32 {
+    if group == 0 {
+        1.0
+    } else {
+        group_gains[group].current
+    }
+}
+
+/// Mixes one voice into `stereo` and reports whether it has finished. With acoustics active,
+/// `base_gain` is the voice's simulated direct-path audibility and `reverb` takes its send
+/// (with the group gain), so a voice outside the Steam Audio pool stays occluded and keeps
+/// feeding the room reverb.
 fn mix_voice(
     voice: &mut Voice,
     stereo: &mut [f32],
@@ -1399,6 +1435,7 @@ fn mix_voice(
     base_gain: f32,
     spatial: &Spatial,
     listener: Listener,
+    mut reverb: Option<(&mut [f32; ACOUSTIC_BLOCK_FRAMES], f32)>,
 ) -> Option<usize> {
     let gains = match voice.distances {
         Some(distances) => {
@@ -1440,6 +1477,15 @@ fn mix_voice(
         right = voice.lowpass_step(1, right, gains.lowpass);
         stereo[index * 2] += left * gain * gains.left;
         stereo[index * 2 + 1] += right * gain * gains.right;
+        if let Some((reverb, group_gain)) = reverb.as_mut() {
+            reverb[index] += mono
+                * voice.spatial_blend
+                * voice.volume
+                * gains.attenuation
+                * voice.envelope.level
+                * *group_gain
+                * voice.reverb_send;
+        }
 
         if ended || voice.envelope.advance() {
             voice.gain = target;
@@ -1480,6 +1526,8 @@ struct AcousticMixConfig {
     previous_spatializer: Spatializer,
     crossfade_remaining: usize,
     route_transition: Option<AcousticRouteTransition>,
+    /// Group gain of the voice for its reverb send.
+    group_gain: f32,
 }
 
 fn mix_voice_acoustic(
@@ -1525,7 +1573,10 @@ fn mix_voice_acoustic(
     let blend = voice.spatial_blend.clamp(0.0, 1.0);
     let hrtf_curve = distance_curve(distance, distances, voice.rolloff);
     let hrtf_target = voice.volume * (1.0 + (hrtf_curve - 1.0) * blend);
+    // Simulated occlusion is applied by the backend on the acoustic route; the panning
+    // crossfade signal takes it as a scalar, like `mix_voice` outside the Steam Audio pool.
     let panning_target = voice.volume * gains.attenuation;
+    let direct_gain = voice.direct.audibility();
     let acoustic_target = match config.spatializer {
         Spatializer::Hrtf => hrtf_target,
         Spatializer::Panning => panning_target,
@@ -1533,7 +1584,7 @@ fn mix_voice_acoustic(
     let target = config
         .route_transition
         .filter(|transition| !transition.to)
-        .map_or(acoustic_target, |_| panning_target);
+        .map_or(acoustic_target, |_| panning_target * direct_gain);
     let start_gain = voice.gain;
     if voice.envelope.silent() {
         return Some(0);
@@ -1562,8 +1613,8 @@ fn mix_voice_acoustic(
             voice.lowpass_step_pair(0, dry_left, pan_source_left, gains.lowpass);
         let (dry_pan_right, pan_right) =
             voice.lowpass_step_pair(1, dry_right, pan_source_right, gains.lowpass);
-        panning[index * 2] = pan_left * panning_gain * gains.left;
-        panning[index * 2 + 1] = pan_right * panning_gain * gains.right;
+        panning[index * 2] = pan_left * panning_gain * gains.left * direct_gain;
+        panning[index * 2 + 1] = pan_right * panning_gain * gains.right * direct_gain;
         let pan_mono = (pan_left + pan_right) * 0.5;
         hrtf_input[index] = mono * blend * hrtf_gain;
         hrtf_dry[index * 2] = dry_left * (1.0 - blend) * hrtf_gain;
@@ -1575,7 +1626,7 @@ fn mix_voice_acoustic(
             Spatializer::Hrtf => hrtf_gain,
             Spatializer::Panning => panning_gain,
         };
-        reverb[index] += mono * blend * send_gain * voice.reverb_send;
+        reverb[index] += mono * blend * send_gain * config.group_gain * voice.reverb_send;
         if ended || voice.envelope.advance() {
             finished_at = Some(index);
             break;

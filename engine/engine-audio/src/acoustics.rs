@@ -60,6 +60,12 @@ pub(crate) type MaterialLoader =
 pub(crate) enum AcousticCommand {
     Shapes(Vec<AcousticShapeInstance>),
     GroupMode(AcousticGroupKey, AcousticGroupMode),
+    /// A spatial voice started: wakes the thread so its direct path runs without waiting for
+    /// the next period.
+    SourceStarted,
+    /// The world was replaced: its handles mean other objects, so every group mode is
+    /// forgotten, and materials are read again, so edited `.rveacoustic` files apply.
+    WorldReplaced,
     /// The output callback runs Steam Audio at this rate and device generation.
     Device {
         sample_rate: u32,
@@ -126,17 +132,30 @@ impl Simulation {
                 let cache = &mut self.material_cache;
                 let loader = &mut self.materials;
                 self.model.set_shapes(shapes, |path| {
-                    *cache.entry(path.to_owned()).or_insert_with(|| {
-                        loader(path).unwrap_or_else(|error| {
+                    if let Some(material) = cache.get(path) {
+                        return *material;
+                    }
+                    match loader(path) {
+                        Ok(material) => {
+                            cache.insert(path.to_owned(), material);
+                            material
+                        }
+                        // Not cached: the next shape change tries the file again.
+                        Err(error) => {
                             log::warn!(
                                 "акустический материал {path} не загружен: {error}; используется generic"
                             );
                             AcousticMaterialAsset::default()
-                        })
-                    })
+                        }
+                    }
                 });
             }
             AcousticCommand::GroupMode(key, mode) => self.model.set_group_mode(key, mode),
+            AcousticCommand::WorldReplaced => {
+                self.model.clear_group_modes();
+                self.material_cache.clear();
+            }
+            AcousticCommand::SourceStarted => {}
             AcousticCommand::Device {
                 sample_rate,
                 generation,
@@ -210,7 +229,10 @@ impl Simulation {
         }
 
         let lanes = sources.iter().map(|source| source.0).collect::<Vec<_>>();
-        if lanes != active.sources {
+        // A new source gets its direct path in this step instead of after the period: a
+        // one-shot behind a wall is otherwise heard unoccluded until the next run.
+        let sources_changed = lanes != active.sources;
+        if sources_changed {
             match active.simulator.set_sources(&lanes) {
                 Ok(()) => active.sources = lanes,
                 Err(error) => log::warn!("источники акустики не созданы: {error}"),
@@ -222,23 +244,22 @@ impl Simulation {
         }
 
         let device_generation = active.simulator.device_generation();
-        if now >= self.next_direct {
+        if now >= self.next_direct || sources_changed {
             self.next_direct = now + DIRECT_INTERVAL;
             let positions = sources
                 .iter()
                 .filter(|source| active.sources.contains(&source.0))
-                .map(|source| (source.0, source.3))
+                .map(|source| (source.0, source.2))
                 .collect::<Vec<_>>();
             self.results.clear();
             active
                 .simulator
                 .run_direct(self.listener, &positions, &mut self.results);
             for &(lane, params) in &self.results {
-                if let Some(&(_, voice, lane_generation, _)) =
+                if let Some(&(_, lane_generation, _)) =
                     sources.iter().find(|source| source.0 == lane)
                 {
                     let tag = DirectTag {
-                        voice,
                         lane_generation,
                         device_generation,
                     };
@@ -264,32 +285,25 @@ impl Simulation {
         self.next_direct.min(self.next_reverb)
     }
 
-    /// Closest occupied lanes: `(lane, voice, lane generation, position)`.
-    fn direct_sources(&self) -> Vec<(usize, u64, u32, [f32; 3])> {
-        let occupied = self
-            .lanes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .occupied();
+    /// Closest spatial lanes with a position: `(lane, lane generation, position)`.
+    /// Generation and position are read under the lane lock, so they belong to one owner.
+    fn direct_sources(&self) -> Vec<(usize, u32, [f32; 3])> {
+        let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         let listener = self.listener.0;
-        let mut sources = occupied
-            .into_iter()
-            .filter_map(|(lane, voice)| {
-                let position = self.spatial.emitter(lane)?;
-                Some((
-                    lane,
-                    voice.get(),
-                    self.spatial.lane_generation(lane),
-                    position,
-                ))
+        let mut sources = lanes
+            .spatial_lanes()
+            .filter_map(|lane| {
+                let position = self.spatial.fresh_emitter(lane)?;
+                Some((lane, self.spatial.lane_generation(lane), position))
             })
             .collect::<Vec<_>>();
+        drop(lanes);
         let distance = |position: [f32; 3]| {
             (0..3)
                 .map(|axis| (position[axis] - listener[axis]).powi(2))
                 .sum::<f32>()
         };
-        sources.sort_by(|a, b| distance(a.3).total_cmp(&distance(b.3)));
+        sources.sort_by(|a, b| distance(a.2).total_cmp(&distance(b.2)));
         sources.truncate(MAX_DIRECT_SOURCES);
         sources.sort_by_key(|source| source.0);
         sources

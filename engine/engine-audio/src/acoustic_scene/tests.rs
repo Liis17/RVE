@@ -295,3 +295,28 @@ fn group_meshes_carry_each_shape_material() {
     );
     assert_eq!(mesh.material_indices.len(), mesh.triangles.len());
 }
+
+#[test]
+fn clearing_group_modes_returns_a_switched_off_group_to_auto() {
+    let mut model = AcousticModel::new(2.0);
+    model.set_group_mode(group(Some(7), "house"), AcousticGroupMode::Off);
+    let house = vec![shape(
+        1,
+        Some(7),
+        "house",
+        Some(AcousticShapeRole::Proxy),
+        [50.0, 0.0, 0.0],
+    )];
+    model.set_shapes(house.clone(), generic);
+    assert!(model.plan().create.is_empty());
+
+    // A new world reuses handle 7 for another prefab instance with a "house" group.
+    model.clear_group_modes();
+    model.set_shapes(Vec::new(), generic);
+    model.set_shapes(house, generic);
+    let (_, created) = keys(&model.plan());
+    assert_eq!(
+        created,
+        HashSet::from([MeshKey::Group(group(Some(7), "house"), Role::Proxy)])
+    );
+}

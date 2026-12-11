@@ -843,3 +843,39 @@ return Script
     assert!(rve.get::<bool>("__shape").unwrap());
     assert!(!rve.get::<bool>("__probes").unwrap());
 }
+
+#[test]
+fn object_acoustic_group_targets_the_nearest_house_inside_a_street_prefab() {
+    let street = "[[assets]]\npath = \"/prefabs/hall.rveprefab\"\n[[objects]]\nid = \"street\"\n[[instances]]\nid = \"north\"\nparent = \"street\"\nprefab = \"/prefabs/hall.rveprefab\"\n[[instances]]\nid = \"south\"\nparent = \"street\"\nprefab = \"/prefabs/hall.rveprefab\"\n";
+    let text = "[[assets]]\npath = \"/prefabs/street.rveprefab\"\n[[assets]]\npath = \"/player.lua\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"silent\"\n[[objects.lite_scripts]]\npath = \"/player.lua\"\n[[instances]]\nid = \"main\"\nprefab = \"/prefabs/street.rveprefab\"\n";
+    let document = SceneDocument::parse("test.rvescene", text).unwrap();
+    let expanded = engine_scene::prefab::expand(&document, &mut |path| {
+        let (label, text) = match path.as_str() {
+            "prefabs/hall.rveprefab" => ("/prefabs/hall.rveprefab", HALL_PREFAB),
+            _ => ("/prefabs/street.rveprefab", street),
+        };
+        SceneDocument::parse_prefab(label, text)
+    })
+    .unwrap()
+    .document;
+    let mut world = World::from_document(&expanded).unwrap();
+    let sources = BTreeMap::from([(
+        "player.lua".to_owned(),
+        "local Script = {}\nfunction Script:on_update()\n  rve.find(\"main.north.wall\"):set_acoustic_group(\"hall\", \"off\")\nend\nreturn Script\n"
+            .to_owned(),
+    )]);
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(
+        host.drain_audio_requests(),
+        [AudioRequest::SetAcousticGroup {
+            instance: world.handle("main.north"),
+            name: "hall".to_owned(),
+            mode: engine_scene::AcousticGroupMode::Off,
+        }]
+    );
+    assert!(
+        warnings(&mut host).is_empty(),
+        "the north house has the group"
+    );
+}

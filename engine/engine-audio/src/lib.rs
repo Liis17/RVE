@@ -221,11 +221,13 @@ impl Default for Lanes {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LaneSlot {
     voice: VoiceId,
+    /// Голос пространственный: только такие полосы получают direct-симуляцию.
+    spatial: bool,
 }
 
 impl Lanes {
     /// Выделяет слот излучателя, не вытесняя уже живой логический голос.
-    fn allocate(&mut self, voice: VoiceId) -> Result<usize, AudioError> {
+    fn allocate(&mut self, voice: VoiceId, spatial: bool) -> Result<usize, AudioError> {
         if self.slots.iter().flatten().any(|slot| slot.voice == voice) {
             return Err(AudioError::NoFreeVoice);
         }
@@ -234,7 +236,7 @@ impl Lanes {
             .iter()
             .position(Option::is_none)
             .ok_or(AudioError::NoFreeVoice)?;
-        self.slots[index] = Some(LaneSlot { voice });
+        self.slots[index] = Some(LaneSlot { voice, spatial });
         Ok(index)
     }
 
@@ -252,13 +254,12 @@ impl Lanes {
         Some(index)
     }
 
-    /// Lanes held by logical voices.
-    pub(crate) fn occupied(&self) -> Vec<(usize, VoiceId)> {
+    /// Lanes held by spatial logical voices.
+    pub(crate) fn spatial_lanes(&self) -> impl Iterator<Item = usize> + '_ {
         self.slots
             .iter()
             .enumerate()
-            .filter_map(|(lane, slot)| slot.map(|slot| (lane, slot.voice)))
-            .collect()
+            .filter_map(|(lane, slot)| slot.filter(|slot| slot.spatial).map(|_| lane))
     }
 
     fn slot_of(&self, voice: VoiceId) -> Option<usize> {
@@ -332,7 +333,8 @@ impl AudioHandle {
         mix_error: Option<String>,
     ) -> Result<(), AudioError> {
         let mut lanes = self.locked();
-        let emitter = lanes.allocate(voice)?;
+        let spatial = position.is_some();
+        let emitter = lanes.allocate(voice, spatial)?;
         self.spatial.renew_lane(emitter);
         if let Some(position) = position {
             self.spatial.set_emitter(emitter, position);
@@ -351,6 +353,10 @@ impl AudioHandle {
         });
         if sent.is_err() {
             lanes.rollback(emitter, voice);
+        } else if spatial {
+            let _ = self
+                .acoustics
+                .send(acoustics::AcousticCommand::SourceStarted);
         }
         sent
     }
@@ -386,7 +392,8 @@ impl AudioHandle {
         position: Option<[f32; 3]>,
     ) -> Result<(), AudioError> {
         let mut lanes = self.locked();
-        let emitter = lanes.allocate(voice)?;
+        let spatial = request.spatial.is_some();
+        let emitter = lanes.allocate(voice, spatial)?;
         self.spatial.renew_lane(emitter);
         if let Some(position) = position {
             self.spatial.set_emitter(emitter, position);
@@ -399,6 +406,10 @@ impl AudioHandle {
         });
         if sent.is_err() {
             lanes.rollback(emitter, voice);
+        } else if spatial {
+            let _ = self
+                .acoustics
+                .send(acoustics::AcousticCommand::SourceStarted);
         }
         sent
     }
@@ -513,6 +524,19 @@ impl AudioHandle {
             acoustics::group_key(instance, name),
             mode,
         ));
+    }
+
+    /// Whether a `rve-acoustics` thread receives acoustic commands.
+    pub(crate) fn acoustics_running(&self) -> bool {
+        !self.acoustics.is_disconnected()
+    }
+
+    /// After the world is replaced: every acoustic group returns to `auto` and materials are
+    /// read again.
+    pub(crate) fn acoustic_world_replaced(&self) {
+        let _ = self
+            .acoustics
+            .send(acoustics::AcousticCommand::WorldReplaced);
     }
 
     /// Забирает накопившиеся события. Вызывать из одного владельца.
