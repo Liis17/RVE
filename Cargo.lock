@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1313,6 +1313,7 @@ dependencies = [
  "engine-scene",
  "engine-scene-render",
  "engine-script",
+ "engine-terrain",
  "engine-ui",
  "engine-window",
  "epaint",

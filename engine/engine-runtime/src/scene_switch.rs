@@ -27,7 +27,7 @@ use engine_script::{ScriptHost, ScriptTime};
 
 use crate::game_ui::{PreparedUi, UiRegistry};
 use crate::module_host::{ModuleHost, panic_message};
-use crate::pipeline::{GpuSceneTable, SpawnPhysics, detach_object_render_data};
+use crate::pipeline::{GpuSceneTable, SpawnPhysics, TerrainResourceKey, detach_object_render_data};
 use crate::prefabs::LoadError;
 use crate::prefabs::{ParticleRequest, PrefabLoads, RenderResourceRequest};
 use crate::scene::{
@@ -397,6 +397,7 @@ pub(crate) struct SceneGpuIds {
     pub skins: HashSet<SkinId>,
     pub screen_shaders: HashSet<ScreenShaderId>,
     pub color_luts: HashSet<ColorLutId>,
+    pub terrains: HashSet<TerrainResourceKey>,
     pub ui_scene_owners: HashSet<u64>,
     /// Scene generations that own cached particle textures.
     pub cache_owners: HashSet<u64>,
@@ -429,6 +430,8 @@ impl SceneGpuIds {
         ids.screen_shaders
             .extend(table.screen_shaders.values().copied());
         ids.color_luts.extend(table.color_luts.values().copied());
+        ids.terrains
+            .extend(table.terrains.values().map(|(key, _)| key.clone()));
         ids.ui_scene_owners
             .extend(table.ui_scene_owners.iter().copied());
         ids.cache_owners
@@ -444,6 +447,7 @@ impl SceneGpuIds {
             && self.skins.is_empty()
             && self.screen_shaders.is_empty()
             && self.color_luts.is_empty()
+            && self.terrains.is_empty()
             && self.ui_scene_owners.is_empty()
             && self.cache_owners.is_empty()
     }
@@ -455,6 +459,7 @@ impl SceneGpuIds {
         self.screen_shaders
             .extend(other.screen_shaders.iter().copied());
         self.color_luts.extend(other.color_luts.iter().copied());
+        self.terrains.extend(other.terrains.iter().cloned());
         self.ui_scene_owners
             .extend(other.ui_scene_owners.iter().copied());
         self.cache_owners.extend(other.cache_owners.iter().copied());
@@ -468,6 +473,7 @@ impl SceneGpuIds {
             skins: difference(&self.skins, &live.skins),
             screen_shaders: difference(&self.screen_shaders, &live.screen_shaders),
             color_luts: difference(&self.color_luts, &live.color_luts),
+            terrains: self.terrains.difference(&live.terrains).cloned().collect(),
             ui_scene_owners: difference(&self.ui_scene_owners, &live.ui_scene_owners),
             cache_owners: difference(&self.cache_owners, &live.cache_owners),
         }
@@ -480,6 +486,11 @@ impl SceneGpuIds {
             skins: overlap(&self.skins, &live.skins),
             screen_shaders: overlap(&self.screen_shaders, &live.screen_shaders),
             color_luts: overlap(&self.color_luts, &live.color_luts),
+            terrains: self
+                .terrains
+                .intersection(&live.terrains)
+                .cloned()
+                .collect(),
             ui_scene_owners: overlap(&self.ui_scene_owners, &live.ui_scene_owners),
             cache_owners: overlap(&self.cache_owners, &live.cache_owners),
         }
@@ -766,6 +777,9 @@ impl SceneSwitch {
         let lut_paths = color_lut_paths(ctx.world);
         gpu.color_luts.retain(|path, _| lut_paths.contains(path));
         gpu.color_luts.extend(table.color_luts);
+        // Terrain components cannot survive a scene replacement, so the new table owns exactly
+        // the terrain resources referenced by the replacement scene.
+        gpu.terrains = table.terrains;
         gpu.ui_scene_owners.extend(table.ui_scene_owners);
 
         ctx.animation.replace_objects(
@@ -824,7 +838,7 @@ fn rekey<V>(
 
 #[cfg(test)]
 mod tests {
-    use super::{SceneGpuIds, difference, overlap};
+    use super::{SceneGpuIds, TerrainResourceKey, difference, overlap};
     use std::collections::HashSet;
 
     fn set(values: &[usize]) -> HashSet<usize> {
@@ -856,6 +870,26 @@ mod tests {
 
         assert_eq!(old.minus(&new).ui_scene_owners, HashSet::from([4]));
         assert!(old.intersect(&new).ui_scene_owners.is_empty());
+    }
+
+    #[test]
+    fn terrain_resource_keys_follow_scene_id_set_operations() {
+        let old_key = TerrainResourceKey {
+            owner: 1,
+            path: "terrain/old.rveterrain".to_owned(),
+        };
+        let live_key = TerrainResourceKey {
+            owner: 2,
+            path: "terrain/shared.rveterrain".to_owned(),
+        };
+        let mut owned = SceneGpuIds::default();
+        owned.terrains.extend([old_key.clone(), live_key.clone()]);
+        let mut live = SceneGpuIds::default();
+        live.terrains.insert(live_key.clone());
+
+        assert_eq!(owned.minus(&live).terrains, HashSet::from([old_key]));
+        assert_eq!(owned.intersect(&live).terrains, HashSet::from([live_key]));
+        assert!(!owned.is_empty());
     }
 }
 
@@ -1287,6 +1321,11 @@ return Script
         unsafe { std::mem::transmute(value) }
     }
 
+    fn fake_terrain(value: usize) -> engine_render::TerrainId {
+        // SAFETY: TerrainId is a usize newtype; tests only compare the fake id in ownership tables.
+        unsafe { std::mem::transmute(value) }
+    }
+
     fn sorted(names: &[&str]) -> Vec<String> {
         let mut names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
         names.sort();
@@ -1361,6 +1400,14 @@ return Script
             rig.world.handle("camera").unwrap(),
             vec![vec![(fake_mesh(1), fake_material(7))]],
         );
+        let active_terrain = TerrainResourceKey {
+            owner: 0,
+            path: "terrain/active.rveterrain".to_owned(),
+        };
+        active.terrains.insert(
+            active_terrain.path.clone(),
+            (active_terrain, fake_terrain(1)),
+        );
         rig.adopt_gpu(active);
 
         let stale_request = rig.switch.begin("levels/b.rvescene");
@@ -1371,6 +1418,14 @@ return Script
         rig.complete_request(current_request)
             .expect("second scene CPU preparation");
         let mut uploaded = GpuSceneTable::default();
+        let stale_terrain = TerrainResourceKey {
+            owner: stale.generation,
+            path: "terrain/stale.rveterrain".to_owned(),
+        };
+        uploaded.terrains.insert(
+            stale_terrain.path.clone(),
+            (stale_terrain.clone(), fake_terrain(2)),
+        );
         uploaded.prefabs.insert(
             "prefabs/stale.rveprefab".to_owned(),
             vec![
@@ -1401,6 +1456,7 @@ return Script
         );
         assert_eq!(releases[0].materials, HashSet::from([fake_material(8)]));
         assert_eq!(releases[0].cache_owners, HashSet::from([99]));
+        assert_eq!(releases[0].terrains, HashSet::from([stale_terrain]));
     }
 
     #[test]
@@ -1751,7 +1807,25 @@ return Script
     #[test]
     fn failed_commit_releases_every_resource_of_its_upload_including_screen_shaders() {
         let mut rig = Rig::new();
+        let active_key = TerrainResourceKey {
+            owner: 0,
+            path: "terrain/active.rveterrain".to_owned(),
+        };
+        let mut active = GpuSceneTable::default();
+        active.terrains.insert(
+            active_key.path.clone(),
+            (active_key.clone(), fake_terrain(20)),
+        );
+        rig.adopt_gpu(active);
         let mut table = GpuSceneTable::default();
+        let rejected_key = TerrainResourceKey {
+            owner: 1,
+            path: "terrain/rejected.rveterrain".to_owned(),
+        };
+        table.terrains.insert(
+            rejected_key.path.clone(),
+            (rejected_key.clone(), fake_terrain(21)),
+        );
         table.prefabs.insert(
             "prefabs/x.rveprefab".to_owned(),
             vec![vec![vec![(fake_mesh(11), fake_material(11))]]],
@@ -1775,8 +1849,61 @@ return Script
         assert_eq!(released[0].screen_shaders, HashSet::from([fake_shader(10)]));
         assert_eq!(released[0].color_luts, HashSet::from([fake_lut(12)]));
         assert_eq!(released[0].ui_scene_owners, HashSet::from([1]));
+        assert_eq!(released[0].terrains, HashSet::from([rejected_key]));
+        assert!(rig.gpu.terrains.contains_key(&active_key.path));
         assert!(rig.gpu.screen_shaders.is_empty());
         assert!(rig.gpu.color_luts.is_empty());
+        assert!(rig.commit().is_empty());
+        assert!(rig.released().is_empty(), "failed upload is released once");
+    }
+
+    #[test]
+    fn scene_changes_release_old_terrain_once_and_keep_the_active_generation() {
+        let mut rig = Rig::new();
+        let first_key = TerrainResourceKey {
+            owner: 0,
+            path: "terrain/first.rveterrain".to_owned(),
+        };
+        let mut first = GpuSceneTable::default();
+        first.terrains.insert(
+            first_key.path.clone(),
+            (first_key.clone(), fake_terrain(30)),
+        );
+        rig.adopt_gpu(first);
+
+        for (index, scene_path) in ["levels/b.rvescene", "levels/c.rvescene"]
+            .into_iter()
+            .enumerate()
+        {
+            let key = TerrainResourceKey {
+                owner: (index + 1) as u64,
+                path: format!("terrain/{index}.rveterrain"),
+            };
+            let mut table = GpuSceneTable::default();
+            table
+                .terrains
+                .insert(key.path.clone(), (key.clone(), fake_terrain(31 + index)));
+            rig.load_with_table(scene_path, table).unwrap();
+            assert!(rig.commit().is_empty(), "{scene_path}");
+
+            let releases = rig.released();
+            assert_eq!(releases.len(), 1, "{scene_path}: {releases:?}");
+            let expected = if index == 0 {
+                first_key.clone()
+            } else {
+                TerrainResourceKey {
+                    owner: index as u64,
+                    path: format!("terrain/{}.rveterrain", index - 1),
+                }
+            };
+            assert_eq!(releases[0].terrains, HashSet::from([expected]));
+            assert!(rig.gpu.terrains.contains_key(&key.path));
+            assert!(rig.commit().is_empty());
+            assert!(
+                rig.released().is_empty(),
+                "{scene_path}: no duplicate release"
+            );
+        }
     }
 
     #[test]

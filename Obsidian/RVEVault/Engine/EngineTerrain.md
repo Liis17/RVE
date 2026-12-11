@@ -4,7 +4,7 @@ Parent: [[Index]]
 
 ## Назначение
 
-`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; потребители — `sandbox` (сцена `--scene terrain`) и `engine-scene-render` (перевод чанков и материалов в renderer types). Версию `0.2.0` публикует `engine_terrain::VERSION`.
+`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; потребители — `sandbox` (сцена `--scene terrain`), `engine-scene-render` (перевод чанков и материалов в renderer types) и `engine-runtime` (загрузка сцены). Версию `0.2.0` публикует `engine_terrain::VERSION`.
 
 ## Источники
 
@@ -63,6 +63,6 @@ Parent: [[Index]]
 ## Роадмап тирейна
 
 - Фаза 2: sandbox переводит `Terrain` в `TerrainChunkData` (рамка 259², палитра, веса) и отправляет изменённый чанк вместе с соседями, у которых изменилась рамка, одной группой. Замена и удаление чанка — в сценарии sandbox.
-- Фаза 3: формат `.rveterrain` v2 и CPU API готовы. Компонент сцены, преобразование данных, runtime и упаковка подключаются последующими этапами интеграции; renderer по-прежнему получает срезы через `engine-scene-render`.
+- Фаза 3: сцена хранит ссылку на `.rveterrain`; runtime загружает каждый уникальный ресурс, его чанки и карты слоёв, проверяет швы и создаёт общий GPU-ресурс на путь. Headless загружает те же CPU-данные без GPU. `rve-build` проверяет и упаковывает зависимости на следующем этапе; renderer по-прежнему получает срезы через `engine-scene-render`.
 - Фаза 10: camera-relative координаты. До неё `Terrain` и renderer работают в мировых f32 (см. [[Engine/EngineRender]], раздел «Тирейн»).
 - Граница: `engine-render` не зависит от `engine-terrain`. Данные идут `Terrain` → вызывающая сторона → renderer.
