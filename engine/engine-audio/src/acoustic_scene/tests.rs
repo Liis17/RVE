@@ -24,7 +24,7 @@ pub(crate) fn shape(
 ) -> AcousticShapeInstance {
     AcousticShapeInstance {
         object: handle(object),
-        instance: instance.map(handle),
+        instance: instance.map(|index| format!("instance-{index}")),
         shape: AcousticShapeComponent {
             group: group.to_owned(),
             role,
@@ -40,7 +40,7 @@ fn generic(_: &str) -> AcousticMaterialAsset {
 
 fn group(instance: Option<u64>, name: &str) -> AcousticGroupKey {
     AcousticGroupKey {
-        instance: instance.map(handle),
+        instance: instance.map(|index| format!("instance-{index}")),
         name: name.to_owned(),
     }
 }

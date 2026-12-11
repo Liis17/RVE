@@ -2705,7 +2705,6 @@ fn spawn_play_process(
             temp_files.first().map(PathBuf::as_path),
             network_args,
         ),
-        current_dir: Some(root.join("Assets")),
         password,
         temp_files: temp_files.clone(),
         env: Vec::new(),

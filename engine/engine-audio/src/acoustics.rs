@@ -71,7 +71,7 @@ pub(crate) enum AcousticCommand {
         shapes: Vec<AcousticShapeInstance>,
         probes: Vec<AcousticBakeProbeVolume>,
     },
-    BakedDataPath(Option<std::path::PathBuf>),
+    BakedData(Option<Vec<u8>>),
     GroupMode(AcousticGroupKey, AcousticGroupMode),
     /// A spatial voice started: wakes the thread so its direct path runs without waiting for
     /// the next period.
@@ -106,7 +106,6 @@ pub(crate) struct Simulation {
     geometry_unchanged: bool,
     geometry_ready: bool,
     force_baked_refresh: bool,
-    bake_path: Option<std::path::PathBuf>,
     bake_bytes: Option<Vec<u8>>,
     baked: Option<BakedAcoustics>,
     bake_warning_emitted: bool,
@@ -143,7 +142,6 @@ impl Simulation {
             geometry_unchanged: true,
             geometry_ready: false,
             force_baked_refresh: false,
-            bake_path: None,
             bake_bytes: None,
             baked: None,
             bake_warning_emitted: false,
@@ -168,7 +166,7 @@ impl Simulation {
             AcousticCommand::Geometry { shapes, probes } => {
                 self.replace_geometry(shapes, Some(probes));
             }
-            AcousticCommand::BakedDataPath(path) => self.set_bake_path(path),
+            AcousticCommand::BakedData(bytes) => self.set_baked_data(bytes),
             AcousticCommand::GroupMode(key, mode) => self.model.set_group_mode(key, mode),
             AcousticCommand::WorldReplaced => {
                 self.model.clear_group_modes();
@@ -177,7 +175,6 @@ impl Simulation {
                 self.geometry_snapshot = None;
                 self.geometry_unchanged = true;
                 self.geometry_ready = false;
-                self.bake_path = None;
                 self.bake_bytes = None;
                 self.baked = None;
                 self.bake_warning_emitted = false;
@@ -235,22 +232,10 @@ impl Simulation {
         self.refresh_baked();
     }
 
-    fn set_bake_path(&mut self, path: Option<std::path::PathBuf>) {
+    fn set_baked_data(&mut self, bytes: Option<Vec<u8>>) {
         self.force_baked_refresh = true;
-        self.bake_path = path;
-        self.bake_bytes = None;
+        self.bake_bytes = bytes;
         self.baked = None;
-        let Some(path) = self.bake_path.as_ref() else {
-            return;
-        };
-        match std::fs::read(path) {
-            Ok(bytes) => self.bake_bytes = Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-            Err(error) => {
-                self.warn_bake_once(format!("failed to read {}: {error}", path.display()));
-                return;
-            }
-        }
         self.refresh_baked();
     }
 
@@ -519,10 +504,7 @@ pub(crate) fn spawn(
 }
 
 /// Group modes that scripts set by name; unknown names are kept for shapes that appear later.
-pub(crate) fn group_key(
-    instance: Option<engine_scene::ObjectHandle>,
-    name: &str,
-) -> AcousticGroupKey {
+pub(crate) fn group_key(instance: Option<String>, name: &str) -> AcousticGroupKey {
     AcousticGroupKey {
         instance,
         name: name.to_owned(),

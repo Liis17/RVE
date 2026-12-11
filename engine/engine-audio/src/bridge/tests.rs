@@ -1,9 +1,14 @@
 use super::*;
 use crate::{AudioHandle, Command};
+use engine_files::VirtualPath;
+use engine_pak::{ArchiveWriter, WriterOptions};
+use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
 use engine_scene::{AudioGroup, ClipParams, SceneDocument, VoiceId, World};
 use flume::{Receiver, Sender};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const SCENE: &str = r#"
@@ -60,6 +65,8 @@ fn world(text: &str) -> World {
     let document = SceneDocument::parse("scenes/test.rvescene", text).unwrap();
     World::from_document(&document).unwrap()
 }
+
+static NEXT_BAKE_RESOURCE_ROOT: AtomicU64 = AtomicU64::new(0);
 
 fn voice(id: u64) -> VoiceId {
     VoiceId::from_raw(id).expect("тестовый id ненулевой")
@@ -1443,7 +1450,7 @@ fn acoustic_shapes_follow_moves_deactivation_and_bridge_drop() {
 }
 
 #[test]
-fn bridge_sends_probe_volumes_and_scene_adjacent_bake_path() {
+fn bridge_sends_probe_volumes_and_clears_previous_baked_data() {
     let (handle, commands) = AudioHandle::detached_acoustics();
     let mut bridge = AudioBridge::new_with_seed(handle, 1);
     let world = world(
@@ -1457,13 +1464,77 @@ fn bridge_sends_probe_volumes_and_scene_adjacent_bake_path() {
         messages.as_slice(),
         [
             crate::acoustics::AcousticCommand::WorldReplaced,
-            crate::acoustics::AcousticCommand::BakedDataPath(Some(path)),
+            crate::acoustics::AcousticCommand::BakedData(None),
             crate::acoustics::AcousticCommand::Geometry { shapes, probes }
-        ] if path == std::path::Path::new("scenes/test.rveacoustics")
-            && shapes.is_empty()
+        ] if shapes.is_empty()
             && probes.len() == 1
             && probes[0].component.spacing == 1.0
     ));
+}
+
+#[test]
+fn play_bridge_reads_sidecars_from_loose_and_packed_project_resources() {
+    const SOURCE: &str = "[[objects]]\nid = \"camera\"\n[objects.camera]\n";
+    let bytes = [9, 8, 7, 6, 5];
+    for packed in [false, true] {
+        let root = std::env::temp_dir().join(format!(
+            "rve-audio-bake-resource-{}-{}",
+            std::process::id(),
+            NEXT_BAKE_RESOURCE_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("scenes")).unwrap();
+        if packed {
+            let mut archive = ArchiveWriter::new(
+                File::create(root.join("assets.rvepak")).unwrap(),
+                WriterOptions::default(),
+            )
+            .unwrap();
+            archive
+                .add_local(
+                    VirtualPath::parse("scenes/test.rveacoustics").unwrap(),
+                    bytes.as_slice(),
+                    None,
+                )
+                .unwrap();
+            archive.finish().unwrap();
+        } else {
+            fs::write(root.join("scenes/test.rveacoustics"), bytes).unwrap();
+        }
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: root.clone(),
+            source_mode: if packed {
+                SourceMode::Auto
+            } else {
+                SourceMode::Loose
+            },
+            worker_count: 1,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let (handle, commands) = AudioHandle::detached_acoustics();
+        let mut bridge = AudioBridge::new_with_seed(handle, 1).with_resources(resources.handle());
+        let world = world(SOURCE);
+        bridge.start(&world, &SoundEventCatalog::default());
+        let loaded = commands.try_iter().find_map(|command| match command {
+            crate::acoustics::AcousticCommand::BakedData(Some(bytes)) => Some(bytes),
+            _ => None,
+        });
+        assert_eq!(loaded.as_deref(), Some(bytes.as_slice()));
+        drop(bridge);
+        resources.shutdown().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn bounded_baked_resource_read_requests_at_most_max_plus_one_bytes() {
+    let mut requested = None;
+    let result = read_bounded_resource(100, 4, |range| {
+        requested = Some(range.clone());
+        Ok(vec![0; range.end as usize])
+    });
+    assert!(result.is_err());
+    assert_eq!(requested, Some(0..5));
 }
 
 #[test]
@@ -1523,7 +1594,7 @@ fn script_spatializer_and_acoustic_group_requests_reach_the_audio_handle() {
             ),
             (
                 crate::acoustic_scene::AcousticGroupKey {
-                    instance: Some(wall),
+                    instance: Some("wall".to_owned()),
                     name: "house".to_owned()
                 },
                 crate::AcousticGroupMode::Off
@@ -1554,13 +1625,13 @@ fn nested_house_prefabs_in_a_street_form_independent_acoustic_groups() {
     let snapshots = acoustic_snapshots(&commands);
     let groups: Vec<_> = snapshots[0]
         .iter()
-        .map(|shape| crate::acoustics::group_key(shape.instance, &shape.shape.group))
+        .map(|shape| crate::acoustics::group_key(shape.instance.clone(), &shape.shape.group))
         .collect();
-    let house_of = |id: &str| Some(world.handle(id).unwrap());
+    let house_of = |id: &str| Some(id.to_owned());
     assert_eq!(
         snapshots[0]
             .iter()
-            .map(|shape| shape.instance)
+            .map(|shape| shape.instance.clone())
             .collect::<Vec<_>>(),
         [house_of("main.north"), house_of("main.south")]
     );

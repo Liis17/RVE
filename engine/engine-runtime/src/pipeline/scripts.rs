@@ -273,7 +273,7 @@ pub(crate) fn scripts_thread(
         elapsed: 0.0,
         frame: frame_number,
     };
-    if let Some(handle) = audio.as_ref() {
+    if let Some((handle, _)) = audio.as_ref() {
         preload_prefab_sounds(handle, &prefabs.templates, &sound_events);
     }
     let mut published_cursor = None;
@@ -282,7 +282,9 @@ pub(crate) fn scripts_thread(
     let mut particle_commands = scripts.drain_particle_commands();
     print_script_events(scripts.drain_events());
     publish_script_cursor(&scripts, &cursor, &mut published_cursor);
-    let mut audio = audio.map(engine_audio::AudioBridge::new);
+    let mut audio = audio.map(|(handle, resources)| {
+        engine_audio::AudioBridge::new(handle).with_resources(resources)
+    });
     if let Some(audio) = audio.as_mut() {
         // Матрицы до первого кадра не посчитаны; play_on_start берёт позиции из них.
         world.recalculate_world_matrices();

@@ -8,15 +8,15 @@ use engine_scene::{
 };
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const ACOUSTIC_BAKE_FORMAT_VERSION: u32 = 1;
 pub const MAX_ACOUSTIC_BAKE_STATES: usize = 8;
 const MAGIC: &[u8; 8] = b"RVEACST\0";
-const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_BATCHES: usize = 65_536;
 const BAKE_RAYS: u32 = 4096;
 const BAKE_DIFFUSE_SAMPLES: u32 = 32;
@@ -180,7 +180,10 @@ pub fn snapshot_acoustic_bake_inputs(
             shapes.push(AcousticBakeShape {
                 geometry: AcousticShapeInstance {
                     object: object.handle,
-                    instance: world.nearest_prefab_instance(object.handle),
+                    instance: world
+                        .nearest_prefab_instance(object.handle)
+                        .and_then(|instance| world.object(instance))
+                        .map(|instance| instance.id.clone()),
                     shape: shape.clone(),
                     transform,
                 },
@@ -269,14 +272,13 @@ fn shape_bytes(shape: &AcousticBakeShape) -> Vec<u8> {
     if component.group.is_empty() {
         bytes.extend_from_slice(&0_u64.to_le_bytes());
     } else {
-        bytes.extend_from_slice(
-            &shape
-                .geometry
-                .instance
-                .and_then(ObjectHandle::to_abi)
-                .unwrap_or_default()
-                .to_le_bytes(),
-        );
+        match &shape.geometry.instance {
+            Some(instance) => {
+                bytes.push(1);
+                push_string(&mut bytes, instance);
+            }
+            None => bytes.push(0),
+        }
     }
     for value in shape.geometry.transform {
         push_f32(&mut bytes, value);
@@ -338,18 +340,19 @@ impl AcousticBakeStateKey {
     }
 
     pub(crate) fn from_group_roles(
-        roles: impl IntoIterator<Item = (Option<ObjectHandle>, String, AcousticShapeRole)>,
+        roles: impl IntoIterator<Item = (Option<String>, String, AcousticShapeRole)>,
     ) -> Self {
         let mut entries = roles
             .into_iter()
             .map(|(instance, name, role)| {
                 let mut bytes = Vec::new();
-                bytes.extend_from_slice(
-                    &instance
-                        .and_then(ObjectHandle::to_abi)
-                        .unwrap_or_default()
-                        .to_le_bytes(),
-                );
+                match instance {
+                    Some(instance) => {
+                        bytes.push(1);
+                        push_string(&mut bytes, &instance);
+                    }
+                    None => bytes.push(0),
+                }
                 push_string(&mut bytes, &name);
                 bytes.push(match role {
                     AcousticShapeRole::Detail => 1,
@@ -629,6 +632,26 @@ pub fn acoustic_bake_sidecar_path(scene_path: &Path) -> Option<PathBuf> {
         .then(|| scene_path.with_extension("rveacoustics"))
 }
 
+/// Reads a `.rveacoustics` sidecar without allocating more than its supported size.
+pub fn read_baked_acoustics_file(path: &Path) -> io::Result<Vec<u8>> {
+    read_limited(fs::File::open(path)?, MAX_FILE_BYTES)
+}
+
+fn read_limited(reader: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let read_limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    reader.take(read_limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ".rveacoustics exceeds the supported file size",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Writes to a sibling temporary file and publishes it with a rename only if `is_current`
 /// remains true through the write.
 pub fn write_baked_acoustics_atomic(
@@ -682,9 +705,15 @@ impl Drop for TempFileGuard {
 
 #[derive(Default)]
 struct CancellationState {
-    cancelled: AtomicBool,
-    finished: Mutex<bool>,
+    status: Mutex<CancellationStatus>,
     wake: Condvar,
+}
+
+#[derive(Default)]
+struct CancellationStatus {
+    cancelled: bool,
+    started: bool,
+    finished: bool,
 }
 
 #[derive(Clone, Default)]
@@ -698,12 +727,31 @@ impl AcousticBakeCancellation {
     }
 
     pub fn cancel(&self) {
-        self.state.cancelled.store(true, Ordering::Release);
+        let mut state = self
+            .state
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.cancelled = true;
         self.state.wake.notify_all();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.state.cancelled.load(Ordering::Acquire)
+        self.state
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .cancelled
+    }
+
+    pub(crate) fn native_bake_started(&self) {
+        let mut state = self
+            .state
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.started = true;
+        self.state.wake.notify_all();
     }
 
     pub(crate) fn run_native_bake(
@@ -712,37 +760,66 @@ impl AcousticBakeCancellation {
         context: *mut std::ffi::c_void,
         bake: impl FnOnce(),
     ) {
-        *self
-            .state
-            .finished
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = false;
+        self.run_native_bake_inner(cancel_bake, context, || {}, bake);
+    }
+
+    #[cfg(test)]
+    fn run_native_bake_with_wait_hook(
+        &self,
+        cancel_bake: crate::steam::ffi::IplReflectionsBakerCancelBakeFn,
+        context: *mut std::ffi::c_void,
+        before_wait: impl FnMut() + Send + 'static,
+        bake: impl FnOnce(),
+    ) {
+        self.run_native_bake_inner(cancel_bake, context, before_wait, bake);
+    }
+
+    fn run_native_bake_inner(
+        &self,
+        cancel_bake: crate::steam::ffi::IplReflectionsBakerCancelBakeFn,
+        context: *mut std::ffi::c_void,
+        mut before_wait: impl FnMut() + Send + 'static,
+        bake: impl FnOnce(),
+    ) {
+        {
+            let mut state = self
+                .state
+                .status
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.cancelled {
+                return;
+            }
+            state.started = false;
+            state.finished = false;
+        }
         let state = Arc::clone(&self.state);
         let context = context as usize;
         std::thread::scope(|scope| {
             let watcher = scope.spawn(move || {
-                let mut finished = state
-                    .finished
+                let mut status = state
+                    .status
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                while !*finished && !state.cancelled.load(Ordering::Acquire) {
-                    finished = state
+                while !status.finished && !(status.cancelled && status.started) {
+                    before_wait();
+                    status = state
                         .wake
-                        .wait(finished)
+                        .wait(status)
                         .unwrap_or_else(|error| error.into_inner());
                 }
-                if !*finished && state.cancelled.load(Ordering::Acquire) {
-                    drop(finished);
+                if !status.finished && status.cancelled && status.started {
+                    drop(status);
                     // The bake thread owns the context until this scoped watcher is joined.
                     unsafe { cancel_bake(context as *mut std::ffi::c_void) };
                 }
             });
             bake();
-            *self
-                .state
-                .finished
+            self.state
+                .status
                 .lock()
-                .unwrap_or_else(|error| error.into_inner()) = true;
+                .unwrap_or_else(|error| error.into_inner())
+                .finished = true;
             self.state.wake.notify_all();
             let _ = watcher.join();
         });
@@ -761,6 +838,37 @@ mod tests {
     fn world(source: &str) -> World {
         let document = SceneDocument::parse("scene.rvescene", source).unwrap();
         World::from_document(&document).unwrap()
+    }
+
+    fn prefab_world(unrelated_first: bool, persistent: bool) -> World {
+        const ROOM: &str = "[[objects]]\nid = \"room\"\n[[objects]]\nid = \"wall\"\nparent = \"room\"\n[objects.acoustic_shape]\nhalf_extents = [2.0, 2.0, 0.1]\ngroup = \"hall\"\nrole = \"detail\"\n";
+        const EMPTY: &str = "[[objects]]\nid = \"root\"\n";
+        let mut source = String::from(
+            "[[assets]]\npath = \"/prefabs/room.rveprefab\"\n[[assets]]\npath = \"/prefabs/empty.rveprefab\"\n",
+        );
+        if persistent {
+            source.push_str("[[objects]]\nid = \"keep\"\nkeep_on_load = true\n");
+        }
+        source.push_str(
+            "[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"probes\"\n[objects.acoustic_probes]\nhalf_extents = [3.0, 1.0, 3.0]\nspacing = 1.0\nheight = 1.5\n",
+        );
+        let instances = if unrelated_first {
+            "[[instances]]\nid = \"extra\"\nprefab = \"/prefabs/empty.rveprefab\"\n[[instances]]\nid = \"main\"\nprefab = \"/prefabs/room.rveprefab\"\n"
+        } else {
+            "[[instances]]\nid = \"main\"\nprefab = \"/prefabs/room.rveprefab\"\n[[instances]]\nid = \"extra\"\nprefab = \"/prefabs/empty.rveprefab\"\n"
+        };
+        source.push_str(instances);
+        let document = SceneDocument::parse("scene.rvescene", &source).unwrap();
+        let expanded = engine_scene::prefab::expand(&document, &mut |path| {
+            let prefab = match path.as_str() {
+                "prefabs/room.rveprefab" => ROOM,
+                "prefabs/empty.rveprefab" => EMPTY,
+                _ => panic!("unexpected prefab path: {path}"),
+            };
+            SceneDocument::parse_prefab(format!("/{path}"), prefab)
+        })
+        .unwrap();
+        World::from_document(&expanded.document).unwrap()
     }
 
     fn scene(name: &str, extra: &str) -> String {
@@ -804,8 +912,190 @@ mod tests {
         changed.shapes[0].geometry.shape.group.push_str("-changed");
         assert_ne!(base.input_hash(), changed.input_hash());
         changed = base.clone();
-        changed.shapes[0].geometry.instance = Some(ObjectHandle::from_abi(73).unwrap());
+        changed.shapes[0].geometry.instance = Some("prefab-instance".to_owned());
         assert_ne!(base.input_hash(), changed.input_hash());
+    }
+
+    #[test]
+    fn input_hash_ignores_instance_slot_changes_and_unrelated_object_order() {
+        let mut replaced = prefab_world(false, true);
+        let previous_instance = replaced.handle("main").unwrap();
+        let before =
+            snapshot_acoustic_bake_inputs(&replaced, AcousticBakeSettings::default(), material)
+                .unwrap();
+        let replacement = prefab_world(false, false);
+        replaced.replace_nonpersistent(replacement).unwrap();
+        let new_instance = replaced.handle("main").unwrap();
+        assert_ne!(previous_instance, new_instance);
+        let after =
+            snapshot_acoustic_bake_inputs(&replaced, AcousticBakeSettings::default(), material)
+                .unwrap();
+        assert_eq!(before.input_hash(), after.input_hash());
+
+        let ordered = snapshot_acoustic_bake_inputs(
+            &prefab_world(false, false),
+            AcousticBakeSettings::default(),
+            material,
+        )
+        .unwrap();
+        let reordered = snapshot_acoustic_bake_inputs(
+            &prefab_world(true, false),
+            AcousticBakeSettings::default(),
+            material,
+        )
+        .unwrap();
+        assert_eq!(ordered.shapes[0].geometry.instance.as_deref(), Some("main"));
+        assert_eq!(ordered.input_hash(), reordered.input_hash());
+    }
+
+    #[test]
+    fn bake_group_state_key_matches_the_runtime_key() {
+        let inputs = snapshot_acoustic_bake_inputs(
+            &prefab_world(false, false),
+            AcousticBakeSettings::default(),
+            material,
+        )
+        .unwrap();
+        let probe = crate::steam::ffi::IPLSphere {
+            center: crate::steam::ffi::IPLVector3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            radius: 0.1,
+        };
+        let bake_key = group_generated_probes_by_auto_state(&inputs, [probe])
+            .unwrap()
+            .remove(0)
+            .0;
+        let mut runtime =
+            crate::acoustic_scene::AcousticModel::new(inputs.settings.acoustic_group_margin);
+        runtime.set_shapes(
+            inputs
+                .shapes
+                .iter()
+                .map(|shape| shape.geometry.clone())
+                .collect(),
+            |_| AcousticMaterialAsset::default(),
+        );
+        runtime.set_listener([0.0; 3]);
+        runtime.plan();
+        assert_eq!(Some(bake_key), runtime.baked_state_key());
+    }
+
+    #[test]
+    fn bounded_sidecar_reader_stops_after_max_plus_one_bytes() {
+        let mut source = io::Cursor::new(vec![0; 16]);
+        let error = read_limited(&mut source, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(source.position(), 5);
+    }
+
+    #[test]
+    fn cancellation_before_native_start_skips_the_bake_and_native_cancel() {
+        unsafe extern "C" fn record_cancel(context: *mut std::ffi::c_void) {
+            // SAFETY: the test passes a live atomic for the duration of the synchronous call.
+            let called = unsafe { &*context.cast::<std::sync::atomic::AtomicBool>() };
+            called.store(true, Ordering::Release);
+        }
+
+        let cancellation = AcousticBakeCancellation::new();
+        cancellation.cancel();
+        let cancel_called = std::sync::atomic::AtomicBool::new(false);
+        let mut bake_started = false;
+        cancellation.run_native_bake(
+            record_cancel,
+            (&cancel_called as *const std::sync::atomic::AtomicBool)
+                .cast_mut()
+                .cast(),
+            || bake_started = true,
+        );
+        assert!(!bake_started);
+        assert!(!cancel_called.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancellation_before_native_start_is_delivered_after_the_bake_starts() {
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            Waiting,
+            Cancelled(bool),
+        }
+
+        struct FakeNativeBake {
+            started: std::sync::atomic::AtomicBool,
+            events: std::sync::mpsc::Sender<Event>,
+            release: std::sync::mpsc::Sender<()>,
+        }
+
+        unsafe extern "C" fn fake_cancel(context: *mut std::ffi::c_void) {
+            // SAFETY: the boxed fake backend stays alive until the scoped bake returns.
+            let backend = unsafe { &*context.cast::<FakeNativeBake>() };
+            let started = backend.started.load(Ordering::Acquire);
+            let _ = backend.events.send(Event::Cancelled(started));
+            let _ = backend.release.send(());
+        }
+
+        let cancellation = AcousticBakeCancellation::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        let wait_events_tx = events_tx.clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let start_release_tx = release_tx.clone();
+        let force_release_tx = release_tx.clone();
+        let backend = Box::new(FakeNativeBake {
+            started: std::sync::atomic::AtomicBool::new(false),
+            events: events_tx,
+            release: release_tx,
+        });
+        let context = (&*backend as *const FakeNativeBake)
+            .cast_mut()
+            .cast::<std::ffi::c_void>() as usize;
+        let worker_cancellation = cancellation.clone();
+        let worker = std::thread::spawn(move || {
+            let bake_cancellation = worker_cancellation.clone();
+            worker_cancellation.run_native_bake_with_wait_hook(
+                fake_cancel,
+                context as *mut std::ffi::c_void,
+                move || wait_events_tx.send(Event::Waiting).unwrap(),
+                move || {
+                    enter_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    backend.started.store(true, Ordering::Release);
+                    bake_cancellation.native_bake_started();
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                },
+            );
+        });
+        enter_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            events_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            Event::Waiting
+        );
+        cancellation.cancel();
+        let before_start = events_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .ok();
+        start_release_tx.send(()).unwrap();
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let after_start = match before_start.as_ref() {
+            Some(Event::Waiting) => events_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .ok(),
+            _ => None,
+        };
+        let _ = force_release_tx.send(());
+        worker.join().unwrap();
+        assert_eq!(before_start, Some(Event::Waiting));
+        assert_eq!(after_start, Some(Event::Cancelled(true)));
     }
 
     #[test]

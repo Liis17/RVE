@@ -264,6 +264,9 @@ impl AcousticSimulator for SteamSimulator {
         }
 
         let mut probe_batch = ptr::null_mut();
+        // The sidecar envelope and checksum are checked before this call, but they are not an
+        // authenticity or FlatBuffer memory-safety boundary. Treat project and release content
+        // as trusted: a forged body with a recomputed BLAKE3 digest can reach this native loader.
         let load_status =
             unsafe { (api.probe_batch_load)(self.context.handle, serialized, &mut probe_batch) };
         unsafe { (api.serialized_object_release)(&mut serialized) };

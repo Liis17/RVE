@@ -294,8 +294,6 @@ pub fn player_args(
 pub struct PlayerLaunch {
     pub program: PathBuf,
     pub args: Vec<OsString>,
-    /// Working directory for relative runtime sidecars such as `.rveacoustics`.
-    pub current_dir: Option<PathBuf>,
     /// Пароль комнаты; уходит сообщением `start`, в аргументы и переменные окружения не попадает.
     pub password: Option<String>,
     /// Временные файлы сессии; удаляются после выхода процесса.
@@ -323,7 +321,6 @@ pub(crate) fn test_stub_launch(mode: &str, temp_files: Vec<PathBuf>) -> PlayerLa
         ]
         .map(OsString::from)
         .to_vec(),
-        current_dir: None,
         password: Some("pa ss".to_owned()),
         temp_files,
         env: vec![(STUB_ENV.into(), mode.into())],
@@ -395,7 +392,6 @@ impl PlayProcess {
         let PlayerLaunch {
             program,
             args,
-            current_dir,
             password,
             temp_files,
             env,
@@ -408,9 +404,6 @@ impl PlayProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(current_dir) = current_dir.as_ref() {
-            command.current_dir(current_dir);
-        }
         let mut tree = ProcessTree::prepare(&mut command)?;
         let mut child = command.spawn()?;
         if let Err(error) = tree.attach(&child) {
@@ -1185,27 +1178,6 @@ mod tests {
     }
 
     #[test]
-    fn child_process_uses_the_configured_working_directory() {
-        let current_dir = std::env::temp_dir();
-        let mut launch = test_stub_launch("cwd", Vec::new());
-        launch.current_dir = Some(current_dir.clone());
-        let mut process =
-            PlayProcess::spawn(launch, now(), Arc::new(|| {})).expect("spawn test stub");
-        let events = drive_until(&mut process, |_, events| {
-            events
-                .iter()
-                .any(|event| matches!(event, PlayEvent::Log { text, .. } if text.contains("current dir:")))
-        });
-        assert!(events.iter().any(|event| matches!(
-            event,
-            PlayEvent::Log { text, .. } if text.contains("current dir:")
-                && text.ends_with(current_dir.file_name().unwrap().to_string_lossy().as_ref())
-        )));
-        process.request_stop(Instant::now());
-        drive_until(&mut process, |process, _| process.is_finished());
-    }
-
-    #[test]
     fn journal_keeps_a_bounded_window_and_counts_what_it_drops() {
         let (reader, _control_rx, log_rx, skipped) = test_reader();
         // Никто не читает журнал, поэтому всё сверх ёмкости считается пропущенным.
@@ -1551,16 +1523,6 @@ mod tests {
                 level: PlayerLogLevel::Info,
                 target: "stub".to_owned(),
                 text: format!("password env present: {present}"),
-            });
-        }
-        if mode == "cwd" {
-            write_record(&PlayerMessage::Log {
-                level: PlayerLogLevel::Info,
-                target: "stub".to_owned(),
-                text: format!(
-                    "current dir: {}",
-                    std::env::current_dir().unwrap().display()
-                ),
             });
         }
         if mode == "hang" {

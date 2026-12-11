@@ -36,9 +36,9 @@ pub enum AcousticGroupMode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AcousticShapeInstance {
     pub object: ObjectHandle,
-    /// Root of the top-level prefab instance that scopes the shape's group name; `None` is
-    /// the scene scope.
-    pub instance: Option<ObjectHandle>,
+    /// Stable id of the prefab instance root that scopes the shape's group name; `None` is the
+    /// scene scope.
+    pub instance: Option<String>,
     pub shape: AcousticShapeComponent,
     /// Column-major object-to-world matrix.
     pub transform: [f32; 16],
@@ -47,7 +47,7 @@ pub struct AcousticShapeInstance {
 /// Acoustic group identity: the group name inside a prefab instance or the scene.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct AcousticGroupKey {
-    pub instance: Option<ObjectHandle>,
+    pub instance: Option<String>,
     pub name: String,
 }
 
@@ -314,7 +314,7 @@ impl AcousticModel {
         Some(AcousticBakeStateKey::from_group_roles(
             self.bounds.keys().map(|key| {
                 (
-                    key.instance,
+                    key.instance.clone(),
                     key.name.clone(),
                     if self.groups.get(key).is_some_and(|state| state.auto_detail) {
                         AcousticShapeRole::Detail
@@ -341,7 +341,7 @@ impl AcousticModel {
 
 fn group_key(shape: &AcousticShapeInstance) -> Option<AcousticGroupKey> {
     (!shape.shape.group.is_empty()).then(|| AcousticGroupKey {
-        instance: shape.instance,
+        instance: shape.instance.clone(),
         name: shape.shape.group.clone(),
     })
 }
@@ -444,21 +444,23 @@ pub(crate) fn bake_meshes(
         .collect()
 }
 
-fn mesh_sort_key(key: &MeshKey) -> (u8, u64, String, u8) {
+fn mesh_sort_key(key: &MeshKey) -> (u8, Option<String>, String, u8) {
     match key {
         MeshKey::Group(group, role) => (
             0,
-            group
-                .instance
-                .and_then(ObjectHandle::to_abi)
-                .unwrap_or_default(),
+            group.instance.clone(),
             group.name.clone(),
             match role {
                 Role::Detail => 1,
                 Role::Proxy => 2,
             },
         ),
-        MeshKey::Object(object) => (1, object.to_abi().unwrap_or_default(), String::new(), 0),
+        MeshKey::Object(object) => (
+            1,
+            Some(object.to_abi().unwrap_or_default().to_string()),
+            String::new(),
+            0,
+        ),
     }
 }
 

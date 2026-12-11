@@ -669,7 +669,7 @@ fn run_from_args(
             cursor: cursor.clone(),
             physics_client: Some(physics_client),
             physics_initialization: Some(physics_initialization),
-            audio: Some(audio_handle),
+            audio: Some((audio_handle, resource_handle.clone())),
             prefabs,
             physics_geometry,
             ui,

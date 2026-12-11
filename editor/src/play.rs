@@ -1006,7 +1006,7 @@ impl PlaySession {
             engine_audio::Spatializer::Hrtf => engine_scene::AudioSpatializer::Hrtf,
             engine_audio::Spatializer::Panning => engine_scene::AudioSpatializer::Panning,
         });
-        let mut audio = PlayAudio::start(audio)?;
+        let mut audio = PlayAudio::start(audio, resources.clone())?;
         // Матрицы до первого кадра не посчитаны; play_on_start берёт позиции из них.
         world.recalculate_world_matrices();
         audio.bridge.start(&world, &sound_events);
@@ -1774,14 +1774,18 @@ struct PlayAudio {
 }
 
 impl PlayAudio {
-    fn start(config: AudioConfig) -> Result<Self, String> {
+    fn start(config: AudioConfig, resources: Option<ResourceHandle>) -> Result<Self, String> {
         let (engine, handle) = AudioEngine::new(config);
         let thread = std::thread::Builder::new()
             .name("rve-audio".to_owned())
             .spawn(move || engine.run())
             .map_err(|error| format!("не удалось запустить поток звука: {error}"))?;
+        let bridge = match resources {
+            Some(resources) => AudioBridge::new(handle.clone()).with_resources(resources),
+            None => AudioBridge::new(handle.clone()),
+        };
         Ok(Self {
-            bridge: AudioBridge::new(handle.clone()),
+            bridge,
             handle,
             thread: Some(thread),
         })

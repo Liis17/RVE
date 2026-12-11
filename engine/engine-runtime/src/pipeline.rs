@@ -509,7 +509,7 @@ pub(crate) struct ScriptThreadConfig {
     pub physics_client: Option<PhysicsClient>,
     pub physics_initialization: Option<PhysicsInitialization>,
     /// Sound subsystem handle; `None` disables audio for this scripts thread.
-    pub audio: Option<engine_audio::AudioHandle>,
+    pub audio: Option<(engine_audio::AudioHandle, ResourceHandle)>,
     /// Быстрые префабы сцены: шаблоны для регистрации в скриптах и лимиты создания.
     pub prefabs: PreparedPrefabs,
     /// Геометрия моделей для коллайдеров spawn-объектов.

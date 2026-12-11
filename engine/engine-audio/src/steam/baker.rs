@@ -15,13 +15,29 @@ use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const MAX_PROBES_PER_BAKE: usize = 262_144;
 const BAKE_RAYS: i32 = 4096;
 const BAKE_DIFFUSE_SAMPLES: i32 = 32;
 const BAKE_BOUNCES: i32 = 16;
 const BAKE_THREADS: i32 = 2;
+/// Steam Audio's native baker has process-wide in-progress and cancel state.
+static NATIVE_BAKE_GATE: Mutex<()> = Mutex::new(());
+
+fn run_native_bake_exclusive(
+    cancellation: &AcousticBakeCancellation,
+    cancel_bake: IplReflectionsBakerCancelBakeFn,
+    context: *mut c_void,
+    bake: impl FnOnce(),
+) {
+    let _gate = NATIVE_BAKE_GATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !cancellation.is_cancelled() {
+        cancellation.run_native_bake(cancel_bake, context, bake);
+    }
+}
 
 pub(crate) fn bake(
     library_path: &Path,
@@ -96,12 +112,14 @@ pub(crate) fn bake(
         let mut params = bake_params(scene.scene, batch.handle);
         let mut progress_state = ProgressState {
             callback: &mut progress,
+            cancellation: cancellation.clone(),
             portion_start: index as f32 / batch_count as f32,
             portion_size: 1.0 / batch_count as f32,
             panicked: false,
         };
         let user_data = (&mut progress_state as *mut ProgressState<'_>).cast::<c_void>();
-        cancellation.run_native_bake(
+        run_native_bake_exclusive(
+            cancellation,
             api.reflections_baker_cancel_bake,
             context.handle,
             || unsafe {
@@ -433,6 +451,7 @@ impl Drop for SerializedObjectOwner {
 
 struct ProgressState<'a> {
     callback: &'a mut dyn FnMut(f32),
+    cancellation: AcousticBakeCancellation,
     portion_start: f32,
     portion_size: f32,
     panicked: bool,
@@ -444,10 +463,67 @@ unsafe extern "C" fn report_progress(progress: f32, user_data: *mut c_void) {
     }
     // SAFETY: the pointer refers to `progress_state` for the full synchronous bake call.
     let state = unsafe { &mut *user_data.cast::<ProgressState<'_>>() };
+    state.cancellation.native_bake_started();
     let result = catch_unwind(AssertUnwindSafe(|| {
         (state.callback)(state.portion_start + progress.clamp(0.0, 1.0) * state.portion_size);
     }));
     if result.is_err() {
         state.panicked = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    struct FakeBackend {
+        cancel_gate_held: mpsc::Sender<bool>,
+        release: mpsc::Sender<()>,
+    }
+
+    unsafe extern "C" fn fake_cancel(context: *mut c_void) {
+        // SAFETY: the test keeps this boxed fake backend alive until the bake worker joins.
+        let backend = unsafe { &*context.cast::<FakeBackend>() };
+        let gate_held = NATIVE_BAKE_GATE.try_lock().is_err();
+        let _ = backend.cancel_gate_held.send(gate_held);
+        let _ = backend.release.send(());
+    }
+
+    #[test]
+    fn native_bake_gate_covers_the_fake_bake_and_its_cancel() {
+        let cancellation = AcousticBakeCancellation::new();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (cancel_gate_tx, cancel_gate_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let backend = Box::new(FakeBackend {
+            cancel_gate_held: cancel_gate_tx,
+            release: release_tx,
+        });
+        let context = (&*backend as *const FakeBackend)
+            .cast_mut()
+            .cast::<c_void>() as usize;
+        let worker_cancellation = cancellation.clone();
+        let worker = std::thread::spawn(move || {
+            let bake_cancellation = worker_cancellation.clone();
+            run_native_bake_exclusive(
+                &worker_cancellation,
+                fake_cancel,
+                context as *mut c_void,
+                move || {
+                    bake_cancellation.native_bake_started();
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                },
+            );
+        });
+
+        started_rx.recv().unwrap();
+        let gate_held_during_bake = NATIVE_BAKE_GATE.try_lock().is_err();
+        cancellation.cancel();
+        let gate_held_during_cancel = cancel_gate_rx.recv().unwrap();
+        worker.join().unwrap();
+        assert!(gate_held_during_bake);
+        assert!(gate_held_during_cancel);
     }
 }

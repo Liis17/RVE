@@ -2,7 +2,8 @@
 
 use engine_audio::{
     AcousticBakeCancellation, AcousticBakeInputs, AcousticBakeSettings, BakedAcoustics,
-    acoustic_bake_sidecar_path, bake_acoustics_to_file, snapshot_acoustic_bake_inputs,
+    acoustic_bake_sidecar_path, bake_acoustics_to_file, read_baked_acoustics_file,
+    snapshot_acoustic_bake_inputs,
 };
 use engine_scene::{AcousticMaterialAsset, World};
 use std::path::PathBuf;
@@ -363,7 +364,7 @@ pub(crate) fn prepare_request(state: &crate::state::EditorState) -> Result<BakeR
     }
     let input_hash = inputs.input_hash();
     let up_to_date = acoustic_bake_sidecar_path(&scene_path)
-        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|path| read_baked_acoustics_file(&path).ok())
         .is_some_and(|bytes| BakedAcoustics::decode(&bytes, input_hash).is_ok());
     Ok(BakeRequest {
         scene_path,

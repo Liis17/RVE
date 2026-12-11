@@ -37,8 +37,8 @@ pub use acoustic_bake::{
     ACOUSTIC_BAKE_FORMAT_VERSION, AcousticBakeCancellation, AcousticBakeInputs,
     AcousticBakeProbeVolume, AcousticBakeSettings, AcousticBakeShape, AcousticBakeStateKey,
     BakedAcoustics, BakedProbeBatch, acoustic_bake_sidecar_path, bake_acoustics,
-    bake_acoustics_to_file, load_validated_probe_batches, select_baked_reverb_state,
-    snapshot_acoustic_bake_inputs, write_baked_acoustics_atomic,
+    bake_acoustics_to_file, load_validated_probe_batches, read_baked_acoustics_file,
+    select_baked_reverb_state, snapshot_acoustic_bake_inputs, write_baked_acoustics_atomic,
 };
 pub use acoustic_scene::{
     ACOUSTIC_GROUP_HYSTERESIS, AcousticGroupMode, AcousticShapeInstance,
@@ -530,17 +530,17 @@ impl AudioHandle {
             .send(acoustics::AcousticCommand::Geometry { shapes, probes });
     }
 
-    pub(crate) fn set_acoustic_bake_path(&self, path: Option<std::path::PathBuf>) {
+    pub(crate) fn set_acoustic_baked_data(&self, bytes: Option<Vec<u8>>) {
         let _ = self
             .acoustics
-            .send(acoustics::AcousticCommand::BakedDataPath(path));
+            .send(acoustics::AcousticCommand::BakedData(bytes));
     }
 
     /// Sets the mode of the acoustic group `name` inside prefab instance `instance` (`None`:
     /// the scene's own objects). The mode also applies to shapes that appear later.
     pub fn set_acoustic_group(
         &self,
-        instance: Option<engine_scene::ObjectHandle>,
+        instance: Option<String>,
         name: &str,
         mode: AcousticGroupMode,
     ) {
