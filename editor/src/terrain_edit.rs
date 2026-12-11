@@ -10,12 +10,37 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const SAVE_JOURNAL: &str = ".save-journal";
-const MAX_TERRAIN_CHUNKS: usize = 1024;
+pub(crate) const MAX_TERRAIN_CHUNKS: usize = 1024;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn grey_albedo_png() -> Result<Vec<u8>, String> {
+    const SIZE: u32 = 4;
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for _ in 0..SIZE * SIZE {
+        rgba.extend_from_slice(&[128, 128, 128, 255]);
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, SIZE, SIZE);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(bytes)
+}
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub enum TerrainEdit {
+    CreateTerrain {
+        slot: u64,
+        path: String,
+        terrain: Terrain,
+        created_files: BTreeMap<String, Vec<u8>>,
+    },
     AddChunk {
         slot: u64,
         coord: ChunkCoord,
@@ -44,7 +69,8 @@ impl TerrainEdit {
             Self::AddChunk { slot, .. }
             | Self::RemoveChunk { slot, .. }
             | Self::SetManifest { slot, .. }
-            | Self::RemoveLayer { slot, .. } => *slot,
+            | Self::RemoveLayer { slot, .. }
+            | Self::CreateTerrain { slot, .. } => *slot,
         }
     }
 }
@@ -57,6 +83,9 @@ pub struct EditorTerrain {
     dirty: bool,
     revision: u64,
     disk_chunks: BTreeSet<ChunkCoord>,
+    created_files: BTreeMap<String, Vec<u8>>,
+    manifest_render_dirty: bool,
+    changed_chunks: BTreeSet<ChunkCoord>,
 }
 
 impl EditorTerrain {
@@ -80,6 +109,25 @@ impl EditorTerrain {
     #[allow(dead_code)]
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn manifest_render_dirty(&self) -> bool {
+        self.manifest_render_dirty
+    }
+
+    pub fn changed_chunks(&self) -> &BTreeSet<ChunkCoord> {
+        &self.changed_chunks
+    }
+
+    pub fn created_file(&self, relative_path: &str) -> Option<&[u8]> {
+        self.created_files
+            .get(relative_path.trim_start_matches('/'))
+            .map(Vec::as_slice)
+    }
+
+    pub fn mark_render_synced(&mut self) {
+        self.manifest_render_dirty = false;
+        self.changed_chunks.clear();
     }
 }
 
@@ -134,18 +182,65 @@ impl EditorTerrains {
         self.entries.get(&slot)
     }
 
+    pub fn mark_render_synced(&mut self, slot: u64) {
+        if let Some(entry) = self.entries.get_mut(&slot) {
+            entry.mark_render_synced();
+        }
+    }
+
     #[allow(dead_code)]
     pub fn slot_for_path(&self, path: &str) -> Option<u64> {
         self.by_path.get(path).copied()
     }
 
     pub fn apply_edit(&mut self, edit: &TerrainEdit, forward: bool) -> Result<(), String> {
+        if let TerrainEdit::CreateTerrain {
+            slot,
+            path,
+            terrain,
+            created_files,
+        } = edit
+        {
+            if forward {
+                if self.by_path.contains_key(path) {
+                    return Err(format!("terrain asset {path} is already loaded"));
+                }
+                let changed_chunks = terrain.desc().chunks.iter().copied().collect();
+                self.entries.insert(
+                    *slot,
+                    EditorTerrain {
+                        slot: *slot,
+                        path: path.clone(),
+                        terrain: terrain.clone(),
+                        dirty: true,
+                        revision: 1,
+                        disk_chunks: BTreeSet::new(),
+                        created_files: created_files.clone(),
+                        manifest_render_dirty: true,
+                        changed_chunks,
+                    },
+                );
+                self.by_path.insert(path.clone(), *slot);
+                self.next_slot = self.next_slot.max(slot.saturating_add(1));
+            } else {
+                let Some(entry) = self.entries.remove(slot) else {
+                    return Err(format!("terrain slot {slot} is not loaded"));
+                };
+                self.by_path.remove(&entry.path);
+            }
+            return Ok(());
+        }
         let entry = self
             .entries
             .get_mut(&edit.slot())
             .ok_or_else(|| format!("terrain slot {} is not loaded", edit.slot()))?;
         match edit {
             TerrainEdit::AddChunk { coord, .. } if forward => {
+                if entry.terrain.desc().chunks.len() >= MAX_TERRAIN_CHUNKS {
+                    return Err(format!(
+                        "terrain has reached the maximum of {MAX_TERRAIN_CHUNKS} chunks"
+                    ));
+                }
                 entry
                     .terrain
                     .add_chunk(*coord)
@@ -183,6 +278,19 @@ impl EditorTerrains {
                 entry.terrain = Terrain::from_parts(before.clone(), chunks.clone())
                     .map_err(|error| error.to_string())?;
             }
+            TerrainEdit::CreateTerrain { .. } => unreachable!(),
+        }
+        match edit {
+            TerrainEdit::AddChunk { coord, .. } => {
+                entry.changed_chunks.insert(*coord);
+            }
+            TerrainEdit::RemoveChunk { chunk, .. } => {
+                entry.changed_chunks.insert(chunk.coord());
+            }
+            TerrainEdit::SetManifest { .. } | TerrainEdit::RemoveLayer { .. } => {
+                entry.manifest_render_dirty = true;
+            }
+            TerrainEdit::CreateTerrain { .. } => unreachable!(),
         }
         entry.dirty = true;
         entry.revision = entry.revision.saturating_add(1);
@@ -233,8 +341,32 @@ impl EditorTerrains {
             .ok_or_else(|| format!("terrain slot {slot} is not loaded"))?;
         let (mut loaded, _) = load_entry(assets_root, &current.path, slot)?;
         loaded.revision = current.revision.saturating_add(1);
+        loaded.manifest_render_dirty = true;
+        loaded
+            .changed_chunks
+            .extend(loaded.terrain.desc().chunks.iter().copied());
         self.entries.insert(slot, loaded);
         Ok(())
+    }
+
+    pub fn creation_edit(
+        &self,
+        path: String,
+        terrain: Terrain,
+        created_files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<TerrainEdit, String> {
+        if self.by_path.contains_key(&path) {
+            return Err(format!("terrain asset {path} is already loaded"));
+        }
+        if terrain.desc().chunks.len() > MAX_TERRAIN_CHUNKS {
+            return Err(format!("terrain has more than {MAX_TERRAIN_CHUNKS} chunks"));
+        }
+        Ok(TerrainEdit::CreateTerrain {
+            slot: self.next_slot,
+            path,
+            terrain,
+            created_files,
+        })
     }
 
     #[allow(dead_code)]
@@ -275,6 +407,7 @@ impl EditorTerrains {
             let entry = self.entries.get_mut(&slot).expect("slot collected above");
             entry.disk_chunks = current_chunks;
             entry.dirty = false;
+            entry.created_files.clear();
         }
         Ok(())
     }
@@ -287,6 +420,7 @@ impl EditorTerrains {
         let slot = self.next_slot;
         self.next_slot = self.next_slot.saturating_add(1);
         let disk_chunks = terrain.desc().chunks.iter().copied().collect();
+        let changed_chunks = terrain.desc().chunks.iter().copied().collect();
         self.entries.insert(
             slot,
             EditorTerrain {
@@ -296,6 +430,9 @@ impl EditorTerrains {
                 dirty: false,
                 revision: 0,
                 disk_chunks,
+                created_files: BTreeMap::new(),
+                manifest_render_dirty: true,
+                changed_chunks,
             },
         );
         self.by_path.insert(path, slot);
@@ -375,10 +512,13 @@ fn load_entry(assets_root: &Path, path: &str, slot: u64) -> Result<(EditorTerrai
         EditorTerrain {
             slot,
             path: path.to_owned(),
+            changed_chunks: terrain.desc().chunks.iter().copied().collect(),
             terrain,
             dirty: false,
             revision: 0,
             disk_chunks,
+            created_files: BTreeMap::new(),
+            manifest_render_dirty: true,
         },
         recovered,
     ))
@@ -408,6 +548,12 @@ fn serialized_changes(entry: &EditorTerrain) -> Result<SerializedChanges, String
             chunk.encode().map_err(|error| error.to_string())?,
         ));
     }
+    writes.extend(
+        entry
+            .created_files
+            .iter()
+            .map(|(path, bytes)| (path.trim_start_matches('/').to_owned(), bytes.clone())),
+    );
     let mut deletes = Vec::new();
     for coord in entry.disk_chunks.difference(&current_chunks) {
         let path = TerrainDesc::chunk_path(&virtual_path, *coord).map_err(|e| e.to_string())?;
@@ -772,6 +918,9 @@ mod tests {
                 dirty: true,
                 revision: 1,
                 disk_chunks: old.desc().chunks.iter().copied().collect(),
+                created_files: BTreeMap::new(),
+                manifest_render_dirty: false,
+                changed_chunks: BTreeSet::new(),
             };
             let (writes, deletes, _) = serialized_changes(&entry).unwrap();
             let result = write_transaction(

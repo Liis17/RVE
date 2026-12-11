@@ -12,6 +12,7 @@ use crate::viewport::gizmo::{DragTarget, GizmoDrag, GizmoTool, gizmo_axes};
 use crate::viewport::picking::{nearest_hit, ray_model_cached};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use engine_physics::object_world_transform;
+use engine_terrain::{ChunkCoord, Terrain, global_cell_location};
 use glam::{Mat4, Vec3};
 
 pub(super) const AXIS_COLORS: [Color32; 3] = [
@@ -44,6 +45,21 @@ fn pointer_ray(view_projection: Mat4, rect: Rect, pointer: Pos2) -> Option<Ray> 
     )
 }
 
+fn raycast_terrain(
+    ray: Ray,
+    world: Mat4,
+    terrain: &Terrain,
+    max_t: f64,
+) -> Option<(f32, ChunkCoord)> {
+    let local_origin = (ray.origin - world.w_axis.truncate()).as_dvec3();
+    let (distance, point) = terrain.raycast(local_origin, ray.direction.as_dvec3(), max_t)?;
+    let cell_x = (point.x / terrain.desc().cell_size).floor() as i64;
+    let cell_z = (point.z / terrain.desc().cell_size).floor() as i64;
+    let (chunk_x, _) = global_cell_location(cell_x)?;
+    let (chunk_z, _) = global_cell_location(cell_z)?;
+    Some((distance as f32, ChunkCoord::new(chunk_x, chunk_z)))
+}
+
 fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     let segment = b - a;
     let length_squared = segment.length_sq();
@@ -66,6 +82,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
         ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
         ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
+        ui.checkbox(&mut state.terrain_chunk_editing, "Edit Chunks");
+        if state.terrain_chunk_editing {
+            show_chunk_tools(ui, state);
+        }
     });
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -228,6 +248,60 @@ struct Marker {
     world: Mat4,
     label: Option<&'static str>,
     model: Option<String>,
+    terrain: Option<String>,
+}
+
+fn show_chunk_tools(ui: &mut egui::Ui, state: &mut EditorState) {
+    let target = state.scene.as_ref().and_then(|scene| {
+        let id = scene.selection()?.to_owned();
+        let terrain = scene.terrain_for_object(&id)?;
+        Some((
+            id,
+            terrain.path().to_owned(),
+            terrain.terrain().desc().chunks.clone(),
+        ))
+    });
+    let Some((object_id, path, chunks)) = target else {
+        ui.label("Select a terrain object");
+        return;
+    };
+    ui.add(egui::DragValue::new(&mut state.terrain_chunk_coord[0]).prefix("X "));
+    ui.add(egui::DragValue::new(&mut state.terrain_chunk_coord[1]).prefix("Z "));
+    let coord = ChunkCoord::new(state.terrain_chunk_coord[0], state.terrain_chunk_coord[1]);
+    let enabled = !state.is_playing();
+    if ui
+        .add_enabled(
+            enabled && chunks.len() < crate::terrain_edit::MAX_TERRAIN_CHUNKS,
+            egui::Button::new("+").small(),
+        )
+        .on_hover_text("Add chunk at X/Z")
+        .clicked()
+    {
+        state.edit_scene(|scene| scene.add_terrain_chunk(&object_id, coord));
+    }
+    let selected = state
+        .selected_terrain_chunk
+        .as_ref()
+        .filter(|(selected_path, selected_coord)| {
+            selected_path == &path && chunks.contains(selected_coord)
+        })
+        .map(|(_, coord)| *coord);
+    if ui
+        .add_enabled(
+            enabled && selected.is_some(),
+            egui::Button::new("×").small(),
+        )
+        .on_hover_text("Remove selected chunk")
+        .clicked()
+        && let Some(coord) = selected
+    {
+        state.edit_scene(|scene| scene.remove_terrain_chunk(&object_id, coord));
+        state.selected_terrain_chunk = None;
+    }
+    ui.label(selected.map_or_else(
+        || "No chunk selected".to_owned(),
+        |coord| format!("({}, {})", coord.x, coord.z),
+    ));
 }
 
 fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
@@ -257,6 +331,10 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                         .mesh_renderer
                         .as_ref()
                         .map(|mesh| mesh.model.as_str().to_owned()),
+                    terrain: object
+                        .terrain
+                        .as_ref()
+                        .map(|terrain| terrain.terrain.as_str().to_owned()),
                 })
             })
             .collect(),
@@ -478,19 +556,51 @@ fn pick(
             let distance = position.distance(pointer);
             (distance <= MARKER_HIT_POINTS).then_some((marker.id.clone(), distance))
         });
-    let selected = nearest_hit(marker).or_else(|| {
-        let ray = pointer_ray(view_projection, rect, pointer)?;
-        nearest_hit(markers.iter().filter_map(|marker| {
-            let key = marker.model.as_deref()?;
-            let model = state.models.get(key)?;
-            let distance = ray_model_cached(&mut state.pick_cache, key, model, ray, marker.world)?;
-            Some((marker.id.clone(), distance))
-        }))
+    let marker_selected = nearest_hit(marker);
+    let ray = pointer_ray(view_projection, rect, pointer);
+    let max_t = state.camera.camera().far;
+    let mut chunk_hit = None;
+    let selected = marker_selected.or_else(|| {
+        let ray = ray?;
+        let models = &state.models;
+        let pick_cache = &mut state.pick_cache;
+        let terrains = state.scene.as_ref().map(|scene| scene.terrains());
+        let mut hits = Vec::new();
+        for marker in markers {
+            if let Some(key) = marker.model.as_deref()
+                && let Some(model) = models.get(key)
+                && let Some(distance) = ray_model_cached(pick_cache, key, model, ray, marker.world)
+            {
+                hits.push((marker.id.clone(), distance, None));
+            }
+            if let (Some(path), Some(terrains)) = (marker.terrain.as_deref(), terrains)
+                && let Some(entry) = terrains.by_path(path)
+            {
+                let terrain = entry.terrain();
+                let Some((distance, coord)) =
+                    raycast_terrain(ray, marker.world, terrain, f64::from(max_t))
+                else {
+                    continue;
+                };
+                hits.push((marker.id.clone(), distance, Some((path.to_owned(), coord))));
+            }
+        }
+        hits.into_iter()
+            .min_by(|left, right| left.1.total_cmp(&right.1))
+            .map(|(id, _, chunk)| {
+                chunk_hit = chunk;
+                id
+            })
     });
     if let Some(scene) = &mut state.scene {
         state.inspected_asset = None;
         apply_click_selection(scene, selected.as_deref(), modifiers);
     }
+    state.selected_terrain_chunk = if state.terrain_chunk_editing {
+        chunk_hit
+    } else {
+        None
+    };
 }
 
 /// Щелчок по объекту: Ctrl/Cmd переключает его в выделении, Shift добавляет,
@@ -896,5 +1006,26 @@ mod tests {
         let along = (point - ray.origin).dot(ray.direction);
         let closest = ray.origin + ray.direction * along;
         assert!(closest.distance(point) < 1e-2);
+    }
+
+    #[test]
+    fn terrain_picking_returns_the_hit_chunk_in_local_grid_coordinates() {
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0,
+            "Default",
+            "default.png",
+        )]);
+        desc.chunks.push(ChunkCoord::new(-1, 0));
+        let terrain = Terrain::new(desc).unwrap();
+        let world = Mat4::from_translation(Vec3::new(10.0, 0.0, 3.0));
+        let ray = Ray {
+            origin: Vec3::new(8.5, 10.0, 4.5),
+            direction: Vec3::NEG_Y,
+        };
+
+        assert_eq!(
+            raycast_terrain(ray, world, &terrain, 100.0),
+            Some((10.0, ChunkCoord::new(-1, 0)))
+        );
     }
 }

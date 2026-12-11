@@ -1,7 +1,8 @@
 //! Редактируемая сцена: команды над документом, undo/redo и сохранение.
 
-use crate::terrain_edit::{EditorTerrains, TerrainEdit};
+use crate::terrain_edit::{EditorTerrain, EditorTerrains, TerrainEdit};
 use engine_files::VirtualPath;
+use engine_scene::TerrainComponent;
 use engine_scene::document::MaterialOverride;
 use engine_scene::{
     AcousticProbesComponent, AcousticShapeComponent, AnimatorComponent, AudioSourceComponent,
@@ -12,6 +13,7 @@ use engine_scene::{
     ProceduralSkyComponent, RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject,
     SceneTransform, SpotLightComponent,
 };
+use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -75,6 +77,7 @@ pub enum NewObject {
     PointLight,
     SpotLight,
     Environment,
+    Terrain,
     /// Модель и локальная позиция нового объекта.
     Mesh(VirtualPath, [f32; 3]),
     /// Экземпляр префаба и локальная позиция его корня.
@@ -485,7 +488,6 @@ impl EditorScene {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn apply_terrain_edit(&mut self, edit: TerrainEdit) -> Result<(), String> {
         self.terrains.apply_edit(&edit, true)?;
         self.undo.push(HistoryEntry {
@@ -499,6 +501,34 @@ impl EditorScene {
         self.coalesce = None;
         self.revision += 1;
         Ok(())
+    }
+
+    pub fn terrain_for_object(&self, id: &str) -> Option<&EditorTerrain> {
+        let path = self.object(id)?.terrain.as_ref()?.terrain.as_str();
+        self.terrains.by_path(path)
+    }
+
+    pub fn add_terrain_chunk(&mut self, id: &str, coord: ChunkCoord) -> Result<(), String> {
+        self.require_own(id)?;
+        let slot = self
+            .terrain_for_object(id)
+            .map(EditorTerrain::slot)
+            .ok_or_else(|| format!("object {id:?} has no loaded terrain"))?;
+        self.apply_terrain_edit(TerrainEdit::AddChunk { slot, coord })
+    }
+
+    pub fn remove_terrain_chunk(&mut self, id: &str, coord: ChunkCoord) -> Result<(), String> {
+        self.require_own(id)?;
+        let terrain = self
+            .terrain_for_object(id)
+            .ok_or_else(|| format!("object {id:?} has no loaded terrain"))?;
+        let slot = terrain.slot();
+        let chunk = terrain
+            .terrain()
+            .chunk(coord)
+            .cloned()
+            .ok_or_else(|| format!("terrain chunk {coord} was not found on {id:?}"))?;
+        self.apply_terrain_edit(TerrainEdit::RemoveChunk { slot, chunk })
     }
 
     pub fn revision(&self) -> u64 {
@@ -779,6 +809,9 @@ impl EditorScene {
         if let NewObject::Prefab(path, position) = kind {
             return self.instantiate(path, parent, *position);
         }
+        if matches!(kind, NewObject::Terrain) {
+            return Err("terrain creation requires a project asset path".to_owned());
+        }
         let (base, name) = match kind {
             NewObject::Empty => ("object".to_owned(), "Empty".to_owned()),
             NewObject::Camera => ("camera".to_owned(), "Camera".to_owned()),
@@ -786,6 +819,7 @@ impl EditorScene {
             NewObject::PointLight => ("point_light".to_owned(), "Point Light".to_owned()),
             NewObject::SpotLight => ("spot_light".to_owned(), "Spot Light".to_owned()),
             NewObject::Environment => ("environment".to_owned(), "Environment".to_owned()),
+            NewObject::Terrain => ("terrain".to_owned(), "Terrain".to_owned()),
             NewObject::Mesh(path, _) | NewObject::Prefab(path, _) => {
                 let stem = file_stem(path);
                 (stem.to_owned(), stem.to_owned())
@@ -801,6 +835,9 @@ impl EditorScene {
         self.edit(None, |document| {
             match kind {
                 NewObject::Empty | NewObject::Prefab(..) => {}
+                NewObject::Terrain => {
+                    unreachable!("terrain creation requires a project asset path")
+                }
                 NewObject::Camera => {
                     if !document
                         .objects
@@ -837,6 +874,61 @@ impl EditorScene {
             Ok(())
         })?;
         self.selection = vec![id.clone()];
+        Ok(id)
+    }
+
+    pub fn create_terrain(
+        &mut self,
+        path: VirtualPath,
+        albedo_path: VirtualPath,
+        albedo_png: Vec<u8>,
+        position: [f32; 3],
+    ) -> Result<String, String> {
+        let mut desc =
+            TerrainDesc::new(vec![TerrainLayer::new(0, "Default", albedo_path.as_str())]);
+        desc.chunks.push(ChunkCoord::new(0, 0));
+        let terrain = Terrain::new(desc).map_err(|error| error.to_string())?;
+        let created_files = BTreeMap::from([(
+            albedo_path.as_str().trim_start_matches('/').to_owned(),
+            albedo_png,
+        )]);
+
+        let id = unique_id(&self.document, "terrain", &HashSet::new());
+        let mut object = SceneObject {
+            id: id.clone(),
+            name: Some("Terrain".to_owned()),
+            is_static: true,
+            ..SceneObject::default()
+        };
+        object.transform.position = position;
+        object.terrain = Some(TerrainComponent {
+            terrain: path.clone(),
+            casts_shadow: true,
+        });
+
+        let mut next = self.document.clone();
+        ensure_asset(&mut next, &path);
+        next.objects.push(object);
+        next.validate().map_err(|error| error.to_string())?;
+        let expansion = expand_document(&next, self.path.as_ref(), &self.loader)?;
+        let edit = self
+            .terrains
+            .creation_edit(path.as_str().to_owned(), terrain, created_files)?;
+        self.terrains.apply_edit(&edit, true)?;
+        let previous = std::mem::replace(&mut self.document, next);
+        self.expansion = expansion;
+        self.undo.push(HistoryEntry {
+            document: previous,
+            terrain_edit: Some(edit),
+        });
+        if self.undo.len() > MAX_UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.coalesce = None;
+        self.selection = vec![id.clone()];
+        self.dirty = true;
+        self.revision += 1;
         Ok(id)
     }
 
@@ -4063,6 +4155,85 @@ mod tests {
         assert!(!scene.can_redo());
         assert!(!scene.undo());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn terrain_creation_and_chunk_controls_share_undo_history() {
+        let mut scene = scene();
+        let path = VirtualPath::parse("Terrains/Created.rveterrain").unwrap();
+        let albedo = VirtualPath::parse("Terrains/Created.png").unwrap();
+        let png = crate::terrain_edit::grey_albedo_png().unwrap();
+        let id = scene
+            .create_terrain(path.clone(), albedo.clone(), png.clone(), [2.0, 0.0, 3.0])
+            .unwrap();
+        let terrain = scene.terrain_for_object(&id).unwrap();
+        assert_eq!(terrain.path(), path.as_str());
+        assert_eq!(terrain.terrain().desc().chunks, [ChunkCoord::new(0, 0)]);
+        assert_eq!(terrain.created_file(albedo.as_str()), Some(png.as_slice()));
+        assert!(scene.object(&id).unwrap().terrain.is_some());
+        assert!(scene.undo());
+        assert!(scene.object(&id).is_none());
+        assert!(scene.terrains().by_path(path.as_str()).is_none());
+        assert!(scene.redo());
+
+        let added = ChunkCoord::new(-1, 2);
+        scene.add_terrain_chunk(&id, added).unwrap();
+        assert!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .terrain()
+                .chunk(added)
+                .is_some()
+        );
+        assert!(scene.undo());
+        assert!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .terrain()
+                .chunk(added)
+                .is_none()
+        );
+        assert!(scene.redo());
+        assert!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .terrain()
+                .chunk(added)
+                .is_some()
+        );
+
+        scene
+            .remove_terrain_chunk(&id, ChunkCoord::new(0, 0))
+            .unwrap();
+        assert!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .terrain()
+                .chunk(ChunkCoord::new(0, 0))
+                .is_none()
+        );
+        assert!(scene.undo());
+        assert!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .terrain()
+                .chunk(ChunkCoord::new(0, 0))
+                .is_some()
+        );
+        assert!(scene.redo());
+        assert!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .terrain()
+                .chunk(ChunkCoord::new(0, 0))
+                .is_none()
+        );
     }
 
     #[test]

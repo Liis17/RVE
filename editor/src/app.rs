@@ -1868,6 +1868,17 @@ impl EditorApp {
         }
         self.write_autosave();
         if self.state.play_in_process {
+            if let (Some(project), Some(scene)) =
+                (self.state.project.as_ref(), self.state.scene.as_mut())
+                && let Err(error) = scene
+                    .terrains_mut()
+                    .save_dirty(&project.root.join("Assets"))
+            {
+                self.state.log.error(format!(
+                    "Не удалось сохранить тирейны перед Process Play: {error}"
+                ));
+                return;
+            }
             self.start_player_process();
             return;
         }
@@ -2854,9 +2865,10 @@ fn sync_animation_frame(
         }
         return Ok(());
     }
-    parts.animation_preview.retarget(parts.selected);
+    parts.animation_preview.retarget(parts.selected.as_deref());
     let object = parts
         .selected
+        .as_deref()
         .and_then(|id| parts.world.handle(id))
         .filter(|handle| {
             parts
@@ -2881,7 +2893,7 @@ fn sync_animation_frame(
         Some(handle) => {
             let motion = parts.animation_preview.motion.as_deref();
             let mut status = scene.preview_status(handle, motion);
-            status.object = parts.selected.map(str::to_owned);
+            status.object = parts.selected.clone();
             status
         }
         None => Default::default(),
@@ -2940,6 +2952,7 @@ fn render_scene_frame(
     let mut still_loading = None;
     let (
         scene_frame,
+        terrain_frames,
         game_camera,
         game_settings,
         game_post,
@@ -2971,6 +2984,13 @@ fn render_scene_frame(
                 ),
             );
         }
+        let terrain_frames = scene.sync_terrains(
+            renderer,
+            parts.project,
+            parts.terrains,
+            &scene_frame.terrains,
+            parts.log,
+        )?;
         let game_camera_handle = game_view::camera_handle(parts.world, game_camera_id.as_deref());
         let game_camera = parts
             .world
@@ -3017,6 +3037,7 @@ fn render_scene_frame(
         });
         (
             scene_frame,
+            terrain_frames,
             game_camera,
             game_settings,
             game_post,
@@ -3194,6 +3215,7 @@ fn render_scene_frame(
             &joint_palettes,
             true,
             scene_debug_view,
+            &terrain_frames,
         )
     });
     let mut game_view = game_size.map(|[width, height]| {
@@ -3213,6 +3235,7 @@ fn render_scene_frame(
             &joint_palettes,
             false,
             game_debug_view,
+            &terrain_frames,
         )
     });
     if let Some(frame) = &mut game_view {
@@ -3243,6 +3266,7 @@ fn render_scene_frame(
                 &joint_palettes,
                 camera.scene_like,
                 debug_view,
+                &terrain_frames,
             );
             view.draws = scene.capture_draws();
             view.particle_step = 0.0;
@@ -4067,6 +4091,62 @@ mod tests {
         let objects = app.state.scene.as_ref().unwrap().view().objects.len();
         assert_eq!(copy.matches("[[objects]]").count(), objects);
         assert_eq!(objects, 2);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn process_play_autosaves_and_saves_dirty_terrain_before_launch() {
+        let root = project_without_bootstrap("process-play-terrain");
+        let scene_path = VirtualPath::parse("scenes/start.rvescene").unwrap();
+        let mut app = EditorApp::new(None, None, None, false);
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        app.state.scene = Some(
+            EditorScene::parse(
+                scene_path.clone(),
+                &std::fs::read_to_string(root.join("Assets/scenes/start.rvescene")).unwrap(),
+                crate::scene_edit::no_prefabs(),
+            )
+            .unwrap(),
+        );
+        app.state.play_in_process = true;
+        let terrain_path = VirtualPath::parse("Terrains/PlayTest.rveterrain").unwrap();
+        let albedo_path = VirtualPath::parse("Terrains/PlayTest.png").unwrap();
+        app.state.edit_scene(|scene| {
+            scene.create_terrain(
+                terrain_path.clone(),
+                albedo_path.clone(),
+                crate::terrain_edit::grey_albedo_png()?,
+                [0.0; 3],
+            )?;
+            Ok(())
+        });
+
+        app.start_play_now();
+
+        assert!(
+            !app.state.is_playing(),
+            "the test does not launch a player binary"
+        );
+        let autosave = AutosaveStore::for_project(&root)
+            .read(Some(&scene_path))
+            .copies
+            .into_iter()
+            .next()
+            .expect("scene autosave written before process launch");
+        assert!(autosave.contents.contains("PlayTest.rveterrain"));
+        assert!(root.join("Assets/Terrains/PlayTest.rveterrain").is_file());
+        assert!(root.join("Assets/Terrains/PlayTest.png").is_file());
+        let chunk_path = engine_terrain::TerrainDesc::chunk_path(
+            &terrain_path,
+            engine_terrain::ChunkCoord::new(0, 0),
+        )
+        .unwrap();
+        assert!(
+            root.join("Assets")
+                .join(chunk_path.as_str().trim_start_matches('/'))
+                .is_file()
+        );
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }

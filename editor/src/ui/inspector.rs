@@ -23,6 +23,7 @@ use engine_scene::{
     RigidBodyComponent, RigidBodyKind, SceneObject, SceneTransform, SpotLightComponent,
     acoustic_probes_problem, acoustic_shape_problem,
 };
+use engine_terrain::ChunkCoord;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -221,6 +222,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     if object.mesh_renderer.is_some() {
         show_mesh(ui, state, object);
     }
+    if object.terrain.is_some() {
+        show_terrain_chunks(ui, state, id);
+    }
     if object.lod_group.is_some() {
         show_lod_group(ui, state, object);
     }
@@ -281,6 +285,60 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     ui.separator();
     if !part {
         show_add_component(ui, state, object);
+    }
+}
+
+fn show_terrain_chunks(ui: &mut egui::Ui, state: &mut EditorState, object_id: &str) {
+    let terrain = state
+        .scene
+        .as_ref()
+        .and_then(|scene| scene.terrain_for_object(object_id))
+        .map(|terrain| {
+            (
+                terrain.path().to_owned(),
+                terrain.terrain().desc().chunks.clone(),
+            )
+        });
+    let Some((path, chunks)) = terrain else {
+        ui.colored_label(ui.visuals().error_fg_color, "Terrain asset is not loaded");
+        return;
+    };
+    ui.separator();
+    ui.label(format!("Terrain Chunks ({})", chunks.len()));
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(&mut state.terrain_chunk_coord[0]).prefix("X "));
+        ui.add(egui::DragValue::new(&mut state.terrain_chunk_coord[1]).prefix("Z "));
+        let coord = ChunkCoord::new(state.terrain_chunk_coord[0], state.terrain_chunk_coord[1]);
+        if ui
+            .add_enabled(
+                !state.is_playing() && chunks.len() < crate::terrain_edit::MAX_TERRAIN_CHUNKS,
+                egui::Button::new("+").small(),
+            )
+            .clicked()
+        {
+            state.edit_scene(|scene| scene.add_terrain_chunk(object_id, coord));
+        }
+    });
+    for coord in chunks {
+        ui.horizontal(|ui| {
+            let selected = state.selected_terrain_chunk.as_ref() == Some(&(path.clone(), coord));
+            if ui
+                .selectable_label(selected, format!("({}, {})", coord.x, coord.z))
+                .clicked()
+            {
+                state.selected_terrain_chunk = Some((path.clone(), coord));
+                state.terrain_chunk_coord = [coord.x, coord.z];
+            }
+            if ui
+                .add_enabled(!state.is_playing(), egui::Button::new("×").small())
+                .clicked()
+            {
+                state.edit_scene(|scene| scene.remove_terrain_chunk(object_id, coord));
+                if state.selected_terrain_chunk.as_ref() == Some(&(path.clone(), coord)) {
+                    state.selected_terrain_chunk = None;
+                }
+            }
+        });
     }
 }
 

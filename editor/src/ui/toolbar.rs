@@ -327,6 +327,7 @@ fn show_menus(
                 ("Directional Light", NewObject::DirectionalLight),
                 ("Point Light", NewObject::PointLight),
                 ("Spot Light", NewObject::SpotLight),
+                ("Terrain", NewObject::Terrain),
             ];
             for (label, kind) in items {
                 if ui.button(label).clicked() {

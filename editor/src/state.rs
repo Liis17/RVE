@@ -16,6 +16,7 @@ use crate::profile::EditorProfile;
 use crate::project::OpenProject;
 use crate::project_prefabs::ProjectPrefabs;
 use crate::scene_edit::{Component, EditorScene, NewObject};
+use crate::terrain_edit::EditorTerrains;
 use crate::viewport::animation::{AnimationPreview, PreviewStatus};
 use crate::viewport::camera::{EditorCamera, View};
 use crate::viewport::colliders::ColliderCache;
@@ -29,6 +30,7 @@ use engine_input::GilrsBackend;
 use engine_render::DebugView;
 use engine_scene::{AntiAliasing, CameraSettings, World};
 use engine_script::{ParamSchema, ScriptInterruptHandle, ScriptLibrary};
+use engine_terrain::ChunkCoord;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -194,6 +196,7 @@ pub struct MaterialPreviewViewInfo {
 /// Раздельные заимствования состояния для подготовки кадра сцены.
 pub struct FrameParts<'a> {
     pub world: &'a mut World,
+    pub terrains: &'a mut EditorTerrains,
     pub project: &'a OpenProject,
     pub materials: &'a MaterialLibrary,
     pub models: &'a mut HashMap<String, Arc<Model>>,
@@ -205,7 +208,7 @@ pub struct FrameParts<'a> {
     /// Сведения превью для инспектора, которые пересчитывает кадр.
     pub animation_status: &'a mut PreviewStatus,
     /// Id выбранного объекта: превью работает только с ним.
-    pub selected: Option<&'a str>,
+    pub selected: Option<String>,
 }
 
 pub struct EditorState {
@@ -313,6 +316,9 @@ pub struct EditorState {
     pub icons: IconCache,
     pub viewport_texture: Option<egui::TextureId>,
     pub scene_view: SceneViewInfo,
+    pub terrain_chunk_editing: bool,
+    pub terrain_chunk_coord: [i32; 2],
+    pub selected_terrain_chunk: Option<(String, ChunkCoord)>,
     pub game_viewport_texture: Option<egui::TextureId>,
     pub game_view: SceneViewInfo,
     /// Захват курсора панелью Game во время Play.
@@ -429,6 +435,9 @@ impl EditorState {
             icons: IconCache::default(),
             viewport_texture: None,
             scene_view: SceneViewInfo::default(),
+            terrain_chunk_editing: false,
+            terrain_chunk_coord: [0, 0],
+            selected_terrain_chunk: None,
             game_viewport_texture: None,
             game_view: SceneViewInfo::default(),
             play_cursor: PlayCursor::default(),
@@ -561,9 +570,11 @@ impl EditorState {
             .scene
             .as_ref()
             .and_then(|scene| scene.selected_object())
-            .map(|object| object.id.as_str());
+            .map(|object| object.id.clone());
+        let terrains = self.scene.as_mut()?.terrains_mut();
         Some(FrameParts {
             world,
+            terrains,
             project: self.project.as_ref()?,
             materials: &self.materials,
             models: &mut self.models,
@@ -825,7 +836,67 @@ impl EditorState {
     }
 
     pub fn create_object(&mut self, kind: &NewObject, parent: Option<&str>) {
+        if matches!(kind, NewObject::Terrain) {
+            self.create_terrain_object();
+            return;
+        }
         self.edit_scene(|scene| scene.create_object(kind, parent));
+    }
+
+    fn create_terrain_object(&mut self) {
+        if self.is_playing() {
+            return;
+        }
+        let Some(assets_root) = self
+            .project
+            .as_ref()
+            .map(|project| project.assets_dir.root().to_owned())
+        else {
+            self.log
+                .error("Тирейн можно создать только в открытом проекте");
+            return;
+        };
+        let Some(scene) = self.scene.as_ref() else {
+            return;
+        };
+        let mut candidate = None;
+        for suffix in 1.. {
+            let name = if suffix == 1 {
+                "Terrain".to_owned()
+            } else {
+                format!("Terrain_{suffix}")
+            };
+            let terrain_path = format!("Terrains/{name}.rveterrain");
+            let albedo_path = format!("Terrains/{name}_Albedo.png");
+            let chunk_dir = format!("Terrains/{name}.chunks");
+            if !assets_root.join(&terrain_path).exists()
+                && !assets_root.join(&albedo_path).exists()
+                && !assets_root.join(&chunk_dir).exists()
+                && scene.terrains().slot_for_path(&terrain_path).is_none()
+            {
+                candidate = Some((terrain_path, albedo_path));
+                break;
+            }
+        }
+        let Some((terrain_path, albedo_path)) = candidate else {
+            return;
+        };
+        let result = (|| -> Result<String, String> {
+            let terrain_path = VirtualPath::parse(&terrain_path).map_err(|e| e.to_string())?;
+            let albedo_path = VirtualPath::parse(&albedo_path).map_err(|e| e.to_string())?;
+            let png = crate::terrain_edit::grey_albedo_png()?;
+            let position = self.camera.target.to_array();
+            let Some(result) = self
+                .edit_scene(|scene| scene.create_terrain(terrain_path, albedo_path, png, position))
+            else {
+                return Err("не удалось создать тирейн".to_owned());
+            };
+            Ok(result)
+        })();
+        match result {
+            Ok(id) => self.log.info(format!("Создан объект Terrain {id}")),
+            Err(error) => self.log.error(error),
+        }
     }
 
     /// Создаёт объект из перетащенного ресурса: модель или экземпляр префаба;
