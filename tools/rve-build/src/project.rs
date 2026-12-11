@@ -1157,10 +1157,8 @@ fn record_terrain_dependencies(
     visited: &mut BTreeSet<VirtualPath>,
     walk: &mut AssetWalk<'_, '_>,
 ) -> Result<(), BuildError> {
-    let stem = path
-        .as_str()
-        .strip_suffix(".rveterrain")
-        .ok_or_else(|| BuildError::input(format!("неверный путь манифеста тирейна /{path}")))?;
+    let stem = TerrainDesc::manifest_stem(path)
+        .map_err(|_| BuildError::input(format!("неверный путь манифеста тирейна /{path}")))?;
     let journal = VirtualPath::parse(&format!("{stem}.chunks/.save-journal"))
         .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
     match sources

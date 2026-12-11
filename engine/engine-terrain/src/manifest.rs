@@ -224,9 +224,14 @@ impl TerrainDesc {
                 "cell_size must be finite and between 0.25 and 4 meters".into(),
             ));
         }
-        if !self.height_step.is_finite() || self.height_step <= 0.0 {
+        let height_step_f32 = self.height_step as f32;
+        if !self.height_step.is_finite()
+            || self.height_step <= 0.0
+            || !height_step_f32.is_finite()
+            || height_step_f32 <= 0.0
+        {
             return Err(TerrainError::InvalidManifest(
-                "height_step must be finite and greater than zero".into(),
+                "height_step must be finite and greater than zero in f32".into(),
             ));
         }
         if self.layers.is_empty() {
@@ -294,9 +299,14 @@ impl TerrainDesc {
                     TerrainError::InvalidManifest(format!("invalid height path: {error}"))
                 })?;
             }
-            if !layer.tiling.is_finite() || layer.tiling <= 0.0 {
+            let tiling_f32 = layer.tiling as f32;
+            if !layer.tiling.is_finite()
+                || layer.tiling <= 0.0
+                || !tiling_f32.is_finite()
+                || tiling_f32 <= 0.0
+            {
                 return Err(TerrainError::InvalidManifest(format!(
-                    "terrain layer {} tiling must be finite and greater than zero",
+                    "terrain layer {} tiling must be finite and greater than zero in f32",
                     layer.id
                 )));
             }
@@ -346,16 +356,23 @@ impl TerrainDesc {
         manifest_path: &VirtualPath,
         coord: ChunkCoord,
     ) -> Result<VirtualPath, TerrainError> {
-        let Some(stem) = manifest_path.as_str().strip_suffix(".rveterrain") else {
-            return Err(TerrainError::InvalidManifestPath(
-                manifest_path.as_str().to_owned(),
-            ));
-        };
+        let stem = Self::manifest_stem(manifest_path)?;
         VirtualPath::parse(&format!(
             "{stem}.chunks/c_{}_{}.rvetchunk",
             coord.x, coord.z
         ))
         .map_err(|error| TerrainError::InvalidManifestPath(error.to_string()))
+    }
+
+    pub fn manifest_stem(manifest_path: &VirtualPath) -> Result<&str, TerrainError> {
+        let path = manifest_path.as_str();
+        let Some((stem, extension)) = path.rsplit_once('.') else {
+            return Err(TerrainError::InvalidManifestPath(path.to_owned()));
+        };
+        if !extension.eq_ignore_ascii_case("rveterrain") {
+            return Err(TerrainError::InvalidManifestPath(path.to_owned()));
+        }
+        Ok(stem)
     }
 }
 

@@ -341,6 +341,31 @@ mod tests {
     }
 
     #[test]
+    fn terrain_check_accepts_an_uppercase_manifest_extension() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-check-terrain-uppercase").unwrap();
+        let chunk = create_terrain_project(root.path());
+        let assets = root.path().join("Assets");
+        fs::write(
+            assets.join("terrain/Upper-Island.RVETERRAIN"),
+            fs::read(assets.join("terrain/island.rveterrain")).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(assets.join("terrain/Upper-Island.chunks")).unwrap();
+        fs::write(
+            assets.join("terrain/Upper-Island.chunks/c_0_0.rvetchunk"),
+            chunk,
+        )
+        .unwrap();
+        let scene_path = assets.join("scenes/main.rvescene");
+        let scene = fs::read_to_string(&scene_path)
+            .unwrap()
+            .replace("island.rveterrain", "Upper-Island.RVETERRAIN");
+        fs::write(scene_path, scene).unwrap();
+
+        check_project(root.path()).unwrap();
+    }
+
+    #[test]
     fn terrain_check_rejects_inconsistent_chunk_seams_with_the_manifest_path() {
         let root = TempDir::create(&std::env::temp_dir(), "rve-check-terrain-seam").unwrap();
         create_terrain_project(root.path());

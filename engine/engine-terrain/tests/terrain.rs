@@ -111,6 +111,37 @@ fn terrain_raycast_hits_both_cell_triangles_and_misses_unloaded_cells() {
 }
 
 #[test]
+fn terrain_raycast_returns_none_for_a_ray_beyond_the_loaded_extent() {
+    let terrain = terrain(&[ChunkCoord::new(0, 0)], 1);
+
+    assert_eq!(
+        terrain.raycast(
+            DVec3::new(300.0, 1.0, 300.0),
+            DVec3::new(1.0, 0.0, 0.0),
+            1e12
+        ),
+        None
+    );
+}
+
+#[test]
+fn terrain_raycast_hits_when_the_ray_enters_the_loaded_extent() {
+    let terrain = terrain(&[ChunkCoord::new(0, 0)], 1);
+
+    let (t, point) = terrain
+        .raycast(
+            DVec3::new(-2.0, 2.5, 10.5),
+            DVec3::new(0.9, -0.5, 0.0),
+            10.0,
+        )
+        .expect("the ray enters the loaded chunk and hits its surface");
+
+    assert!((t - 5.0).abs() < 1e-9);
+    assert!((point.x - 2.5).abs() < 1e-9);
+    assert!(point.y.abs() < 1e-9);
+}
+
+#[test]
 fn terrain_raycast_handles_chunk_edges_negative_coordinates_and_horizontal_dda() {
     let mut terrain = terrain(&[ChunkCoord::new(-1, -1), ChunkCoord::new(0, -1)], 1);
     terrain

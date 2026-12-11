@@ -220,6 +220,30 @@ fn manifest_rejects_non_finite_height_steps_and_layer_tiling() {
 }
 
 #[test]
+fn manifest_rejects_height_steps_and_tiling_outside_f32_range() {
+    for source in [
+        valid_manifest().replace("height_step = 0.015625", "height_step = 1e100"),
+        valid_manifest().replace("height_step = 0.015625", "height_step = 1e-100"),
+        valid_manifest().replace("tiling = 1.0", "tiling = 1e100"),
+        valid_manifest().replace("tiling = 1.0", "tiling = 1e-100"),
+    ] {
+        assert!(matches!(
+            TerrainDesc::from_toml(&source),
+            Err(TerrainError::InvalidManifest(_))
+        ));
+    }
+
+    let mut desc = TerrainDesc::new(vec![layer(0)]);
+    desc.height_step = f64::from(f32::MIN_POSITIVE);
+    desc.layers[0].tiling = f64::from(f32::MAX);
+    assert!(desc.validate().is_ok());
+
+    desc.height_step = f64::from(f32::MAX);
+    desc.layers[0].tiling = f64::from(f32::MIN_POSITIVE);
+    assert!(desc.validate().is_ok());
+}
+
+#[test]
 fn manifest_chunk_path_uses_virtual_path_and_coordinate() {
     let manifest = VirtualPath::parse("/terrain/world.rveterrain").unwrap();
     assert_eq!(
@@ -234,6 +258,14 @@ fn manifest_chunk_path_uses_virtual_path_and_coordinate() {
             ChunkCoord::new(0, 0)
         )
         .is_err()
+    );
+
+    let manifest = VirtualPath::parse("/Terrain/Island.RVETERRAIN").unwrap();
+    assert_eq!(
+        TerrainDesc::chunk_path(&manifest, ChunkCoord::new(-1, 3))
+            .unwrap()
+            .as_str(),
+        "Terrain/Island.chunks/c_-1_3.rvetchunk"
     );
 }
 

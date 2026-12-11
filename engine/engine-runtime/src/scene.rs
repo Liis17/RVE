@@ -854,11 +854,9 @@ fn prepare_terrain_assets(
     for (path, manifest_path) in manifests {
         check_scene_interrupted(interrupted)?;
         let label = format!("/{}", manifest_path.as_str());
-        let journal_path = manifest_path
-            .as_str()
-            .strip_suffix(".rveterrain")
-            .map(|stem| format!("{stem}.chunks/.save-journal"))
-            .ok_or_else(|| LoadError::Failed(format!("{label}: invalid terrain manifest path")))?;
+        let stem = TerrainDesc::manifest_stem(&manifest_path)
+            .map_err(|_| LoadError::Failed(format!("{label}: invalid terrain manifest path")))?;
+        let journal_path = format!("{stem}.chunks/.save-journal");
         match resources
             .stat(format!("/{journal_path}"))
             .and_then(|request| request.wait())
@@ -5797,12 +5795,16 @@ mod terrain_prepare_tests {
     }
 
     fn terrain_scene(object_count: usize) -> World {
-        let mut source = String::from(
-            "[[assets]]\npath = \"/terrain/island.rveterrain\"\n\n[[objects]]\nid = \"camera\"\n[objects.camera]\nactive = true\n",
+        terrain_scene_with_manifest_path(object_count, "/terrain/island.rveterrain")
+    }
+
+    fn terrain_scene_with_manifest_path(object_count: usize, manifest_path: &str) -> World {
+        let mut source = format!(
+            "[[assets]]\npath = \"{manifest_path}\"\n\n[[objects]]\nid = \"camera\"\n[objects.camera]\nactive = true\n"
         );
         for index in 0..object_count {
             source.push_str(&format!(
-                "\n[[objects]]\nid = \"terrain_{index}\"\nstatic = true\n[objects.terrain]\nterrain = \"/terrain/island.rveterrain\"\n"
+                "\n[[objects]]\nid = \"terrain_{index}\"\nstatic = true\n[objects.terrain]\nterrain = \"{manifest_path}\"\n"
             ));
         }
         let document = SceneDocument::parse("scene.rvescene", &source).unwrap();
@@ -5913,6 +5915,30 @@ mod terrain_prepare_tests {
             .unwrap();
         assert!(terrain.terrain.desc().chunks.is_empty());
         assert_eq!(terrain.layer_maps.size, [1, 1]);
+    }
+
+    #[test]
+    fn headless_cpu_preparation_loads_a_terrain_with_uppercase_extension() {
+        let project = TempProject::new();
+        let coord = ChunkCoord::new(0, 0);
+        project.write(
+            "terrain/Upper-Island.RVETERRAIN",
+            manifest(vec![coord]).as_bytes(),
+        );
+        project.write(
+            "terrain/Upper-Island.chunks/c_0_0.rvetchunk",
+            &TerrainChunk::new(coord, 0).unwrap().encode().unwrap(),
+        );
+
+        let document = terrain_scene_with_manifest_path(1, "/terrain/Upper-Island.RVETERRAIN");
+        let prepared = prepare(&project, document, |_| Ok(texture())).unwrap();
+
+        assert!(
+            prepared
+                .render_assets
+                .terrains
+                .contains_key("terrain/Upper-Island.RVETERRAIN")
+        );
     }
 
     #[test]

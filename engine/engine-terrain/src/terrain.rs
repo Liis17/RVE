@@ -5,7 +5,7 @@ use crate::{
     CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, FoliageCell, GridRect, TerrainChunk, TerrainDesc,
     TerrainError, TerrainLayer,
 };
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -773,11 +773,38 @@ impl Terrain {
             return None;
         }
 
+        let (min_chunk_x, max_chunk_x, min_chunk_z, max_chunk_z) = self.chunks.keys().fold(
+            (i32::MAX, i32::MIN, i32::MAX, i32::MIN),
+            |(min_x, max_x, min_z, max_z), coord| {
+                (
+                    min_x.min(coord.x),
+                    max_x.max(coord.x),
+                    min_z.min(coord.z),
+                    max_z.max(coord.z),
+                )
+            },
+        );
+        let chunk_size = CHUNK_CELLS as f64 * self.desc.cell_size;
+        let (start_t, end_t) = ray_xz_interval(
+            DVec2::new(origin.x, origin.z),
+            DVec2::new(direction.x, direction.z),
+            DVec2::new(
+                f64::from(min_chunk_x) * chunk_size,
+                f64::from(min_chunk_z) * chunk_size,
+            ),
+            DVec2::new(
+                (f64::from(max_chunk_x) + 1.0) * chunk_size,
+                (f64::from(max_chunk_z) + 1.0) * chunk_size,
+            ),
+            max_t,
+        )?;
+
         let cell_size = self.desc.cell_size;
-        let grid_x = origin.x / cell_size;
-        let grid_z = origin.z / cell_size;
-        let (base_x, fraction_x) = grid_coordinate(origin.x, cell_size)?;
-        let (base_z, fraction_z) = grid_coordinate(origin.z, cell_size)?;
+        let ray_start = origin + direction * start_t;
+        let grid_x = ray_start.x / cell_size;
+        let grid_z = ray_start.z / cell_size;
+        let (base_x, fraction_x) = grid_coordinate(ray_start.x, cell_size)?;
+        let (base_z, fraction_z) = grid_coordinate(ray_start.z, cell_size)?;
         let initial_x = adjacent_cells(base_x, fraction_x)
             .into_iter()
             .flatten()
@@ -794,23 +821,23 @@ impl Terrain {
             return self.raycast_cells(
                 origin,
                 direction,
-                max_t,
+                end_t,
                 initial_x
                     .iter()
                     .flat_map(|x| initial_z.iter().map(move |z| (*x, *z))),
-                0.0,
-                max_t,
+                start_t,
+                end_t,
             );
         }
         if let Some(hit) = self.raycast_cells(
             origin,
             direction,
-            max_t,
+            end_t,
             initial_x
                 .iter()
                 .flat_map(|x| initial_z.iter().map(move |z| (*x, *z))),
-            0.0,
-            0.0,
+            start_t,
+            start_t,
         ) {
             return Some(hit);
         }
@@ -838,11 +865,11 @@ impl Terrain {
             cell_z = cell_z.checked_sub(1)?;
         }
 
-        let mut current_t = 0.0;
+        let mut current_t = start_t;
         loop {
-            let next_x = next_cell_t(grid_x, direction_x, cell_x, step_x);
-            let next_z = next_cell_t(grid_z, direction_z, cell_z, step_z);
-            let next_t = next_x.min(next_z).min(max_t);
+            let next_x = start_t + next_cell_t(grid_x, direction_x, cell_x, step_x);
+            let next_z = start_t + next_cell_t(grid_z, direction_z, cell_z, step_z);
+            let next_t = next_x.min(next_z).min(end_t);
             let x_cells = if step_x == 0 && fraction_x == 0.0 {
                 [cell_x.checked_sub(1), Some(cell_x)]
             } else {
@@ -856,7 +883,7 @@ impl Terrain {
             if let Some(hit) = self.raycast_cells(
                 origin,
                 direction,
-                max_t,
+                end_t,
                 x_cells
                     .into_iter()
                     .flatten()
@@ -867,7 +894,7 @@ impl Terrain {
                 return Some(hit);
             }
 
-            if next_t >= max_t {
+            if next_t >= end_t {
                 return None;
             }
             let crosses_x = next_x <= next_z;
@@ -880,7 +907,7 @@ impl Terrain {
                 if let Some(hit) = self.raycast_cells(
                     origin,
                     direction,
-                    max_t,
+                    end_t,
                     side_cells.into_iter().flatten(),
                     current_t,
                     next_t,
@@ -1188,6 +1215,37 @@ fn next_cell_t(grid_origin: f64, grid_direction: f64, cell: i64, step: i64) -> f
         cell as f64
     };
     ((boundary - grid_origin) / grid_direction).max(0.0)
+}
+
+fn ray_xz_interval(
+    origin: DVec2,
+    direction: DVec2,
+    min: DVec2,
+    max: DVec2,
+    max_t: f64,
+) -> Option<(f64, f64)> {
+    let mut start_t: f64 = 0.0;
+    let mut end_t = max_t;
+    for (origin, direction, min, max) in [
+        (origin.x, direction.x, min.x, max.x),
+        (origin.y, direction.y, min.y, max.y),
+    ] {
+        if direction == 0.0 {
+            if origin < min || origin > max {
+                return None;
+            }
+            continue;
+        }
+
+        let near_t = (min - origin) / direction;
+        let far_t = (max - origin) / direction;
+        start_t = start_t.max(near_t.min(far_t));
+        end_t = end_t.min(near_t.max(far_t));
+        if start_t > end_t {
+            return None;
+        }
+    }
+    Some((start_t, end_t))
 }
 
 fn ray_triangle_intersection(
