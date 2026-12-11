@@ -1397,6 +1397,7 @@ fn acoustic_snapshots(
         .try_iter()
         .filter_map(|command| match command {
             crate::acoustics::AcousticCommand::Shapes(shapes) => Some(shapes),
+            crate::acoustics::AcousticCommand::Geometry { shapes, .. } => Some(shapes),
             _ => None,
         })
         .collect()
@@ -1439,6 +1440,30 @@ fn acoustic_shapes_follow_moves_deactivation_and_bridge_drop() {
     assert_eq!(acoustic_snapshots(&commands).len(), 1);
     drop(bridge);
     assert_eq!(acoustic_snapshots(&commands), [Vec::new()]);
+}
+
+#[test]
+fn bridge_sends_probe_volumes_and_scene_adjacent_bake_path() {
+    let (handle, commands) = AudioHandle::detached_acoustics();
+    let mut bridge = AudioBridge::new_with_seed(handle, 1);
+    let world = world(
+        "[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"probes\"\n[objects.acoustic_probes]\nhalf_extents = [2.0, 1.0, 2.0]\nspacing = 1.0\nheight = 1.5\n",
+    );
+    bridge.start(&world, &SoundEventCatalog::default());
+    bridge.sync_positions(&world);
+
+    let messages = commands.try_iter().collect::<Vec<_>>();
+    assert!(matches!(
+        messages.as_slice(),
+        [
+            crate::acoustics::AcousticCommand::WorldReplaced,
+            crate::acoustics::AcousticCommand::BakedDataPath(Some(path)),
+            crate::acoustics::AcousticCommand::Geometry { shapes, probes }
+        ] if path == std::path::Path::new("scenes/test.rveacoustics")
+            && shapes.is_empty()
+            && probes.len() == 1
+            && probes[0].component.spacing == 1.0
+    ));
 }
 
 #[test]

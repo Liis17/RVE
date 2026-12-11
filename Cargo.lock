@@ -1111,8 +1111,9 @@ dependencies = [
 
 [[package]]
 name = "engine-audio"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
+ "blake3",
  "cpal",
  "engine-files",
  "engine-pak",
@@ -1331,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "blake3",
  "engine-files",

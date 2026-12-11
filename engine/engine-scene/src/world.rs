@@ -565,6 +565,11 @@ impl World {
         &self.objects
     }
 
+    /// Source label passed to the document loader, used to find scene-adjacent sidecars.
+    pub fn source_label(&self) -> &str {
+        &self.source_label
+    }
+
     /// Root of the nearest prefab instance that encloses `object`: a document `[[instances]]`
     /// entry, an instance nested inside a prefab, or a runtime spawn. The root of a nested
     /// instance belongs to that instance; own scene objects return `None`.

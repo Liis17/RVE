@@ -7,6 +7,8 @@ use engine_scene::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::acoustic_bake::{AcousticBakeInputs, AcousticBakeStateKey};
+
 /// Default `[audio] acoustic_group_margin`: distance around a group's shapes, in meters, inside
 /// which an `auto` group switches to its detail shapes.
 pub const DEFAULT_ACOUSTIC_GROUP_MARGIN: f32 = 2.0;
@@ -231,6 +233,10 @@ impl AcousticModel {
         }
     }
 
+    pub(crate) fn margin(&self) -> f32 {
+        self.margin
+    }
+
     /// Computes which meshes must be removed and (re)created to match the current state.
     pub fn plan(&mut self) -> MeshPlan {
         let mut members: HashMap<MeshKey, Vec<ObjectHandle>> = HashMap::new();
@@ -296,6 +302,41 @@ impl AcousticModel {
         self.dirty.clear();
         plan
     }
+
+    pub(crate) fn baked_state_key(&self) -> Option<AcousticBakeStateKey> {
+        if self
+            .groups
+            .values()
+            .any(|state| state.mode != AcousticGroupMode::Auto)
+        {
+            return None;
+        }
+        Some(AcousticBakeStateKey::from_group_roles(
+            self.bounds.keys().map(|key| {
+                (
+                    key.instance,
+                    key.name.clone(),
+                    if self.groups.get(key).is_some_and(|state| state.auto_detail) {
+                        AcousticShapeRole::Detail
+                    } else {
+                        AcousticShapeRole::Proxy
+                    },
+                )
+            }),
+        ))
+    }
+
+    pub(crate) fn bake_shapes(&self) -> Vec<crate::acoustic_bake::AcousticBakeShape> {
+        self.shapes
+            .values()
+            .map(
+                |(geometry, material)| crate::acoustic_bake::AcousticBakeShape {
+                    geometry: geometry.clone(),
+                    material: *material,
+                },
+            )
+            .collect()
+    }
 }
 
 fn group_key(shape: &AcousticShapeInstance) -> Option<AcousticGroupKey> {
@@ -348,6 +389,76 @@ fn append_shape(
     for triangle in triangles {
         mesh.triangles.push(triangle.map(|index| index + base));
         mesh.material_indices.push(material_index);
+    }
+}
+
+pub(crate) fn bake_group_bounds(
+    shapes: &[crate::acoustic_bake::AcousticBakeShape],
+) -> HashMap<AcousticGroupKey, ([f32; 3], [f32; 3])> {
+    let mut bounds = HashMap::new();
+    for shape in shapes {
+        let Some(key) = group_key(&shape.geometry) else {
+            continue;
+        };
+        let (min, max) = shape_bounds(&shape.geometry);
+        let entry = bounds.entry(key).or_insert((min, max));
+        for axis in 0..3 {
+            entry.0[axis] = entry.0[axis].min(min[axis]);
+            entry.1[axis] = entry.1[axis].max(max[axis]);
+        }
+    }
+    bounds
+}
+
+/// Produces the static meshes for one explicit detail/proxy choice per group.
+pub(crate) fn bake_meshes(
+    inputs: &AcousticBakeInputs,
+    roles: &HashMap<AcousticGroupKey, AcousticShapeRole>,
+) -> Vec<MeshData> {
+    let mut meshes: HashMap<MeshKey, Vec<&crate::acoustic_bake::AcousticBakeShape>> =
+        HashMap::new();
+    for shape in &inputs.shapes {
+        let key = match group_key(&shape.geometry) {
+            None => mesh_key(&shape.geometry),
+            Some(group) => {
+                if roles.get(&group) != Some(&shape.geometry.shape.role.unwrap_or_default()) {
+                    continue;
+                }
+                mesh_key(&shape.geometry)
+            }
+        };
+        meshes.entry(key).or_default().push(shape);
+    }
+    let mut meshes = meshes.into_iter().collect::<Vec<_>>();
+    meshes.sort_by_key(|(key, _)| mesh_sort_key(key));
+    meshes
+        .into_iter()
+        .map(|(_, mut shapes)| {
+            shapes.sort_by_key(|shape| shape.geometry.object.to_abi());
+            let mut mesh = MeshData::default();
+            for shape in shapes {
+                append_shape(&mut mesh, &shape.geometry, shape.material);
+            }
+            mesh
+        })
+        .collect()
+}
+
+fn mesh_sort_key(key: &MeshKey) -> (u8, u64, String, u8) {
+    match key {
+        MeshKey::Group(group, role) => (
+            0,
+            group
+                .instance
+                .and_then(ObjectHandle::to_abi)
+                .unwrap_or_default(),
+            group.name.clone(),
+            match role {
+                Role::Detail => 1,
+                Role::Proxy => 2,
+            },
+        ),
+        MeshKey::Object(object) => (1, object.to_abi().unwrap_or_default(), String::new(), 0),
     }
 }
 

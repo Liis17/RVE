@@ -10,6 +10,10 @@
 
 use crate::Lanes;
 use crate::acoustic::{DirectParams, ReverbIr};
+use crate::acoustic_bake::{
+    AcousticBakeInputs, AcousticBakeProbeVolume, AcousticBakeSettings, AcousticBakeStateKey,
+    BakedAcoustics, select_baked_reverb_state,
+};
 use crate::acoustic_scene::{
     AcousticGroupKey, AcousticGroupMode, AcousticModel, AcousticShapeInstance, MeshData, MeshKey,
 };
@@ -40,6 +44,10 @@ pub(crate) trait AcousticSimulator: Send {
     fn remove_mesh(&mut self, mesh: u64);
     /// Makes exactly these lanes own a direct-path source.
     fn set_sources(&mut self, lanes: &[usize]) -> Result<(), String>;
+    /// Replaces the simulator's active baked probe batch; commit follows before the next run.
+    fn set_baked_probe_batch(&mut self, _serialized_batch: Option<&[u8]>) -> Result<(), String> {
+        Ok(())
+    }
     /// `iplSceneCommit` and `iplSimulatorCommit`.
     fn commit(&mut self);
     fn run_direct(
@@ -59,6 +67,11 @@ pub(crate) type MaterialLoader =
 
 pub(crate) enum AcousticCommand {
     Shapes(Vec<AcousticShapeInstance>),
+    Geometry {
+        shapes: Vec<AcousticShapeInstance>,
+        probes: Vec<AcousticBakeProbeVolume>,
+    },
+    BakedDataPath(Option<std::path::PathBuf>),
     GroupMode(AcousticGroupKey, AcousticGroupMode),
     /// A spatial voice started: wakes the thread so its direct path runs without waiting for
     /// the next period.
@@ -79,6 +92,7 @@ struct Active {
     simulator: Box<dyn AcousticSimulator>,
     meshes: HashMap<MeshKey, u64>,
     sources: Vec<(usize, u32)>,
+    baked_key: Option<AcousticBakeStateKey>,
 }
 
 /// Simulation state; [`Self::step`] is one iteration of the `rve-acoustics` loop.
@@ -87,6 +101,16 @@ pub(crate) struct Simulation {
     factory: SimulatorFactory,
     materials: MaterialLoader,
     material_cache: HashMap<String, AcousticMaterialAsset>,
+    probes: Vec<AcousticBakeProbeVolume>,
+    geometry_snapshot: Option<(Vec<AcousticShapeInstance>, Vec<AcousticBakeProbeVolume>)>,
+    geometry_unchanged: bool,
+    geometry_ready: bool,
+    force_baked_refresh: bool,
+    bake_path: Option<std::path::PathBuf>,
+    bake_bytes: Option<Vec<u8>>,
+    baked: Option<BakedAcoustics>,
+    bake_warning_emitted: bool,
+    failed_baked_keys: std::collections::HashSet<AcousticBakeStateKey>,
     active: Option<Active>,
     /// Simulators replaced by a device change, with the first serial their successor may
     /// publish: they are released once the callback acknowledges that serial.
@@ -114,6 +138,16 @@ impl Simulation {
             factory,
             materials,
             material_cache: HashMap::new(),
+            probes: Vec::new(),
+            geometry_snapshot: None,
+            geometry_unchanged: true,
+            geometry_ready: false,
+            force_baked_refresh: false,
+            bake_path: None,
+            bake_bytes: None,
+            baked: None,
+            bake_warning_emitted: false,
+            failed_baked_keys: std::collections::HashSet::new(),
             active: None,
             retiring: Vec::new(),
             spatial,
@@ -129,31 +163,26 @@ impl Simulation {
     pub fn apply(&mut self, command: AcousticCommand) {
         match command {
             AcousticCommand::Shapes(shapes) => {
-                let cache = &mut self.material_cache;
-                let loader = &mut self.materials;
-                self.model.set_shapes(shapes, |path| {
-                    if let Some(material) = cache.get(path) {
-                        return *material;
-                    }
-                    match loader(path) {
-                        Ok(material) => {
-                            cache.insert(path.to_owned(), material);
-                            material
-                        }
-                        // Not cached: the next shape change tries the file again.
-                        Err(error) => {
-                            log::warn!(
-                                "акустический материал {path} не загружен: {error}; используется generic"
-                            );
-                            AcousticMaterialAsset::default()
-                        }
-                    }
-                });
+                self.replace_geometry(shapes, None);
             }
+            AcousticCommand::Geometry { shapes, probes } => {
+                self.replace_geometry(shapes, Some(probes));
+            }
+            AcousticCommand::BakedDataPath(path) => self.set_bake_path(path),
             AcousticCommand::GroupMode(key, mode) => self.model.set_group_mode(key, mode),
             AcousticCommand::WorldReplaced => {
                 self.model.clear_group_modes();
                 self.material_cache.clear();
+                self.probes.clear();
+                self.geometry_snapshot = None;
+                self.geometry_unchanged = true;
+                self.geometry_ready = false;
+                self.bake_path = None;
+                self.bake_bytes = None;
+                self.baked = None;
+                self.bake_warning_emitted = false;
+                self.failed_baked_keys.clear();
+                self.force_baked_refresh = true;
             }
             AcousticCommand::SourceStarted => {}
             AcousticCommand::Device {
@@ -161,6 +190,95 @@ impl Simulation {
                 generation,
             } => self.open_device(sample_rate, generation),
             AcousticCommand::Stop => {}
+        }
+    }
+
+    fn replace_geometry(
+        &mut self,
+        shapes: Vec<AcousticShapeInstance>,
+        probes: Option<Vec<AcousticBakeProbeVolume>>,
+    ) {
+        let probes = probes.unwrap_or_else(|| self.probes.clone());
+        if self
+            .geometry_snapshot
+            .as_ref()
+            .is_some_and(|(previous_shapes, previous_probes)| {
+                previous_shapes != &shapes || previous_probes != &probes
+            })
+        {
+            self.geometry_unchanged = false;
+        }
+        self.geometry_snapshot = Some((shapes.clone(), probes.clone()));
+        self.probes = probes;
+        self.geometry_ready = true;
+
+        let cache = &mut self.material_cache;
+        let loader = &mut self.materials;
+        self.model.set_shapes(shapes, |path| {
+            if let Some(material) = cache.get(path) {
+                return *material;
+            }
+            match loader(path) {
+                Ok(material) => {
+                    cache.insert(path.to_owned(), material);
+                    material
+                }
+                // Not cached: the next shape change tries the file again.
+                Err(error) => {
+                    log::warn!(
+                        "акустический материал {path} не загружен: {error}; используется generic"
+                    );
+                    AcousticMaterialAsset::default()
+                }
+            }
+        });
+        self.refresh_baked();
+    }
+
+    fn set_bake_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.force_baked_refresh = true;
+        self.bake_path = path;
+        self.bake_bytes = None;
+        self.baked = None;
+        let Some(path) = self.bake_path.as_ref() else {
+            return;
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => self.bake_bytes = Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.warn_bake_once(format!("failed to read {}: {error}", path.display()));
+                return;
+            }
+        }
+        self.refresh_baked();
+    }
+
+    fn refresh_baked(&mut self) {
+        self.baked = None;
+        if !self.geometry_ready {
+            return;
+        }
+        let Some(bytes) = self.bake_bytes.as_ref() else {
+            return;
+        };
+        let inputs = AcousticBakeInputs::from_resolved(
+            self.model.bake_shapes(),
+            self.probes.clone(),
+            AcousticBakeSettings {
+                acoustic_group_margin: self.model.margin(),
+            },
+        );
+        match BakedAcoustics::decode(bytes, inputs.input_hash()) {
+            Ok(baked) => self.baked = Some(baked),
+            Err(error) => self.warn_bake_once(error),
+        }
+    }
+
+    fn warn_bake_once(&mut self, message: String) {
+        if !self.bake_warning_emitted {
+            self.bake_warning_emitted = true;
+            log::warn!("запечённая акустика недоступна: {message}; используется реальное время");
         }
     }
 
@@ -178,6 +296,7 @@ impl Simulation {
                     simulator,
                     meshes: HashMap::new(),
                     sources: Vec::new(),
+                    baked_key: None,
                 });
                 // Every mesh is built again for the new simulator.
                 self.model.rebuild_all();
@@ -201,6 +320,17 @@ impl Simulation {
             // Without a simulator the plan is kept until one exists.
             return now + REVERB_INTERVAL;
         }
+        let plan = self.model.plan();
+        let batches = self.baked.as_ref().map_or(&[][..], |baked| baked.batches());
+        let baked_state = select_baked_reverb_state(
+            self.model.baked_state_key(),
+            self.probes
+                .iter()
+                .any(|probe| probe.contains(self.listener.0)),
+            self.geometry_unchanged,
+            batches,
+            &self.failed_baked_keys,
+        );
         let sources = self.direct_sources();
         let Some(active) = self.active.as_mut() else {
             // Without a simulator the plan is kept until one exists.
@@ -208,7 +338,6 @@ impl Simulation {
         };
 
         let mut changed = false;
-        let plan = self.model.plan();
         for key in plan.remove {
             if let Some(mesh) = active.meshes.remove(&key) {
                 active.simulator.remove_mesh(mesh);
@@ -243,6 +372,33 @@ impl Simulation {
             match active.simulator.set_sources(&lanes) {
                 Ok(()) => active.sources = owners,
                 Err(error) => log::warn!("источники акустики не созданы: {error}"),
+            }
+            changed = true;
+        }
+        if active.baked_key != baked_state || self.force_baked_refresh {
+            let serialized_batch = baked_state.and_then(|key| {
+                self.baked
+                    .as_ref()
+                    .and_then(|baked| baked.batch(key))
+                    .map(|batch| batch.data.as_slice())
+            });
+            match active.simulator.set_baked_probe_batch(serialized_batch) {
+                Ok(()) => {
+                    active.baked_key = baked_state;
+                    self.force_baked_refresh = false;
+                }
+                Err(error) => {
+                    active.baked_key = None;
+                    if let Some(key) = baked_state {
+                        self.failed_baked_keys.insert(key);
+                    }
+                    if !self.bake_warning_emitted {
+                        self.bake_warning_emitted = true;
+                        log::warn!(
+                            "запечённая акустика не загружена: {error}; используется реальное время"
+                        );
+                    }
+                }
             }
             changed = true;
         }

@@ -34,6 +34,7 @@ pub(crate) struct SteamSimulator {
     scene: IPLScene,
     simulator: IPLSimulator,
     reverb_source: IPLSource,
+    probe_batch: IPLProbeBatch,
     meshes: HashMap<u64, IPLStaticMesh>,
     next_mesh: u64,
     sources: Vec<(usize, IPLSource)>,
@@ -87,6 +88,7 @@ impl SteamSimulator {
             scene: ptr::null_mut(),
             simulator: ptr::null_mut(),
             reverb_source: ptr::null_mut(),
+            probe_batch: ptr::null_mut(),
             meshes: HashMap::new(),
             next_mesh: 0,
             sources: Vec::new(),
@@ -234,6 +236,54 @@ impl AcousticSimulator for SteamSimulator {
         Ok(())
     }
 
+    fn set_baked_probe_batch(&mut self, serialized_batch: Option<&[u8]>) -> Result<(), String> {
+        let api = Arc::clone(&self.context.api);
+        if !self.probe_batch.is_null() {
+            unsafe {
+                (api.simulator_remove_probe_batch)(self.simulator, self.probe_batch);
+                (api.probe_batch_release)(&mut self.probe_batch);
+            }
+        }
+        let Some(data) = serialized_batch else {
+            return Ok(());
+        };
+        let mut data = data.to_vec();
+        let mut serialized = ptr::null_mut();
+        let mut settings = IPLSerializedObjectSettings {
+            data: data.as_mut_ptr(),
+            size: data.len(),
+        };
+        let create_status = unsafe {
+            (api.serialized_object_create)(self.context.handle, &mut settings, &mut serialized)
+        };
+        if let Err(error) = status("iplSerializedObjectCreate", create_status) {
+            if !serialized.is_null() {
+                unsafe { (api.serialized_object_release)(&mut serialized) };
+            }
+            return Err(error);
+        }
+
+        let mut probe_batch = ptr::null_mut();
+        let load_status =
+            unsafe { (api.probe_batch_load)(self.context.handle, serialized, &mut probe_batch) };
+        unsafe { (api.serialized_object_release)(&mut serialized) };
+        if let Err(error) = status("iplProbeBatchLoad", load_status) {
+            if !probe_batch.is_null() {
+                unsafe { (api.probe_batch_release)(&mut probe_batch) };
+            }
+            return Err(error);
+        }
+        if probe_batch.is_null() {
+            return Err("Steam Audio iplProbeBatchLoad returned a null probe batch".to_owned());
+        }
+        unsafe {
+            (api.probe_batch_commit)(probe_batch);
+            (api.simulator_add_probe_batch)(self.simulator, probe_batch);
+        }
+        self.probe_batch = probe_batch;
+        Ok(())
+    }
+
     fn commit(&mut self) {
         let api = &self.context.api;
         unsafe {
@@ -311,6 +361,17 @@ impl AcousticSimulator for SteamSimulator {
         // Listener-centric reverb: the source sits at the listener.
         inputs.source = listener_space(listener);
         inputs.reverb_scale = [1.0; IPL_NUM_BANDS];
+        if !self.probe_batch.is_null() {
+            inputs.baked = IPL_TRUE;
+            inputs.baked_data_identifier = IPLBakedDataIdentifier {
+                data_type: IPLBakedDataType::IPL_BAKEDDATATYPE_REFLECTIONS,
+                variation: IPLBakedDataVariation::IPL_BAKEDDATAVARIATION_REVERB,
+                endpoint_influence: IPLSphere {
+                    center: IPLVector3::default(),
+                    radius: 0.0,
+                },
+            };
+        }
         unsafe {
             (api.simulator_set_shared_inputs)(
                 self.simulator,
@@ -351,6 +412,12 @@ impl Drop for SteamSimulator {
             let source = std::mem::replace(&mut self.reverb_source, ptr::null_mut());
             self.release_source(source);
         }
+        if !self.probe_batch.is_null() {
+            unsafe {
+                (api.simulator_remove_probe_batch)(self.simulator, self.probe_batch);
+                (api.probe_batch_release)(&mut self.probe_batch);
+            }
+        }
         for mesh in self.meshes.keys().copied().collect::<Vec<_>>() {
             self.remove_mesh(mesh);
         }
@@ -369,10 +436,18 @@ impl Drop for SteamSimulator {
 mod tests {
     use super::*;
     use crate::acoustic::{ACOUSTIC_BLOCK_FRAMES, AcousticBackend, ReverbIr, Spatializer};
-    use crate::acoustic_scene::triangulate;
+    use crate::acoustic_bake::{
+        AcousticBakeCancellation, AcousticBakeInputs, AcousticBakeProbeVolume,
+        AcousticBakeSettings, AcousticBakeShape, bake_acoustics_to_file,
+    };
+    use crate::acoustic_scene::{
+        AcousticGroupKey, AcousticShapeInstance, bake_meshes, triangulate,
+    };
     use crate::steam::backend::SteamBackend;
     use crate::steam::loader::SteamApi;
-    use engine_scene::AcousticShapeComponent;
+    use engine_scene::{
+        AcousticProbesComponent, AcousticShapeComponent, AcousticShapeRole, ObjectHandle,
+    };
 
     const RATE: u32 = 48_000;
     const LISTENER: Listener = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
@@ -513,5 +588,140 @@ mod tests {
         eprintln!("room IR {num_channels}x{ir_size}, tail rms {tail_rms}");
         assert_eq!((num_channels, ir_size), (4, RATE as i32));
         assert!(tail_rms > 1e-6, "tail rms {tail_rms}");
+    }
+
+    #[test]
+    #[ignore = "requires the official Steam Audio 4.8.1 library in RVE_STEAM_AUDIO_LIB"]
+    fn steam_audio_baked_room_roundtrip_produces_a_reverb_tail() {
+        let library = std::env::var_os("RVE_STEAM_AUDIO_LIB")
+            .expect("set RVE_STEAM_AUDIO_LIB to the official Steam Audio 4.8.1 library");
+        let mut shapes = Vec::new();
+        for (index, (center, half_extents)) in [
+            ([0.0, -1.5, 0.0], [2.0, 0.1, 2.0]),
+            ([0.0, 1.5, 0.0], [2.0, 0.1, 2.0]),
+            ([-2.0, 0.0, 0.0], [0.1, 1.5, 2.0]),
+            ([2.0, 0.0, 0.0], [0.1, 1.5, 2.0]),
+            ([0.0, 0.0, -2.0], [2.0, 1.5, 0.1]),
+            ([0.0, 0.0, 2.0], [2.0, 1.5, 0.1]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let shape = AcousticShapeComponent {
+                half_extents,
+                group: "room".to_owned(),
+                role: Some(AcousticShapeRole::Detail),
+                ..AcousticShapeComponent::default()
+            };
+            let mut transform = [0.0; 16];
+            transform[0] = 1.0;
+            transform[5] = 1.0;
+            transform[10] = 1.0;
+            transform[15] = 1.0;
+            transform[12..15].copy_from_slice(&center);
+            shapes.push(AcousticBakeShape {
+                geometry: AcousticShapeInstance {
+                    object: ObjectHandle::from_abi(index as u64 + 1).unwrap(),
+                    instance: None,
+                    shape,
+                    transform,
+                },
+                material: engine_scene::AcousticMaterialAsset::default(),
+            });
+        }
+        let mut probe_transform = [0.0; 16];
+        probe_transform[0] = 1.0;
+        probe_transform[5] = 1.0;
+        probe_transform[10] = 1.0;
+        probe_transform[15] = 1.0;
+        let inputs = AcousticBakeInputs {
+            shapes,
+            probes: vec![AcousticBakeProbeVolume {
+                object: ObjectHandle::from_abi(7).unwrap(),
+                component: AcousticProbesComponent {
+                    half_extents: [1.5, 1.0, 1.5],
+                    spacing: 2.0,
+                    height: 1.2,
+                },
+                transform: probe_transform,
+            }],
+            settings: AcousticBakeSettings::default(),
+        };
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("rve-steam-bake-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let scene_path = directory.join("room.rvescene");
+        let baked_path = directory.join("room.rveacoustics");
+        let cancellation = AcousticBakeCancellation::new();
+        assert!(
+            bake_acoustics_to_file(
+                &scene_path,
+                std::path::Path::new(&library),
+                &inputs,
+                &cancellation,
+                |_| {},
+                || true,
+            )
+            .unwrap()
+        );
+        let serialized_file = std::fs::read(&baked_path).unwrap();
+        let decoded =
+            crate::acoustic_bake::BakedAcoustics::decode(&serialized_file, inputs.input_hash())
+                .unwrap();
+        assert!(!decoded.batches().is_empty(), "bake contains a probe batch");
+
+        let context = context();
+        let mut simulator = SteamSimulator::new(Arc::clone(&context), RATE, 1).unwrap();
+        let mut backend = SteamBackend::new(context, RATE, 1).unwrap();
+        let mut roles = std::collections::HashMap::new();
+        roles.insert(
+            AcousticGroupKey {
+                instance: None,
+                name: "room".to_owned(),
+            },
+            AcousticShapeRole::Detail,
+        );
+        for mesh in bake_meshes(&inputs, &roles) {
+            simulator.add_mesh(&mesh).unwrap();
+        }
+        simulator.commit();
+        simulator
+            .set_baked_probe_batch(Some(&decoded.batches()[0].data))
+            .unwrap();
+        simulator.commit();
+        let mut ir = None;
+        for _ in 0..4 {
+            ir = simulator.run_reflections(LISTENER);
+        }
+        let (pointer, num_channels, ir_size) = ir.expect("baked reflections produce an IR");
+        let ir = ReverbIr {
+            ir: pointer,
+            num_channels,
+            ir_size,
+            serial: 1,
+            device_generation: 1,
+        };
+        let axes = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]);
+        let mut impulse = [0.0; ACOUSTIC_BLOCK_FRAMES];
+        impulse[0] = 1.0;
+        let silence = [0.0; ACOUSTIC_BLOCK_FRAMES];
+        let mut output = [0.0; ACOUSTIC_BLOCK_FRAMES * 2];
+        backend.process_reverb(&ir, Spatializer::Hrtf, axes, &impulse, &mut output);
+        let mut tail = Vec::new();
+        for block in 1..94 {
+            backend.process_reverb(&ir, Spatializer::Hrtf, axes, &silence, &mut output);
+            if block >= 10 {
+                tail.extend_from_slice(&output);
+            }
+        }
+        let tail_rms = rms(&tail);
+        eprintln!("baked room IR {num_channels}x{ir_size}, tail rms {tail_rms}");
+        assert!(tail_rms > 1e-6, "baked tail rms {tail_rms}");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

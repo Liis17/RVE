@@ -16,6 +16,7 @@
 #![cfg_attr(not(feature = "device"), allow(dead_code))]
 
 pub mod acoustic;
+pub mod acoustic_bake;
 mod acoustic_scene;
 mod acoustics;
 pub mod bridge;
@@ -32,6 +33,13 @@ pub mod virtual_voices;
 mod zones;
 
 pub use acoustic::{AcousticBackend, Spatializer};
+pub use acoustic_bake::{
+    ACOUSTIC_BAKE_FORMAT_VERSION, AcousticBakeCancellation, AcousticBakeInputs,
+    AcousticBakeProbeVolume, AcousticBakeSettings, AcousticBakeShape, AcousticBakeStateKey,
+    BakedAcoustics, BakedProbeBatch, acoustic_bake_sidecar_path, bake_acoustics,
+    bake_acoustics_to_file, load_validated_probe_batches, select_baked_reverb_state,
+    snapshot_acoustic_bake_inputs, write_baked_acoustics_atomic,
+};
 pub use acoustic_scene::{
     ACOUSTIC_GROUP_HYSTERESIS, AcousticGroupMode, AcousticShapeInstance,
     DEFAULT_ACOUSTIC_GROUP_MARGIN,
@@ -510,6 +518,22 @@ impl AudioHandle {
         let _ = self
             .acoustics
             .send(acoustics::AcousticCommand::Shapes(shapes));
+    }
+
+    pub(crate) fn set_acoustic_geometry(
+        &self,
+        shapes: Vec<AcousticShapeInstance>,
+        probes: Vec<acoustic_bake::AcousticBakeProbeVolume>,
+    ) {
+        let _ = self
+            .acoustics
+            .send(acoustics::AcousticCommand::Geometry { shapes, probes });
+    }
+
+    pub(crate) fn set_acoustic_bake_path(&self, path: Option<std::path::PathBuf>) {
+        let _ = self
+            .acoustics
+            .send(acoustics::AcousticCommand::BakedDataPath(path));
     }
 
     /// Sets the mode of the acoustic group `name` inside prefab instance `instance` (`None`:
