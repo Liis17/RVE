@@ -1088,17 +1088,9 @@ impl EditorApp {
         let Some(scene) = self.state.scene.as_mut() else {
             return;
         };
-        let mut affected = std::collections::BTreeSet::new();
-        if changes.rescan {
-            affected.extend(scene.terrains().iter().map(|entry| entry.slot()));
-        } else {
-            for path in changes.paths.iter().chain(changes.directory_paths.iter()) {
-                if scene.terrains_mut().is_expected_write(path.as_str(), &root) {
-                    continue;
-                }
-                affected.extend(scene.terrains().touched_by(path.as_str()));
-            }
-        }
+        let affected = scene
+            .terrains_mut()
+            .affected_by_asset_changes(changes, &root);
         for slot in affected {
             let Some(entry) = scene.terrains().by_slot(slot) else {
                 continue;

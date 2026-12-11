@@ -1,5 +1,6 @@
 //! Terrain data owned by the open editor scene and its transactional file persistence.
 
+use crate::asset_watch::AssetChanges;
 use engine_files::VirtualPath;
 use engine_scene::SceneDocument;
 use engine_terrain::{ChunkCoord, Terrain, TerrainChunk, TerrainDesc};
@@ -131,7 +132,7 @@ impl EditorTerrain {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct EditorTerrains {
     entries: BTreeMap<u64, EditorTerrain>,
     by_path: HashMap<String, u64>,
@@ -346,6 +347,23 @@ impl EditorTerrains {
         all_match
     }
 
+    pub fn affected_by_asset_changes(
+        &mut self,
+        changes: &AssetChanges,
+        assets_root: &Path,
+    ) -> BTreeSet<u64> {
+        if changes.rescan {
+            return self.entries.keys().copied().collect();
+        }
+        let mut affected = BTreeSet::new();
+        for path in changes.paths.iter().chain(&changes.directory_paths) {
+            if !self.is_expected_write(path.as_str(), assets_root) {
+                affected.extend(self.touched_by(path.as_str()));
+            }
+        }
+        affected
+    }
+
     pub fn reload(&mut self, slot: u64, assets_root: &Path) -> Result<(), String> {
         let current = self
             .entries
@@ -456,10 +474,20 @@ impl EditorTerrains {
             .collect::<Vec<_>>();
         for slot in dirty {
             let entry = self.entries.get(&slot).expect("slot collected above");
+            let entry_path = entry.path.clone();
             let (writes, deletes, current_chunks) = serialized_changes(entry)?;
-            let journal = journal_path(&entry.path)?;
-            write_transaction(assets_root, &journal, writes.clone(), deletes.clone(), None)
-                .map_err(|error| format!("{}: {error}", entry.path))?;
+            let journal = journal_path(&entry_path)?;
+            let mut affected_paths = BTreeSet::new();
+            let result = write_transaction(
+                assets_root,
+                &journal,
+                writes.clone(),
+                deletes.clone(),
+                None,
+                &mut affected_paths,
+            );
+            self.track_expected_paths(assets_root, affected_paths);
+            result.map_err(|error| format!("{entry_path}: {error}"))?;
             for (path, bytes) in writes {
                 self.expected_writes.insert(path, Some(bytes));
             }
@@ -472,6 +500,13 @@ impl EditorTerrains {
             entry.created_files.clear();
         }
         Ok(())
+    }
+
+    fn track_expected_paths(&mut self, assets_root: &Path, paths: BTreeSet<String>) {
+        for path in paths {
+            let expected = fs::read(assets_root.join(&path)).ok();
+            self.expected_writes.insert(path, expected);
+        }
     }
 
     #[allow(dead_code)]
@@ -553,7 +588,7 @@ fn load_entry(assets_root: &Path, path: &str, slot: u64) -> Result<(EditorTerrai
     let file = assets_root.join(relative_path);
     let journal = journal_path(path)?;
     let journal_file = assets_root.join(&journal);
-    let recovered = if journal_file.exists() {
+    let recovered = if journal_file.exists() || commit_marker_path(&journal_file).exists() {
         recover_transaction(assets_root, &journal_file)?;
         true
     } else {
@@ -667,46 +702,71 @@ struct JournalEntry {
 }
 
 struct FileOps {
-    fail_after: Option<usize>,
+    fail_after: BTreeSet<usize>,
+    failed_after: BTreeSet<usize>,
+    fail_before: BTreeSet<usize>,
+    failed_before: BTreeSet<usize>,
     count: usize,
-    failed: bool,
 }
 
 impl FileOps {
     fn new(fail_after: Option<usize>) -> Self {
         Self {
-            fail_after,
+            fail_after: fail_after.into_iter().collect(),
+            failed_after: BTreeSet::new(),
+            fail_before: BTreeSet::new(),
+            failed_before: BTreeSet::new(),
             count: 0,
-            failed: false,
         }
     }
 
-    fn after(&mut self, operation: &str) -> Result<(), String> {
+    #[cfg(test)]
+    fn with_before_failure(fail_after: usize, fail_before: usize) -> Self {
+        Self {
+            fail_after: BTreeSet::from([fail_after]),
+            failed_after: BTreeSet::new(),
+            fail_before: BTreeSet::from([fail_before]),
+            failed_before: BTreeSet::new(),
+            count: 0,
+        }
+    }
+
+    fn before(&mut self, operation: &str) -> Result<(), String> {
         self.count += 1;
-        if !self.failed && self.fail_after == Some(self.count) {
-            self.failed = true;
+        if self.fail_before.contains(&self.count) && self.failed_before.insert(self.count) {
+            return Err(format!("injected failure before {operation}"));
+        }
+        Ok(())
+    }
+
+    fn after(&mut self, operation: &str) -> Result<(), String> {
+        if self.fail_after.contains(&self.count) && self.failed_after.insert(self.count) {
             return Err(format!("injected failure after {operation}"));
         }
         Ok(())
     }
 
     fn create_dir_all(&mut self, path: &Path) -> Result<(), String> {
+        self.before("create_dir_all")?;
         fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
         self.after("create_dir_all")
     }
 
     fn write(&mut self, path: &Path, contents: &[u8]) -> Result<(), String> {
+        self.before("write")?;
         fs::write(path, contents).map_err(|error| format!("{}: {error}", path.display()))?;
         self.after("write")
     }
 
     fn rename(&mut self, from: &Path, to: &Path) -> Result<(), String> {
+        self.before("rename")?;
         fs::rename(from, to)
             .map_err(|error| format!("{} → {}: {error}", from.display(), to.display()))?;
         self.after("rename")
     }
 
     fn remove_file(&mut self, path: &Path) -> Result<(), String> {
+        self.before("remove_file")?;
         fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
         self.after("remove_file")
     }
@@ -718,12 +778,33 @@ fn write_transaction(
     writes: Vec<(String, Vec<u8>)>,
     deletes: Vec<String>,
     fail_after: Option<usize>,
+    affected_paths: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let mut ops = FileOps::new(fail_after);
+    write_transaction_with_ops(
+        assets_root,
+        journal_relative,
+        writes,
+        deletes,
+        &mut ops,
+        affected_paths,
+    )
+}
+
+fn write_transaction_with_ops(
+    assets_root: &Path,
+    journal_relative: &str,
+    writes: Vec<(String, Vec<u8>)>,
+    deletes: Vec<String>,
+    ops: &mut FileOps,
+    affected_paths: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let journal_file = assets_root.join(journal_relative);
-    if journal_file.exists() {
+    let commit_marker = commit_marker_path(&journal_file);
+    if journal_file.exists() || commit_marker.exists() {
         return Err(format!(
             "{}: незавершённый Save требует восстановления",
-            journal_file.display()
+            journal_file.display(),
         ));
     }
     let transaction_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
@@ -770,7 +851,16 @@ fn write_transaction(
         &journal_file,
         &format!("save-tmp-{}.{}", std::process::id(), transaction_id),
     );
-    let mut ops = FileOps::new(fail_after);
+    affected_paths.insert(journal_relative.replace('\\', "/"));
+    affected_paths.insert(relative_to_root(assets_root, &commit_marker)?);
+    affected_paths.insert(relative_to_root(assets_root, &journal_tmp)?);
+    for entry in &journal.entries {
+        affected_paths.insert(entry.target.clone());
+        affected_paths.insert(entry.backup.clone());
+        if let Some(temporary) = &entry.temporary {
+            affected_paths.insert(temporary.clone());
+        }
+    }
     let operation = (|| {
         for entry in &journal.entries {
             let target = assets_root.join(&entry.target);
@@ -811,11 +901,28 @@ fn write_transaction(
                 )?;
             }
         }
-        ops.remove_file(&journal_file)?;
+        ops.write(&commit_marker, b"committed")?;
+        finalize_committed(assets_root, &journal, &journal_file, &commit_marker, ops)?;
         Ok(())
     })();
     if let Err(error) = operation {
-        let rollback = rollback(assets_root, &journal, &journal_file, &journal_tmp);
+        if commit_marker.exists()
+            || (!journal_file.exists() && transaction_matches(&content, &deletes, assets_root))
+        {
+            return match finalize_committed(
+                assets_root,
+                &journal,
+                &journal_file,
+                &commit_marker,
+                ops,
+            ) {
+                Ok(()) => Ok(()),
+                Err(cleanup_error) => Err(format!(
+                    "{error}; завершающая очистка Save завершилась ошибкой: {cleanup_error}"
+                )),
+            };
+        }
+        let rollback = rollback(assets_root, &journal, &journal_file, &journal_tmp, ops);
         return match rollback {
             Ok(()) => Err(error),
             Err(rollback_error) => Err(format!(
@@ -823,14 +930,42 @@ fn write_transaction(
             )),
         };
     }
+    Ok(())
+}
+
+fn transaction_matches(
+    writes: &BTreeMap<String, Vec<u8>>,
+    deletes: &[String],
+    assets_root: &Path,
+) -> bool {
+    writes.iter().all(|(path, expected)| {
+        fs::read(assets_root.join(path)).is_ok_and(|actual| actual == *expected)
+    }) && deletes.iter().all(|path| !assets_root.join(path).exists())
+}
+
+fn commit_marker_path(journal_file: &Path) -> PathBuf {
+    let name = journal_file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    journal_file.with_file_name(format!("{name}.commit"))
+}
+
+fn finalize_committed(
+    assets_root: &Path,
+    journal: &Journal,
+    journal_file: &Path,
+    commit_marker: &Path,
+    ops: &mut FileOps,
+) -> Result<(), String> {
     for entry in &journal.entries {
-        let backup = assets_root.join(&entry.backup);
-        if backup.exists() {
-            let _ = fs::remove_file(backup);
+        remove_if_exists(&assets_root.join(&entry.backup), ops)?;
+        if let Some(temporary) = &entry.temporary {
+            remove_if_exists(&assets_root.join(temporary), ops)?;
         }
     }
-    let _ = fs::remove_file(journal_tmp);
-    Ok(())
+    remove_if_exists(journal_file, ops)?;
+    remove_if_exists(commit_marker, ops)
 }
 
 fn sibling_name(path: &Path, suffix: &str) -> PathBuf {
@@ -850,6 +985,7 @@ fn rollback(
     journal: &Journal,
     journal_file: &Path,
     journal_tmp: &Path,
+    ops: &mut FileOps,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     for entry in journal.entries.iter().rev() {
@@ -857,12 +993,12 @@ fn rollback(
         let backup = assets_root.join(&entry.backup);
         if backup.exists() {
             if target.exists()
-                && let Err(error) = fs::remove_file(&target)
+                && let Err(error) = ops.remove_file(&target)
             {
                 errors.push(format!("{}: {error}", target.display()));
                 continue;
             }
-            if let Err(error) = fs::rename(&backup, &target) {
+            if let Err(error) = ops.rename(&backup, &target) {
                 errors.push(format!(
                     "{} → {}: {error}",
                     backup.display(),
@@ -871,37 +1007,72 @@ fn rollback(
             }
         } else if !entry.had_target
             && target.exists()
-            && let Err(error) = fs::remove_file(&target)
+            && let Err(error) = ops.remove_file(&target)
         {
             errors.push(format!("{}: {error}", target.display()));
         }
         if let Some(temporary) = &entry.temporary {
-            remove_if_exists(&assets_root.join(temporary), &mut errors);
+            remove_if_exists_collect(&assets_root.join(temporary), ops, &mut errors);
         }
     }
-    remove_if_exists(journal_tmp, &mut errors);
-    remove_if_exists(journal_file, &mut errors);
+    remove_if_exists_collect(journal_tmp, ops, &mut errors);
     if errors.is_empty() {
-        Ok(())
+        match remove_if_exists(journal_file, ops) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(error),
+        }
     } else {
         Err(errors.join("; "))
     }
 }
 
-fn remove_if_exists(path: &Path, errors: &mut Vec<String>) {
-    if path.exists()
-        && let Err(error) = fs::remove_file(path)
-    {
-        errors.push(format!("{}: {error}", path.display()));
+fn remove_if_exists(path: &Path, ops: &mut FileOps) -> Result<(), String> {
+    if path.exists() {
+        ops.remove_file(path)
+    } else {
+        Ok(())
+    }
+}
+
+fn remove_if_exists_collect(path: &Path, ops: &mut FileOps, errors: &mut Vec<String>) {
+    if let Err(error) = remove_if_exists(path, ops) {
+        errors.push(error);
     }
 }
 
 fn recover_transaction(assets_root: &Path, journal_file: &Path) -> Result<(), String> {
+    let commit_marker = commit_marker_path(journal_file);
+    if commit_marker.exists() {
+        if journal_file.exists() {
+            let bytes = fs::read(journal_file)
+                .map_err(|error| format!("{}: {error}", journal_file.display()))?;
+            let journal: Journal = serde_json::from_slice(&bytes).map_err(|error| {
+                format!("{}: повреждён журнал Save: {error}", journal_file.display())
+            })?;
+            return finalize_committed(
+                assets_root,
+                &journal,
+                journal_file,
+                &commit_marker,
+                &mut FileOps::new(None),
+            );
+        }
+        return remove_if_exists(&commit_marker, &mut FileOps::new(None));
+    }
+    if !journal_file.exists() {
+        return Ok(());
+    }
     let bytes =
         fs::read(journal_file).map_err(|error| format!("{}: {error}", journal_file.display()))?;
     let journal: Journal = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{}: повреждён журнал Save: {error}", journal_file.display()))?;
-    rollback(assets_root, &journal, journal_file, Path::new(""))
+    rollback(
+        assets_root,
+        &journal,
+        journal_file,
+        Path::new(""),
+        &mut FileOps::new(None),
+    )
 }
 
 #[cfg(test)]
@@ -975,40 +1146,172 @@ mod tests {
     }
 
     #[test]
-    fn failed_save_after_every_precommit_operation_restores_the_old_file_set() {
-        for fail_after in 1..=9 {
+    fn failed_save_after_each_file_operation_leaves_a_consistent_file_set() {
+        let path = "island.rveterrain";
+        let old = terrain();
+        let mut new = terrain();
+        new.remove_chunk(ChunkCoord::new(0, 0)).unwrap();
+        new.add_chunk(ChunkCoord::new(0, 1)).unwrap();
+        let entry = EditorTerrain {
+            slot: 0,
+            path: path.to_owned(),
+            terrain: new.clone(),
+            dirty: true,
+            revision: 1,
+            disk_chunks: old.desc().chunks.iter().copied().collect(),
+            created_files: BTreeMap::new(),
+            manifest_render_dirty: false,
+            changed_chunks: BTreeSet::new(),
+        };
+        let (writes, deletes, _) = serialized_changes(&entry).unwrap();
+        let probe_root = root("operation-count");
+        write_fixture(&probe_root, path, &old);
+        let mut probe_ops = FileOps::new(None);
+        write_transaction_with_ops(
+            &probe_root,
+            &journal_path(path).unwrap(),
+            writes.clone(),
+            deletes.clone(),
+            &mut probe_ops,
+            &mut BTreeSet::new(),
+        )
+        .unwrap();
+        let operation_count = probe_ops.count;
+        fs::remove_dir_all(probe_root).unwrap();
+
+        for fail_after in 1..=operation_count {
             let root = root(&format!("rollback-{fail_after}"));
-            let path = "island.rveterrain";
-            let old = terrain();
             write_fixture(&root, path, &old);
-            let mut new = terrain();
-            new.remove_chunk(ChunkCoord::new(0, 0)).unwrap();
-            new.add_chunk(ChunkCoord::new(0, 1)).unwrap();
-            let entry = EditorTerrain {
-                slot: 0,
-                path: path.to_owned(),
-                terrain: new,
-                dirty: true,
-                revision: 1,
-                disk_chunks: old.desc().chunks.iter().copied().collect(),
-                created_files: BTreeMap::new(),
-                manifest_render_dirty: false,
-                changed_chunks: BTreeSet::new(),
-            };
-            let (writes, deletes, _) = serialized_changes(&entry).unwrap();
-            let result = write_transaction(
+            let mut ops = FileOps::new(Some(fail_after));
+            let mut affected_paths = BTreeSet::new();
+            let _ = write_transaction_with_ops(
                 &root,
                 &journal_path(path).unwrap(),
-                writes,
-                deletes,
-                Some(fail_after),
+                writes.clone(),
+                deletes.clone(),
+                &mut ops,
+                &mut affected_paths,
             );
-            assert!(result.is_err(), "failure point {fail_after} did not fail");
-            let (reloaded, recovered) = load_entry(&root, path, 0).unwrap();
-            assert!(!recovered);
-            assert_eq!(reloaded.terrain(), &old, "failure point {fail_after}");
+            assert!(ops.failed_after.contains(&fail_after));
+            let (reloaded, _) = load_entry(&root, path, 0).unwrap();
+            assert!(
+                reloaded.terrain() == &old || reloaded.terrain() == &new,
+                "failure point {fail_after} left a mixed terrain file set"
+            );
+            assert!(!root.join("island.chunks/.save-journal").exists());
+            assert!(!root.join("island.chunks/.save-journal.commit").exists());
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn rollback_failure_keeps_the_journal_and_remaining_backups_for_recovery() {
+        let root = root("rollback-failure");
+        let path = "island.rveterrain";
+        let old = terrain();
+        write_fixture(&root, path, &old);
+        let mut new = terrain();
+        new.remove_chunk(ChunkCoord::new(0, 0)).unwrap();
+        new.add_chunk(ChunkCoord::new(0, 1)).unwrap();
+        let entry = EditorTerrain {
+            slot: 0,
+            path: path.to_owned(),
+            terrain: new,
+            dirty: true,
+            revision: 1,
+            disk_chunks: old.desc().chunks.iter().copied().collect(),
+            created_files: BTreeMap::new(),
+            manifest_render_dirty: false,
+            changed_chunks: BTreeSet::new(),
+        };
+        let (writes, deletes, _) = serialized_changes(&entry).unwrap();
+        let mut ops = FileOps::with_before_failure(8, 9);
+        let result = write_transaction_with_ops(
+            &root,
+            &journal_path(path).unwrap(),
+            writes,
+            deletes,
+            &mut ops,
+            &mut BTreeSet::new(),
+        );
+        assert!(result.is_err());
+        assert!(ops.failed_after.contains(&8));
+        assert!(ops.failed_before.contains(&9));
+        let journal_file = root.join("island.chunks/.save-journal");
+        assert!(
+            journal_file.exists(),
+            "failed restoration must remain recoverable"
+        );
+        let has_backup = [&root, &root.join("island.chunks")]
+            .into_iter()
+            .any(|folder| {
+                fs::read_dir(folder).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains("save-bak-")
+                })
+            });
+        assert!(has_backup);
+
+        let (reloaded, recovered) = load_entry(&root, path, 0).unwrap();
+        assert!(recovered);
+        assert_eq!(reloaded.terrain(), &old);
+        assert!(!journal_file.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_auxiliary_watcher_events_do_not_clear_undo_history() {
+        use crate::scene_edit::{EditorScene, no_prefabs};
+
+        let root = root("watcher-save");
+        let path = "island.rveterrain";
+        write_fixture(&root, path, &terrain());
+        let source = format!(
+            "[[assets]]\npath = \"/{path}\"\n\n[[objects]]\nid = \"terrain\"\nstatic = true\n[objects.terrain]\nterrain = \"/{path}\"\n\n[[objects]]\nid = \"camera\"\n[objects.camera]\n"
+        );
+        let mut scene = EditorScene::parse(
+            VirtualPath::parse("main.rvescene").unwrap(),
+            &source,
+            no_prefabs(),
+        )
+        .unwrap();
+        scene.load_terrains(&root).unwrap();
+        let slot = scene.terrains().slot_for_path(path).unwrap();
+        scene
+            .apply_terrain_edit(TerrainEdit::AddChunk {
+                slot,
+                coord: ChunkCoord::new(1, 0),
+            })
+            .unwrap();
+        scene.terrains_mut().save_dirty(&root).unwrap();
+        assert!(scene.can_undo());
+
+        let expected = &scene.terrains().expected_writes;
+        assert!(expected.contains_key("island.chunks/.save-journal"));
+        assert!(expected.keys().any(|path| path.contains("save-tmp-")));
+        assert!(expected.keys().any(|path| path.contains("save-bak-")));
+        let mut changes = AssetChanges::default();
+        changes.paths.extend(
+            expected
+                .keys()
+                .map(|path| VirtualPath::parse(path).unwrap()),
+        );
+        changes
+            .directory_paths
+            .insert(VirtualPath::parse("island.chunks").unwrap());
+        let affected = scene
+            .terrains_mut()
+            .affected_by_asset_changes(&changes, &root);
+        for slot in affected {
+            if !scene.terrains().by_slot(slot).unwrap().is_dirty() {
+                scene.reload_terrain_from_disk(slot, &root).unwrap();
+            }
+        }
+        assert!(scene.can_undo(), "the Save watcher batch is editor-owned");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
