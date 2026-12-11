@@ -1088,14 +1088,18 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
                             .error(format!("{path}: некорректный путь тирейна"));
                         return;
                     };
-                    let object_name = name.strip_suffix(".rveterrain").unwrap_or(name);
+                    let object_name = engine_terrain::TerrainDesc::manifest_stem(&virtual_path)
+                        .ok()
+                        .and_then(|stem| stem.rsplit('/').next())
+                        .unwrap_or(name)
+                        .to_owned();
                     let position = state.camera.target.to_array();
                     match state.edit_scene(|scene| {
                         scene.create_terrain_from_asset(
                             virtual_path,
                             terrain,
                             position,
-                            object_name,
+                            &object_name,
                         )
                     }) {
                         Some(id) => {

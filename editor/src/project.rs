@@ -336,7 +336,9 @@ impl OpenProject {
         name: &str,
     ) -> Result<(String, engine_terrain::Terrain), String> {
         let manifest_name = with_extension(name, ".rveterrain");
-        let stem = &manifest_name[..manifest_name.len() - ".rveterrain".len()];
+        let virtual_path = VirtualPath::parse(&manifest_name).map_err(|error| error.to_string())?;
+        let stem = engine_terrain::TerrainDesc::manifest_stem(&virtual_path)
+            .map_err(|error| error.to_string())?;
         let join = |parent: &str, child: &str| {
             if parent.is_empty() {
                 child.to_owned()
@@ -1065,6 +1067,16 @@ mod tests {
         assert_eq!(pixel(0, 1), &[96, 96, 96, 255]);
         assert_eq!(pixel(1, 1), &[128, 128, 128, 255]);
         assert_eq!(pixel(32, 1), &[96, 96, 96, 255]);
+
+        let (uppercase_path, _) = project
+            .create_terrain_asset("Terrains", "Upper-Island.RVETERRAIN")
+            .unwrap();
+        assert_eq!(uppercase_path, "Terrains/Upper-Island.RVETERRAIN");
+        assert!(
+            temp.0
+                .join("Assets/Terrains/Upper-Island.chunks/c_0_0.rvetchunk")
+                .is_file()
+        );
 
         assert!(project.create_terrain_asset("Terrains", "Island").is_err());
         assert_eq!(

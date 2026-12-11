@@ -29,7 +29,7 @@ use engine_input::GilrsBackend;
 use engine_render::DebugView;
 use engine_scene::{AntiAliasing, CameraSettings, World};
 use engine_script::{ParamSchema, ScriptInterruptHandle, ScriptLibrary};
-use engine_terrain::ChunkCoord;
+use engine_terrain::{ChunkCoord, TerrainDesc};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -900,14 +900,13 @@ impl EditorState {
                     .error(format!("{path}: тирейн не удалось загрузить"));
                 return;
             };
-            let object_name = path
-                .rsplit('/')
-                .next()
-                .unwrap_or(path)
-                .strip_suffix(".rveterrain")
-                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
+            let object_name = TerrainDesc::manifest_stem(&virtual_path)
+                .ok()
+                .and_then(|stem| stem.rsplit('/').next())
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+                .to_owned();
             self.pending_frame = self.edit_scene(|scene| {
-                scene.create_terrain_from_asset(virtual_path, terrain, position, object_name)
+                scene.create_terrain_from_asset(virtual_path, terrain, position, &object_name)
             });
             return;
         }

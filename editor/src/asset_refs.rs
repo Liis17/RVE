@@ -637,7 +637,7 @@ mod tests {
         let project = TempProject::new();
         let assets = project.assets();
         project.write(
-            "Assets/world.rveterrain",
+            "Assets/world.RVETERRAIN",
             "version = 2\ncell_size = 1.0\nheight_step = 0.015625\n\n[[layers]]\nid = 0\nname = \"Grass\"\nalbedo = \"/Textures/grass.png\"\n",
         );
         let scan = scan(
@@ -648,7 +648,7 @@ mod tests {
         assert_eq!(
             scan.references,
             [Reference {
-                source: ReferenceSource::Asset("world.rveterrain".into()),
+                source: ReferenceSource::Asset("world.RVETERRAIN".into()),
                 count: 1,
             }]
         );

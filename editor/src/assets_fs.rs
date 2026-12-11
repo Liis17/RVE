@@ -2,6 +2,7 @@
 
 use engine_files::VirtualPath;
 pub use engine_scene::AssetKind;
+use engine_terrain::TerrainDesc;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -558,12 +559,9 @@ pub fn renamed_path(path: &str, new_name: &str) -> String {
 }
 
 fn terrain_chunks_path(path: &str) -> Option<String> {
-    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let (stem, extension) = name.rsplit_once('.')?;
-    if stem.is_empty() || !extension.eq_ignore_ascii_case("rveterrain") {
-        return None;
-    }
-    Some(join(parent, &format!("{stem}.chunks")))
+    let path = VirtualPath::parse(path).ok()?;
+    let stem = TerrainDesc::manifest_stem(&path).ok()?;
+    Some(format!("{stem}.chunks"))
 }
 
 fn same_file_system_entry(source: &Path, target: &Path) -> bool {
@@ -813,6 +811,58 @@ mod tests {
     }
 
     #[test]
+    fn terrain_relocation_keeps_uppercase_extension_chunk_companion() {
+        let temp = TempAssets::new();
+        temp.write("terrain/Upper-Island.RVETERRAIN");
+        fs::create_dir_all(temp.assets.root().join("terrain/Upper-Island.chunks")).unwrap();
+        fs::write(
+            temp.assets
+                .root()
+                .join("terrain/Upper-Island.chunks/chunk.bin"),
+            b"chunk",
+        )
+        .unwrap();
+        temp.assets.create_folder("", "destination").unwrap();
+        let moves = temp
+            .assets
+            .plan_moves(
+                &[
+                    "terrain/Upper-Island.RVETERRAIN".into(),
+                    "terrain/Upper-Island.chunks".into(),
+                ],
+                "destination",
+            )
+            .unwrap();
+        assert_eq!(
+            moves,
+            [(
+                "terrain/Upper-Island.RVETERRAIN".into(),
+                "destination/Upper-Island.RVETERRAIN".into()
+            )]
+        );
+
+        temp.assets
+            .relocate_with_terrain_chunks(&moves[0].0, &moves[0].1)
+            .unwrap();
+
+        assert!(
+            temp.assets
+                .root()
+                .join("destination/Upper-Island.RVETERRAIN")
+                .is_file()
+        );
+        assert_eq!(
+            fs::read(
+                temp.assets
+                    .root()
+                    .join("destination/Upper-Island.chunks/chunk.bin")
+            )
+            .unwrap(),
+            b"chunk"
+        );
+    }
+
+    #[test]
     fn move_plan_treats_a_selected_terrain_and_its_chunks_as_one_item() {
         let temp = TempAssets::new();
         temp.write("Island.rveterrain");
@@ -999,22 +1049,29 @@ mod tests {
     #[test]
     fn terrain_trash_moves_manifest_and_chunks_together_and_rolls_back_on_failure() {
         let temp = TempAssets::new();
-        temp.write("Island.rveterrain");
-        fs::create_dir(temp.assets.root().join("Island.chunks")).unwrap();
-        fs::write(temp.assets.root().join("Island.chunks/chunk.bin"), b"chunk").unwrap();
+        temp.write("Upper-Island.RVETERRAIN");
+        fs::create_dir(temp.assets.root().join("Upper-Island.chunks")).unwrap();
+        fs::write(
+            temp.assets.root().join("Upper-Island.chunks/chunk.bin"),
+            b"chunk",
+        )
+        .unwrap();
 
         let failed = temp
             .assets
             .trash_with(
-                &["Island.rveterrain".into(), "Island.chunks".into()],
+                &[
+                    "Upper-Island.RVETERRAIN".into(),
+                    "Upper-Island.chunks".into(),
+                ],
                 |_| Err(io::Error::other("injected trash failure")),
             )
             .unwrap();
         assert_eq!(failed.errors.len(), 1);
         assert!(failed.errors[0].contains("injected trash failure"));
-        assert!(temp.assets.root().join("Island.rveterrain").is_file());
+        assert!(temp.assets.root().join("Upper-Island.RVETERRAIN").is_file());
         assert_eq!(
-            fs::read(temp.assets.root().join("Island.chunks/chunk.bin")).unwrap(),
+            fs::read(temp.assets.root().join("Upper-Island.chunks/chunk.bin")).unwrap(),
             b"chunk"
         );
 
@@ -1023,17 +1080,20 @@ mod tests {
         let outcome = temp
             .assets
             .trash_with(
-                &["Island.rveterrain".into(), "Island.chunks".into()],
+                &[
+                    "Upper-Island.RVETERRAIN".into(),
+                    "Upper-Island.chunks".into(),
+                ],
                 |path| fs::rename(path, bin.join(path.file_name().unwrap())),
             )
             .unwrap();
-        assert_eq!(outcome.trashed, ["Island.rveterrain"]);
+        assert_eq!(outcome.trashed, ["Upper-Island.RVETERRAIN"]);
         assert!(outcome.errors.is_empty());
-        assert!(!temp.assets.root().join("Island.rveterrain").exists());
+        assert!(!temp.assets.root().join("Upper-Island.RVETERRAIN").exists());
         let staged = fs::read_dir(&bin).unwrap().next().unwrap().unwrap().path();
-        assert!(staged.join("Island.rveterrain").is_file());
+        assert!(staged.join("Upper-Island.RVETERRAIN").is_file());
         assert_eq!(
-            fs::read(staged.join("Island.chunks/chunk.bin")).unwrap(),
+            fs::read(staged.join("Upper-Island.chunks/chunk.bin")).unwrap(),
             b"chunk"
         );
     }

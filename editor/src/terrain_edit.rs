@@ -581,7 +581,10 @@ fn entry_touches_path(entry: &EditorTerrain, path: &str) -> bool {
     if entry.path == path || entry.path.starts_with(&format!("{path}/")) {
         return true;
     }
-    let Some(stem) = entry.path.strip_suffix(".rveterrain") else {
+    let Ok(virtual_path) = VirtualPath::parse(&entry.path) else {
+        return false;
+    };
+    let Ok(stem) = TerrainDesc::manifest_stem(&virtual_path) else {
         return false;
     };
     if path == format!("{stem}.chunks")
@@ -704,10 +707,10 @@ fn expected_write_matches(expected: &Option<Vec<u8>>, path: &Path) -> bool {
 }
 
 fn journal_path(manifest_path: &str) -> Result<String, String> {
-    let stem = manifest_path
-        .trim_start_matches('/')
-        .strip_suffix(".rveterrain")
-        .ok_or_else(|| format!("{manifest_path}: некорректный путь тирейна"))?;
+    let virtual_path = VirtualPath::parse(manifest_path)
+        .map_err(|_| format!("{manifest_path}: некорректный путь тирейна"))?;
+    let stem = TerrainDesc::manifest_stem(&virtual_path)
+        .map_err(|_| format!("{manifest_path}: некорректный путь тирейна"))?;
     Ok(format!("{stem}.chunks/{SAVE_JOURNAL}"))
 }
 
@@ -1178,6 +1181,30 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(!journal_file.exists());
         assert!(!backup.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn loads_saves_and_tracks_terrain_with_uppercase_extension() {
+        let root = root("uppercase-extension");
+        let path = "terrains/Upper-Island.RVETERRAIN";
+        let original = terrain();
+        write_fixture(&root, path, &original);
+
+        let mut terrains = EditorTerrains::default();
+        let slot = terrains.load_path(&root, path).unwrap();
+        assert_eq!(terrains.touched_by("terrains/Upper-Island.chunks"), [slot]);
+        let edit = TerrainEdit::AddChunk {
+            slot,
+            coord: ChunkCoord::new(1, 0),
+        };
+        terrains.apply_edit(&edit, true).unwrap();
+        let expected = terrains.by_slot(slot).unwrap().terrain().clone();
+        terrains.save_dirty(&root).unwrap();
+
+        let (saved, _) = load_entry(&root, path, slot).unwrap();
+        assert_ne!(saved.terrain(), &original);
+        assert_eq!(saved.terrain(), &expected);
         fs::remove_dir_all(root).unwrap();
     }
 
