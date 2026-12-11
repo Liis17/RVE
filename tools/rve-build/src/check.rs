@@ -68,8 +68,9 @@ impl fmt::Display for CheckSummary {
 #[cfg(test)]
 mod tests {
     use super::check_project;
-    use crate::archives::tests::create_demo_like_project;
+    use crate::archives::tests::{create_demo_like_project, create_terrain_project};
     use crate::temporary::TempDir;
+    use engine_terrain::{ChunkCoord, TerrainChunk, TerrainDesc};
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -285,5 +286,109 @@ mod tests {
         let error = check_project(root.path()).err().unwrap();
         assert_eq!(error.exit_code(), 2, "{error}");
         assert!(error.to_string().contains("Assets"), "{error}");
+    }
+
+    #[test]
+    fn terrain_check_rejects_a_missing_chunk_with_its_path() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-check-terrain-chunk").unwrap();
+        create_terrain_project(root.path());
+        fs::remove_file(
+            root.path()
+                .join("Assets/terrain/island.chunks/c_0_0.rvetchunk"),
+        )
+        .unwrap();
+
+        let error = check_project(root.path()).err().unwrap();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("/terrain/island.chunks/c_0_0.rvetchunk"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn terrain_dependencies_are_included_in_check_summary() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-check-terrain").unwrap();
+        create_terrain_project(root.path());
+
+        let summary = check_project(root.path()).unwrap();
+        assert!(summary.to_string().contains("ресурсов 4"));
+        assert!(summary.to_string().contains("архив scene-main: ресурсов 3"));
+    }
+
+    #[test]
+    fn terrain_check_rejects_an_unfinished_save_journal() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-check-terrain-journal").unwrap();
+        create_terrain_project(root.path());
+        fs::write(
+            root.path()
+                .join("Assets/terrain/island.chunks/.save-journal"),
+            "pending",
+        )
+        .unwrap();
+
+        let error = check_project(root.path()).err().unwrap();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(error.to_string().contains(".save-journal"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("незавершённое сохранение тирейна"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn terrain_check_rejects_inconsistent_chunk_seams_with_the_manifest_path() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-check-terrain-seam").unwrap();
+        create_terrain_project(root.path());
+        let assets = root.path().join("Assets");
+        let manifest_path = assets.join("terrain/island.rveterrain");
+        let mut desc =
+            TerrainDesc::from_toml(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let left = ChunkCoord::new(0, 0);
+        let right = ChunkCoord::new(1, 0);
+        desc.chunks = vec![left, right];
+        fs::write(&manifest_path, desc.to_toml().unwrap()).unwrap();
+        let left_chunk = TerrainChunk::new(left, 0).unwrap().encode().unwrap();
+        let mut right_chunk = TerrainChunk::new(right, 0).unwrap();
+        right_chunk.set_height_q(0, 1, 1).unwrap();
+        fs::write(
+            assets.join("terrain/island.chunks/c_0_0.rvetchunk"),
+            left_chunk,
+        )
+        .unwrap();
+        fs::write(
+            assets.join("terrain/island.chunks/c_1_0.rvetchunk"),
+            right_chunk.encode().unwrap(),
+        )
+        .unwrap();
+
+        let error = check_project(root.path()).err().unwrap();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(
+            error.to_string().contains("/terrain/island.rveterrain"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn terrain_check_decodes_layer_pngs_and_reports_the_path() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-check-terrain-png").unwrap();
+        create_terrain_project(root.path());
+        fs::write(
+            root.path().join("Assets/textures/ground.png"),
+            b"invalid PNG",
+        )
+        .unwrap();
+
+        let error = check_project(root.path()).err().unwrap();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(
+            error.to_string().contains("/textures/ground.png"),
+            "{error}"
+        );
     }
 }

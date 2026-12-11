@@ -228,7 +228,7 @@ impl fmt::Display for Explanation {
 #[cfg(test)]
 mod tests {
     use super::explain_asset;
-    use crate::archives::tests::create_demo_like_project;
+    use crate::archives::tests::{create_demo_like_project, create_terrain_project};
     use crate::project::{prepare_project, prepare_project_traced};
     use crate::temporary::TempDir;
     use engine_files::VirtualPath;
@@ -766,6 +766,27 @@ mod tests {
         assert!(
             text.contains("  project.rveproject → /locales/en.toml ([localization] en)\n"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn terrain_chunks_and_layer_pngs_are_explained_from_the_manifest() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-explain-terrain").unwrap();
+        create_terrain_project(root.path());
+
+        let chunk = explain(root.path(), "/terrain/island.chunks/c_0_0.rvetchunk");
+        assert!(
+            chunk.contains("сцена /scenes/main.rvescene → /terrain/island.rveterrain ([[assets]])"),
+            "{chunk}"
+        );
+        assert!(chunk.contains("чанк тирейна"), "{chunk}");
+
+        let texture = explain(root.path(), "/textures/ground.png");
+        assert!(
+            texture.contains(
+                "→ /terrain/island.rveterrain ([[assets]]) → /textures/ground.png (PNG карты слоя тирейна)"
+            ),
+            "{texture}"
         );
     }
 
