@@ -1929,6 +1929,7 @@ impl SceneRenderer {
             reset_history: self.motion_history.reset_pending,
             // Симулирует вид, который показывает игру: Scene в редактировании, Game во время Play.
             particles: &self.particle_frames,
+            terrains: &[],
             particle_step: if with_grid != self.playing {
                 self.particle_step
             } else {

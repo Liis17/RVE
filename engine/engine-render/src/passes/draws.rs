@@ -11,7 +11,11 @@ pub(crate) fn record_draws(
     scene: &ScenePass<'_>,
     pass: DrawPass,
     indirect: Option<vk::Buffer>,
+    terrain_pass: bool,
 ) {
+    if terrain_pass && !matches!(pass, DrawPass::Blend) {
+        record_terrain_scene_draws(device, command_buffer, render_extent, scene, pass);
+    }
     if scene.draws.is_empty() {
         return;
     }
@@ -283,6 +287,164 @@ pub(crate) fn scene_pipeline(
     }
 }
 
+fn record_terrain_scene_draws(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    render_extent: vk::Extent2D,
+    scene: &ScenePass<'_>,
+    pass: DrawPass,
+) {
+    let (pipeline, batches) = match pass {
+        DrawPass::Prepass => (
+            Some(scene.terrain.pipelines.prepass),
+            scene.terrain.scene.as_slice(),
+        ),
+        DrawPass::OpaqueAndMask => (
+            Some(if scene.depth_prepass {
+                scene.terrain.pipelines.equal
+            } else {
+                scene.terrain.pipelines.opaque
+            }),
+            scene.terrain.scene.as_slice(),
+        ),
+        DrawPass::Overdraw => (
+            Some(scene.terrain.pipelines.overdraw),
+            scene.terrain.scene.as_slice(),
+        ),
+        DrawPass::Wireframe => (
+            scene.terrain.pipelines.wireframe,
+            scene.terrain.scene.as_slice(),
+        ),
+        DrawPass::Blend => (None, &[] as &[TerrainDrawBatch]),
+    };
+    let Some(pipeline) = pipeline else {
+        return;
+    };
+    record_terrain_batches(
+        device,
+        command_buffer,
+        render_extent,
+        scene_viewport(render_extent),
+        pipeline,
+        scene.terrain.pipeline_layout,
+        scene.frame_set,
+        scene.environment_set,
+        scene.terrain,
+        batches,
+        scene.stats,
+    );
+}
+
+fn record_terrain_shadow_draws(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    extent: vk::Extent2D,
+    shadow_index: u32,
+    shadow: &ShadowPass<'_>,
+    local_shadow: bool,
+) {
+    let draws = if local_shadow {
+        shadow.terrain.local_shadows.get(shadow_index as usize)
+    } else {
+        shadow
+            .terrain
+            .directional_shadows
+            .get(shadow_index as usize)
+    };
+    let Some(draws) = draws else {
+        return;
+    };
+    let pipeline = if local_shadow {
+        shadow.terrain.pipelines.local_shadow
+    } else {
+        shadow.terrain.pipelines.shadow
+    };
+    record_terrain_batches(
+        device,
+        command_buffer,
+        extent,
+        scene_viewport(extent),
+        pipeline,
+        shadow.terrain.pipeline_layout,
+        shadow.frame_set,
+        shadow.environment_set,
+        shadow.terrain,
+        draws,
+        shadow.stats,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_terrain_batches(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    extent: vk::Extent2D,
+    viewport: vk::Viewport,
+    pipeline: vk::Pipeline,
+    pipeline_layout: vk::PipelineLayout,
+    frame_set: vk::DescriptorSet,
+    environment_set: vk::DescriptorSet,
+    terrain: &TerrainViewDraws,
+    batches: &[TerrainDrawBatch],
+    stats: &Cell<DrawStats>,
+) {
+    if batches.is_empty() {
+        return;
+    }
+    let viewports = [viewport];
+    let scissor = [vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent,
+    }];
+    // SAFETY: patch buffers and descriptors remain live through the frame fence.
+    unsafe {
+        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        device.cmd_set_viewport(command_buffer, 0, &viewports);
+        device.cmd_set_scissor(command_buffer, 0, &scissor);
+        device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::BACK);
+        device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE);
+        device.cmd_bind_vertex_buffers(command_buffer, 0, &[terrain.patch_vertices], &[0]);
+        device.cmd_bind_index_buffer(
+            command_buffer,
+            terrain.patch_indices,
+            0,
+            vk::IndexType::UINT16,
+        );
+    }
+    for batch in batches {
+        let descriptor_sets = [frame_set, batch.descriptor_set, environment_set];
+        // SAFETY: each set matches the terrain pipeline's set 0-2 layout and the 32-byte push range.
+        unsafe {
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline_layout,
+                0,
+                &descriptor_sets,
+                &[],
+            );
+            device.cmd_push_constants(
+                command_buffer,
+                pipeline_layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                batch.push_constants.bytes(),
+            );
+            device.cmd_draw_indexed(
+                command_buffer,
+                batch.index_count,
+                batch.instance_count,
+                batch.first_index,
+                0,
+                batch.first_instance,
+            );
+        }
+        update_stats(stats, |stats| {
+            stats.record_terrain_draw(batch.instance_count)
+        });
+    }
+}
+
 pub(crate) fn update_stats(stats: &Cell<DrawStats>, update: impl FnOnce(&mut DrawStats)) {
     let mut value = stats.get();
     update(&mut value);
@@ -396,6 +558,7 @@ pub(crate) fn shadow_caster_is_outside(
         .is_some_and(|frustum| bounds.is_some_and(|bounds| !frustum.intersects(draw.model, bounds)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_shadow_draws(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
@@ -404,14 +567,23 @@ pub(crate) fn record_shadow_draws(
     light_view_projection: [[f32; 4]; 4],
     pipeline: vk::Pipeline,
     shadow: &ShadowPass<'_>,
+    local_shadow: bool,
 ) {
-    if shadow.draws.is_empty() {
-        return;
-    }
     let extent = vk::Extent2D {
         width: extent,
         height: extent,
     };
+    record_terrain_shadow_draws(
+        device,
+        command_buffer,
+        extent,
+        cascade_index,
+        shadow,
+        local_shadow,
+    );
+    if shadow.draws.is_empty() {
+        return;
+    }
     let viewport = [scene_viewport(extent)];
     let scissor = [vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
@@ -428,6 +600,14 @@ pub(crate) fn record_shadow_draws(
             shadow.pipeline_layout,
             0,
             &[shadow.frame_set],
+            &[],
+        );
+        device.cmd_bind_descriptor_sets(
+            command_buffer,
+            vk::PipelineBindPoint::GRAPHICS,
+            shadow.pipeline_layout,
+            2,
+            &[shadow.environment_set],
             &[],
         );
     }

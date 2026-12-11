@@ -17,6 +17,8 @@ pub(crate) fn color_lut_view(
 pub(crate) enum ImageShape {
     /// 2D-изображение или 2D-массив.
     Flat,
+    /// 2D-массив, включая массив из одного слоя.
+    Array,
     /// Cube-совместимое изображение из шести слоёв.
     Cube,
     /// 3D-изображение заданной глубины.
@@ -79,6 +81,31 @@ impl DeviceImage {
             usage,
             subresource_range,
             array_layers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_array_without_layer_views(
+        instance: &ash::Instance,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        subresource_range: vk::ImageSubresourceRange,
+        array_layers: u32,
+    ) -> Result<Self, RenderError> {
+        Self::new_with_layers_kind_views(
+            instance,
+            device,
+            physical_device,
+            extent,
+            format,
+            usage,
+            subresource_range,
+            array_layers,
+            ImageShape::Array,
+            false,
         )
     }
 
@@ -169,10 +196,37 @@ impl DeviceImage {
         array_layers: u32,
         shape: ImageShape,
     ) -> Result<Self, RenderError> {
+        Self::new_with_layers_kind_views(
+            instance,
+            device,
+            physical_device,
+            extent,
+            format,
+            usage,
+            subresource_range,
+            array_layers,
+            shape,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_layers_kind_views(
+        instance: &ash::Instance,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        subresource_range: vk::ImageSubresourceRange,
+        array_layers: u32,
+        shape: ImageShape,
+        create_layer_views: bool,
+    ) -> Result<Self, RenderError> {
         let cube_compatible = shape == ImageShape::Cube;
         let depth = match shape {
             ImageShape::Volume(depth) => depth,
-            ImageShape::Flat | ImageShape::Cube => 1,
+            ImageShape::Flat | ImageShape::Array | ImageShape::Cube => 1,
         };
         if array_layers == 0 {
             return Err(RenderError::InvalidConfig(
@@ -239,21 +293,13 @@ impl DeviceImage {
         unsafe { device.bind_image_memory(target.image, target.memory, 0) }?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(target.image)
-            .view_type(if cube_compatible {
-                vk::ImageViewType::CUBE
-            } else if depth > 1 {
-                vk::ImageViewType::TYPE_3D
-            } else if array_layers == 1 {
-                vk::ImageViewType::TYPE_2D
-            } else {
-                vk::ImageViewType::TYPE_2D_ARRAY
-            })
+            .view_type(image_view_type(shape, array_layers))
             .format(format)
             .components(vk::ComponentMapping::default())
             .subresource_range(subresource_range);
         // SAFETY: image view range matches the image's concrete mip and array-layer counts.
         target.view = unsafe { device.create_image_view(&view_info, None) }?;
-        if array_layers > 1 {
+        if create_layer_views && array_layers > 1 {
             for layer in 0..array_layers {
                 let layer_view_info = vk::ImageViewCreateInfo::default()
                     .image(target.image)
@@ -284,6 +330,16 @@ impl DeviceImage {
             }
         }
         Ok(target)
+    }
+}
+
+fn image_view_type(shape: ImageShape, array_layers: u32) -> vk::ImageViewType {
+    match shape {
+        ImageShape::Cube => vk::ImageViewType::CUBE,
+        ImageShape::Volume(_) => vk::ImageViewType::TYPE_3D,
+        ImageShape::Array => vk::ImageViewType::TYPE_2D_ARRAY,
+        ImageShape::Flat if array_layers == 1 => vk::ImageViewType::TYPE_2D,
+        ImageShape::Flat => vk::ImageViewType::TYPE_2D_ARRAY,
     }
 }
 
@@ -652,4 +708,21 @@ pub(crate) fn texture_format_reasons(
         })
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_array_view_stays_2d_array_with_one_layer() {
+        assert_eq!(
+            image_view_type(ImageShape::Array, 1),
+            vk::ImageViewType::TYPE_2D_ARRAY
+        );
+        assert_eq!(
+            image_view_type(ImageShape::Flat, 1),
+            vk::ImageViewType::TYPE_2D
+        );
+    }
 }
