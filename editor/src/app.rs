@@ -2979,7 +2979,7 @@ fn render_scene_frame(
         let terrain_frames = scene.sync_terrains(
             renderer,
             parts.project,
-            parts.terrains,
+            parts.scene,
             &scene_frame.terrains,
             parts.log,
         )?;

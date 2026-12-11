@@ -15,10 +15,13 @@ pub(crate) const MAX_TERRAIN_CHUNKS: usize = 1024;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn grey_albedo_png() -> Result<Vec<u8>, String> {
-    const SIZE: u32 = 4;
+    const SIZE: u32 = 256;
     let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for _ in 0..SIZE * SIZE {
-        rgba.extend_from_slice(&[128, 128, 128, 255]);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let value = if x % 32 == 0 || y % 32 == 0 { 96 } else { 128 };
+            rgba.extend_from_slice(&[value, value, value, 255]);
+        }
     }
     let mut bytes = Vec::new();
     {
@@ -201,6 +204,12 @@ impl EditorTerrains {
         }
     }
 
+    pub fn set_dirty(&mut self, slot: u64, dirty: bool) {
+        if let Some(entry) = self.entries.get_mut(&slot) {
+            entry.dirty = dirty;
+        }
+    }
+
     #[allow(dead_code)]
     pub fn slot_for_path(&self, path: &str) -> Option<u64> {
         self.by_path.get(path).copied()
@@ -225,7 +234,7 @@ impl EditorTerrains {
                         slot: *slot,
                         path: path.clone(),
                         terrain: terrain.clone(),
-                        dirty: true,
+                        dirty: !created_files.is_empty(),
                         revision: 1,
                         disk_chunks: BTreeSet::new(),
                         created_files: created_files.clone(),
@@ -440,23 +449,37 @@ impl EditorTerrains {
                     .and_then(|path| remap_manifest_path(remap, path))
                     .or_else(|| layer.height.clone());
             }
-            let changed = path != entry.path || desc != *entry.terrain.desc();
+            let mut created_files = BTreeMap::new();
+            let mut files_changed = false;
+            for (file, bytes) in &entry.created_files {
+                let mapped = remap.map_asset_path(file).unwrap_or_else(|| file.clone());
+                files_changed |= mapped != *file;
+                if created_files
+                    .insert(mapped.clone(), bytes.clone())
+                    .is_some()
+                {
+                    return Err(format!("terrain layer file {mapped} is already registered"));
+                }
+            }
+            let changed = path != entry.path || desc != *entry.terrain.desc() || files_changed;
             let terrain = if desc != *entry.terrain.desc() {
                 terrain_with_desc(&entry.terrain, desc)?
             } else {
                 entry.terrain.clone()
             };
-            updates.push((entry.slot, path, terrain, changed));
+            updates.push((entry.slot, path, terrain, created_files, changed));
         }
-        let changed = updates.iter().any(|(_, _, _, changed)| *changed);
+        let changed = updates.iter().any(|(_, _, _, _, changed)| *changed);
         if !changed {
             return Ok(false);
         }
-        for (slot, path, terrain, changed) in updates {
+        for (slot, path, terrain, created_files, changed) in updates {
             let entry = self.entries.get_mut(&slot).expect("entry was collected");
             entry.path = path;
             entry.terrain = terrain;
+            entry.created_files = created_files;
             if changed {
+                entry.dirty = true;
                 entry.manifest_render_dirty = true;
                 entry.revision = entry.revision.saturating_add(1);
             }
@@ -706,6 +729,7 @@ struct FileOps {
     failed_after: BTreeSet<usize>,
     fail_before: BTreeSet<usize>,
     failed_before: BTreeSet<usize>,
+    fail_remove_file: bool,
     count: usize,
 }
 
@@ -716,6 +740,7 @@ impl FileOps {
             failed_after: BTreeSet::new(),
             fail_before: BTreeSet::new(),
             failed_before: BTreeSet::new(),
+            fail_remove_file: false,
             count: 0,
         }
     }
@@ -727,8 +752,16 @@ impl FileOps {
             failed_after: BTreeSet::new(),
             fail_before: BTreeSet::from([fail_before]),
             failed_before: BTreeSet::new(),
+            fail_remove_file: false,
             count: 0,
         }
+    }
+
+    #[cfg(test)]
+    fn with_remove_failure() -> Self {
+        let mut ops = Self::new(None);
+        ops.fail_remove_file = true;
+        ops
     }
 
     fn before(&mut self, operation: &str) -> Result<(), String> {
@@ -767,6 +800,9 @@ impl FileOps {
 
     fn remove_file(&mut self, path: &Path) -> Result<(), String> {
         self.before("remove_file")?;
+        if self.fail_remove_file {
+            return Err(format!("{}: injected remove failure", path.display()));
+        }
         fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
         self.after("remove_file")
     }
@@ -1206,10 +1242,8 @@ mod tests {
 
     #[test]
     fn rollback_failure_keeps_the_journal_and_remaining_backups_for_recovery() {
-        let root = root("rollback-failure");
         let path = "island.rveterrain";
         let old = terrain();
-        write_fixture(&root, path, &old);
         let mut new = terrain();
         new.remove_chunk(ChunkCoord::new(0, 0)).unwrap();
         new.add_chunk(ChunkCoord::new(0, 1)).unwrap();
@@ -1225,7 +1259,71 @@ mod tests {
             changed_chunks: BTreeSet::new(),
         };
         let (writes, deletes, _) = serialized_changes(&entry).unwrap();
-        let mut ops = FileOps::with_before_failure(8, 9);
+        for fail_before in [9, 10, 11, 12, 13] {
+            let root = root(&format!("rollback-failure-{fail_before}"));
+            write_fixture(&root, path, &old);
+            let mut ops = FileOps::with_before_failure(8, fail_before);
+            let result = write_transaction_with_ops(
+                &root,
+                &journal_path(path).unwrap(),
+                writes.clone(),
+                deletes.clone(),
+                &mut ops,
+                &mut BTreeSet::new(),
+            );
+            assert!(result.is_err(), "rollback operation {fail_before}");
+            assert!(ops.failed_after.contains(&8));
+            assert!(ops.failed_before.contains(&fail_before));
+            let journal_file = root.join("island.chunks/.save-journal");
+            assert!(
+                journal_file.exists(),
+                "failed rollback operation {fail_before} must remain recoverable"
+            );
+            if fail_before == 9 {
+                let has_backup = [&root, &root.join("island.chunks")]
+                    .into_iter()
+                    .any(|folder| {
+                        fs::read_dir(folder).unwrap().any(|entry| {
+                            entry
+                                .unwrap()
+                                .file_name()
+                                .to_string_lossy()
+                                .contains("save-bak-")
+                        })
+                    });
+                assert!(has_backup);
+            }
+
+            let (reloaded, recovered) = load_entry(&root, path, 0).unwrap();
+            assert!(recovered);
+            assert_eq!(reloaded.terrain(), &old);
+            assert!(!journal_file.exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn backup_cleanup_failure_keeps_commit_marker_until_reload() {
+        let path = "island.rveterrain";
+        let old = terrain();
+        let mut new = terrain();
+        new.remove_chunk(ChunkCoord::new(0, 0)).unwrap();
+        new.add_chunk(ChunkCoord::new(0, 1)).unwrap();
+        let entry = EditorTerrain {
+            slot: 0,
+            path: path.to_owned(),
+            terrain: new.clone(),
+            dirty: true,
+            revision: 1,
+            disk_chunks: old.desc().chunks.iter().copied().collect(),
+            created_files: BTreeMap::new(),
+            manifest_render_dirty: false,
+            changed_chunks: BTreeSet::new(),
+        };
+        let (writes, deletes, _) = serialized_changes(&entry).unwrap();
+        let root = root("cleanup-failure");
+        write_fixture(&root, path, &old);
+        let mut ops = FileOps::with_remove_failure();
         let result = write_transaction_with_ops(
             &root,
             &journal_path(path).unwrap(),
@@ -1235,30 +1333,30 @@ mod tests {
             &mut BTreeSet::new(),
         );
         assert!(result.is_err());
-        assert!(ops.failed_after.contains(&8));
-        assert!(ops.failed_before.contains(&9));
         let journal_file = root.join("island.chunks/.save-journal");
+        let commit_marker = commit_marker_path(&journal_file);
+        assert!(journal_file.exists());
+        assert!(commit_marker.exists());
         assert!(
-            journal_file.exists(),
-            "failed restoration must remain recoverable"
+            [&root, &root.join("island.chunks")]
+                .into_iter()
+                .any(|folder| {
+                    fs::read_dir(folder).unwrap().any(|entry| {
+                        entry
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .contains("save-bak-")
+                    })
+                }),
+            "a backup cleanup failure leaves a backup for recovery"
         );
-        let has_backup = [&root, &root.join("island.chunks")]
-            .into_iter()
-            .any(|folder| {
-                fs::read_dir(folder).unwrap().any(|entry| {
-                    entry
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .contains("save-bak-")
-                })
-            });
-        assert!(has_backup);
 
         let (reloaded, recovered) = load_entry(&root, path, 0).unwrap();
         assert!(recovered);
-        assert_eq!(reloaded.terrain(), &old);
+        assert_eq!(reloaded.terrain(), &new);
         assert!(!journal_file.exists());
+        assert!(!commit_marker.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1370,7 +1468,7 @@ mod tests {
     }
 
     #[test]
-    fn path_remap_updates_loaded_manifest_paths_without_marking_terrain_dirty() {
+    fn path_remap_updates_loaded_manifest_paths_and_marks_terrain_dirty() {
         let mut desc = TerrainDesc::new(vec![TerrainLayer::new(
             0,
             "Default",
@@ -1396,7 +1494,7 @@ mod tests {
             terrain.terrain().desc().layers[0].albedo,
             "/world/albedo.png"
         );
-        assert!(!terrain.is_dirty());
+        assert!(terrain.is_dirty());
         assert!(terrain.manifest_render_dirty());
         assert!(terrains.by_path("terrains/island.rveterrain").is_none());
         assert!(terrains.by_path("world/island.rveterrain").is_some());

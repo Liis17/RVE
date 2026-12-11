@@ -303,9 +303,14 @@ pub struct EditorScene {
     terrains: EditorTerrains,
 }
 
+#[derive(Clone)]
 struct HistoryEntry {
     document: SceneDocument,
     terrain_edit: Option<TerrainEdit>,
+    terrain_snapshot: Option<EditorTerrains>,
+    scene_dirty_before: bool,
+    terrain_dirty_before: Option<bool>,
+    terrain_revision: Option<u64>,
 }
 
 impl EditorScene {
@@ -507,27 +512,39 @@ impl EditorScene {
         edit: TerrainEdit,
         coalesce: Option<&str>,
     ) -> Result<(), String> {
+        let scene_dirty_before = self.dirty;
+        let terrain_dirty_before = self
+            .terrains
+            .by_slot(edit.slot())
+            .map(EditorTerrain::is_dirty);
         self.terrains.apply_edit(&edit, true)?;
+        let terrain_revision = self
+            .terrains
+            .by_slot(edit.slot())
+            .map(EditorTerrain::revision);
         let continues = coalesce.is_some() && coalesce == self.coalesce.as_deref();
         let merged = if continues {
-            match (
-                self.undo
-                    .last_mut()
-                    .and_then(|entry| entry.terrain_edit.as_mut()),
-                &edit,
-            ) {
-                (
-                    Some(TerrainEdit::SetManifest {
-                        slot: previous_slot,
-                        after: previous_after,
-                        ..
-                    }),
-                    TerrainEdit::SetManifest { slot, after, .. },
-                ) if previous_slot == slot => {
-                    *previous_after = after.clone();
-                    true
+            if let Some(entry) = self.undo.last_mut() {
+                let merged = match (entry.terrain_edit.as_mut(), &edit) {
+                    (
+                        Some(TerrainEdit::SetManifest {
+                            slot: previous_slot,
+                            after: previous_after,
+                            ..
+                        }),
+                        TerrainEdit::SetManifest { slot, after, .. },
+                    ) if previous_slot == slot => {
+                        *previous_after = after.clone();
+                        true
+                    }
+                    _ => false,
+                };
+                if merged {
+                    entry.terrain_revision = terrain_revision;
                 }
-                _ => false,
+                merged
+            } else {
+                false
             }
         } else {
             false
@@ -536,6 +553,10 @@ impl EditorScene {
             self.undo.push(HistoryEntry {
                 document: self.document.clone(),
                 terrain_edit: Some(edit),
+                terrain_snapshot: None,
+                scene_dirty_before,
+                terrain_dirty_before,
+                terrain_revision,
             });
             if self.undo.len() > MAX_UNDO_DEPTH {
                 self.undo.remove(0);
@@ -545,6 +566,77 @@ impl EditorScene {
         self.coalesce = coalesce.map(str::to_owned);
         self.revision += 1;
         Ok(())
+    }
+
+    pub fn rollback_failed_terrain_edit(
+        &mut self,
+        slot: u64,
+        revision: u64,
+    ) -> Result<bool, String> {
+        let Some(index) = self.undo.iter().rposition(|entry| {
+            entry.terrain_revision == Some(revision)
+                && entry
+                    .terrain_edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.slot() == slot)
+        }) else {
+            return Ok(false);
+        };
+        if self
+            .terrains
+            .by_slot(slot)
+            .is_none_or(|terrain| terrain.revision() != revision)
+        {
+            return Ok(false);
+        }
+        let entry = self.undo[index].clone();
+        let is_latest = index + 1 == self.undo.len();
+        if !is_latest
+            && matches!(
+                entry.terrain_edit.as_ref(),
+                Some(TerrainEdit::CreateTerrain { .. })
+            )
+        {
+            return Ok(false);
+        }
+        let expansion = if is_latest {
+            Some(expand_document(
+                &entry.document,
+                self.path.as_ref(),
+                &self.loader,
+            )?)
+        } else {
+            None
+        };
+        self.terrains.apply_edit(
+            entry
+                .terrain_edit
+                .as_ref()
+                .expect("terrain revision belongs to a terrain edit"),
+            false,
+        )?;
+        self.undo.remove(index);
+        if let Some(dirty) = entry.terrain_dirty_before {
+            self.terrains.set_dirty(slot, dirty);
+            self.terrains.mark_render_synced(slot);
+        }
+        if let Some(expansion) = expansion {
+            self.document = entry.document;
+            self.expansion = expansion;
+            self.dirty = entry.scene_dirty_before;
+            let visible = self
+                .expansion
+                .document
+                .objects
+                .iter()
+                .map(|object| object.id.as_str())
+                .collect::<HashSet<_>>();
+            self.selection.retain(|id| visible.contains(id.as_str()));
+        }
+        self.redo.clear();
+        self.coalesce = None;
+        self.revision += 1;
+        Ok(true)
     }
 
     pub fn terrain_for_object(&self, id: &str) -> Option<&EditorTerrain> {
@@ -737,7 +829,7 @@ impl EditorScene {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(entry) = self.undo.pop() else {
+        let Some(mut entry) = self.undo.pop() else {
             return false;
         };
         if let Some(edit) = &entry.terrain_edit
@@ -747,16 +839,23 @@ impl EditorScene {
             self.undo.push(entry);
             return false;
         }
+        if let Some(snapshot) = entry.terrain_snapshot.take() {
+            entry.terrain_snapshot = Some(std::mem::replace(&mut self.terrains, snapshot));
+        }
         self.redo.push(HistoryEntry {
             document: std::mem::replace(&mut self.document, entry.document),
             terrain_edit: entry.terrain_edit,
+            terrain_snapshot: entry.terrain_snapshot,
+            scene_dirty_before: entry.scene_dirty_before,
+            terrain_dirty_before: entry.terrain_dirty_before,
+            terrain_revision: None,
         });
         self.after_history_change();
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(entry) = self.redo.pop() else {
+        let Some(mut entry) = self.redo.pop() else {
             return false;
         };
         if let Some(edit) = &entry.terrain_edit
@@ -766,9 +865,16 @@ impl EditorScene {
             self.redo.push(entry);
             return false;
         }
+        if let Some(snapshot) = entry.terrain_snapshot.take() {
+            entry.terrain_snapshot = Some(std::mem::replace(&mut self.terrains, snapshot));
+        }
         self.undo.push(HistoryEntry {
             document: std::mem::replace(&mut self.document, entry.document),
             terrain_edit: entry.terrain_edit,
+            terrain_snapshot: entry.terrain_snapshot,
+            scene_dirty_before: entry.scene_dirty_before,
+            terrain_dirty_before: entry.terrain_dirty_before,
+            terrain_revision: None,
         });
         self.after_history_change();
         true
@@ -824,6 +930,10 @@ impl EditorScene {
             self.undo.push(HistoryEntry {
                 document: std::mem::replace(&mut self.document, next),
                 terrain_edit: None,
+                terrain_snapshot: None,
+                scene_dirty_before: self.dirty,
+                terrain_dirty_before: None,
+                terrain_revision: None,
             });
             if self.undo.len() > MAX_UNDO_DEPTH {
                 self.undo.remove(0);
@@ -1001,19 +1111,39 @@ impl EditorScene {
         albedo_png: Vec<u8>,
         position: [f32; 3],
     ) -> Result<String, String> {
-        let mut desc =
-            TerrainDesc::new(vec![TerrainLayer::new(0, "Default", albedo_path.as_str())]);
+        let albedo_virtual_path = format!("/{}", albedo_path.as_str().trim_start_matches('/'));
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Default", albedo_virtual_path)]);
         desc.chunks.push(ChunkCoord::new(0, 0));
         let terrain = Terrain::new(desc).map_err(|error| error.to_string())?;
         let created_files = BTreeMap::from([(
             albedo_path.as_str().trim_start_matches('/').to_owned(),
             albedo_png,
         )]);
+        self.create_terrain_object(path, terrain, created_files, position, "Terrain")
+    }
 
+    pub fn create_terrain_from_asset(
+        &mut self,
+        path: VirtualPath,
+        terrain: Terrain,
+        position: [f32; 3],
+        object_name: &str,
+    ) -> Result<String, String> {
+        self.create_terrain_object(path, terrain, BTreeMap::new(), position, object_name)
+    }
+
+    fn create_terrain_object(
+        &mut self,
+        path: VirtualPath,
+        terrain: Terrain,
+        created_files: BTreeMap<String, Vec<u8>>,
+        position: [f32; 3],
+        object_name: &str,
+    ) -> Result<String, String> {
         let id = unique_id(&self.document, "terrain", &HashSet::new());
         let mut object = SceneObject {
             id: id.clone(),
-            name: Some("Terrain".to_owned()),
+            name: Some(object_name.to_owned()),
             is_static: true,
             ..SceneObject::default()
         };
@@ -1028,15 +1158,30 @@ impl EditorScene {
         next.objects.push(object);
         next.validate().map_err(|error| error.to_string())?;
         let expansion = expand_document(&next, self.path.as_ref(), &self.loader)?;
-        let edit = self
-            .terrains
-            .creation_edit(path.as_str().to_owned(), terrain, created_files)?;
-        self.terrains.apply_edit(&edit, true)?;
+        let scene_dirty_before = self.dirty;
+        let edit = if self.terrains.slot_for_path(path.as_str()).is_none() {
+            let edit =
+                self.terrains
+                    .creation_edit(path.as_str().to_owned(), terrain, created_files)?;
+            self.terrains.apply_edit(&edit, true)?;
+            Some(edit)
+        } else {
+            None
+        };
+        let terrain_revision = edit.as_ref().and_then(|edit| {
+            self.terrains
+                .by_slot(edit.slot())
+                .map(EditorTerrain::revision)
+        });
         let previous = std::mem::replace(&mut self.document, next);
         self.expansion = expansion;
         self.undo.push(HistoryEntry {
             document: previous,
-            terrain_edit: Some(edit),
+            terrain_edit: edit,
+            terrain_snapshot: None,
+            scene_dirty_before,
+            terrain_dirty_before: None,
+            terrain_revision,
         });
         if self.undo.len() > MAX_UNDO_DEPTH {
             self.undo.remove(0);
@@ -2139,21 +2284,43 @@ impl EditorScene {
         self.disk_text = Some(text.to_owned());
     }
 
-    /// Заменяет документ содержимым файла отдельным шагом undo и помечает сцену сохранённой.
-    /// Выделение сохраняется для объектов, оставшихся в сцене.
-    pub fn reload_from_disk(&mut self, text: &str) -> Result<(), String> {
+    /// Транзакционно заменяет документ и связанные тирейны содержимым файлов проекта.
+    /// Состояние до перечитывания хранится в одной записи Undo.
+    pub fn reload_from_disk(
+        &mut self,
+        text: &str,
+        assets_root: &Path,
+    ) -> Result<Vec<String>, String> {
         let path = self
             .path
             .clone()
             .ok_or_else(|| "сцена ещё не сохранялась".to_owned())?;
         let next = parse_document(&path, text).map_err(|error| error.to_string())?;
+        let (terrains, warnings) = EditorTerrains::load_for_document(&next, assets_root)?;
+        let expansion = expand_document(&next, self.path.as_ref(), &self.loader)?;
+        let document_changed = next.to_toml().map_err(|error| error.to_string())?
+            != self.document.to_toml().map_err(|error| error.to_string())?;
+        let terrains_dirty_before = self.terrains.is_dirty();
         self.end_continuous_edit();
-        self.edit(None, |document| {
-            *document = next;
-            Ok(())
-        })?;
-        self.end_continuous_edit();
+        if document_changed || terrains_dirty_before {
+            self.undo.push(HistoryEntry {
+                document: self.document.clone(),
+                terrain_edit: None,
+                terrain_snapshot: Some(self.terrains.clone()),
+                scene_dirty_before: self.dirty,
+                terrain_dirty_before: None,
+                terrain_revision: None,
+            });
+            if self.undo.len() > MAX_UNDO_DEPTH {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.document = next;
+        self.expansion = expansion;
+        self.terrains = terrains;
         self.dirty = false;
+        self.revision += 1;
         self.disk_text = Some(text.to_owned());
         let visible = self
             .expansion
@@ -2163,7 +2330,7 @@ impl EditorScene {
             .map(|object| object.id.as_str())
             .collect::<HashSet<_>>();
         self.selection.retain(|id| visible.contains(id.as_str()));
-        Ok(())
+        Ok(warnings)
     }
 
     /// Число ссылок документа на переименовываемый или удаляемый ресурс.
@@ -2193,7 +2360,7 @@ impl EditorScene {
         Ok(())
     }
 
-    /// Переводит ссылки документа на переименованный ресурс отдельным шагом undo.
+    /// Переводит ссылки документа и истории на ресурс, который уже переименован на диске.
     ///
     /// `on_disk` — файл документа на диске уже переписан тем же переименованием: тогда сцена,
     /// не имевшая несохранённых правок, остаётся сохранённой.
@@ -2202,27 +2369,170 @@ impl EditorScene {
         remap: &crate::asset_refs::PathRemap,
         on_disk: bool,
     ) -> Result<bool, String> {
-        let text = self.document.to_toml().map_err(|error| error.to_string())?;
-        let Some(rewritten) = crate::asset_refs::rewrite_text(&text, remap)? else {
-            return Ok(false);
-        };
+        self.end_continuous_edit();
         let label = self
             .path
             .clone()
             .unwrap_or_else(|| VirtualPath::parse("untitled.rvescene").expect("valid path"));
-        let next = parse_document(&label, &rewritten).map_err(|error| error.to_string())?;
         let was_dirty = self.dirty;
-        self.end_continuous_edit();
-        self.edit(None, |document| {
-            *document = next;
-            Ok(())
-        })?;
-        self.end_continuous_edit();
+        let mut document = self.document.clone();
+        let mut undo = self.undo.clone();
+        let mut redo = self.redo.clone();
+        let mut terrains = self.terrains.clone();
+        let document_changed = remap_document_paths(&mut document, &label, remap)?;
+        let expansion = if document_changed {
+            Some(expand_document(
+                &document,
+                self.path.as_ref(),
+                &self.loader,
+            )?)
+        } else {
+            None
+        };
+        let mut changed = document_changed;
+        for entry in undo.iter_mut().chain(redo.iter_mut()) {
+            changed |= remap_document_paths(&mut entry.document, &label, remap)?;
+            if let Some(edit) = &mut entry.terrain_edit {
+                changed |= remap_terrain_edit_paths(edit, remap)?;
+            }
+            if let Some(terrains) = &mut entry.terrain_snapshot {
+                changed |= terrains.remap_paths(remap)?;
+            }
+        }
+        terrains.remap_paths(remap)?;
+        let disk_text = if on_disk {
+            self.disk_text
+                .as_deref()
+                .map(|text| {
+                    crate::asset_refs::rewrite_text(text, remap)
+                        .map(|rewritten| rewritten.unwrap_or_else(|| text.to_owned()))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if disk_text
+            .as_ref()
+            .zip(self.disk_text.as_ref())
+            .is_some_and(|(after, before)| after != before)
+        {
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.document = document;
+        self.undo = undo;
+        self.redo = redo;
+        self.terrains = terrains;
+        if let Some(expansion) = expansion {
+            self.expansion = expansion;
+        }
+        if let Some(disk_text) = disk_text {
+            self.disk_text = Some(disk_text);
+        }
         if on_disk && !was_dirty {
             self.dirty = false;
+        } else if document_changed {
+            self.dirty = true;
         }
+        self.revision += 1;
         Ok(true)
     }
+}
+
+fn remap_document_paths(
+    document: &mut SceneDocument,
+    path: &VirtualPath,
+    remap: &crate::asset_refs::PathRemap,
+) -> Result<bool, String> {
+    let text = document.to_toml().map_err(|error| error.to_string())?;
+    let Some(rewritten) = crate::asset_refs::rewrite_text(&text, remap)? else {
+        return Ok(false);
+    };
+    *document = parse_document(path, &rewritten).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+fn remap_terrain_edit_paths(
+    edit: &mut TerrainEdit,
+    remap: &crate::asset_refs::PathRemap,
+) -> Result<bool, String> {
+    let mut changed = false;
+    match edit {
+        TerrainEdit::CreateTerrain {
+            path,
+            terrain,
+            created_files,
+            ..
+        } => {
+            if let Some(mapped) = remap.map_asset_path(path) {
+                *path = mapped;
+                changed = true;
+            }
+            let mut desc = terrain.desc().clone();
+            changed |= remap_terrain_desc_paths(&mut desc, remap);
+            if desc != *terrain.desc() {
+                *terrain = Terrain::from_parts(
+                    desc,
+                    terrain.chunks().map(|(_, chunk)| chunk.clone()).collect(),
+                )
+                .map_err(|error| error.to_string())?;
+                changed = true;
+            }
+            let mut remapped_files = BTreeMap::new();
+            let mut files_changed = false;
+            for (path, bytes) in std::mem::take(created_files) {
+                let mapped = remap.map_asset_path(&path).unwrap_or_else(|| path.clone());
+                files_changed |= mapped != path;
+                let path = mapped;
+                remapped_files.insert(path, bytes);
+            }
+            *created_files = remapped_files;
+            changed |= files_changed;
+        }
+        TerrainEdit::SetManifest { before, after, .. } => {
+            let before_changed = before.clone();
+            let after_changed = after.clone();
+            changed |= remap_terrain_desc_paths(before, remap);
+            changed |= remap_terrain_desc_paths(after, remap);
+            changed |= *before != before_changed || *after != after_changed;
+        }
+        TerrainEdit::RemoveLayer { before, .. } => {
+            let before_changed = before.clone();
+            changed |= remap_terrain_desc_paths(before, remap);
+            changed |= *before != before_changed;
+        }
+        TerrainEdit::AddChunk { .. } | TerrainEdit::RemoveChunk { .. } => {}
+    }
+    Ok(changed)
+}
+
+fn remap_terrain_desc_paths(desc: &mut TerrainDesc, remap: &crate::asset_refs::PathRemap) -> bool {
+    let mut changed = false;
+    for layer in &mut desc.layers {
+        changed |= remap_terrain_layer_path(remap, &mut layer.albedo);
+        if let Some(path) = &mut layer.normal {
+            changed |= remap_terrain_layer_path(remap, path);
+        }
+        if let Some(path) = &mut layer.height {
+            changed |= remap_terrain_layer_path(remap, path);
+        }
+    }
+    changed
+}
+
+fn remap_terrain_layer_path(remap: &crate::asset_refs::PathRemap, path: &mut String) -> bool {
+    let mapped = if path.starts_with('/') {
+        remap.map(path)
+    } else {
+        remap.map_asset_path(path)
+    };
+    let Some(mapped) = mapped else {
+        return false;
+    };
+    *path = mapped;
+    true
 }
 
 fn is_prefab_path(path: &VirtualPath) -> bool {
@@ -4286,6 +4596,48 @@ mod tests {
     }
 
     #[test]
+    fn failed_terrain_render_edit_is_removed_from_history_without_losing_later_scene_edits() {
+        use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
+
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Default", "default.png")]);
+        desc.chunks.push(ChunkCoord::new(0, 0));
+        let terrain = Terrain::new(desc).unwrap();
+        let mut scene = scene();
+        let slot = scene
+            .terrains_mut()
+            .add_loaded("terrain.rveterrain".to_owned(), terrain)
+            .unwrap();
+        let added = ChunkCoord::new(1, 0);
+        scene
+            .apply_terrain_edit(TerrainEdit::AddChunk { slot, coord: added })
+            .unwrap();
+        let failed_revision = scene.terrains().by_slot(slot).unwrap().revision();
+        let object_id = scene.create_object(&NewObject::Empty, None).unwrap();
+
+        assert!(
+            scene
+                .rollback_failed_terrain_edit(slot, failed_revision)
+                .unwrap()
+        );
+        assert!(scene.object(&object_id).is_some());
+        let terrain = scene.terrains().by_slot(slot).unwrap();
+        assert!(terrain.terrain().chunk(added).is_none());
+        assert!(!terrain.is_dirty());
+
+        assert!(scene.undo());
+        assert!(scene.object(&object_id).is_none());
+        assert!(
+            scene
+                .terrains()
+                .by_slot(slot)
+                .unwrap()
+                .terrain()
+                .chunk(added)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn terrain_manifest_edits_coalesce_and_layer_removal_undoes_with_chunk_weights() {
         use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
 
@@ -4437,6 +4789,133 @@ mod tests {
                 .chunk(ChunkCoord::new(0, 0))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn rename_remaps_terrain_history_before_undo_redo_and_save() {
+        use engine_terrain::ChunkCoord;
+
+        let root = std::env::temp_dir().join(format!(
+            "rve-editor-terrain-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets_root = root.join("Assets");
+        std::fs::create_dir_all(&assets_root).unwrap();
+        let old_terrain = VirtualPath::parse("Terrains/Island.rveterrain").unwrap();
+        let old_png = VirtualPath::parse("Terrains/Island.layers/default.png").unwrap();
+        let mut scene = scene();
+        let png = crate::terrain_edit::grey_albedo_png().unwrap();
+        let id = scene
+            .create_terrain(old_terrain, old_png, png.clone(), [0.0; 3])
+            .unwrap();
+
+        let terrain_rename = crate::asset_refs::PathRemap::new(
+            "Terrains/Island.rveterrain",
+            "Terrains/World.rveterrain",
+        );
+        scene.follow_rename(&terrain_rename, true).unwrap();
+        assert!(scene.remap_asset_paths(&terrain_rename, false).unwrap());
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().path(),
+            "Terrains/World.rveterrain"
+        );
+
+        let added = ChunkCoord::new(1, 0);
+        scene.add_terrain_chunk(&id, added).unwrap();
+        let png_rename = crate::asset_refs::PathRemap::new(
+            "Terrains/Island.layers/default.png",
+            "Terrains/World.layers/base-color.png",
+        );
+        scene.follow_rename(&png_rename, true).unwrap();
+        assert!(scene.remap_asset_paths(&png_rename, false).unwrap());
+        assert_eq!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .terrain()
+                .desc()
+                .layers[0]
+                .albedo,
+            "/Terrains/World.layers/base-color.png"
+        );
+        assert!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .created_file("Terrains/World.layers/base-color.png")
+                .is_some()
+        );
+
+        assert!(scene.undo());
+        assert!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .terrain()
+                .chunk(added)
+                .is_none()
+        );
+        assert_eq!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .terrain()
+                .desc()
+                .layers[0]
+                .albedo,
+            "/Terrains/World.layers/base-color.png"
+        );
+        assert!(scene.redo());
+        assert!(
+            scene
+                .terrain_for_object(&id)
+                .unwrap()
+                .terrain()
+                .chunk(added)
+                .is_some()
+        );
+
+        assert!(scene.undo());
+        assert!(scene.undo());
+        assert!(
+            scene
+                .terrains()
+                .by_path("Terrains/World.rveterrain")
+                .is_none()
+        );
+        assert!(scene.redo());
+        let recreated = scene.terrain_for_object(&id).unwrap();
+        assert_eq!(recreated.path(), "Terrains/World.rveterrain");
+        assert_eq!(
+            recreated.terrain().desc().layers[0].albedo,
+            "/Terrains/World.layers/base-color.png"
+        );
+        assert!(
+            recreated
+                .created_file("Terrains/World.layers/base-color.png")
+                .is_some()
+        );
+
+        scene.terrains_mut().save_dirty(&assets_root).unwrap();
+        let scene_path = VirtualPath::parse("main.rvescene").unwrap();
+        scene
+            .save(&assets_root.join("main.rvescene"), scene_path)
+            .unwrap();
+        let manifest =
+            std::fs::read_to_string(assets_root.join("Terrains/World.rveterrain")).unwrap();
+        assert!(manifest.contains("/Terrains/World.layers/base-color.png"));
+        let saved_scene = std::fs::read_to_string(assets_root.join("main.rvescene")).unwrap();
+        assert!(saved_scene.contains("/Terrains/World.rveterrain"));
+        assert!(
+            assets_root
+                .join("Terrains/World.layers/base-color.png")
+                .is_file()
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
