@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const SAVE_JOURNAL: &str = ".save-journal";
@@ -87,18 +86,11 @@ pub struct EditorTerrain {
     terrain: Terrain,
     dirty: bool,
     revision: u64,
-    last_published: Option<PublishedTerrain>,
+    render_error: Option<String>,
     disk_chunks: BTreeSet<ChunkCoord>,
     created_files: BTreeMap<String, Vec<u8>>,
     manifest_render_dirty: bool,
     changed_chunks: BTreeSet<ChunkCoord>,
-}
-
-#[derive(Clone, Debug)]
-struct PublishedTerrain {
-    terrain: Arc<Terrain>,
-    revision: u64,
-    dirty: bool,
 }
 
 impl EditorTerrain {
@@ -138,14 +130,32 @@ impl EditorTerrain {
             .map(Vec::as_slice)
     }
 
-    pub fn mark_render_synced(&mut self) {
-        self.last_published = Some(PublishedTerrain {
-            terrain: Arc::new(self.terrain.clone()),
-            revision: self.revision,
-            dirty: self.dirty,
-        });
+    pub fn render_error(&self) -> Option<&str> {
+        self.render_error.as_deref()
+    }
+
+    pub fn retry_render(&mut self) {
+        self.render_error = None;
+    }
+
+    pub fn sync_render<T, E: std::fmt::Display>(
+        &mut self,
+        gpu_revision: Option<u64>,
+        publish: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        if self.render_error.is_some()
+            || (gpu_revision == Some(self.revision)
+                && !self.manifest_render_dirty
+                && self.changed_chunks.is_empty())
+        {
+            return Ok(None);
+        }
+        let resource = publish(self).inspect_err(|error| {
+            self.render_error = Some(error.to_string());
+        })?;
         self.manifest_render_dirty = false;
         self.changed_chunks.clear();
+        Ok(Some(resource))
     }
 }
 
@@ -220,12 +230,6 @@ impl EditorTerrains {
             if recovered {
                 warnings.push(format!("{}: восстановлен незавершённый Save тирейна", path));
             }
-            if let Some(previous) = previous {
-                entry.last_published = previous.last_published.clone();
-                if let Some(published) = &mut entry.last_published {
-                    published.dirty = published.terrain.as_ref() != &entry.terrain;
-                }
-            }
             entry.revision = result.allocate_revision();
             entry.dirty = false;
             result.by_path.insert(path, slot);
@@ -266,10 +270,8 @@ impl EditorTerrains {
         Ok(slot)
     }
 
-    pub fn mark_render_synced(&mut self, slot: u64) {
-        if let Some(entry) = self.entries.get_mut(&slot) {
-            entry.mark_render_synced();
-        }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut EditorTerrain> {
+        self.entries.values_mut()
     }
 
     pub fn take_expected_writes(&mut self) -> HashMap<String, Option<Vec<u8>>> {
@@ -278,12 +280,6 @@ impl EditorTerrains {
 
     pub fn register_expected_writes(&mut self, writes: HashMap<String, Option<Vec<u8>>>) {
         self.expected_writes.extend(writes);
-    }
-
-    pub fn set_dirty(&mut self, slot: u64, dirty: bool) {
-        if let Some(entry) = self.entries.get_mut(&slot) {
-            entry.dirty = dirty;
-        }
     }
 
     #[allow(dead_code)]
@@ -313,7 +309,7 @@ impl EditorTerrains {
                         terrain: terrain.clone(),
                         dirty: !created_files.is_empty(),
                         revision,
-                        last_published: None,
+                        render_error: None,
                         disk_chunks: BTreeSet::new(),
                         created_files: created_files.clone(),
                         manifest_render_dirty: true,
@@ -395,6 +391,7 @@ impl EditorTerrains {
         }
         entry.dirty = true;
         entry.revision = revision;
+        entry.render_error = None;
         Ok(())
     }
 
@@ -458,13 +455,8 @@ impl EditorTerrains {
             .get(&slot)
             .ok_or_else(|| format!("terrain slot {slot} is not loaded"))?;
         let path = current.path.clone();
-        let last_published = current.last_published.clone();
         let (mut loaded, _) = load_entry(assets_root, &path, slot)?;
         loaded.revision = self.allocate_revision();
-        loaded.last_published = last_published;
-        if let Some(published) = &mut loaded.last_published {
-            published.dirty = published.terrain.as_ref() != &loaded.terrain;
-        }
         loaded.manifest_render_dirty = true;
         loaded
             .changed_chunks
@@ -521,16 +513,6 @@ impl EditorTerrains {
             }
             let mut desc = entry.terrain.desc().clone();
             let manifest_changed = remap_terrain_desc_paths(&mut desc, remap);
-            let mut last_published = entry.last_published.clone();
-            let mut published_changed = false;
-            if let Some(published) = &mut last_published {
-                let mut desc = published.terrain.desc().clone();
-                if remap_terrain_desc_paths(&mut desc, remap) {
-                    published.terrain = Arc::new(terrain_with_desc(&published.terrain, desc)?);
-                    published.dirty = true;
-                    published_changed = true;
-                }
-            }
             let mut created_files = BTreeMap::new();
             let mut files_changed = false;
             for (file, bytes) in &entry.created_files {
@@ -544,7 +526,7 @@ impl EditorTerrains {
                 }
             }
             let changed = path != entry.path || manifest_changed || files_changed;
-            if !changed && !published_changed {
+            if !changed {
                 continue;
             }
             let terrain = if manifest_changed {
@@ -552,30 +534,21 @@ impl EditorTerrains {
             } else {
                 entry.terrain.clone()
             };
-            updates.push((
-                entry.slot,
-                path,
-                terrain,
-                created_files,
-                changed,
-                last_published,
-            ));
+            updates.push((entry.slot, path, terrain, created_files));
         }
         if updates.is_empty() {
             return Ok(false);
         }
-        for (slot, path, terrain, created_files, changed, last_published) in updates {
-            let revision = changed.then(|| self.allocate_revision());
+        for (slot, path, terrain, created_files) in updates {
+            let revision = self.allocate_revision();
             let entry = self.entries.get_mut(&slot).expect("entry was collected");
             entry.path = path;
             entry.terrain = terrain;
             entry.created_files = created_files;
-            entry.last_published = last_published;
-            if changed {
-                entry.dirty = true;
-                entry.manifest_render_dirty = true;
-                entry.revision = revision.expect("changed entry has a revision");
-            }
+            entry.dirty = true;
+            entry.manifest_render_dirty = true;
+            entry.revision = revision;
+            entry.render_error = None;
         }
         self.by_path = by_path;
         Ok(true)
@@ -614,9 +587,6 @@ impl EditorTerrains {
             entry.disk_chunks = current_chunks;
             entry.dirty = false;
             entry.created_files.clear();
-            if let Some(published) = &mut entry.last_published {
-                published.dirty = published.terrain.as_ref() != &entry.terrain;
-            }
         }
         Ok(())
     }
@@ -646,7 +616,7 @@ impl EditorTerrains {
                 terrain,
                 dirty: false,
                 revision,
-                last_published: None,
+                render_error: None,
                 disk_chunks,
                 created_files: BTreeMap::new(),
                 manifest_render_dirty: true,
@@ -655,26 +625,6 @@ impl EditorTerrains {
         );
         self.by_path.insert(path, slot);
         Ok(slot)
-    }
-
-    pub fn published_state(&self, slot: u64) -> Option<(Terrain, u64, bool)> {
-        let published = self.entries.get(&slot)?.last_published.as_ref()?;
-        Some((
-            published.terrain.as_ref().clone(),
-            published.revision,
-            published.dirty,
-        ))
-    }
-
-    pub fn restore_published_state(&mut self, slot: u64) -> Option<u64> {
-        let revision = self.allocate_revision();
-        let entry = self.entries.get_mut(&slot)?;
-        let published = entry.last_published.clone()?;
-        entry.terrain = published.terrain.as_ref().clone();
-        entry.dirty = published.dirty;
-        entry.revision = revision;
-        entry.mark_render_synced();
-        Some(revision)
     }
 
     fn allocate_revision(&mut self) -> u64 {
@@ -796,7 +746,7 @@ fn load_entry(assets_root: &Path, path: &str, slot: u64) -> Result<(EditorTerrai
             terrain,
             dirty: false,
             revision: 0,
-            last_published: None,
+            render_error: None,
             disk_chunks,
             created_files: BTreeMap::new(),
             manifest_render_dirty: true,
@@ -1368,7 +1318,7 @@ mod tests {
             terrain: new.clone(),
             dirty: true,
             revision: 1,
-            last_published: None,
+            render_error: None,
             disk_chunks: old.desc().chunks.iter().copied().collect(),
             created_files: BTreeMap::new(),
             manifest_render_dirty: false,
@@ -1428,7 +1378,7 @@ mod tests {
             terrain: new,
             dirty: true,
             revision: 1,
-            last_published: None,
+            render_error: None,
             disk_chunks: old.desc().chunks.iter().copied().collect(),
             created_files: BTreeMap::new(),
             manifest_render_dirty: false,
@@ -1491,7 +1441,7 @@ mod tests {
             terrain: new.clone(),
             dirty: true,
             revision: 1,
-            last_published: None,
+            render_error: None,
             disk_chunks: old.desc().chunks.iter().copied().collect(),
             created_files: BTreeMap::new(),
             manifest_render_dirty: false,

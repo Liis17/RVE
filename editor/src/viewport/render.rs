@@ -358,7 +358,6 @@ pub struct SceneRenderer {
     model_versions: HashMap<String, u64>,
     textures: HashMap<EditorTextureKey, Option<TextureId>>,
     terrains: HashMap<String, GpuTerrain>,
-    failed_terrain_revisions: HashMap<String, u64>,
     texture_revisions: HashMap<EditorTextureKey, u64>,
     next_texture_revision: u64,
     asset_materials: HashMap<String, GpuAssetMaterial>,
@@ -525,7 +524,6 @@ impl SceneRenderer {
             model_versions: HashMap::new(),
             textures: HashMap::new(),
             terrains: HashMap::new(),
-            failed_terrain_revisions: HashMap::new(),
             images: ImageLoader::default(),
             images_root: None,
             texture_wants: HashMap::new(),
@@ -629,7 +627,6 @@ impl SceneRenderer {
         for terrain in self.terrains.drain().map(|(_, terrain)| terrain) {
             renderer.destroy_terrain(terrain.id)?;
         }
-        self.failed_terrain_revisions.clear();
         for shader in self
             .screen_shaders
             .drain()
@@ -852,14 +849,9 @@ impl SceneRenderer {
         instances: &[TerrainInstance],
         log: &mut ConsoleLog,
     ) -> Result<Vec<TerrainFrame>, RenderError> {
-        let slots = scene
+        let open_paths = scene
             .terrains()
             .iter()
-            .map(EditorTerrain::slot)
-            .collect::<Vec<_>>();
-        let open_paths = slots
-            .iter()
-            .filter_map(|slot| scene.terrains().by_slot(*slot))
             .map(|entry| terrain_path_key(entry.path()))
             .collect::<HashSet<_>>();
         let stale = self
@@ -872,28 +864,13 @@ impl SceneRenderer {
             if let Some(terrain) = self.terrains.remove(&path) {
                 renderer.destroy_terrain(terrain.id)?;
             }
-            self.failed_terrain_revisions.remove(&path);
         }
 
-        for slot in slots {
-            let Some(entry) = scene.terrains().by_slot(slot) else {
-                continue;
-            };
+        for entry in scene.terrains_mut().iter_mut() {
             let path = terrain_path_key(entry.path());
             let revision = entry.revision();
-            if self.failed_terrain_revisions.get(&path) == Some(&revision) {
-                continue;
-            }
-            if self
-                .terrains
-                .get(&path)
-                .is_some_and(|gpu| gpu.revision == revision)
-                && !entry.manifest_render_dirty()
-                && entry.changed_chunks().is_empty()
-            {
-                continue;
-            }
-            let result = (|| {
+            let gpu_revision = self.terrains.get(&path).map(|gpu| gpu.revision);
+            let result = entry.sync_render(gpu_revision, |entry| {
                 let terrain = entry.terrain();
                 let desc = terrain.desc().clone();
                 let current_chunks = desc.chunks.iter().copied().collect::<BTreeSet<_>>();
@@ -968,36 +945,13 @@ impl SceneRenderer {
                     true,
                     log,
                 )
-            })();
+            });
             match result {
-                Ok(gpu) => {
-                    self.terrains.insert(path.clone(), gpu);
-                    self.failed_terrain_revisions.remove(&path);
-                    scene.mark_terrain_render_synced(slot);
+                Ok(Some(gpu)) => {
+                    self.terrains.insert(path, gpu);
                 }
-                Err(error) => {
-                    let rolled_back = scene
-                        .rollback_failed_terrain_edit(slot, revision)
-                        .unwrap_or_else(|rollback_error| {
-                            log.error(format!("{path}: edit rollback failed: {rollback_error}"));
-                            false
-                        });
-                    if rolled_back {
-                        if let Some(gpu) = self.terrains.get_mut(&path)
-                            && let Some(terrain) = scene.terrains().by_slot(slot)
-                        {
-                            gpu.revision = terrain.revision();
-                        }
-                        self.failed_terrain_revisions.remove(&path);
-                        log.push(
-                            crate::console::LogLevel::Warn,
-                            format!("{path}: render update failed; edit was rolled back: {error}"),
-                        );
-                    } else {
-                        self.failed_terrain_revisions.insert(path.clone(), revision);
-                        log.error(format!("{path}: {error}"));
-                    }
-                }
+                Ok(None) => {}
+                Err(error) => log.error(format!("{path}: {error}")),
             }
         }
 

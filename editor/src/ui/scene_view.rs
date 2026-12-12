@@ -84,6 +84,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
         ui.checkbox(&mut state.terrain_chunk_editing, "Edit Chunks");
     });
+    if let Some(scene) = &mut state.scene {
+        for entry in scene.terrains_mut().iter_mut() {
+            if let Some(error) = entry.render_error() {
+                let warning = format!(
+                    "Terrain {} is not displayed up to date: {error}",
+                    entry.path()
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Retry").clicked() {
+                        entry.retry_render();
+                    }
+                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                });
+            }
+        }
+    }
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let pixels_per_point = ui.ctx().pixels_per_point();
