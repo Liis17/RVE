@@ -8,6 +8,7 @@ use crate::animator::{
     Animator, Motion, MotionEvent, MotionSource, PlayOptions, SampleBuffers, TreePoint,
 };
 use crate::clip::Clip;
+use crate::ik::Correction;
 use crate::pose::Pose;
 use crate::skeleton::Skeleton;
 use engine_assets::{Model, ModelAnimation, ModelMarker};
@@ -42,6 +43,7 @@ struct ObjectAnimation {
     animator: Animator,
     skeleton: Skeleton,
     scratch: Pose,
+    corrections: std::collections::BTreeMap<usize, Correction>,
     palette: Vec<[[f32; 4]; 4]>,
 }
 
@@ -186,6 +188,8 @@ impl AnimationBridge {
                 AnimationRequest::Play { object, .. }
                 | AnimationRequest::SetWeight { object, .. }
                 | AnimationRequest::SetParameter { object, .. }
+                | AnimationRequest::FootIk { object, .. }
+                | AnimationRequest::BoneOffset { object, .. }
                 | AnimationRequest::SetSpeed { object, .. }
                 | AnimationRequest::Stop { object } => *object,
             };
@@ -218,6 +222,44 @@ impl AnimationBridge {
                 } => state.animator.set_weight(&motion, weight, fade),
                 AnimationRequest::SetParameter { name, value, .. } => {
                     state.animator.set_parameter(&name, value)
+                }
+                AnimationRequest::FootIk {
+                    name,
+                    target,
+                    yaw,
+                    weight,
+                    ..
+                } => {
+                    if let Some(i) = state.skeleton.node_index(&name) {
+                        if weight > 0.
+                            && weight.is_finite()
+                            && yaw.is_finite()
+                            && glam::Vec3::from(target).is_finite()
+                        {
+                            state.corrections.insert(
+                                i,
+                                Correction::Foot {
+                                    target: target.into(),
+                                    yaw,
+                                    weight: weight.min(1.),
+                                },
+                            );
+                        } else {
+                            state.corrections.remove(&i);
+                        }
+                    }
+                    Ok(())
+                }
+                AnimationRequest::BoneOffset { name, offset, .. } => {
+                    if let Some(i) = state.skeleton.node_index(&name) {
+                        let v = glam::Vec3::from(offset);
+                        if v.length_squared().is_finite() && v != glam::Vec3::ZERO {
+                            state.corrections.insert(i, Correction::Offset(v));
+                        } else {
+                            state.corrections.remove(&i);
+                        }
+                    }
+                    Ok(())
                 }
                 AnimationRequest::SetSpeed { speed, .. } => state.animator.set_speed(speed),
                 AnimationRequest::Stop { .. } => state.animator.stop(0.0),
@@ -256,6 +298,9 @@ impl AnimationBridge {
             state
                 .animator
                 .sample_into(&state.skeleton, &mut self.buffers, &mut state.scratch);
+            for (&i, correction) in &state.corrections {
+                correction.apply(&state.skeleton, &mut state.scratch, i);
+            }
             state
                 .scratch
                 .skin_matrices(&state.skeleton, &mut state.palette);
@@ -467,6 +512,7 @@ impl AnimationBridge {
         let mut state = ObjectAnimation {
             id: id.to_owned(),
             animator,
+            corrections: Default::default(),
             scratch: Pose::rest(&skeleton),
             skeleton,
             palette: Vec::new(),
