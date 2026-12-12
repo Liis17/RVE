@@ -6,7 +6,7 @@ use crate::materials::MaterialLibrary;
 use crate::project::OpenProject;
 use crate::scene_edit::EditorScene;
 use crate::state::MaterialPreviewPrimitive;
-use crate::terrain_edit::{EditorTerrain, EditorTerrains, MAX_TERRAIN_CHUNKS};
+use crate::terrain_edit::{EditorTerrain, EditorTerrains, MAX_TERRAIN_CHUNKS, TerrainRegistryId};
 use crate::viewport::animation::{
     AnimationPreview, EditorAnimation, PreviewStatus, project_preview_bridge,
 };
@@ -91,6 +91,8 @@ struct GpuSurfaceShader {
     asset: ShaderAsset,
     id: ShaderId,
 }
+
+type TerrainResources<Id> = HashMap<(TerrainRegistryId, u64), GpuTerrain<Id>>;
 
 struct GpuTerrain<Id> {
     id: Id,
@@ -261,6 +263,7 @@ fn publish_terrain<P: TerrainResourcePublisher>(
     }
     let revision = entry.revision();
     let mut capacity = terrain_capacity(chunks.len());
+    let mut publish_error = None;
     if let Some(old) = previous.filter(|_| !entry.manifest_render_dirty()) {
         let removed = old
             .chunks
@@ -270,18 +273,40 @@ fn publish_terrain<P: TerrainResourcePublisher>(
         let changed = entry.changed_chunks().iter().copied().collect::<Vec<_>>();
         let group = terrain_publish_group(terrain, &changed);
         let buffers = terrain_chunk_buffers(terrain, group).map_err(RenderError::InvalidTerrain)?;
-        if (removed.is_empty() && buffers.is_empty())
-            || publisher.publish(old.id, &removed, &buffers).is_ok()
+        if (!removed.is_empty() || !buffers.is_empty())
+            && let Err(error) = publisher.publish(old.id, &removed, &buffers)
         {
+            log.warn(format!("{}: {error}", entry.path()));
+            publish_error = Some(error);
+            capacity = terrain_capacity(chunks.len() + buffers.len());
+        } else {
             return Ok(GpuTerrain {
                 id: old.id,
                 chunks,
                 revision,
             });
         }
-        capacity = terrain_capacity(chunks.len() + buffers.len());
     }
 
+    recreate_terrain(publisher, entry, previous, log, chunks, capacity).map_err(|error| {
+        match publish_error {
+            Some(first) => RenderError::InvalidTerrain(format!(
+                "Публикация тирейна — {first}. Пересоздание ресурса — {error}"
+            )),
+            None => error,
+        }
+    })
+}
+
+fn recreate_terrain<P: TerrainResourcePublisher>(
+    publisher: &mut P,
+    entry: &EditorTerrain,
+    previous: Option<&GpuTerrain<P::Id>>,
+    log: &mut ConsoleLog,
+    chunks: BTreeSet<ChunkCoord>,
+    capacity: u32,
+) -> Result<GpuTerrain<P::Id>, RenderError> {
+    let terrain = entry.terrain();
     let buffers = terrain_chunk_buffers(terrain, chunks.iter().copied())
         .map_err(RenderError::InvalidTerrain)?;
     let id = publisher.create(entry, capacity, log)?;
@@ -298,33 +323,35 @@ fn publish_terrain<P: TerrainResourcePublisher>(
     Ok(GpuTerrain {
         id,
         chunks,
-        revision,
+        revision: entry.revision(),
     })
 }
 
 fn sync_terrain_resources<P: TerrainResourcePublisher>(
     publisher: &mut P,
-    resources: &mut HashMap<u64, GpuTerrain<P::Id>>,
+    resources: &mut TerrainResources<P::Id>,
     terrains: &mut EditorTerrains,
     log: &mut ConsoleLog,
 ) -> Result<(), RenderError> {
+    let registry = terrains.registry_id;
     let stale = resources
         .keys()
         .copied()
-        .filter(|&slot| terrains.by_slot(slot).is_none())
+        .filter(|&(id, slot)| id != registry || terrains.by_slot(slot).is_none())
         .collect::<Vec<_>>();
-    for slot in stale {
-        publisher.destroy(resources[&slot].id)?;
-        resources.remove(&slot);
+    for key in stale {
+        publisher.destroy(resources[&key].id)?;
+        resources.remove(&key);
     }
     for entry in terrains.iter_mut() {
-        let previous = resources.get(&entry.slot());
+        let key = (registry, entry.slot());
+        let previous = resources.get(&key);
         let result = entry.sync_render(previous.map(|gpu| gpu.revision), |entry| {
             publish_terrain(publisher, entry, previous, log)
         });
         match result {
             Ok(Some(gpu)) => {
-                resources.insert(entry.slot(), gpu);
+                resources.insert(key, gpu);
             }
             Ok(None) => {}
             Err(error) => log.error(format!("{}: {error}", entry.path())),
@@ -334,13 +361,15 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
 }
 
 fn terrain_draws<'a, Id: Copy>(
-    resources: &'a HashMap<u64, GpuTerrain<Id>>,
+    resources: &'a TerrainResources<Id>,
     terrains: &'a EditorTerrains,
     instances: &'a [TerrainInstance],
 ) -> impl Iterator<Item = (Id, &'a TerrainInstance)> {
     instances.iter().filter_map(|instance| {
         let slot = terrains.slot_for_path(instance.path.as_str())?;
-        resources.get(&slot).map(|gpu| (gpu.id, instance))
+        resources
+            .get(&(terrains.registry_id, slot))
+            .map(|gpu| (gpu.id, instance))
     })
 }
 
@@ -397,7 +426,7 @@ pub struct SceneRenderer {
     /// пересобирается только при смене поколения модели аниматора.
     model_versions: HashMap<String, u64>,
     textures: HashMap<EditorTextureKey, Option<TextureId>>,
-    terrains: HashMap<u64, GpuTerrain<TerrainId>>,
+    terrains: TerrainResources<TerrainId>,
     texture_revisions: HashMap<EditorTextureKey, u64>,
     next_texture_revision: u64,
     asset_materials: HashMap<String, GpuAssetMaterial>,
@@ -5211,7 +5240,7 @@ range = 10
     struct TerrainTest {
         publisher: FakeTerrainPublisher,
         terrains: EditorTerrains,
-        resources: HashMap<u64, GpuTerrain<usize>>,
+        resources: TerrainResources<usize>,
     }
 
     impl TerrainTest {
@@ -5250,6 +5279,40 @@ range = 10
             self.terrains.apply_edit(&edit, false).unwrap();
             self.sync();
         }
+    }
+
+    #[test]
+    fn failed_creation_in_another_scene_never_draws_the_previous_slot() {
+        let mut test = TerrainTest::new();
+        let mut desc = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
+        desc.chunks[0] = ChunkCoord::new(3, 0);
+        test.terrains = EditorTerrains::default();
+        test.terrains
+            .add_loaded("b.rveterrain".into(), Terrain::new(desc).unwrap())
+            .unwrap();
+        test.publisher.fail_create = true;
+        test.sync();
+        test.sync();
+        let instance = TerrainInstance {
+            object: ObjectHandle::from_abi(1).unwrap(),
+            path: VirtualPath::parse("b.rveterrain").unwrap(),
+            origin: [0.; 3],
+            casts_shadow: true,
+        };
+        assert_eq!(
+            terrain_draws(&test.resources, &test.terrains, &[instance]).count(),
+            0
+        );
+        assert!(
+            test.terrains
+                .by_slot(0)
+                .unwrap()
+                .render_error()
+                .unwrap()
+                .contains("create failed")
+        );
+        assert_eq!(test.publisher.destroyed, [1]);
+        assert_eq!(test.publisher.capacities, [20, 20]);
     }
 
     #[test]
@@ -5334,7 +5397,10 @@ range = 10
         test.terrains.apply_edit(&edit, true).unwrap();
         test.sync();
         let entry = test.terrains.by_slot(0).unwrap();
-        assert!(entry.render_error().is_some());
+        let warning = entry.render_error().unwrap();
+        assert!(warning.contains("capacity exhausted"));
+        assert!(warning.contains("publish failed"));
+        assert_eq!(test.resources[&(test.terrains.registry_id, 0)].id, 1);
         assert!(entry.is_dirty());
         assert!(entry.terrain().chunk(ChunkCoord::new(1, 0)).is_some());
         assert_eq!(test.publisher.capacities, [20, 26]);

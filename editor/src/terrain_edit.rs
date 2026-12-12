@@ -159,8 +159,19 @@ impl EditorTerrain {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TerrainRegistryId(u64);
+
+impl Default for TerrainRegistryId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct EditorTerrains {
+    pub(crate) registry_id: TerrainRegistryId,
     entries: BTreeMap<u64, EditorTerrain>,
     by_path: HashMap<String, u64>,
     expected_writes: HashMap<String, Option<Vec<u8>>>,
@@ -207,6 +218,7 @@ impl EditorTerrains {
             .map(|terrain| terrain.terrain.as_str().to_owned())
             .collect::<BTreeSet<_>>();
         let mut result = Self {
+            registry_id: self.registry_id,
             expected_writes: self.expected_writes.clone(),
             next_slot: self.next_slot,
             next_revision: self.next_revision,
