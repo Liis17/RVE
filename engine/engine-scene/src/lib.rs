@@ -22,6 +22,7 @@ pub mod post_process;
 pub mod prefab;
 pub mod shader_asset;
 pub mod sound_asset;
+pub mod terrain;
 pub mod transform;
 pub mod ui_canvas;
 pub mod world;
@@ -85,6 +86,7 @@ pub use sound_asset::{
     SoundEventCatalog, SoundLayerNode, SoundModifiers, SoundNode, SoundParameter, SoundRandomNode,
     SoundSwitchCase, SoundSwitchNode, evaluate_curve,
 };
+pub use terrain::{TerrainComponent, TerrainInstance};
 pub use ui_canvas::UiCanvasComponent;
 
 pub use camera_settings::{

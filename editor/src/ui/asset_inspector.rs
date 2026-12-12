@@ -12,7 +12,12 @@ use engine_scene::{
     MaterialAsset, PhysicsMaterialSettings, PostProcessSettings, ShaderProperty,
     ShaderPropertyDefault, ShaderPropertyKind,
 };
-use std::collections::BTreeSet;
+use engine_terrain::{
+    DEFAULT_TERRAIN_HEIGHT_BLEND_DEPTH, DEFAULT_TERRAIN_TRIPLANAR_THRESHOLD, MAX_TERRAIN_LAYERS,
+    TerrainDesc, TerrainLayer, TerrainRenderSettings, TerrainTileVariation,
+    TerrainVariationProjections, minimum_lod_base_distance,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Файл настроек, открытый в Inspector: значения прочитаны с диска при выборе в Project.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +114,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
             }
             AssetKind::Material => show_material(ui, state, path),
             AssetKind::Shader => show_shader(ui, state, path),
+            AssetKind::Terrain => {
+                asset_header(ui, state, path, kind);
+                show_terrain_manifest(ui, state, path);
+            }
             AssetKind::PhysicsMaterial | AssetKind::CameraSettings | AssetKind::PostProcess => {
                 asset_header(ui, state, path, kind);
                 show_settings(ui, state, path);
@@ -118,6 +127,399 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
                 show_file_actions(ui, state, path, kind);
             }
         });
+}
+
+#[derive(Clone)]
+struct TerrainManifestDraft {
+    revision: u64,
+    desc: TerrainDesc,
+    paths: BTreeMap<u8, TerrainLayerPathDraft>,
+}
+
+#[derive(Clone)]
+struct TerrainLayerPathDraft {
+    albedo: String,
+    normal: String,
+    height: String,
+}
+
+impl TerrainManifestDraft {
+    fn new(revision: u64, desc: TerrainDesc) -> Self {
+        let paths = desc
+            .layers
+            .iter()
+            .map(|layer| {
+                (
+                    layer.id,
+                    TerrainLayerPathDraft {
+                        albedo: layer.albedo.clone(),
+                        normal: layer.normal.clone().unwrap_or_default(),
+                        height: layer.height.clone().unwrap_or_default(),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            revision,
+            desc,
+            paths,
+        }
+    }
+}
+
+pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    let Some(assets_root) = state
+        .project
+        .as_ref()
+        .map(|project| project.assets_dir.root().to_owned())
+    else {
+        ui.label("Open a project to edit terrain assets");
+        return;
+    };
+    let loaded = state
+        .scene
+        .as_mut()
+        .map(|scene| scene.load_terrain_path(&assets_root, path));
+    if let Some(Err(error)) = loaded {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+        return;
+    }
+    let terrain = state
+        .scene
+        .as_ref()
+        .and_then(|scene| scene.terrains().by_path(path))
+        .map(|terrain| {
+            (
+                terrain.revision(),
+                terrain.terrain().desc().clone(),
+                terrain.is_dirty(),
+            )
+        });
+    let Some((revision, desc, dirty)) = terrain else {
+        ui.label("Open a scene to edit terrain assets");
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(if dirty {
+            "Unsaved terrain changes"
+        } else {
+            "Terrain is saved"
+        });
+        if dirty
+            && ui
+                .add_enabled(!state.is_playing(), egui::Button::new("Save Terrain"))
+                .clicked()
+        {
+            match state
+                .scene
+                .as_mut()
+                .map(|scene| scene.terrains_mut().save_dirty(&assets_root))
+            {
+                Some(Ok(())) => state.log.info(format!("Сохранён тирейн {path}")),
+                Some(Err(error)) => state.log.error(error),
+                None => {}
+            }
+        }
+    });
+    ui.separator();
+
+    let draft_id = ui.make_persistent_id(("terrain_manifest", path));
+    let mut draft = ui
+        .data_mut(|data| data.get_temp::<TerrainManifestDraft>(draft_id))
+        .filter(|draft| draft.revision == revision)
+        .unwrap_or_else(|| TerrainManifestDraft::new(revision, desc));
+    let key = format!("terrain/{path}/manifest");
+    let mut changed = false;
+    let mut finished = false;
+    let mut discrete_changed = false;
+    let mut add_layer = false;
+    let mut remove_layer = None;
+
+    ui.add_enabled_ui(!state.is_playing(), |ui| {
+        let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        egui::Grid::new(("terrain_manifest_geometry", path))
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Cell Size");
+                let response = ui.add(
+                    egui::DragValue::new(&mut draft.desc.cell_size)
+                        .range(0.25..=4.0)
+                        .speed(0.01)
+                        .suffix(" m"),
+                );
+                note_terrain_response(&response, &mut changed, &mut finished);
+                ui.end_row();
+                ui.label("Height Step");
+                let response = ui.add(
+                    egui::DragValue::new(&mut draft.desc.height_step)
+                        .range(f64::MIN_POSITIVE..=1024.0)
+                        .speed(0.0001),
+                );
+                note_terrain_response(&response, &mut changed, &mut finished);
+                ui.end_row();
+            });
+
+        ui.separator();
+        ui.heading(format!("Layers ({})", draft.desc.layers.len()));
+        let can_remove_layer = draft.desc.layers.len() > 1;
+        for layer in &mut draft.desc.layers {
+            egui::CollapsingHeader::new(format!("{} — {}", layer.id, layer.name))
+                .id_salt(("terrain_layer", path, layer.id))
+                .show(ui, |ui| {
+                    let path_draft =
+                        draft
+                            .paths
+                            .entry(layer.id)
+                            .or_insert_with(|| TerrainLayerPathDraft {
+                                albedo: layer.albedo.clone(),
+                                normal: layer.normal.clone().unwrap_or_default(),
+                                height: layer.height.clone().unwrap_or_default(),
+                            });
+                    egui::Grid::new(("terrain_layer_fields", path, layer.id))
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label("Name");
+                            let response = ui.text_edit_singleline(&mut layer.name);
+                            note_terrain_response(&response, &mut changed, &mut finished);
+                            ui.end_row();
+                            ui.label("Albedo");
+                            let response = ui.text_edit_singleline(&mut path_draft.albedo);
+                            let commit =
+                                response.lost_focus() || (response.has_focus() && enter_pressed);
+                            if commit && path_draft.albedo != layer.albedo {
+                                layer.albedo = path_draft.albedo.clone();
+                                changed = true;
+                            }
+                            finished |= commit;
+                            ui.end_row();
+                            ui.label("Normal");
+                            let response = ui.text_edit_singleline(&mut path_draft.normal);
+                            let commit =
+                                response.lost_focus() || (response.has_focus() && enter_pressed);
+                            let normal = (!path_draft.normal.trim().is_empty())
+                                .then(|| path_draft.normal.clone());
+                            if commit && normal != layer.normal {
+                                layer.normal = normal;
+                                changed = true;
+                            }
+                            finished |= commit;
+                            ui.end_row();
+                            ui.label("Height");
+                            let response = ui.text_edit_singleline(&mut path_draft.height);
+                            let commit =
+                                response.lost_focus() || (response.has_focus() && enter_pressed);
+                            let height = (!path_draft.height.trim().is_empty())
+                                .then(|| path_draft.height.clone());
+                            if commit && height != layer.height {
+                                layer.height = height;
+                                changed = true;
+                            }
+                            finished |= commit;
+                            ui.end_row();
+                            ui.label("Tiling");
+                            let response = ui.add(
+                                egui::DragValue::new(&mut layer.tiling)
+                                    .range(f64::MIN_POSITIVE..=1024.0)
+                                    .speed(0.01),
+                            );
+                            note_terrain_response(&response, &mut changed, &mut finished);
+                            ui.end_row();
+                            ui.label("Roughness");
+                            let response = ui.add(
+                                egui::DragValue::new(&mut layer.roughness)
+                                    .range(0.0..=1.0)
+                                    .speed(0.01),
+                            );
+                            note_terrain_response(&response, &mut changed, &mut finished);
+                            ui.end_row();
+                            ui.label("Variation");
+                            let before_variation = layer.variation;
+                            egui::ComboBox::from_id_salt((
+                                "terrain_layer_variation",
+                                path,
+                                layer.id,
+                            ))
+                            .selected_text(format!("{:?}", layer.variation))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut layer.variation,
+                                    TerrainTileVariation::Off,
+                                    "Off",
+                                );
+                                ui.selectable_value(
+                                    &mut layer.variation,
+                                    TerrainTileVariation::Offset,
+                                    "Offset",
+                                );
+                                ui.selectable_value(
+                                    &mut layer.variation,
+                                    TerrainTileVariation::QuarterTurns,
+                                    "Quarter Turns",
+                                );
+                                ui.selectable_value(
+                                    &mut layer.variation,
+                                    TerrainTileVariation::Free,
+                                    "Free",
+                                );
+                            });
+                            let value_changed = before_variation != layer.variation;
+                            changed |= value_changed;
+                            discrete_changed |= value_changed;
+                            ui.end_row();
+                        });
+                    if can_remove_layer && ui.small_button("Remove Layer").clicked() {
+                        remove_layer = Some(layer.id);
+                    }
+                });
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    draft.desc.layers.len() < MAX_TERRAIN_LAYERS,
+                    egui::Button::new("Add Layer"),
+                )
+                .clicked()
+            {
+                add_layer = true;
+            }
+        });
+
+        ui.separator();
+        ui.heading("Render");
+        let cell_size = draft.desc.cell_size;
+        let render = draft
+            .desc
+            .render
+            .get_or_insert_with(TerrainRenderSettings::default);
+        let resolved = render.resolve(cell_size);
+        egui::Grid::new(("terrain_render_settings", path))
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("LOD Base Distance");
+                let mut value = render
+                    .lod_base_distance
+                    .unwrap_or(resolved.lod_base_distance);
+                let response = ui.add(
+                    egui::DragValue::new(&mut value)
+                        .range(minimum_lod_base_distance(cell_size) as f32..=1_000_000.0)
+                        .speed(0.5)
+                        .suffix(" m"),
+                );
+                if response.changed() {
+                    render.lod_base_distance = Some(value);
+                }
+                note_terrain_response(&response, &mut changed, &mut finished);
+                ui.end_row();
+                ui.label("Height Blend Depth");
+                let mut value = render
+                    .height_blend_depth
+                    .unwrap_or(DEFAULT_TERRAIN_HEIGHT_BLEND_DEPTH);
+                let response = ui.add(
+                    egui::DragValue::new(&mut value)
+                        .range(f32::MIN_POSITIVE..=1.0)
+                        .speed(0.01),
+                );
+                if response.changed() {
+                    render.height_blend_depth = Some(value);
+                }
+                note_terrain_response(&response, &mut changed, &mut finished);
+                ui.end_row();
+                ui.label("Triplanar Threshold");
+                let mut value = render
+                    .triplanar_threshold
+                    .unwrap_or(DEFAULT_TERRAIN_TRIPLANAR_THRESHOLD);
+                let response = ui.add(
+                    egui::DragValue::new(&mut value)
+                        .range(0.0..=1.0)
+                        .speed(0.01),
+                );
+                if response.changed() {
+                    render.triplanar_threshold = Some(value);
+                }
+                note_terrain_response(&response, &mut changed, &mut finished);
+                ui.end_row();
+                ui.label("Variation Projections");
+                let current = render
+                    .variation_projections
+                    .unwrap_or(TerrainVariationProjections::All);
+                let before_variation_projections = render.variation_projections;
+                egui::ComboBox::from_id_salt(("terrain_variation_projection", path))
+                    .selected_text(match current {
+                        TerrainVariationProjections::All => "All",
+                        TerrainVariationProjections::TopOnly => "Top Only",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut render.variation_projections,
+                            Some(TerrainVariationProjections::All),
+                            "All",
+                        );
+                        ui.selectable_value(
+                            &mut render.variation_projections,
+                            Some(TerrainVariationProjections::TopOnly),
+                            "Top Only",
+                        );
+                    });
+                let value_changed = before_variation_projections != render.variation_projections;
+                changed |= value_changed;
+                discrete_changed |= value_changed;
+                ui.end_row();
+            });
+    });
+
+    if let Some(layer_id) = remove_layer {
+        state.edit_scene(|scene| scene.remove_terrain_layer_by_path(path, layer_id));
+        ui.ctx()
+            .data_mut(|data| data.remove::<TerrainManifestDraft>(draft_id));
+        if let Some(scene) = &mut state.scene {
+            scene.end_continuous_edit();
+        }
+        return;
+    }
+    if add_layer {
+        let layer_id =
+            (0..=u8::MAX - 1).find(|id| draft.desc.layers.iter().all(|layer| layer.id != *id));
+        if let Some(layer_id) = layer_id {
+            let layer = TerrainLayer::new(
+                layer_id,
+                format!("Layer {layer_id}"),
+                draft.desc.layers[0].albedo.clone(),
+            );
+            state.edit_scene(|scene| scene.add_terrain_layer_by_path(path, layer));
+        }
+        ui.ctx()
+            .data_mut(|data| data.remove::<TerrainManifestDraft>(draft_id));
+        if let Some(scene) = &mut state.scene {
+            scene.end_continuous_edit();
+        }
+        return;
+    }
+    if changed {
+        let committed = state.edit_scene(|scene| {
+            scene.set_terrain_manifest_by_path(path, draft.desc.clone(), Some(&key))
+        });
+        if committed.is_some()
+            && let Some(revision) = state
+                .scene
+                .as_ref()
+                .and_then(|scene| scene.terrains().by_path(path))
+                .map(|terrain| terrain.revision())
+        {
+            draft.revision = revision;
+        }
+    }
+    if (discrete_changed || finished)
+        && let Some(scene) = &mut state.scene
+    {
+        scene.end_continuous_edit_for(&key);
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(draft_id, draft));
+}
+
+fn note_terrain_response(response: &egui::Response, changed: &mut bool, finished: &mut bool) {
+    *changed |= response.changed();
+    *finished |= response.drag_stopped() || response.lost_focus();
 }
 
 /// Иконка, имя, вид и путь ресурса — общая шапка Inspector для файлов Project.
@@ -156,6 +558,7 @@ pub fn kind_title(kind: AssetKind) -> &'static str {
         AssetKind::Ui => "UI Canvas",
         AssetKind::Scene => "Scene",
         AssetKind::Prefab => "Prefab",
+        AssetKind::Terrain => "Terrain",
         AssetKind::CameraSettings => "Camera Settings",
         AssetKind::PostProcess => "Post Process",
         AssetKind::ScreenShader => "Screen Shader",

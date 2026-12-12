@@ -1192,6 +1192,32 @@ fn spawn_template_rejects_camera_directional_light_and_environment() {
 }
 
 #[test]
+fn spawn_check_rejects_a_terrain_component() {
+    let object = SceneObject {
+        id: "terrain".to_owned(),
+        terrain: Some(crate::TerrainComponent {
+            terrain: VirtualPath::parse("terrain/island.rveterrain").unwrap(),
+            casts_shadow: true,
+        }),
+        ..SceneObject::default()
+    };
+    let objects = [object];
+    let template = PrefabTemplate {
+        stem: "terrain".to_owned(),
+        assets: Vec::new(),
+        objects: objects.to_vec(),
+        parents: vec![None],
+        order: vec![0],
+        root: 0,
+        instance_roots: vec![0],
+        spawn_rejection: spawn_rejection(&objects, "prefabs/terrain.rveprefab"),
+    };
+
+    let error = template.check_spawnable().unwrap_err();
+    assert!(error.message.contains("terrain"), "{error}");
+}
+
+#[test]
 fn spawn_template_reports_missing_prefabs_and_dynamic_children() {
     let empty = Library::new(&[]);
     let error = load_template(&empty, "prefabs/gone.rveprefab").unwrap_err();

@@ -1,5 +1,5 @@
 use crate::game_ui::{PreparedUi, UiImageData, load_ui};
-use crate::pipeline::{GpuSceneTable, SkinLevel};
+use crate::pipeline::{GpuSceneTable, SkinLevel, TerrainResourceKey};
 use crate::prefabs::LoadError;
 use engine_animation::PaletteRemap;
 use engine_assets::{
@@ -13,10 +13,10 @@ use engine_project::PhysicsSettings;
 use engine_render::{
     AlphaMode, EnvironmentSource, Material, MaterialId, MeshId, NormalMipChain,
     ParticleEmitterDesc, RenderError, Renderer, ShaderId, SkinVertex, SurfaceLighting,
-    SurfaceProperty, SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback,
+    SurfaceProperty, SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback, TerrainId,
     TextureColorSpace, TextureId, TextureRole, Vertex,
 };
-use engine_resources::ResourceHandle;
+use engine_resources::{ResourceErrorKind, ResourceHandle};
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
     AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, MIX_SNAPSHOT_EXTENSION,
@@ -27,12 +27,20 @@ use engine_scene::{
 };
 use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_process};
 use engine_scene_render::particle_emitter_desc;
+use engine_scene_render::{
+    TerrainImage, TerrainLayerImages, TerrainLayerMaps, terrain_chunk_data, terrain_layer_maps,
+    terrain_publish_group, terrain_render_desc,
+};
 use engine_script::{PrefabCatalog, PrefabKind, PrefabSpec};
+use engine_terrain::{Terrain, TerrainChunk, TerrainDesc};
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+
+// Kept in sync with engine-render's renderer-enforced terrain capacity limit.
+const MAX_TERRAIN_CHUNKS: usize = 1024;
 
 /// Ресурсы одного объекта с мешом: уровни LOD (модель и текстура) и замена материала.
 #[derive(Clone, Debug)]
@@ -70,8 +78,15 @@ pub(crate) struct PreparedRenderAssets {
     /// 3D LUT цветокоррекции камер по каноническому пути `.cube`. Как и экранные шейдеры,
     /// читаются только игровым клиентом.
     pub color_luts: BTreeMap<String, CubeLut>,
+    /// CPU terrain data and resampled layer maps, keyed by virtual path.
+    pub terrains: BTreeMap<String, PreparedTerrain>,
     /// Mip-цепочки normal map, построенные при подготовке (в потоке загрузки).
     pub normal_chains: NormalChains,
+}
+
+pub(crate) struct PreparedTerrain {
+    pub terrain: Terrain,
+    pub layer_maps: TerrainLayerMaps,
 }
 
 #[derive(Default)]
@@ -753,6 +768,13 @@ fn prepare_scene_with_loaders_interruptible(
         }
     }
     set.load_surface_assets_interruptible(resources, scene_path, interrupted, &mut load_texture)?;
+    let terrains = prepare_terrain_assets(
+        resources,
+        &world,
+        &mut set.textures,
+        &mut load_texture,
+        interrupted,
+    )?;
     check_scene_interrupted(interrupted)?;
     let normal_chains = NormalChains::build(
         build_normal_chains,
@@ -794,6 +816,7 @@ fn prepare_scene_with_loaders_interruptible(
         render_assets: PreparedRenderAssets {
             screen_shaders: BTreeMap::new(),
             color_luts: BTreeMap::new(),
+            terrains,
             models,
             textures,
             material_assets,
@@ -809,6 +832,140 @@ fn prepare_scene_with_loaders_interruptible(
         },
         prefabs,
     })
+}
+
+fn prepare_terrain_assets(
+    resources: &ResourceHandle,
+    world: &World,
+    textures: &mut HashMap<String, TextureData>,
+    load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<BTreeMap<String, PreparedTerrain>, LoadError> {
+    let mut manifests = BTreeMap::new();
+    for object in world.objects() {
+        if let Some(component) = &object.terrain {
+            manifests
+                .entry(component.terrain.as_str().to_owned())
+                .or_insert_with(|| component.terrain.clone());
+        }
+    }
+
+    let mut prepared = BTreeMap::new();
+    for (path, manifest_path) in manifests {
+        check_scene_interrupted(interrupted)?;
+        let label = format!("/{}", manifest_path.as_str());
+        let stem = TerrainDesc::manifest_stem(&manifest_path)
+            .map_err(|_| LoadError::Failed(format!("{label}: invalid terrain manifest path")))?;
+        let journal_path = format!("{stem}.chunks/.save-journal");
+        match resources
+            .stat(format!("/{journal_path}"))
+            .and_then(|request| request.wait())
+        {
+            Ok(_) => {
+                return Err(LoadError::Failed(format!(
+                    "{label}: незавершённое сохранение тирейна, откройте проект в редакторе"
+                )));
+            }
+            Err(error) if error.kind() == ResourceErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(LoadError::Failed(format!("/{journal_path}: {error}")));
+            }
+        }
+
+        let source = read_utf8(resources, &label).map_err(LoadError::Failed)?;
+        let desc = TerrainDesc::from_toml(&source)
+            .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
+        if desc.chunks.len() > MAX_TERRAIN_CHUNKS {
+            return Err(LoadError::Failed(format!(
+                "{label}: terrain has {} chunks, maximum is {MAX_TERRAIN_CHUNKS}",
+                desc.chunks.len()
+            )));
+        }
+
+        let mut chunks = Vec::with_capacity(desc.chunks.len());
+        for &coord in &desc.chunks {
+            check_scene_interrupted(interrupted)?;
+            let chunk_path = TerrainDesc::chunk_path(&manifest_path, coord)
+                .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
+            let chunk_label = format!("/{}", chunk_path.as_str());
+            let bytes = resources
+                .read_all(&chunk_label)
+                .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?
+                .wait()
+                .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?;
+            let chunk = TerrainChunk::decode(&bytes, coord)
+                .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?;
+            chunks.push(chunk);
+        }
+        let terrain = Terrain::from_parts(desc, chunks)
+            .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
+
+        let layer_paths = terrain
+            .desc()
+            .layers
+            .iter()
+            .flat_map(|layer| {
+                [
+                    Some(layer.albedo.as_str()),
+                    layer.normal.as_deref(),
+                    layer.height.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .collect::<BTreeSet<_>>();
+        for texture_path in layer_paths {
+            check_scene_interrupted(interrupted)?;
+            if !textures.contains_key(texture_path) {
+                let texture = classify_scene_load(load_texture(texture_path), interrupted)
+                    .map_err(|error| match error {
+                        LoadError::Interrupted => LoadError::Interrupted,
+                        LoadError::Failed(message) => {
+                            LoadError::Failed(format!("{texture_path}: {message}"))
+                        }
+                    })?;
+                textures.insert(texture_path.to_owned(), texture);
+            }
+        }
+
+        let image = |texture_path: &str| -> Result<TerrainImage<'_>, LoadError> {
+            let texture = textures.get(texture_path).ok_or_else(|| {
+                LoadError::Failed(format!(
+                    "{label}: terrain texture {texture_path} was not loaded"
+                ))
+            })?;
+            Ok(TerrainImage {
+                size: [texture.width, texture.height],
+                rgba: &texture.rgba,
+            })
+        };
+        let layers = terrain
+            .desc()
+            .layers
+            .iter()
+            .map(|layer| {
+                Ok(TerrainLayerImages {
+                    albedo: image(&layer.albedo)?,
+                    normal: layer.normal.as_deref().map(image).transpose()?,
+                    height: layer.height.as_deref().map(image).transpose()?,
+                })
+            })
+            .collect::<Result<Vec<_>, LoadError>>()?;
+        let layer_maps = terrain_layer_maps(&layers)
+            .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
+        check_scene_interrupted(interrupted)?;
+        for warning in &layer_maps.warnings {
+            log::warn!("[terrain] {label}: {warning}");
+        }
+        prepared.insert(
+            path,
+            PreparedTerrain {
+                terrain,
+                layer_maps,
+            },
+        );
+    }
+    Ok(prepared)
 }
 
 impl RenderAssetSet {
@@ -2033,6 +2190,7 @@ trait SceneUploadCleanupGpu {
     type UiTexture: Copy + Eq + Hash;
     type Texture: Copy + Eq + Hash;
     type SurfaceShader: Copy + Eq + Hash;
+    type Terrain: Copy + Eq + Hash;
 
     fn destroy_mesh(&mut self, id: Self::Mesh) -> Result<(), String>;
     fn destroy_material(&mut self, id: Self::Material) -> Result<(), String>;
@@ -2043,6 +2201,7 @@ trait SceneUploadCleanupGpu {
     fn destroy_ui_texture(&mut self, id: Self::UiTexture) -> Result<(), String>;
     fn destroy_texture(&mut self, id: Self::Texture) -> Result<(), String>;
     fn destroy_surface_shader(&mut self, id: Self::SurfaceShader) -> Result<(), String>;
+    fn destroy_terrain(&mut self, id: Self::Terrain) -> Result<(), String>;
 }
 
 impl SceneUploadCleanupGpu for Renderer {
@@ -2055,6 +2214,7 @@ impl SceneUploadCleanupGpu for Renderer {
     type UiTexture = engine_render::UiTextureId;
     type Texture = TextureId;
     type SurfaceShader = ShaderId;
+    type Terrain = TerrainId;
 
     fn destroy_mesh(&mut self, id: Self::Mesh) -> Result<(), String> {
         Renderer::destroy_mesh(self, id).map_err(|error| error.to_string())
@@ -2091,6 +2251,10 @@ impl SceneUploadCleanupGpu for Renderer {
     fn destroy_surface_shader(&mut self, id: Self::SurfaceShader) -> Result<(), String> {
         Renderer::destroy_surface_shader(self, id).map_err(|error| error.to_string())
     }
+
+    fn destroy_terrain(&mut self, id: Self::Terrain) -> Result<(), String> {
+        Renderer::destroy_terrain(self, id).map_err(|error| error.to_string())
+    }
 }
 
 struct SceneUploadResources<G: SceneUploadCleanupGpu> {
@@ -2103,6 +2267,7 @@ struct SceneUploadResources<G: SceneUploadCleanupGpu> {
     ui_textures: HashSet<G::UiTexture>,
     textures: HashSet<G::Texture>,
     surface_shaders: HashSet<G::SurfaceShader>,
+    terrains: HashSet<G::Terrain>,
 }
 
 impl<G: SceneUploadCleanupGpu> Default for SceneUploadResources<G> {
@@ -2117,6 +2282,7 @@ impl<G: SceneUploadCleanupGpu> Default for SceneUploadResources<G> {
             ui_textures: HashSet::new(),
             textures: HashSet::new(),
             surface_shaders: HashSet::new(),
+            terrains: HashSet::new(),
         }
     }
 }
@@ -2166,6 +2332,11 @@ impl<G: SceneUploadCleanupGpu> SceneUploadResources<G> {
         for id in self.textures.drain() {
             if let Err(error) = gpu.destroy_texture(id) {
                 log::error!("failed to release partially uploaded scene texture: {error}");
+            }
+        }
+        for id in self.terrains.drain() {
+            if let Err(error) = gpu.destroy_terrain(id) {
+                log::error!("failed to release partially uploaded scene terrain: {error}");
             }
         }
     }
@@ -2318,6 +2489,7 @@ pub(crate) fn upload_scene(
                 .collect(),
             ..GpuSceneTable::default()
         };
+        table.terrains = upload_terrain_resources(renderer, assets, cache_owner, &mut created)?;
         for (path, image) in &assets.ui_images {
             let texture = renderer.create_ui_texture(image.size[0], image.size[1], &image.rgba)?;
             created.ui_textures.insert(texture);
@@ -2495,6 +2667,61 @@ pub(crate) fn upload_scene(
             Err(error)
         }
     }
+}
+
+fn upload_terrain_resources(
+    renderer: &mut Renderer,
+    assets: &PreparedRenderAssets,
+    cache_owner: u64,
+    created: &mut SceneUploadResources<Renderer>,
+) -> Result<HashMap<String, (TerrainResourceKey, TerrainId)>, RenderError> {
+    let mut terrains = HashMap::new();
+    for (path, prepared) in &assets.terrains {
+        let desc = prepared.terrain.desc();
+        if desc.chunks.is_empty() {
+            continue;
+        }
+
+        let mut layer_descs = Vec::with_capacity(desc.layers.len());
+        let render_desc = terrain_render_desc(
+            desc,
+            &prepared.layer_maps,
+            desc.chunks.len() as u32,
+            &mut layer_descs,
+        )
+        .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
+        let id = renderer
+            .create_terrain(&render_desc)
+            .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
+        created.terrains.insert(id);
+
+        let changed = terrain_publish_group(&prepared.terrain, &desc.chunks);
+        let buffers = changed
+            .iter()
+            .map(|coord| {
+                terrain_chunk_data(&prepared.terrain, *coord)
+                    .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let chunks = buffers
+            .iter()
+            .map(|buffer| (buffer.coord, buffer.render_data()))
+            .collect::<Vec<_>>();
+        renderer
+            .set_terrain_chunks(id, &chunks)
+            .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
+        terrains.insert(
+            path.clone(),
+            (
+                TerrainResourceKey {
+                    owner: cache_owner,
+                    path: path.clone(),
+                },
+                id,
+            ),
+        );
+    }
+    Ok(terrains)
 }
 
 /// Пути моделей всех уровней LOD у объектов сцены с `animator`.
@@ -5245,6 +5472,7 @@ mod scene_upload_rollback_tests {
         UiTexture,
         Texture,
         SurfaceShader,
+        Terrain,
     }
 
     #[derive(Debug)]
@@ -5292,6 +5520,7 @@ mod scene_upload_rollback_tests {
         type UiTexture = usize;
         type Texture = usize;
         type SurfaceShader = usize;
+        type Terrain = usize;
 
         fn destroy_mesh(&mut self, id: usize) -> Result<(), String> {
             self.release(Kind::Mesh, id)
@@ -5320,6 +5549,9 @@ mod scene_upload_rollback_tests {
         fn destroy_surface_shader(&mut self, id: usize) -> Result<(), String> {
             self.release(Kind::SurfaceShader, id)
         }
+        fn destroy_terrain(&mut self, id: usize) -> Result<(), String> {
+            self.release(Kind::Terrain, id)
+        }
     }
 
     #[test]
@@ -5334,6 +5566,7 @@ mod scene_upload_rollback_tests {
             Kind::ScreenShader,
             Kind::ColorLut,
             Kind::Skin,
+            Kind::Terrain,
             Kind::Particle,
         ];
         for fail_at in stages {
@@ -5408,6 +5641,9 @@ mod scene_upload_rollback_tests {
                     Kind::Particle => {
                         resources.particles.insert(id);
                     }
+                    Kind::Terrain => {
+                        resources.terrains.insert(id);
+                    }
                     Kind::UiTexture => {
                         resources.ui_textures.insert(id);
                     }
@@ -5441,6 +5677,12 @@ mod scene_upload_rollback_tests {
             assert_eq!(error_material, original_error_material);
             let destroyed = gpu.destroyed.iter().copied().collect::<HashSet<_>>();
             assert_eq!(destroyed.len(), gpu.destroyed.len(), "{fail_at:?}: {gpu:?}");
+            if fail_at == Kind::Particle {
+                assert!(
+                    gpu.destroyed.iter().any(|(kind, _)| *kind == Kind::Terrain),
+                    "terrain created before the failing stage must roll back: {gpu:?}"
+                );
+            }
             resources.rollback(&mut gpu);
             assert_eq!(
                 gpu.destroyed.len(),
@@ -5503,5 +5745,254 @@ mod scene_upload_rollback_tests {
             shaders.get("broken-old.glsl"),
             Some(&Err("old failure".to_owned()))
         );
+    }
+}
+
+#[cfg(test)]
+mod terrain_prepare_tests {
+    use super::{
+        LoadError, PreparedPrefabs, PreparedScene, prepare_scene_with_loaders_interruptible,
+    };
+    use engine_assets::{Assets, TextureData};
+    use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
+    use engine_scene::{SceneDocument, World};
+    use engine_terrain::{ChunkCoord, TerrainChunk, TerrainDesc, TerrainLayer};
+    use std::cell::Cell;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempProject(PathBuf);
+
+    impl TempProject {
+        fn new() -> Self {
+            let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "rve-runtime-terrain-{}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        fn write(&self, path: &str, bytes: &[u8]) {
+            let path = self.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+
+        fn root(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempProject {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn terrain_scene(object_count: usize) -> World {
+        terrain_scene_with_manifest_path(object_count, "/terrain/island.rveterrain")
+    }
+
+    fn terrain_scene_with_manifest_path(object_count: usize, manifest_path: &str) -> World {
+        let mut source = format!(
+            "[[assets]]\npath = \"{manifest_path}\"\n\n[[objects]]\nid = \"camera\"\n[objects.camera]\nactive = true\n"
+        );
+        for index in 0..object_count {
+            source.push_str(&format!(
+                "\n[[objects]]\nid = \"terrain_{index}\"\nstatic = true\n[objects.terrain]\nterrain = \"{manifest_path}\"\n"
+            ));
+        }
+        let document = SceneDocument::parse("scene.rvescene", &source).unwrap();
+        World::from_document(&document).unwrap()
+    }
+
+    fn manifest(chunks: Vec<ChunkCoord>) -> String {
+        let mut desc =
+            TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/textures/albedo.png")]);
+        desc.chunks = chunks;
+        desc.to_toml().unwrap()
+    }
+
+    fn prepare(
+        project: &TempProject,
+        world: World,
+        load_texture: impl FnMut(&str) -> Result<TextureData, String>,
+    ) -> Result<PreparedScene, LoadError> {
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: project.root().to_owned(),
+            source_mode: SourceMode::Loose,
+            worker_count: 1,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let assets = Assets::with_resources(resources.handle());
+        let prepared = prepare_scene_with_loaders_interruptible(
+            &resources.handle(),
+            &assets,
+            "scene.rvescene",
+            world,
+            PreparedPrefabs::default(),
+            [0; 32],
+            false,
+            &|| false,
+            |_| unreachable!("terrain-only scene does not load models"),
+            load_texture,
+        );
+        resources.shutdown().unwrap();
+        prepared
+    }
+
+    fn texture() -> TextureData {
+        TextureData {
+            width: 1,
+            height: 1,
+            rgba: vec![128, 128, 128, 255],
+        }
+    }
+
+    fn error_text(error: LoadError) -> String {
+        match error {
+            LoadError::Interrupted => "preparation interrupted".to_owned(),
+            LoadError::Failed(message) => message,
+        }
+    }
+
+    #[test]
+    fn missing_chunk_reports_its_virtual_path() {
+        let project = TempProject::new();
+        project.write(
+            "terrain/island.rveterrain",
+            manifest(vec![ChunkCoord::new(3, -2)]).as_bytes(),
+        );
+
+        let error = error_text(
+            prepare(&project, terrain_scene(1), |_| Ok(texture()))
+                .err()
+                .unwrap(),
+        );
+
+        assert!(error.contains("/terrain/island.chunks/c_3_-2.rvetchunk"));
+    }
+
+    #[test]
+    fn an_unfinished_save_journal_blocks_runtime_loading() {
+        let project = TempProject::new();
+        project.write("terrain/island.rveterrain", manifest(Vec::new()).as_bytes());
+        project.write("terrain/island.chunks/.save-journal", b"pending");
+
+        let error = error_text(
+            prepare(&project, terrain_scene(1), |_| Ok(texture()))
+                .err()
+                .unwrap(),
+        );
+
+        assert!(error.contains("незавершённое сохранение тирейна, откройте проект в редакторе"));
+    }
+
+    #[test]
+    fn headless_cpu_preparation_loads_one_empty_shared_terrain_once() {
+        let project = TempProject::new();
+        project.write("terrain/island.rveterrain", manifest(Vec::new()).as_bytes());
+        let texture_loads = Cell::new(0);
+
+        let prepared = prepare(&project, terrain_scene(2), |_| {
+            texture_loads.set(texture_loads.get() + 1);
+            Ok(texture())
+        })
+        .unwrap();
+
+        assert_eq!(texture_loads.get(), 1);
+        assert_eq!(prepared.render_assets.terrains.len(), 1);
+        let terrain = prepared
+            .render_assets
+            .terrains
+            .get("terrain/island.rveterrain")
+            .unwrap();
+        assert!(terrain.terrain.desc().chunks.is_empty());
+        assert_eq!(terrain.layer_maps.size, [1, 1]);
+    }
+
+    #[test]
+    fn headless_cpu_preparation_loads_a_terrain_with_uppercase_extension() {
+        let project = TempProject::new();
+        let coord = ChunkCoord::new(0, 0);
+        project.write(
+            "terrain/Upper-Island.RVETERRAIN",
+            manifest(vec![coord]).as_bytes(),
+        );
+        project.write(
+            "terrain/Upper-Island.chunks/c_0_0.rvetchunk",
+            &TerrainChunk::new(coord, 0).unwrap().encode().unwrap(),
+        );
+
+        let document = terrain_scene_with_manifest_path(1, "/terrain/Upper-Island.RVETERRAIN");
+        let prepared = prepare(&project, document, |_| Ok(texture())).unwrap();
+
+        assert!(
+            prepared
+                .render_assets
+                .terrains
+                .contains_key("terrain/Upper-Island.RVETERRAIN")
+        );
+    }
+
+    #[test]
+    fn missing_layer_texture_reports_its_virtual_path() {
+        let project = TempProject::new();
+        project.write("terrain/island.rveterrain", manifest(Vec::new()).as_bytes());
+
+        let error = error_text(
+            prepare(&project, terrain_scene(1), |_| Err("not found".to_owned()))
+                .err()
+                .unwrap(),
+        );
+
+        assert!(error.contains("/textures/albedo.png"));
+    }
+
+    #[test]
+    fn chunk_manifest_mismatch_is_reported_with_the_terrain_path() {
+        let project = TempProject::new();
+        let coord = ChunkCoord::new(0, 0);
+        project.write(
+            "terrain/island.rveterrain",
+            manifest(vec![coord]).as_bytes(),
+        );
+        let wrong_coord = TerrainChunk::new(ChunkCoord::new(1, 0), 0)
+            .unwrap()
+            .encode()
+            .unwrap();
+        project.write("terrain/island.chunks/c_0_0.rvetchunk", &wrong_coord);
+
+        let error = error_text(
+            prepare(&project, terrain_scene(1), |_| Ok(texture()))
+                .err()
+                .unwrap(),
+        );
+
+        assert!(error.contains("/terrain/island.chunks/c_0_0.rvetchunk"));
+    }
+
+    #[test]
+    fn chunk_limit_is_reported_before_chunk_reads() {
+        let project = TempProject::new();
+        let chunks = (0..=1024)
+            .map(|x| ChunkCoord::new(x, 0))
+            .collect::<Vec<_>>();
+        project.write("terrain/island.rveterrain", manifest(chunks).as_bytes());
+
+        let error = error_text(
+            prepare(&project, terrain_scene(1), |_| Ok(texture()))
+                .err()
+                .unwrap(),
+        );
+
+        assert!(error.contains("/terrain/island.rveterrain"));
+        assert!(error.contains("maximum is 1024"));
     }
 }

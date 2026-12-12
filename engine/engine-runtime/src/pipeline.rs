@@ -43,7 +43,8 @@ use engine_render::{
     FrameStatus, LatencyHandle, LatencyMarker, LocalLight, LocalLightShadow,
     LocalLightShadowMatrices, MaterialId, MeshId, ParticleEmitterDesc, ParticleEmitterFrame,
     ParticleEmitterId, PostProcess, ProceduralSky, RenderError, Renderer, SHADOW_MAP_RESOLUTION,
-    TextureColorSpace, TextureId, Tonemapper as RenderTonemapper, ViewSettings,
+    TerrainFrame, TerrainId, TextureColorSpace, TextureId, Tonemapper as RenderTonemapper,
+    ViewSettings,
 };
 use engine_render::{ColorLutId, SkinBinding, SkinId};
 #[cfg(feature = "dev-console")]
@@ -131,6 +132,8 @@ pub(crate) struct FrameSnapshot {
     /// Палитры skinning кадра; draw ссылается на них по индексу в `SkinBinding::palette`.
     pub joint_palettes: Vec<Vec<[[f32; 4]; 4]>>,
     pub particles: Vec<ParticleSnapshot>,
+    /// Активные экземпляры тирейна кадра.
+    pub terrains: Vec<TerrainFrame>,
     /// Команды эмиттеров, поставленные скриптами за кадр: перезапуск и выброс.
     pub particle_commands: Vec<engine_scene::world::ParticleCommand>,
     /// Игровое время скриптового потока на момент снимка; основа шага симуляции частиц.
@@ -184,6 +187,13 @@ pub(crate) struct ParticleSnapshot {
 /// Уровни LOD объекта: каждый уровень — список пар «меш и материал».
 type GpuLevels = Vec<Vec<(MeshId, MaterialId)>>;
 
+/// Identity for one path-owned terrain resource within a scene upload generation.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TerrainResourceKey {
+    pub owner: u64,
+    pub path: String,
+}
+
 /// Skinning одного уровня LOD: экземпляр на каждую часть меша и перевод палитры уровня 0 на
 /// скелет уровня. Пустой список — уровень рисуется без скиннинга.
 #[derive(Clone, Debug, Default)]
@@ -233,6 +243,8 @@ pub(crate) struct GpuSceneTable {
     pub screen_shaders: HashMap<String, engine_render::ScreenShaderId>,
     /// LUT цветокоррекции камер по каноническому пути `.cube`; живут как экранные шейдеры.
     pub color_luts: HashMap<String, ColorLutId>,
+    /// Один GPU-ресурс на virtual path; объекты сцены ссылаются на общую запись.
+    pub terrains: HashMap<String, (TerrainResourceKey, TerrainId)>,
 }
 
 impl GpuSceneTable {
@@ -253,6 +265,14 @@ impl GpuSceneTable {
     /// LUT цветокоррекции сцены; рендер освобождает их при выгрузке.
     pub(crate) fn color_lut_ids(&self) -> Vec<ColorLutId> {
         self.color_luts.values().copied().collect()
+    }
+
+    /// Terrain resources transferred to the render backend at startup.
+    pub(crate) fn terrain_resources(&self) -> HashMap<TerrainResourceKey, TerrainId> {
+        self.terrains
+            .values()
+            .map(|(key, id)| (key.clone(), *id))
+            .collect()
     }
 }
 

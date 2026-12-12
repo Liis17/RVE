@@ -12,6 +12,7 @@ use crate::viewport::gizmo::{DragTarget, GizmoDrag, GizmoTool, gizmo_axes};
 use crate::viewport::picking::{nearest_hit, ray_model_cached};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use engine_physics::object_world_transform;
+use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain, global_cell_location};
 use glam::{Mat4, Vec3};
 
 pub(super) const AXIS_COLORS: [Color32; 3] = [
@@ -44,6 +45,21 @@ fn pointer_ray(view_projection: Mat4, rect: Rect, pointer: Pos2) -> Option<Ray> 
     )
 }
 
+fn raycast_terrain(
+    ray: Ray,
+    world: Mat4,
+    terrain: &Terrain,
+    max_t: f64,
+) -> Option<(f32, ChunkCoord)> {
+    let local_origin = (ray.origin - world.w_axis.truncate()).as_dvec3();
+    let (distance, point) = terrain.raycast(local_origin, ray.direction.as_dvec3(), max_t)?;
+    let cell_x = (point.x / terrain.desc().cell_size).floor() as i64;
+    let cell_z = (point.z / terrain.desc().cell_size).floor() as i64;
+    let (chunk_x, _) = global_cell_location(cell_x)?;
+    let (chunk_z, _) = global_cell_location(cell_z)?;
+    Some((distance as f32, ChunkCoord::new(chunk_x, chunk_z)))
+}
+
 fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     let segment = b - a;
     let length_squared = segment.length_sq();
@@ -66,7 +82,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
         ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
         ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
+        ui.checkbox(&mut state.terrain_chunk_editing, "Edit Chunks");
     });
+    if let Some(scene) = &mut state.scene {
+        for entry in scene.terrains_mut().iter_mut() {
+            if let Some(error) = entry.render_error() {
+                let warning = format!(
+                    "Terrain {} is not displayed up to date: {error}",
+                    entry.path()
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Retry").clicked() {
+                        entry.retry_render();
+                    }
+                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                });
+            }
+        }
+    }
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let pixels_per_point = ui.ctx().pixels_per_point();
@@ -110,10 +143,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         return;
     };
     draw_markers(ui, &markers, view_projection, rect);
+    let chunk_markers = collect_chunk_markers(state, &markers, view_projection, rect);
+    draw_chunk_markers(ui, rect, &chunk_markers);
+    let chunk_marker_taken = handle_chunk_marker_click(state, &response, &chunk_markers);
     draw_selection_bounds(ui, state, &markers, view_projection, rect);
     let wires = collider_wires(state);
     draw_colliders(ui, &wires, view_projection, rect);
-    let gizmo_taken = handle_gizmo(ui, state, &response, view_projection, rect);
+    let gizmo_taken =
+        chunk_marker_taken || handle_gizmo(ui, state, &response, view_projection, rect);
     if !gizmo_taken
         && response.clicked()
         && let Some(pointer) = response.interact_pointer_pos()
@@ -228,6 +265,7 @@ struct Marker {
     world: Mat4,
     label: Option<&'static str>,
     model: Option<String>,
+    terrain: Option<String>,
 }
 
 fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
@@ -257,6 +295,10 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                         .mesh_renderer
                         .as_ref()
                         .map(|mesh| mesh.model.as_str().to_owned()),
+                    terrain: object
+                        .terrain
+                        .as_ref()
+                        .map(|terrain| terrain.terrain.as_str().to_owned()),
                 })
             })
             .collect(),
@@ -280,6 +322,195 @@ fn draw_markers(ui: &egui::Ui, markers: &[Marker], view_projection: Mat4, rect: 
             );
         }
     }
+}
+
+struct ChunkMarker {
+    object_id: String,
+    path: String,
+    coord: ChunkCoord,
+    position: Pos2,
+    add: bool,
+}
+
+fn chunk_marker_coordinates(
+    chunks: impl IntoIterator<Item = ChunkCoord>,
+    allow_add: bool,
+) -> Vec<(ChunkCoord, bool)> {
+    let chunks = chunks
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut markers = chunks
+        .iter()
+        .copied()
+        .map(|coord| (coord, false))
+        .collect::<Vec<_>>();
+    if allow_add {
+        let mut neighbors = std::collections::BTreeSet::new();
+        for coord in &chunks {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let Some(x) = coord.x.checked_add(dx) else {
+                    continue;
+                };
+                let Some(z) = coord.z.checked_add(dz) else {
+                    continue;
+                };
+                let neighbor = ChunkCoord::new(x, z);
+                if !chunks.contains(&neighbor) {
+                    neighbors.insert(neighbor);
+                }
+            }
+        }
+        markers.extend(neighbors.into_iter().map(|coord| (coord, true)));
+    }
+    markers
+}
+
+fn collect_chunk_markers(
+    state: &EditorState,
+    markers: &[Marker],
+    view_projection: Mat4,
+    rect: Rect,
+) -> Vec<ChunkMarker> {
+    if !state.terrain_chunk_editing {
+        return Vec::new();
+    }
+    let Some(scene) = &state.scene else {
+        return Vec::new();
+    };
+    let Some(object_id) = scene.selection() else {
+        return Vec::new();
+    };
+    let Some(entry) = scene.terrain_for_object(object_id) else {
+        return Vec::new();
+    };
+    let Some(marker) = markers.iter().find(|marker| marker.id == object_id) else {
+        return Vec::new();
+    };
+    let terrain = entry.terrain();
+    let desc = terrain.desc();
+    let allow_add = desc.chunks.len() < crate::terrain_edit::MAX_TERRAIN_CHUNKS;
+    let coordinates = chunk_marker_coordinates(desc.chunks.iter().copied(), allow_add);
+    let mut neighbor_heights = std::collections::BTreeMap::<ChunkCoord, (f64, usize)>::new();
+    if allow_add {
+        for source in &desc.chunks {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let Some(x) = source.x.checked_add(dx) else {
+                    continue;
+                };
+                let Some(z) = source.z.checked_add(dz) else {
+                    continue;
+                };
+                let candidate = ChunkCoord::new(x, z);
+                if terrain.chunk(candidate).is_some() {
+                    continue;
+                }
+                let (local_x, local_z) = match (dx, dz) {
+                    (1, 0) => (CHUNK_CELLS, CHUNK_CELLS / 2),
+                    (-1, 0) => (0, CHUNK_CELLS / 2),
+                    (0, 1) => (CHUNK_CELLS / 2, CHUNK_CELLS),
+                    (0, -1) => (CHUNK_CELLS / 2, 0),
+                    _ => continue,
+                };
+                let Some(height) = terrain
+                    .chunk(*source)
+                    .and_then(|chunk| chunk.height_q(local_x, local_z))
+                    .map(|height| height as f64 * desc.height_step)
+                else {
+                    continue;
+                };
+                let edge = neighbor_heights.entry(candidate).or_default();
+                edge.0 += height;
+                edge.1 += 1;
+            }
+        }
+    }
+    coordinates
+        .into_iter()
+        .filter_map(|(coord, add)| {
+            let center_x = (f64::from(coord.x) * CHUNK_CELLS as f64 + CHUNK_CELLS as f64 * 0.5)
+                * desc.cell_size;
+            let center_z = (f64::from(coord.z) * CHUNK_CELLS as f64 + CHUNK_CELLS as f64 * 0.5)
+                * desc.cell_size;
+            let height = if add {
+                neighbor_heights
+                    .get(&coord)
+                    .map(|(sum, count)| sum / *count as f64)
+                    .unwrap_or(0.0)
+            } else {
+                terrain.height_at(center_x, center_z).unwrap_or(0.0)
+            };
+            let world = marker.world.transform_point3(Vec3::new(
+                center_x as f32,
+                height as f32,
+                center_z as f32,
+            ));
+            Some(ChunkMarker {
+                object_id: object_id.to_owned(),
+                path: entry.path().to_owned(),
+                coord,
+                position: to_screen(view_projection, rect, world)?,
+                add,
+            })
+        })
+        .collect()
+}
+
+fn draw_chunk_markers(ui: &egui::Ui, rect: Rect, markers: &[ChunkMarker]) {
+    let painter = ui.painter_at(rect);
+    for marker in markers {
+        let color = if marker.add {
+            Color32::from_rgb(45, 150, 90)
+        } else {
+            Color32::from_rgb(175, 70, 55)
+        };
+        painter.circle_filled(marker.position, 10.0, Color32::from_black_alpha(190));
+        painter.circle_stroke(marker.position, 10.0, Stroke::new(1.5, color));
+        painter.text(
+            marker.position,
+            egui::Align2::CENTER_CENTER,
+            if marker.add { "+" } else { "×" },
+            egui::FontId::proportional(16.0),
+            Color32::WHITE,
+        );
+    }
+}
+
+fn handle_chunk_marker_click(
+    state: &mut EditorState,
+    response: &egui::Response,
+    markers: &[ChunkMarker],
+) -> bool {
+    if !response.clicked() {
+        return false;
+    }
+    let Some(pointer) = response.interact_pointer_pos() else {
+        return false;
+    };
+    let Some(marker) = markers
+        .iter()
+        .filter_map(|marker| {
+            let distance = marker.position.distance(pointer);
+            (distance <= MARKER_HIT_POINTS).then_some((marker, distance))
+        })
+        .min_by(|left, right| left.1.total_cmp(&right.1))
+        .map(|(marker, _)| marker)
+    else {
+        return false;
+    };
+    if marker.add {
+        if state
+            .edit_scene(|scene| scene.add_terrain_chunk(&marker.object_id, marker.coord))
+            .is_some()
+        {
+            state.selected_terrain_chunk = Some((marker.path.clone(), marker.coord));
+        }
+    } else {
+        state.edit_scene(|scene| scene.remove_terrain_chunk(&marker.object_id, marker.coord));
+        if state.selected_terrain_chunk.as_ref() == Some(&(marker.path.clone(), marker.coord)) {
+            state.selected_terrain_chunk = None;
+        }
+    }
+    true
 }
 
 /// Пары вершин рёбер параллелепипеда из `box_corners`.
@@ -478,19 +709,51 @@ fn pick(
             let distance = position.distance(pointer);
             (distance <= MARKER_HIT_POINTS).then_some((marker.id.clone(), distance))
         });
-    let selected = nearest_hit(marker).or_else(|| {
-        let ray = pointer_ray(view_projection, rect, pointer)?;
-        nearest_hit(markers.iter().filter_map(|marker| {
-            let key = marker.model.as_deref()?;
-            let model = state.models.get(key)?;
-            let distance = ray_model_cached(&mut state.pick_cache, key, model, ray, marker.world)?;
-            Some((marker.id.clone(), distance))
-        }))
+    let marker_selected = nearest_hit(marker);
+    let ray = pointer_ray(view_projection, rect, pointer);
+    let max_t = state.camera.camera().far;
+    let mut chunk_hit = None;
+    let selected = marker_selected.or_else(|| {
+        let ray = ray?;
+        let models = &state.models;
+        let pick_cache = &mut state.pick_cache;
+        let terrains = state.scene.as_ref().map(|scene| scene.terrains());
+        let mut hits = Vec::new();
+        for marker in markers {
+            if let Some(key) = marker.model.as_deref()
+                && let Some(model) = models.get(key)
+                && let Some(distance) = ray_model_cached(pick_cache, key, model, ray, marker.world)
+            {
+                hits.push((marker.id.clone(), distance, None));
+            }
+            if let (Some(path), Some(terrains)) = (marker.terrain.as_deref(), terrains)
+                && let Some(entry) = terrains.by_path(path)
+            {
+                let terrain = entry.terrain();
+                let Some((distance, coord)) =
+                    raycast_terrain(ray, marker.world, terrain, f64::from(max_t))
+                else {
+                    continue;
+                };
+                hits.push((marker.id.clone(), distance, Some((path.to_owned(), coord))));
+            }
+        }
+        hits.into_iter()
+            .min_by(|left, right| left.1.total_cmp(&right.1))
+            .map(|(id, _, chunk)| {
+                chunk_hit = chunk;
+                id
+            })
     });
     if let Some(scene) = &mut state.scene {
         state.inspected_asset = None;
         apply_click_selection(scene, selected.as_deref(), modifiers);
     }
+    state.selected_terrain_chunk = if state.terrain_chunk_editing {
+        chunk_hit
+    } else {
+        None
+    };
 }
 
 /// Щелчок по объекту: Ctrl/Cmd переключает его в выделении, Shift добавляет,
@@ -896,5 +1159,55 @@ mod tests {
         let along = (point - ray.origin).dot(ray.direction);
         let closest = ray.origin + ray.direction * along;
         assert!(closest.distance(point) < 1e-2);
+    }
+
+    #[test]
+    fn terrain_picking_returns_the_hit_chunk_in_local_grid_coordinates() {
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0,
+            "Default",
+            "default.png",
+        )]);
+        desc.chunks.push(ChunkCoord::new(-1, 0));
+        let terrain = Terrain::new(desc).unwrap();
+        let world = Mat4::from_translation(Vec3::new(10.0, 0.0, 3.0));
+        let ray = Ray {
+            origin: Vec3::new(8.5, 10.0, 4.5),
+            direction: Vec3::NEG_Y,
+        };
+
+        assert_eq!(
+            raycast_terrain(ray, world, &terrain, 100.0),
+            Some((10.0, ChunkCoord::new(-1, 0)))
+        );
+    }
+
+    #[test]
+    fn chunk_markers_cover_existing_and_empty_cardinal_neighbors() {
+        let chunks = [ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+        let markers = chunk_marker_coordinates(chunks, true);
+        let existing = markers
+            .iter()
+            .filter_map(|(coord, add)| (!add).then_some(*coord))
+            .collect::<std::collections::BTreeSet<_>>();
+        let add = markers
+            .iter()
+            .filter_map(|(coord, add)| (*add).then_some(*coord))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(existing, chunks.into_iter().collect());
+        assert_eq!(
+            add,
+            [
+                ChunkCoord::new(-1, 0),
+                ChunkCoord::new(0, -1),
+                ChunkCoord::new(0, 1),
+                ChunkCoord::new(1, -1),
+                ChunkCoord::new(1, 1),
+                ChunkCoord::new(2, 0),
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(chunk_marker_coordinates(chunks, false).len(), 2);
     }
 }

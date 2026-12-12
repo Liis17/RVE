@@ -129,6 +129,14 @@ Render thread (`VulkanBackend::submit_material`) вызывает `upload_object
 
 Ошибка чтения/разбора .rvemat, shader, texture dependency, runtime GLSL compilation или GPU material creation журналируется и заменяет слот magenta Lit error material без panic. Успешная shader generation остаётся живой при неудачной editor hot reload. Headless rve-server не создаёт renderer и не компилирует GLSL; builder валидирует asset structure и dependencies отдельно ([[Engine/RveBuild]]).
 
+## Тирейн сцены
+
+CPU-preload читает каждый уникальный путь `[objects.terrain].terrain`: `.rveterrain` v2 через `ResourceHandle`, чанки по `TerrainDesc::chunk_path` и PNG карт слоёв через общий кэш текстур сцены. `Terrain::from_parts` проверяет полный набор чанков и швы; `engine-scene-render::terrain_layer_maps` пересэмплирует карты, предупреждения попадают в журнал. Ошибки называют путь файла и завершают загрузку с кодом 2. `.save-journal` в `<stem>.chunks` блокирует загрузку с сообщением о незавершённом сохранении; свыше 1024 чанков manifest отклоняется. Та же CPU-подготовка работает в headless `rve-server`, где GPU-ресурсы не создаются.
+
+Для непустого `Terrain` `upload_scene` создаёт один renderer resource на путь с ёмкостью по числу чанков и публикует их одной группой. Пустой `Terrain` остаётся в CPU-таблице без GPU resource. `GpuSceneTable.terrains` связывает путь с `TerrainId` и `TerrainResourceKey { owner, path }`; ключ входит в `SceneGpuIds`. Rollback частичной загрузки, stale-ответ, отказ commit, смена сцены и shutdown освобождают ресурсы на render thread ровно один раз после последнего снимка, который мог на них ссылаться.
+
+`make_snapshot` преобразует только активные `SceneFrame.terrains` в `Frame.terrains`. Объекты с общим путём используют один `TerrainId`, но сохраняют собственные `origin` и `casts_shadow`. Обычный кадр и viewport консоли передают список renderer-у; headless runtime не строит GPU-ресурсы.
+
 ## Быстрые префабы и spawn
 
 `load_scene` (`engine/engine-runtime/src/scene.rs`) после `World::from_document` читает `.rvephysmat` коллайдеров сцены (`World::resolve_physics_materials`); шаблоны префабов получают разрешённые материалы в `load_prefab_template`. Ошибка чтения или разбора материала — ошибка загрузки сцены или префаба. `load_scene` строит `PrefabTemplate` для каждого `.rveprefab` из `[[assets]]` раскрытой сцены, даже без экземпляров. Ассеты шаблонов добавляются в ассеты сцены, поэтому `World::asset_paths` и звуковой мост видят их как ассеты сцены. Шаблон, не прошедший `PrefabTemplate::check_spawnable` (`camera`, `directional_light`, `environment`), в каталог spawn не попадает и ошибкой загрузки не является: такой префаб остаётся пригодным экземпляром сцены, поэтому префаб с окружением грузится. Если он объявлен в `[[assets]]`, но ни один экземпляр его не использует, при загрузке пишется Warn. Ошибки чтения и разбора шаблона по-прежнему дают код 2. `max_instances` берётся из записи сцены. Шаблоны и их CPU-ресурсы (FBX, PNG, замены материалов, LOD, Lua-исходники) готовятся тем же кодом, что объекты сцены. `upload_scene` кладёт уровни шаблонов в `GpuSceneTable.prefabs` по пути и индексу объекта шаблона. Клипы звука шаблонов предзагружаются вместе со сценой.
@@ -233,7 +241,7 @@ Scripts thread регистрирует каждый быстрый шаблон
 | `engine/engine-runtime/src/activation.rs` | `PendingActivation` и single-instance handshake |
 | `engine/engine-runtime/src/hardware.rs` | чистое решение по device/RAM/CPU требованиям |
 | `engine/engine-runtime/src/module_host.rs` | именованные потоки, stop/join в обратном порядке, panic collection и detach |
-| `engine/engine-runtime/src/scene.rs` | CPU-preload сцены и загрузка GPU-таблицы ресурсов |
+| `engine/engine-runtime/src/scene.rs` | CPU-preload сцены и тирейна, загрузка GPU-таблицы ресурсов и rollback частичного upload |
 | `engine/engine-runtime/src/pipeline.rs` | общие контракты потоков: `FrameSnapshot`, `GpuSceneTable`, `ScriptControl`, `RenderControl`, `RuntimeStatus`, `Clock`, `RenderBackend`, конфигурации потоков |
 | `engine/engine-runtime/src/pipeline/` | `scripts.rs` — поток скриптов; `render_thread.rs` — render loop и отложенное освобождение; `backend.rs` — `VulkanBackend`; `snapshot.rs` — сборка `FrameSnapshot`, свет, окружение и `render_post_process`; `changes.rs`, `physics.rs`, `materials.rs`, `prefab_sync.rs`, `particles.rs`, `script_events.rs` — синхронизация мира с физикой, звуком, материалами, префабами и консолью; тесты в `tests.rs` и `*_tests.rs` |
 | `engine/engine-runtime/src/input.rs` | `InputAccumulator`, переходы состояния и кадровые input snapshots |
@@ -251,6 +259,7 @@ Scripts thread регистрирует каждый быстрый шаблон
 - Использует `engine-project` для `BootstrapConfig` и `ProjectSettings`, [[Engine/EngineResources]] и [[Engine/EngineAssets]] для загрузки содержимого.
 - Использует [[Engine/EngineFiles]] для нормализации Windows filesystem path в `Layout`.
 - Использует [[Engine/EngineScene]] для `SceneDocument`, `World`, камеры и света; [[Engine/EngineAnimation]] для аниматоров и палитр; [[Engine/EngineScript]] остаётся на scripts thread и не становится `Send`.
+- Использует [[Engine/EngineTerrain]] для CPU-манифестов и чанков, а [[Engine/EngineSceneRender]] для пересэмплирования карт слоёв и подготовки renderer upload.
 - Передаёт окно через [[Engine/EngineWindow]], общую Vulkan-работу через [[Engine/EngineRender]] и платформенную подготовку, диалог и singleton API через [[Engine/EnginePlatform]].
 - Pipeline cache приложения использует sanitized `ProjectSettings.name` под пользовательским каталогом кэша; renderer получает bytes до создания и сохраняет данные до Drop в render thread.
 - Renderer создаётся на главном потоке в `init`, затем передаётся render thread. Менять зависимости и поведение upstream-крейтов для runtime не требуется.

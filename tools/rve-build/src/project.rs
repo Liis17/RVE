@@ -28,6 +28,7 @@ use engine_scene::{
     ShaderAsset, ShaderPropertyDefault, expand,
 };
 use engine_script::{ScriptInterruptHandle, lite_properties};
+use engine_terrain::{Terrain, TerrainChunk, TerrainDesc};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -862,6 +863,10 @@ fn record_asset_recursive(
         .map_err(|error| resource_error(&format!("ресурс /{path}"), error))?;
     let asset_file = require_asset_file(sources.assets_dir, path)?;
 
+    if extension_is(path.as_str(), "rveterrain") {
+        record_terrain_dependencies(usages, sources, path, owner, list_archive, visited, walk)?;
+    }
+
     if walk.preparers.audio.converts_audio()
         && (extension_is(path.as_str(), "wav") || extension_is(path.as_str(), "ogg"))
     {
@@ -1139,6 +1144,134 @@ fn record_asset_recursive(
                 walk,
             )?;
         }
+    }
+    Ok(())
+}
+
+fn record_terrain_dependencies(
+    usages: &mut BTreeMap<VirtualPath, AssetUsage>,
+    sources: &AssetSources<'_>,
+    path: &VirtualPath,
+    owner: &Owner,
+    list_archive: Option<&str>,
+    visited: &mut BTreeSet<VirtualPath>,
+    walk: &mut AssetWalk<'_, '_>,
+) -> Result<(), BuildError> {
+    let stem = TerrainDesc::manifest_stem(path)
+        .map_err(|_| BuildError::input(format!("неверный путь манифеста тирейна /{path}")))?;
+    let journal = VirtualPath::parse(&format!("{stem}.chunks/.save-journal"))
+        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+    match sources
+        .handle
+        .stat(format!("/{journal}"))
+        .and_then(|request| request.wait())
+    {
+        Ok(_) => {
+            return Err(BuildError::input(format!(
+                "манифест тирейна /{path}: журнал /{journal}: незавершённое сохранение тирейна, откройте проект в редакторе"
+            )));
+        }
+        Err(error) if error.kind() == ResourceErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(resource_error(
+                &format!("журнал сохранения тирейна /{journal}"),
+                error,
+            ));
+        }
+    }
+
+    let source = read_asset_text(sources, path, "манифест тирейна")?;
+    let desc = TerrainDesc::from_toml(&source)
+        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+    let mut chunks = Vec::with_capacity(desc.chunks.len());
+    let mut chunk_paths = Vec::with_capacity(desc.chunks.len());
+    for &coord in &desc.chunks {
+        let chunk_path = TerrainDesc::chunk_path(path, coord)
+            .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+        let chunk_label = format!("/{chunk_path}");
+        let bytes = sources
+            .handle
+            .read_all(chunk_label.clone())
+            .and_then(|request| request.wait())
+            .map_err(|error| resource_error(&format!("чанк тирейна {chunk_label}"), error))?;
+        let chunk = TerrainChunk::decode(&bytes, coord)
+            .map_err(|error| BuildError::input(format!("чанк тирейна {chunk_label}: {error}")))?;
+        chunks.push(chunk);
+        chunk_paths.push(chunk_path);
+    }
+    let terrain = Terrain::from_parts(desc, chunks)
+        .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+
+    for chunk_path in chunk_paths {
+        note_dependency(
+            walk.trace.as_deref_mut(),
+            owner,
+            path,
+            &chunk_path,
+            "чанк тирейна",
+        );
+        record_asset_recursive(
+            usages,
+            sources,
+            &chunk_path,
+            owner,
+            list_archive,
+            visited,
+            walk,
+        )?;
+    }
+
+    let mut layer_paths = BTreeSet::new();
+    for layer in &terrain.desc().layers {
+        for texture in [
+            Some(layer.albedo.as_str()),
+            layer.normal.as_deref(),
+            layer.height.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let texture = VirtualPath::parse(texture).map_err(|error| {
+                BuildError::input(format!(
+                    "манифест тирейна /{path}: путь карты слоя неверен: {error}"
+                ))
+            })?;
+            if !extension_is(texture.as_str(), "png") {
+                return Err(BuildError::input(format!(
+                    "манифест тирейна /{path}: карта слоя /{texture} должна иметь расширение .png"
+                )));
+            }
+            layer_paths.insert(texture);
+        }
+    }
+
+    for texture_path in layer_paths {
+        let texture_label = format!("/{texture_path}");
+        sources
+            .assets
+            .load_texture(&texture_label)
+            .map_err(|error| {
+                asset_error(
+                    &format!("PNG карты слоя {texture_label} из манифеста /{path}"),
+                    error,
+                )
+            })?;
+        note_dependency(
+            walk.trace.as_deref_mut(),
+            owner,
+            path,
+            &texture_path,
+            "PNG карты слоя тирейна",
+        );
+        record_asset_recursive(
+            usages,
+            sources,
+            &texture_path,
+            owner,
+            list_archive,
+            visited,
+            walk,
+        )?;
     }
     Ok(())
 }

@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1313,6 +1313,7 @@ dependencies = [
  "engine-scene",
  "engine-scene-render",
  "engine-script",
+ "engine-terrain",
  "engine-ui",
  "engine-window",
  "epaint",
@@ -1332,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "blake3",
  "engine-files",
@@ -1343,10 +1344,11 @@ dependencies = [
 
 [[package]]
 name = "engine-scene-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "engine-render",
  "engine-scene",
+ "engine-terrain",
 ]
 
 [[package]]
@@ -1372,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "engine-terrain"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "engine-files",
  "glam",
@@ -3909,7 +3911,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "blake3",
  "engine-assets",
@@ -3922,6 +3924,7 @@ dependencies = [
  "engine-resources",
  "engine-scene",
  "engine-script",
+ "engine-terrain",
  "libc",
  "png",
  "rve-sdk",
@@ -3943,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.60.0"
+version = "0.61.0"
 dependencies = [
  "base64",
  "blake3",
@@ -3969,6 +3972,7 @@ dependencies = [
  "engine-scene",
  "engine-scene-render",
  "engine-script",
+ "engine-terrain",
  "engine-ui",
  "engine-window",
  "flume",
@@ -4031,7 +4035,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "engine-assets",
  "engine-core",
@@ -4043,6 +4047,7 @@ dependencies = [
  "engine-render",
  "engine-resources",
  "engine-scene",
+ "engine-scene-render",
  "engine-terrain",
  "engine-window",
  "font8x8",

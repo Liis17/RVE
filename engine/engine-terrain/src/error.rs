@@ -32,6 +32,9 @@ impl fmt::Display for TerrainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidManifest(message) => write!(f, "invalid terrain manifest: {message}"),
+            Self::UnsupportedVersion(1) => f.write_str(
+                "terrain format v1 is no longer supported; resave the terrain using format v2",
+            ),
             Self::UnsupportedVersion(version) => {
                 write!(f, "unsupported terrain format version {version}")
             }

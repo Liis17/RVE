@@ -100,6 +100,11 @@ pub enum ProjectDialog {
         folder: String,
         name: String,
     },
+    NewTerrain {
+        folder: String,
+        name: String,
+        with_object: bool,
+    },
     NewShader {
         folder: String,
         name: String,
@@ -522,6 +527,7 @@ fn kind_label(entry: &AssetEntry) -> &'static str {
         AssetKind::Scene => "SCENE",
         AssetKind::Ui => "UI",
         AssetKind::Prefab => "PREFAB",
+        AssetKind::Terrain => "TERRAIN",
         AssetKind::CameraSettings => "CAMERA",
         AssetKind::PostProcess => "POST",
         AssetKind::ScreenShader => "GLSL",
@@ -615,6 +621,14 @@ fn move_assets(state: &mut EditorState, paths: &[String], folder: &str) {
             return;
         }
     };
+    let sources = moves
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect::<Vec<_>>();
+    if let Err(error) = ensure_terrain_assets_clean(state, &sources) {
+        state.log.error(error);
+        return;
+    }
     for (path, target) in moves {
         let references = find_references(state, &path);
         match asset_refs::move_with_references(&root, &assets, &path, &target, &references.files) {
@@ -780,6 +794,11 @@ fn request_delete(state: &mut EditorState, paths: Vec<String>) {
     if paths.is_empty() {
         return;
     }
+    let paths_to_check = paths.iter().map(String::as_str).collect::<Vec<_>>();
+    if let Err(error) = ensure_terrain_assets_clean(state, &paths_to_check) {
+        state.log.error(error);
+        return;
+    }
     let mut references = AssetReferences::default();
     for path in &paths {
         let found = find_references(state, path);
@@ -859,6 +878,14 @@ pub(super) fn create_menu(ui: &mut egui::Ui, state: &mut EditorState, folder: St
             });
             ui.close();
         }
+        if ui.button("Terrain").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewTerrain {
+                folder: folder.clone(),
+                name: "New Terrain".into(),
+                with_object: false,
+            });
+            ui.close();
+        }
         if ui.button("Camera Settings").clicked() {
             state.project_dialog = Some(ProjectDialog::NewCameraSettings {
                 folder: folder.clone(),
@@ -927,6 +954,10 @@ pub fn show_dialog(ctx: &egui::Context, state: &mut EditorState) {
             ProjectDialog::NewUi { name, .. } => {
                 ui.heading("New UI Canvas");
                 ui.text_edit_singleline(name);
+            }
+            ProjectDialog::NewTerrain { name, .. } => {
+                ui.heading("New Terrain");
+                ui.text_edit_singleline(name).request_focus();
             }
             ProjectDialog::NewFolder { name, .. } => {
                 ui.heading("New Folder");
@@ -1042,6 +1073,57 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         }
         return;
     }
+    if let ProjectDialog::NewTerrain {
+        folder,
+        name,
+        with_object,
+    } = dialog
+    {
+        match project.create_terrain_asset_with_writes(folder, name) {
+            Ok(asset) => {
+                let path = asset.path;
+                let terrain = asset.terrain;
+                if let Some(scene) = &mut state.scene {
+                    scene
+                        .terrains_mut()
+                        .register_expected_writes(asset.expected_writes);
+                }
+                if *with_object {
+                    let Some(virtual_path) = engine_files::VirtualPath::parse(&path).ok() else {
+                        state
+                            .log
+                            .error(format!("{path}: некорректный путь тирейна"));
+                        return;
+                    };
+                    let object_name = engine_terrain::TerrainDesc::manifest_stem(&virtual_path)
+                        .ok()
+                        .and_then(|stem| stem.rsplit('/').next())
+                        .unwrap_or(name)
+                        .to_owned();
+                    let position = state.camera.target.to_array();
+                    match state.edit_scene(|scene| {
+                        scene.create_terrain_from_asset(
+                            virtual_path,
+                            terrain,
+                            position,
+                            &object_name,
+                        )
+                    }) {
+                        Some(id) => {
+                            state.pending_frame = Some(id.clone());
+                            state.log.info(format!("Создан объект Terrain {id}"));
+                        }
+                        None => state.log.error("Не удалось добавить тирейн в сцену"),
+                    }
+                } else {
+                    state.log.info(format!("Создан тирейн {path}"));
+                }
+                state.action(Action::RefreshTree);
+            }
+            Err(error) => state.log.error(error),
+        }
+        return;
+    }
     if let ProjectDialog::NewPhysicsMaterial { folder, name } = dialog {
         match project.create_physics_material(folder, name) {
             Ok(path) => {
@@ -1097,6 +1179,11 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         return;
     }
     if let ProjectDialog::Delete { paths, .. } = dialog {
+        let paths_to_check = paths.iter().map(String::as_str).collect::<Vec<_>>();
+        if let Err(error) = ensure_terrain_assets_clean(state, &paths_to_check) {
+            state.log.error(error);
+            return;
+        }
         match project.assets_dir.trash(paths) {
             Ok(outcome) => apply_trash_outcome(state, outcome),
             Err(error) => state.log.error(error.to_string()),
@@ -1126,24 +1213,31 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
             name,
             references,
             update_references,
-        } => match asset_refs::rename_with_references(
-            &project_root,
-            &assets,
-            path,
-            name,
-            &references.files,
-            *update_references,
-        ) {
-            Ok((target, written)) => {
-                let message = format!("{path} переименован в {target}");
-                let remap = PathRemap::new(path, &target);
-                follow_rename(state, &remap, written, *update_references);
-                Ok(message)
+        } => {
+            if let Err(error) = ensure_terrain_assets_clean(state, &[path]) {
+                Err(std::io::Error::other(error))
+            } else {
+                match asset_refs::rename_with_references(
+                    &project_root,
+                    &assets,
+                    path,
+                    name,
+                    &references.files,
+                    *update_references,
+                ) {
+                    Ok((target, written)) => {
+                        let message = format!("{path} переименован в {target}");
+                        let remap = PathRemap::new(path, &target);
+                        follow_rename(state, &remap, written, *update_references);
+                        Ok(message)
+                    }
+                    Err(error) => Err(std::io::Error::other(error)),
+                }
             }
-            Err(error) => Err(std::io::Error::other(error)),
-        },
+        }
         ProjectDialog::NewPhysicsMaterial { .. }
         | ProjectDialog::NewAcousticMaterial { .. }
+        | ProjectDialog::NewTerrain { .. }
         | ProjectDialog::NewUi { .. } => return,
         ProjectDialog::NewMaterial { .. } | ProjectDialog::NewShader { .. } => return,
         ProjectDialog::Delete { .. } => return,
@@ -1321,7 +1415,11 @@ fn follow_rename(
         state.log.info(format!("Обновлены ссылки: {list}"));
     }
     if let Some(scene) = state.scene.as_mut() {
-        scene.follow_rename(remap);
+        if let Err(error) = scene.follow_rename(remap, update_references) {
+            state
+                .log
+                .error(format!("Загруженные тирейны не обновлены: {error}"));
+        }
         if update_references {
             let on_disk = scene.path().is_some_and(|path| {
                 written.contains(&ReferenceSource::Asset(path.as_str().to_owned()))
@@ -1338,9 +1436,66 @@ fn follow_rename(
     }
 }
 
+fn ensure_terrain_assets_clean(state: &EditorState, paths: &[&str]) -> Result<(), String> {
+    let Some(scene) = &state.scene else {
+        return Ok(());
+    };
+    for path in paths {
+        for slot in scene.terrains().touched_by(path) {
+            if let Some(terrain) = scene.terrains().by_slot(slot)
+                && terrain.is_dirty()
+            {
+                return Err(format!(
+                    "Нельзя переместить или удалить {path}: тирейн {} содержит несохранённые изменения",
+                    terrain.path()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirty_terrain_blocks_moving_or_deleting_its_manifest_chunks_and_textures() {
+        use crate::scene_edit::EditorScene;
+        use crate::terrain_edit::TerrainEdit;
+        use engine_terrain::{Terrain, TerrainDesc, TerrainLayer};
+
+        let mut state = EditorState::new(None);
+        let desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Grass", "/Textures/grass.png")]);
+        let terrain = Terrain::new(desc.clone()).unwrap();
+        let mut scene = EditorScene::new_untitled().unwrap();
+        let slot = scene
+            .terrains_mut()
+            .add_loaded("Terrains/World.rveterrain".to_owned(), terrain)
+            .unwrap();
+        let mut changed = desc.clone();
+        changed.layers[0].name = "Ground".to_owned();
+        scene
+            .apply_terrain_edit(TerrainEdit::SetManifest {
+                slot,
+                before: desc,
+                after: changed,
+            })
+            .unwrap();
+        state.scene = Some(scene);
+
+        for path in [
+            "Terrains/World.rveterrain",
+            "Terrains/World.chunks",
+            "Textures",
+        ] {
+            assert!(
+                ensure_terrain_assets_clean(&state, &[path]).is_err(),
+                "{path}"
+            );
+        }
+        assert!(ensure_terrain_assets_clean(&state, &["Textures/other.png"]).is_ok());
+    }
 
     #[test]
     fn successful_trash_clears_deleted_paths_and_leaves_failed_items_selected() {

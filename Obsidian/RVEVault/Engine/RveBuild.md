@@ -2,7 +2,7 @@
 
 `tools/rve-build` собирает игровой релиз из каталога проекта или запускает его в
 dev-режиме. Инструмент является внешним crate workspace и зависит от
-`engine-project`, `engine-scene`, `engine-assets`, `engine-audio` (без `device`), `engine-render`, `engine-resources`,
+`engine-project`, `engine-scene`, `engine-terrain`, `engine-assets`, `engine-audio` (без `device`), `engine-render`, `engine-resources`,
 `engine-pak`, `engine-files`, `engine-gui`, `engine-script`, `blake3` и `rve-sdk`. Форматы настроек проекта описаны в [[Engine/EngineProject]].
 Подробности runtime layout проекта и релиза находятся в
 [[Engine/EngineRuntime]], формат сцены — в [[Engine/EngineScene]], а формат архива и
@@ -39,6 +39,8 @@ asset `.camerasettings` проверяется как UTF-8/TOML с диапаз
 Иконка должна
 иметь расширение `.png` и успешно загружаться через `Assets::load_texture`.
 Неиспользуемые файлы каталога Assets не копируются.
+
+Объявленный в сцене `.rveterrain` проверяется через `TerrainDesc::from_toml`: builder читает все `.rvetchunk`, декодирует их и собирает `Terrain::from_parts`, чтобы проверить полный набор и швы. PNG albedo/normal/height загружаются через `Assets::load_texture`. Наличие `<stem>.chunks/.save-journal` отклоняет проект до упаковки. Чанки и карты слоёв добавляются в граф как зависимости манифеста и получают архив владельца; `.rvetchunk` пакуется с `Codec::None`, потому что его payload уже сжат zstd. `explain` показывает цепочки сцена → манифест → чанк/PNG.
 
 Акустические материалы `.rveacoustic` входят в граф зависимостей сцен и раскрытых префабов. Для сцены с `acoustic_probes` builder добавляет её `<scene>.rveacoustics` как неявную зависимость до назначения архивов; `explain` показывает ребро от сцены к sidecar и рёбра от `acoustic_shape.material` к материалам. Если в сцене есть зонды, `check` и `build` требуют настроенную библиотеку Steam Audio 4.8.1 и проверяют её SHA-256; `check` не запекает. При `build` отсутствующий или устаревший sidecar запекается через общий API `engine-audio`; библиотека берётся из `[audio]` проекта для платформы машины сборки. `.rve/acoustics-cache/<2 hex>/<64 hex>.rveacoustics` хранит результат по хешу снимка входов, поэтому неизменённая сцена повторно не запекается. Отсутствующая или неверная библиотека при наличии зондов — ошибка проекта с кодом 2. Формы без зондов и библиотеки игнорируются с предупреждением. Библиотека включается в player release по общему layout: `Engine/phonon.dll` на Windows и `Contents/Resources/Engine/libphonon.dylib` в macOS app. `--server-only` собирает только сервер и пропускает акустические материалы, sidecar, bake и библиотеку.
 

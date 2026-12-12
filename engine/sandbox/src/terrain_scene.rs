@@ -1,14 +1,14 @@
 //! Procedural CPU data for the renderer's terrain showcase.
 
-use engine_render::{
-    Renderer, TerrainChunkData, TerrainDesc as RenderTerrainDesc, TerrainFrame, TerrainId,
-    TerrainLayerDesc, TerrainTileVariation, TerrainVariationProjections,
+use engine_render::{Renderer, TerrainFrame, TerrainId, TerrainVariationProjections};
+use engine_scene_render::{
+    TerrainChunkBuffers, TerrainImage, TerrainLayerImages, terrain_chunk_data, terrain_layer_maps,
+    terrain_publish_group, terrain_render_desc,
 };
 use engine_terrain::{
-    CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, DEFAULT_HEIGHT_STEP, GridRect, TERRAIN_PALETTE_SIZE,
-    Terrain, TerrainDesc, TerrainLayer,
+    CHUNK_CELLS, ChunkCoord, DEFAULT_HEIGHT_STEP, GridRect, Terrain, TerrainDesc, TerrainLayer,
+    TerrainRenderSettings, TerrainTileVariation,
 };
-use std::collections::BTreeSet;
 
 const FIRST_CHUNK: i32 = -1;
 const LAST_CHUNK: i32 = 1;
@@ -16,8 +16,6 @@ const FIRST_VERTEX: i64 = FIRST_CHUNK as i64 * CHUNK_CELLS as i64;
 const END_VERTEX: i64 = (LAST_CHUNK + 1) as i64 * CHUNK_CELLS as i64 + 1;
 const GRID_SIDE: usize = (END_VERTEX - FIRST_VERTEX) as usize;
 const TEXTURE_SIZE: u32 = 64;
-const HEIGHT_BAND_VERTICES: usize = CHUNK_VERTICES + 2;
-const WEIGHT_VERTEX_COUNT: usize = CHUNK_VERTICES * CHUNK_VERTICES;
 /// Worst case within one `advance` call: 9 initial + 9 replacement + 8 removal uploads = 26.
 const TERRAIN_RESOURCE_CHUNK_CAPACITY: u32 = 27;
 const TERRAIN_ORIGIN: [f32; 3] = [-128.0, 0.0, -128.0];
@@ -55,37 +53,15 @@ struct LayerPixels {
     variation: TerrainTileVariation,
 }
 
-struct TerrainChunkUpload {
-    coord: ChunkCoord,
-    heights_q: Vec<i32>,
-    palette: [u8; TERRAIN_PALETTE_SIZE],
-    weights: [Vec<u8>; 2],
-}
-
 /// One atomic renderer publication: optional chunk removal plus the replaced or added chunks.
 struct TerrainUpdate {
     removed: Vec<[i32; 2]>,
-    uploads: Vec<TerrainChunkUpload>,
-}
-
-impl TerrainChunkUpload {
-    fn renderer_data(&self) -> TerrainChunkData<'_> {
-        TerrainChunkData {
-            heights_q: &self.heights_q,
-            palette: self.palette,
-            weights: [&self.weights[0], &self.weights[1]],
-        }
-    }
-
-    fn coordinate(&self) -> [i32; 2] {
-        [self.coord.x, self.coord.z]
-    }
+    uploads: Vec<TerrainChunkBuffers>,
 }
 
 pub struct TerrainShowcase {
     terrain: Terrain,
     layers: Vec<LayerPixels>,
-    variation_projections: TerrainVariationProjections,
     resource: Option<TerrainId>,
     replaced: bool,
     removed_corner: bool,
@@ -98,19 +74,38 @@ impl TerrainShowcase {
     ) -> Result<Self, String> {
         let layers = make_layers(tiling);
         let mut desc = TerrainDesc::new(
-            (0..layers.len())
-                .map(|id| {
-                    TerrainLayer::new(
+            layers
+                .iter()
+                .enumerate()
+                .map(|(id, pixels)| {
+                    let mut layer = TerrainLayer::new(
                         id as u8,
                         format!("Terrain layer {id}"),
                         format!("terrain/layer-{id}.png"),
-                    )
+                    );
+                    layer.tiling = f64::from(pixels.tiling);
+                    layer.roughness = pixels.roughness;
+                    layer.variation = pixels.variation;
+                    layer
                 })
                 .collect(),
         );
         desc.cell_size = 1.0;
         desc.height_step = DEFAULT_HEIGHT_STEP;
         desc.chunks = vec![ChunkCoord::new(0, 0)];
+        desc.render = Some(TerrainRenderSettings {
+            lod_base_distance: Some(60.0),
+            height_blend_depth: Some(0.2),
+            triplanar_threshold: Some(0.68),
+            variation_projections: Some(match variation_projections {
+                TerrainVariationProjections::All => {
+                    engine_terrain::TerrainVariationProjections::All
+                }
+                TerrainVariationProjections::TopOnly => {
+                    engine_terrain::TerrainVariationProjections::TopOnly
+                }
+            }),
+        });
         let mut terrain = Terrain::new(desc).map_err(|error| error.to_string())?;
         for z in FIRST_CHUNK..=LAST_CHUNK {
             for x in FIRST_CHUNK..=LAST_CHUNK {
@@ -127,7 +122,6 @@ impl TerrainShowcase {
         Ok(Self {
             terrain,
             layers,
-            variation_projections,
             resource: None,
             replaced: false,
             removed_corner: false,
@@ -135,38 +129,59 @@ impl TerrainShowcase {
     }
 
     pub fn upload(&mut self, renderer: &mut Renderer) -> Result<(), String> {
-        let layer_descs = self
+        let heights_rgba = self
             .layers
             .iter()
-            .map(|layer| TerrainLayerDesc {
-                size: [TEXTURE_SIZE, TEXTURE_SIZE],
-                albedo: &layer.albedo,
-                normal: Some(&layer.normal),
-                height: layer.height.as_deref(),
-                tiling: layer.tiling,
-                roughness: layer.roughness,
-                variation: layer.variation,
+            .map(|layer| {
+                layer.height.as_ref().map(|height| {
+                    height
+                        .iter()
+                        .flat_map(|value| [*value, 0, 0, 255])
+                        .collect::<Vec<_>>()
+                })
             })
             .collect::<Vec<_>>();
-        let desc = RenderTerrainDesc {
-            cell_size: self.terrain.desc().cell_size as f32,
-            height_step: self.terrain.desc().height_step,
-            chunk_capacity: TERRAIN_RESOURCE_CHUNK_CAPACITY,
-            lod_base_distance: 60.0,
-            height_blend_depth: 0.2,
-            triplanar_threshold: 0.68,
-            variation_projections: self.variation_projections,
-            layers: &layer_descs,
+        let layer_images = self
+            .layers
+            .iter()
+            .zip(&heights_rgba)
+            .map(|(layer, height)| TerrainLayerImages {
+                albedo: TerrainImage {
+                    size: [TEXTURE_SIZE, TEXTURE_SIZE],
+                    rgba: &layer.albedo,
+                },
+                normal: Some(TerrainImage {
+                    size: [TEXTURE_SIZE, TEXTURE_SIZE],
+                    rgba: &layer.normal,
+                }),
+                height: height.as_deref().map(|rgba| TerrainImage {
+                    size: [TEXTURE_SIZE, TEXTURE_SIZE],
+                    rgba,
+                }),
+            })
+            .collect::<Vec<_>>();
+        let layer_maps = terrain_layer_maps(&layer_images)?;
+        for warning in &layer_maps.warnings {
+            eprintln!("terrain warning: {warning}");
+        }
+        let id = {
+            let mut layer_descs = Vec::new();
+            let desc = terrain_render_desc(
+                self.terrain.desc(),
+                &layer_maps,
+                TERRAIN_RESOURCE_CHUNK_CAPACITY,
+                &mut layer_descs,
+            )?;
+            renderer
+                .create_terrain(&desc)
+                .map_err(|error| format!("terrain resource creation failed: {error}"))?
         };
-        let id = renderer
-            .create_terrain(&desc)
-            .map_err(|error| format!("terrain resource creation failed: {error}"))?;
         self.resource = Some(id);
         let coordinates = all_chunk_coordinates(&self.terrain);
         let uploads = self.build_uploads(&coordinates)?;
         let group = uploads
             .iter()
-            .map(|upload| (upload.coordinate(), upload.renderer_data()))
+            .map(|upload| (upload.coord, upload.render_data()))
             .collect::<Vec<_>>();
         renderer
             .set_terrain_chunks(id, &group)
@@ -197,7 +212,7 @@ impl TerrainShowcase {
         if !self.replaced && elapsed >= INITIAL_REPLACEMENT_SECONDS {
             write_heights(&mut self.terrain, REPLACEMENT_REVISION)?;
             let changed = REPLACED_CHUNKS.map(|[x, z]| ChunkCoord::new(x, z));
-            let coordinates = replacement_group(&self.terrain, &changed);
+            let coordinates = terrain_publish_group(&self.terrain, &changed);
             updates.push(TerrainUpdate {
                 removed: Vec::new(),
                 uploads: self.build_uploads(&coordinates)?,
@@ -245,10 +260,13 @@ impl TerrainShowcase {
         Ok(())
     }
 
-    fn build_uploads(&self, coordinates: &[ChunkCoord]) -> Result<Vec<TerrainChunkUpload>, String> {
+    fn build_uploads(
+        &self,
+        coordinates: &[ChunkCoord],
+    ) -> Result<Vec<TerrainChunkBuffers>, String> {
         coordinates
             .iter()
-            .map(|coord| convert_chunk(&self.terrain, *coord))
+            .map(|coord| terrain_chunk_data(&self.terrain, *coord))
             .collect()
     }
 }
@@ -261,7 +279,7 @@ fn publish_update(
     let group = update
         .uploads
         .iter()
-        .map(|upload| (upload.coordinate(), upload.renderer_data()))
+        .map(|upload| (upload.coord, upload.render_data()))
         .collect::<Vec<_>>();
     if update.removed.is_empty() {
         renderer
@@ -276,26 +294,6 @@ fn publish_update(
 
 fn all_chunk_coordinates(terrain: &Terrain) -> Vec<ChunkCoord> {
     terrain.chunks().map(|(coord, _)| *coord).collect()
-}
-
-fn replacement_group(terrain: &Terrain, changed: &[ChunkCoord]) -> Vec<ChunkCoord> {
-    let mut group = BTreeSet::new();
-    for coord in changed {
-        if terrain.chunk(*coord).is_some() {
-            group.insert(*coord);
-        }
-        for z in -1..=1 {
-            for x in -1..=1 {
-                if let (Some(x), Some(z)) = (coord.x.checked_add(x), coord.z.checked_add(z)) {
-                    let neighbor = ChunkCoord::new(x, z);
-                    if terrain.chunk(neighbor).is_some() {
-                        group.insert(neighbor);
-                    }
-                }
-            }
-        }
-    }
-    group.into_iter().collect()
 }
 
 fn write_heights(terrain: &mut Terrain, revision: f64) -> Result<(), String> {
@@ -391,69 +389,6 @@ fn smoothstep(start: f64, end: f64, value: f64) -> f64 {
 fn smoothstep_f32(start: f32, end: f32, value: f32) -> f32 {
     let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-fn convert_chunk(terrain: &Terrain, coord: ChunkCoord) -> Result<TerrainChunkUpload, String> {
-    let chunk = terrain
-        .chunk(coord)
-        .ok_or_else(|| format!("terrain chunk {coord} is missing"))?;
-    let mut heights_q = Vec::with_capacity(HEIGHT_BAND_VERTICES * HEIGHT_BAND_VERTICES);
-    for z in -1_i64..=CHUNK_CELLS as i64 + 1 {
-        for x in -1_i64..=CHUNK_CELLS as i64 + 1 {
-            let global_x = i64::from(coord.x) * CHUNK_CELLS as i64 + x;
-            let global_z = i64::from(coord.z) * CHUNK_CELLS as i64 + z;
-            let local_x = x.clamp(0, CHUNK_CELLS as i64) as usize;
-            let local_z = z.clamp(0, CHUNK_CELLS as i64) as usize;
-            let height = terrain
-                .height_q_at(global_x, global_z)
-                .or_else(|| chunk.height_q(local_x, local_z))
-                .ok_or_else(|| format!("terrain chunk {coord} has no height at ({x}, {z})"))?;
-            heights_q.push(
-                i32::try_from(height)
-                    .map_err(|_| format!("terrain height {height} exceeds i32"))?,
-            );
-        }
-    }
-
-    let palette = std::array::from_fn(|slot| {
-        let layer_id = chunk.palette()[slot];
-        if layer_id == u8::MAX {
-            u8::MAX
-        } else {
-            terrain
-                .desc()
-                .layers
-                .iter()
-                .position(|layer| layer.id == layer_id)
-                .expect("chunk palette references a declared layer") as u8
-        }
-    });
-    let mut weights = [
-        vec![0_u8; WEIGHT_VERTEX_COUNT * 4],
-        vec![0_u8; WEIGHT_VERTEX_COUNT * 4],
-    ];
-    for z in 0..CHUNK_VERTICES {
-        for x in 0..CHUNK_VERTICES {
-            let vertex = z * CHUNK_VERTICES + x;
-            for slot in 0..TERRAIN_PALETTE_SIZE {
-                let layer_id = chunk.palette()[slot];
-                let value = if layer_id == u8::MAX {
-                    0
-                } else {
-                    chunk.layer_weight(x, z, layer_id).unwrap_or(0)
-                };
-                let map = slot / 4;
-                let channel = slot % 4;
-                weights[map][vertex * 4 + channel] = value;
-            }
-        }
-    }
-    Ok(TerrainChunkUpload {
-        coord,
-        heights_q,
-        palette,
-        weights,
-    })
 }
 
 fn make_layers(tiling: TerrainTiling) -> Vec<LayerPixels> {
@@ -619,22 +554,12 @@ fn cube_transforms(revision: f64) -> Vec<glam::Mat4> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ARROW_LAYER, CORNER_REMOVAL_SECONDS, HEIGHT_BAND_VERTICES, INITIAL_REPLACEMENT_SECONDS,
-        REPLACED_CHUNKS, REPLACEMENT_REVISION, TERRAIN_RESOURCE_CHUNK_CAPACITY, TEXTURE_SIZE,
-        TerrainShowcase, TerrainTiling, TerrainVariationProjections, all_chunk_coordinates,
-        convert_chunk, height_meters, make_layers, replacement_group,
+        ARROW_LAYER, CORNER_REMOVAL_SECONDS, INITIAL_REPLACEMENT_SECONDS, REPLACED_CHUNKS,
+        REPLACEMENT_REVISION, TERRAIN_RESOURCE_CHUNK_CAPACITY, TEXTURE_SIZE, TerrainShowcase,
+        TerrainTiling, TerrainVariationProjections, all_chunk_coordinates, height_meters,
+        make_layers,
     };
-    use engine_render::TerrainTileVariation;
-    use engine_terrain::{
-        CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, GridRect, MAX_TERRAIN_LAYERS,
-        TERRAIN_PALETTE_SIZE, Terrain, TerrainDesc, TerrainLayer,
-    };
-
-    fn descriptor(coords: &[ChunkCoord]) -> TerrainDesc {
-        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Grass", "terrain/grass.png")]);
-        desc.chunks = coords.to_vec();
-        desc
-    }
+    use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain, TerrainTileVariation};
 
     fn layer_weight_at(terrain: &Terrain, x: i64, z: i64, layer_id: u8) -> u8 {
         let coord = ChunkCoord::new(
@@ -651,90 +576,6 @@ mod tests {
                 )
             })
             .unwrap_or(0)
-    }
-
-    #[test]
-    fn renderer_terrain_format_constants_match_engine_terrain() {
-        assert_eq!(engine_render::TERRAIN_CHUNK_CELLS, CHUNK_CELLS);
-        assert_eq!(engine_render::TERRAIN_PALETTE_SLOTS, TERRAIN_PALETTE_SIZE);
-        assert_eq!(engine_render::MAX_TERRAIN_LAYERS, MAX_TERRAIN_LAYERS);
-        assert_eq!(
-            engine_render::TERRAIN_BORDERED_VERTICES,
-            HEIGHT_BAND_VERTICES
-        );
-        assert_eq!(CHUNK_VERTICES, CHUNK_CELLS + 1);
-    }
-
-    #[test]
-    fn height_border_repeats_edge_without_neighbor_and_uses_neighbor_when_present() {
-        let coord = ChunkCoord::new(0, 0);
-        let mut alone = Terrain::new(descriptor(&[coord])).unwrap();
-        let heights = (0..=CHUNK_CELLS)
-            .flat_map(|z| (0..=CHUNK_CELLS).map(move |x| (x + z * 3) as i64))
-            .collect::<Vec<_>>();
-        alone
-            .write_heights_q(
-                GridRect::new(0, 0, CHUNK_CELLS as i64 + 1, CHUNK_CELLS as i64 + 1),
-                &heights,
-            )
-            .unwrap();
-        let alone_upload = convert_chunk(&alone, coord).unwrap();
-        let row = 40;
-        let border_left = row * (CHUNK_VERTICES + 2);
-        let interior_left = row * (CHUNK_VERTICES + 2) + 1;
-        assert_eq!(
-            alone_upload.heights_q[border_left],
-            alone_upload.heights_q[interior_left]
-        );
-
-        let left = ChunkCoord::new(-1, 0);
-        let mut adjacent = Terrain::new(descriptor(&[left, coord])).unwrap();
-        adjacent.set_height_q(-1, 40, 777).unwrap();
-        let adjacent_upload = convert_chunk(&adjacent, coord).unwrap();
-        let bordered_index = (40 + 1) * (CHUNK_VERTICES + 2);
-        assert_eq!(adjacent_upload.heights_q[bordered_index], 777);
-    }
-
-    #[test]
-    fn adding_chunk_publishes_it_with_all_neighbors_whose_borders_changed() {
-        let center = ChunkCoord::new(0, 0);
-        let neighbors = (-1..=1)
-            .flat_map(|z| (-1..=1).map(move |x| ChunkCoord::new(x, z)))
-            .filter(|coord| *coord != center)
-            .collect::<Vec<_>>();
-        let mut terrain = Terrain::new(descriptor(&neighbors)).unwrap();
-        terrain.add_chunk(center).unwrap();
-        let replacement_heights = vec![512_i64; CHUNK_VERTICES * CHUNK_VERTICES];
-        terrain
-            .write_heights_q(
-                GridRect::new(0, 0, CHUNK_CELLS as i64 + 1, CHUNK_CELLS as i64 + 1),
-                &replacement_heights,
-            )
-            .unwrap();
-        let group = replacement_group(&terrain, &[center]);
-        let expected = all_chunk_coordinates(&terrain);
-        for coord in expected {
-            assert!(group.contains(&coord), "missing replacement for {coord}");
-        }
-        for coord in neighbors {
-            let chunk = terrain.chunk(coord).unwrap();
-            let shared = match (coord.x, coord.z) {
-                (-1, -1) => chunk.height_q(CHUNK_CELLS, CHUNK_CELLS),
-                (0, -1) => chunk.height_q(0, CHUNK_CELLS),
-                (1, -1) => chunk.height_q(0, CHUNK_CELLS),
-                (-1, 0) => chunk.height_q(CHUNK_CELLS, 0),
-                (1, 0) => chunk.height_q(0, 0),
-                (-1, 1) => chunk.height_q(CHUNK_CELLS, 0),
-                (0, 1) => chunk.height_q(0, 0),
-                (1, 1) => chunk.height_q(0, 0),
-                _ => unreachable!(),
-            };
-            assert_eq!(
-                shared,
-                Some(512),
-                "neighbor border was not updated: {coord}"
-            );
-        }
     }
 
     #[test]
@@ -856,7 +697,7 @@ mod tests {
         let group = replacement
             .uploads
             .iter()
-            .map(|upload| [upload.coord.x, upload.coord.z])
+            .map(|upload| upload.coord)
             .collect::<Vec<_>>();
         assert_eq!(group.len(), 9);
         for [x, z] in REPLACED_CHUNKS {

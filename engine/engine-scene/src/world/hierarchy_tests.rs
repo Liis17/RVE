@@ -524,6 +524,31 @@ fn set_parent_still_reparents_a_nonpersistent_object_under_a_persistent_root() {
         Some(persistent)
     );
 }
+
+#[test]
+fn terrain_objects_remain_roots_with_unchanged_transforms() {
+    let mut world = world(
+        "[[assets]]\npath = \"/terrain/island.rveterrain\"\n\
+         [[objects]]\nid = \"camera\"\n[objects.camera]\n\
+         [[objects]]\nid = \"parent\"\n\
+         [[objects]]\nid = \"terrain\"\nstatic = true\n\
+         [objects.terrain]\nterrain = \"/terrain/island.rveterrain\"\n",
+    );
+    let terrain = handle(&world, "terrain");
+    let parent = handle(&world, "parent");
+
+    assert!(world.set_parent(terrain, Some(parent), false).is_err());
+    assert!(
+        world
+            .set_local_transform(terrain, super::LocalTransform::default())
+            .is_err()
+    );
+    assert!(world.set_world_position(terrain, Vec3::ONE).is_err());
+    assert!(world.set_world_rotation(terrain, Vec3::ONE).is_err());
+    assert!(!world.set_keep_on_load(terrain, true));
+    assert_eq!(world.keep_on_load(terrain), Some(false));
+    assert_eq!(world.object(terrain).unwrap().parent, None);
+}
 /// `rock` и его родитель `base` статические, `lamp` под `base` и `free` — нет.
 const STATIC_SCENE: &str = "[[objects]]\nid = \"base\"\nstatic = true\n\
 [[objects]]\nid = \"rock\"\nparent = \"base\"\nstatic = true\n[objects.collider]\n[objects.rigid_body]\nkind = \"static\"\n\

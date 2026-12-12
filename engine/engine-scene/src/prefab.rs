@@ -608,8 +608,8 @@ impl PrefabTemplate {
         })
     }
 
-    /// Проверяет, что префаб допустим для spawn: в нём нет camera, directional_light и
-    /// environment. Dynamic rigid body и character controller допускаются только у корня:
+    /// Проверяет, что префаб допустим для spawn: в нём нет camera, directional_light,
+    /// environment или terrain. Dynamic rigid body и character controller допускаются только у корня:
     /// это уже проверяет валидация документа при [`Self::load`]. Ошибка не означает, что
     /// префаб нельзя использовать как экземпляр сцены.
     pub fn check_spawnable(&self) -> Result<(), SceneError> {
@@ -665,8 +665,7 @@ fn local_id(expanded: &str) -> &str {
         .unwrap_or("")
 }
 
-/// Первый объект раскрытого префаба, который запрещён для spawn: camera, directional_light или
-/// environment.
+/// Первый объект раскрытого префаба, который запрещён для spawn.
 fn spawn_rejection(objects: &[SceneObject], label: &str) -> Option<SceneError> {
     objects.iter().find_map(|object| {
         let forbidden = if object.camera.is_some() {
@@ -675,6 +674,8 @@ fn spawn_rejection(objects: &[SceneObject], label: &str) -> Option<SceneError> {
             "directional_light"
         } else if object.environment.is_some() {
             "environment"
+        } else if object.terrain.is_some() {
+            "terrain"
         } else {
             return None;
         };

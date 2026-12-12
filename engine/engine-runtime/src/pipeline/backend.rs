@@ -31,6 +31,8 @@ pub(crate) struct VulkanBackend {
     pub(crate) console_viewport: Option<(ViewportId, u32, u32)>,
     /// Экземпляры skinning сцены, которые освобождаются в `release_scene`.
     pub(crate) scene_skin_instances: Vec<SkinId>,
+    /// GPU-ресурсы тирейна по идентификатору владельца сцены и virtual path.
+    pub(crate) scene_terrains: HashMap<TerrainResourceKey, TerrainId>,
     /// GPU-ресурсы игрового UI: атлас, картинки по пути и буфер вершин.
     pub(crate) game_ui: GameUi,
     pub(crate) scene_screen_shaders: Vec<engine_render::ScreenShaderId>,
@@ -76,6 +78,7 @@ impl VulkanBackend {
             #[cfg(feature = "dev-console")]
             console_viewport: None,
             scene_skin_instances: Vec::new(),
+            scene_terrains: HashMap::new(),
             game_ui: GameUi::default(),
             scene_screen_shaders: Vec::new(),
             scene_color_luts: Vec::new(),
@@ -236,6 +239,14 @@ impl VulkanBackend {
 
     pub fn with_scene_skin_instances(mut self, instances: Vec<SkinId>) -> Self {
         self.scene_skin_instances = instances;
+        self
+    }
+
+    pub(crate) fn with_scene_terrains(
+        mut self,
+        terrains: HashMap<TerrainResourceKey, TerrainId>,
+    ) -> Self {
+        self.scene_terrains = terrains;
         self
     }
 
@@ -415,6 +426,7 @@ impl RenderBackend for VulkanBackend {
             Ok(mut table) => {
                 self.scene_skin_instances.extend(table.skin_instance_ids());
                 self.scene_screen_shaders.extend(table.screen_shader_ids());
+                self.scene_terrains.extend(table.terrain_resources());
                 self.game_ui.adopt_scene_images_for_owner(
                     &mut self.renderer,
                     generation,
@@ -440,6 +452,13 @@ impl RenderBackend for VulkanBackend {
         }
         self.scene_skin_instances
             .retain(|skin| !ids.skins.contains(skin));
+        for key in &ids.terrains {
+            if let Some(terrain) = self.scene_terrains.remove(key)
+                && let Err(error) = self.renderer.destroy_terrain(terrain)
+            {
+                log::error!("terrain scene resource was not destroyed: {error}");
+            }
+        }
         for mesh in &ids.meshes {
             if let Err(error) = self.renderer.destroy_mesh(*mesh) {
                 log::error!("меш сцены не уничтожен: {error}");
@@ -582,7 +601,7 @@ impl RenderBackend for VulkanBackend {
             },
             reset_history: snapshot.reset_history,
             particles: &particles,
-            terrains: &[],
+            terrains: &snapshot.terrains,
             particle_step,
         };
         let outcome = self
@@ -602,6 +621,11 @@ impl RenderBackend for VulkanBackend {
         for instance in self.scene_skin_instances.drain(..) {
             if let Err(error) = self.renderer.destroy_skin_instance(instance) {
                 eprintln!("failed to release skin instance: {error}");
+            }
+        }
+        for (_, terrain) in self.scene_terrains.drain() {
+            if let Err(error) = self.renderer.destroy_terrain(terrain) {
+                eprintln!("failed to release scene terrain: {error}");
             }
         }
         for shader in self.scene_screen_shaders.drain(..) {
@@ -720,7 +744,7 @@ impl RenderBackend for VulkanBackend {
             },
             reset_history: snapshot.reset_history,
             particles: &[],
-            terrains: &[],
+            terrains: &snapshot.terrains,
             particle_step: 0.0,
         };
         let vertices = [

@@ -1,4 +1,4 @@
-//! CPU-side terrain data, chunk storage, and the `.rveterrain` v1 format.
+//! CPU-side terrain data, chunk storage, and the `.rveterrain` v2 format.
 
 mod chunk;
 mod coord;
@@ -14,8 +14,11 @@ pub use coord::{
 pub use error::TerrainError;
 pub use format::{CHUNK_HEADER_LEN, CHUNK_UNCOMPRESSED_LEN};
 pub use manifest::{
-    DEFAULT_CELL_SIZE, DEFAULT_HEIGHT_STEP, MAX_TERRAIN_LAYERS, TerrainDesc, TerrainFoliageType,
-    TerrainLayer,
+    DEFAULT_CELL_SIZE, DEFAULT_HEIGHT_STEP, DEFAULT_TERRAIN_HEIGHT_BLEND_DEPTH,
+    DEFAULT_TERRAIN_LAYER_ROUGHNESS, DEFAULT_TERRAIN_LAYER_TILING,
+    DEFAULT_TERRAIN_TRIPLANAR_THRESHOLD, MAX_TERRAIN_LAYERS, ResolvedTerrainRenderSettings,
+    TerrainDesc, TerrainFoliageType, TerrainLayer, TerrainRenderSettings, TerrainTileVariation,
+    TerrainVariationProjections, minimum_lod_base_distance,
 };
 pub use terrain::{LayerWeight, Terrain, quantize_height};
 

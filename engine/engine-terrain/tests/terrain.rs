@@ -2,6 +2,7 @@ use engine_terrain::{
     ChunkCoord, FoliageCell, GridRect, Terrain, TerrainChunk, TerrainDesc, TerrainError,
     TerrainFoliageType, TerrainLayer,
 };
+use glam::DVec3;
 
 fn descriptor(coords: &[ChunkCoord], layer_count: u8) -> TerrainDesc {
     let mut desc = TerrainDesc::new(
@@ -20,6 +21,183 @@ fn terrain(coords: &[ChunkCoord], layer_count: u8) -> Terrain {
 
 fn rect(min_x: i64, min_z: i64, max_x: i64, max_z: i64) -> GridRect {
     GridRect::new(min_x, min_z, max_x, max_z)
+}
+
+#[test]
+fn insert_chunk_restores_saved_data_and_rejects_mismatched_seams_atomically() {
+    let west = ChunkCoord::new(-1, 0);
+    let east = ChunkCoord::new(0, 0);
+    let original = terrain(&[west, east], 2);
+    let saved = original.chunk(east).unwrap().clone();
+    let mut removed = original.clone();
+    removed.remove_chunk(east).unwrap();
+    removed.insert_chunk(saved).unwrap();
+    assert_eq!(removed, original);
+
+    let mut mismatched = TerrainChunk::new(east, 0).unwrap();
+    mismatched.set_height_q(0, 10, 1).unwrap();
+    let mut terrain = terrain(&[west], 1);
+    let before = terrain.clone();
+    assert_eq!(
+        terrain.insert_chunk(mismatched),
+        Err(TerrainError::SeamMismatch { a: west, b: east })
+    );
+    assert_eq!(terrain, before);
+}
+
+#[test]
+fn terrain_layer_edits_validate_and_redistribute_removed_weights() {
+    let mut edited = terrain(&[ChunkCoord::new(0, 0)], 2);
+    edited
+        .add_layer(TerrainLayer::new(2, "Rock", "textures/rock.png"))
+        .unwrap();
+    let mut updated = TerrainLayer::new(2, "Rock Detail", "textures/rock-detail.png");
+    updated.height = Some("textures/rock-height.png".into());
+    updated.roughness = 0.6;
+    edited.set_layer(updated.clone()).unwrap();
+    assert_eq!(edited.desc().layer(2), Some(&updated));
+
+    let before_duplicate = edited.clone();
+    assert!(matches!(
+        edited.add_layer(TerrainLayer::new(2, "Duplicate", "textures/duplicate.png")),
+        Err(TerrainError::InvalidManifest(_))
+    ));
+    assert_eq!(edited, before_duplicate);
+
+    edited.set_layer_weight(20, 30, 1, 64).unwrap();
+    edited.set_layer_weight(20, 30, 2, 64).unwrap();
+    edited.remove_layer(0).unwrap();
+    assert!(edited.desc().layer(0).is_none());
+    let chunk = edited.chunk(ChunkCoord::new(0, 0)).unwrap();
+    assert!(!chunk.palette().contains(&0));
+    assert_eq!(
+        (0..3)
+            .map(|layer_id| u16::from(chunk.layer_weight(20, 30, layer_id).unwrap()))
+            .sum::<u16>(),
+        255
+    );
+    assert_eq!(chunk.layer_weight(50, 50, 1), Some(255));
+
+    let mut only_layer = terrain(&[ChunkCoord::new(0, 0)], 1);
+    let before_last = only_layer.clone();
+    assert!(matches!(
+        only_layer.remove_layer(0),
+        Err(TerrainError::InvalidManifest(_))
+    ));
+    assert_eq!(only_layer, before_last);
+}
+
+#[test]
+fn terrain_raycast_hits_both_cell_triangles_and_misses_unloaded_cells() {
+    let mut terrain = terrain(&[ChunkCoord::new(0, 0)], 1);
+    terrain
+        .write_heights_q(rect(0, 0, 2, 2), &[0, 10, 20, 30])
+        .unwrap();
+
+    for (x, z) in [(0.75, 0.25), (0.25, 0.75)] {
+        let height = terrain.height_at(x, z).unwrap();
+        let origin = DVec3::new(x, height + 10.0, z);
+        let (t, point) = terrain
+            .raycast(origin, DVec3::NEG_Y, 20.0)
+            .expect("vertical ray should hit the terrain");
+        assert!((t - 10.0).abs() < 1e-9);
+        assert!((point.y - height).abs() < 1e-9);
+    }
+
+    assert_eq!(
+        terrain.raycast(DVec3::new(300.0, 10.0, 10.0), DVec3::NEG_Y, 20.0),
+        None
+    );
+}
+
+#[test]
+fn terrain_raycast_returns_none_for_a_ray_beyond_the_loaded_extent() {
+    let terrain = terrain(&[ChunkCoord::new(0, 0)], 1);
+
+    assert_eq!(
+        terrain.raycast(
+            DVec3::new(300.0, 1.0, 300.0),
+            DVec3::new(1.0, 0.0, 0.0),
+            1e12
+        ),
+        None
+    );
+}
+
+#[test]
+fn terrain_raycast_hits_when_the_ray_enters_the_loaded_extent() {
+    let terrain = terrain(&[ChunkCoord::new(0, 0)], 1);
+
+    let (t, point) = terrain
+        .raycast(
+            DVec3::new(-2.0, 2.5, 10.5),
+            DVec3::new(0.9, -0.5, 0.0),
+            10.0,
+        )
+        .expect("the ray enters the loaded chunk and hits its surface");
+
+    assert!((t - 5.0).abs() < 1e-9);
+    assert!((point.x - 2.5).abs() < 1e-9);
+    assert!(point.y.abs() < 1e-9);
+}
+
+#[test]
+fn terrain_raycast_skips_sparse_chunk_gaps_and_still_hits_distant_chunks() {
+    let far_chunk_x = 1_000_000_000;
+    let far_chunk_start = f64::from(far_chunk_x) * 256.0;
+    let terrain = terrain(&[ChunkCoord::new(0, 0), ChunkCoord::new(far_chunk_x, 0)], 1);
+    let hit_t = far_chunk_start + 100.0 - 300.0;
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let hit = terrain.raycast(
+            DVec3::new(300.0, hit_t * 1e-9, 10.0),
+            DVec3::new(1.0, -1e-9, 0.0),
+            1e12,
+        );
+        let miss = terrain.raycast(
+            DVec3::new(300.0, 1.0, 10.0),
+            DVec3::new(1.0, 0.0, 0.0),
+            1e12,
+        );
+        sender.send((hit, miss)).unwrap();
+    });
+
+    let (hit, miss) = receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("sparse raycasts should finish quickly");
+    let (hit_t, point) = hit.expect("ray should hit the far loaded chunk");
+    assert!((hit_t - (far_chunk_start + 100.0 - 300.0)).abs() < 1e-4);
+    assert!((point.x - (far_chunk_start + 100.0)).abs() < 1e-4);
+    assert_eq!(miss, None);
+}
+
+#[test]
+fn terrain_raycast_handles_chunk_edges_negative_coordinates_and_horizontal_dda() {
+    let mut terrain = terrain(&[ChunkCoord::new(-1, -1), ChunkCoord::new(0, -1)], 1);
+    terrain
+        .write_heights_q(rect(0, -256, 1, -254), &[64, 64])
+        .unwrap();
+    let edge_height = terrain.height_at(0.0, -255.5).unwrap();
+    let (edge_t, edge_point) = terrain
+        .raycast(
+            DVec3::new(0.0, edge_height + 5.0, -255.5),
+            DVec3::NEG_Y,
+            10.0,
+        )
+        .unwrap();
+    assert!((edge_t - 5.0).abs() < 1e-9);
+    assert!((edge_point.y - edge_height).abs() < 1e-9);
+
+    let hit = terrain
+        .raycast(
+            DVec3::new(-2.0, 2.0, -255.5),
+            DVec3::new(1.0, -0.5, 0.0),
+            20.0,
+        )
+        .unwrap();
+    assert!(hit.0 > 0.0);
+    assert!((hit.1.x - 0.0).abs() < 1e-8);
 }
 
 #[test]

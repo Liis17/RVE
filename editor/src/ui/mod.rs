@@ -198,7 +198,7 @@ fn show_external_scene_prompt(ctx: &egui::Context, state: &mut EditorState) {
                 state.resolve_external_scene(false);
             }
         });
-        ui.label("Reload отбрасывает правки (их можно вернуть Undo); Keep — следующее сохранение перезапишет файл.");
+        ui.label("Reload отбрасывает правки и очищает историю Undo/Redo. При выборе Keep следующее сохранение перезапишет файл.");
     });
 }
 

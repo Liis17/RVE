@@ -1,6 +1,6 @@
 [package]
 name = "engine-runtime"
-version = "0.46.0"
+version = "0.47.0"
 edition.workspace = true
 license.workspace = true
 
@@ -35,6 +35,7 @@ engine-render = { path = "../engine-render" }
 engine-resources = { path = "../engine-resources" }
 engine-scene = { path = "../engine-scene" }
 engine-scene-render = { path = "../engine-scene-render" }
+engine-terrain = { path = "../engine-terrain" }
 engine-script = { path = "../engine-script" }
 engine-window = { path = "../engine-window" }
 epaint = "=0.36.2"

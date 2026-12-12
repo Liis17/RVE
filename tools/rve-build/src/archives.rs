@@ -7,7 +7,7 @@ use crate::project::ProjectBuild;
 use crate::temporary::TempDir;
 use engine_files::VirtualPath;
 use engine_pak::{
-    ArchiveSetRegistry, BlockCache, BuildCompression, BuildFileInput, BuildOptions,
+    ArchiveSetRegistry, BlockCache, BuildCompression, BuildFileInput, BuildOptions, Codec,
     DEFAULT_BLOCK_CACHE_MAX_BYTES, ProgrammaticArchive, build_archive_set,
     build_archive_set_with_cache,
 };
@@ -134,12 +134,20 @@ pub(crate) fn build_project_archives(
             .assignments
             .get(path)
             .ok_or_else(|| BuildError::input(format!("для ресурса /{path} не назначен архив")))?;
+        let mut input = BuildFileInput::new(source, path.clone());
+        if Path::new(path.as_str())
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("rvetchunk"))
+        {
+            input.codec = Some(Codec::None);
+        }
         archive_inputs
             .get_mut(archive)
             .ok_or_else(|| {
                 BuildError::input(format!("архив {archive:?} отсутствует в списке сборки"))
             })?
-            .push(BuildFileInput::new(source, path.clone()));
+            .push(input);
     }
     archive_inputs
         .get_mut("base")
@@ -228,6 +236,7 @@ pub(crate) mod tests {
         CatalogLimits, Codec,
     };
     use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
+    use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
     use png::{BitDepth, ColorType, Encoder};
     use std::collections::BTreeMap;
     use std::fs;
@@ -244,6 +253,43 @@ pub(crate) mod tests {
         writer.write_image_data(&pixels).unwrap();
         writer.finish().unwrap();
         fs::write(path, bytes).unwrap();
+    }
+
+    pub(crate) fn create_terrain_project(root: &Path) -> Vec<u8> {
+        let assets = root.join("Assets");
+        for directory in ["scenes", "terrain/island.chunks", "textures"] {
+            fs::create_dir_all(assets.join(directory)).unwrap();
+        }
+        fs::write(
+            root.join("project.rveproject"),
+            "id = \"terrain-test\"\nname = \"Terrain Test\"\nversion = \"1\"\n[[scenes]]\npath = \"/scenes/main.rvescene\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("bootstrap.rves"), "").unwrap();
+        fs::write(
+            assets.join("scenes/main.rvescene"),
+            "[[assets]]\npath = \"/terrain/island.rveterrain\"\n\n[[objects]]\nid = \"camera\"\n[objects.camera]\n\n[[objects]]\nid = \"island\"\nstatic = true\n[objects.terrain]\nterrain = \"/terrain/island.rveterrain\"\n",
+        )
+        .unwrap();
+        let coord = ChunkCoord::new(0, 0);
+        let mut desc =
+            TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/textures/ground.png")]);
+        desc.chunks.push(coord);
+        let terrain = Terrain::new(desc).unwrap();
+        fs::write(
+            assets.join("terrain/island.rveterrain"),
+            terrain.desc().to_toml().unwrap(),
+        )
+        .unwrap();
+        let chunk = terrain.chunk(coord).unwrap().encode().unwrap();
+        fs::write(assets.join("terrain/island.chunks/c_0_0.rvetchunk"), &chunk).unwrap();
+        write_png(
+            &assets.join("textures/ground.png"),
+            2,
+            2,
+            [100, 130, 90, 255],
+        );
+        chunk
     }
 
     fn write_fixture_fbx(path: &Path, texture: Option<&str>) {
@@ -768,6 +814,29 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
                 .contains("[localization]"),
             "релиз сохраняет секцию проекта"
         );
+    }
+
+    #[test]
+    fn terrain_manifest_chunks_and_layer_png_are_packed_with_the_scene() {
+        let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-terrain").unwrap();
+        let expected_chunk = create_terrain_project(project_root.path());
+        let project = prepare_project(project_root.path()).unwrap();
+        let archives_dir = project_root.path().join("out-terrain");
+        let registry =
+            build_project_archives(&project, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
+        let manifest_path = VirtualPath::parse("/terrain/island.rveterrain").unwrap();
+        let chunk_path = VirtualPath::parse("/terrain/island.chunks/c_0_0.rvetchunk").unwrap();
+        let texture_path = VirtualPath::parse("/textures/ground.png").unwrap();
+        assert_eq!(registry.assets()[&manifest_path], "scene-main");
+        assert_eq!(registry.assets()[&chunk_path], "scene-main");
+        assert_eq!(registry.assets()[&texture_path], "scene-main");
+
+        let archive = Archive::open_file(archives_dir.join("scene-main.rvepak")).unwrap();
+        assert_eq!(archive.stat(&chunk_path).unwrap().codec, Codec::None);
+        assert!(!archive.read_all(&manifest_path).unwrap().is_empty());
+        assert_eq!(archive.read_all(&chunk_path).unwrap(), expected_chunk);
+        assert!(!archive.read_all(&texture_path).unwrap().is_empty());
     }
 
     #[test]

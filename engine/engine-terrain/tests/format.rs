@@ -8,11 +8,11 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 fn fixture_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v2")
 }
 
 #[test]
-fn v1_fixture_decodes_manifest_height_weights_and_foliage() {
+fn v2_fixture_decodes_manifest_height_weights_and_foliage() {
     let root = fixture_root();
     let manifest_path = VirtualPath::parse("world.rveterrain").unwrap();
     let manifest_text = fs::read_to_string(root.join("world.rveterrain")).unwrap();
@@ -48,7 +48,7 @@ fn v1_fixture_decodes_manifest_height_weights_and_foliage() {
 }
 
 #[test]
-fn v1_encoding_round_trips_with_the_palette_prefix_and_map_order() {
+fn chunk_encoding_round_trips_with_the_palette_prefix_and_map_order() {
     let mut chunk = TerrainChunk::new(ChunkCoord::new(-4, 5), 2).unwrap();
     let mut heights = vec![i64::from(i32::MIN); 257 * 257];
     heights[256 * 257 + 256] = i64::from(i32::MIN) + 7;

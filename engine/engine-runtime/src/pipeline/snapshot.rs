@@ -113,6 +113,21 @@ pub(crate) fn make_snapshot(
     animation: &AnimationBridge,
     lod: &mut LodSelector,
 ) -> Result<FrameSnapshot, String> {
+    let terrains = map_terrain_frames(
+        scene.terrains.iter().map(|instance| {
+            (
+                instance.path.as_str(),
+                instance.origin,
+                instance.casts_shadow,
+            )
+        }),
+        |path| gpu_scene.terrains.get(path).map(|(_, id)| *id),
+        |id, origin, casts_shadow| engine_render::TerrainFrame {
+            id,
+            origin,
+            casts_shadow,
+        },
+    );
     let mut draws = Vec::new();
     let mut joint_palettes = Vec::new();
     let camera_position = scene.camera.position;
@@ -199,12 +214,26 @@ pub(crate) fn make_snapshot(
         environment,
         draws,
         particles,
+        terrains,
         particle_commands: Vec::new(),
         sim_time: 0.0,
         joint_palettes,
         ui: empty_paint(),
         object_motion,
     })
+}
+
+fn map_terrain_frames<'a, R: Copy, T>(
+    instances: impl IntoIterator<Item = (&'a str, [f32; 3], bool)>,
+    mut get_resource: impl FnMut(&str) -> Option<R>,
+    mut make_frame: impl FnMut(R, [f32; 3], bool) -> T,
+) -> Vec<T> {
+    instances
+        .into_iter()
+        .filter_map(|(path, origin, casts_shadow)| {
+            get_resource(path).map(|id| make_frame(id, origin, casts_shadow))
+        })
+        .collect()
 }
 
 /// Палитры кадра как срезы для `Frame::joint_palettes`.
@@ -559,5 +588,65 @@ pub fn render_post_process(post: &PostProcessSettings, lut: Option<ColorLutId>) 
             samples: motion.samples,
             max_blur_px: motion.max_blur_px,
         },
+    }
+}
+
+#[cfg(test)]
+mod terrain_frame_tests {
+    use super::map_terrain_frames;
+    use std::collections::HashMap;
+
+    #[derive(Debug, PartialEq)]
+    struct TestFrame {
+        resource: usize,
+        origin: [f32; 3],
+        casts_shadow: bool,
+    }
+
+    #[test]
+    fn active_instances_share_the_path_resource_and_keep_their_origins() {
+        let resources = HashMap::from([("terrain/shared.rveterrain", 7_usize)]);
+        let frames = map_terrain_frames(
+            [
+                ("terrain/shared.rveterrain", [1.0, 0.0, 2.0], true),
+                ("terrain/shared.rveterrain", [-3.0, 4.0, 5.0], false),
+            ],
+            |path| resources.get(path).copied(),
+            |resource, origin, casts_shadow| TestFrame {
+                resource,
+                origin,
+                casts_shadow,
+            },
+        );
+
+        assert_eq!(
+            frames,
+            [
+                TestFrame {
+                    resource: 7,
+                    origin: [1.0, 0.0, 2.0],
+                    casts_shadow: true,
+                },
+                TestFrame {
+                    resource: 7,
+                    origin: [-3.0, 4.0, 5.0],
+                    casts_shadow: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn instances_without_a_gpu_resource_are_not_submitted() {
+        let frames = map_terrain_frames(
+            [("terrain/empty.rveterrain", [0.0; 3], true)],
+            |_| None::<usize>,
+            |resource, origin, casts_shadow| TestFrame {
+                resource,
+                origin,
+                casts_shadow,
+            },
+        );
+        assert!(frames.is_empty());
     }
 }
