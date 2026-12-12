@@ -2355,6 +2355,57 @@ fn add_animation_object_api(
         })?,
     )?;
 
+    let foot_ik_active = active_call.clone();
+    object.set(
+        "set_foot_ik",
+        lua.create_function(move |_, arguments: MultiValue| {
+            let method = "object.set_foot_ik";
+            let values = animation_values(arguments, method)?;
+            let name = animation_name(values.first(), method)?;
+            let Some(Value::Table(t)) = values.get(1) else {
+                return Err(LuaError::runtime(format!("{method} requires a vector")));
+            };
+            let vector = read_vector(t, method)?;
+            let yaw = animation_number(values.get(2), method, "yaw")?;
+            let weight = animation_number(values.get(3), method, "weight")?;
+            with_active_call(&foot_ik_active, |transaction| {
+                require_animator(transaction, handle, method)?;
+                transaction
+                    .stage_animation(AnimationRequest::FootIk {
+                        object: handle,
+                        name,
+                        target: vector,
+                        yaw,
+                        weight,
+                    })
+                    .map_err(LuaError::runtime)
+            })
+        })?,
+    )?;
+    let bone_offset_active = active_call.clone();
+    object.set(
+        "set_bone_offset",
+        lua.create_function(move |_, arguments: MultiValue| {
+            let method = "object.set_bone_offset";
+            let values = animation_values(arguments, method)?;
+            let name = animation_name(values.first(), method)?;
+            let Some(Value::Table(t)) = values.get(1) else {
+                return Err(LuaError::runtime(format!("{method} requires a vector")));
+            };
+            let vector = read_vector(t, method)?;
+
+            with_active_call(&bone_offset_active, |transaction| {
+                require_animator(transaction, handle, method)?;
+                transaction
+                    .stage_animation(AnimationRequest::BoneOffset {
+                        object: handle,
+                        name,
+                        offset: vector,
+                    })
+                    .map_err(LuaError::runtime)
+            })
+        })?,
+    )?;
     let parameter_active = active_call.clone();
     object.set(
         "set_animation_parameter",

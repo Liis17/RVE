@@ -111,6 +111,20 @@ pub enum AnimationRequest {
         name: String,
         value: f32,
     },
+    /// Цель стопы в координатах модели, поворот вокруг Y в радианах.
+    FootIk {
+        object: ObjectHandle,
+        name: String,
+        target: [f32; 3],
+        yaw: f32,
+        weight: f32,
+    },
+    /// Вектор поворота в радианах в координатах модели.
+    BoneOffset {
+        object: ObjectHandle,
+        name: String,
+        offset: [f32; 3],
+    },
     /// `obj:set_animation_speed(speed)`.
     SetSpeed { object: ObjectHandle, speed: f32 },
     /// `obj:stop_animation()`: мгновенная остановка всех движений.

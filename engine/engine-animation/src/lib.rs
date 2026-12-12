@@ -8,6 +8,7 @@ mod animator;
 mod blend;
 mod bridge;
 mod clip;
+mod ik;
 mod pose;
 mod remap;
 mod skeleton;
