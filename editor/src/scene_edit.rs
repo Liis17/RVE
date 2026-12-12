@@ -1,6 +1,6 @@
 //! Редактируемая сцена: команды над документом, undo/redo и сохранение.
 
-use crate::terrain_edit::{EditorTerrain, EditorTerrains, TerrainEdit};
+use crate::terrain_edit::{EditorTerrain, EditorTerrains, TerrainEdit, remap_terrain_desc_paths};
 use engine_files::VirtualPath;
 use engine_scene::TerrainComponent;
 use engine_scene::document::MaterialOverride;
@@ -307,13 +307,11 @@ pub struct EditorScene {
 struct HistoryEntry {
     document: SceneDocument,
     terrain_edit: Option<TerrainEdit>,
-    terrain_snapshot: Option<EditorTerrains>,
     scene_dirty_before: bool,
     terrain_dirty_before: Option<bool>,
     terrain_revision: Option<u64>,
     terrain_published_revision: Option<u64>,
     terrain_transition: Option<HistoryTransition>,
-    terrain_transition_slots: Vec<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -550,21 +548,15 @@ impl EditorScene {
             return;
         };
         for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            if entry.terrain_transition.is_some() {
-                entry
-                    .terrain_transition_slots
-                    .retain(|(transition_slot, _)| *transition_slot != slot);
-                if entry.terrain_transition_slots.is_empty() {
-                    entry.terrain_transition = None;
-                }
-            }
             if entry
                 .terrain_edit
                 .as_ref()
                 .is_some_and(|edit| edit.slot() == slot)
-                && entry.terrain_revision == Some(revision)
             {
-                entry.terrain_published_revision = Some(revision);
+                entry.terrain_transition = None;
+                if entry.terrain_revision == Some(revision) {
+                    entry.terrain_published_revision = Some(revision);
+                }
             }
         }
     }
@@ -633,13 +625,11 @@ impl EditorScene {
             self.undo.push(HistoryEntry {
                 document: self.document.clone(),
                 terrain_edit: Some(edit),
-                terrain_snapshot: None,
                 scene_dirty_before,
                 terrain_dirty_before,
                 terrain_revision,
                 terrain_published_revision: None,
                 terrain_transition: None,
-                terrain_transition_slots: Vec::new(),
             });
             if self.undo.len() > MAX_UNDO_DEPTH {
                 self.undo.remove(0);
@@ -656,31 +646,15 @@ impl EditorScene {
         slot: u64,
         revision: u64,
     ) -> Result<bool, String> {
-        if let Some(index) =
-            self.redo.iter().rposition(|entry| {
-                entry.terrain_transition.as_ref().is_some_and(|transition| {
-                    transition.direction == HistoryTransitionDirection::Undo
-                }) && entry.terrain_transition_slots.contains(&(slot, revision))
+        let pending = |history: &[HistoryEntry]| {
+            history.iter().enumerate().rev().find_map(|(index, entry)| {
+                let transition = entry.terrain_transition.as_ref()?;
+                (entry.terrain_revision == Some(revision)
+                    && entry.terrain_edit.as_ref()?.slot() == slot)
+                    .then_some((index, transition.clone()))
             })
-        {
-            let transition = self.redo[index]
-                .terrain_transition
-                .clone()
-                .expect("matching entry has a pending transition");
-            self.rollback_history_transition(transition, index, slot)?;
-            return Ok(true);
-        }
-        if let Some(index) =
-            self.undo.iter().rposition(|entry| {
-                entry.terrain_transition.as_ref().is_some_and(|transition| {
-                    transition.direction == HistoryTransitionDirection::Redo
-                }) && entry.terrain_transition_slots.contains(&(slot, revision))
-            })
-        {
-            let transition = self.undo[index]
-                .terrain_transition
-                .clone()
-                .expect("matching entry has a pending transition");
+        };
+        if let Some((index, transition)) = pending(&self.redo).or_else(|| pending(&self.undo)) {
             self.rollback_history_transition(transition, index, slot)?;
             return Ok(true);
         }
@@ -795,16 +769,13 @@ impl EditorScene {
         index: usize,
         slot: u64,
     ) -> Result<(), String> {
-        let mut entry = match transition.direction {
+        let entry = match transition.direction {
             HistoryTransitionDirection::Undo => self.redo.remove(index),
             HistoryTransitionDirection::Redo => self.undo.remove(index),
         };
         let forward = transition.direction == HistoryTransitionDirection::Undo;
         if let Some(edit) = &entry.terrain_edit {
             self.terrains.apply_edit(edit, forward)?;
-        }
-        if let Some(snapshot) = entry.terrain_snapshot.take() {
-            entry.terrain_snapshot = Some(self.terrains.swap_history_snapshot(snapshot));
         }
         let terrain_revision = entry.terrain_edit.as_ref().and_then(|edit| {
             self.terrains
@@ -814,13 +785,11 @@ impl EditorScene {
         let restored = HistoryEntry {
             document: std::mem::replace(&mut self.document, entry.document),
             terrain_edit: entry.terrain_edit,
-            terrain_snapshot: entry.terrain_snapshot,
             scene_dirty_before: entry.scene_dirty_before,
             terrain_dirty_before: entry.terrain_dirty_before,
             terrain_revision,
             terrain_published_revision: None,
             terrain_transition: None,
-            terrain_transition_slots: Vec::new(),
         };
         match transition.direction {
             HistoryTransitionDirection::Undo => self.undo.push(restored),
@@ -1033,7 +1002,7 @@ impl EditorScene {
 
     pub fn undo(&mut self) -> bool {
         let transition_scene_dirty = self.dirty;
-        let Some(mut entry) = self.undo.pop() else {
+        let Some(entry) = self.undo.pop() else {
             return false;
         };
         let transition_terrain_dirty = entry.terrain_edit.as_ref().and_then(|edit| {
@@ -1048,39 +1017,23 @@ impl EditorScene {
             self.undo.push(entry);
             return false;
         }
-        let mut terrain_transition_slots = Vec::new();
         let terrain_revision = entry.terrain_edit.as_ref().and_then(|edit| {
-            self.terrains.by_slot(edit.slot()).map(|terrain| {
-                terrain_transition_slots.push((edit.slot(), terrain.revision()));
-                terrain.revision()
-            })
+            self.terrains
+                .by_slot(edit.slot())
+                .map(EditorTerrain::revision)
         });
-        if let Some(snapshot) = entry.terrain_snapshot.take() {
-            entry.terrain_snapshot = Some(self.terrains.swap_history_snapshot(snapshot));
-            terrain_transition_slots.extend(
-                self.terrains
-                    .iter()
-                    .map(|terrain| (terrain.slot(), terrain.revision())),
-            );
-        }
-        terrain_transition_slots.sort_unstable();
-        terrain_transition_slots.dedup();
         self.redo.push(HistoryEntry {
             document: std::mem::replace(&mut self.document, entry.document),
             terrain_edit: entry.terrain_edit,
-            terrain_snapshot: entry.terrain_snapshot,
             scene_dirty_before: entry.scene_dirty_before,
             terrain_dirty_before: entry.terrain_dirty_before,
             terrain_revision,
             terrain_published_revision: None,
-            terrain_transition: (!terrain_transition_slots.is_empty()).then_some(
-                HistoryTransition {
-                    direction: HistoryTransitionDirection::Undo,
-                    scene_dirty: transition_scene_dirty,
-                    terrain_dirty: transition_terrain_dirty,
-                },
-            ),
-            terrain_transition_slots,
+            terrain_transition: terrain_revision.map(|_| HistoryTransition {
+                direction: HistoryTransitionDirection::Undo,
+                scene_dirty: transition_scene_dirty,
+                terrain_dirty: transition_terrain_dirty,
+            }),
         });
         self.after_history_change();
         true
@@ -1088,7 +1041,7 @@ impl EditorScene {
 
     pub fn redo(&mut self) -> bool {
         let transition_scene_dirty = self.dirty;
-        let Some(mut entry) = self.redo.pop() else {
+        let Some(entry) = self.redo.pop() else {
             return false;
         };
         let transition_terrain_dirty = entry.terrain_edit.as_ref().and_then(|edit| {
@@ -1103,39 +1056,23 @@ impl EditorScene {
             self.redo.push(entry);
             return false;
         }
-        let mut terrain_transition_slots = Vec::new();
         let terrain_revision = entry.terrain_edit.as_ref().and_then(|edit| {
-            self.terrains.by_slot(edit.slot()).map(|terrain| {
-                terrain_transition_slots.push((edit.slot(), terrain.revision()));
-                terrain.revision()
-            })
+            self.terrains
+                .by_slot(edit.slot())
+                .map(EditorTerrain::revision)
         });
-        if let Some(snapshot) = entry.terrain_snapshot.take() {
-            entry.terrain_snapshot = Some(self.terrains.swap_history_snapshot(snapshot));
-            terrain_transition_slots.extend(
-                self.terrains
-                    .iter()
-                    .map(|terrain| (terrain.slot(), terrain.revision())),
-            );
-        }
-        terrain_transition_slots.sort_unstable();
-        terrain_transition_slots.dedup();
         self.undo.push(HistoryEntry {
             document: std::mem::replace(&mut self.document, entry.document),
             terrain_edit: entry.terrain_edit,
-            terrain_snapshot: entry.terrain_snapshot,
             scene_dirty_before: entry.scene_dirty_before,
             terrain_dirty_before: entry.terrain_dirty_before,
             terrain_revision,
             terrain_published_revision: None,
-            terrain_transition: (!terrain_transition_slots.is_empty()).then_some(
-                HistoryTransition {
-                    direction: HistoryTransitionDirection::Redo,
-                    scene_dirty: transition_scene_dirty,
-                    terrain_dirty: transition_terrain_dirty,
-                },
-            ),
-            terrain_transition_slots,
+            terrain_transition: terrain_revision.map(|_| HistoryTransition {
+                direction: HistoryTransitionDirection::Redo,
+                scene_dirty: transition_scene_dirty,
+                terrain_dirty: transition_terrain_dirty,
+            }),
         });
         self.after_history_change();
         true
@@ -1191,13 +1128,11 @@ impl EditorScene {
             self.undo.push(HistoryEntry {
                 document: std::mem::replace(&mut self.document, next),
                 terrain_edit: None,
-                terrain_snapshot: None,
                 scene_dirty_before: self.dirty,
                 terrain_dirty_before: None,
                 terrain_revision: None,
                 terrain_published_revision: None,
                 terrain_transition: None,
-                terrain_transition_slots: Vec::new(),
             });
             if self.undo.len() > MAX_UNDO_DEPTH {
                 self.undo.remove(0);
@@ -1442,13 +1377,11 @@ impl EditorScene {
         self.undo.push(HistoryEntry {
             document: previous,
             terrain_edit: edit,
-            terrain_snapshot: None,
             scene_dirty_before,
             terrain_dirty_before: None,
             terrain_revision,
             terrain_published_revision: None,
             terrain_transition: None,
-            terrain_transition_slots: Vec::new(),
         });
         if self.undo.len() > MAX_UNDO_DEPTH {
             self.undo.remove(0);
@@ -2552,7 +2485,7 @@ impl EditorScene {
     }
 
     /// Транзакционно заменяет документ и связанные тирейны содержимым файлов проекта.
-    /// Состояние до перечитывания хранится в одной записи Undo.
+    /// После успешной загрузки прежняя история правок неприменима.
     pub fn reload_from_disk(
         &mut self,
         text: &str,
@@ -2565,26 +2498,8 @@ impl EditorScene {
         let next = parse_document(&path, text).map_err(|error| error.to_string())?;
         let (terrains, warnings) = self.terrains.reload_for_document(&next, assets_root)?;
         let expansion = expand_document(&next, self.path.as_ref(), &self.loader)?;
-        let document_changed = next.to_toml().map_err(|error| error.to_string())?
-            != self.document.to_toml().map_err(|error| error.to_string())?;
-        let terrains_dirty_before = self.terrains.is_dirty();
         self.end_continuous_edit();
-        if document_changed || terrains_dirty_before {
-            self.undo.push(HistoryEntry {
-                document: self.document.clone(),
-                terrain_edit: None,
-                terrain_snapshot: Some(self.terrains.clone()),
-                scene_dirty_before: self.dirty,
-                terrain_dirty_before: None,
-                terrain_revision: None,
-                terrain_published_revision: None,
-                terrain_transition: None,
-                terrain_transition_slots: Vec::new(),
-            });
-            if self.undo.len() > MAX_UNDO_DEPTH {
-                self.undo.remove(0);
-            }
-        }
+        self.undo.clear();
         self.redo.clear();
         self.document = next;
         self.expansion = expansion;
@@ -2664,9 +2579,6 @@ impl EditorScene {
             changed |= remap_document_paths(&mut entry.document, &label, remap)?;
             if let Some(edit) = &mut entry.terrain_edit {
                 changed |= remap_terrain_edit_paths(edit, remap)?;
-            }
-            if let Some(terrains) = &mut entry.terrain_snapshot {
-                changed |= terrains.remap_paths(remap)?;
             }
         }
         terrains.remap_paths(remap)?;
@@ -2776,33 +2688,6 @@ fn remap_terrain_edit_paths(
         TerrainEdit::AddChunk { .. } | TerrainEdit::RemoveChunk { .. } => {}
     }
     Ok(changed)
-}
-
-fn remap_terrain_desc_paths(desc: &mut TerrainDesc, remap: &crate::asset_refs::PathRemap) -> bool {
-    let mut changed = false;
-    for layer in &mut desc.layers {
-        changed |= remap_terrain_layer_path(remap, &mut layer.albedo);
-        if let Some(path) = &mut layer.normal {
-            changed |= remap_terrain_layer_path(remap, path);
-        }
-        if let Some(path) = &mut layer.height {
-            changed |= remap_terrain_layer_path(remap, path);
-        }
-    }
-    changed
-}
-
-fn remap_terrain_layer_path(remap: &crate::asset_refs::PathRemap, path: &mut String) -> bool {
-    let mapped = if path.starts_with('/') {
-        remap.map(path)
-    } else {
-        remap.map_asset_path(path)
-    };
-    let Some(mapped) = mapped else {
-        return false;
-    };
-    *path = mapped;
-    true
 }
 
 fn is_prefab_path(path: &VirtualPath) -> bool {
@@ -5146,19 +5031,18 @@ mod tests {
             scene.terrains().slot_for_path("A-Terrain.rveterrain"),
             Some(slot_a)
         );
-        assert!(scene.undo());
-        assert!(scene.terrains().by_path("A-Terrain.rveterrain").is_none());
-        assert!(scene.terrains().by_path("Z-Terrain.rveterrain").is_some());
+        assert!(!scene.can_undo());
+        assert!(!scene.can_redo());
     }
 
     #[test]
-    fn undo_and_redo_of_scene_reload_invalidate_terrain_render_state() {
+    fn scene_reload_discards_terrain_history_and_publishes_disk_state() {
         let directory = TempDir::new();
         let assets_root = directory.0.join("Assets");
         std::fs::create_dir_all(&assets_root).unwrap();
         let scene_file = directory.0.join("main.rvescene");
         let mut scene = scene();
-        scene
+        let id = scene
             .create_terrain(
                 path("Terrain.rveterrain"),
                 path("Terrain.layers/default.png"),
@@ -5172,31 +5056,69 @@ mod tests {
             .terrains()
             .slot_for_path("Terrain.rveterrain")
             .unwrap();
-        scene.mark_terrain_render_synced(slot);
 
-        let mut external = scene.document.clone();
-        external.objects.push(engine_scene::SceneObject {
-            id: "external".to_owned(),
-            ..engine_scene::SceneObject::default()
-        });
-        let external_text = external.to_toml().unwrap();
+        let mut publisher = FakeTerrainPublisher::default();
+        let saved = scene.terrain_for_object(&id).unwrap().terrain().clone();
         scene
-            .reload_from_disk(&external_text, &assets_root)
+            .add_terrain_chunk(&id, engine_terrain::ChunkCoord::new(1, 0))
             .unwrap();
-        scene.mark_terrain_render_synced(slot);
-        let reload_revision = scene.terrains().by_slot(slot).unwrap().revision();
-
+        scene
+            .add_terrain_chunk(&id, engine_terrain::ChunkCoord::new(2, 0))
+            .unwrap();
         assert!(scene.undo());
-        let after_undo = scene.terrains().by_slot(slot).unwrap();
-        assert!(after_undo.manifest_render_dirty());
-        assert_ne!(after_undo.revision(), reload_revision);
-        scene.mark_terrain_render_synced(slot);
-        let undo_revision = scene.terrains().by_slot(slot).unwrap().revision();
+        assert!(scene.can_undo() && scene.can_redo());
+        publish_terrain_with_fake(&mut scene, slot, &mut publisher).unwrap();
+        assert_ne!(publisher.published.as_ref(), Some(&saved));
+        let revision = scene.terrain_for_object(&id).unwrap().revision();
 
-        assert!(scene.redo());
-        let after_redo = scene.terrains().by_slot(slot).unwrap();
-        assert!(after_redo.manifest_render_dirty());
-        assert_ne!(after_redo.revision(), undo_revision);
+        let text = scene.document.to_toml().unwrap();
+        scene.reload_from_disk(&text, &assets_root).unwrap();
+        let loaded = scene.terrain_for_object(&id).unwrap();
+        assert_ne!(loaded.revision(), revision);
+        assert!(loaded.manifest_render_dirty());
+        publish_terrain_with_fake(&mut scene, slot, &mut publisher).unwrap();
+        assert_eq!(publisher.published.as_ref(), Some(&saved));
+        assert!(!scene.undo());
+        scene.terrains_mut().save_dirty(&assets_root).unwrap();
+        assert!(!scene.redo());
+        scene.terrains_mut().save_dirty(&assets_root).unwrap();
+        scene.load_terrains(&assets_root).unwrap();
+        assert_eq!(scene.terrain_for_object(&id).unwrap().terrain(), &saved);
+    }
+
+    #[test]
+    fn failed_publish_after_layer_rename_keeps_new_path_dirty_until_save() {
+        let directory = TempDir::new();
+        let root = directory.0.join("Assets");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut scene = scene();
+        let id = scene
+            .create_terrain(
+                path("Terrain.rveterrain"),
+                path("default.png"),
+                crate::terrain_edit::grey_albedo_png().unwrap(),
+                [0.0; 3],
+            )
+            .unwrap();
+        scene.terrains_mut().save_dirty(&root).unwrap();
+        let slot = scene.terrain_for_object(&id).unwrap().slot();
+        let mut publisher = FakeTerrainPublisher::default();
+        publish_terrain_with_fake(&mut scene, slot, &mut publisher).unwrap();
+
+        std::fs::rename(root.join("default.png"), root.join("new.png")).unwrap();
+        let remap = crate::asset_refs::PathRemap::new("default.png", "new.png");
+        scene.follow_rename(&remap, true).unwrap();
+        scene.remap_asset_paths(&remap, false).unwrap();
+        publisher.fail_next = true;
+        assert!(publish_terrain_with_fake(&mut scene, slot, &mut publisher).unwrap());
+        let restored = scene.terrain_for_object(&id).unwrap();
+        assert_eq!(restored.terrain().desc().layers[0].albedo, "/new.png");
+        assert!(restored.is_dirty());
+        scene.terrains_mut().save_dirty(&root).unwrap();
+        scene.load_terrains(&root).unwrap();
+        let reopened = scene.terrain_for_object(&id).unwrap();
+        assert_eq!(reopened.terrain().desc().layers[0].albedo, "/new.png");
+        assert!(!reopened.is_dirty());
     }
 
     #[test]

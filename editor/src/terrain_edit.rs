@@ -280,34 +280,6 @@ impl EditorTerrains {
         self.expected_writes.extend(writes);
     }
 
-    pub fn swap_history_snapshot(&mut self, snapshot: Self) -> Self {
-        let next_revision = self.next_revision.max(snapshot.next_revision);
-        let next_slot = self.next_slot.max(snapshot.next_slot);
-        let previous = std::mem::replace(self, snapshot);
-        self.next_revision = next_revision;
-        self.next_slot = next_slot;
-        let slots = self.entries.keys().copied().collect::<Vec<_>>();
-        for slot in slots {
-            let revision = self.allocate_revision();
-            let entry = self.entries.get_mut(&slot).expect("slot was collected");
-            if let Some(previous) = previous
-                .by_path
-                .get(&entry.path)
-                .and_then(|previous_slot| previous.entries.get(previous_slot))
-            {
-                entry.last_published = previous.last_published.clone();
-            } else {
-                entry.last_published = None;
-            }
-            entry.revision = revision;
-            entry.manifest_render_dirty = true;
-            entry
-                .changed_chunks
-                .extend(entry.terrain.desc().chunks.iter().copied());
-        }
-        previous
-    }
-
     pub fn set_dirty(&mut self, slot: u64, dirty: bool) {
         if let Some(entry) = self.entries.get_mut(&slot) {
             entry.dirty = dirty;
@@ -548,19 +520,16 @@ impl EditorTerrains {
                 return Err(format!("terrain asset {path} is already open"));
             }
             let mut desc = entry.terrain.desc().clone();
-            for layer in &mut desc.layers {
-                layer.albedo = remap_manifest_path(remap, &layer.albedo)
-                    .unwrap_or_else(|| layer.albedo.clone());
-                layer.normal = layer
-                    .normal
-                    .as_deref()
-                    .and_then(|path| remap_manifest_path(remap, path))
-                    .or_else(|| layer.normal.clone());
-                layer.height = layer
-                    .height
-                    .as_deref()
-                    .and_then(|path| remap_manifest_path(remap, path))
-                    .or_else(|| layer.height.clone());
+            let manifest_changed = remap_terrain_desc_paths(&mut desc, remap);
+            let mut last_published = entry.last_published.clone();
+            let mut published_changed = false;
+            if let Some(published) = &mut last_published {
+                let mut desc = published.terrain.desc().clone();
+                if remap_terrain_desc_paths(&mut desc, remap) {
+                    published.terrain = Arc::new(terrain_with_desc(&published.terrain, desc)?);
+                    published.dirty = true;
+                    published_changed = true;
+                }
             }
             let mut created_files = BTreeMap::new();
             let mut files_changed = false;
@@ -574,24 +543,34 @@ impl EditorTerrains {
                     return Err(format!("terrain layer file {mapped} is already registered"));
                 }
             }
-            let changed = path != entry.path || desc != *entry.terrain.desc() || files_changed;
-            let terrain = if desc != *entry.terrain.desc() {
+            let changed = path != entry.path || manifest_changed || files_changed;
+            if !changed && !published_changed {
+                continue;
+            }
+            let terrain = if manifest_changed {
                 terrain_with_desc(&entry.terrain, desc)?
             } else {
                 entry.terrain.clone()
             };
-            updates.push((entry.slot, path, terrain, created_files, changed));
+            updates.push((
+                entry.slot,
+                path,
+                terrain,
+                created_files,
+                changed,
+                last_published,
+            ));
         }
-        let changed = updates.iter().any(|(_, _, _, _, changed)| *changed);
-        if !changed {
+        if updates.is_empty() {
             return Ok(false);
         }
-        for (slot, path, terrain, created_files, changed) in updates {
+        for (slot, path, terrain, created_files, changed, last_published) in updates {
             let revision = changed.then(|| self.allocate_revision());
             let entry = self.entries.get_mut(&slot).expect("entry was collected");
             entry.path = path;
             entry.terrain = terrain;
             entry.created_files = created_files;
+            entry.last_published = last_published;
             if changed {
                 entry.dirty = true;
                 entry.manifest_render_dirty = true;
@@ -713,12 +692,34 @@ fn terrain_with_desc(terrain: &Terrain, desc: TerrainDesc) -> Result<Terrain, St
     .map_err(|error| error.to_string())
 }
 
-fn remap_manifest_path(remap: &crate::asset_refs::PathRemap, path: &str) -> Option<String> {
-    if path.starts_with('/') {
+pub(crate) fn remap_terrain_desc_paths(
+    desc: &mut TerrainDesc,
+    remap: &crate::asset_refs::PathRemap,
+) -> bool {
+    let mut changed = false;
+    for layer in &mut desc.layers {
+        changed |= remap_terrain_layer_path(remap, &mut layer.albedo);
+        if let Some(path) = &mut layer.normal {
+            changed |= remap_terrain_layer_path(remap, path);
+        }
+        if let Some(path) = &mut layer.height {
+            changed |= remap_terrain_layer_path(remap, path);
+        }
+    }
+    changed
+}
+
+fn remap_terrain_layer_path(remap: &crate::asset_refs::PathRemap, path: &mut String) -> bool {
+    let mapped = if path.starts_with('/') {
         remap.map(path)
     } else {
         remap.map_asset_path(path)
-    }
+    };
+    let Some(mapped) = mapped else {
+        return false;
+    };
+    *path = mapped;
+    true
 }
 
 fn entry_touches_path(entry: &EditorTerrain, path: &str) -> bool {

@@ -1615,19 +1615,19 @@ settings = "/cameras/problem.camerasettings"
         state.check_scene_file();
         assert!(state.external_scene_prompt.is_none());
 
-        // Reload заменяет документ файлом, а Undo возвращает правки.
+        // Reload заменяет документ файлом и очищает историю.
         let third = format!("{outside}\n[[objects]]\nid = \"door\"\n");
         fs::write(&file, &third).unwrap();
         state.check_scene_file();
         state.resolve_external_scene(true);
         assert_eq!(scene_ids(&state), ["cam", "box", "door"]);
         assert!(!state.scene.as_ref().unwrap().is_dirty());
-        assert!(state.scene.as_mut().unwrap().undo());
-        assert_eq!(scene_ids(&state), edited);
+        assert!(!state.scene.as_mut().unwrap().undo());
+        assert!(!state.scene.as_mut().unwrap().redo());
     }
 
     #[test]
-    fn external_scene_reload_reconciles_terrains_and_undo_restores_the_previous_registry() {
+    fn external_scene_reload_replaces_terrains_and_clears_history_only_on_success() {
         let temp = TempProject::new(None);
         let assets_root = temp.0.join("Assets");
         let png = crate::terrain_edit::grey_albedo_png().unwrap();
@@ -1680,6 +1680,7 @@ settings = "/cameras/problem.camerasettings"
                 .is_err()
         );
         assert_eq!(scene.document().to_toml().unwrap(), previous_document);
+        assert!(scene.can_undo());
         let retained = scene.terrains().by_path(old_path.as_str()).unwrap();
         assert!(retained.is_dirty());
         assert!(retained.terrain().chunk(ChunkCoord::new(1, 0)).is_some());
@@ -1692,13 +1693,8 @@ settings = "/cameras/problem.camerasettings"
         let scene = state.scene.as_mut().unwrap();
         assert!(scene.terrains().by_path(old_path.as_str()).is_none());
         assert!(scene.terrains().by_path(new_path.as_str()).is_some());
-        assert!(scene.undo());
-        let restored = scene.terrains().by_path(old_path.as_str()).unwrap();
-        assert!(restored.terrain().chunk(ChunkCoord::new(1, 0)).is_some());
-        assert!(restored.is_dirty());
-        assert!(scene.redo());
-        assert!(scene.terrains().by_path(old_path.as_str()).is_none());
-        assert!(scene.terrains().by_path(new_path.as_str()).is_some());
+        assert!(!scene.undo());
+        assert!(!scene.redo());
     }
 
     #[test]
