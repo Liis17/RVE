@@ -243,7 +243,7 @@ impl EditorTerrains {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.entries.values().any(EditorTerrain::is_dirty)
+        self.iter().any(EditorTerrain::is_dirty)
     }
 
     #[allow(dead_code)]
