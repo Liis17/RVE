@@ -25,7 +25,7 @@ use engine_physics::{
 };
 use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
-    AnimationRequest, AudioRequest, AudioSourceComponent, CameraSettings,
+    AnimationMatch, AnimationRequest, AudioRequest, AudioSourceComponent, CameraSettings,
     CharacterControllerComponent, ColliderComponent, ColliderShape, ComponentKind,
     DirectionalLightComponent, LAYER_COUNT, LocalTransform, MAX_MESSAGE_DEPTH,
     MAX_MESSAGE_ELEMENTS, MAX_MESSAGE_STRING_BYTES, MAX_SCREEN_SHADER_PARAMS, NetMode, NetRequest,
@@ -368,6 +368,8 @@ pub(crate) struct ScriptTransaction {
     pending_acoustic_warned: Vec<(Option<ObjectHandle>, String)>,
     pending_rumble: Vec<RumbleRequest>,
     pending_animation: Vec<AnimationRequest>,
+    /// Кадры motion matching после последнего продвижения моста; `begin` их не сбрасывает.
+    animation_matches: HashMap<ObjectHandle, AnimationMatch>,
     net: Rc<RefCell<NetScriptState>>,
     queued_net: usize,
     pending_net: Vec<NetRequest>,
@@ -823,6 +825,7 @@ impl Default for ScriptTransaction {
             pending_acoustic_warned: Vec::new(),
             pending_rumble: Vec::new(),
             pending_animation: Vec::new(),
+            animation_matches: HashMap::new(),
             net: Rc::new(RefCell::new(NetScriptState::default())),
             queued_net: 0,
             pending_net: Vec::new(),
@@ -1560,6 +1563,19 @@ impl ScriptTransaction {
         }
         self.pending_animation.push(request);
         Ok(())
+    }
+
+    /// Заменяет снимок кадров motion matching, который читают скрипты.
+    pub(crate) fn set_animation_matches(
+        &mut self,
+        matches: impl IntoIterator<Item = (ObjectHandle, AnimationMatch)>,
+    ) {
+        self.animation_matches.clear();
+        self.animation_matches.extend(matches);
+    }
+
+    pub(crate) fn animation_match(&self, handle: ObjectHandle) -> Option<&AnimationMatch> {
+        self.animation_matches.get(&handle)
     }
 
     pub(crate) fn has_animator(&self, handle: ObjectHandle) -> bool {

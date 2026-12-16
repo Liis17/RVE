@@ -94,7 +94,7 @@ Parent: [[Index]]
 
 ## Поток мостов
 
-- Runtime: мост создаётся на потоке скриптов из GPU-таблицы моделей и клипов. Каждый тик: `apply(drain_animation_requests)`, затем `advance(dt)`; маркеры идут в `queue_animation_markers`, а окончания — в `queue_animation_events`. Скрипты получают оба вида событий в следующем `update`, маркеры до сообщения `animation_finished` (см. [[Engine/EngineScript]]).
+- Runtime: мост создаётся на потоке скриптов из GPU-таблицы моделей и клипов. Каждый тик: `apply(drain_animation_requests)`, затем `advance(dt)`; маркеры идут в `queue_animation_markers`, окончания — в `queue_animation_events`, а кадры motion matching — в `set_animation_matches`. Скрипты получают оба вида событий в следующем `update`, маркеры до сообщения `animation_finished` (см. [[Engine/EngineScript]]).
 - Play редактора: мост строится при старте сессии из проектных ассетов и живёт в `PlaySession`, порядок тот же, что у runtime.
 - Превью редактора: `project_preview_bridge` сразу останавливает все аниматоры, поэтому без выбора в инспекторе показывается поза покоя. Клип запускает только превью; документ и `play_on_start` не меняются. См. [[Engine/RveEditor]].
 - Смешивание кадра: мост держит один набор рабочих поз (`SampleBuffers`) на все объекты и передаёт его `Animator::sample_into` по очереди. Позы движений и детей дерева переиспользуются между кадрами и аниматорами, поэтому после прогрева кадр не выделяет память под смешивание. Палитра через `Pose::skin_matrices` по-прежнему строится с временными векторами.
