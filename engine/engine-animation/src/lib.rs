@@ -9,17 +9,19 @@ mod blend;
 mod bridge;
 mod clip;
 mod ik;
+mod matching;
 mod pose;
 mod remap;
 mod skeleton;
 
 pub use animator::{
-    Animator, AnimatorError, MAX_TREE_POINTS, Motion, MotionEvent, MotionSource, PlayOptions,
-    TreePoint,
+    Animator, AnimatorError, MAX_TREE_POINTS, MatchedFrame, Motion, MotionEvent, MotionSource,
+    PlayOptions, TreePoint,
 };
 pub use blend::{blend, line_weights};
 pub use bridge::{AnimationBridge, AnimationEvent};
 pub use clip::{Clip, Key, Track};
+pub use matching::{MATCH_SAMPLE_RATE, MAX_MATCH_FRAMES, MatchClip, MatchDatabase, MatchSettings};
 pub use pose::{Pose, Transform};
 pub use remap::PaletteRemap;
 pub use skeleton::{Joint, Skeleton, SkeletonNode};
