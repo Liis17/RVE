@@ -1836,6 +1836,31 @@ fn show_animator(
                 response.mark_changed();
             }
 
+            ui.separator();
+            ui.label("Motion matching");
+            let mut remove_matching = None;
+            for (matching_index, matching) in value.matching.iter_mut().enumerate() {
+                ui.push_id(("motion_matching", matching_index), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        response |= ui.text_edit_singleline(&mut matching.name);
+                        if ui.small_button("Remove matching").clicked() {
+                            remove_matching = Some(matching_index);
+                        }
+                    });
+                    show_motion_matching(ui, matching, &mut response);
+                });
+            }
+            if let Some(index) = remove_matching {
+                value.matching.remove(index);
+                response.mark_changed();
+            }
+            if ui.button("Add motion matching").clicked() {
+                let matching = new_motion_matching(&value);
+                value.matching.push(matching);
+                response.mark_changed();
+            }
+
             if !state.is_playing() {
                 ui.separator();
                 show_animation_preview(ui, state, id, &value.blend_trees);
@@ -1859,6 +1884,138 @@ fn show_animator(
         state.edit_scene(|scene| scene.remove_animator(id));
     }
     run_menu_action(state, id, ComponentKind::Animator, action);
+}
+
+/// Настройки, кости и клипы одного движения motion matching.
+fn show_motion_matching(
+    ui: &mut egui::Ui,
+    matching: &mut engine_scene::MotionMatching,
+    response: &mut egui::Response,
+) {
+    egui::Grid::new("motion_matching_fields")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Search interval");
+            *response |= ui.add(
+                egui::DragValue::new(&mut matching.search_interval)
+                    .speed(0.005)
+                    .range(0.001..=f32::MAX)
+                    .suffix(" s"),
+            );
+            ui.end_row();
+            ui.label("Blend time");
+            *response |= ui.add(
+                egui::DragValue::new(&mut matching.blend_time)
+                    .speed(0.005)
+                    .range(0.0..=f32::MAX)
+                    .suffix(" s"),
+            );
+            ui.end_row();
+            for (label, weight) in [
+                ("Pose weight", &mut matching.pose_weight),
+                ("Velocity weight", &mut matching.velocity_weight),
+                ("Trajectory weight", &mut matching.trajectory_weight),
+            ] {
+                ui.label(label);
+                *response |= ui.add(
+                    egui::DragValue::new(weight)
+                        .speed(0.01)
+                        .range(0.0..=f32::MAX),
+                );
+                ui.end_row();
+            }
+        });
+    ui.label("Bones");
+    let mut remove_bone = None;
+    for (bone_index, bone) in matching.bones.iter_mut().enumerate() {
+        ui.push_id(("matching_bone", bone_index), |ui| {
+            ui.horizontal(|ui| {
+                *response |= ui.text_edit_singleline(bone);
+                if ui.small_button("×").clicked() {
+                    remove_bone = Some(bone_index);
+                }
+            });
+        });
+    }
+    if let Some(index) = remove_bone {
+        matching.bones.remove(index);
+        response.mark_changed();
+    }
+    if ui.small_button("Add bone").clicked() {
+        matching.bones.push("bone".to_owned());
+        response.mark_changed();
+    }
+    ui.label("Clips");
+    let mut remove_clip = None;
+    for (clip_index, clip) in matching.clips.iter_mut().enumerate() {
+        ui.push_id(("matching_clip", clip_index), |ui| {
+            egui::Grid::new("matching_clip_fields")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Clip");
+                    ui.horizontal(|ui| {
+                        *response |= ui.text_edit_singleline(&mut clip.clip);
+                        if ui.small_button("×").clicked() {
+                            remove_clip = Some(clip_index);
+                        }
+                    });
+                    ui.end_row();
+                    *response |= vec3_row(ui, "Velocity", &mut clip.velocity, 0.01, " m/s");
+                    ui.label("Tag");
+                    *response |= ui.text_edit_singleline(&mut clip.tag);
+                    ui.end_row();
+                    ui.label("Loop");
+                    *response |= ui.checkbox(&mut clip.looping, "");
+                    ui.end_row();
+                });
+        });
+    }
+    if let Some(index) = remove_clip {
+        matching.clips.remove(index);
+        response.mark_changed();
+    }
+    if ui.small_button("Add matching clip").clicked() {
+        let clip = matching
+            .clips
+            .last()
+            .map_or_else(|| "clip".to_owned(), |clip| clip.clip.clone());
+        matching.clips.push(engine_scene::MatchingClip {
+            clip,
+            velocity: [0.0; 3],
+            tag: String::new(),
+            looping: true,
+        });
+        response.mark_changed();
+    }
+}
+
+/// Новое движение motion matching: первое свободное имя и одна запись с первым клипом
+/// компонента, чтобы правка сразу проходила проверку сцены.
+fn new_motion_matching(animator: &engine_scene::AnimatorComponent) -> engine_scene::MotionMatching {
+    let mut index = 1;
+    let name = loop {
+        let name = format!("matching{index}");
+        let taken = animator.matching.iter().any(|other| other.name == name)
+            || animator.blend_trees.iter().any(|tree| tree.name == name);
+        if !taken {
+            break name;
+        }
+        index += 1;
+    };
+    let clip = animator
+        .clips
+        .first()
+        .map(|clip| engine_scene::animation::clip_stem(clip).to_owned())
+        .unwrap_or_else(|| "clip".to_owned());
+    engine_scene::MotionMatching {
+        clips: vec![engine_scene::MatchingClip {
+            clip,
+            velocity: [0.0; 3],
+            tag: String::new(),
+            looping: true,
+        }],
+        ..engine_scene::MotionMatching::new(name)
+    }
 }
 
 fn new_animation_marker(animator: &engine_scene::AnimatorComponent) -> AnimationMarker {
@@ -6639,6 +6796,85 @@ mod animation_marker_tests {
                 }
             ]
         );
+        assert!(state.scene.as_mut().unwrap().undo());
+        assert_eq!(
+            state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object(&id)
+                .unwrap()
+                .animator
+                .as_ref()
+                .unwrap(),
+            &original
+        );
+    }
+
+    #[test]
+    fn add_motion_matching_creates_a_valid_entry_and_undo_removes_it() {
+        let mut state = EditorState::new(None);
+        state.scene = Some(EditorScene::new_untitled().unwrap());
+        let id = state
+            .scene
+            .as_mut()
+            .unwrap()
+            .create_object(
+                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                None,
+            )
+            .unwrap();
+        let original = engine_scene::AnimatorComponent {
+            clips: vec![VirtualPath::parse("anims/walk.fbx").unwrap()],
+            blend_trees: vec![engine_scene::animation::BlendTree {
+                name: "matching1".to_owned(),
+                parameter: "speed".to_owned(),
+                points: vec![engine_scene::animation::BlendTreePoint {
+                    clip: "walk".to_owned(),
+                    threshold: 0.0,
+                }],
+            }],
+            ..engine_scene::AnimatorComponent::new()
+        };
+        state
+            .scene
+            .as_mut()
+            .unwrap()
+            .set_component(&id, Component::Animator(original.clone()))
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        let mut output = render_animator(&ctx, &mut state, &id, 900.0, 0.0, Vec::new());
+        let position = text_position(&output, "Add motion matching");
+        output.textures_delta.clear();
+        click_add_marker(&ctx, &mut state, &id, position);
+
+        let animator = state
+            .scene
+            .as_ref()
+            .unwrap()
+            .object(&id)
+            .unwrap()
+            .animator
+            .clone()
+            .unwrap();
+        assert_eq!(animator.matching.len(), 1);
+        let matching = &animator.matching[0];
+        assert_eq!(matching.name, "matching2", "имя tree занято");
+        assert_eq!(matching.clips[0].clip, "walk");
+        assert_eq!(matching.search_interval, 0.1);
+
+        let mut output = render_animator(&ctx, &mut state, &id, 900.0, 2.0, Vec::new());
+        for label in [
+            "Search interval",
+            "Blend time",
+            "Velocity",
+            "Add matching clip",
+        ] {
+            text_position(&output, label);
+        }
+        output.textures_delta.clear();
+
         assert!(state.scene.as_mut().unwrap().undo());
         assert_eq!(
             state

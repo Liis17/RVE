@@ -637,6 +637,7 @@ pub(crate) fn scripts_thread(
         }
         scripts.queue_animation_events(&world, finished);
         scripts.queue_animation_markers(&world, markers);
+        scripts.set_animation_matches(animation.matches());
         log_animation_warnings(&mut animation);
         let world_changes_started = Instant::now();
         net::apply(&mut network, &mut world, &mut scripts);
