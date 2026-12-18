@@ -41,8 +41,9 @@ pub use acoustics::{
     acoustic_probes_problem, acoustic_shape_problem,
 };
 pub use animation::{
-    AnimationMarker, AnimationRequest, AnimatorComponent, BlendTree, BlendTreePoint,
-    MAX_BLEND_TREE_POINTS,
+    AnimationMarker, AnimationMatch, AnimationRequest, AnimatorComponent, BlendTree,
+    BlendTreePoint, MAX_BLEND_TREE_POINTS, MAX_MATCHING_BONES, MAX_MATCHING_CLIPS, MatchingClip,
+    MotionMatching,
 };
 pub use asset_kind::AssetKind;
 pub use audio::{

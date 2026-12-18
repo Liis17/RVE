@@ -2406,6 +2406,70 @@ fn add_animation_object_api(
             })
         })?,
     )?;
+    let goal_active = active_call.clone();
+    object.set(
+        "set_animation_goal",
+        lua.create_function(move |lua, arguments: MultiValue| {
+            let method = "object.set_animation_goal";
+            let mut values: Vec<Value> = arguments.into_iter().collect();
+            // Первый аргумент сам является таблицей-вектором, поэтому `self` узнаётся по хендлу.
+            if let Some(Value::Table(first)) = values.first()
+                && object_handle_of(lua, first)?.is_some()
+            {
+                values.remove(0);
+            }
+            if values.len() > 2 {
+                return Err(LuaError::runtime(format!(
+                    "{method} received too many arguments"
+                )));
+            }
+            let Some(Value::Table(table)) = values.first() else {
+                return Err(LuaError::runtime(format!(
+                    "{method} requires a velocity vector"
+                )));
+            };
+            let velocity = read_vector(table, method)?;
+            let tag = match values.get(1) {
+                None | Some(Value::Nil) => String::new(),
+                Some(Value::String(text)) => text.to_str()?.to_owned(),
+                Some(_) => {
+                    return Err(LuaError::runtime(format!("{method} expects a tag string")));
+                }
+            };
+            with_active_call(&goal_active, |transaction| {
+                require_animator(transaction, handle, method)?;
+                transaction
+                    .stage_animation(AnimationRequest::MatchGoal {
+                        object: handle,
+                        velocity,
+                        tag,
+                    })
+                    .map_err(LuaError::runtime)
+            })
+        })?,
+    )?;
+    let match_active = active_call.clone();
+    object.set(
+        "get_animation_match",
+        lua.create_function(move |lua, arguments: MultiValue| {
+            let method = "object.get_animation_match";
+            if !animation_values(arguments, method)?.is_empty() {
+                return Err(LuaError::runtime(format!("{method} takes no arguments")));
+            }
+            let frame = with_active_call(&match_active, |transaction| {
+                require_animator(transaction, handle, method)?;
+                Ok(transaction.animation_match(handle).cloned())
+            })?;
+            let Some(frame) = frame else {
+                return Ok(Value::Nil);
+            };
+            let table = lua.create_table()?;
+            table.set("motion", frame.motion)?;
+            table.set("clip", frame.clip)?;
+            table.set("time", frame.time)?;
+            Ok(Value::Table(table))
+        })?,
+    )?;
     let parameter_active = active_call.clone();
     object.set(
         "set_animation_parameter",

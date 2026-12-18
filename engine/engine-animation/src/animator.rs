@@ -5,10 +5,13 @@
 
 use crate::blend::{blend_with, line_weights_inline};
 use crate::clip::{Clip, wrap_time};
+use crate::matching::{MatchDatabase, MatchGoal, MatchState};
 use crate::pose::Pose;
 use crate::skeleton::Skeleton;
+use glam::Vec3;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// Максимум точек одномерного blend tree.
 pub const MAX_TREE_POINTS: usize = 16;
@@ -21,7 +24,7 @@ pub struct TreePoint {
     pub clip: usize,
 }
 
-/// Источник движения: один клип или одномерный blend tree.
+/// Источник движения: один клип, одномерный blend tree или motion matching.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MotionSource {
     Clip {
@@ -31,6 +34,19 @@ pub enum MotionSource {
         parameter: String,
         points: Vec<TreePoint>,
     },
+    /// Клип и время выбираются поиском по базе; цель задаёт [`Animator::set_goal`].
+    Matching {
+        database: Arc<MatchDatabase>,
+    },
+}
+
+/// Текущий кадр движения motion matching.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MatchedFrame<'a> {
+    pub motion: &'a str,
+    pub clip: &'a str,
+    /// Время в клипе, секунды.
+    pub time: f32,
 }
 
 /// Именованное движение объекта.
@@ -98,6 +114,8 @@ struct Playback {
     looping: bool,
     then: Option<usize>,
     finished: bool,
+    /// Состояние motion matching; создаётся при первом продвижении.
+    matching: Option<MatchState>,
 }
 
 /// Данные движения, которые вычисляются один раз в [`Animator::new`]: клипы после создания
@@ -156,6 +174,12 @@ impl PreparedMotion {
                     .any(|point| !clips[point.clip].markers().is_empty()),
                 thresholds: points.iter().map(|point| point.threshold).collect(),
             },
+            // Время motion matching живёт в состоянии проигрывания; маркеры не выдаются.
+            MotionSource::Matching { .. } => Self {
+                duration: 0.0,
+                has_markers: false,
+                thresholds: Vec::new(),
+            },
         }
     }
 }
@@ -173,6 +197,7 @@ pub struct Animator {
     marker_min_weight: f32,
     marker_intersections: Vec<MarkerIntersection>,
     default_looping: bool,
+    goal: MatchGoal,
 }
 
 /// Поза активного движения и её вес в итоговой смеси.
@@ -243,6 +268,11 @@ impl Animator {
                         return Err(invalid(&motion.name, "пороги должны строго возрастать"));
                     }
                 }
+                MotionSource::Matching { database } => {
+                    for entry in database.entries() {
+                        check_clip(entry.clip, clips.len(), &motion.name)?;
+                    }
+                }
             }
         }
         let prepared = motions
@@ -259,6 +289,7 @@ impl Animator {
             marker_min_weight: 0.5,
             marker_intersections: Vec::new(),
             default_looping,
+            goal: MatchGoal::default(),
         })
     }
 
@@ -305,6 +336,7 @@ impl Animator {
                 playback.looping = looping;
                 playback.then = then;
                 playback.finished = false;
+                playback.matching = None;
             }
             None => self.playbacks.push(Playback {
                 motion: index,
@@ -315,6 +347,7 @@ impl Animator {
                 looping,
                 then,
                 finished: false,
+                matching: None,
             }),
         }
         if fade <= 0.0 {
@@ -359,6 +392,7 @@ impl Animator {
                     looping: self.default_looping,
                     then: None,
                     finished: false,
+                    matching: None,
                 });
                 self.playbacks.len() - 1
             }
@@ -388,6 +422,21 @@ impl Animator {
         Ok(())
     }
 
+    /// Задаёт цель motion matching: скорость персонажа в координатах модели и тег записей.
+    /// Пустой тег не ограничивает поиск; смена тега запускает поиск в ближайшем `advance`.
+    pub fn set_goal(&mut self, velocity: [f32; 3], tag: &str) -> Result<(), AnimatorError> {
+        let velocity = Vec3::from(velocity);
+        if !velocity.is_finite() {
+            return Err(AnimatorError::InvalidValue("скорость цели"));
+        }
+        self.goal.velocity = velocity;
+        if self.goal.tag != tag {
+            tag.clone_into(&mut self.goal.tag);
+            self.goal.serial = self.goal.serial.wrapping_add(1);
+        }
+        Ok(())
+    }
+
     /// Задаёт минимальный эффективный вес движения для выдачи маркеров.
     pub fn set_marker_min_weight(&mut self, weight: f32) -> Result<(), AnimatorError> {
         if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
@@ -405,6 +454,9 @@ impl Animator {
             return Err(AnimatorError::InvalidValue("время движения"));
         }
         let index = self.motion_index(motion)?;
+        if matches!(self.motions[index].source, MotionSource::Matching { .. }) {
+            return Err(invalid(motion, "motion matching не поддерживает seek"));
+        }
         let duration = self.prepared[index].duration;
         let Some(playback) = self
             .playbacks
@@ -448,6 +500,7 @@ impl Animator {
             speed,
             marker_min_weight,
             marker_intersections,
+            goal,
             ..
         } = self;
         marker_intersections.clear();
@@ -458,6 +511,14 @@ impl Animator {
                 f32::INFINITY
             };
             playback.weight = move_toward(playback.weight, playback.target, step);
+            if let MotionSource::Matching { database } = &motions[playback.motion].source {
+                let state = playback
+                    .matching
+                    .get_or_insert_with(|| MatchState::start(database, goal));
+                state.advance(database, clips, goal, dt, *speed);
+                playback.time = state.time;
+                continue;
+            }
             let before = playback.time;
             let advanced_by = dt * *speed;
             let unwrapped_after = before + advanced_by;
@@ -544,6 +605,29 @@ impl Animator {
     /// Время движения в секундах, если оно активно.
     pub fn time(&self, motion: &str) -> Option<f32> {
         self.playback(motion).map(|playback| playback.time)
+    }
+
+    /// Кадр движения motion matching с наибольшим весом среди активных проигрываний.
+    pub fn matched(&self) -> Option<MatchedFrame<'_>> {
+        let mut best: Option<(&Playback, &MatchState)> = None;
+        for playback in &self.playbacks {
+            let Some(state) = &playback.matching else {
+                continue;
+            };
+            if best.is_none_or(|(other, _)| playback.weight > other.weight) {
+                best = Some((playback, state));
+            }
+        }
+        let (playback, state) = best?;
+        let MotionSource::Matching { database } = &self.motions[playback.motion].source else {
+            return None;
+        };
+        let clip = database.entries()[state.entry].clip;
+        Some(MatchedFrame {
+            motion: &self.motions[playback.motion].name,
+            clip: self.clips[clip].name(),
+            time: state.time,
+        })
     }
 
     pub fn parameter(&self, name: &str) -> f32 {
@@ -667,6 +751,11 @@ impl Animator {
                     out,
                 );
             }
+            MotionSource::Matching { database } => {
+                if let Some(state) = &playback.matching {
+                    state.sample(database, &self.clips, out);
+                }
+            }
         }
     }
 
@@ -779,6 +868,7 @@ impl MarkerCollection<'_> {
                     );
                 }
             }
+            MotionSource::Matching { .. } => {}
         }
     }
 

@@ -107,6 +107,9 @@ fn oracle_motion(animator: &Animator, playback: &Playback, rest: &Pose) -> Pose 
                 .collect();
             oracle_blend(&inputs, &mut pose);
         }
+        MotionSource::Matching { .. } => {
+            unreachable!("оракул повторяет прежний алгоритм, в нём нет motion matching")
+        }
     }
     pose
 }

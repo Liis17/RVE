@@ -1243,6 +1243,7 @@ impl PlaySession {
         }
         self.host.queue_animation_events(&self.world, finished);
         self.host.queue_animation_markers(&self.world, markers);
+        self.host.set_animation_matches(self.animation.matches());
         if let Some(network) = &mut self.network {
             network.apply(&mut self.world, &mut self.host);
         }

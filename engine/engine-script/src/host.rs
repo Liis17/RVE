@@ -40,8 +40,8 @@ use engine_physics::{
 };
 use engine_project::InputSettings;
 use engine_scene::{
-    AnimationRequest, AudioRequest, ComponentKind, LocalTransform, NetEvent, NetId, NetMode,
-    NetRequest, ObjectHandle, ParamKind, ParamSchema, ParamValue, PeerId, PrefabTemplate,
+    AnimationMatch, AnimationRequest, AudioRequest, ComponentKind, LocalTransform, NetEvent, NetId,
+    NetMode, NetRequest, ObjectHandle, ParamKind, ParamSchema, ParamValue, PeerId, PrefabTemplate,
     RigidBodyKind, SceneReplacement, SpawnOptions, World,
 };
 use mlua::{Error as LuaError, Function, Lua, Table, Value};
@@ -1758,6 +1758,15 @@ impl ScriptHost {
     /// Takes animator requests committed by scripts since the previous drain, in commit order.
     pub fn drain_particle_commands(&mut self) -> Vec<engine_scene::world::ParticleCommand> {
         std::mem::take(&mut self.particle_requests)
+    }
+
+    /// Заменяет кадры motion matching, которые скрипты читают через `get_animation_match`.
+    /// Вызывается после продвижения моста анимации; снимок действует до следующего вызова.
+    pub fn set_animation_matches(
+        &mut self,
+        matches: impl IntoIterator<Item = (ObjectHandle, AnimationMatch)>,
+    ) {
+        self.transaction.set_animation_matches(matches);
     }
 
     pub fn drain_animation_requests(&mut self) -> Vec<AnimationRequest> {

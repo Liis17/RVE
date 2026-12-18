@@ -10,6 +10,10 @@ use std::path::Path;
 
 /// Наибольшее число точек одномерного blend tree; совпадает с `engine_animation::MAX_TREE_POINTS`.
 pub const MAX_BLEND_TREE_POINTS: usize = 16;
+/// Наибольшее число клипов одного движения motion matching.
+pub const MAX_MATCHING_CLIPS: usize = 256;
+/// Наибольшее число костей признаков одного движения motion matching.
+pub const MAX_MATCHING_BONES: usize = 16;
 
 /// Аниматор объекта с `mesh_renderer`: клипы из FBX и декларативные blend tree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,6 +34,8 @@ pub struct AnimatorComponent {
     pub speed: f32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blend_trees: Vec<BlendTree>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matching: Vec<MotionMatching>,
     #[serde(
         default = "default_marker_min_weight",
         skip_serializing_if = "is_default_marker_min_weight"
@@ -49,6 +55,7 @@ impl AnimatorComponent {
             looping: true,
             speed: 1.0,
             blend_trees: Vec::new(),
+            matching: Vec::new(),
             marker_min_weight: 0.5,
             markers: Vec::new(),
         }
@@ -76,6 +83,79 @@ pub struct BlendTree {
 pub struct BlendTreePoint {
     pub clip: String,
     pub threshold: f32,
+}
+
+/// Движение motion matching: клип и время выбираются поиском по признакам кадров.
+///
+/// Признаки кадра — позиции и скорости костей `bones` в координатах модели и скорость клипа.
+/// Цель (скорость и тег) задаёт скрипт через `set_animation_goal`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MotionMatching {
+    pub name: String,
+    /// Имена узлов скелета, например стоп.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bones: Vec<String>,
+    /// Период поиска в секундах.
+    #[serde(
+        default = "default_search_interval",
+        skip_serializing_if = "is_default_search_interval"
+    )]
+    pub search_interval: f32,
+    /// Полупериод затухания перехода в секундах; 0 — мгновенная смена.
+    #[serde(
+        default = "default_blend_time",
+        skip_serializing_if = "is_default_blend_time"
+    )]
+    pub blend_time: f32,
+    #[serde(default = "default_weight", skip_serializing_if = "is_default_weight")]
+    pub pose_weight: f32,
+    #[serde(default = "default_weight", skip_serializing_if = "is_default_weight")]
+    pub velocity_weight: f32,
+    #[serde(default = "default_weight", skip_serializing_if = "is_default_weight")]
+    pub trajectory_weight: f32,
+    pub clips: Vec<MatchingClip>,
+}
+
+impl MotionMatching {
+    /// Движение с настройками по умолчанию; редактор использует его при добавлении.
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            bones: Vec::new(),
+            search_interval: default_search_interval(),
+            blend_time: default_blend_time(),
+            pose_weight: 1.0,
+            velocity_weight: 1.0,
+            trajectory_weight: 1.0,
+            clips: Vec::new(),
+        }
+    }
+}
+
+/// Клип базы motion matching.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchingClip {
+    /// Имя клипа: stack модели или stem файла из `clips`.
+    pub clip: String,
+    /// Скорость персонажа в клипе в координатах модели, м/с.
+    #[serde(default, skip_serializing_if = "is_zero_vector")]
+    pub velocity: [f32; 3],
+    /// Тег записи; цель с тегом ищет только среди записей с тем же тегом.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub looping: bool,
+}
+
+/// Кадр движения motion matching, который мост отдаёт скриптам после продвижения.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationMatch {
+    pub motion: String,
+    pub clip: String,
+    /// Время в клипе, секунды.
+    pub time: f32,
 }
 
 /// Именованный маркер клипа в секундах от начала клипа.
@@ -124,6 +204,12 @@ pub enum AnimationRequest {
         object: ObjectHandle,
         name: String,
         offset: [f32; 3],
+    },
+    /// `obj:set_animation_goal(velocity, tag)`: цель motion matching в координатах модели.
+    MatchGoal {
+        object: ObjectHandle,
+        velocity: [f32; 3],
+        tag: String,
     },
     /// `obj:set_animation_speed(speed)`.
     SetSpeed { object: ObjectHandle, speed: f32 },
@@ -187,6 +273,15 @@ pub(crate) fn validate_animator_fields(
         ));
     }
     let mut tree_names = HashSet::new();
+    for matching in &animator.matching {
+        validate_matching(&error, &clip_names, matching)?;
+        if !tree_names.insert(matching.name.clone()) {
+            return Err(error(format!(
+                "движение motion matching `{}` повторяется",
+                matching.name
+            )));
+        }
+    }
     for tree in &animator.blend_trees {
         if !is_identifier(&tree.name) {
             return Err(error(format!(
@@ -195,7 +290,10 @@ pub(crate) fn validate_animator_fields(
             )));
         }
         if !tree_names.insert(tree.name.clone()) {
-            return Err(error(format!("blend tree `{}` повторяется", tree.name)));
+            return Err(error(format!(
+                "blend tree `{}` повторяется или совпадает с motion matching",
+                tree.name
+            )));
         }
         if clip_names.contains(&tree.name.to_ascii_lowercase()) {
             return Err(error(format!(
@@ -274,6 +372,69 @@ pub(crate) fn validate_animator_fields(
     Ok(())
 }
 
+fn validate_matching(
+    error: &impl Fn(String) -> SceneError,
+    clip_names: &HashSet<String>,
+    matching: &MotionMatching,
+) -> Result<(), SceneError> {
+    let name = &matching.name;
+    if !is_identifier(name) {
+        return Err(error(format!(
+            "имя motion matching `{name}` должно быть идентификатором"
+        )));
+    }
+    if clip_names.contains(&name.to_ascii_lowercase()) {
+        return Err(error(format!(
+            "имя motion matching `{name}` совпадает с именем клипа"
+        )));
+    }
+    if matching.clips.is_empty() || matching.clips.len() > MAX_MATCHING_CLIPS {
+        return Err(error(format!(
+            "motion matching `{name}` должен содержать от 1 до {MAX_MATCHING_CLIPS} клипов"
+        )));
+    }
+    if matching.bones.len() > MAX_MATCHING_BONES || matching.bones.iter().any(String::is_empty) {
+        return Err(error(format!(
+            "motion matching `{name}`: до {MAX_MATCHING_BONES} непустых имён костей"
+        )));
+    }
+    if !(matching.search_interval.is_finite() && matching.search_interval > 0.0) {
+        return Err(error(format!(
+            "motion matching `{name}`: search_interval должен быть конечным и больше 0"
+        )));
+    }
+    let non_negative = |value: f32| value.is_finite() && value >= 0.0;
+    if !non_negative(matching.blend_time)
+        || !non_negative(matching.pose_weight)
+        || !non_negative(matching.velocity_weight)
+        || !non_negative(matching.trajectory_weight)
+    {
+        return Err(error(format!(
+            "motion matching `{name}`: blend_time и веса должны быть конечными и не меньше 0"
+        )));
+    }
+    for clip in &matching.clips {
+        if clip.clip.is_empty() {
+            return Err(error(format!(
+                "клип motion matching `{name}` должен ссылаться на клип"
+            )));
+        }
+        if !clip.velocity.iter().all(|value| value.is_finite()) {
+            return Err(error(format!(
+                "motion matching `{name}`: скорость клипа `{}` должна быть конечной",
+                clip.clip
+            )));
+        }
+        if !clip.tag.is_empty() && !is_identifier(&clip.tag) {
+            return Err(error(format!(
+                "motion matching `{name}`: тег `{}` должен быть идентификатором",
+                clip.tag
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Stem файла клипа, например `run` для `/anims/run.fbx`.
 pub fn clip_stem(clip: &VirtualPath) -> &str {
     Path::new(clip.as_str())
@@ -302,6 +463,34 @@ fn default_speed() -> f32 {
 
 fn is_default_speed(value: &f32) -> bool {
     *value == 1.0
+}
+
+fn default_search_interval() -> f32 {
+    0.1
+}
+
+fn is_default_search_interval(value: &f32) -> bool {
+    *value == default_search_interval()
+}
+
+fn default_blend_time() -> f32 {
+    0.1
+}
+
+fn is_default_blend_time(value: &f32) -> bool {
+    *value == default_blend_time()
+}
+
+fn default_weight() -> f32 {
+    1.0
+}
+
+fn is_default_weight(value: &f32) -> bool {
+    *value == default_weight()
+}
+
+fn is_zero_vector(value: &[f32; 3]) -> bool {
+    *value == [0.0; 3]
 }
 
 fn default_marker_min_weight() -> f32 {
@@ -377,6 +566,7 @@ mod tests {
             "speed",
             "clips",
             "blend_trees",
+            "matching",
             "marker_min_weight",
             "markers",
         ] {
@@ -502,6 +692,131 @@ mod tests {
         ];
         for (fields, expected, label) in cases {
             let message = error_for(fields);
+            assert!(message.contains(expected), "{label}: {message}");
+        }
+    }
+
+    const MATCHING: &str = "\n[[objects.animator.matching]]\nname = \"loco\"\nbones = [\"Foot.L\", \"Foot.R\"]\nsearch_interval = 0.2\nblend_time = 0.0\ntrajectory_weight = 2.0\n\n[[objects.animator.matching.clips]]\nclip = \"walk\"\nvelocity = [0.0, 0.0, 1.5]\ntag = \"stand\"\n\n[[objects.animator.matching.clips]]\nclip = \"fall\"\nlooping = false\n";
+
+    #[test]
+    fn motion_matching_round_trips_and_keeps_defaults_out_of_the_file() {
+        let document = parse(&source(MATCHING)).unwrap();
+        let animator = document.objects[1].animator.clone().unwrap();
+        let matching = &animator.matching[0];
+        assert_eq!(matching.name, "loco");
+        assert_eq!(matching.bones, ["Foot.L", "Foot.R"]);
+        assert_eq!((matching.search_interval, matching.blend_time), (0.2, 0.0));
+        assert_eq!(
+            (
+                matching.pose_weight,
+                matching.velocity_weight,
+                matching.trajectory_weight
+            ),
+            (1.0, 1.0, 2.0)
+        );
+        assert_eq!(matching.clips[0].velocity, [0.0, 0.0, 1.5]);
+        assert_eq!(matching.clips[0].tag, "stand");
+        assert!(matching.clips[0].looping && !matching.clips[1].looping);
+        assert_eq!(matching.clips[1].velocity, [0.0; 3]);
+        assert!(matching.clips[1].tag.is_empty());
+
+        let text = document.to_toml().unwrap();
+        for field in ["pose_weight", "velocity_weight", "looping = true"] {
+            assert!(!text.contains(field), "{field}: {text}");
+        }
+        let again = parse(&text).unwrap();
+        assert_eq!(again.objects[1].animator, document.objects[1].animator);
+
+        let defaults = crate::MotionMatching::new("loco".to_owned());
+        assert_eq!((defaults.search_interval, defaults.blend_time), (0.1, 0.1));
+    }
+
+    #[test]
+    fn motion_matching_validation_reports_each_broken_rule() {
+        let matching = |fields: &str, clip: &str| {
+            format!(
+                "\n[[objects.animator.matching]]\nname = \"loco\"\n{fields}\n\n[[objects.animator.matching.clips]]\n{clip}\n"
+            )
+        };
+        let cases = [
+            (
+                matching("", "clip = \"\""),
+                "ссылаться на клип",
+                "empty clip",
+            ),
+            (
+                matching("", "clip = \"walk\"\nvelocity = [0.0, nan, 0.0]"),
+                "конечной",
+                "velocity",
+            ),
+            (
+                matching("", "clip = \"walk\"\ntag = \"on-ground\""),
+                "тег",
+                "tag",
+            ),
+            (
+                matching("search_interval = 0.0", "clip = \"walk\""),
+                "search_interval",
+                "interval",
+            ),
+            (
+                matching("blend_time = -1.0", "clip = \"walk\""),
+                "blend_time",
+                "blend",
+            ),
+            (
+                matching("pose_weight = nan", "clip = \"walk\""),
+                "веса",
+                "weight",
+            ),
+            (
+                matching("bones = [\"\"]", "clip = \"walk\""),
+                "имён костей",
+                "bone",
+            ),
+            (
+                "\n[[objects.animator.matching]]\nname = \"loco\"\nclips = []\n".to_owned(),
+                "от 1 до 256",
+                "no clips",
+            ),
+            (
+                matching("", "clip = \"walk\"").replace("\"loco\"", "\"1loco\""),
+                "идентификатором",
+                "name",
+            ),
+            (
+                format!(
+                    "clips = [\"/anims/run.fbx\"]\n{}",
+                    matching("", "clip = \"run\"").replace("\"loco\"", "\"run\"")
+                ),
+                "совпадает с именем клипа",
+                "clip name",
+            ),
+            (
+                format!(
+                    "{}{}",
+                    matching("", "clip = \"walk\""),
+                    matching("", "clip = \"run\"")
+                ),
+                "повторяется",
+                "duplicate",
+            ),
+            (
+                format!(
+                    "{}\n[[objects.animator.blend_trees]]\nname = \"loco\"\nparameter = \"speed\"\n\n[[objects.animator.blend_trees.points]]\nclip = \"a\"\nthreshold = 1.0\n",
+                    matching("", "clip = \"walk\"")
+                ),
+                "совпадает с motion matching",
+                "tree name",
+            ),
+            (
+                matching("", "clip = \"walk\"\nspeed = 1.0"),
+                "speed",
+                "unknown field",
+            ),
+        ];
+        for (fields, expected, label) in cases {
+            let message = error_for(&fields);
             assert!(message.contains(expected), "{label}: {message}");
         }
     }
