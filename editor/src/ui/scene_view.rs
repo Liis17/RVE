@@ -220,15 +220,16 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             input.stable_dt.min(0.1),
         )
     });
-    let flying = secondary && (forward != 0.0 || right != 0.0 || up != 0.0);
-    if flying {
+    if secondary {
         state.camera.look(delta.x, delta.y);
-        let step = FLY_UNITS_PER_SECOND * dt;
-        state.camera.fly(forward * step, right * step, up * step);
-        ui.ctx().request_repaint();
+        if forward != 0.0 || right != 0.0 || up != 0.0 {
+            let step = FLY_UNITS_PER_SECOND * dt;
+            state.camera.fly(forward * step, right * step, up * step);
+            ui.ctx().request_repaint();
+        }
     } else if primary_alt && ui.input(|input| input.modifiers.command) {
         state.camera.pan(delta.x, delta.y, rect.height());
-    } else if secondary || primary_alt {
+    } else if primary_alt {
         state.camera.orbit(delta.x, delta.y);
     } else if middle {
         state.camera.pan(delta.x, delta.y, rect.height());
