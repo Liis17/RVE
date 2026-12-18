@@ -56,6 +56,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const GRID_HALF_CELLS: f32 = 2000.0;
+const GRID_FADE_END: f32 = 100.0;
 
 struct GpuModel {
     meshes: Vec<(MeshId, Material, MaterialId)>,
@@ -1993,7 +1994,8 @@ impl SceneRenderer {
             }
         }
         self.retire_unused_surface_shaders(renderer, preview_shader_path)?;
-        if let Some(distance) = grid_camera_distance {
+        if let Some(model) = grid_camera_distance.and_then(|d| grid_model(scene_camera.position, d))
+        {
             let grid = match self.grid {
                 Some(grid) => grid,
                 None => {
@@ -2021,7 +2023,7 @@ impl SceneRenderer {
             self.scene_draws.push(DrawCommand {
                 mesh: grid,
                 material: Some(grid_material),
-                model: grid_model(scene_camera.position, distance).to_cols_array_2d(),
+                model: model.to_cols_array_2d(),
                 previous_model: None,
                 lod_level: 0,
                 casts_shadow: false,
@@ -3833,22 +3835,27 @@ fn grid_scale(camera_distance: f32) -> f32 {
 }
 
 // Перенос на целое число крупных ячеек сохраняет привязку линий к мировым координатам.
-fn grid_model(position: Vec3, distance: f32) -> Mat4 {
+fn grid_model(position: Vec3, distance: f32) -> Option<Mat4> {
+    // Даже ближайшая точка плоскости XZ уже за пределом видимости.
+    if position.y.abs() >= GRID_FADE_END {
+        return None;
+    }
     let step = grid_scale(distance);
     let period = 5.0 * step;
     let center = (Vec3::new(position.x, 0.0, position.z) / period).round() * period;
-    Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(step))
+    Some(Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(step)))
 }
 
 fn grid_surface_source() -> SurfaceShaderSource {
     SurfaceShaderSource {
         lighting: SurfaceLighting::Unlit,
         properties: Vec::new(),
-        code: r#"
+        code: format!("const float GRID_FADE_END = {GRID_FADE_END:.1};\n")
+            + r#"
 // Euclidean gradient keeps diagonal lines as wide as horizontal ones.
-// A one-pixel radius with a pixel-wide coverage ramp gives a 2 px stroke.
+// Linear coverage distributes one pixel across the nearest samples.
 vec2 grid_coverage(vec2 offset, vec2 units_per_pixel) {
-    return clamp(1.5 - abs(offset) / units_per_pixel, 0.0, 1.0);
+    return clamp(1.0 - abs(offset) / units_per_pixel, 0.0, 1.0);
 }
 
 vec2 grid_pixel(vec2 p) {
@@ -3869,16 +3876,17 @@ void surface(inout Surface s) {
     float minor_alpha = max(minor.x, minor.y);
     float major_alpha = max(major.x, major.y);
     float axis = max(axes.x, axes.y);
-    s.opacity = max(max(minor_alpha, major_alpha), axis);
+    float coverage = max(max(minor_alpha, major_alpha), axis);
+    float range = distance(frame.camera_position.xyz, s.position);
+    s.opacity = coverage * (1.0 - smoothstep(60.0, GRID_FADE_END, range));
     if (s.opacity == 0.0) {
         discard;
     }
     vec3 axis_color = axes.y > axes.x ? vec3(0.75, 0.2, 0.2) : vec3(0.2, 0.35, 0.8);
-    vec3 grey = mix(vec3(0.2), vec3(0.32), major_alpha / s.opacity);
-    s.albedo = mix(grey, axis_color, axis / s.opacity);
+    vec3 grey = mix(vec3(0.2), vec3(0.32), major_alpha / coverage);
+    s.albedo = mix(grey, axis_color, axis / coverage);
 }
-"#
-        .to_owned(),
+"#,
     }
 }
 
@@ -4644,7 +4652,7 @@ distance=10.0
     fn grid_follows_the_camera_without_shifting_the_major_lines() {
         for distance in [0.2, 8.0, 25.0] {
             let eye = Vec3::new(12345.0, 20.0, -6789.0);
-            let model = grid_model(eye, distance);
+            let model = grid_model(eye, distance).unwrap();
             let center = model.transform_point3(Vec3::ZERO);
             let step = grid_scale(distance);
             assert_eq!(center.y, 0.0);
@@ -4652,6 +4660,15 @@ distance=10.0
                 assert!((origin - camera).abs() <= 2.5 * step);
                 assert_eq!((origin / step).round() % 5.0, 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn grid_visibility_depends_on_height_above_or_below_the_plane_not_orbit_radius() {
+        for sign in [-1.0, 1.0] {
+            assert!(grid_model(Vec3::Y * (99.0 * sign), 500.0).is_some());
+            assert!(grid_model(Vec3::Y * (100.0 * sign), 1.0).is_none());
+            assert!(grid_model(Vec3::Y * (120.0 * sign), 1.0).is_none());
         }
     }
 
