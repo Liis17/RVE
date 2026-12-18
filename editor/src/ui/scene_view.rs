@@ -79,10 +79,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             &mut state.scene_view.debug_view,
             state.wireframe_supported,
         );
-        ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
-        ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
-        ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
-        ui.checkbox(&mut state.terrain_chunk_editing, "Edit Chunks");
+        egui::ComboBox::from_id_salt("scene_overlays")
+            .selected_text("Overlays")
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                ui.checkbox(&mut state.scene_view.show_grid, "Grid");
+                ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
+                ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
+                ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
+                ui.checkbox(&mut state.terrain_chunk_editing, "Edit Chunks");
+            });
     });
     if let Some(scene) = &mut state.scene {
         for entry in scene.terrains_mut().iter_mut() {

@@ -3552,6 +3552,34 @@ fn create_panel(ui: &mut egui::Ui, state: &mut EditorState) {
 }
 
 #[test]
+fn scene_overlays_toggle_independently_without_reopening_the_menu() {
+    let mut h = Harness::new();
+    assert!(h.state.scene_view.show_grid);
+    let labels = h.labels(Vec::new(), scene_view::show);
+    assert!(!labels.iter().any(|(text, _)| text == "Colliders"));
+    for name in [
+        "Overlays",
+        "Grid",
+        "Colliders",
+        "Audio Zones",
+        "Acoustics",
+        "Edit Chunks",
+    ] {
+        let labels = h.labels(Vec::new(), scene_view::show);
+        let (_, rect) = labels
+            .iter()
+            .find(|(text, _)| text == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        h.click(rect.center(), scene_view::show);
+    }
+    assert!(!h.state.scene_view.show_grid);
+    assert!(h.state.scene_view.show_colliders);
+    assert!(h.state.scene_view.show_audio_zones);
+    assert!(h.state.scene_view.show_acoustics);
+    assert!(h.state.terrain_chunk_editing);
+}
+
+#[test]
 fn create_menu_opens_material_and_shader_items_without_a_second_create_level() {
     let mut harness = Harness::new();
     let labels = harness.labels(Vec::new(), create_panel);

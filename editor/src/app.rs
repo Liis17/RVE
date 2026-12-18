@@ -2937,7 +2937,7 @@ fn render_scene_frame(
     let game_camera_id = state.game_camera.clone();
     // Сетка нужна только панели Scene вне Play-режима.
     let grid_camera_distance = scene_size
-        .filter(|_| !playing)
+        .filter(|_| !playing && state.scene_view.show_grid)
         .map(|_| state.camera.distance);
     let pending_frame = state.pending_frame.take();
     // Модель ещё разбирается в фоне: наведение камеры ждёт её готовности.
