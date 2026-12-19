@@ -1187,9 +1187,11 @@ fn file_name(path: &str) -> &str {
 }
 
 /// Плитка выбора текстуры: превью 64×64 и имя файла под ним.
+/// Превью запрашивается только для видимой плитки, чтобы длинный список
+/// не вытеснял LRU-кэш `PreviewCache` каждый кадр.
 fn texture_tile(
     ui: &mut egui::Ui,
-    texture: Option<egui::TextureId>,
+    texture: impl FnOnce() -> Option<egui::TextureId>,
     name: &str,
     selected: bool,
 ) -> egui::Response {
@@ -1203,6 +1205,7 @@ fn texture_tile(
         rect.min + egui::vec2(4.0, 4.0),
         egui::vec2(TEXTURE_TILE, TEXTURE_TILE),
     );
+    let texture = ui.is_rect_visible(rect).then(texture).flatten();
     match texture {
         Some(texture) => ui.painter().image(
             texture,
@@ -1293,13 +1296,15 @@ fn texture_field(
                         .show(ui, |ui| {
                             let options = std::iter::once(String::new()).chain(textures);
                             for (index, path) in options.enumerate() {
-                                let texture = (!path.is_empty())
-                                    .then(|| texture_preview(state, &path))
-                                    .flatten();
                                 let name = if path.is_empty() {
                                     "None"
                                 } else {
                                     file_name(&path)
+                                };
+                                let texture = || {
+                                    (!path.is_empty())
+                                        .then(|| texture_preview(state, &path))
+                                        .flatten()
                                 };
                                 let tile = texture_tile(ui, texture, name, path == current);
                                 if tile.on_hover_text(name_or_path(&path)).clicked() {
