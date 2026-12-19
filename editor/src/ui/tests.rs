@@ -426,17 +426,43 @@ fn dragging_the_scale_handle_changes_only_that_axis() {
 }
 
 #[test]
-fn secondary_drag_orbits_and_middle_drag_pans_without_touching_the_document() {
+fn secondary_drag_looks_in_place_and_middle_drag_pans_without_touching_the_document() {
     let (mut harness, _) = harness_with_cube();
     let revision = harness.scene().revision();
     let start = harness.state.camera;
     let (from, to) = (pos2(200.0, 200.0), pos2(300.0, 240.0));
     harness.drag(from, to, PointerButton::Secondary, scene_view::show);
     assert_ne!(harness.state.camera.yaw, start.yaw);
-    assert_eq!(harness.state.camera.target, start.target);
+    assert!(harness.state.camera.eye().distance(start.eye()) < 1e-5);
+    let after_look = harness.state.camera;
     harness.drag(from, to, PointerButton::Middle, scene_view::show);
-    assert_ne!(harness.state.camera.target, start.target);
+    assert_ne!(harness.state.camera.target, after_look.target);
     assert_eq!(harness.scene().revision(), revision);
+}
+
+#[test]
+fn free_flight_moves_without_mouse_motion_and_keeps_the_eye_fixed_after_stopping() {
+    let mut h = Harness::new();
+    let start = pos2(200.0, 200.0);
+    let before = h.state.camera;
+    h.panel(vec![Event::PointerMoved(start)], scene_view::show);
+    h.panel(
+        vec![button(start, PointerButton::Secondary, true)],
+        scene_view::show,
+    );
+    h.panel(vec![key(egui::Key::W)], scene_view::show);
+    let moved = h.state.camera;
+    assert!(moved.eye().distance(before.target) < before.distance);
+    let mut release = key(egui::Key::W);
+    if let Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    h.panel(
+        vec![release, Event::PointerMoved(pos2(300.0, 250.0))],
+        scene_view::show,
+    );
+    assert_ne!(h.state.camera.yaw, moved.yaw);
+    assert!(h.state.camera.eye().distance(moved.eye()) < 1e-5);
 }
 
 #[test]
@@ -2453,6 +2479,69 @@ fn project_tile_label_is_centered_under_its_tile() {
 }
 
 #[test]
+fn new_object_name_is_selected_once_even_under_a_hierarchy_filter() {
+    let mut h = Harness::new();
+    h.state.hierarchy_filter = "camera".to_owned();
+    h.state.create_object(&NewObject::Empty, Some("camera"));
+    let id = h.scene().selection().unwrap().to_owned();
+    h.panel(Vec::new(), hierarchy::show);
+    for part in ["Новый", " объект"] {
+        h.panel(vec![Event::Text(part.to_owned())], hierarchy::show);
+    }
+    h.panel(vec![key(egui::Key::Enter)], hierarchy::show);
+    assert_eq!(
+        h.scene().object(&id).unwrap().display_name(),
+        "Новый объект"
+    );
+    assert!(h.state.hierarchy_rename.is_none());
+}
+
+#[test]
+fn leaving_a_new_object_name_untouched_keeps_the_default_without_an_edit() {
+    let mut h = Harness::new();
+    h.state.create_object(&NewObject::PointLight, None);
+    let id = h.scene().selection().unwrap().to_owned();
+    let revision = h.scene().revision();
+    h.panel(Vec::new(), hierarchy::show);
+    assert!(h.state.hierarchy_rename.is_some());
+    h.click(pos2(600.0, 600.0), hierarchy::show);
+    assert!(h.state.hierarchy_rename.is_none());
+    assert_eq!(h.scene().object(&id).unwrap().display_name(), "Point Light");
+    assert_eq!(h.scene().revision(), revision);
+}
+
+#[test]
+fn new_project_entries_replace_the_default_name_only_on_first_input() {
+    use project_panel::ProjectDialog;
+    let mut h = Harness::new();
+    let panel: Panel = |ui, state| project_panel::show_dialog(ui.ctx(), state);
+    for dialog in [
+        ProjectDialog::NewMaterial {
+            folder: String::new(),
+            name: "New Material".into(),
+        },
+        ProjectDialog::NewFolder {
+            folder: String::new(),
+            name: "Папка".into(),
+        },
+    ] {
+        h.state.project_dialog = Some(dialog);
+        h.panel(Vec::new(), panel);
+        for part in ["Тест", " 2"] {
+            h.panel(vec![Event::Text(part.to_owned())], panel);
+        }
+        match h.state.project_dialog.as_ref().unwrap() {
+            ProjectDialog::NewMaterial { name, .. } | ProjectDialog::NewFolder { name, .. } => {
+                assert_eq!(name, "Тест 2")
+            }
+            _ => unreachable!(),
+        }
+        h.panel(vec![key(egui::Key::Escape)], panel);
+        h.panel(Vec::new(), panel);
+    }
+}
+
+#[test]
 fn clicking_elsewhere_commits_the_hierarchy_rename_once() {
     let mut harness = Harness::new();
     harness.scene_mut().select(Some("camera"));
@@ -3411,6 +3500,85 @@ fn material_property_reset_writes_the_asset_file() {
     assert!(saved.contains("base_color"), "{saved}");
 }
 
+fn material_texture_fixture() -> (ProjectFixture, Harness) {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset(
+        "materials/test.rvemat",
+        &engine_scene::MaterialAsset::default().to_toml().unwrap(),
+    );
+    fixture.write_asset("textures/brick.png", "");
+    fixture.write_asset("models/a.fbx", "");
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+    harness.state.inspected_asset = Some("materials/test.rvemat".to_owned());
+    (fixture, harness)
+}
+
+fn saved_material(fixture: &ProjectFixture) -> String {
+    std::fs::read_to_string(fixture.0.join("Assets/materials/test.rvemat")).unwrap()
+}
+
+#[test]
+fn material_rows_align_reset_buttons_at_the_right_edge() {
+    let (_fixture, mut harness) = material_texture_fixture();
+    let labels = inspector_frame(&mut harness, Vec::new());
+    let resets = labels
+        .iter()
+        .filter(|(text, _)| text == "↺")
+        .map(|(_, at)| at.x)
+        .collect::<Vec<_>>();
+    assert!(resets.len() > 3, "{labels:?}");
+    assert!(
+        resets.iter().all(|x| (x - resets[0]).abs() < 0.5),
+        "{resets:?}"
+    );
+    let label = position_of(&labels, "base color texture");
+    assert!(resets[0] - label.x > 150.0, "{label:?} {resets:?}");
+}
+
+#[test]
+fn material_texture_field_accepts_only_textures_dropped_from_project() {
+    let (fixture, mut harness) = material_texture_fixture();
+    let labels = inspector_frame(&mut harness, Vec::new());
+    let field = position_of(&labels, "None");
+
+    drop_payload(&mut harness, field, AssetDrag("models/a.fbx".to_owned()));
+    inspector_frame(&mut harness, Vec::new());
+    assert!(!saved_material(&fixture).contains("models/a.fbx"));
+
+    drop_payload(
+        &mut harness,
+        field,
+        AssetDrag("textures/brick.png".to_owned()),
+    );
+    inspector_frame(&mut harness, Vec::new());
+    let saved = saved_material(&fixture);
+    assert!(
+        saved.contains("base_color_texture = \"textures/brick.png\""),
+        "{saved}"
+    );
+}
+
+#[test]
+fn material_texture_picker_shows_a_tile_grid_and_assigns_the_clicked_texture() {
+    let (fixture, mut harness) = material_texture_fixture();
+    let labels = inspector_frame(&mut harness, Vec::new());
+    let field = position_of(&labels, "None");
+    inspector_click(&mut harness, field);
+    let popup = inspector_frame(&mut harness, Vec::new());
+    let tile = position_of(&popup, "brick.png");
+    assert!(
+        !popup.iter().any(|(text, _)| text == "a.fbx"),
+        "only textures are offered: {popup:?}"
+    );
+    inspector_click(&mut harness, tile);
+    let saved = saved_material(&fixture);
+    assert!(
+        saved.contains("base_color_texture = \"textures/brick.png\""),
+        "{saved}"
+    );
+}
+
 fn jpeg_fixture() -> (ProjectFixture, Harness) {
     let fixture = ProjectFixture::new("");
     let folder = fixture.0.join("Assets/textures");
@@ -3620,6 +3788,34 @@ fn material_preview_without_a_selected_asset_shows_a_hint_instead_of_an_old_imag
 
 fn create_panel(ui: &mut egui::Ui, state: &mut EditorState) {
     crate::ui::project_panel::create_menu(ui, state, String::new());
+}
+
+#[test]
+fn scene_overlays_toggle_independently_without_reopening_the_menu() {
+    let mut h = Harness::new();
+    assert!(h.state.scene_view.show_grid);
+    let labels = h.labels(Vec::new(), scene_view::show);
+    assert!(!labels.iter().any(|(text, _)| text == "Colliders"));
+    for name in [
+        "Overlays",
+        "Grid",
+        "Colliders",
+        "Audio Zones",
+        "Acoustics",
+        "Edit Chunks",
+    ] {
+        let labels = h.labels(Vec::new(), scene_view::show);
+        let (_, rect) = labels
+            .iter()
+            .find(|(text, _)| text == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        h.click(rect.center(), scene_view::show);
+    }
+    assert!(!h.state.scene_view.show_grid);
+    assert!(h.state.scene_view.show_colliders);
+    assert!(h.state.scene_view.show_audio_zones);
+    assert!(h.state.scene_view.show_acoustics);
+    assert!(h.state.terrain_chunk_editing);
 }
 
 #[test]

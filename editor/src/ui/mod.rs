@@ -24,6 +24,25 @@ use crate::layout::{EditorTabs, Tab};
 use crate::state::{Action, AssetDrag, EditorState};
 use egui_dock::{DockArea, DockState, Style};
 
+fn select_name(output: &mut egui::text_edit::TextEditOutput) {
+    let response = &output.response;
+    response.request_focus();
+    output
+        .state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::select_all(&output.galley)));
+    output.state.clone().store(&response.ctx, response.id);
+}
+
+fn new_name_field(ui: &mut egui::Ui, name: &mut String) {
+    let id = ui.make_persistent_id("new_name");
+    let opening = ui.ctx().read_response(id).is_none();
+    let mut output = egui::TextEdit::singleline(name).id(id).show(ui);
+    if opening {
+        select_name(&mut output);
+    }
+}
+
 /// Строит весь интерфейс кадра.
 #[cfg(test)]
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState, dock: &mut DockState<Tab>) {
@@ -130,7 +149,7 @@ fn show_new_project_dialog(ctx: &egui::Context, state: &mut EditorState) {
         ui.set_min_width(420.0);
         ui.heading("New Project");
         ui.label("Project name");
-        ui.text_edit_singleline(&mut dialog.name);
+        new_name_field(ui, &mut dialog.name);
         ui.add_space(6.0);
         ui.label("Parent folder");
         ui.horizontal(|ui| {
