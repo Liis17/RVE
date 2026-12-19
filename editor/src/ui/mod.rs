@@ -24,6 +24,20 @@ use crate::layout::{EditorTabs, Tab};
 use crate::state::{Action, AssetDrag, EditorState};
 use egui_dock::{DockArea, DockState, Style};
 
+/// Единый цвет выделения элементов Project и Hierarchy, не меняет тему остальных панелей.
+const ITEM_SELECTION: egui::Color32 = egui::Color32::from_rgb(0x70, 0x4b, 0x34);
+
+fn paint_marquee(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter()
+        .rect_filled(rect, 0.0, ITEM_SELECTION.gamma_multiply(0.3));
+    ui.painter().rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, ITEM_SELECTION),
+        egui::StrokeKind::Inside,
+    );
+}
+
 fn select_name(output: &mut egui::text_edit::TextEditOutput) {
     let response = &output.response;
     response.request_focus();

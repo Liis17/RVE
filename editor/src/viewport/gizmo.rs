@@ -65,6 +65,13 @@ fn snap(value: f32, step: Option<f32>) -> f32 {
 /// Мировое положение и единичные оси гизмо объекта.
 pub fn gizmo_axes(world: Mat4, tool: GizmoTool, space: GizmoSpace) -> (Vec3, [Vec3; 3]) {
     let (_, rotation, translation) = world.to_scale_rotation_translation();
+    // При неравномерном масштабе предка мировая матрица может содержать shear.
+    // Декомпозиция не гарантирует единичный кватернион; гизмо нужен ортонормальный базис.
+    let rotation = if rotation.is_finite() && rotation.length_squared() > f32::EPSILON {
+        rotation.normalize()
+    } else {
+        Quat::IDENTITY
+    };
     let axes = if space == GizmoSpace::Global && tool != GizmoTool::Scale {
         [Vec3::X, Vec3::Y, Vec3::Z]
     } else {
@@ -117,65 +124,192 @@ pub struct DragTarget {
     pub world_position: Vec3,
 }
 
-/// Перетаскивание гизмо: всё считается от начальных трансформаций, ошибки не накапливаются.
-///
-/// Группа перемещается на общий мировой сдвиг и поворачивается вокруг центра гизмо,
-/// а масштаб меняется у каждого объекта по его локальной оси без сдвига положений.
+/// Ручка плоскости задаётся номером её нормали (0 → YZ, 1 → ZX, 2 → XY).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GizmoHandle {
+    Axis(usize),
+    Plane(usize),
+    Uniform,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GizmoFrame {
+    pub origin: Vec3,
+    pub axes: [Vec3; 3],
+    pub length: f32,
+}
+
+impl GizmoFrame {
+    pub fn tangents(self, normal: usize) -> (Vec3, Vec3) {
+        (self.axes[(normal + 1) % 3], self.axes[(normal + 2) % 3])
+    }
+}
+
+/// Пересечение впереди начала луча; почти параллельный луч не задаёт устойчивой точки.
+fn plane_point(ray: Ray, center: Vec3, normal: Vec3) -> Option<Vec3> {
+    let cosine = ray.direction.dot(normal);
+    if cosine.abs() < 1e-5 {
+        return None;
+    }
+    let t = (center - ray.origin).dot(normal) / cosine;
+    let point = ray.origin + t * ray.direction;
+    (t >= 0.0 && point.is_finite()).then_some(point)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Motion {
+    Linear {
+        direction: Vec3,
+        grab: f32,
+    },
+    Plane {
+        normal: usize,
+        grab: Vec3,
+    },
+    Ring {
+        axis: Vec3,
+        reference: Vec3,
+    },
+    // При виде с ребра кольцо становится отрезком. Перемещение вдоль него задаёт угол.
+    EdgeRing {
+        axis: Vec3,
+        tangent: Vec3,
+        grab: f32,
+    },
+}
+
+/// Все значения отсчитываются от нажатия, а не от предыдущего кадра. Групповое
+/// перемещение и поворот работают в мире, масштаб у каждого объекта остаётся локальным.
 #[derive(Clone, Debug)]
 pub struct GizmoDrag {
     pub tool: GizmoTool,
-    pub axis_index: usize,
-    origin: Vec3,
-    axis: Vec3,
-    /// Параметр на оси или начальный вектор кольца относительно центра.
-    start_parameter: f32,
-    ring_reference: Vec3,
-    /// Длина ручки в мире; по ней перевод смещения в масштаб.
-    handle_length: f32,
+    pub handle: GizmoHandle,
+    pub frame: GizmoFrame,
+    motion: Motion,
     targets: Vec<DragTarget>,
 }
 
 impl GizmoDrag {
-    /// Начинает перетаскивание; `None`, если ось смотрит точно в камеру.
+    /// Для поворота приходит луч ортографической накладки колец; у остальных ручек
+    /// луч перспективной Scene. Диагональ экрана задаёт жест центральной ручки Scale.
     pub fn begin(
         tool: GizmoTool,
-        axis_index: usize,
+        handle: GizmoHandle,
         ray: Ray,
-        (origin, axis): (Vec3, Vec3),
-        handle_length: f32,
+        frame: GizmoFrame,
+        screen_diagonal: Vec3,
         targets: Vec<DragTarget>,
     ) -> Option<Self> {
-        let (start_parameter, ring_reference) = match tool {
-            GizmoTool::Move | GizmoTool::Scale => {
-                (closest_axis_parameter(ray, origin, axis)?, Vec3::ZERO)
+        if frame.length <= 1e-5 || !frame.length.is_finite() || targets.is_empty() {
+            return None;
+        }
+        let linear = |direction| {
+            Some(Motion::Linear {
+                direction,
+                grab: closest_axis_parameter(ray, frame.origin, direction)?,
+            })
+        };
+        let motion = match (tool, handle) {
+            (GizmoTool::Move | GizmoTool::Scale, GizmoHandle::Axis(i)) => {
+                linear(*frame.axes.get(i)?)?
             }
-            GizmoTool::Rotate => {
-                let denominator = ray.direction.dot(axis);
-                if denominator.abs() < 1e-5 {
-                    return None;
+            (GizmoTool::Scale, GizmoHandle::Uniform) => linear(screen_diagonal.try_normalize()?)?,
+            (GizmoTool::Move, GizmoHandle::Plane(i)) => Motion::Plane {
+                normal: i,
+                grab: plane_point(ray, frame.origin, *frame.axes.get(i)?)?,
+            },
+            (GizmoTool::Rotate, GizmoHandle::Axis(i)) => {
+                let axis = *frame.axes.get(i)?;
+                if ray.direction.dot(axis).abs() < 0.06 {
+                    let tangent = ray.direction.cross(axis).try_normalize()?;
+                    Motion::EdgeRing {
+                        axis,
+                        tangent,
+                        grab: closest_axis_parameter(ray, frame.origin, tangent)?,
+                    }
+                } else {
+                    let reference =
+                        (plane_point(ray, frame.origin, axis)? - frame.origin).try_normalize()?;
+                    Motion::Ring { axis, reference }
                 }
-                let t = (origin - ray.origin).dot(axis) / denominator;
-                let reference = ray.origin + ray.direction * t - origin;
-                if reference.length_squared() < 1e-10 {
-                    return None;
-                }
-                (0.0, reference.normalize())
             }
+            _ => return None,
         };
         Some(Self {
             tool,
-            axis_index,
-            origin,
-            axis,
-            start_parameter,
-            ring_reference,
-            handle_length,
+            handle,
+            frame,
+            motion,
             targets,
         })
     }
 
-    /// Новые локальные трансформации объектов для текущего луча курсора;
-    /// `step` — шаг привязки из `SnapSettings::step`.
+    fn linear_offset(&self, ray: Ray) -> Option<f32> {
+        let Motion::Linear { direction, grab } = self.motion else {
+            return None;
+        };
+        Some(closest_axis_parameter(ray, self.frame.origin, direction)? - grab)
+    }
+
+    fn move_delta(&self, ray: Ray, step: Option<f32>) -> Option<Vec3> {
+        match self.motion {
+            Motion::Linear { direction, .. } => {
+                Some(direction * snap(self.linear_offset(ray)?, step))
+            }
+            Motion::Plane { normal, grab } => {
+                let offset = plane_point(ray, self.frame.origin, self.frame.axes[normal])? - grab;
+                let (a, b) = self.frame.tangents(normal);
+                Some(a * snap(offset.dot(a), step) + b * snap(offset.dot(b), step))
+            }
+            _ => None,
+        }
+    }
+
+    fn scale_factor(&self, ray: Ray, step: Option<f32>) -> Option<f32> {
+        let change = self.linear_offset(ray)? / self.frame.length;
+        if self.handle != GizmoHandle::Uniform {
+            return Some(1.0 + change);
+        }
+        // Защёлкиваем общий множитель, а не три компоненты: не искажаем пропорции,
+        // даже если исходные масштабы различны, отрицательны или выделена группа.
+        let floor = self
+            .targets
+            .iter()
+            .flat_map(|t| t.start.scale)
+            .filter(|v| *v != 0.0)
+            .map(|v| (MIN_SCALE / v.abs()).min(1.0))
+            .fold(MIN_SCALE, f32::max);
+        Some((1.0 + snap(change, step)).max(floor))
+    }
+
+    /// Удлинение ручек рисуется относительно начального гизмо. У осевой ручки
+    /// учитываются та же привязка и ограничение у нуля, что и у выбранного объекта.
+    pub fn display_scales(&self, ray: Ray, step: Option<f32>, active: &str) -> [f32; 3] {
+        let mut factors = [1.0; 3];
+        if self.tool == GizmoTool::Scale
+            && let Some(factor) = self.scale_factor(ray, step)
+        {
+            match self.handle {
+                GizmoHandle::Axis(i) => {
+                    let targets = &self.targets;
+                    let start = targets
+                        .iter()
+                        .find(|t| t.id == active)
+                        .unwrap_or(&targets[0])
+                        .start;
+                    factors[i] = if start.scale[i] != 0.0 {
+                        scale_snapped(start, i, factor, step).scale[i] / start.scale[i]
+                    } else {
+                        factor.max(MIN_SCALE)
+                    };
+                }
+                GizmoHandle::Uniform => factors.fill(factor),
+                GizmoHandle::Plane(_) => {}
+            }
+        }
+        factors
+    }
+
     pub fn update(&self, ray: Ray, step: Option<f32>) -> Option<Vec<(String, SceneTransform)>> {
         let apply = |change: &dyn Fn(&DragTarget) -> SceneTransform| {
             self.targets
@@ -185,28 +319,46 @@ impl GizmoDrag {
         };
         match self.tool {
             GizmoTool::Move => {
-                let t = closest_axis_parameter(ray, self.origin, self.axis)?;
-                let delta = self.axis * snap(t - self.start_parameter, step);
+                let delta = self.move_delta(ray, step)?;
                 Some(apply(&|target| {
                     translate(target.start, target.parent_world, delta)
                 }))
             }
             GizmoTool::Rotate => {
-                let angle = ring_angle(ray, self.origin, self.axis, self.ring_reference)?;
-                let rotation = Quat::from_axis_angle(self.axis, snap(angle, step));
+                let (axis, angle) = match self.motion {
+                    Motion::Ring { axis, reference } => {
+                        (axis, ring_angle(ray, self.frame.origin, axis, reference)?)
+                    }
+                    Motion::EdgeRing {
+                        axis,
+                        tangent,
+                        grab,
+                    } => (
+                        axis,
+                        (closest_axis_parameter(ray, self.frame.origin, tangent)? - grab)
+                            / self.frame.length,
+                    ),
+                    _ => return None,
+                };
+                let rotation = Quat::from_axis_angle(axis, snap(angle, step));
                 Some(apply(&|target| {
                     let rotated = rotate(target.start, target.parent_world, rotation);
-                    let offset = target.world_position - self.origin;
-                    let moved = rotation * offset - offset;
-                    translate(rotated, target.parent_world, moved)
+                    let offset = target.world_position - self.frame.origin;
+                    translate(rotated, target.parent_world, rotation * offset - offset)
                 }))
             }
             GizmoTool::Scale => {
-                let t = closest_axis_parameter(ray, self.origin, self.axis)?;
-                let factor = 1.0 + (t - self.start_parameter) / self.handle_length.max(1e-4);
-                Some(apply(&|target| {
-                    scale_snapped(target.start, self.axis_index, factor, step)
-                }))
+                let factor = self.scale_factor(ray, step)?;
+                match self.handle {
+                    GizmoHandle::Axis(i) => {
+                        Some(apply(&|t| scale_snapped(t.start, i, factor, step)))
+                    }
+                    GizmoHandle::Uniform => Some(apply(&|t| SceneTransform {
+                        scale: t.start.scale.map(|v| v * factor),
+                        ..t.start
+                    })),
+                    _ => None,
+                }
             }
         }
     }
@@ -411,9 +563,33 @@ mod tests {
         }
     }
 
+    fn begin_axis(
+        tool: GizmoTool,
+        i: usize,
+        ray: Ray,
+        (origin, axis): (Vec3, Vec3),
+        length: f32,
+        targets: Vec<DragTarget>,
+    ) -> Option<GizmoDrag> {
+        let mut axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        axes[i] = axis;
+        GizmoDrag::begin(
+            tool,
+            GizmoHandle::Axis(i),
+            ray,
+            GizmoFrame {
+                origin,
+                axes,
+                length,
+            },
+            Vec3::X,
+            targets,
+        )
+    }
+
     fn drag(tool: GizmoTool, axis: Vec3, ray: Ray) -> GizmoDrag {
         let targets = vec![target("a", SceneTransform::default())];
-        GizmoDrag::begin(tool, 0, ray, (Vec3::ZERO, axis), 2.0, targets).unwrap()
+        begin_axis(tool, 0, ray, (Vec3::ZERO, axis), 2.0, targets).unwrap()
     }
 
     #[test]
@@ -491,7 +667,7 @@ mod tests {
             rotation: [0.0, 0.0, 10.0],
             ..SceneTransform::default()
         };
-        let local = GizmoDrag::begin(
+        let local = begin_axis(
             GizmoTool::Rotate,
             2,
             grab,
@@ -521,7 +697,7 @@ mod tests {
 
     #[test]
     fn dragging_an_axis_pointing_at_the_camera_cannot_start() {
-        let started = GizmoDrag::begin(
+        let started = begin_axis(
             GizmoTool::Move,
             2,
             ray_at(0.0),
@@ -542,7 +718,7 @@ mod tests {
     fn group_drag(tool: GizmoTool, axis_index: usize, axis: Vec3, grab: Ray) -> GizmoDrag {
         // Центр гизмо — среднее положение группы.
         let targets = vec![target("left", at(-2.0, 0.0)), target("right", at(2.0, 0.0))];
-        GizmoDrag::begin(tool, axis_index, grab, (Vec3::ZERO, axis), 2.0, targets).unwrap()
+        begin_axis(tool, axis_index, grab, (Vec3::ZERO, axis), 2.0, targets).unwrap()
     }
 
     #[test]
@@ -611,6 +787,46 @@ mod tests {
         for ((_, transform), x) in scaled.iter().zip([-2.0, 2.0]) {
             assert!((transform.scale[0] - 2.0).abs() < 1e-4);
             assert_eq!(transform.position, [x, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn uniform_scale_uses_one_signed_proportion_even_with_snap_or_group_clamping() {
+        let a = SceneTransform {
+            scale: [2.0, -3.0, 4.0],
+            ..Default::default()
+        };
+        let b = SceneTransform {
+            scale: [0.02, 1.0, 5.0],
+            ..Default::default()
+        };
+        let frame = GizmoFrame {
+            origin: Vec3::ZERO,
+            axes: [Vec3::X, Vec3::Y, Vec3::Z],
+            length: 2.0,
+        };
+        let drag = GizmoDrag::begin(
+            GizmoTool::Scale,
+            GizmoHandle::Uniform,
+            ray_at(0.0),
+            frame,
+            Vec3::X,
+            vec![target("a", a), target("b", b)],
+        )
+        .unwrap();
+        for (x, expected) in [(1.13, 1.6), (-99.0, 0.05), (0.0, 1.0)] {
+            let poses = drag.update(ray_at(x), Some(0.2)).unwrap();
+            for ((_, pose), start) in poses.iter().zip([a, b]) {
+                assert_near(
+                    Vec3::from_array(pose.scale),
+                    Vec3::from_array(start.scale) * expected,
+                );
+                assert_eq!(pose.position, start.position);
+            }
+            assert_near(
+                Vec3::from_array(drag.display_scales(ray_at(x), Some(0.2), "a")),
+                Vec3::splat(expected),
+            );
         }
     }
 }

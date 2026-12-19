@@ -248,17 +248,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                     );
                     state.project_selection = state.project_files.paths.first().cloned();
                     state.inspected_asset = None;
-                    ui.painter().rect_filled(
-                        rect,
-                        0.0,
-                        ui.visuals().selection.bg_fill.gamma_multiply(0.2),
-                    );
-                    ui.painter().rect_stroke(
-                        rect,
-                        0.0,
-                        ui.visuals().selection.stroke,
-                        egui::StrokeKind::Inside,
-                    );
+                    super::paint_marquee(ui, rect);
                 }
                 if ui.input(|i| !i.pointer.primary_down()) {
                     state.project_files.marquee = None;
@@ -442,13 +432,15 @@ fn folder_button(
                 egui::vec2(size, size),
             ))
         });
-    ui.add(
-        egui::Button::opt_image_and_text(image, Some(name.into()))
-            .selected(selected)
-            .frame_when_inactive(selected)
-            .frame(true)
-            .sense(egui::Sense::click_and_drag()),
-    )
+    let button = egui::Button::opt_image_and_text(image, Some(name.into()))
+        .selected(selected)
+        .frame_when_inactive(selected)
+        .sense(egui::Sense::click_and_drag());
+    ui.add(if selected {
+        button.fill(super::ITEM_SELECTION)
+    } else {
+        button
+    })
 }
 
 fn folder_tree<'a>(
@@ -467,8 +459,7 @@ fn folder_tree<'a>(
                 .show_header(ui, |ui| {
                     let response = folder_button(ui, state, &entry.name, has_children, selected);
                     response.context_menu(|ui| {
-                        create_menu(ui, state, entry.path.clone());
-                        folder_actions(ui, state, &entry.path);
+                        entry_menu(ui, state, entry);
                     });
                     rows.push((entry, response));
                 })
@@ -481,8 +472,7 @@ fn folder_tree<'a>(
                 })
                 .inner;
             response.context_menu(|ui| {
-                create_menu(ui, state, entry.path.clone());
-                folder_actions(ui, state, &entry.path);
+                entry_menu(ui, state, entry);
             });
             rows.push((entry, response));
         }
@@ -658,18 +648,12 @@ fn tile(
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&response);
         let painter = ui.painter();
-        if response.hovered() {
-            painter.rect_filled(rect, 4.0, visuals.bg_fill);
-        }
         if state.project_files.paths.contains(&entry.path)
             || state.project_selection.as_deref() == Some(entry.path.as_str())
         {
-            painter.rect_stroke(
-                rect,
-                4.0,
-                ui.visuals().selection.stroke,
-                egui::StrokeKind::Inside,
-            );
+            painter.rect_filled(rect, 4.0, super::ITEM_SELECTION);
+        } else if response.hovered() {
+            painter.rect_filled(rect, 4.0, visuals.bg_fill);
         }
         let image_rect = egui::Rect::from_min_size(
             rect.min + egui::vec2(16.0, 4.0),
@@ -768,30 +752,32 @@ fn tile(
         }
     }
     entry_interaction(ui, state, entry, &response, ordered);
-    response.context_menu(|ui| {
-        let target = create_target(Some(entry), &state.current_folder);
-        create_menu(ui, state, target.clone());
-        folder_actions(ui, state, &target);
-        ui.separator();
-        if ui.button("Rename").clicked() {
-            let references = find_references(state, &entry.path);
-            state.project_dialog = Some(ProjectDialog::Rename {
-                path: entry.path.clone(),
-                name: entry.name.clone(),
-                update_references: !references.is_empty(),
-                references,
-            });
-        }
-        if ui.button("Delete").clicked() {
-            let paths = if state.project_files.paths.contains(&entry.path) {
-                state.project_files.paths.iter().cloned().collect()
-            } else {
-                vec![entry.path.clone()]
-            };
-            request_delete(state, paths);
-        }
-    });
+    response.context_menu(|ui| entry_menu(ui, state, entry));
     rect
+}
+
+fn entry_menu(ui: &mut egui::Ui, state: &mut EditorState, entry: &AssetEntry) {
+    let target = create_target(Some(entry), &state.current_folder);
+    create_menu(ui, state, target.clone());
+    folder_actions(ui, state, &target);
+    ui.separator();
+    if ui.button("Rename").clicked() {
+        let references = find_references(state, &entry.path);
+        state.project_dialog = Some(ProjectDialog::Rename {
+            path: entry.path.clone(),
+            name: entry.name.clone(),
+            update_references: !references.is_empty(),
+            references,
+        });
+    }
+    if ui.button("Delete").clicked() {
+        let paths = if state.project_files.paths.contains(&entry.path) {
+            state.project_files.paths.iter().cloned().collect()
+        } else {
+            vec![entry.path.clone()]
+        };
+        request_delete(state, paths);
+    }
 }
 
 /// Снимок выбранных ресурсов и их ссылок для общего диалога корзины.

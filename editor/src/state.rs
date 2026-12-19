@@ -314,6 +314,7 @@ pub struct EditorState {
     pub console_open: bool,
     /// Строки поиска панелей Hierarchy и Project.
     pub hierarchy_filter: String,
+    pub hierarchy_selection: crate::ui::hierarchy::HierarchySelection,
     pub project_filter: String,
     /// Компонент, скопированный в Inspector для вставки в объекты.
     pub component_clipboard: Option<Component>,
@@ -435,6 +436,7 @@ impl EditorState {
             text_focused_last_frame: false,
             console_open: false,
             hierarchy_filter: String::new(),
+            hierarchy_selection: Default::default(),
             project_filter: String::new(),
             component_clipboard: None,
             previews: PreviewCache::default(),
@@ -497,6 +499,7 @@ impl EditorState {
     pub fn enter_play(&mut self, session: PlaySession) {
         self.play = Some(session);
         self.gizmo_drag = None;
+        self.hierarchy_selection = Default::default();
         self.hierarchy_rename = None;
         self.hierarchy_rename_focus = None;
     }
@@ -720,6 +723,7 @@ impl EditorState {
         self.edit_world = None;
         self.camera_settings_error_revision = None;
         self.gizmo_drag = None;
+        self.hierarchy_selection = Default::default();
         self.hierarchy_rename = None;
         self.game_camera = None;
         self.pending_frame = None;

@@ -684,6 +684,16 @@ impl EditorScene {
             .collect();
     }
 
+    /// Массовая замена за один проход; активный объект остаётся последним.
+    pub fn select_many(&mut self, ids: Vec<String>) {
+        let mut selectable: HashSet<&str> =
+            self.view().objects.iter().map(|o| o.id.as_str()).collect();
+        self.selection = ids
+            .into_iter()
+            .filter(|id| selectable.remove(id.as_str()))
+            .collect();
+    }
+
     /// Добавляет объект к выделению и делает его активным.
     pub fn add_to_selection(&mut self, id: &str) {
         if self.object(id).is_some() {

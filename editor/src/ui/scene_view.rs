@@ -1,5 +1,8 @@
 //! Панель Scene: изображение сцены, камера редактора, выделение и гизмо.
 
+mod transform_handles;
+use transform_handles::{Projected, View as HandleView};
+
 use super::game_view;
 use crate::play_cursor::MotionSource;
 use crate::state::{AssetDrag, EditorState, ViewCommand};
@@ -8,7 +11,7 @@ use crate::viewport::colliders::{
     ColliderWire, WireSource, WireStyle, acoustic_probes_wire, acoustic_shape_wire,
     audio_zone_wire, source_wires,
 };
-use crate::viewport::gizmo::{DragTarget, GizmoDrag, GizmoTool, gizmo_axes};
+use crate::viewport::gizmo::{DragTarget, GizmoDrag, GizmoFrame, GizmoTool, gizmo_axes};
 use crate::viewport::picking::{nearest_hit, ray_model_cached};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use engine_physics::object_world_transform;
@@ -23,9 +26,7 @@ pub(super) const AXIS_COLORS: [Color32; 3] = [
 const ACTIVE_COLOR: Color32 = Color32::from_rgb(250, 220, 90);
 /// Длина ручки — доля расстояния до камеры: гизмо сохраняет размер на экране.
 const HANDLE_SCREEN_FRACTION: f32 = 0.18;
-const HANDLE_HIT_POINTS: f32 = 8.0;
 const MARKER_HIT_POINTS: f32 = 12.0;
-const RING_SEGMENTS: usize = 64;
 const FLY_UNITS_PER_SECOND: f32 = 6.0;
 /// Брошенная модель ложится на пол не дальше этого числа расстояний до цели камеры.
 const MAX_DROP_DISTANCE_FACTOR: f32 = 10.0;
@@ -846,170 +847,74 @@ fn handle_gizmo(
     let eye = state.camera.eye();
     let handle = origin.distance(eye) * HANDLE_SCREEN_FRACTION;
     let pointer = ui.input(|input| input.pointer.latest_pos());
-
-    // Завершение или продолжение активного перетаскивания.
-    if let Some(drag) = state.gizmo_drag.clone() {
-        let snapping = state.snap.enabled || ui.input(|input| input.modifiers.command);
-        let step = snapping.then(|| state.snap.step(drag.tool));
-        if !ui.input(|input| input.pointer.primary_down()) {
-            state.gizmo_drag = None;
-            if let Some(scene) = &mut state.scene {
-                scene.end_continuous_edit();
-            }
-        } else if let Some(pointer) = pointer
-            && let Some(ray) = pointer_ray(view_projection, rect, pointer)
+    let view = HandleView {
+        matrix: view_projection,
+        rect,
+    };
+    let frame = GizmoFrame {
+        origin,
+        axes,
+        length: handle,
+    };
+    let starting = response.drag_started_by(egui::PointerButton::Primary);
+    let probe = if starting {
+        ui.input(|i| i.pointer.press_origin())
+    } else {
+        pointer
+    };
+    let idle = Projected::new(state.tool, frame, [1.0; 3], view);
+    let hovered = state.gizmo_drag.as_ref().map(|d| d.handle).or_else(|| {
+        probe
+            .filter(|p| rect.contains(*p) && (starting || !response.dragged()))
+            .and_then(|p| idle.hit(p))
+    });
+    if state.gizmo_drag.is_none()
+        && starting
+        && !ui.input(|i| i.modifiers.alt)
+        && let (Some(handle), Some(ray)) =
+            (hovered, probe.and_then(|p| view.ray(state.tool, frame, p)))
+    {
+        state.gizmo_drag = GizmoDrag::begin(
+            state.tool,
+            handle,
+            ray,
+            frame,
+            state.camera.right() + state.camera.up(),
+            targets,
+        );
+    }
+    let painter = ui.painter_at(rect);
+    if let Some(drag) = state.gizmo_drag.take() {
+        let step = (state.snap.enabled || ui.input(|i| i.modifiers.command))
+            .then(|| state.snap.step(drag.tool));
+        let mut scales = [1.0; 3];
+        let down = ui.input(|i| i.pointer.primary_down());
+        if (down || ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)))
+            && let Some(ray) = pointer.and_then(|p| view.ray(drag.tool, drag.frame, p))
             && let Some(transforms) = drag.update(ray, step)
         {
             let key = format!("{selection}/gizmo");
             state.edit_scene(|scene| scene.set_transforms(&transforms, Some(&key)));
+            scales = drag.display_scales(ray, step, &selection);
         }
-    }
-
-    // Перетаскивание начинается с порогом; ручка определяется по точке нажатия, а не по курсору.
-    let drag_starting = response.drag_started_by(egui::PointerButton::Primary);
-    let press_origin = ui.input(|input| input.pointer.press_origin());
-    let probe = if drag_starting { press_origin } else { pointer };
-    let hovered = match (&state.gizmo_drag, probe) {
-        (Some(drag), _) => Some(drag.axis_index),
-        (None, Some(pointer))
-            if rect.contains(pointer) && (drag_starting || !response.dragged()) =>
-        {
-            hovered_axis(
-                state.tool,
-                pointer,
-                origin,
-                &axes,
-                handle,
-                view_projection,
-                rect,
-            )
-        }
-        _ => None,
-    };
-    draw_gizmo(
-        ui,
-        state.tool,
-        origin,
-        &axes,
-        handle,
-        hovered,
-        view_projection,
-        rect,
-    );
-
-    if state.gizmo_drag.is_none()
-        && drag_starting
-        && !ui.input(|input| input.modifiers.alt)
-        && let Some(axis_index) = hovered
-        && let Some(pointer) = press_origin
-        && let Some(ray) = pointer_ray(view_projection, rect, pointer)
-    {
-        state.gizmo_drag = GizmoDrag::begin(
-            state.tool,
-            axis_index,
-            ray,
-            (origin, axes[axis_index]),
-            handle,
-            targets,
-        );
-    }
-    state.gizmo_drag.is_some() || hovered.is_some()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn hovered_axis(
-    tool: GizmoTool,
-    pointer: Pos2,
-    origin: Vec3,
-    axes: &[Vec3; 3],
-    handle: f32,
-    view_projection: Mat4,
-    rect: Rect,
-) -> Option<usize> {
-    let mut best = None;
-    let mut best_distance = HANDLE_HIT_POINTS;
-    for (index, axis) in axes.iter().enumerate() {
-        let distance = match tool {
-            GizmoTool::Move | GizmoTool::Scale => {
-                let start = to_screen(view_projection, rect, origin);
-                let end = to_screen(view_projection, rect, origin + *axis * handle);
-                match (start, end) {
-                    (Some(start), Some(end)) => distance_to_segment(pointer, start, end),
-                    _ => f32::INFINITY,
-                }
-            }
-            GizmoTool::Rotate => ring_points(origin, *axis, handle, view_projection, rect)
-                .windows(2)
-                .map(|segment| distance_to_segment(pointer, segment[0], segment[1]))
-                .fold(f32::INFINITY, f32::min),
-        };
-        if distance < best_distance {
-            best_distance = distance;
-            best = Some(index);
-        }
-    }
-    best
-}
-
-fn ring_points(
-    origin: Vec3,
-    axis: Vec3,
-    radius: f32,
-    view_projection: Mat4,
-    rect: Rect,
-) -> Vec<Pos2> {
-    let (tangent, bitangent) = axis.any_orthonormal_pair();
-    (0..=RING_SEGMENTS)
-        .filter_map(|segment| {
-            let angle = segment as f32 / RING_SEGMENTS as f32 * std::f32::consts::TAU;
-            let point = origin + (tangent * angle.cos() + bitangent * angle.sin()) * radius;
-            to_screen(view_projection, rect, point)
-        })
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_gizmo(
-    ui: &egui::Ui,
-    tool: GizmoTool,
-    origin: Vec3,
-    axes: &[Vec3; 3],
-    handle: f32,
-    hovered: Option<usize>,
-    view_projection: Mat4,
-    rect: Rect,
-) {
-    let painter = ui.painter_at(rect);
-    for (index, axis) in axes.iter().enumerate() {
-        let color = if hovered == Some(index) {
-            ACTIVE_COLOR
+        if down {
+            let display = if drag.tool == GizmoTool::Move {
+                frame
+            } else {
+                drag.frame
+            };
+            Projected::new(drag.tool, display, scales, view).paint(&painter, Some(drag.handle));
+            state.gizmo_drag = Some(drag);
         } else {
-            AXIS_COLORS[index]
-        };
-        let stroke = Stroke::new(2.5, color);
-        match tool {
-            GizmoTool::Rotate => {
-                let points = ring_points(origin, *axis, handle, view_projection, rect);
-                painter.add(egui::Shape::line(points, stroke));
+            if let Some(scene) = &mut state.scene {
+                scene.end_continuous_edit();
             }
-            GizmoTool::Move | GizmoTool::Scale => {
-                let start = to_screen(view_projection, rect, origin);
-                let end = to_screen(view_projection, rect, origin + *axis * handle);
-                if let (Some(start), Some(end)) = (start, end) {
-                    painter.line_segment([start, end], stroke);
-                    if tool == GizmoTool::Scale {
-                        painter.rect_filled(
-                            Rect::from_center_size(end, Vec2::splat(9.0)),
-                            0.0,
-                            color,
-                        );
-                    } else {
-                        painter.circle_filled(end, 5.0, color);
-                    }
-                }
-            }
+            idle.paint(&painter, None);
         }
+        return true;
     }
+    idle.paint(&painter, hovered);
+    hovered.is_some()
 }
 
 /// Наводит камеру на выделенный объект; размер берётся из границ его модели.
@@ -1105,33 +1010,28 @@ mod tests {
         let rect = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0));
         let view_projection = camera.camera().view_projection(800, 600);
         let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        let frame = GizmoFrame {
+            origin: Vec3::ZERO,
+            axes,
+            length: 1.0,
+        };
+        let geometry = Projected::new(
+            GizmoTool::Move,
+            frame,
+            [1.0; 3],
+            HandleView {
+                matrix: view_projection,
+                rect,
+            },
+        );
         for (index, axis) in axes.iter().enumerate() {
             let tip = to_screen(view_projection, rect, *axis).unwrap();
             assert_eq!(
-                hovered_axis(
-                    GizmoTool::Move,
-                    tip,
-                    Vec3::ZERO,
-                    &axes,
-                    1.0,
-                    view_projection,
-                    rect
-                ),
-                Some(index)
+                geometry.hit(tip),
+                Some(crate::viewport::gizmo::GizmoHandle::Axis(index))
             );
         }
-        assert_eq!(
-            hovered_axis(
-                GizmoTool::Move,
-                rect.min,
-                Vec3::ZERO,
-                &axes,
-                1.0,
-                view_projection,
-                rect
-            ),
-            None
-        );
+        assert_eq!(geometry.hit(rect.min), None);
     }
 
     #[test]
