@@ -2453,6 +2453,69 @@ fn project_tile_label_is_centered_under_its_tile() {
 }
 
 #[test]
+fn new_object_name_is_selected_once_even_under_a_hierarchy_filter() {
+    let mut h = Harness::new();
+    h.state.hierarchy_filter = "camera".to_owned();
+    h.state.create_object(&NewObject::Empty, Some("camera"));
+    let id = h.scene().selection().unwrap().to_owned();
+    h.panel(Vec::new(), hierarchy::show);
+    for part in ["Новый", " объект"] {
+        h.panel(vec![Event::Text(part.to_owned())], hierarchy::show);
+    }
+    h.panel(vec![key(egui::Key::Enter)], hierarchy::show);
+    assert_eq!(
+        h.scene().object(&id).unwrap().display_name(),
+        "Новый объект"
+    );
+    assert!(h.state.hierarchy_rename.is_none());
+}
+
+#[test]
+fn leaving_a_new_object_name_untouched_keeps_the_default_without_an_edit() {
+    let mut h = Harness::new();
+    h.state.create_object(&NewObject::PointLight, None);
+    let id = h.scene().selection().unwrap().to_owned();
+    let revision = h.scene().revision();
+    h.panel(Vec::new(), hierarchy::show);
+    assert!(h.state.hierarchy_rename.is_some());
+    h.click(pos2(600.0, 600.0), hierarchy::show);
+    assert!(h.state.hierarchy_rename.is_none());
+    assert_eq!(h.scene().object(&id).unwrap().display_name(), "Point Light");
+    assert_eq!(h.scene().revision(), revision);
+}
+
+#[test]
+fn new_project_entries_replace_the_default_name_only_on_first_input() {
+    use project_panel::ProjectDialog;
+    let mut h = Harness::new();
+    let panel: Panel = |ui, state| project_panel::show_dialog(ui.ctx(), state);
+    for dialog in [
+        ProjectDialog::NewMaterial {
+            folder: String::new(),
+            name: "New Material".into(),
+        },
+        ProjectDialog::NewFolder {
+            folder: String::new(),
+            name: "Папка".into(),
+        },
+    ] {
+        h.state.project_dialog = Some(dialog);
+        h.panel(Vec::new(), panel);
+        for part in ["Тест", " 2"] {
+            h.panel(vec![Event::Text(part.to_owned())], panel);
+        }
+        match h.state.project_dialog.as_ref().unwrap() {
+            ProjectDialog::NewMaterial { name, .. } | ProjectDialog::NewFolder { name, .. } => {
+                assert_eq!(name, "Тест 2")
+            }
+            _ => unreachable!(),
+        }
+        h.panel(vec![key(egui::Key::Escape)], panel);
+        h.panel(Vec::new(), panel);
+    }
+}
+
+#[test]
 fn clicking_elsewhere_commits_the_hierarchy_rename_once() {
     let mut harness = Harness::new();
     harness.scene_mut().select(Some("camera"));

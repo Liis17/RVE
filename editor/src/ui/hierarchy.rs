@@ -2,7 +2,7 @@
 
 use crate::icons::{IconCache, object_icon};
 use crate::scene_edit::{EditorScene, NewObject};
-use crate::state::{Action, AssetDrag, EditorState, ObjectDrag};
+use crate::state::{Action, AssetDrag, EditorState, ObjectDrag, RenameFocus};
 use crate::ui::scene_view;
 use engine_scene::SceneObject;
 use std::collections::{HashMap, HashSet};
@@ -97,6 +97,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let mut commands = Vec::new();
     let rename = state.hierarchy_rename.clone();
     let rename_focus = state.hierarchy_rename_focus;
+    // Поле остаётся доступным даже при поиске и свёрнутом родителе.
+    let mut rename_path = HashSet::new();
+    let mut current = rename.as_ref().map(|(id, _)| id.as_str());
+    while let Some(id) = current {
+        rename_path.insert(id);
+        current = scene.object(id).and_then(|object| object.parent.as_deref());
+    }
     let query = state.hierarchy_filter.trim();
     let visible = (!query.is_empty()).then(|| filter_visible(&scene.view().objects, query));
     let inactive = scene.inactive_in_hierarchy();
@@ -109,6 +116,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 children: &children,
                 rename: rename.as_ref(),
                 rename_focus,
+                rename_path: &rename_path,
                 visible: visible.as_ref(),
                 inactive: &inactive,
             };
@@ -152,7 +160,8 @@ struct TreeContext<'a> {
     children: &'a HashMap<Option<&'a str>, Vec<&'a SceneObject>>,
     rename: Option<&'a (String, String)>,
     /// Полю переименования нужно передать фокус в этом кадре.
-    rename_focus: bool,
+    rename_focus: Option<RenameFocus>,
+    rename_path: &'a HashSet<&'a str>,
     /// Видимые при фильтре объекты; `None` — фильтра нет.
     visible: Option<&'a HashSet<String>>,
     /// Объекты, которые неактивны сами или через предка; их подписи приглушены.
@@ -163,6 +172,7 @@ impl TreeContext<'_> {
     fn is_visible(&self, object: &SceneObject) -> bool {
         self.visible
             .is_none_or(|visible| visible.contains(&object.id))
+            || self.rename_path.contains(object.id.as_str())
     }
 
     fn row(&self, ui: &mut egui::Ui, object: &SceneObject, commands: &mut Vec<Command>) {
@@ -184,17 +194,20 @@ impl TreeContext<'_> {
                     "hierarchy"
                 };
                 let id = ui.make_persistent_id((salt, &object.id));
-                egui::collapsing_header::CollapsingState::load_with_default_open(
+                let mut node = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     id,
                     true,
-                )
-                .show_header(ui, |ui| self.label(ui, object, commands))
-                .body(|ui| {
-                    for child in children {
-                        self.row(ui, child, commands);
-                    }
-                });
+                );
+                if self.rename_focus.is_some() && self.rename_path.contains(object.id.as_str()) {
+                    node.set_open(true);
+                }
+                node.show_header(ui, |ui| self.label(ui, object, commands))
+                    .body(|ui| {
+                        for child in children {
+                            self.row(ui, child, commands);
+                        }
+                    });
             }
             _ => {
                 ui.horizontal(|ui| {
@@ -212,18 +225,26 @@ impl TreeContext<'_> {
         {
             let mut text = text.clone();
             // Явный id: поле должно оставаться тем же виджетом между кадрами.
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut text)
-                    .id(egui::Id::new(("hierarchy_rename", &object.id))),
-            );
-            if self.rename_focus {
-                response.request_focus();
+            let mut output = egui::TextEdit::singleline(&mut text)
+                .id(egui::Id::new(("hierarchy_rename", &object.id)))
+                .show(ui);
+            if let Some(focus) = self.rename_focus {
+                match focus {
+                    RenameFocus::Edit => output.response.request_focus(),
+                    RenameFocus::SelectAll => super::select_name(&mut output),
+                }
+                output.response.scroll_to_me(None);
                 commands.push(Command::RenameFocused);
             }
+            let response = output.response;
             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 commands.push(Command::CancelRename);
             } else if response.lost_focus() {
-                commands.push(Command::CommitRename(object.id.clone(), text));
+                if text == object.display_name() {
+                    commands.push(Command::CancelRename);
+                } else {
+                    commands.push(Command::CommitRename(object.id.clone(), text));
+                }
             } else if response.changed() {
                 commands.push(Command::EditRename(object.id.clone(), text));
             }
@@ -348,7 +369,7 @@ fn apply(state: &mut EditorState, command: Command) {
         }
         Command::BeginRename(id, text) => state.begin_hierarchy_rename(id, text),
         Command::EditRename(id, text) => state.hierarchy_rename = Some((id, text)),
-        Command::RenameFocused => state.hierarchy_rename_focus = false,
+        Command::RenameFocused => state.hierarchy_rename_focus = None,
         Command::Frame(id) => {
             state.inspected_asset = None;
             if let Some(scene) = &mut state.scene {
