@@ -114,6 +114,35 @@ impl Object {
         component_status(unsafe { callback(ctx.host.call_ctx(), self.handle, params) })
     }
 
+    /// Overrides Lit wetness on all parts; finite values are clamped to [0, 1]. No asset reload.
+    pub fn set_mesh_wetness(
+        &self,
+        ctx: &mut Context<'_>,
+        value: f32,
+    ) -> Result<(), ComponentError> {
+        let callback = ctx
+            .host
+            .mesh_set_wetness
+            .ok_or(ComponentError::Unavailable)?;
+        // SAFETY: the host callback is valid for this synchronous script call (ABI v31).
+        component_status(unsafe { callback(ctx.host.call_ctx(), self.handle, value) })
+    }
+
+    /// Overrides ripple strength on the Lit water film. Finite values clamp to [0, 1].
+    /// The value is streamed per object; this neither wets dry areas nor reloads a material.
+    pub fn set_mesh_ripple_strength(
+        &self,
+        ctx: &mut Context<'_>,
+        value: f32,
+    ) -> Result<(), ComponentError> {
+        let callback = ctx
+            .host
+            .mesh_set_ripple_strength
+            .ok_or(ComponentError::Unavailable)?;
+        // SAFETY: the host callback is valid for this synchronous script call (ABI v32).
+        component_status(unsafe { callback(ctx.host.call_ctx(), self.handle, value) })
+    }
+
     /// Replaces the material of every mesh part with the scene's `.rvemat` at `path`. The path must
     /// be declared in `[[assets]]`; otherwise the host refuses the call.
     pub fn set_material_path(

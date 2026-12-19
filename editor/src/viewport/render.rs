@@ -2028,6 +2028,8 @@ impl SceneRenderer {
                 }
             };
             self.scene_draws.push(DrawCommand {
+                wetness: None,
+                ripple_strength: None,
                 mesh: grid,
                 material: Some(grid_material),
                 model: model.to_cols_array_2d(),
@@ -2202,6 +2204,10 @@ impl SceneRenderer {
         self.motion_history.commit_frame();
     }
 
+    pub fn preview_time(&self) -> f64 {
+        self.screen_shader_started.elapsed().as_secs_f64()
+    }
+
     /// Собирает `Frame` для заданной матрицы камеры; `with_grid` выбирает Scene draw list.
     #[allow(clippy::too_many_arguments)]
     pub fn frame<'a>(
@@ -2222,10 +2228,12 @@ impl SceneRenderer {
         with_grid: bool,
         debug_view: DebugView,
         terrains: &'a [TerrainFrame],
+        scene_time: f64,
     ) -> Frame<'a> {
         let light = frame_light(light, scene_has_light);
         let environment = self.frame_environment(environment_state);
         Frame {
+            scene_time,
             joint_palettes,
             clear_color: [
                 settings.render.clear_color[0],
@@ -2317,6 +2325,8 @@ impl SceneRenderer {
             material
         };
         let draw = DrawCommand {
+            wetness: None,
+            ripple_strength: None,
             mesh,
             material: Some(material),
             model: Mat4::IDENTITY.to_cols_array_2d(),
@@ -2960,6 +2970,8 @@ fn append_world_draws(
             };
             let skin = resources.skin_binding(instance.object, level, mesh_index);
             draws.push(DrawCommand {
+                wetness: instance.wetness,
+                ripple_strength: instance.ripple_strength,
                 mesh: *mesh_id,
                 material: Some(material_id),
                 model: instance.model.to_cols_array_2d(),
@@ -3668,6 +3680,8 @@ fn resolved_asset_material(resolved: &ResolvedMaterialAsset, shader: Option<Shad
         material.normal_scale = lit.normal_scale;
         material.occlusion_strength = lit.occlusion_strength;
         material.height_scale = lit.height_scale;
+        material.wetness = lit.wetness;
+        material.ripple_strength = lit.ripple_strength;
     }
     material
 }
@@ -4442,7 +4456,7 @@ mod tests {
     fn lit_height_is_a_linear_color_role_and_preview_uses_the_saved_scale() {
         let asset = engine_scene::MaterialAsset::parse(
             "wall.rvemat",
-            "[properties]\nheight_texture='/textures/wall_disp_4k.png'\nheight_scale=0.075\n",
+            "[properties]\nheight_texture='/textures/wall_disp_4k.png'\nheight_scale=0.075\nwetness=0.375\nripple_strength=0.625\n",
         )
         .unwrap();
         let schema = engine_scene::ShaderSchema::lit();
@@ -4453,7 +4467,10 @@ mod tests {
             resolved.textures[slot].as_ref().unwrap().1,
             engine_scene::ShaderColorSpace::Linear
         );
-        assert_eq!(resolved_asset_material(&resolved, None).height_scale, 0.075);
+        let preview = resolved_asset_material(&resolved, None);
+        assert_eq!(preview.height_scale, 0.075);
+        assert_eq!(preview.wetness, 0.375);
+        assert_eq!(preview.ripple_strength, 0.625);
     }
 
     #[test]
@@ -4980,6 +4997,8 @@ range = 10
             base_color: Some([0.8, 0.7, 0.6]),
             metallic: Some(1.0),
             roughness: None,
+            wetness: None,
+            ripple_strength: None,
             emissive: Some([2.0, 1.0, 0.5]),
             opacity: Some(0.4),
             alpha_mode: Some(engine_scene::MaterialAlphaMode::Mask),

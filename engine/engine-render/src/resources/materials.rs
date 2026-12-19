@@ -183,6 +183,8 @@ impl Renderer {
                 _user_textures: user_texture_refs,
                 alpha_mode: material.alpha_mode,
                 shader: material.shader,
+                wetness: material.wetness,
+                ripple_strength: material.ripple_strength,
             })
         })();
         if result.is_err() {
@@ -222,6 +224,8 @@ pub(crate) struct GpuMaterial {
     pub(crate) _user_textures: [Arc<Texture>; 8],
     pub(crate) alpha_mode: AlphaMode,
     pub(crate) shader: Option<ShaderId>,
+    pub(crate) wetness: f32,
+    pub(crate) ripple_strength: f32,
 }
 
 impl Drop for GpuMaterial {
@@ -296,6 +300,23 @@ pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFO
         alpha_cutoff,
         alpha_mode,
         material.occlusion_strength,
+        // A bound fallback is not an authored map. This is independent of optical POM scale.
+        if material.shader.is_none() {
+            material.wetness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        if material.shader.is_none() && material.height_texture.is_some() {
+            1.0
+        } else {
+            0.0
+        },
+        if material.shader.is_none() {
+            material.ripple_strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        0.0,
     ])
 }
 

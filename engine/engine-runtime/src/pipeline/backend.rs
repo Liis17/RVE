@@ -566,6 +566,7 @@ impl RenderBackend for VulkanBackend {
             .map_err(|error| error.to_string())?;
         let ui_primitives = self.game_ui.primitives(&snapshot.ui);
         let frame = Frame {
+            scene_time: snapshot.sim_time,
             joint_palettes: &joint_palettes,
             clear_color: [
                 snapshot.view.render.clear_color[0],
@@ -709,6 +710,7 @@ impl RenderBackend for VulkanBackend {
             .map_err(|error| error.to_string())?;
         let game_ui = self.game_ui.primitives(&snapshot.ui);
         let scene = Frame {
+            scene_time: snapshot.sim_time,
             joint_palettes: &joint_palettes,
             clear_color: [
                 snapshot.view.render.clear_color[0],

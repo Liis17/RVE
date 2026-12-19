@@ -169,6 +169,8 @@ pub(crate) fn make_snapshot(
                     .map(|&instance| SkinBinding { instance, palette })
             });
             draws.push(DrawCommand {
+                wetness: instance.wetness,
+                ripple_strength: instance.ripple_strength,
                 mesh: *mesh,
                 material: Some(*material),
                 model,

@@ -346,6 +346,10 @@ struct LastValidLocalLights {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshInstance {
     pub object: ObjectHandle,
+    /// Live Lit wetness override. None inherits each part's material asset.
+    pub wetness: Option<f32>,
+    /// Live Lit ripple override. None inherits each part's material asset.
+    pub ripple_strength: Option<f32>,
     pub model: Mat4,
 }
 
@@ -1558,9 +1562,17 @@ impl World {
             .filter(|(index, object)| {
                 active[*index] && object.mesh_renderer.is_some() && object.mesh_visible
             })
-            .map(|(index, object)| MeshInstance {
-                object: object.handle,
-                model: self.world_matrices[index],
+            .map(|(index, object)| {
+                let material = object
+                    .mesh_renderer
+                    .as_ref()
+                    .and_then(|mesh| mesh.material.as_ref());
+                MeshInstance {
+                    object: object.handle,
+                    wetness: material.and_then(|m| m.wetness),
+                    ripple_strength: material.and_then(|m| m.ripple_strength),
+                    model: self.world_matrices[index],
+                }
             })
             .collect();
         let particle_emitters = self

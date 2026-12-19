@@ -11,8 +11,8 @@ use crate::module_host::ModuleHost;
 use crate::pipeline::ScriptControl;
 use crate::scene::{
     MaterialTextureSource, NormalChains, ObjectModel, ParticleSource, PreparedMaterialAssets,
-    ResolvedMaterial, load_prefab_template, model_geometry, normal_texture_role, prepare_template,
-    resolve_material, resolve_material_asset,
+    ResolvedMaterial, available_height, load_prefab_template, model_geometry, normal_texture_role,
+    prepare_template, resolve_material, resolve_material_asset,
 };
 use engine_assets::{Assets, Model, ModelMaterial, TextureData};
 use engine_files::VirtualPath;
@@ -294,6 +294,8 @@ impl GpuResources for Renderer {
                 metallic_texture: textures.metallic,
                 height_texture: textures.height,
                 height_scale: resolved.height_scale,
+                wetness: resolved.wetness,
+                ripple_strength: resolved.ripple_strength,
                 normal_scale: resolved.normal_scale,
                 occlusion_strength: resolved.occlusion_strength,
             },
@@ -779,7 +781,9 @@ impl<G: GpuResources> PrefabGpu<G> {
             height: self.acquire_slot(
                 gpu,
                 sources,
-                resolved.height_texture.as_ref(),
+                available_height(resolved.height_texture.as_ref(), |path| {
+                    sources.scene.contains_key(path)
+                }),
                 TextureColorSpace::Linear,
                 TextureRole::Color,
                 keys,
@@ -1523,7 +1527,7 @@ mod tests {
         chains_created: usize,
         /// Карты roughness и metallic каждого созданного материала.
         lit_maps: Vec<(Option<u32>, Option<u32>)>,
-        height_maps: Vec<(Option<u32>, f32)>,
+        height_maps: Vec<(Option<u32>, f32, f32)>,
         color_spaces: Vec<TextureColorSpace>,
     }
 
@@ -1574,7 +1578,7 @@ mod tests {
             self.materials_created += 1;
             self.lit_maps.push((textures.roughness, textures.metallic));
             self.height_maps
-                .push((textures.height, resolved.height_scale));
+                .push((textures.height, resolved.height_scale, resolved.wetness));
             if self.fail_material_at == Some(self.materials_created) {
                 return Err(RenderError::InvalidState("сбой материала"));
             }
@@ -1931,9 +1935,35 @@ mod tests {
         state.submit(loaded);
         let replies = run_to_completion(&mut state, &mut gpu);
         assert!(matches!(replies.as_slice(), [PrefabReplyOf::Ready(_)]));
-        assert!(matches!(gpu.height_maps.last(), Some((Some(_), scale)) if *scale == 0.075));
+        assert!(matches!(gpu.height_maps.last(), Some((Some(_), scale, 0.0)) if *scale == 0.075));
         assert_eq!(gpu.color_spaces, [TextureColorSpace::Linear]);
         assert_eq!(gpu.texture_roles, [TextureRole::Color]);
+        state.release(&mut gpu, &load);
+        assert!(gpu.live.is_empty());
+    }
+
+    #[test]
+    fn unresolvable_optional_height_falls_back_to_uniform_wetness() {
+        let mut gpu = FakeGpu::default();
+        let mut state = PrefabGpu::default();
+        let mut model = model(1);
+        model.meshes[0].material.base_color_texture = None;
+        let load = token("prefabs/wet.rveprefab", 1);
+        let mut loaded = prefab(load.clone(), &[("tile.fbx", model)], false);
+        loaded.levels[0].as_mut().unwrap().material_slots = vec![Some("wet.rvemat".to_owned())];
+        let assets = Arc::get_mut(&mut loaded.material_assets).unwrap();
+        assets.material_assets.insert(
+            "wet.rvemat".to_owned(),
+            engine_scene::MaterialAsset::parse(
+                "wet.rvemat",
+                "[properties]\nheight_texture='/missing.png'\nwetness=0.5",
+            )
+            .map_err(|e| e.to_string()),
+        );
+        state.submit(loaded);
+        let replies = run_to_completion(&mut state, &mut gpu);
+        assert!(matches!(replies.as_slice(), [PrefabReplyOf::Ready(_)]));
+        assert!(matches!(gpu.height_maps.last(), Some((None, _, 0.5))));
         state.release(&mut gpu, &load);
         assert!(gpu.live.is_empty());
     }

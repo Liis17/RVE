@@ -1283,6 +1283,18 @@ impl RenderAssetSet {
     }
 }
 
+/// A missing or undecodable optional height file disables POM and selects uniform wetting.
+/// Other material dependencies and actual device/upload errors retain normal error handling.
+pub(crate) fn available_height(
+    source: Option<&MaterialTextureSource>,
+    loaded: impl FnOnce(&str) -> bool,
+) -> Option<&MaterialTextureSource> {
+    match source {
+        Some(MaterialTextureSource::Scene(path)) if !loaded(path) => None,
+        _ => source,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MaterialTextureSource {
     Model(usize),
@@ -1308,6 +1320,8 @@ pub(crate) struct ResolvedMaterial {
     pub(crate) metallic_texture: Option<MaterialTextureSource>,
     pub(crate) height_texture: Option<MaterialTextureSource>,
     pub(crate) height_scale: f32,
+    pub(crate) wetness: f32,
+    pub(crate) ripple_strength: f32,
     pub(crate) normal_scale: f32,
     pub(crate) occlusion_strength: f32,
     pub(crate) shader_path: Option<String>,
@@ -1698,6 +1712,8 @@ pub(crate) fn resolve_material(
         metallic_texture: None,
         height_texture: None,
         height_scale: 0.0,
+        wetness: 0.0,
+        ripple_strength: 0.0,
         normal_scale: override_material
             .and_then(|material| material.normal_scale)
             .unwrap_or(model.normal_scale),
@@ -1768,6 +1784,8 @@ pub(crate) fn resolve_material_asset(
         result.metallic_texture = source(6);
         result.height_texture = source(7);
         result.height_scale = lit.height_scale;
+        result.wetness = lit.wetness;
+        result.ripple_strength = lit.ripple_strength;
         if let Some(override_material) = override_material {
             result.base_color = override_material.base_color.unwrap_or(result.base_color);
             result.metallic = override_material.metallic.unwrap_or(result.metallic);
@@ -2975,7 +2993,9 @@ fn upload_resolved_material(
     )?;
     let height_texture = upload_material_texture(
         renderer,
-        resolved.height_texture.as_ref(),
+        available_height(resolved.height_texture.as_ref(), |path| {
+            assets.texture(path).is_some()
+        }),
         TextureColorSpace::Linear,
         TextureRole::Color,
         model_path,
@@ -3022,6 +3042,8 @@ fn upload_resolved_material(
         metallic_texture,
         height_texture,
         height_scale: resolved.height_scale,
+        wetness: resolved.wetness,
+        ripple_strength: resolved.ripple_strength,
         normal_scale: resolved.normal_scale,
         occlusion_strength: resolved.occlusion_strength,
     })?;
@@ -4775,6 +4797,8 @@ distance = 10.0
             base_color: Some([0.9, 0.8, 0.7]),
             metallic: Some(1.0),
             roughness: None,
+            wetness: None,
+            ripple_strength: None,
             emissive: Some([3.0, 2.0, 1.0]),
             opacity: Some(0.4),
             alpha_mode: Some(MaterialAlphaMode::Mask),

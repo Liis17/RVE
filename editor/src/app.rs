@@ -2686,7 +2686,7 @@ impl EditorApp {
         let GpuState {
             renderer, scene, ..
         } = gpu;
-        let status = render_scene_frame(
+        let (status, ripples_animating) = render_scene_frame(
             renderer,
             scene,
             &mut self.state,
@@ -2722,7 +2722,13 @@ impl EditorApp {
             window.request_redraw();
             self.repaint_at = None;
         } else {
-            self.repaint_at = Instant::now().checked_add(repaint_delay);
+            // Live Lit previews wake on demand, without making dry scenes redraw constantly.
+            let delay = if ripples_animating && window.is_minimized() != Some(true) {
+                repaint_delay.min(PREVIEW_POLL)
+            } else {
+                repaint_delay
+            };
+            self.repaint_at = Instant::now().checked_add(delay);
         }
         Ok(())
     }
@@ -2954,7 +2960,7 @@ fn render_scene_frame(
     state: &mut EditorState,
     ui: &[UiPrimitive<'_>],
     game_ui: &[UiPrimitive<'_>],
-) -> Result<FrameStatus, RenderError> {
+) -> Result<(FrameStatus, bool), RenderError> {
     let drawable = |view: crate::state::SceneViewInfo| {
         (view.visible && view.size[0] > 0 && view.size[1] > 0).then_some(view.size)
     };
@@ -2973,7 +2979,7 @@ fn render_scene_frame(
     if !capture::needs_scene_frame(scene_size.is_some(), game_size.is_some(), offscreen_capture)
         && preview_size.is_none()
     {
-        return render_ui_only(renderer, ui, &[]);
+        return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
     }
     let capture_frame = state
         .mcp_capture
@@ -3009,7 +3015,7 @@ fn render_scene_frame(
         frame_target,
     ) = {
         let Some(mut parts) = state.frame_parts() else {
-            return render_ui_only(renderer, ui, &[]);
+            return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
         };
         scene.sync_assets(
             renderer,
@@ -3138,6 +3144,12 @@ fn render_scene_frame(
         .map(PlaySession::take_particle_commands)
         .unwrap_or_default();
     let particle_dt = state.play.as_mut().map(PlaySession::take_particle_dt);
+    let preview_time = scene.preview_time();
+    let scene_time = state
+        .play
+        .as_ref()
+        .map_or(preview_time, PlaySession::scene_time);
+    let paused = state.play.as_ref().is_some_and(PlaySession::is_paused);
     let Some(parts) = state.frame_parts() else {
         // Retain particle commands when this frame has no world to consume them.
         if let Some(play) = state.play.as_mut() {
@@ -3146,7 +3158,7 @@ fn render_scene_frame(
                 play.restore_particle_dt(particle_dt);
             }
         }
-        return render_ui_only(renderer, ui, &[]);
+        return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
     };
     let capture_camera = capture_frame
         .as_ref()
@@ -3262,6 +3274,7 @@ fn render_scene_frame(
             true,
             scene_debug_view,
             &terrain_frames,
+            scene_time,
         )
     });
     let mut game_view = game_size.map(|[width, height]| {
@@ -3282,6 +3295,7 @@ fn render_scene_frame(
             false,
             game_debug_view,
             &terrain_frames,
+            scene_time,
         )
     });
     if let Some(frame) = &mut game_view {
@@ -3313,6 +3327,7 @@ fn render_scene_frame(
                 camera.scene_like,
                 debug_view,
                 &terrain_frames,
+                scene_time,
             );
             view.draws = scene.capture_draws();
             view.particle_step = 0.0;
@@ -3322,6 +3337,7 @@ fn render_scene_frame(
         _ => None,
     };
     let preview_view = preview_draw.as_ref().map(|preview| Frame {
+        scene_time: preview_time,
         clear_color: [0.035, 0.04, 0.05, 1.0],
         camera: FrameCamera {
             view: preview.camera.view().to_cols_array_2d(),
@@ -3369,6 +3385,17 @@ fn render_scene_frame(
         .map(|(viewport, _)| *viewport)
         .collect::<Vec<_>>();
     let primitives = visible_primitives(ui, &drawn);
+    let ripples_animating = preview_view
+        .iter()
+        .chain(
+            scene_view
+                .iter()
+                .chain(game_view.iter())
+                .filter(|_| !paused),
+        )
+        .any(|frame| {
+            frame.debug_view == DebugView::Lit && renderer.draws_have_water_ripples(frame.draws)
+        });
     let result = renderer.render_frame_with_ui(&scenes, &primitives, WINDOW_CLEAR);
     if result.is_ok() {
         scene.commit_motion_history();
@@ -3389,7 +3416,7 @@ fn render_scene_frame(
             .profile
             .record_resources(std::time::Instant::now(), project.resource_stats());
     }
-    result
+    result.map(|status| (status, ripples_animating))
 }
 
 /// Примитивы без изображений viewport, которые не рисуются в этом кадре.

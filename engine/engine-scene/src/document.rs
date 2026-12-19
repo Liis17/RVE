@@ -1212,6 +1212,10 @@ pub struct MaterialOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roughness: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wetness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ripple_strength: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emissive: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
@@ -2032,6 +2036,18 @@ pub(crate) fn validate_material_override(
         .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
     {
         return Err(invalid_factor("material.roughness"));
+    }
+    if material
+        .wetness
+        .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+    {
+        return Err(invalid_factor("material.wetness"));
+    }
+    if material
+        .ripple_strength
+        .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+    {
+        return Err(invalid_factor("material.ripple_strength"));
     }
     if material.emissive.is_some_and(|color| {
         color
