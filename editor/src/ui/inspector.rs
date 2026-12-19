@@ -8,7 +8,6 @@ use crate::scene_edit::{
 use crate::state::{Action, AssetDrag, EditorState, ObjectDrag};
 use engine_files::VirtualPath;
 use engine_scene::ComponentKind as ScriptComponentKind;
-use engine_scene::document::MaterialOverride;
 use engine_scene::{
     AcousticMaterialPreset, AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind,
     AcousticShapeRole, AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff,
@@ -18,10 +17,10 @@ use engine_scene::{
     MAX_ACOUSTIC_PROBE_EXTENT, MAX_ACOUSTIC_PROBE_HEIGHT, MAX_ACOUSTIC_PROBE_SPACING,
     MAX_ACOUSTIC_SHAPE_EXTENT, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT, MAX_AUDIO_ZONE_HEIGHT,
     MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS,
-    MaterialAlphaMode, NetAuthority, NetworkIdentityComponent, NetworkTransformComponent,
-    ParamKind, ParamSchema, ParamSpec, ParamValue, PointLightComponent, ProceduralSkyComponent,
-    RigidBodyComponent, RigidBodyKind, SceneObject, SceneTransform, SpotLightComponent,
-    acoustic_probes_problem, acoustic_shape_problem,
+    NetAuthority, NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema,
+    ParamSpec, ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent,
+    RigidBodyKind, SceneObject, SceneTransform, SpotLightComponent, acoustic_probes_problem,
+    acoustic_shape_problem,
 };
 use engine_terrain::ChunkCoord;
 use std::collections::BTreeMap;
@@ -1051,7 +1050,7 @@ fn show_mesh(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
                 });
             }
             ui.separator();
-            show_material(ui, state, id, mesh.material.as_ref(), &textures);
+            show_assigned_materials(ui, state, id, &mesh.materials, mesh.material.is_some());
         },
     );
     if model_choice.is_some() || texture_choice.is_some() {
@@ -1104,258 +1103,42 @@ fn materials_with_choice(
     materials
 }
 
-/// Поле override: флажок включает замену значения FBX, без него поле не показывается.
-/// Возвращает `true`, если флажок переключён.
-fn optional_value<T: Copy>(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut Option<T>,
-    default: T,
-    field: impl FnOnce(&mut egui::Ui, &mut T) -> Option<egui::Response>,
-    response: &mut Option<egui::Response>,
-) -> bool {
-    ui.label(label);
-    let toggled = ui
-        .horizontal(|ui| {
-            let mut enabled = value.is_some();
-            let toggled = ui.checkbox(&mut enabled, "").changed();
-            if toggled {
-                *value = enabled.then_some(default);
-            }
-            if let Some(value) = value
-                && let Some(field) = field(ui, value)
-            {
-                merge_response(response, field);
-            }
-            toggled
-        })
-        .inner;
-    ui.end_row();
-    toggled
-}
-
-/// Scene material override: заданные поля заменяют значения материалов FBX.
-fn show_material(
+/// Общие свойства хранятся исключительно в назначенном .rvemat. Старый override
+/// по-прежнему читается рендерером, но удаляется только явной командой с undo сцены.
+fn show_assigned_materials(
     ui: &mut egui::Ui,
     state: &mut EditorState,
     id: &str,
-    current: Option<&MaterialOverride>,
-    textures: &[String],
+    materials: &[Option<VirtualPath>],
+    legacy_override: bool,
 ) {
-    let mut material = current.cloned().unwrap_or(MaterialOverride {
-        base_color: None,
-        metallic: None,
-        roughness: None,
-        wetness: None,
-        ripple_strength: None,
-        emissive: None,
-        opacity: None,
-        alpha_mode: None,
-        alpha_cutoff: None,
-        metallic_roughness_texture: None,
-        normal_texture: None,
-        emissive_texture: None,
-        occlusion_texture: None,
-        normal_scale: None,
-        occlusion_strength: None,
-        double_sided: None,
-    });
-    let mut toggled = false;
-    let mut picked = false;
-    let mut alpha_mode_picked = false;
-    let mut response = None;
-    let mut texture_choices = [None, None, None, None];
-    ui.label("Material Override");
-    egui::Grid::new("material").num_columns(2).show(ui, |ui| {
-        toggled |= optional_value(
-            ui,
-            "Base Color",
-            &mut material.base_color,
-            [1.0; 3],
-            // Каналы ограничены [0, 1], поэтому палитра покрывает все значения без числовых полей.
-            |ui, color| {
-                let mut shown = *color;
-                if ui.color_edit_button_rgb(&mut shown).changed() {
-                    *color = shown.map(|channel| channel.clamp(0.0, 1.0));
-                    picked = true;
-                }
-                None
-            },
-            &mut response,
+    ui.label("Material Assets");
+    if legacy_override {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Legacy override: this object may mask some values of the shared material.",
         );
-        let factor =
-            |ui: &mut egui::Ui, value: &mut f32| Some(ui.add(egui::Slider::new(value, 0.0..=1.0)));
-        toggled |= optional_value(
-            ui,
-            "Metallic",
-            &mut material.metallic,
-            0.0,
-            factor,
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Roughness",
-            &mut material.roughness,
-            0.5,
-            factor,
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Wetness",
-            &mut material.wetness,
-            0.0,
-            factor,
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Ripple Strength",
-            &mut material.ripple_strength,
-            0.0,
-            factor,
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Emissive",
-            &mut material.emissive,
-            [0.0; 3],
-            |ui, color| {
-                // Палитра получает копию: emissive допускает HDR-значения выше 1.
-                let mut shown = *color;
-                if ui.color_edit_button_rgb(&mut shown).changed() {
-                    *color = shown.map(|channel| channel.max(0.0));
-                    picked = true;
-                }
-                let mut combined = None;
-                channel_fields(ui, color, 0.0..=f32::MAX, &mut combined);
-                combined
-            },
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Opacity",
-            &mut material.opacity,
-            1.0,
-            factor,
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Occlusion Strength",
-            &mut material.occlusion_strength,
-            1.0,
-            factor,
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Alpha Mode",
-            &mut material.alpha_mode,
-            MaterialAlphaMode::Opaque,
-            |ui, mode| {
-                let label = match mode {
-                    MaterialAlphaMode::Opaque => "Opaque",
-                    MaterialAlphaMode::Mask => "Mask",
-                    MaterialAlphaMode::Blend => "Blend",
-                };
-                let response = egui::ComboBox::from_id_salt(format!("material_alpha_mode_{id}"))
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        alpha_mode_picked |= ui
-                            .selectable_value(mode, MaterialAlphaMode::Opaque, "Opaque")
-                            .changed();
-                        alpha_mode_picked |= ui
-                            .selectable_value(mode, MaterialAlphaMode::Mask, "Mask")
-                            .changed();
-                        alpha_mode_picked |= ui
-                            .selectable_value(mode, MaterialAlphaMode::Blend, "Blend")
-                            .changed();
-                    })
-                    .response;
-                Some(response)
-            },
-            &mut response,
-        );
-        if material.alpha_mode != Some(MaterialAlphaMode::Mask)
-            && material.alpha_cutoff.take().is_some()
-        {
-            toggled = true;
+        if ui.button("Clear legacy override on this object").clicked() {
+            state.edit_scene(|scene| scene.set_material(id, None, None));
         }
-        if material.alpha_mode == Some(MaterialAlphaMode::Mask) {
-            toggled |= optional_value(
-                ui,
-                "Alpha Cutoff",
-                &mut material.alpha_cutoff,
-                0.5,
-                factor,
-                &mut response,
-            );
-        }
-        toggled |= optional_value(
-            ui,
-            "Normal Scale",
-            &mut material.normal_scale,
-            1.0,
-            |ui, value| Some(ui.add(egui::DragValue::new(value).speed(0.01))),
-            &mut response,
-        );
-        let maps = [
-            ("Metal/Rough Map", &material.metallic_roughness_texture),
-            ("Normal Map", &material.normal_texture),
-            ("Emissive Map", &material.emissive_texture),
-            ("Occlusion Map", &material.occlusion_texture),
-        ];
-        for (index, (label, path)) in maps.into_iter().enumerate() {
-            ui.label(label);
-            let current = path.as_ref().map_or("", |path| path.as_str());
-            texture_choices[index] =
-                asset_picker(ui, label, current, textures).filter(|choice| choice != current);
-            ui.end_row();
-        }
-    });
-
-    let mut discrete = toggled || alpha_mode_picked;
-    for (choice, slot) in texture_choices.into_iter().zip([
-        &mut material.metallic_roughness_texture,
-        &mut material.normal_texture,
-        &mut material.emissive_texture,
-        &mut material.occlusion_texture,
-    ]) {
-        let Some(choice) = choice else {
+    }
+    let mut any = false;
+    for (slot, asset) in materials.iter().enumerate() {
+        let Some(asset) = asset else {
             continue;
         };
-        if choice.is_empty() {
-            *slot = None;
-        } else if let Some(path) = parse_path(state, &choice) {
-            *slot = Some(path);
-        } else {
-            continue;
-        }
-        discrete = true;
+        any = true;
+        let path = asset.as_str();
+        egui::CollapsingHeader::new(format!("Element {slot}: {path}"))
+            .id_salt((id, slot, path))
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.weak("Edits change this asset for every object that uses it.");
+                super::asset_inspector::show_material(ui, state, path);
+            });
     }
-    let picker_key = format!("{id}/material-picker");
-    if discrete {
-        state.edit_scene(|scene| scene.set_material(id, Some(material), None));
-        if let Some(scene) = &mut state.scene {
-            scene.end_continuous_edit();
-        }
-    } else if picked {
-        state.edit_scene(|scene| scene.set_material(id, Some(material), Some(&picker_key)));
-    } else if let Some(response) = &response {
-        if response.changed() {
-            let key = format!("{id}/material");
-            state.edit_scene(|scene| scene.set_material(id, Some(material), Some(&key)));
-        }
-        finish_edit(state, response);
-    }
-    if !ui.input(|input| input.pointer.any_down())
-        && let Some(scene) = &mut state.scene
-    {
-        scene.end_continuous_edit_for(&picker_key);
+    if !any {
+        ui.weak("Assign a .rvemat above to edit a shared asset. Built-in FBX materials have no editable asset file.");
     }
 }
 

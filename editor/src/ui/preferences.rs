@@ -12,6 +12,7 @@ pub enum PreferencesTab {
     #[default]
     Mcp,
     ExternalTools,
+    Appearance,
     Cache,
     About,
 }
@@ -34,12 +35,20 @@ pub struct Preferences {
     ide: IdeSetting,
     detected_ides: Vec<Ide>,
     pending_ide: Option<IdeSetting>,
+    appearance: crate::settings::AppearanceSettings,
     cache_job: Option<CacheJob>,
     /// Отчёт и проект, к которому он относится.
     cache_report: Option<(PathBuf, CacheReport)>,
 }
 
 impl Preferences {
+    pub fn appearance(&self) -> crate::settings::AppearanceSettings {
+        self.appearance
+    }
+    pub fn set_appearance(&mut self, appearance: crate::settings::AppearanceSettings) {
+        self.appearance = appearance;
+    }
+
     pub fn open(&mut self, settings: &McpSettings) {
         self.draft = settings.clone();
         self.error = None;
@@ -88,15 +97,20 @@ pub fn show(
         return;
     }
     let mut open = preferences.open;
-    egui::Window::new("Preferences")
+    egui::Window::new("Editor Settings")
         .id(egui::Id::new("editor_preferences"))
+        .default_size([520.0, 430.0])
+        .min_size([280.0, 180.0])
+        .constrain(true)
+        .resizable(true)
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.set_min_width(460.0);
-            ui.horizontal(|ui| {
+            ui.set_min_width(280.0);
+            ui.horizontal_wrapped(|ui| {
                 for (tab, label) in [
                     (PreferencesTab::Mcp, "MCP"),
                     (PreferencesTab::ExternalTools, "External Tools"),
+                    (PreferencesTab::Appearance, "Appearance"),
                     (PreferencesTab::Cache, "Cache"),
                     (PreferencesTab::About, "About"),
                 ] {
@@ -104,11 +118,29 @@ pub fn show(
                 }
             });
             ui.separator();
-            match preferences.tab {
-                PreferencesTab::Mcp => show_mcp(ui, preferences, status),
-                PreferencesTab::ExternalTools => show_external_tools(ui, preferences),
-                PreferencesTab::Cache => show_cache(ui, preferences, context),
-                PreferencesTab::About => show_about(ui),
+            if preferences.tab == PreferencesTab::About {
+                show_about(ui);
+            } else {
+                egui::ScrollArea::both()
+                    .id_salt(("settings_body", preferences.tab as u8))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match preferences.tab {
+                        PreferencesTab::Mcp => show_mcp(ui, preferences, status),
+                        PreferencesTab::ExternalTools => show_external_tools(ui, preferences),
+                        PreferencesTab::Appearance => {
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut preferences.appearance.focus_border,
+                                    crate::settings::FOCUS_BORDER_RANGE,
+                                )
+                                .step_by(0.5)
+                                .suffix(" px")
+                                .text("Active panel border"),
+                            );
+                        }
+                        PreferencesTab::Cache => show_cache(ui, preferences, context),
+                        PreferencesTab::About => unreachable!(),
+                    });
             }
         });
     preferences.open = open;
@@ -165,8 +197,9 @@ fn show_cache(ui: &mut egui::Ui, preferences: &mut Preferences, context: &Prefer
     if let Some(job) = &preferences.cache_job
         && let Some(report) = job.poll()
     {
+        let job_root = job.root.clone();
         preferences.cache_job = None;
-        preferences.cache_report = Some((root.clone(), report));
+        preferences.cache_report = Some((job_root, report));
     }
     let stale = preferences
         .cache_report
@@ -185,6 +218,16 @@ fn show_cache(ui: &mut egui::Ui, preferences: &mut Preferences, context: &Prefer
         .as_ref()
         .filter(|(report_root, _)| report_root == root)
         .map(|(_, report)| report);
+    if let Some(volume) = report.and_then(|report| report.volume.as_ref()) {
+        show_volume(ui, volume);
+    } else {
+        ui.label(if busy {
+            "Measuring project volume…"
+        } else {
+            "Project volume statistics are unavailable."
+        });
+    }
+    ui.separator();
     let can_clear = !busy && !context.cache_locked;
     let mut clear = None;
     egui::Grid::new("preferences_cache")
@@ -240,6 +283,79 @@ fn show_cache(ui: &mut egui::Ui, preferences: &mut Preferences, context: &Prefer
     }
     if let Some(indices) = clear {
         preferences.cache_job = Some(CacheJob::start(root.clone(), indices));
+    }
+}
+
+fn show_volume(ui: &mut egui::Ui, volume: &crate::project_cache::VolumeReport) {
+    const COLORS: [egui::Color32; 4] = [
+        egui::Color32::from_rgb(92, 151, 213),
+        egui::Color32::from_rgb(200, 134, 74),
+        egui::Color32::from_rgb(144, 115, 154),
+        egui::Color32::from_rgb(88, 127, 98),
+    ];
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(1.0), 13.0),
+        egui::Sense::hover(),
+    );
+    let mut left = rect.left();
+    let fractions = volume.segments();
+    for (bytes, color) in fractions.into_iter().zip(COLORS) {
+        let part = bytes as f64 / volume.total.max(1) as f64;
+        let right = left + rect.width() * part as f32;
+        if right > left {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(left, rect.top()),
+                    egui::pos2(right, rect.bottom()),
+                ),
+                0.0,
+                color,
+            );
+        }
+        left = right;
+    }
+    let labels = [
+        "Project without cache",
+        "Cache on this volume",
+        "Other used (estimated)",
+        "Free",
+    ];
+    let real_sizes = [
+        volume.project_without_cache,
+        volume.cache_on_volume,
+        fractions[2],
+        fractions[3],
+    ];
+    for (((label, real), shown), color) in labels
+        .into_iter()
+        .zip(real_sizes)
+        .zip(fractions)
+        .zip(COLORS)
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(color, "■");
+            ui.label(format!(
+                "{label}: {} ({:.1}%)",
+                format_size(real),
+                100.0 * shown as f64 / volume.total.max(1) as f64
+            ));
+        });
+    }
+    ui.label(format!(
+        "Project including cache on this volume: {} · Volume capacity: {}",
+        format_size(
+            volume
+                .project_without_cache
+                .saturating_add(volume.cache_on_volume)
+        ),
+        format_size(volume.total)
+    ));
+    ui.small("Project and cache are logical file sizes; the bar is an estimate, not allocated disk blocks.");
+    if volume.partial {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Some project files could not be read; sizes are partial.",
+        );
     }
 }
 
@@ -303,20 +419,38 @@ fn show_about(ui: &mut egui::Ui) {
         ui.ctx().copy_text(text);
     }
     ui.separator();
-    egui::ScrollArea::vertical()
-        .max_height(320.0)
-        .show(ui, |ui| {
-            egui::Grid::new("preferences_versions")
-                .num_columns(2)
-                .striped(true)
-                .show(ui, |ui| {
-                    for (name, version) in versions {
-                        ui.label(name);
-                        ui.monospace(version);
-                        ui.end_row();
-                    }
-                });
-        });
+    about_versions(ui, versions);
+}
+
+fn about_versions(
+    ui: &mut egui::Ui,
+    versions: Vec<(&'static str, String)>,
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    // A non-floating scrollbar reserves its column; long ABI text cannot paint beneath it.
+    ui.scope(|ui| {
+        ui.spacing_mut().scroll.floating = false;
+        ui.spacing_mut().interact_size.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt("preferences_versions_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let width = ui.available_width();
+                let first = (width * 0.45).clamp(48.0, 205.0);
+                let second = (width - first - gap).max(35.0);
+                for (name, version) in versions {
+                    ui.horizontal(|ui| {
+                        let label = egui::Label::new(name).wrap();
+                        ui.add_sized([first, 0.0], label);
+                        ui.add_sized(
+                            [second, 0.0],
+                            egui::Label::new(egui::RichText::new(version).monospace()).wrap(),
+                        );
+                    });
+                }
+            })
+    })
+    .inner
 }
 
 fn show_mcp(ui: &mut egui::Ui, preferences: &mut Preferences, status: &McpStatus) {
@@ -411,4 +545,86 @@ fn connection_command(settings: &McpSettings) -> String {
         "claude mcp add --transport http rve-editor http://127.0.0.1:{}/mcp --header \"Authorization: Bearer {}\"",
         settings.port, settings.token
     )
+}
+
+#[cfg(test)]
+mod about_layout_tests {
+    use super::*;
+    #[test]
+    fn switching_settings_tabs_keeps_window_size() {
+        let ctx = egui::Context::default();
+        let mut preferences = Preferences::default();
+        let status = McpStatus::default();
+        let context = PreferencesContext {
+            project_root: None,
+            cache_locked: false,
+        };
+        let mut sizes = Vec::new();
+        for tab in [
+            PreferencesTab::About,
+            PreferencesTab::Appearance,
+            PreferencesTab::Cache,
+            PreferencesTab::Mcp,
+            PreferencesTab::About,
+        ] {
+            preferences.select_tab(tab);
+            for _ in 0..5 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1024.0, 740.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| show(ui.ctx(), &mut preferences, &status, &context),
+                );
+                output.textures_delta.clear();
+            }
+            sizes.push(
+                ctx.memory(|memory| memory.area_rect(egui::Id::new("editor_preferences")))
+                    .unwrap()
+                    .size(),
+            );
+        }
+        assert!(
+            sizes.iter().all(|size| (*size - sizes[0]).length() < 2.0),
+            "{sizes:?}"
+        );
+    }
+
+    #[test]
+    fn about_list_fills_narrow_and_wide_viewports_and_scrolls_only_when_needed() {
+        for [width, height] in [[320.0, 185.0], [800.0, 660.0]] {
+            let ctx = egui::Context::default();
+            let mut measured = Vec::new();
+            for _ in 0..4 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, height),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let outer = ui.available_rect_before_wrap();
+                            let report = about_versions(ui, engine_versions());
+                            measured.push((outer, report.inner_rect, report.content_size));
+                        });
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            let (outer, inner, content) = measured.last().unwrap();
+            assert!(outer.max.x - inner.max.x < 30.0, "{outer:?} {inner:?}");
+            assert!(
+                (outer.max.y - inner.max.y).abs() < 2.0,
+                "{outer:?} {inner:?}"
+            );
+            assert!(content.x <= inner.width() + 2.0, "{content:?} {inner:?}");
+            assert_eq!(content.y > inner.height(), height < 300.0);
+        }
+    }
 }

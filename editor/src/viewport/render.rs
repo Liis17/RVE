@@ -643,6 +643,13 @@ impl SceneRenderer {
         })
     }
 
+    /// Drops in-flight decodes from paths retired by an internal Project relocation.
+    pub fn restart_asset_readers(&mut self, project: &OpenProject) {
+        self.images.restart(project.assets.clone());
+        self.images_root = Some(project.root.clone());
+        self.texture_wants.clear();
+    }
+
     /// Удаляет кэшированные ресурсы: файлы на диске могли измениться.
     pub fn clear_cache(
         &mut self,
@@ -3895,17 +3902,19 @@ void surface(inout Surface s) {
     vec2 p = s.uv;
     vec2 pixel = grid_pixel(p);
 
-    // Fade each family separately before adjacent strokes merge at grazing angles.
-    vec2 minor = grid_coverage(p - round(p), pixel) * (1.0 - smoothstep(0.125, 0.25, pixel));
+    // One sample covers a larger area of the world at a grazing angle. Fade before
+    // the neighbor lines become subpixel; axis lines also have limited footprints.
+    vec2 minor = grid_coverage(p - round(p), pixel) * (1.0 - smoothstep(0.08, 0.20, pixel));
     vec2 major = grid_coverage(p - 5.0 * round(p / 5.0), pixel)
-               * (1.0 - smoothstep(0.625, 1.25, pixel));
-    vec2 axes = grid_coverage(s.position.xz, grid_pixel(s.position.xz));
-    float minor_alpha = max(minor.x, minor.y);
-    float major_alpha = max(major.x, major.y);
-    float axis = max(axes.x, axes.y);
-    float coverage = max(max(minor_alpha, major_alpha), axis);
+               * (1.0 - smoothstep(0.40, 1.0, pixel));
+    vec2 axes = grid_coverage(s.position.xz, grid_pixel(s.position.xz))
+              * (1.0 - smoothstep(0.70, 1.60, pixel));
     float range = distance(frame.camera_position.xyz, s.position);
-    s.opacity = coverage * (1.0 - smoothstep(60.0, GRID_FADE_END, range));
+    float minor_alpha = max(minor.x, minor.y) * (1.0 - smoothstep(12.0, 42.0, range));
+    float major_alpha = max(major.x, major.y) * (1.0 - smoothstep(28.0, 76.0, range));
+    float axis = max(axes.x, axes.y) * (1.0 - smoothstep(42.0, GRID_FADE_END, range));
+    float coverage = max(max(minor_alpha, major_alpha), axis);
+    s.opacity = coverage;
     if (s.opacity == 0.0) {
         discard;
     }

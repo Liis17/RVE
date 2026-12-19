@@ -619,19 +619,32 @@ fn move_assets(state: &mut EditorState, paths: &[String], folder: &str) {
         state.log.error(error);
         return;
     }
-    for (path, target) in moves {
-        let references = find_references(state, &path);
-        match asset_refs::move_with_references(&root, &assets, &path, &target, &references.files) {
-            Ok((target, written)) => {
-                follow_rename(state, &PathRemap::new(&path, &target), written, true);
+    let has_moves = !moves.is_empty();
+    match asset_refs::move_batch(&root, &assets, &moves) {
+        Ok(written) => {
+            // Follow the active scene's own move first; all written document names are final.
+            let scene_path = state
+                .scene
+                .as_ref()
+                .and_then(|scene| scene.path())
+                .map(|p| p.as_str().to_owned());
+            let mut moves = moves;
+            moves.sort_by_key(|(old, new)| {
+                !scene_path.as_deref().is_some_and(|scene| {
+                    PathRemap::new(old, new)
+                        .map_asset_path(scene.trim_start_matches('/'))
+                        .is_some()
+                })
+            });
+            for (path, target) in moves {
+                follow_rename(state, &PathRemap::new(&path, &target), &written, true);
                 state.log.info(format!("{path} перемещён в {target}"));
-                state.action(Action::RefreshTree);
             }
-            Err(error) => {
-                state.log.error(error);
-                break;
+            if has_moves {
+                state.action(Action::AssetsRelocated);
             }
         }
+        Err(error) => state.log.error(error),
     }
 }
 
@@ -1231,7 +1244,7 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
                     Ok((target, written)) => {
                         let message = format!("{path} переименован в {target}");
                         let remap = PathRemap::new(path, &target);
-                        follow_rename(state, &remap, written, *update_references);
+                        follow_rename(state, &remap, &written, *update_references);
                         Ok(message)
                     }
                     Err(error) => Err(std::io::Error::other(error)),
@@ -1248,7 +1261,7 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
     match result {
         Ok(message) => {
             state.log.info(message);
-            state.action(Action::RefreshTree);
+            state.action(Action::AssetsRelocated);
         }
         Err(error) => state.log.error(error.to_string()),
     }
@@ -1376,7 +1389,7 @@ fn show_references(ui: &mut egui::Ui, references: &AssetReferences) {
 fn follow_rename(
     state: &mut EditorState,
     remap: &PathRemap,
-    written: Vec<ReferenceSource>,
+    written: &[ReferenceSource],
     update_references: bool,
 ) {
     state.current_folder = remap
@@ -1408,6 +1421,16 @@ fn follow_rename(
         && let Some(mapped) = remap.map_asset_path(&document.path)
     {
         document.path = mapped;
+    }
+    if let Some(project) = &state.project
+        && let Some(last) = crate::editor_session::last_scene(&project.root)
+        && let Some(new) = remap.map_asset_path(last.trim_start_matches('/'))
+        && let Err(error) = crate::editor_session::remember_scene(&project.root, &new)
+    {
+        state.log.warn(error);
+    }
+    if update_references {
+        state.materials.remap_paths(remap);
     }
     if !written.is_empty() {
         let list = written
@@ -1662,5 +1685,142 @@ mod tests {
         assert_eq!(create_target(Some(&file), "Current"), "Materials");
         assert_eq!(create_target(None, "Current"), "Current");
         assert_eq!(create_target(None, ""), "");
+    }
+}
+
+#[cfg(test)]
+mod move_regression {
+    use super::*;
+    use crate::primitive_assets::{Primitive, ensure_asset};
+    use engine_scene::{MaterialAsset, SceneDocument};
+    use std::fs;
+
+    #[test]
+    fn project_move_reopens_material_and_loads_all_texture_bytes_without_cache() {
+        let root = std::env::temp_dir().join(format!("rve-move-{}", std::process::id()));
+        for mode in ["single", "batch", "folder"] {
+            let root = root.join(mode);
+            fs::create_dir_all(root.join("Assets/Textutes/stone")).unwrap();
+            fs::create_dir_all(root.join("Assets/scenes")).unwrap();
+            fs::write(root.join("project.rveproject"),
+                "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n").unwrap();
+            fs::write(
+                root.join("bootstrap.rves"),
+                r#"project = "project.rveproject""#,
+            )
+            .unwrap();
+            let project = crate::project::OpenProject::open(&root).unwrap();
+            let mesh = ensure_asset(&project.assets_dir, Primitive::Cube).unwrap();
+            let relative = ["diff", "disp", "nor_gl", "rough"]
+                .map(|suffix| format!("Textutes/japanese_wooden_wall_{suffix}_4k.png"));
+            let props = [
+                "base_color_texture",
+                "height_texture",
+                "normal_texture",
+                "roughness_texture",
+            ];
+            let mut material_text = String::from("[properties]\n");
+            for (idx, (prop, path)) in props.into_iter().zip(&relative).enumerate() {
+                let reference = if idx % 2 == 0 {
+                    format!("/{path}")
+                } else {
+                    path.clone()
+                };
+                material_text.push_str(&format!("{prop} = {reference:?}\n"));
+                image::RgbaImage::from_pixel(1, 1, image::Rgba([idx as u8 + 20, 12, 34, 255]))
+                    .save(root.join("Assets").join(path))
+                    .unwrap();
+            }
+            fs::write(root.join("Assets/Textutes/wall.rvemat"), material_text).unwrap();
+            let scene_text = format!(
+                "[[assets]]\npath = \"/{}\"\n[[assets]]\npath = \"/Textutes/wall.rvemat\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\nactive = true\n[[objects]]\nid = \"cube\"\n[objects.mesh_renderer]\nmodel = \"/{}\"\nmaterials = [\"/Textutes/wall.rvemat\"]\n",
+                mesh.as_str(),
+                mesh.as_str()
+            );
+            fs::write(root.join("Assets/scenes/start.rvescene"), &scene_text).unwrap();
+            let mut state = EditorState::new(None);
+            state.scene = Some(
+                crate::scene_edit::EditorScene::parse(
+                    engine_files::VirtualPath::parse("scenes/start.rvescene").unwrap(),
+                    &scene_text,
+                    project.prefab_loader(),
+                )
+                .unwrap(),
+            );
+            state.project = Some(project);
+            let mut inputs = relative.to_vec();
+            inputs.push("Textutes/wall.rvemat".to_owned());
+            let new_folder = match mode {
+                "folder" => {
+                    fs::create_dir_all(root.join("Assets/Destination")).unwrap();
+                    move_assets(&mut state, &["Textutes".into()], "Destination");
+                    "Destination/Textutes"
+                }
+                "single" => {
+                    for input in &inputs {
+                        move_assets(&mut state, std::slice::from_ref(input), "Textutes/stone");
+                    }
+                    "Textutes/stone"
+                }
+                _ => {
+                    move_assets(&mut state, &inputs, "Textutes/stone");
+                    "Textutes/stone"
+                }
+            };
+            assert!(
+                !state
+                    .log
+                    .entries()
+                    .any(|entry| entry.level == crate::console::LogLevel::Error),
+                "{:?}",
+                state.log.entries().collect::<Vec<_>>()
+            );
+            let reopened = crate::project::OpenProject::open(&root).unwrap();
+            let disk = SceneDocument::parse(
+                "scenes/start.rvescene",
+                &reopened.read_text("scenes/start.rvescene").unwrap(),
+            )
+            .unwrap();
+            let new_material = format!("{new_folder}/wall.rvemat");
+            let material_path = |document: &SceneDocument| {
+                document
+                    .objects
+                    .iter()
+                    .find(|o| o.id == "cube")
+                    .unwrap()
+                    .mesh_renderer
+                    .as_ref()
+                    .unwrap()
+                    .materials[0]
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .to_owned()
+            };
+            assert_eq!(material_path(&disk), new_material);
+            assert_eq!(
+                material_path(state.scene.as_ref().unwrap().document()),
+                new_material
+            );
+            let disk_mat =
+                MaterialAsset::parse(&new_material, &reopened.read_text(&new_material).unwrap())
+                    .unwrap();
+            for (idx, (key, old)) in props.into_iter().zip(&relative).enumerate() {
+                let path = disk_mat.properties[key]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches('/');
+                assert_eq!(
+                    path,
+                    format!("{new_folder}/{}", old.rsplit('/').next().unwrap())
+                );
+                assert!(!root.join("Assets").join(old).exists());
+                assert_eq!(
+                    reopened.assets.load_texture(path).unwrap().rgba,
+                    [idx as u8 + 20, 12, 34, 255]
+                );
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }

@@ -88,7 +88,7 @@ enum Command {
     BoxSelect(Vec<String>),
     SetParent(String, Option<String>),
     CreateFromAsset(String, Option<String>),
-    CreateChild(String),
+    CreateChild(NewObject, String),
     Delete(String),
     Duplicate(String),
     BeginRename(String, String),
@@ -248,14 +248,61 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 state.hierarchy_selection.marquee = None;
             }
             background.context_menu(|ui| {
-                if ui.button("Create Empty").clicked() {
-                    commands.push(Command::CreateChild(String::new()));
-                }
+                create_menu(
+                    ui,
+                    "",
+                    scene.view().objects.iter().any(|o| o.environment.is_some()),
+                    &mut commands,
+                );
             });
         });
     });
     for command in commands {
         apply(state, command, &rows);
+    }
+}
+
+fn create_menu(
+    ui: &mut egui::Ui,
+    parent: &str,
+    has_environment: bool,
+    commands: &mut Vec<Command>,
+) {
+    use crate::primitive_assets::Primitive;
+    let mut make = |ui: &mut egui::Ui, label: &str, kind: NewObject| {
+        if ui.button(label).clicked() {
+            commands.push(Command::CreateChild(kind, parent.to_owned()));
+            ui.close();
+        }
+    };
+    make(
+        ui,
+        if parent.is_empty() {
+            "Create Empty"
+        } else {
+            "Create Child"
+        },
+        NewObject::Empty,
+    );
+    make(ui, "Camera", NewObject::Camera);
+    ui.menu_button("Lights", |ui| {
+        make(ui, "Directional Light", NewObject::DirectionalLight);
+        make(ui, "Point Light", NewObject::PointLight);
+        make(ui, "Spot Light", NewObject::SpotLight);
+    });
+    ui.menu_button("3D", |ui| {
+        if parent.is_empty() {
+            make(ui, "Terrain", NewObject::Terrain);
+        } else {
+            ui.add_enabled(false, egui::Button::new("Terrain"))
+                .on_disabled_hover_text("Terrain must be a root object");
+        }
+        for primitive in Primitive::ALL {
+            make(ui, primitive.name(), NewObject::Primitive(primitive));
+        }
+    });
+    if parent.is_empty() && !has_environment {
+        make(ui, "Environment", NewObject::Environment);
     }
 }
 
@@ -436,9 +483,16 @@ impl TreeContext<'_> {
                     object.display_name().to_owned(),
                 ));
             }
-            if ui.button("Create Child").clicked() {
-                commands.push(Command::CreateChild(object.id.clone()));
-            }
+            create_menu(
+                ui,
+                &object.id,
+                self.scene
+                    .view()
+                    .objects
+                    .iter()
+                    .any(|o| o.environment.is_some()),
+                commands,
+            );
             if !part {
                 if ui.button("Duplicate").clicked() {
                     commands.push(Command::Duplicate(object.id.clone()));
@@ -488,9 +542,9 @@ fn apply(state: &mut EditorState, command: Command, rows: &Rows) {
             };
             state.create_from_asset(&path, parent.as_deref(), position);
         }
-        Command::CreateChild(parent) => {
+        Command::CreateChild(kind, parent) => {
             let parent = (!parent.is_empty()).then_some(parent.as_str());
-            state.create_object(&NewObject::Empty, parent);
+            state.create_object(&kind, parent);
         }
         Command::Delete(id) => {
             state.edit_scene(|scene| scene.delete_object(&id));
