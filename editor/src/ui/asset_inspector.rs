@@ -1339,37 +1339,69 @@ fn texture_field(
     egui::Popup::menu(&field)
         .id(ui.make_persistent_id(("material-texture", &property.name)))
         .show(|ui| {
-            let textures = sorted_paths(state.assets_of_kind(AssetKind::Texture).into_iter());
+            let mut textures = sorted_paths(state.assets_of_kind(AssetKind::Texture).into_iter());
+            textures.dedup();
+            let folder = &state.current_folder;
+            let (nearby, others): (Vec<_>, Vec<_>) = textures
+                .into_iter()
+                .partition(|path| path.rsplit_once('/').map_or("", |(parent, _)| parent) == folder);
             egui::ScrollArea::vertical()
                 .max_height(4.0 * (TEXTURE_TILE + 28.0))
                 .show(ui, |ui| {
-                    egui::Grid::new("material-texture-grid")
-                        .spacing([4.0, 4.0])
-                        .show(ui, |ui| {
-                            let options = std::iter::once(String::new()).chain(textures);
-                            for (index, path) in options.enumerate() {
-                                let name = if path.is_empty() {
-                                    "None"
-                                } else {
-                                    file_name(&path)
-                                };
-                                let texture = || {
-                                    (!path.is_empty())
-                                        .then(|| texture_preview(state, &path))
-                                        .flatten()
-                                };
-                                let tile = texture_tile(ui, texture, name, path == current);
-                                if tile.on_hover_text(name_or_path(&path)).clicked() {
-                                    next = Some(path);
-                                }
-                                if (index + 1) % TEXTURE_COLUMNS == 0 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
+                    let sections = !nearby.is_empty();
+                    if sections {
+                        ui.strong("Current folder");
+                    }
+                    // None доступен один раз, даже когда в проекте нет ни одной текстуры.
+                    let mut first = vec![String::new()];
+                    first.extend(nearby);
+                    if !sections {
+                        first.extend(others);
+                        texture_grid(ui, "all-textures", first, state, current, &mut next);
+                    } else {
+                        texture_grid(ui, "folder-textures", first, state, current, &mut next);
+                        if !others.is_empty() {
+                            ui.separator();
+                            ui.strong("Other textures");
+                            texture_grid(ui, "other-textures", others, state, current, &mut next);
+                        }
+                    }
                 });
         });
     next
+}
+
+fn texture_grid(
+    ui: &mut egui::Ui,
+    id: &str,
+    paths: Vec<String>,
+    state: &mut EditorState,
+    current: &str,
+    next: &mut Option<String>,
+) {
+    egui::Grid::new(id).spacing([4.0, 4.0]).show(ui, |ui| {
+        for (index, path) in paths.into_iter().enumerate() {
+            let name = if path.is_empty() {
+                "None"
+            } else {
+                file_name(&path)
+            };
+            let texture = || {
+                (!path.is_empty())
+                    .then(|| texture_preview(state, &path))
+                    .flatten()
+            };
+            if texture_tile(ui, texture, name, path == current)
+                .on_hover_text(name_or_path(&path))
+                .clicked()
+            {
+                *next = Some(path);
+            }
+            if (index + 1) % TEXTURE_COLUMNS == 0 {
+                ui.end_row();
+            }
+        }
+    });
 }
 
 fn name_or_path(path: &str) -> &str {

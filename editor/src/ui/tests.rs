@@ -1,5 +1,7 @@
 //! Интеграционные тесты интерфейса без окна и GPU: ввод подаётся событиями, как от egui-winit.
 
+mod transform_controls;
+
 use super::*;
 use crate::layout::default_layout;
 use crate::project::OpenProject;
