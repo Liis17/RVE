@@ -211,6 +211,12 @@ pub struct FrameParts<'a> {
     pub selected: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub enum RenameFocus {
+    Edit,
+    SelectAll,
+}
+
 pub struct EditorState {
     pub ui_document: Option<crate::ui_editor::CanvasEditor>,
     pub ui_pending_path: Option<String>,
@@ -300,7 +306,7 @@ pub struct EditorState {
     pub new_project_dialog: Option<crate::new_project::NewProjectDialog>,
     pub hierarchy_rename: Option<(String, String)>,
     /// Текстовому полю переименования ещё нужно передать фокус; снимается после первого запроса.
-    pub hierarchy_rename_focus: bool,
+    pub hierarchy_rename_focus: Option<RenameFocus>,
     /// В прошлом кадре фокус был в текстовом поле: Esc этого кадра закрывает поле,
     /// а не снимает выделение.
     pub text_focused_last_frame: bool,
@@ -425,7 +431,7 @@ impl EditorState {
             material_preview_texture: None,
             new_project_dialog: None,
             hierarchy_rename: None,
-            hierarchy_rename_focus: false,
+            hierarchy_rename_focus: None,
             text_focused_last_frame: false,
             console_open: false,
             hierarchy_filter: String::new(),
@@ -477,7 +483,14 @@ impl EditorState {
     /// Начинает переименование в Hierarchy; поле получит фокус один раз при отрисовке.
     pub fn begin_hierarchy_rename(&mut self, id: String, text: String) {
         self.hierarchy_rename = Some((id, text));
-        self.hierarchy_rename_focus = true;
+        self.hierarchy_rename_focus = Some(RenameFocus::Edit);
+    }
+
+    pub fn name_new_object(&mut self, id: String) {
+        if let Some(object) = self.scene.as_ref().and_then(|scene| scene.object(&id)) {
+            self.hierarchy_rename = Some((id, object.display_name().to_owned()));
+            self.hierarchy_rename_focus = Some(RenameFocus::SelectAll);
+        }
     }
 
     /// Переход в Play-режим: активное переименование в Hierarchy отменяется.
@@ -485,7 +498,7 @@ impl EditorState {
         self.play = Some(session);
         self.gizmo_drag = None;
         self.hierarchy_rename = None;
-        self.hierarchy_rename_focus = false;
+        self.hierarchy_rename_focus = None;
     }
 
     /// Конец Play-сессии для геймпадов: вибрация останавливается, пады читаются как отпущенные.
@@ -872,7 +885,9 @@ impl EditorState {
             }
             return;
         }
-        self.edit_scene(|scene| scene.create_object(kind, parent));
+        if let Some(id) = self.edit_scene(|scene| scene.create_object(kind, parent)) {
+            self.name_new_object(id);
+        }
     }
 
     /// Создаёт объект из перетащенного ресурса: модель, префаб или тирейн;

@@ -357,6 +357,9 @@ fn show_menus(
                     if ui.button(&model).clicked() {
                         let position = state.camera.target.to_array();
                         state.create_from_asset(&model, None, position);
+                        if let Some(id) = state.pending_frame.clone() {
+                            state.name_new_object(id);
+                        }
                     }
                 }
             });
