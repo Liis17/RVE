@@ -426,17 +426,43 @@ fn dragging_the_scale_handle_changes_only_that_axis() {
 }
 
 #[test]
-fn secondary_drag_orbits_and_middle_drag_pans_without_touching_the_document() {
+fn secondary_drag_looks_in_place_and_middle_drag_pans_without_touching_the_document() {
     let (mut harness, _) = harness_with_cube();
     let revision = harness.scene().revision();
     let start = harness.state.camera;
     let (from, to) = (pos2(200.0, 200.0), pos2(300.0, 240.0));
     harness.drag(from, to, PointerButton::Secondary, scene_view::show);
     assert_ne!(harness.state.camera.yaw, start.yaw);
-    assert_eq!(harness.state.camera.target, start.target);
+    assert!(harness.state.camera.eye().distance(start.eye()) < 1e-5);
+    let after_look = harness.state.camera;
     harness.drag(from, to, PointerButton::Middle, scene_view::show);
-    assert_ne!(harness.state.camera.target, start.target);
+    assert_ne!(harness.state.camera.target, after_look.target);
     assert_eq!(harness.scene().revision(), revision);
+}
+
+#[test]
+fn free_flight_moves_without_mouse_motion_and_keeps_the_eye_fixed_after_stopping() {
+    let mut h = Harness::new();
+    let start = pos2(200.0, 200.0);
+    let before = h.state.camera;
+    h.panel(vec![Event::PointerMoved(start)], scene_view::show);
+    h.panel(
+        vec![button(start, PointerButton::Secondary, true)],
+        scene_view::show,
+    );
+    h.panel(vec![key(egui::Key::W)], scene_view::show);
+    let moved = h.state.camera;
+    assert!(moved.eye().distance(before.target) < before.distance);
+    let mut release = key(egui::Key::W);
+    if let Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    h.panel(
+        vec![release, Event::PointerMoved(pos2(300.0, 250.0))],
+        scene_view::show,
+    );
+    assert_ne!(h.state.camera.yaw, moved.yaw);
+    assert!(h.state.camera.eye().distance(moved.eye()) < 1e-5);
 }
 
 #[test]
@@ -3691,6 +3717,34 @@ fn material_preview_without_a_selected_asset_shows_a_hint_instead_of_an_old_imag
 
 fn create_panel(ui: &mut egui::Ui, state: &mut EditorState) {
     crate::ui::project_panel::create_menu(ui, state, String::new());
+}
+
+#[test]
+fn scene_overlays_toggle_independently_without_reopening_the_menu() {
+    let mut h = Harness::new();
+    assert!(h.state.scene_view.show_grid);
+    let labels = h.labels(Vec::new(), scene_view::show);
+    assert!(!labels.iter().any(|(text, _)| text == "Colliders"));
+    for name in [
+        "Overlays",
+        "Grid",
+        "Colliders",
+        "Audio Zones",
+        "Acoustics",
+        "Edit Chunks",
+    ] {
+        let labels = h.labels(Vec::new(), scene_view::show);
+        let (_, rect) = labels
+            .iter()
+            .find(|(text, _)| text == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        h.click(rect.center(), scene_view::show);
+    }
+    assert!(!h.state.scene_view.show_grid);
+    assert!(h.state.scene_view.show_colliders);
+    assert!(h.state.scene_view.show_audio_zones);
+    assert!(h.state.scene_view.show_acoustics);
+    assert!(h.state.terrain_chunk_editing);
 }
 
 #[test]
