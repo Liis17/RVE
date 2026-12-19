@@ -713,6 +713,15 @@ fn tile(
                 );
             }
         }
+        if !entry.is_dir && crate::image_convert::is_convertible(&entry.path) {
+            painter.text(
+                image_rect.right_top(),
+                egui::Align2::RIGHT_TOP,
+                "→PNG",
+                egui::FontId::proportional(10.0),
+                ui.visuals().warn_fg_color,
+            );
+        }
         let name_rect = egui::Rect::from_min_max(
             egui::pos2(rect.min.x + 2.0, image_rect.max.y + 2.0),
             rect.max - egui::vec2(2.0, 0.0),
@@ -731,7 +740,14 @@ fn tile(
             visuals.text_color(),
         );
     }
-    let response = response.on_hover_text(&entry.path);
+    let response = if !entry.is_dir && crate::image_convert::is_convertible(&entry.path) {
+        response.on_hover_text(format!(
+            "{}\nФормат не загружается движком: конвертируйте в PNG в Inspector",
+            entry.path
+        ))
+    } else {
+        response.on_hover_text(&entry.path)
+    };
     if response.double_clicked() {
         if AssetKind::of(&entry.path) == AssetKind::Ui && !entry.is_dir {
             crate::ui_editor::open(state, &entry.path);
