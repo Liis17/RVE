@@ -106,6 +106,7 @@ impl ShaderSchema {
             ("opacity", ShaderPropertyKind::Float, vec![1.0]),
             ("normal_scale", ShaderPropertyKind::Float, vec![1.0]),
             ("occlusion_strength", ShaderPropertyKind::Float, vec![1.0]),
+            ("height_scale", ShaderPropertyKind::Float, vec![0.04]),
         ];
         for (slot, (name, kind, values)) in numeric.into_iter().enumerate() {
             properties.push(ShaderPropertyLayout {
@@ -114,8 +115,8 @@ impl ShaderSchema {
                     label: name.replace('_', " "),
                     kind,
                     default: ShaderPropertyDefault::Numeric(values),
-                    min: None,
-                    max: None,
+                    min: (name == "height_scale").then_some(0.0),
+                    max: (name == "height_scale").then_some(0.2),
                     color_space: None,
                     fallback: None,
                 },
@@ -157,6 +158,11 @@ impl ShaderSchema {
             ),
             (
                 "metallic_texture",
+                ShaderColorSpace::Linear,
+                TextureFallback::White,
+            ),
+            (
+                "height_texture",
                 ShaderColorSpace::Linear,
                 TextureFallback::White,
             ),

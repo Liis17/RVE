@@ -92,7 +92,11 @@ layout(set = 1, binding = 11) uniform texture2D rve_user_texture3;
 layout(set = 1, binding = 12) uniform texture2D rve_user_texture4;
 layout(set = 1, binding = 13) uniform texture2D rve_user_texture5;
 layout(set = 1, binding = 14) uniform texture2D rve_user_texture6;
+#ifdef CUSTOM_SURFACE
 layout(set = 1, binding = 15) uniform texture2D rve_user_texture7;
+#else
+layout(set = 1, binding = 15) uniform texture2D rve_lit_height_texture;
+#endif
 layout(set = 1, binding = 16) uniform texture2D roughness_texture;
 layout(set = 1, binding = 17) uniform texture2D metallic_texture;
 #else
@@ -316,15 +320,14 @@ vec3 cascade_color(int index) {
     return vec3(1.0, 0.82, 0.18);
 }
 
-vec3 rve_perturb_normal(vec3 tangent_normal) {
+bool rve_tangent_basis(vec3 geometric_normal, out vec3 tangent, out vec3 bitangent) {
     // Производные считаются безусловно до любых ветвлений: dFdx/dFdy требуют uniform control flow.
     vec3 dp1 = dFdx(in_world_position);
     vec3 dp2 = dFdy(in_world_position);
     vec2 duv1 = dFdx(in_uv);
     vec2 duv2 = dFdy(in_uv);
-    vec3 geometric_normal = safe_normalize(in_normal, vec3(0.0, 0.0, 1.0));
-    vec3 tangent = vec3(0.0);
-    vec3 bitangent = vec3(0.0);
+    tangent = vec3(0.0);
+    bitangent = vec3(0.0);
     bool valid_basis = false;
     // Вершинный базис: T — tangent без нормальной компоненты, B = cross(N, T) * sign(w) (ортогонален T).
     // Sentinel [0,0,0,0] и дробный w (шов или вырожденный экземпляр) дают запасной путь.
@@ -360,8 +363,14 @@ vec3 rve_perturb_normal(vec3 tangent_normal) {
             bitangent = safe_normalize(raw_bitangent, geometric_normal);
         }
     }
+    return valid_basis;
+}
+
+vec3 rve_perturb_normal(vec3 tangent_normal) {
+    vec3 geometric_normal = safe_normalize(in_normal, vec3(0.0, 0.0, 1.0));
+    vec3 tangent, bitangent;
     vec3 normal = geometric_normal;
-    if (valid_basis) {
+    if (rve_tangent_basis(geometric_normal, tangent, bitangent)) {
         tangent_normal = safe_normalize(tangent_normal, vec3(0.0, 0.0, 1.0));
         normal = safe_normalize(
             tangent * tangent_normal.x + bitangent * tangent_normal.y
@@ -802,31 +811,83 @@ Surface terrain_surface() {
 }
 #endif
 
+#ifndef TERRAIN
+#ifndef CUSTOM_SURFACE
+// Top-down texture UVs: the normal-map bitangent points toward increasing FBX V,
+// i.e. decreasing sampled V. Heights use R=1 at the original surface, R=0 at the bottom.
+vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
+    vec3 n = safe_normalize(in_normal, vec3(0.0, 0.0, 1.0));
+    vec3 t, b;
+    bool valid = rve_tangent_basis(n, t, b);
+    float area = abs(grad_x.x * grad_y.y - grad_x.y * grad_y.x);
+    if (!valid || area <= 1e-6 * length(grad_x) * length(grad_y)) return in_uv;
+
+    // In an orthographic projection clip.w is constant; use the direction towards
+    // the camera instead of rays converging on its position.
+    bool orthographic = all(equal(vec3(frame.view_projection[0].w,
+        frame.view_projection[1].w, frame.view_projection[2].w), vec3(0.0)));
+    vec3 view = orthographic
+        ? vec3(frame.view[0].z, frame.view[1].z, frame.view[2].z)
+        : safe_normalize(frame.camera_position.xyz - in_world_position, n);
+    float facing = min(abs(dot(view, n)), 1.0);
+    vec2 travel = vec2(dot(view, t), -dot(view, b))
+        * (material.emissive.w * smoothstep(0.0, 0.12, facing) / max(facing, 0.20));
+    if (dot(travel, travel) < 1e-14) return in_uv;
+
+    int layers = int(mix(32.0, 8.0, facing));
+    float layer_step = 1.0 / float(layers);
+    float prev_gap = textureGrad(sampler2D(rve_lit_height_texture, material_sampler),
+        in_uv, grad_x, grad_y).r - 1.0;
+    if (prev_gap >= 0.0) return in_uv;
+    // First ray/height crossing: refine between the last two layers. Explicit
+    // gradients keep mip selection valid even when neighbouring rays exit early.
+    for (int i = 1; i <= layers; ++i) {
+        float depth = min(float(i) * layer_step, 1.0);
+        vec2 uv = in_uv - travel * depth;
+        float gap = depth - (1.0 - textureGrad(sampler2D(rve_lit_height_texture,
+            material_sampler), uv, grad_x, grad_y).r);
+        if (gap >= 0.0) {
+            float weight = clamp(-prev_gap / max(gap - prev_gap, 1e-8), 0.0, 1.0);
+            return in_uv - travel * ((float(i - 1) + weight) * layer_step);
+        }
+        prev_gap = gap;
+    }
+    return in_uv - travel;
+}
+#endif
+
+vec4 rve_lit_sample(texture2D map, vec2 uv, vec2 grad_x, vec2 grad_y) {
+#ifndef CUSTOM_SURFACE
+    if (material.emissive.w > 0.0) {
+        return textureGrad(sampler2D(map, material_sampler), uv, grad_x, grad_y);
+    }
+#endif
+    // Keep the old implicit-LOD path for legacy materials and user surface shaders.
+    return texture(sampler2D(map, material_sampler), uv, frame.render_params.z);
+}
+#endif
+
 Surface rve_default_surface() {
 #ifdef TERRAIN
     return terrain_surface();
 #else
-    vec4 base_sample = texture(
-        sampler2D(base_color_texture, material_sampler), in_uv, frame.render_params.z
-    );
-    vec4 metallic_roughness_sample = texture(
-        sampler2D(metallic_roughness_texture, material_sampler), in_uv, frame.render_params.z
-    );
-    float roughness_sample = texture(
-        sampler2D(roughness_texture, material_sampler), in_uv, frame.render_params.z
-    ).r;
-    float metallic_sample = texture(
-        sampler2D(metallic_texture, material_sampler), in_uv, frame.render_params.z
-    ).r;
-    vec3 normal_sample = texture(
-        sampler2D(normal_texture, material_sampler), in_uv, frame.render_params.z
-    ).rgb;
-    vec3 emissive_sample = texture(
-        sampler2D(emissive_texture, material_sampler), in_uv, frame.render_params.z
-    ).rgb;
-    float occlusion = texture(
-        sampler2D(occlusion_texture, material_sampler), in_uv, frame.render_params.z
-    ).r;
+    vec2 uv = in_uv;
+    vec2 grad_x = vec2(0.0), grad_y = vec2(0.0);
+#ifndef CUSTOM_SURFACE
+    if (material.emissive.w > 0.0) {
+        float mip_scale = exp2(frame.render_params.z);
+        grad_x = dFdx(in_uv) * mip_scale;
+        grad_y = dFdy(in_uv) * mip_scale;
+        uv = rve_parallax_uv(grad_x, grad_y);
+    }
+#endif
+    vec4 base_sample = rve_lit_sample(base_color_texture, uv, grad_x, grad_y);
+    vec4 metallic_roughness_sample = rve_lit_sample(metallic_roughness_texture, uv, grad_x, grad_y);
+    float roughness_sample = rve_lit_sample(roughness_texture, uv, grad_x, grad_y).r;
+    float metallic_sample = rve_lit_sample(metallic_texture, uv, grad_x, grad_y).r;
+    vec3 normal_sample = rve_lit_sample(normal_texture, uv, grad_x, grad_y).rgb;
+    vec3 emissive_sample = rve_lit_sample(emissive_texture, uv, grad_x, grad_y).rgb;
+    float occlusion = rve_lit_sample(occlusion_texture, uv, grad_x, grad_y).r;
     vec3 geometric_normal = safe_normalize(in_normal, vec3(0.0, 0.0, 1.0));
     vec3 normal = geometric_normal;
     if (material.parameters.w > 0.5) {
@@ -840,7 +901,7 @@ Surface rve_default_surface() {
         geometric_normal = -geometric_normal;
     }
     Surface result;
-    result.uv = in_uv;
+    result.uv = uv;
     result.albedo = base_sample.rgb * material.base_color.rgb * in_color;
     result.position = in_world_position;
     result.opacity = base_sample.a * material.alpha_parameters.x;

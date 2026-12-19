@@ -149,6 +149,10 @@ pub struct Material {
     pub roughness_texture: Option<TextureId>,
     /// Linear-карта metallic (канал R); умножается на B из `metallic_roughness_texture`.
     pub metallic_texture: Option<TextureId>,
+    /// Линейная карта высот Lit: белый R — верх поверхности, чёрный — дно.
+    pub height_texture: Option<TextureId>,
+    /// Глубина параллакса в долях UV (0..=0.2); 0 отключает эффект.
+    pub height_scale: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
 }
@@ -173,6 +177,8 @@ impl Default for Material {
             occlusion_texture: None,
             roughness_texture: None,
             metallic_texture: None,
+            height_texture: None,
+            height_scale: 0.04,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
         }

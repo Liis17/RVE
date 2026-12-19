@@ -1040,6 +1040,34 @@ mod tests {
     }
 
     #[test]
+    fn edited_height_map_survives_saving_and_reopening_a_project() {
+        let temp = TempProject::new(Some(SETTINGS), true);
+        let project = OpenProject::open(&temp.0).unwrap();
+        let name = project.create_material("", "wall").unwrap();
+        let path = VirtualPath::parse(&name).unwrap();
+        let mut draft = MaterialAsset::parse(&name, &project.read_text(&name).unwrap()).unwrap();
+        draft.properties.insert(
+            "height_texture".to_owned(),
+            toml::Value::String("/textures/wall_disp_4k.png".to_owned()),
+        );
+        draft
+            .properties
+            .insert("height_scale".to_owned(), toml::Value::Float(0.075));
+        project.save_material(&path, &draft).unwrap();
+        drop(project);
+
+        let reopened = OpenProject::open(&temp.0).unwrap();
+        let saved = MaterialAsset::parse(&name, &reopened.read_text(&name).unwrap()).unwrap();
+        assert_eq!(saved, draft);
+        let resolved = saved.resolve(&engine_scene::ShaderSchema::lit());
+        assert_eq!(
+            resolved.textures[7].as_ref().unwrap().0.as_str(),
+            "textures/wall_disp_4k.png"
+        );
+        assert_eq!(resolved.lit.unwrap().height_scale, 0.075);
+    }
+
+    #[test]
     fn material_and_shader_assets_are_created_without_overwriting() {
         let temp = TempProject::new(Some(SETTINGS), true);
         fs::create_dir_all(temp.0.join("Assets/materials")).unwrap();

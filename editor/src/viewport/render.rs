@@ -3660,6 +3660,7 @@ fn resolved_asset_material(resolved: &ResolvedMaterialAsset, shader: Option<Shad
         material.opacity = lit.opacity;
         material.normal_scale = lit.normal_scale;
         material.occlusion_strength = lit.occlusion_strength;
+        material.height_scale = lit.height_scale;
     }
     material
 }
@@ -3698,6 +3699,7 @@ fn lit_texture_field<'a>(
         "occlusion_texture" => &mut material.occlusion_texture,
         "roughness_texture" => &mut material.roughness_texture,
         "metallic_texture" => &mut material.metallic_texture,
+        "height_texture" => &mut material.height_texture,
         _ => return None,
     })
 }
@@ -4132,7 +4134,7 @@ mod tests {
                 layout.property.name
             );
         }
-        assert_eq!(fields.len(), 7);
+        assert_eq!(fields.len(), 8);
     }
     use engine_scene::{
         EnvironmentComponent, LodLevel, PrefabTemplate, ProceduralSkyComponent, SpawnOptions,
@@ -4425,6 +4427,24 @@ mod tests {
             slot_texture_role(&lit, lit_texture_slot("metallic_roughness_texture")),
             TextureRole::Color
         );
+    }
+
+    #[test]
+    fn lit_height_is_a_linear_color_role_and_preview_uses_the_saved_scale() {
+        let asset = engine_scene::MaterialAsset::parse(
+            "wall.rvemat",
+            "[properties]\nheight_texture='/textures/wall_disp_4k.png'\nheight_scale=0.075\n",
+        )
+        .unwrap();
+        let schema = engine_scene::ShaderSchema::lit();
+        let resolved = asset.resolve(&schema);
+        let slot = lit_texture_slot("height_texture");
+        assert_eq!(slot_texture_role(&schema, slot), TextureRole::Color);
+        assert_eq!(
+            resolved.textures[slot].as_ref().unwrap().1,
+            engine_scene::ShaderColorSpace::Linear
+        );
+        assert_eq!(resolved_asset_material(&resolved, None).height_scale, 0.075);
     }
 
     #[test]
