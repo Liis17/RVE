@@ -3579,6 +3579,77 @@ fn material_texture_picker_shows_a_tile_grid_and_assigns_the_clicked_texture() {
     );
 }
 
+fn jpeg_fixture() -> (ProjectFixture, Harness) {
+    let fixture = ProjectFixture::new("");
+    let folder = fixture.0.join("Assets/textures");
+    std::fs::create_dir_all(&folder).unwrap();
+    image::RgbImage::from_pixel(2, 2, image::Rgb([90, 120, 30]))
+        .save(folder.join("wall.jpg"))
+        .unwrap();
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+    (fixture, harness)
+}
+
+#[test]
+fn inspector_offers_png_conversion_only_for_unsupported_image_formats() {
+    let (fixture, mut harness) = jpeg_fixture();
+    harness.state.inspected_asset = Some("textures/wall.jpg".to_owned());
+    let labels = inspector_frame(&mut harness, Vec::new());
+    position_of(&labels, "Convert to PNG");
+
+    fixture.write_asset("textures/ok.png", "");
+    harness.state.inspected_asset = Some("textures/ok.png".to_owned());
+    let labels = inspector_frame(&mut harness, Vec::new());
+    assert!(!labels.iter().any(|(text, _)| text == "Convert to PNG"));
+}
+
+#[test]
+fn converting_an_image_replaces_the_source_with_a_png_and_selects_it() {
+    let (fixture, mut harness) = jpeg_fixture();
+    harness.state.inspected_asset = Some("textures/wall.jpg".to_owned());
+    asset_inspector::convert_image(
+        &mut harness.state,
+        "textures/wall.jpg",
+        "textures/wall.png",
+        |file| std::fs::remove_file(file),
+    );
+    let assets = fixture.0.join("Assets/textures");
+    assert!(!assets.join("wall.jpg").exists());
+    let png = engine_assets::decode_png(&std::fs::read(assets.join("wall.png")).unwrap()).unwrap();
+    assert_eq!((png.width, png.height), (2, 2));
+    assert_eq!(
+        harness.state.inspected_asset.as_deref(),
+        Some("textures/wall.png")
+    );
+    assert_eq!(
+        harness.state.project_selection.as_deref(),
+        Some("textures/wall.png")
+    );
+}
+
+#[test]
+fn failed_image_conversion_keeps_the_source_and_the_existing_png() {
+    let (fixture, mut harness) = jpeg_fixture();
+    fixture.write_asset("textures/wall.png", "keep");
+    asset_inspector::convert_image(
+        &mut harness.state,
+        "textures/wall.jpg",
+        "textures/wall.png",
+        |file| std::fs::remove_file(file),
+    );
+    let assets = fixture.0.join("Assets/textures");
+    assert!(assets.join("wall.jpg").exists());
+    assert_eq!(std::fs::read(assets.join("wall.png")).unwrap(), b"keep");
+    assert!(
+        harness
+            .state
+            .log
+            .entries()
+            .any(|entry| entry.message.contains("Не удалось конвертировать"))
+    );
+}
+
 #[test]
 fn create_material_context_menu_uses_the_folder_where_it_was_opened() {
     let fixture = ProjectFixture::new("");

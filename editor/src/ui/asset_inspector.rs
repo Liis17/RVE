@@ -624,6 +624,24 @@ fn show_file_actions(ui: &mut egui::Ui, state: &mut EditorState, path: &str, kin
                 open_external(state, path);
             }
         }
+        AssetKind::Other if crate::image_convert::is_convertible(path) => {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Движок загружает текстуры только из PNG.",
+            );
+            let target = crate::image_convert::png_path(path);
+            if ui
+                .button("Convert to PNG")
+                .on_hover_text(format!(
+                    "Создаёт {target} и перемещает исходный файл в корзину"
+                ))
+                .clicked()
+            {
+                convert_image(state, path, &target, |file| {
+                    crate::assets_fs::AssetsDir::recycle(file)
+                });
+            }
+        }
         AssetKind::Texture | AssetKind::Hdr => {
             let project = state.project.as_ref();
             let texture = state.previews.get(path, || {
@@ -639,6 +657,40 @@ fn show_file_actions(ui: &mut egui::Ui, state: &mut EditorState, path: &str, kin
         }
         _ => {}
     }
+}
+
+/// Заменяет файл неподдерживаемого формата на PNG с тем же именем: исходник уходит в корзину
+/// только после успешной записи PNG. Конвертация идёт синхронно по явному нажатию кнопки.
+pub(crate) fn convert_image(
+    state: &mut EditorState,
+    path: &str,
+    target: &str,
+    recycle: impl FnMut(&std::path::Path) -> std::io::Result<()>,
+) {
+    let Some(project) = state.project.as_ref() else {
+        return;
+    };
+    let files = project
+        .assets_dir
+        .resolve(path)
+        .and_then(|source| Ok((source, project.assets_dir.resolve(target)?)));
+    let result = files
+        .map_err(|error| error.to_string())
+        .and_then(|(source, png)| crate::image_convert::convert_to_png(&source, &png));
+    if let Err(error) = result {
+        state
+            .log
+            .error(format!("Не удалось конвертировать {path}: {error}"));
+        return;
+    }
+    state.log.info(format!("{path} конвертирован в {target}"));
+    match project.assets_dir.trash_with(&[path.to_owned()], recycle) {
+        Ok(outcome) => super::project_panel::apply_trash_outcome(state, outcome),
+        Err(error) => state.log.error(error.to_string()),
+    }
+    state.project_selection = Some(target.to_owned());
+    state.inspected_asset = Some(target.to_owned());
+    state.action(Action::RefreshTree);
 }
 
 /// Поля `.rvephysmat`, `.camerasettings` и `.postprocess`; во время Play только для чтения.
