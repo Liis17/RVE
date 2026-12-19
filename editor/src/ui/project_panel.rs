@@ -559,13 +559,23 @@ fn entry_interaction(
         state.asset_edit = None;
     }
     if response.drag_started_by(egui::PointerButton::Primary) {
-        if !state.project_files.paths.contains(&entry.path) {
+        let scene_asset = !entry.is_dir
+            && matches!(
+                AssetKind::of(&entry.path),
+                AssetKind::Material | AssetKind::Model | AssetKind::Prefab,
+            );
+        let already_selected = state.project_files.paths.contains(&entry.path);
+        if !already_selected && !scene_asset {
             state
                 .project_files
                 .select(&entry.path, ordered, false, false);
             state.project_selection = Some(entry.path.clone());
         }
-        state.project_files.drag_paths = state.project_files.paths.iter().cloned().collect();
+        state.project_files.drag_paths = if !already_selected && scene_asset {
+            vec![entry.path.clone()]
+        } else {
+            state.project_files.paths.iter().cloned().collect()
+        };
         // Keep the single-asset payload understood by Scene, Hierarchy and Inspector.
         egui::DragAndDrop::set_payload(ui.ctx(), AssetDrag(entry.path.clone()));
     }

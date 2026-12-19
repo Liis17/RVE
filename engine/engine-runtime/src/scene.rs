@@ -1327,6 +1327,7 @@ pub(crate) struct ResolvedMaterial {
     pub(crate) shader_path: Option<String>,
     pub(crate) shader_source: Option<SurfaceShaderSource>,
     pub(crate) user_values: [[f32; 4]; 16],
+    pub(crate) texture_scales: [f32; 8],
     pub(crate) user_texture_sources: [Option<ResolvedUserTexture>; 8],
 }
 
@@ -1723,6 +1724,7 @@ pub(crate) fn resolve_material(
         shader_path: None,
         shader_source: None,
         user_values: [[0.0; 4]; 16],
+        texture_scales: [1.0; 8],
         user_texture_sources: std::array::from_fn(|_| None),
     }
 }
@@ -1858,6 +1860,7 @@ pub(crate) fn resolve_material_asset(
         result.shader_source = Some(source);
         result
     };
+    resolved.texture_scales = values.texture_scales;
     // Lit material assets form the base; MeshRenderer.texture and the legacy override are applied
     // above. User surface shaders intentionally ignore both legacy mechanisms.
     if schema.builtin_lit {
@@ -3025,6 +3028,7 @@ fn upload_resolved_material(
     let material = renderer.create_material(&Material {
         shader,
         user_values: resolved.user_values,
+        texture_scales: resolved.texture_scales,
         user_textures,
         base_color: resolved.base_color,
         metallic: resolved.metallic,
@@ -4966,6 +4970,50 @@ distance = 10.0
                 .map(|texture| texture.path.as_str()),
             Some("textures/custom.png")
         );
+    }
+
+    #[test]
+    fn resolved_play_materials_keep_slot_scales_for_lit_and_custom_shaders() {
+        let model = ModelMaterial::default();
+        assert_eq!(
+            resolve_material(&model, None, None).texture_scales,
+            [1.0; 8]
+        );
+        let lit = MaterialAsset::parse(
+            "materials/lit.rvemat",
+            "[texture_scales]\nbase_color_texture=0.5\nnormal_texture=2.0\nheight_texture=3.0\n",
+        )
+        .unwrap();
+        let resolved =
+            resolve_material_asset(&model, "materials/lit.rvemat", &lit, None, None, None).unwrap();
+        assert_eq!(
+            resolved.texture_scales,
+            [0.5, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 3.0]
+        );
+        let custom = MaterialAsset::parse(
+            "materials/custom.rvemat",
+            "shader='/shaders/custom.rveshader'\n[texture_scales]\nalbedo=2.0\n",
+        )
+        .unwrap();
+        let shader = ShaderAsset::parse(
+            "/shaders/custom.rveshader",
+            &ShaderAsset::template("custom"),
+        )
+        .unwrap();
+        let resolved = resolve_material_asset(
+            &model,
+            "materials/custom.rvemat",
+            &custom,
+            Some(&shader),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.texture_scales,
+            [2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        );
+        assert!(resolved.shader_path.is_some());
     }
 
     #[test]

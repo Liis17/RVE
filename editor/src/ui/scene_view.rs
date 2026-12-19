@@ -4,8 +4,9 @@ mod transform_handles;
 use transform_handles::{Projected, View as HandleView};
 
 use super::game_view;
+use crate::assets_fs::AssetKind;
 use crate::play_cursor::MotionSource;
-use crate::state::{AssetDrag, EditorState, ViewCommand};
+use crate::state::{AssetDrag, EditorState, SceneMaterialDrag, ViewCommand};
 use crate::viewport::camera::{Ray, ground_point, project_point, screen_ray};
 use crate::viewport::colliders::{
     ColliderWire, WireSource, WireStyle, acoustic_probes_wire, acoustic_shape_wire,
@@ -14,8 +15,9 @@ use crate::viewport::colliders::{
 use crate::viewport::gizmo::{
     DragTarget, GizmoDrag, GizmoFrame, GizmoTool, gizmo_axes, rotate_axes,
 };
-use crate::viewport::picking::{nearest_hit, ray_model_cached};
+use crate::viewport::picking::{nearest_hit, ray_model_part_cached};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use engine_files::VirtualPath;
 use engine_physics::object_world_transform;
 use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain, global_cell_location};
 use glam::{Mat4, Quat, Vec3};
@@ -74,6 +76,8 @@ fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
+    state.scene_material_drag = None;
+    state.placement_preview = None;
     ui.horizontal(|ui| {
         ui.label("View");
         super::debug_view::picker(
@@ -141,20 +145,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         return;
     }
 
-    handle_camera(ui, state, &response, rect);
-    let view_projection = state.camera.camera().view_projection(width, height);
-    if let Some(asset) = response.dnd_release_payload::<AssetDrag>() {
-        let drop_point = ui
-            .input(|input| input.pointer.latest_pos())
-            .and_then(|pointer| pointer_ray(view_projection, rect, pointer))
-            .and_then(|ray| ground_point(ray, state.camera.distance * MAX_DROP_DISTANCE_FACTOR))
-            .unwrap_or(state.camera.target);
-        state.create_from_asset(&asset.0, None, drop_point.to_array());
+    cancel_lost_asset_drag(ui.ctx(), state);
+    if !egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ui.ctx()) {
+        handle_camera(ui, state, &response, rect);
     }
-
+    let view_projection = state.camera.camera().view_projection(width, height);
     let Some(markers) = collect_markers(state) else {
         return;
     };
+    let asset_owns_pointer = scene_asset_drag(ui, state, &response, &markers, view_projection);
     draw_markers(ui, &markers, view_projection, rect);
     let chunk_markers = collect_chunk_markers(state, &markers, view_projection, rect);
     draw_chunk_markers(ui, rect, &chunk_markers);
@@ -163,14 +162,195 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let wires = collider_wires(state);
     draw_colliders(ui, &wires, view_projection, rect);
     draw_component_wires(ui, state, view_projection, rect);
-    let gizmo_taken =
-        chunk_marker_taken || handle_gizmo(ui, state, &response, view_projection, rect);
+    let gizmo_taken = asset_owns_pointer
+        || chunk_marker_taken
+        || handle_gizmo(ui, state, &response, view_projection, rect);
     if !gizmo_taken
         && response.clicked()
         && let Some(pointer) = response.interact_pointer_pos()
     {
         let modifiers = ui.input(|input| input.modifiers);
         pick(state, &markers, view_projection, rect, pointer, modifiers);
+    }
+}
+
+pub(super) fn asset_drag_blocked(ctx: &egui::Context, state: &EditorState) -> bool {
+    state.is_playing()
+        || state.console_open
+        || state.scene_camera_flying
+        || ctx.any_popup_open()
+        || ctx.memory(|memory| memory.top_modal_layer().is_some())
+        || state.unsaved_prompt.is_some()
+        || state.project_dialog.is_some()
+        || state.new_project_dialog.is_some()
+        || state.recovery_prompt.is_some()
+        || state.apply_prompt.is_some()
+        || state.project_repair.is_some()
+        || state.external_scene_prompt.is_some()
+}
+
+pub(super) fn cancel_lost_asset_drag(ctx: &egui::Context, state: &EditorState) {
+    if egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ctx)
+        && (asset_drag_blocked(ctx, state)
+            || ctx.input(|input| {
+                !input.focused
+                    || input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::PointerGone))
+            }))
+    {
+        egui::DragAndDrop::clear_payload(ctx);
+    }
+}
+
+fn scene_asset_drag(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    response: &egui::Response,
+    markers: &[Marker],
+    view_projection: Mat4,
+) -> bool {
+    let Some(asset) = response.dnd_hover_payload::<AssetDrag>() else {
+        return false;
+    };
+    let rect = response.rect;
+    let (pressed, released, escape, pointer, focused, snap_key) = ui.input(|input| {
+        (
+            input.pointer.primary_down(),
+            input.pointer.button_released(egui::PointerButton::Primary),
+            input.key_pressed(egui::Key::Escape),
+            input.pointer.interact_pos(),
+            input.focused,
+            input.modifiers.command || input.modifiers.ctrl,
+        )
+    });
+    if asset_drag_blocked(ui.ctx(), state) || escape || !focused {
+        // Do not allow the same drag to be committed under a just-opened dialog or after Escape.
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        return true;
+    }
+    if !pressed && !released {
+        return true;
+    }
+    let Some(pointer) = pointer.filter(|&point| rect.contains(point)) else {
+        return true;
+    };
+    let Some(ray) = pointer_ray(view_projection, rect, pointer) else {
+        return true;
+    };
+    let kind = AssetKind::of(&asset.0);
+    if !matches!(
+        kind,
+        AssetKind::Material | AssetKind::Model | AssetKind::Prefab | AssetKind::Terrain
+    ) {
+        // Leave non-placeable resources alone and let egui retire the payload normally.
+        return true;
+    }
+    let file_exists = state.project.as_ref().is_some_and(|project| {
+        project
+            .assets_dir
+            .resolve(&asset.0)
+            .is_ok_and(|file| file.is_file())
+    });
+    if !file_exists {
+        return true;
+    }
+    let hit = nearest_geometry(state, markers, ray);
+    if released && response.dnd_release_payload::<AssetDrag>().is_none() {
+        return true;
+    }
+    if kind == AssetKind::Material {
+        let Some((hit, part)) = hit.and_then(|hit| Some((hit, hit.part?))) else {
+            return true;
+        };
+        let Some(scene) = &state.scene else {
+            return true;
+        };
+        let Some(object) = scene.object(&hit.marker.id) else {
+            return true;
+        };
+        // A locked/incapable foreground object occludes other targets, it never lets a drop through.
+        if scene.is_prefab_part(&object.id) || hit.marker.label.is_some() {
+            return true;
+        }
+        let Ok(path) = VirtualPath::parse(&asset.0) else {
+            return true;
+        };
+        if released {
+            state.edit_scene(|scene| {
+                scene.assign_mesh_material_part(&hit.marker.id, part, Some(path))
+            });
+        } else {
+            state.scene_material_drag = Some(SceneMaterialDrag {
+                path,
+                object: hit.marker.id.clone(),
+                part,
+            });
+        }
+        return true;
+    }
+    let limit = state.camera.distance * MAX_DROP_DISTANCE_FACTOR;
+    let hit = hit.filter(|hit| hit.distance <= limit);
+    let position = placement_position(
+        ray,
+        hit.map(|hit| hit.distance),
+        limit,
+        state.camera.target,
+        (state.snap.enabled || snap_key).then_some(state.snap.move_step),
+    );
+    if released {
+        state.create_from_asset(&asset.0, None, position.to_array());
+    } else if matches!(kind, AssetKind::Model | AssetKind::Prefab) {
+        state.placement_preview = Some(crate::viewport::placement::PlacementPreview {
+            path: asset.0.clone(),
+            position: position.to_array(),
+        });
+        if let Some((_, bounds)) = state
+            .placement_preview_bounds
+            .as_ref()
+            .filter(|(path, _)| path == &asset.0)
+        {
+            crate::viewport::placement::draw_bounds(
+                ui.painter(),
+                rect,
+                view_projection,
+                position.to_array(),
+                *bounds,
+            );
+        }
+        if let Some(at) = to_screen(view_projection, rect, position) {
+            let painter = ui.painter_at(rect);
+            painter.circle_stroke(at, 7.0, Stroke::new(1.5, ACTIVE_COLOR));
+            painter.text(
+                at + Vec2::new(10.0, 8.0),
+                egui::Align2::LEFT_TOP,
+                format!("Placing {}", asset.0.rsplit('/').next().unwrap_or(&asset.0)),
+                egui::FontId::proportional(12.0),
+                ACTIVE_COLOR,
+            );
+        }
+        ui.ctx().request_repaint();
+    }
+    true
+}
+
+/// Exactly the same world-space point is used for the transient draw and ordinary drop command.
+fn placement_position(
+    ray: Ray,
+    distance: Option<f32>,
+    limit: f32,
+    fallback: Vec3,
+    snap: Option<f32>,
+) -> Vec3 {
+    let position = distance
+        .map(|t| ray.origin + ray.direction * t)
+        .or_else(|| ground_point(ray, limit))
+        .unwrap_or(fallback);
+    if let Some(step) = snap.filter(|step| step.is_finite() && *step > 0.0) {
+        (position / step).round() * step
+    } else {
+        position
     }
 }
 
@@ -286,9 +466,11 @@ struct Marker {
 }
 
 fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
-    let world = state.world_mut()?;
-    world.recalculate_world_matrices();
-    Some(
+    let camera = state.camera.camera();
+    let drawn_lod = std::mem::take(&mut state.scene_pick_lod);
+    let world = state.world_mut();
+    let markers = world.map(|world| {
+        world.recalculate_world_matrices();
         world
             .objects()
             .iter()
@@ -308,18 +490,32 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                     id: object.id.clone(),
                     world: matrix,
                     label,
-                    model: object
-                        .mesh_renderer
-                        .as_ref()
-                        .map(|mesh| mesh.model.as_str().to_owned()),
+                    model: object.mesh_renderer.as_ref().and_then(|mesh| {
+                        let group = object.lod_group.as_ref();
+                        let level = match group {
+                            None => 0,
+                            Some(group) => {
+                                let distance = world.lod_distance(
+                                    object.handle,
+                                    camera.position,
+                                    camera.fov_narrow,
+                                )?;
+                                group.select_level(distance, drawn_lod.get(&object.id).copied())?
+                            }
+                        };
+                        crate::viewport::render::lod_model_path(mesh, group, level)
+                            .map(str::to_owned)
+                    }),
                     terrain: object
                         .terrain
                         .as_ref()
                         .map(|terrain| terrain.terrain.as_str().to_owned()),
                 })
             })
-            .collect(),
-    )
+            .collect()
+    });
+    state.scene_pick_lod = drawn_lod;
+    markers
 }
 
 fn draw_markers(ui: &egui::Ui, markers: &[Marker], view_projection: Mat4, rect: Rect) {
@@ -810,39 +1006,11 @@ fn pick(
         });
     let marker_selected = nearest_hit(marker);
     let ray = pointer_ray(view_projection, rect, pointer);
-    let max_t = state.camera.camera().far;
     let mut chunk_hit = None;
     let selected = marker_selected.or_else(|| {
-        let ray = ray?;
-        let models = &state.models;
-        let pick_cache = &mut state.pick_cache;
-        let terrains = state.scene.as_ref().map(|scene| scene.terrains());
-        let mut hits = Vec::new();
-        for marker in markers {
-            if let Some(key) = marker.model.as_deref()
-                && let Some(model) = models.get(key)
-                && let Some(distance) = ray_model_cached(pick_cache, key, model, ray, marker.world)
-            {
-                hits.push((marker.id.clone(), distance, None));
-            }
-            if let (Some(path), Some(terrains)) = (marker.terrain.as_deref(), terrains)
-                && let Some(entry) = terrains.by_path(path)
-            {
-                let terrain = entry.terrain();
-                let Some((distance, coord)) =
-                    raycast_terrain(ray, marker.world, terrain, f64::from(max_t))
-                else {
-                    continue;
-                };
-                hits.push((marker.id.clone(), distance, Some((path.to_owned(), coord))));
-            }
-        }
-        hits.into_iter()
-            .min_by(|left, right| left.1.total_cmp(&right.1))
-            .map(|(id, _, chunk)| {
-                chunk_hit = chunk;
-                id
-            })
+        let hit = nearest_geometry(state, markers, ray?)?;
+        chunk_hit = hit.terrain.map(|(path, coord)| (path.to_owned(), coord));
+        Some(hit.marker.id.clone())
     });
     if let Some(scene) = &mut state.scene {
         state.inspected_asset = None;
@@ -853,6 +1021,59 @@ fn pick(
     } else {
         None
     };
+}
+
+#[derive(Clone, Copy)]
+struct GeometryHit<'a> {
+    marker: &'a Marker,
+    distance: f32,
+    part: Option<usize>,
+    terrain: Option<(&'a str, ChunkCoord)>,
+}
+
+fn nearest_geometry<'a>(
+    state: &mut EditorState,
+    markers: &'a [Marker],
+    ray: Ray,
+) -> Option<GeometryHit<'a>> {
+    let max_t = state.camera.camera().far;
+    let models = &state.models;
+    let pick_cache = &mut state.pick_cache;
+    let terrains = state.scene.as_ref().map(|scene| scene.terrains());
+    let mut closest: Option<GeometryHit<'a>> = None;
+    let mut consider = |hit: GeometryHit<'a>| {
+        if hit.distance <= max_t && closest.is_none_or(|previous| hit.distance < previous.distance)
+        {
+            closest = Some(hit);
+        }
+    };
+    for marker in markers {
+        if let Some(key) = marker.model.as_deref()
+            && let Some(model) = models.get(key)
+            && let Some((distance, part)) =
+                ray_model_part_cached(pick_cache, key, model, ray, marker.world)
+        {
+            consider(GeometryHit {
+                marker,
+                distance,
+                part: Some(part),
+                terrain: None,
+            });
+        }
+        if let (Some(path), Some(terrains)) = (marker.terrain.as_deref(), terrains)
+            && let Some(entry) = terrains.by_path(path)
+            && let Some((distance, coord)) =
+                raycast_terrain(ray, marker.world, entry.terrain(), f64::from(max_t))
+        {
+            consider(GeometryHit {
+                marker,
+                distance,
+                part: None,
+                terrain: Some((path, coord)),
+            });
+        }
+    }
+    closest
 }
 
 /// Щелчок по объекту: Ctrl/Cmd переключает его в выделении, Shift добавляет,

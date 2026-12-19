@@ -851,6 +851,7 @@ impl EditorApp {
         self.state.previews.clear();
         self.state.clear_lite_schemas();
         self.state.models.clear();
+        self.state.scene_pick_lod.clear();
         self.state.pick_cache.clear();
         self.state.screen_shader_errors.clear();
         if let Some(texture) = self.state.material_preview_texture.take() {
@@ -2981,6 +2982,11 @@ fn render_scene_frame(
     {
         return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
     }
+    let scene_material_drag = if state.is_playing() || scene_size.is_none() {
+        None
+    } else {
+        state.scene_material_drag.clone()
+    };
     let capture_frame = state
         .mcp_capture
         .as_ref()
@@ -2994,6 +3000,11 @@ fn render_scene_frame(
     let preview_pitch = state.material_preview_pitch;
     let preview_zoom = state.material_preview_zoom;
     let playing = state.is_playing();
+    let placement_preview = state
+        .placement_preview
+        .as_ref()
+        .filter(|_| !playing && scene_size.is_some())
+        .cloned();
     let game_camera_id = state.game_camera.clone();
     // Сетка нужна только панели Scene вне Play-режима.
     let grid_camera_distance = scene_size
@@ -3013,6 +3024,7 @@ fn render_scene_frame(
         game_camera_handle,
         has_light,
         frame_target,
+        placement_bounds,
     ) = {
         let Some(mut parts) = state.frame_parts() else {
             return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
@@ -3024,7 +3036,9 @@ fn render_scene_frame(
             parts.models,
             parts.loader,
             parts.log,
+            placement_preview.as_ref(),
         )?;
+        let placement_bounds = scene.placement_bounds();
         sync_animation_frame(renderer, scene, &mut parts, playing)?;
         let (scene_frame, warnings) = parts.world.build_frame();
         for warning in warnings {
@@ -3098,8 +3112,10 @@ fn render_scene_frame(
             game_camera_handle,
             has_light,
             frame_target,
+            placement_bounds,
         )
     };
+    state.placement_preview_bounds = placement_bounds;
     state.pending_frame = still_loading;
     if let Some(project) = state.project.as_ref() {
         scene.sync_screen_shaders(
@@ -3188,6 +3204,7 @@ fn render_scene_frame(
         parts.materials,
         parts.log,
         preview_asset.as_deref(),
+        scene_material_drag.as_ref(),
         parts.world,
         &scene_frame,
         &particle_commands,
@@ -3198,6 +3215,7 @@ fn render_scene_frame(
         parts.animation,
         capture_camera.as_ref().map(|camera| camera.camera),
     )?;
+    let scene_pick_lod = scene.scene_pick_lods(parts.world);
     scene.sync_environment(renderer, scene_frame.environment.as_ref(), parts.log)?;
     let scene_shadow_cascades = scene_size.map_or_else(Vec::new, |[width, height]| {
         SceneRenderer::shadow_cascades(scene_camera, width, height, &scene_frame.light, has_light)
@@ -3397,6 +3415,7 @@ fn render_scene_frame(
             frame.debug_view == DebugView::Lit && renderer.draws_have_water_ripples(frame.draws)
         });
     let result = renderer.render_frame_with_ui(&scenes, &primitives, WINDOW_CLEAR);
+    state.scene_pick_lod = scene_pick_lod;
     if result.is_ok() {
         scene.commit_motion_history();
     }

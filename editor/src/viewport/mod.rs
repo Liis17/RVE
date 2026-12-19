@@ -8,5 +8,6 @@ pub mod gizmo;
 pub mod image_loader;
 pub mod model_loader;
 pub mod picking;
+pub(crate) mod placement;
 pub mod primitives;
 pub mod render;

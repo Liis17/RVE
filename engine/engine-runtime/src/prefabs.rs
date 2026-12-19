@@ -277,6 +277,7 @@ impl GpuResources for Renderer {
             &engine_render::Material {
                 shader,
                 user_values: resolved.user_values,
+                texture_scales: resolved.texture_scales,
                 user_textures,
                 base_color: resolved.base_color,
                 metallic: resolved.metallic,

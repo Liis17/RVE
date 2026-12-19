@@ -94,6 +94,15 @@ pub(crate) fn validate_material(
             "пользовательские значения должны быть конечными".to_owned(),
         ));
     }
+    if material
+        .texture_scales
+        .iter()
+        .any(|scale| !(0.01..=100.0).contains(scale))
+    {
+        return Err(RenderError::InvalidMaterial(
+            "texture_scales must be finite and within [0.01, 100]".to_owned(),
+        ));
+    }
     if let AlphaMode::Mask { cutoff } = material.alpha_mode
         && !valid_factor(cutoff)
     {

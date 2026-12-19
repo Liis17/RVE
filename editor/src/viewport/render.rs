@@ -5,13 +5,14 @@ use crate::console::ConsoleLog;
 use crate::materials::MaterialLibrary;
 use crate::project::OpenProject;
 use crate::scene_edit::EditorScene;
-use crate::state::MaterialPreviewPrimitive;
+use crate::state::{MaterialPreviewPrimitive, SceneMaterialDrag};
 use crate::terrain_edit::{EditorTerrain, EditorTerrains, MAX_TERRAIN_CHUNKS, TerrainRegistryId};
 use crate::viewport::animation::{
     AnimationPreview, EditorAnimation, PreviewStatus, project_preview_bridge,
 };
 use crate::viewport::image_loader::{DecodedImage, ImageKind, ImageLoader};
 use crate::viewport::model_loader::ModelLoader;
+use crate::viewport::placement::{PlacementCache, PlacementPreview};
 use engine_animation::{AnimationBridge, PaletteRemap};
 use engine_assets::{Assets, Model, ModelAlphaMode, ModelSkeleton, TextureData, decode_png};
 use engine_files::VirtualPath;
@@ -59,6 +60,7 @@ const GRID_HALF_CELLS: f32 = 2000.0;
 const GRID_FADE_END: f32 = 100.0;
 
 struct GpuModel {
+    bounds: Option<([f32; 3], [f32; 3])>,
     meshes: Vec<(MeshId, Material, MaterialId)>,
     textures: Vec<TextureId>,
     /// Меши созданы со скином: модель имеет скелет.
@@ -71,6 +73,15 @@ struct GpuModel {
 
 /// Ключ GPU-текстуры редактора: путь, цветовое пространство и роль.
 type EditorTextureKey = (String, TextureColorSpace, TextureRole);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ObjectMaterialKey {
+    object: ObjectHandle,
+    model: String,
+    level: usize,
+    part: usize,
+    preview: bool,
+}
+type ObjectMaterialCache = HashMap<ObjectMaterialKey, (Material, MaterialId)>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct AssetMaterialKey {
@@ -450,7 +461,9 @@ pub struct SceneRenderer {
     texture_wants: HashMap<String, HashSet<(TextureColorSpace, TextureRole)>>,
     current_environment: Option<(EditorEnvironmentKey, EnvironmentId)>,
     failed_environment: Option<EditorEnvironmentKey>,
-    object_materials: HashMap<(ObjectHandle, String, usize, usize), (Material, MaterialId)>,
+    object_materials: ObjectMaterialCache,
+    placement: PlacementCache,
+    placement_materials: ObjectMaterialCache,
     grid: Option<MeshId>,
     grid_material: Option<MaterialId>,
     grid_shader: Option<ShaderId>,
@@ -467,6 +480,8 @@ pub struct SceneRenderer {
     lod_palettes: Vec<Vec<[[f32; 4]; 4]>>,
     /// История выбора LOD панелей Scene, Game и камеры захвата для гистерезиса.
     scene_lod: LodSelector,
+    scene_drag_active: bool,
+    scene_drag_resets_history: bool,
     game_lod: LodSelector,
     capture_lod: LodSelector,
     /// Мост редактора для превью и отпечаток его аниматоров.
@@ -624,6 +639,8 @@ impl SceneRenderer {
             current_environment: None,
             failed_environment: None,
             object_materials: HashMap::new(),
+            placement: PlacementCache::default(),
+            placement_materials: HashMap::new(),
             grid: None,
             grid_material: None,
             grid_shader: None,
@@ -635,6 +652,8 @@ impl SceneRenderer {
             skins: HashMap::new(),
             lod_palettes: Vec::new(),
             scene_lod: LodSelector::default(),
+            scene_drag_active: false,
+            scene_drag_resets_history: false,
             game_lod: LodSelector::default(),
             capture_lod: LodSelector::default(),
             animation: EditorAnimation::default(),
@@ -672,6 +691,10 @@ impl SceneRenderer {
         self.model_versions.clear();
         self.skin_mismatch_reported.clear();
         self.release_skins(renderer)?;
+        self.placement = PlacementCache::default();
+        for (_, (_, material)) in self.placement_materials.drain() {
+            renderer.destroy_material(material)?;
+        }
         for model in self.models.drain().filter_map(|(_, model)| model) {
             destroy_model(renderer, model)?;
         }
@@ -727,7 +750,8 @@ impl SceneRenderer {
 
     /// Загружает ресурсы объектов мира, которых ещё нет в кэше. Модели разбираются в фоне:
     /// до готовности объект не рисуется, а готовые модели загружаются в GPU в этом вызове.
-    pub fn sync_assets(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_assets(
         &mut self,
         renderer: &mut Renderer,
         project: &OpenProject,
@@ -735,7 +759,14 @@ impl SceneRenderer {
         cpu_models: &mut HashMap<String, Arc<Model>>,
         loader: &mut ModelLoader,
         log: &mut ConsoleLog,
+        placement_preview: Option<&PlacementPreview>,
     ) -> Result<(), RenderError> {
+        self.placement.sync(project, placement_preview);
+        let placement = self
+            .placement
+            .active
+            .as_ref()
+            .map(|(_, geometry)| std::rc::Rc::clone(geometry));
         let mut active_environments = HashSet::new();
         self.accept_images(renderer, project, log)?;
         let finished = loader.finished();
@@ -834,6 +865,17 @@ impl SceneRenderer {
                     self.environment_sources.insert(path.to_owned(), None);
                 }
             }
+        }
+        // Ghost uses the same GPU loader as scene objects, but only its visible meshes request
+        // resources. Prefab environments, particles and other non-mesh components stay inert.
+        let preview_objects = placement.iter().flat_map(|ghost| {
+            ghost
+                .frame
+                .meshes
+                .iter()
+                .filter_map(|mesh| ghost.world.object(mesh.object))
+        });
+        for object in world.objects().iter().chain(preview_objects) {
             let Some(mesh) = &object.mesh_renderer else {
                 continue;
             };
@@ -915,6 +957,12 @@ impl SceneRenderer {
         self.environment_sources
             .retain(|path, _| active_environments.contains(path));
         Ok(())
+    }
+
+    pub(crate) fn placement_bounds(&self) -> Option<(String, [Vec3; 2])> {
+        let (request, geometry) = self.placement.active.as_ref()?;
+        let bounds = geometry.bounds(|path| self.models.get(path)?.as_ref()?.bounds)?;
+        Some((request.path.clone(), bounds))
     }
 
     pub fn sync_terrains(
@@ -1063,6 +1111,9 @@ impl SceneRenderer {
         log: &mut ConsoleLog,
         screen_errors: &mut HashMap<String, String>,
     ) -> Result<(), RenderError> {
+        if changes.rescan || changes.tree_changed || changes.prefab_paths().next().is_some() {
+            self.placement = PlacementCache::default();
+        }
         let texture_keys = changed_texture_keys(self.textures.keys(), changes);
         for (path, color_space, role) in &texture_keys {
             self.texture_wants
@@ -1885,6 +1936,19 @@ impl SceneRenderer {
         &self.capture_draws
     }
 
+    pub(crate) fn scene_pick_lods(&self, world: &World) -> HashMap<String, Option<usize>> {
+        world
+            .objects()
+            .iter()
+            .filter_map(|object| {
+                Some((
+                    object.id.clone(),
+                    self.scene_lod.previous_level(object.handle)?,
+                ))
+            })
+            .collect()
+    }
+
     /// Строит отдельные draw lists для Scene и Game; сетка добавляется только в Scene.
     /// Список захвата строится только при `capture_camera`, без захвата работы нет.
     #[allow(clippy::too_many_arguments)]
@@ -1895,6 +1959,7 @@ impl SceneRenderer {
         materials: &MaterialLibrary,
         log: &mut ConsoleLog,
         preview_asset: Option<&str>,
+        scene_material_drag: Option<&SceneMaterialDrag>,
         world: &World,
         frame: &SceneFrame,
         particle_commands: &[ParticleCommand],
@@ -1905,7 +1970,28 @@ impl SceneRenderer {
         play_bridge: Option<&AnimationBridge>,
         capture_camera: Option<Camera>,
     ) -> Result<(), RenderError> {
-        let active_asset_paths = active_material_paths(world, preview_asset);
+        let scene_drag_active = scene_material_drag.is_some() || self.placement.active.is_some();
+        // Never blend transient objects/materials into Scene's next frame. Game/capture are
+        // unaffected and retain their own temporal histories.
+        self.scene_drag_resets_history = self.scene_drag_active || scene_drag_active;
+        self.scene_drag_active = scene_drag_active;
+        let mut active_asset_paths = active_material_paths(world, preview_asset);
+        if let Some(drag) = scene_material_drag {
+            active_asset_paths.insert(drag.path.as_str().to_owned());
+        }
+        if let Some((_, ghost)) = &self.placement.active {
+            active_asset_paths.extend(
+                ghost
+                    .frame
+                    .meshes
+                    .iter()
+                    .filter_map(|instance| {
+                        ghost.world.object(instance.object)?.mesh_renderer.as_ref()
+                    })
+                    .flat_map(|mesh| mesh.materials.iter().flatten())
+                    .map(|path| path.as_str().to_owned()),
+            );
+        }
         let preview_shader_path =
             preview_asset.filter(|path| path.to_ascii_lowercase().ends_with(".rveshader"));
         let asset_materials = self.prepare_asset_materials(
@@ -1953,6 +2039,7 @@ impl SceneRenderer {
                 &mut resources,
                 &mut self.motion_history,
                 &mut self.scene_draws,
+                scene_material_drag,
             )?;
             append_world_draws(
                 renderer,
@@ -1963,6 +2050,7 @@ impl SceneRenderer {
                 &mut resources,
                 &mut self.motion_history,
                 &mut self.game_draws,
+                None,
             )?;
             if let Some(camera) = capture_camera {
                 append_world_draws(
@@ -1974,10 +2062,63 @@ impl SceneRenderer {
                     &mut resources,
                     &mut self.motion_history,
                     &mut self.capture_draws,
+                    None,
                 )?;
             }
             resources.used_object_materials
         };
+        let mut used_placement_materials = HashSet::new();
+        if let Some((preview, ghost)) = &self.placement.active {
+            let mut placement_resources = DrawResources {
+                models: &self.models,
+                textures: &self.textures,
+                asset_materials: &asset_materials,
+                error_material: self.error_material,
+                object_materials: &mut self.placement_materials,
+                used_object_materials: HashSet::new(),
+                skins: &HashMap::new(),
+                palette_index: &HashMap::new(),
+                bridge: None,
+                lod_palettes: &mut Vec::new(),
+                lod_palette_index: HashMap::new(),
+            };
+            let start = self.scene_draws.len();
+            let offset = Vec3::from_array(preview.position);
+            let mut relative_camera = scene_camera;
+            // The origin-relative cached prefab gives the same LOD as placing it at offset.
+            relative_camera.position -= offset;
+            relative_camera.target -= offset;
+            append_world_draws(
+                renderer,
+                &ghost.world,
+                &ghost.frame,
+                relative_camera,
+                &mut LodSelector::default(),
+                &mut placement_resources,
+                &mut MotionHistory::default(),
+                &mut self.scene_draws,
+                None,
+            )?;
+            used_placement_materials = placement_resources.used_object_materials;
+            for draw in &mut self.scene_draws[start..] {
+                for (component, offset) in draw.model[3].iter_mut().zip(preview.position) {
+                    *component += offset;
+                }
+                draw.previous_model = None;
+                draw.casts_shadow = false;
+            }
+        }
+        let stale_placement = self
+            .placement_materials
+            .keys()
+            .filter(|key| !used_placement_materials.contains(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in stale_placement {
+            if let Some((_, material)) = self.placement_materials.remove(&key) {
+                renderer.destroy_material(material)?;
+            }
+        }
         let stale = self
             .object_materials
             .keys()
@@ -2259,7 +2400,8 @@ impl SceneRenderer {
             overlay: &[],
             ui: &[],
             debug_view,
-            reset_history: self.motion_history.reset_pending,
+            reset_history: self.motion_history.reset_pending
+                || (with_grid && self.scene_drag_resets_history),
             // Симулирует вид, который показывает игру: Scene в редактировании, Game во время Play.
             particles: &self.particle_frames,
             terrains,
@@ -2745,7 +2887,7 @@ impl SceneRenderer {
     }
 }
 
-fn lod_model_path<'a>(
+pub(crate) fn lod_model_path<'a>(
     mesh: &'a MeshRenderer,
     group: Option<&'a LodGroup>,
     level: usize,
@@ -2780,8 +2922,8 @@ struct DrawResources<'a> {
     textures: &'a HashMap<EditorTextureKey, Option<TextureId>>,
     asset_materials: &'a HashMap<String, (Material, MaterialId)>,
     error_material: Option<MaterialId>,
-    object_materials: &'a mut HashMap<(ObjectHandle, String, usize, usize), (Material, MaterialId)>,
-    used_object_materials: HashSet<(ObjectHandle, String, usize, usize)>,
+    object_materials: &'a mut ObjectMaterialCache,
+    used_object_materials: HashSet<ObjectMaterialKey>,
     /// Экземпляры скиннинга и индексы палитр кадра по объекту.
     skins: &'a HashMap<ObjectHandle, SkinnedObject>,
     palette_index: &'a HashMap<ObjectHandle, u32>,
@@ -2835,8 +2977,23 @@ fn object_material_key(
     model_path: &str,
     level: usize,
     mesh_index: usize,
-) -> (ObjectHandle, String, usize, usize) {
-    (object, model_path.to_owned(), level, mesh_index)
+) -> ObjectMaterialKey {
+    ObjectMaterialKey {
+        object,
+        model: model_path.to_owned(),
+        level,
+        part: mesh_index,
+        preview: false,
+    }
+}
+
+fn drag_material_for_part<'a>(
+    drag: Option<&'a SceneMaterialDrag>,
+    object: &str,
+    part: usize,
+) -> Option<&'a VirtualPath> {
+    drag.filter(|drag| drag.object == object && drag.part == part)
+        .map(|drag| &drag.path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2849,6 +3006,7 @@ fn append_world_draws(
     resources: &mut DrawResources<'_>,
     motion_history: &mut MotionHistory,
     draws: &mut Vec<DrawCommand>,
+    scene_material_drag: Option<&SceneMaterialDrag>,
 ) -> Result<(), RenderError> {
     for (instance, level) in visible_mesh_levels(world, frame, camera, lod) {
         let Some(object) = world.object(instance.object) else {
@@ -2875,8 +3033,10 @@ fn append_world_draws(
             model.meshes.iter().enumerate()
         {
             // Путь из set_material заменяет слоты всех частей, как в runtime.
+            let preview = drag_material_for_part(scene_material_drag, &object.id, mesh_index);
             let slot = world
                 .mesh_material_path(instance.object)
+                .or(preview)
                 .or_else(|| mesh.materials.get(mesh_index).and_then(Option::as_ref));
             let assigned = slot.and_then(|path| resources.asset_materials.get(path.as_str()));
             let (base_material, base_material_id) = assigned
@@ -2954,7 +3114,9 @@ fn append_world_draws(
             let material_id = if custom_shader || resolved == base_material {
                 base_material_id
             } else {
-                let key = object_material_key(instance.object, model_path, level, mesh_index);
+                // Keep the transient preview combination distinct from Game/capture's material.
+                let mut key = object_material_key(instance.object, model_path, level, mesh_index);
+                key.preview = preview.is_some();
                 resources.used_object_materials.insert(key.clone());
                 match resources.object_materials.get(&key) {
                     Some((cached, id)) if *cached == resolved => *id,
@@ -3526,6 +3688,7 @@ fn upload_model(
         return Err(error);
     }
     Ok(GpuModel {
+        bounds: model.bounds(),
         meshes,
         textures,
         skinned: model.skeleton.is_some(),
@@ -3661,6 +3824,7 @@ fn resolved_asset_material(resolved: &ResolvedMaterialAsset, shader: Option<Shad
     let mut material = Material {
         shader,
         user_values: resolved.uniforms,
+        texture_scales: resolved.texture_scales,
         alpha_mode: match resolved.alpha.mode {
             MaterialAlphaMode::Opaque => AlphaMode::Opaque,
             MaterialAlphaMode::Mask => AlphaMode::Mask {
@@ -4138,6 +4302,22 @@ fn take_wants_for_role(
 mod tests {
     use super::*;
     use engine_files::VirtualPath;
+
+    #[test]
+    fn scene_drag_uses_the_real_asset_only_for_the_hit_object_and_part() {
+        let drag = SceneMaterialDrag {
+            path: VirtualPath::parse("/materials/red.rvemat").unwrap(),
+            object: "A".to_owned(),
+            part: 2,
+        };
+        assert_eq!(
+            drag_material_for_part(Some(&drag), "A", 2),
+            Some(&drag.path)
+        );
+        assert_eq!(drag_material_for_part(Some(&drag), "B", 2), None);
+        assert_eq!(drag_material_for_part(Some(&drag), "A", 0), None);
+        assert_eq!(drag_material_for_part(None, "A", 2), None);
+    }
 
     #[test]
     fn every_builtin_lit_texture_slot_has_its_own_renderer_material_field() {

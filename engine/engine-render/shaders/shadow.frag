@@ -13,7 +13,7 @@ layout(set = 1, binding = 6) uniform sampler material_sampler;
 
 void main() {
     if (material.alpha_parameters.z > 0.5 && material.alpha_parameters.z < 1.5) {
-        float alpha = texture(sampler2D(base_color_texture, material_sampler), in_uv).a
+        float alpha = texture(sampler2D(base_color_texture, material_sampler), in_uv * material.base_color.w).a
             * material.alpha_parameters.x;
         if (alpha < material.alpha_parameters.y) {
             discard;

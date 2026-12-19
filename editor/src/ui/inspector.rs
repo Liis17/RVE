@@ -1075,8 +1075,7 @@ fn show_mesh(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
             parse_path(state, &path).map(Some)
         };
         if let Some(slot) = slot {
-            let materials = materials_with_choice(&mesh.materials, slot_count, index, slot);
-            state.edit_scene(|scene| scene.set_mesh_materials(id, materials));
+            state.edit_scene(|scene| scene.assign_mesh_material_part(id, index, slot));
         }
     }
     if action == HeaderAction::Revert {
@@ -1087,20 +1086,6 @@ fn show_mesh(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
         state.edit_scene(|scene| scene.remove_mesh_renderer(id));
     }
     run_menu_action(state, id, ComponentKind::MeshRenderer, action);
-}
-
-/// Список слотов после выбора в части `index`. Дополнение до числа частей происходит только здесь,
-/// поэтому отображение без выбора не записывает пустые слоты в сцену.
-fn materials_with_choice(
-    current: &[Option<VirtualPath>],
-    slot_count: usize,
-    index: usize,
-    slot: Option<VirtualPath>,
-) -> Vec<Option<VirtualPath>> {
-    let mut materials = current.to_vec();
-    materials.resize(slot_count, None);
-    materials[index] = slot;
-    materials
 }
 
 /// Общие свойства хранятся исключительно в назначенном .rvemat. Старый override
@@ -5436,33 +5421,6 @@ mod tests {
             ]
         );
         assert_eq!(anti_aliasing_label(AntiAliasing::Dlss), "DLSS");
-    }
-
-    fn material_path(value: &str) -> Option<VirtualPath> {
-        Some(VirtualPath::parse(value).unwrap())
-    }
-
-    #[test]
-    fn picking_a_slot_pads_the_list_to_the_part_count_and_keeps_other_slots() {
-        let current = [None, material_path("/materials/a.rvemat")];
-        let picked = materials_with_choice(&current, 3, 0, material_path("/materials/b.rvemat"));
-        assert_eq!(
-            picked,
-            [
-                material_path("/materials/b.rvemat"),
-                material_path("/materials/a.rvemat"),
-                None
-            ]
-        );
-    }
-
-    #[test]
-    fn choosing_none_restores_the_fbx_material_of_that_part() {
-        let current = [material_path("/materials/a.rvemat")];
-        assert_eq!(
-            materials_with_choice(&current, 1, 0, None),
-            [None::<VirtualPath>]
-        );
     }
 }
 

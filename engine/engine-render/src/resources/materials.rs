@@ -2,6 +2,8 @@
 
 use crate::*;
 
+const USER_MATERIAL_WITH_UV_SIZE: usize = USER_MATERIAL_UNIFORMS_SIZE + 2 * size_of::<[f32; 4]>();
+
 impl Renderer {
     pub(crate) fn upload_material(&self, material: &Material) -> Result<GpuMaterial, RenderError> {
         let device = self.device()?;
@@ -125,7 +127,7 @@ impl Renderer {
             let user_buffer_info = [vk::DescriptorBufferInfo::default()
                 .buffer(user_uniform_buffer.buffer)
                 .offset(0)
-                .range(USER_MATERIAL_UNIFORMS_SIZE as vk::DeviceSize)];
+                .range(USER_MATERIAL_WITH_UV_SIZE as vk::DeviceSize)];
             let mut writes = vec![
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
@@ -278,7 +280,12 @@ pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFO
         material.base_color[0],
         material.base_color[1],
         material.base_color[2],
-        1.0,
+        // Existing padding, shared by the regular and alpha-mask shadow passes.
+        if material.shader.is_none() {
+            material.texture_scales[0]
+        } else {
+            1.0
+        },
         material.metallic,
         material.roughness,
         material.normal_scale,
@@ -320,16 +327,22 @@ pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFO
     ])
 }
 
-/// Материал без шейдера с нулевыми user-значениями читает общий нулевой буфер вместо собственного.
+/// Built-in materials with default user data can share the default GPU uniform buffer.
 pub(crate) fn uses_shared_user_uniform(material: &Material) -> bool {
-    material.shader.is_none() && material.user_values == [[0.0; 4]; 16]
+    material.shader.is_none()
+        && material.user_values == [[0.0; 4]; 16]
+        && material.texture_scales == [1.0; 8]
 }
 
-pub(crate) fn user_material_uniform_bytes(
-    material: &Material,
-) -> [u8; USER_MATERIAL_UNIFORMS_SIZE] {
-    let mut bytes = [0; USER_MATERIAL_UNIFORMS_SIZE];
-    for (index, value) in material.user_values.iter().flatten().enumerate() {
+pub(crate) fn user_material_uniform_bytes(material: &Material) -> [u8; USER_MATERIAL_WITH_UV_SIZE] {
+    let mut bytes = [0; USER_MATERIAL_WITH_UV_SIZE];
+    for (index, value) in material
+        .user_values
+        .iter()
+        .flatten()
+        .chain(&material.texture_scales)
+        .enumerate()
+    {
         bytes[index * size_of::<f32>()..(index + 1) * size_of::<f32>()]
             .copy_from_slice(&value.to_ne_bytes());
     }

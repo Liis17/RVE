@@ -1643,6 +1643,30 @@ impl EditorScene {
         })
     }
 
+    /// Changes a single shared FBX-part material, using the same scene history as Inspector.
+    pub(crate) fn assign_mesh_material_part(
+        &mut self,
+        id: &str,
+        index: usize,
+        slot: Option<VirtualPath>,
+    ) -> Result<(), String> {
+        let active = self
+            .object(id)
+            .ok_or_else(|| format!("объект {id:?} не найден"))?;
+        let mut materials = active
+            .mesh_renderer
+            .as_ref()
+            .ok_or_else(|| format!("объект {id:?}: нет Mesh Renderer"))?
+            .materials
+            .clone();
+        if materials.get(index).and_then(Option::as_ref) == slot.as_ref() {
+            return Ok(());
+        }
+        materials.resize(materials.len().max(index + 1), None);
+        materials[index] = slot;
+        self.set_mesh_materials(id, materials)
+    }
+
     /// Assigns FBX-part material slots. Empty entries keep the imported FBX material.
     pub fn set_mesh_materials(
         &mut self,
