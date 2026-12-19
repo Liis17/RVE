@@ -311,6 +311,7 @@ fn mesh_visibility_material_and_particle_state_read_back_pending_writes() {
     let command = host.particles_command.unwrap();
     let set_params = host.mesh_set_material_params.unwrap();
     let wetness = host.mesh_set_wetness.unwrap();
+    let ripple = host.mesh_set_ripple_strength.unwrap();
     // SAFETY: output and input pointers are valid for each synchronous callback.
     unsafe {
         let mut visible = false;
@@ -353,6 +354,9 @@ fn mesh_visibility_material_and_particle_state_read_back_pending_writes() {
         assert!(wetness(host.ctx, crate_handle, 0.25));
         assert!(!wetness(host.ctx, crate_handle, f32::NAN));
         assert!(!wetness(host.ctx, camera, 1.0));
+        assert!(ripple(host.ctx, crate_handle, 0.75));
+        assert!(!ripple(host.ctx, crate_handle, f32::INFINITY));
+        assert!(!ripple(host.ctx, camera, 1.0));
     }
 }
 

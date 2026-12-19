@@ -275,6 +275,25 @@ impl Renderer {
         Ok(MaterialId(self.materials.len() - 1))
     }
 
+    /// Whether any draws may animate a Lit water film. Used by on-demand editor previews.
+    pub fn draws_have_water_ripples(&self, draws: &[DrawCommand]) -> bool {
+        draws.iter().any(|draw| {
+            crate::passes::material_for_draw(&self.materials, draw).is_some_and(|material| {
+                material.shader.is_none()
+                    && draw
+                        .wetness
+                        .filter(|value| value.is_finite())
+                        .unwrap_or(material.wetness)
+                        > 0.0
+                    && draw
+                        .ripple_strength
+                        .filter(|value| value.is_finite())
+                        .unwrap_or(material.ripple_strength)
+                        > 0.0
+            })
+        })
+    }
+
     /// Compiles a user surface and atomically creates its four scene pipelines.
     pub fn create_surface_shader(
         &mut self,

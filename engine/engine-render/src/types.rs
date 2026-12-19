@@ -155,6 +155,8 @@ pub struct Material {
     pub height_scale: f32,
     /// Fraction of water coverage/fill on the built-in Lit surface (0 = dry).
     pub wetness: f32,
+    /// Surface ripple strength [0, 1]. Only reflects light on wetted Lit pixels.
+    pub ripple_strength: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
 }
@@ -182,6 +184,7 @@ impl Default for Material {
             height_texture: None,
             height_scale: 0.04,
             wetness: 0.0,
+            ripple_strength: 0.0,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
         }
@@ -196,6 +199,7 @@ impl Default for Material {
 pub struct DrawCommand {
     /// Per-instance Lit override: streamed each frame without rebuilding a GPU material.
     pub wetness: Option<f32>,
+    pub ripple_strength: Option<f32>,
     pub mesh: MeshId,
     pub material: Option<MaterialId>,
     pub model: [[f32; 4]; 4],
@@ -319,6 +323,8 @@ pub struct FrameEnvironment {
 /// `view` задаёт render scale, экспозицию, tonemapper и сглаживание.
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
+    /// Elapsed scene time in seconds, used to animate surface effects. Use zero for stills.
+    pub scene_time: f64,
     pub clear_color: [f32; 4],
     pub camera: FrameCamera,
     pub environment: Option<FrameEnvironment>,

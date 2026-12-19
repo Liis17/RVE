@@ -1672,6 +1672,11 @@ impl PlaySession {
         self.heavy.mark_loaded(&path, models);
     }
 
+    /// Scaled time of the local Play simulation (unchanged while paused).
+    pub fn scene_time(&self) -> f64 {
+        self.elapsed
+    }
+
     fn script_time(&self) -> ScriptTime {
         ScriptTime {
             elapsed: self.elapsed,

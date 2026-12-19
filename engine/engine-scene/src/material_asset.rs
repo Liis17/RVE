@@ -235,6 +235,7 @@ pub struct LitValues {
     pub occlusion_strength: f32,
     pub height_scale: f32,
     pub wetness: f32,
+    pub ripple_strength: f32,
 }
 
 impl Default for LitValues {
@@ -249,6 +250,7 @@ impl Default for LitValues {
             occlusion_strength: 1.0,
             height_scale: 0.04,
             wetness: 0.0,
+            ripple_strength: 0.0,
         }
     }
 }
@@ -264,6 +266,9 @@ impl LitValues {
             "normal_scale" if values.len() == 1 => self.normal_scale = values[0],
             "occlusion_strength" if values.len() == 1 => self.occlusion_strength = values[0],
             "wetness" if values.len() == 1 => self.wetness = values[0].clamp(0.0, 1.0),
+            "ripple_strength" if values.len() == 1 => {
+                self.ripple_strength = values[0].clamp(0.0, 1.0)
+            }
             "height_scale" if values.len() == 1 => self.height_scale = values[0].clamp(0.0, 0.2),
             _ => {}
         }
@@ -536,6 +541,33 @@ mod tests {
             assert_eq!(read.resolve(&schema).lit.unwrap().wetness, expected);
             assert!(read.dependencies().is_empty());
         }
+    }
+
+    #[test]
+    fn ripple_strength_is_optional_for_wet_materials_and_round_trips() {
+        let schema = ShaderSchema::lit();
+        let legacy = MaterialAsset::parse("tile.rvemat", "[properties]\nwetness=0.75").unwrap();
+        let before = legacy.resolve(&schema);
+        assert!(before.warnings.is_empty());
+        assert_eq!(before.lit.unwrap().ripple_strength, 0.0);
+        assert_eq!(before.lit.unwrap().wetness, 0.75);
+        for (input, expected) in [(-1.0, 0.0), (0.5, 0.5), (1.0, 1.0), (2.0, 1.0)] {
+            let doc = MaterialAsset::parse(
+                "tile.rvemat",
+                &format!("[properties]\nwetness=0.75\nripple_strength={input:.2}"),
+            )
+            .unwrap();
+            let reparsed = MaterialAsset::parse("tile.rvemat", &doc.to_toml().unwrap()).unwrap();
+            assert_eq!(doc, reparsed);
+            let values = reparsed.resolve(&schema).lit.unwrap();
+            assert_eq!(values.ripple_strength, expected);
+            assert_eq!(values.wetness, 0.75);
+            assert_eq!(reparsed.dependencies(), legacy.dependencies());
+        }
+        let error =
+            MaterialAsset::parse("tile.rvemat", "[properties]\nripple_strength=nan").unwrap_err();
+        assert_eq!(error.line, Some(2));
+        assert!(error.message.contains("ripple_strength"));
     }
 
     #[test]

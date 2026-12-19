@@ -241,7 +241,7 @@ const MESH_INSTANCE_BINDING: u32 = 2;
 /// Привязка данных экземпляров в shadow-пайплайнах.
 const SHADOW_INSTANCE_BINDING: u32 = 1;
 const FRAME_UNIFORMS_SIZE: usize =
-    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 9 * size_of::<[f32; 4]>();
+    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 10 * size_of::<[f32; 4]>();
 const MATERIAL_UNIFORMS_SIZE: usize = 5 * size_of::<[f32; 4]>();
 const USER_MATERIAL_UNIFORMS_SIZE: usize = 16 * size_of::<[f32; 4]>();
 const LOCAL_LIGHT_GPU_SIZE: usize = 7 * size_of::<[f32; 4]>();

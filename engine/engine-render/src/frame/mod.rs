@@ -715,5 +715,12 @@ pub(crate) fn frame_uniform_bytes_with_count(
         lod_bias,
         frame.debug_view.code() as f32,
     ]);
+    // All ripple frequencies take an integer number of cycles per period. Wrap as f64 to
+    // keep subframe phase precision in long-running games and preserve the existing UBO prefix.
+    const RIPPLE_PERIOD_SECONDS: f64 = 128.0;
+    if frame.scene_time.is_finite() && frame.scene_time > 0.0 {
+        values[180] = (frame.scene_time.rem_euclid(RIPPLE_PERIOD_SECONDS)
+            * (std::f64::consts::TAU / RIPPLE_PERIOD_SECONDS)) as f32;
+    }
     Ok(float_bytes(&values))
 }

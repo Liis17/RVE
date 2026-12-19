@@ -185,7 +185,7 @@ pub(super) unsafe extern "C" fn host_mesh_set_material_params(
                 emissive: params.has_emissive.then_some(params.emissive),
                 metallic: params.has_metallic.then_some(params.metallic),
                 roughness: params.has_roughness.then_some(params.roughness),
-                wetness: None,
+                ..Default::default()
             },
         );
         component_result(context, staged)
@@ -205,6 +205,26 @@ pub(super) unsafe extern "C" fn host_mesh_set_wetness(
             handle,
             MeshMaterialParams {
                 wetness: Some(value),
+                ..Default::default()
+            },
+        );
+        component_result(context, staged)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_mesh_set_ripple_strength(
+    ctx: *mut c_void,
+    object: u64,
+    value: f32,
+) -> bool {
+    guarded(ctx, false, |context| {
+        let Some(handle) = live_object(context, object, "set_mesh_ripple_strength") else {
+            return false;
+        };
+        let staged = context.transaction.stage_mesh_material(
+            handle,
+            MeshMaterialParams {
+                ripple_strength: Some(value),
                 ..Default::default()
             },
         );

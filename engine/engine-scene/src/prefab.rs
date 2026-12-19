@@ -438,6 +438,9 @@ fn merge_material(target: &mut MaterialOverride, change: &MaterialOverride) {
     if change.wetness.is_some() {
         target.wetness = change.wetness;
     }
+    if change.ripple_strength.is_some() {
+        target.ripple_strength = change.ripple_strength;
+    }
     if change.emissive.is_some() {
         target.emissive = change.emissive;
     }

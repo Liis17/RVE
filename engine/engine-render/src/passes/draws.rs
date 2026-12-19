@@ -752,10 +752,13 @@ pub(crate) fn pack_instances<'a>(
             let mut normal_from_model = normal_matrix(&draw.model);
             // The vertex shader uses only xyz of these three columns. Keep the instance stride
             // and draw batching unchanged; zero inherits the material even for old instance data.
-            normal_from_model[0][3] = draw
-                .wetness
-                .filter(|w| w.is_finite())
-                .map_or(0.0, |w| 1.0 + w.clamp(0.0, 1.0));
+            let live_factor = |value: Option<f32>| {
+                value
+                    .filter(|v| v.is_finite())
+                    .map_or(0.0, |v| 1.0 + v.clamp(0.0, 1.0))
+            };
+            normal_from_model[0][3] = live_factor(draw.wetness);
+            normal_from_model[1][3] = live_factor(draw.ripple_strength);
             bytes.extend_from_slice(&float_bytes::<64>(draw.model.as_flattened()));
             bytes.extend_from_slice(&float_bytes::<48>(normal_from_model[..3].as_flattened()));
             bytes.extend_from_slice(&float_bytes::<64>(
