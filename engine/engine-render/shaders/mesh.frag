@@ -14,7 +14,7 @@ layout(location = 9) in vec4 in_previous_clip;
 // Tangent из vertex shader: xyz — направление ∂P/∂u в мире, w — знак bitangent.
 layout(location = 10) in vec4 in_tangent;
 #ifdef RVE_LIT_WATER_FILM
-layout(location = 11) flat in float in_instance_film;
+layout(location = 11) flat in vec2 in_instance_film;
 #endif
 #ifdef TERRAIN
 layout(location = 11) in vec3 in_terrain_local_position;
@@ -41,6 +41,9 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 cluster_params;
     mat4 previous_view_projection;
     vec4 render_params;
+#ifdef RVE_LIT_WATER_FILM
+    vec4 water_time; // x: wrapped phase in radians; other frame layouts keep the same prefix
+#endif
 } frame;
 
 layout(set = 0, binding = 1) uniform texture2DArray shadow_map;
@@ -84,7 +87,7 @@ layout(set = 1, binding = 0) uniform MaterialUniforms {
     vec4 parameters;
     vec4 emissive;
     vec4 alpha_parameters;
-    vec4 film_parameters; // x: fill; y: real height map assigned, not a white fallback
+    vec4 film_parameters; // x: fill; y: real height map assigned; z: ripple strength
 } material;
 layout(set = 1, binding = 1) uniform texture2D base_color_texture;
 layout(set = 1, binding = 2) uniform texture2D metallic_roughness_texture;
@@ -224,6 +227,36 @@ const float FILM_ROUGHNESS = 0.16;
 float film_fresnel(float cosine) {
     return FILM_F0 + (1.0 - FILM_F0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
 }
+
+vec3 ripple_wave(vec3 direction, float wave_number, float phase, float slope,
+                 vec3 position_dx, vec3 position_dy) {
+    vec3 k = direction * wave_number;
+    // Attenuate unresolved crests before reaching Nyquist, including at grazing angles.
+    float pixel_span = abs(dot(k, position_dx)) + abs(dot(k, position_dy));
+    if (pixel_span >= 2.5) {
+        return vec3(0.0);
+    }
+    float fade = 1.0 - smoothstep(0.8, 2.5, pixel_span);
+    return direction * (slope * fade * cos(dot(k, in_world_position) + phase));
+}
+
+vec3 water_ripple_normal(vec3 calm_normal, float amount, vec3 position_dx, vec3 position_dy) {
+    // Mix different spatial wavelengths/directions, independent of UV or object seams.
+    // Integral cycle counts keep every wave continuous when the shared time phase wraps.
+    float t = frame.water_time.x;
+    vec3 slope = ripple_wave(vec3(0.94, 0.26, 0.22), 22.0, 67.0*t, 0.21, position_dx, position_dy)
+        + ripple_wave(vec3(-0.27, 0.81, 0.52), 34.0, -103.0*t + 1.9, 0.16, position_dx, position_dy)
+        + ripple_wave(vec3(0.58, -0.76, 0.29), 52.0, 157.0*t + 3.2, 0.115, position_dx, position_dy)
+        + ripple_wave(vec3(-0.81, -0.16, 0.56), 78.0, 191.0*t + 5.1, 0.09, position_dx, position_dy)
+        + ripple_wave(vec3(0.10, 0.58, -0.81), 114.0, -263.0*t + 0.8, 0.073, position_dx, position_dy);
+    slope -= calm_normal * dot(slope, calm_normal);
+    vec3 perturbation = amount * slope;
+    // No surviving ripple (e.g. at a distance): leave the original normal bit-for-bit alone.
+    if (dot(perturbation, perturbation) <= 1e-10) {
+        return calm_normal;
+    }
+    return safe_normalize(calm_normal - perturbation, calm_normal);
+}
 #endif
 
 vec3 direct_brdf(
@@ -236,6 +269,7 @@ vec3 direct_brdf(
     float alpha,
     float normal_dot_view,
     vec3 coat_normal,
+    vec3 ripple_normal,
     float coverage
 ) {
     vec3 half_vector = safe_normalize(view + light, normal);
@@ -254,11 +288,12 @@ vec3 direct_brdf(
     vec3 substrate = (diffuse + specular) * normal_dot_light * PI;
 #ifdef RVE_LIT_WATER_FILM
     if (coverage > 0.0) {
-        float nl = max(dot(coat_normal, light), 0.0);
-        float nv = max(dot(coat_normal, view), 0.0);
-        float nh = max(dot(coat_normal, half_vector), 0.0);
+        float nl = max(dot(ripple_normal, light), 0.0);
+        float nv = max(dot(ripple_normal, view), 0.0);
+        float nh = max(dot(ripple_normal, half_vector), 0.0);
         float ca = FILM_ROUGHNESS * FILM_ROUGHNESS;
-        float through = (1.0 - film_fresnel(nv)) * (1.0 - film_fresnel(nl));
+        float through = (1.0 - film_fresnel(dot(coat_normal, view)))
+            * (1.0 - film_fresnel(dot(coat_normal, light)));
         float reflected_water = distribution_ggx(nh, ca)
             * visibility_smith_ggx_correlated(nl, nv, ca)
             * film_fresnel(dot(half_vector, view)) * nl * PI;
@@ -940,7 +975,7 @@ Surface rve_default_surface() {
     result.uv = uv;
     result.albedo = base_sample.rgb * material.base_color.rgb * in_color;
 #ifdef RVE_LIT_WATER_FILM
-    float fill = in_instance_film >= 1.0 ? in_instance_film - 1.0 : material.film_parameters.x;
+    float fill = in_instance_film.x >= 1.0 ? in_instance_film.x - 1.0 : material.film_parameters.x;
     result.water_coverage = fill;
     // Exactly dry/full and no-map materials take no extra texture sample. R = elevation,
     // the opposite of POM ray depth. Sample the visible point, not the undisplaced UV.
@@ -983,6 +1018,11 @@ void main() {
         out_velocity = vec2(0.0);
         return;
     }
+#ifdef RVE_LIT_WATER_FILM
+    // Quad derivatives must run before coverage-dependent branches and alpha discard.
+    vec3 position_dx = dFdx(in_world_position);
+    vec3 position_dy = dFdy(in_world_position);
+#endif
     Surface surface_data = rve_default_surface();
     surface(surface_data);
     float surface_alpha = surface_data.opacity;
@@ -1017,10 +1057,18 @@ void main() {
     float normal_dot_view = max(dot(normal, view), 1e-4);
     float coverage = 0.0;
     vec3 coat_normal = geometric_normal;
+    vec3 ripple_normal = geometric_normal;
 #ifdef RVE_LIT_WATER_FILM
     coverage = surface_data.water_coverage;
     if (coverage > 0.0) {
         coat_normal = safe_normalize(mix(normal, geometric_normal, 0.75), geometric_normal);
+        ripple_normal = coat_normal;
+        float strength = in_instance_film.y >= 1.0
+            ? in_instance_film.y - 1.0 : material.film_parameters.z;
+        if (strength > 0.0) {
+            float amount = coverage * strength * mix(0.5, 1.0, strength);
+            ripple_normal = water_ripple_normal(coat_normal, amount, position_dx, position_dy);
+        }
     }
 #endif
     vec3 diffuse_color = (1.0 - metallic) * base_color;
@@ -1078,7 +1126,7 @@ void main() {
         base_color,
         metallic,
         alpha,
-        normal_dot_view, coat_normal, coverage
+        normal_dot_view, coat_normal, ripple_normal, coverage
     ) * frame.light_color.rgb * shadow;
     float view_depth = -(frame.view * vec4(in_world_position, 1.0)).z;
     float near_depth = frame.cluster_params.x;
@@ -1144,7 +1192,7 @@ void main() {
             base_color,
             metallic,
             alpha,
-            normal_dot_view, coat_normal, coverage
+            normal_dot_view, coat_normal, ripple_normal, coverage
         ) * local_light.color_intensity.rgb * attenuation
             * local_shadow_visibility(local_light, geometric_normal, local_light_direction);
     }
@@ -1170,11 +1218,12 @@ void main() {
         // Cosine-weighted hemispherical mean of Schlick Fresnel for incoming environment light.
         float mean_fresnel = FILM_F0 + (1.0 - FILM_F0) / 21.0;
         float through = mix(1.0, (1.0 - film_fresnel(nv)) * (1.0 - mean_fresnel), coverage);
-        vec3 film_reflection = world_to_environment * reflect(-view, coat_normal);
+        vec3 film_reflection = world_to_environment * reflect(-view, ripple_normal);
         vec3 film_environment = textureLod(samplerCube(prefiltered_map, environment_sampler),
             film_reflection, FILM_ROUGHNESS * 5.0).rgb;
+        float ripple_nv = max(dot(ripple_normal, view), 1e-4);
         vec2 film_brdf = textureLod(sampler2D(brdf_lut, brdf_sampler),
-            vec2(max(nv, 1e-4), FILM_ROUGHNESS), 0.0).rg;
+            vec2(ripple_nv, FILM_ROUGHNESS), 0.0).rg;
         indirect_diffuse *= through;
         indirect_specular = through * indirect_specular
             + coverage * film_environment * (FILM_F0 * film_brdf.x + film_brdf.y);

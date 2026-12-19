@@ -1029,6 +1029,7 @@ impl Sandbox {
                     height_texture: None,
                     height_scale: 0.0,
                     wetness: 0.0,
+                    ripple_strength: 0.0,
                     normal_scale: mesh.material.normal_scale,
                     occlusion_strength: mesh.material.occlusion_strength,
                 })
@@ -1240,6 +1241,7 @@ impl WindowHandler for Sandbox {
                     .iter()
                     .map(move |&(model, previous_model)| DrawCommand {
                         wetness: None,
+                        ripple_strength: None,
                         mesh,
                         material: Some(material),
                         model,
@@ -1299,6 +1301,7 @@ impl WindowHandler for Sandbox {
             .previous_elapsed
             .map_or(0.0, |previous| (elapsed - previous).max(0.0));
         let frame = Frame {
+            scene_time: self.time.elapsed().as_secs_f64(),
             joint_palettes: &[],
             clear_color: [
                 self.camera_settings.render.clear_color[0],

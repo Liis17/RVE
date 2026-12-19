@@ -2667,6 +2667,7 @@ fn is_empty_material(material: &MaterialOverride) -> bool {
         && material.metallic.is_none()
         && material.roughness.is_none()
         && material.wetness.is_none()
+        && material.ripple_strength.is_none()
         && material.emissive.is_none()
         && material.opacity.is_none()
         && material.alpha_mode.is_none()

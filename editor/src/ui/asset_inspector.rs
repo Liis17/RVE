@@ -1436,13 +1436,19 @@ fn property_widget(
     builtin_lit: bool,
 ) -> bool {
     match property.kind {
-        ShaderPropertyKind::Float if builtin_lit && property.name == "wetness" => {
-            let mut wetness = numeric_values(value, 1)
+        ShaderPropertyKind::Float
+            if builtin_lit && matches!(property.name.as_str(), "wetness" | "ripple_strength") =>
+        {
+            let mut strength = numeric_values(value, 1)
                 .and_then(|values| values.first().copied())
-                .unwrap_or(0.0);
-            let changed = ui.add(egui::Slider::new(&mut wetness, 0.0..=1.0)).changed();
+                .filter(|number| number.is_finite())
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let changed = ui
+                .add(egui::Slider::new(&mut strength, 0.0..=1.0))
+                .changed();
             if changed {
-                *value = toml::Value::Float(f64::from(wetness));
+                *value = toml::Value::Float(f64::from(strength));
             }
             changed
         }

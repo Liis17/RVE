@@ -295,6 +295,7 @@ impl GpuResources for Renderer {
                 height_texture: textures.height,
                 height_scale: resolved.height_scale,
                 wetness: resolved.wetness,
+                ripple_strength: resolved.ripple_strength,
                 normal_scale: resolved.normal_scale,
                 occlusion_strength: resolved.occlusion_strength,
             },

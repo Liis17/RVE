@@ -24,6 +24,7 @@ pub struct MeshMaterialParams {
     pub metallic: Option<f32>,
     pub roughness: Option<f32>,
     pub wetness: Option<f32>,
+    pub ripple_strength: Option<f32>,
 }
 
 /// Команда эмиттеру частиц, которую применяют потоки рендера (runtime и редактор).
@@ -110,6 +111,12 @@ pub fn mesh_material_problem(params: &MeshMaterialParams) -> Option<&'static str
     }
     if params.wetness.is_some_and(|value| !value.is_finite()) {
         return Some("material.wetness должен быть конечным числом");
+    }
+    if params
+        .ripple_strength
+        .is_some_and(|value| !value.is_finite())
+    {
+        return Some("material.ripple_strength должен быть конечным числом");
     }
     if params.roughness.is_some_and(|value| !unit(value)) {
         return Some("material.roughness должен быть конечным и находиться в диапазоне [0, 1]");
@@ -292,16 +299,19 @@ impl World {
         }
         if let Some(wetness) = params.wetness {
             material.wetness = Some(wetness.clamp(0.0, 1.0));
-            // Wetness travels in the frame snapshot, not the asynchronous material-rebuild queue.
-            if params.base_color.is_none()
-                && params.metallic.is_none()
-                && params.roughness.is_none()
-                && params.emissive.is_none()
-            {
-                return Ok(());
-            }
         }
-        self.mark_mesh_material_changed(handle);
+        if let Some(ripple_strength) = params.ripple_strength {
+            material.ripple_strength = Some(ripple_strength.clamp(0.0, 1.0));
+        }
+        // Wetness and ripple travel in the frame snapshot, not the material-rebuild queue.
+        if (params.wetness.is_none() && params.ripple_strength.is_none())
+            || params.base_color.is_some()
+            || params.metallic.is_some()
+            || params.roughness.is_some()
+            || params.emissive.is_some()
+        {
+            self.mark_mesh_material_changed(handle);
+        }
         Ok(())
     }
 
@@ -566,6 +576,7 @@ mod tests {
             metallic: Some(1.0),
             roughness: Some(0.0),
             wetness: None,
+            ripple_strength: None,
         };
         assert_eq!(mesh_material_problem(&ok), None);
         for bad in [
