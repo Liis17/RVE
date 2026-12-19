@@ -1019,7 +1019,7 @@ fn combine_label(mode: CombineMode) -> &'static str {
     }
 }
 
-fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
     ui.heading("Material");
     ui.label(path);
     if let Some(cached) = state.materials.material(path).cloned() {
@@ -1037,7 +1037,27 @@ fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
             if ui.button("Preview").clicked() {
                 request_preview(state, path);
             }
+            for (label, redo) in [("Undo material", false), ("Redo material", true)] {
+                if ui
+                    .add_enabled(
+                        cached.draft.is_none()
+                            && state.materials.history_value(path, redo).is_some(),
+                        egui::Button::new(label),
+                    )
+                    .clicked()
+                {
+                    apply_material_history(state, path, redo);
+                }
+            }
         });
+        // A history command changes the asset immediately; use the current committed value.
+        if let Some(updated) = state
+            .materials
+            .material(path)
+            .and_then(|entry| entry.effective_asset())
+        {
+            material = updated.clone();
+        }
         ui.separator();
         let shader_paths = sorted_paths(state.materials.shader_paths().map(str::to_owned));
         let mut shader = material.shader.clone();
@@ -1589,7 +1609,7 @@ fn alpha_label(mode: &MaterialAlphaMode) -> &'static str {
     }
 }
 
-fn save_material(state: &mut EditorState, path: &str, material: MaterialAsset) {
+pub(super) fn save_material(state: &mut EditorState, path: &str, material: MaterialAsset) {
     let Some(project) = state.project.as_ref() else {
         return;
     };
@@ -1603,6 +1623,22 @@ fn save_material(state: &mut EditorState, path: &str, material: MaterialAsset) {
         Ok(()) => {
             state.materials.mark_material_saved(path, material);
         }
+        Err(error) => state.log.error(error),
+    }
+}
+
+pub(super) fn apply_material_history(state: &mut EditorState, path: &str, redo: bool) {
+    let Some(project) = &state.project else {
+        return;
+    };
+    let Some(material) = state.materials.history_value(path, redo).cloned() else {
+        return;
+    };
+    let Ok(virtual_path) = VirtualPath::parse(path) else {
+        return;
+    };
+    match project.save_material(&virtual_path, &material) {
+        Ok(()) => state.materials.accept_history(path, material, redo),
         Err(error) => state.log.error(error),
     }
 }

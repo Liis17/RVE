@@ -4562,3 +4562,167 @@ fn toolbar_tool_buttons_switch_tool_space_and_snap() {
     click(&mut harness, "Snap");
     assert_eq!(harness.state.snap.enabled, !snap);
 }
+
+#[test]
+fn scene_press_routes_same_frame_wasd_away_from_a_number_edit() {
+    let mut harness = Harness::new();
+    let mut dock = DockState::new(vec![Tab::Scene]);
+    let [_, inspector] = dock.main_surface_mut().split_right(
+        egui_dock::NodeIndex::root(),
+        0.65,
+        vec![Tab::Inspector],
+    );
+    let inspector_rect = Rect::from_min_size(pos2(800.0, 30.0), vec2(240.0, 300.0));
+    let scene_rect = Rect::from_min_size(pos2(20.0, 50.0), vec2(650.0, 480.0));
+    let mut value = 0.05_f32;
+    let mut field = egui::Id::NULL;
+    let mut frames = |h: &mut Harness, events: Vec<Event>| {
+        let raw = h.input(events);
+        let state = &mut h.state;
+        let mut camera_before = state.camera.target;
+        let mut output = h.ctx.run_ui(raw, |ui| {
+            state.scene_view.visible = true;
+            state.scene_view.rect = Some(scene_rect);
+            scene_camera_input(ui.ctx(), state, &mut dock);
+            egui::Area::new(egui::Id::new("test_inspector"))
+                .fixed_pos(inspector_rect.min)
+                .show(ui.ctx(), |ui| {
+                    let response = ui.add(
+                        egui::DragValue::new(&mut value)
+                            .fixed_decimals(2)
+                            .update_while_editing(false),
+                    );
+                    field = response.id;
+                });
+            if state.scene_camera_flying && ui.input(|i| i.key_down(egui::Key::W)) {
+                state.camera.fly(0.25, 0.0, 0.0);
+            }
+            camera_before = state.camera.target - camera_before;
+        });
+        output.textures_delta.clear();
+        (
+            value,
+            field,
+            camera_before,
+            dock.find_active_focused().map(|(_, tab)| *tab),
+        )
+    };
+    let (_, field, _, _) = frames(&mut harness, vec![]);
+    harness.ctx.memory_mut(|memory| memory.request_focus(field));
+    let _ = frames(&mut harness, vec![]);
+    let _ = frames(
+        &mut harness,
+        vec![
+            key_with(egui::Key::A, Modifiers::COMMAND),
+            Event::Text("0.04".into()),
+        ],
+    );
+    let at = scene_rect.center();
+    let (value, _, motion, active) = frames(
+        &mut harness,
+        vec![
+            Event::PointerMoved(at),
+            button(at, PointerButton::Secondary, true),
+            key(egui::Key::W),
+            Event::Text("w".into()),
+        ],
+    );
+    assert!((value - 0.04).abs() < 1e-6, "edited value: {value}");
+    assert!(motion.length() > 0.01);
+    assert_eq!(active, Some(Tab::Scene));
+    assert!(harness.ctx.memory(|mem| mem.focused().is_none()));
+    let _ = frames(
+        &mut harness,
+        vec![button(at, PointerButton::Secondary, false)],
+    );
+    assert!(harness.ctx.memory(|mem| mem.focused().is_none()));
+    let _ = inspector;
+    let stroke = focus_border_stroke(crate::settings::AppearanceSettings::default());
+    assert_eq!(stroke.width, 2.0);
+    assert_eq!(stroke.color, ITEM_SELECTION);
+}
+
+#[test]
+fn object_inspector_edits_one_shared_asset_without_per_object_copies() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("materials/shared.rvemat", "[properties]\nroughness = 0.5\n");
+    fixture.write_asset(
+        "materials/independent.rvemat",
+        "[properties]\nroughness = 0.2\n",
+    );
+    let mut harness = Harness::new();
+    let project = OpenProject::open(&fixture.0).unwrap();
+    let entries = project.assets_dir.list().unwrap();
+    harness.state.materials.refresh_all(&project, &entries);
+    harness.state.project = Some(project);
+    let shared = VirtualPath::parse("materials/shared.rvemat").unwrap();
+    let independent = VirtualPath::parse("materials/independent.rvemat").unwrap();
+    let model = VirtualPath::parse("model.fbx").unwrap();
+    let first = harness
+        .scene_mut()
+        .create_object(&NewObject::Mesh(model.clone(), [0.0; 3]), None)
+        .unwrap();
+    let second = harness
+        .scene_mut()
+        .create_object(&NewObject::Mesh(model.clone(), [0.0; 3]), None)
+        .unwrap();
+    let third = harness
+        .scene_mut()
+        .create_object(&NewObject::Mesh(model, [0.0; 3]), None)
+        .unwrap();
+    for (id, path) in [
+        (&first, &shared),
+        (&second, &shared),
+        (&third, &independent),
+    ] {
+        harness
+            .scene_mut()
+            .set_mesh_materials(id, vec![Some(path.clone())])
+            .unwrap();
+    }
+    harness.scene_mut().select(Some(first.as_str()));
+    let input = harness.input(vec![]);
+    let state = &mut harness.state;
+    let mut output = harness.ctx.run_ui(input, |ui| inspector::show(ui, state));
+    output.textures_delta.clear();
+    let title = texts(&output.shapes);
+    assert!(
+        title
+            .iter()
+            .any(|(label, _)| label.contains("Element 0") && label.contains(shared.as_str())),
+        "{title:?}"
+    );
+    let mut edit = state
+        .materials
+        .material(shared.as_str())
+        .unwrap()
+        .effective_asset()
+        .unwrap()
+        .clone();
+    edit.properties
+        .insert("roughness".into(), toml::Value::Float(0.77));
+    asset_inspector::save_material(state, shared.as_str(), edit);
+    let reopen = OpenProject::open(&fixture.0).unwrap();
+    let value = |project: &OpenProject, path: &VirtualPath| {
+        let src = project.read_text(path.as_str()).unwrap();
+        engine_scene::MaterialAsset::parse(path.as_str(), &src)
+            .unwrap()
+            .properties["roughness"]
+            .as_float()
+            .unwrap()
+    };
+    for id in [&first, &second, &third] {
+        let object = state.scene.as_ref().unwrap().object(id).unwrap();
+        let mesh = object.mesh_renderer.as_ref().unwrap();
+        assert!(mesh.material.is_none());
+        let path = mesh.materials[0].as_ref().unwrap();
+        assert_eq!(value(&reopen, path), if id == &third { 0.2 } else { 0.77 });
+    }
+    asset_inspector::apply_material_history(state, shared.as_str(), false);
+    assert_eq!(value(&OpenProject::open(&fixture.0).unwrap(), &shared), 0.5);
+    asset_inspector::apply_material_history(state, shared.as_str(), true);
+    assert_eq!(
+        value(&OpenProject::open(&fixture.0).unwrap(), &shared),
+        0.77
+    );
+}

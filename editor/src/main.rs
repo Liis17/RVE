@@ -11,6 +11,7 @@ mod autosave;
 mod build;
 mod cli;
 mod console;
+mod editor_session;
 mod external_editor;
 mod file_drag;
 mod gestures;
@@ -27,6 +28,7 @@ mod play_cursor;
 mod play_network;
 mod play_process;
 mod previews;
+mod primitive_assets;
 mod profile;
 mod project;
 mod project_cache;
@@ -104,6 +106,9 @@ fn main() -> ExitCode {
     let mut editor = app::EditorApp::new(args.project, args.scripts, reflex, args.mcp);
     let run_result = engine_window::run(config, &mut editor);
     editor.save_pipeline_cache();
+    if run_result.is_ok() {
+        editor.save_settings();
+    }
     if let Err(error) = run_result {
         eprintln!("{error}");
         return ExitCode::from(1);

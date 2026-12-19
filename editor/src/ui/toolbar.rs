@@ -274,7 +274,7 @@ fn show_menus(
         }
     });
     ui.menu_button("Edit", |ui| {
-        if ui.button("Preferences…").clicked() {
+        if ui.button("Editor Settings…").clicked() {
             preferences.open(mcp_settings);
         }
         ui.separator();

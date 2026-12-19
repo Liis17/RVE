@@ -70,6 +70,64 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, dock: &mut DockState<Tab
     );
 }
 
+// Do this before any dock widget processes events. Egui has already stored held keys, so
+// removing keyboard events here leaves WASD available to the camera but not to text/shortcuts.
+pub(super) fn scene_camera_input(
+    ctx: &egui::Context,
+    state: &mut EditorState,
+    dock: &mut DockState<Tab>,
+) {
+    let blocked = state.is_playing()
+        || state.console_open
+        || ctx.any_popup_open()
+        || ctx.memory(|memory| memory.top_modal_layer().is_some())
+        || state.unsaved_prompt.is_some()
+        || state.project_dialog.is_some()
+        || state.recovery_prompt.is_some()
+        || state.apply_prompt.is_some();
+    if blocked || !state.scene_view.visible {
+        state.scene_camera_flying = false;
+        return;
+    }
+    let starts = ctx.input(|input| input.events.iter().any(|event| {
+        matches!(event, egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. }
+            if state.scene_view.rect.is_some_and(|rect| rect.contains(*pos)))
+    }));
+    if starts {
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+        if let Some(path) = dock.find_tab(&Tab::Scene) {
+            dock.set_focused_node_and_surface(path.node_path());
+        }
+    }
+    let routed = starts || state.scene_camera_flying;
+    state.scene_camera_flying =
+        routed && ctx.input(|input| input.focused && input.pointer.secondary_down());
+    if routed {
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Text(_)
+                        | egui::Event::Key { .. }
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                        | egui::Event::Ime(_)
+                )
+            })
+        });
+        state.view_commands.clear();
+    }
+}
+
+fn focus_border_stroke(appearance: crate::settings::AppearanceSettings) -> egui::Stroke {
+    egui::Stroke::new(appearance.focus_border, ITEM_SELECTION)
+}
+
 pub fn show_with_mcp(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -83,6 +141,7 @@ pub fn show_with_mcp(
     if state.is_playing() && (!state.scene_view.visible || state.game_view.hovered) {
         state.view_commands.clear();
     }
+    scene_camera_input(ui.ctx(), state, dock);
     state.scene_view.visible = false;
     state.scene_view.hovered = false;
     state.scene_view.rect = None;
@@ -105,7 +164,9 @@ pub fn show_with_mcp(
             dock.push_to_first_leaf(Tab::MaterialPreview);
         }
     }
-    toolbar::handle_shortcuts(ui.ctx(), state);
+    if !state.scene_camera_flying {
+        toolbar::handle_shortcuts(ui.ctx(), state);
+    }
     state.ui_editor_rect = None;
     if std::mem::take(&mut state.ui_editor_requested) {
         if !crate::layout::is_open(dock, Tab::UiEditor) {
@@ -149,6 +210,17 @@ pub fn show_with_mcp(
         cache_locked: state.is_playing() || state.scripts_job.is_some() || state.build.is_some(),
     };
     preferences::show(ui.ctx(), preferences, mcp_status, &context);
+    if state.project.is_some()
+        && let Some((rect, _)) = dock.find_active_focused()
+        && rect.is_positive()
+    {
+        ui.painter().rect_stroke(
+            rect,
+            0.0,
+            focus_border_stroke(preferences.appearance()),
+            egui::StrokeKind::Inside,
+        );
+    }
     project_panel::show_external_drag_preview(ui.ctx(), state);
     state.smart_zoom = false;
     state.text_focused_last_frame = ui.ctx().egui_wants_keyboard_input();

@@ -1,7 +1,7 @@
 //! Единое экранное представление для рисования и попадания мышью.
 
 use super::{ACTIVE_COLOR, AXIS_COLORS, distance_to_segment, pointer_ray, to_screen};
-use crate::viewport::camera::{Ray, screen_ray};
+use crate::viewport::camera::Ray;
 use crate::viewport::gizmo::{GizmoFrame, GizmoHandle, GizmoTool};
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use glam::{Mat4, Vec3};
@@ -21,27 +21,8 @@ impl View {
         to_screen(self.matrix, self.rect, p)
     }
 
-    /// Ортографическая накладка только для колец. Противоположные точки всегда
-    /// равноудалены от проекции pivot, даже в перспективной Scene и у края экрана.
-    fn ring_vector(self, v: Vec3, depth: f32) -> Vec2 {
-        let clip = self.matrix * v.extend(0.0);
-        egui::vec2(clip.x * self.rect.width(), -clip.y * self.rect.height()) * (0.5 / depth)
-    }
-
-    pub fn ray(self, tool: GizmoTool, frame: GizmoFrame, pointer: Pos2) -> Option<Ray> {
-        if tool != GizmoTool::Rotate {
-            return pointer_ray(self.matrix, self.rect, pointer);
-        }
-        let center = self.matrix * frame.origin.extend(1.0);
-        if center.w <= 1e-5 {
-            return None;
-        }
-        let uv = (pointer - self.rect.min) / self.rect.size();
-        let ndc = Vec3::new(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, center.z / center.w);
-        let at_depth = self.matrix.inverse().project_point3(ndc);
-        let direction = screen_ray(self.matrix, 0.5, 0.5)?.direction;
-        let origin = at_depth - direction * frame.length * 4.0;
-        origin.is_finite().then_some(Ray { origin, direction })
+    pub fn ray(self, pointer: Pos2) -> Option<Ray> {
+        pointer_ray(self.matrix, self.rect, pointer)
     }
 }
 
@@ -101,18 +82,19 @@ impl Projected {
         for (i, axis) in frame.axes.into_iter().enumerate() {
             let glyph = match tool {
                 GizmoTool::Rotate => {
-                    let depth = (view.matrix * frame.origin.extend(1.0)).w;
-                    let (u, v) = frame.tangents(i);
-                    let u = view.ring_vector(u * frame.length, depth);
-                    let v = view.ring_vector(v * frame.length, depth);
-                    let points = (0..=RING_SEGMENTS)
+                    if frame.length <= 0.0 {
+                        continue;
+                    }
+                    let points: Option<Vec<_>> = (0..=RING_SEGMENTS)
                         .map(|j| {
                             let angle = (j % RING_SEGMENTS) as f32 * std::f32::consts::TAU
                                 / RING_SEGMENTS as f32;
-                            let (s, c) = angle.sin_cos();
-                            center + u * c + v * s
+                            view.point(frame.ring_point(i, angle))
                         })
                         .collect();
+                    let Some(points) = points else {
+                        continue;
+                    };
                     Glyph::Ring(points)
                 }
                 GizmoTool::Move | GizmoTool::Scale => {
@@ -279,6 +261,7 @@ mod tests {
             id: "active".into(),
             start,
             parent_world: Mat4::IDENTITY,
+            parent_rotation: Quat::IDENTITY,
             world_position: Vec3::ZERO,
         }]
     }
@@ -294,7 +277,7 @@ mod tests {
                 let at = view.point(grab).unwrap();
                 let handle = projected.hit(at).unwrap();
                 assert_eq!(handle, GizmoHandle::Plane(i));
-                let ray = |p| view.ray(GizmoTool::Move, frame, p).unwrap();
+                let ray = |p| view.ray(p).unwrap();
                 let drag = GizmoDrag::begin(
                     GizmoTool::Move,
                     handle,
@@ -324,29 +307,44 @@ mod tests {
     }
 
     #[test]
-    fn rings_share_a_screen_center_and_their_painted_arcs_drive_the_same_rotation() {
+    fn rings_project_local_world_planes_and_painted_arcs_drive_the_same_rotation() {
         for (yaw, pitch) in [(0.8, 0.5), (-0.19, 0.73), (2.2, -0.45)] {
             let view = view(yaw, pitch);
-            for rotation in [Quat::IDENTITY, Quat::from_rotation_z(0.41)] {
+            for rotation in [
+                Quat::IDENTITY,
+                Quat::from_euler(glam::EulerRot::YXZ, 0.35, -0.6, 0.41),
+            ] {
                 let frame = frame(rotation);
-                let pivot = view.point(frame.origin).unwrap();
                 let rings = Projected::new(GizmoTool::Rotate, frame, [1.0; 3], view);
                 for (i, part) in rings.0.iter().enumerate() {
                     let Glyph::Ring(pts) = &part.glyph else {
                         panic!()
                     };
                     assert_eq!(pts[0], pts[RING_SEGMENTS]);
-                    for j in 0..RING_SEGMENTS / 2 {
-                        assert!(
-                            (pts[j] + (pts[j + RING_SEGMENTS / 2] - pts[j]) * 0.5).distance(pivot)
-                                < 0.001
+                    let axis = frame.axes[i];
+                    for (j, screen) in pts.iter().enumerate() {
+                        let p = frame.ring_point(
+                            i,
+                            (j % RING_SEGMENTS) as f32 * std::f32::consts::TAU
+                                / RING_SEGMENTS as f32,
                         );
+                        assert!(((p - frame.origin).length() - frame.length).abs() < 1e-5);
+                        assert!((p - frame.origin).dot(axis).abs() < 1e-5);
+                        assert!(view.point(p).unwrap().distance(*screen) < 1e-4);
                     }
-                    // Выбираем точку не на пересечении двух колец.
-                    let j = (0..RING_SEGMENTS)
-                        .find(|&j| rings.hit(pts[j]) == Some(part.handle))
-                        .unwrap();
-                    let ray = |p| view.ray(GizmoTool::Rotate, frame, p).unwrap();
+                    let ray = |p| view.ray(p).unwrap();
+                    // A true edge-on ray has a geometric ambiguity and uses the tangent test below.
+                    let Some(j) = (0..RING_SEGMENTS).find(|&j| {
+                        rings.hit(pts[j]) == Some(part.handle)
+                            && ray(pts[j]).direction.dot(axis).abs() >= 0.06
+                            && ray(pts[(j + RING_SEGMENTS / 8) % RING_SEGMENTS])
+                                .direction
+                                .dot(axis)
+                                .abs()
+                                > 1e-4
+                    }) else {
+                        continue;
+                    };
                     let drag = GizmoDrag::begin(
                         GizmoTool::Rotate,
                         part.handle,
@@ -393,7 +391,7 @@ mod tests {
         };
         let at = pts[10];
         assert_eq!(rings.hit(at), Some(GizmoHandle::Axis(0)));
-        let ray = |p| view.ray(GizmoTool::Rotate, frame, p).unwrap();
+        let ray = |p| view.ray(p).unwrap();
         let drag = GizmoDrag::begin(
             GizmoTool::Rotate,
             GizmoHandle::Axis(0),

@@ -1,0 +1,194 @@
+//! Нередактируемые каркасы компонентов в панели Scene.
+use crate::viewport::colliders::Segment;
+use engine_scene::ProjectionSettings;
+use glam::{Mat4, Vec3};
+
+const STEPS: usize = 24;
+
+struct Basis {
+    origin: Vec3,
+    front: Vec3,
+    right: Vec3,
+    up: Vec3,
+}
+
+impl Basis {
+    fn new(world: Mat4) -> Option<Self> {
+        let origin = world.w_axis.truncate();
+        let front = world.transform_vector3(Vec3::NEG_Z).try_normalize()?;
+        let right = front
+            .cross(world.transform_vector3(Vec3::Y))
+            .try_normalize()
+            .or_else(|| {
+                front
+                    .cross(if front.y.abs() > 0.9 {
+                        Vec3::X
+                    } else {
+                        Vec3::Y
+                    })
+                    .try_normalize()
+            })?;
+        origin.is_finite().then_some(Self {
+            origin,
+            front,
+            right,
+            up: right.cross(front),
+        })
+    }
+
+    fn quad(&self, distance: f32, x: f32, y: f32) -> [Vec3; 4] {
+        let c = self.origin + self.front * distance;
+        [(-x, -y), (x, -y), (x, y), (-x, y)].map(|(x, y)| c + self.right * x + self.up * y)
+    }
+}
+
+fn loop_edges(points: &[Vec3], out: &mut Vec<Segment>) {
+    out.extend((0..points.len()).map(|i| [points[i], points[(i + 1) % points.len()]]));
+}
+
+fn circle(center: Vec3, a: Vec3, b: Vec3, radius: f32) -> [Vec3; STEPS] {
+    std::array::from_fn(|i| {
+        let (s, c) = (std::f32::consts::TAU * i as f32 / STEPS as f32).sin_cos();
+        center + (a * c + b * s) * radius
+    })
+}
+
+pub fn camera(
+    world: Mat4,
+    settings: ProjectionSettings,
+    aspect: f32,
+    selected: bool,
+) -> Vec<Segment> {
+    let Some(b) = Basis::new(world) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let back = b.quad(-0.20, 0.25, 0.15);
+    let front = b.quad(0.0, 0.25, 0.15);
+    loop_edges(&back, &mut out);
+    loop_edges(&front, &mut out);
+    out.extend(back.into_iter().zip(front).map(|(a, b)| [a, b]));
+    if selected
+        && aspect.is_finite()
+        && aspect > 0.0
+        && settings.near > 0.0
+        && settings.far > settings.near
+    {
+        let tangent = (settings.fov_deg.to_radians() * 0.5).tan();
+        if tangent.is_finite() && tangent > 0.0 {
+            // Keep the complete shape of the preview, but cap its maximum visible extent.
+            let x = tangent * aspect.max(1.0);
+            let y = tangent / aspect.min(1.0);
+            let distance = settings.far.min(3.0 / x.max(y).max(1.0));
+            let near = (settings.near / settings.far * distance).max(distance * 0.035);
+            let near = b.quad(near, near * x, near * y);
+            let far = b.quad(distance, distance * x, distance * y);
+            loop_edges(&near, &mut out);
+            loop_edges(&far, &mut out);
+            out.extend(near.into_iter().zip(far).map(|(a, b)| [a, b]));
+        }
+    }
+    out
+}
+
+pub fn directional(world: Mat4, selected: bool) -> Vec<Segment> {
+    let Some(b) = Basis::new(world) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let points = circle(b.origin, b.right, b.up, 0.17);
+    loop_edges(&points, &mut out);
+    out.extend((0..STEPS).step_by(3).map(|i| {
+        [
+            b.origin + (points[i] - b.origin) * 1.3,
+            b.origin + (points[i] - b.origin) * 1.85,
+        ]
+    }));
+    for offset in if selected {
+        &[-0.24_f32, 0.0, 0.24][..]
+    } else {
+        &[0.0][..]
+    } {
+        let start = b.origin + b.right * *offset;
+        let tip = start + b.front * if selected { 1.0 } else { 0.44 };
+        out.extend([
+            [start, tip],
+            [tip, tip - b.front * 0.12 + b.up * 0.07],
+            [tip, tip - b.front * 0.12 - b.up * 0.07],
+        ]);
+    }
+    out
+}
+
+pub fn point(world: Mat4, range: f32, selected: bool) -> Vec<Segment> {
+    let origin = world.w_axis.truncate();
+    let mut out = Vec::new();
+    if origin.is_finite() {
+        for r in [
+            Some(0.16),
+            (selected && range.is_finite() && range > 0.0).then_some(range),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (a, b) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
+                loop_edges(&circle(origin, a, b, r), &mut out);
+            }
+        }
+    }
+    out
+}
+
+pub fn spot(world: Mat4, range: f32, inner: f32, outer: f32, selected: bool) -> Vec<Segment> {
+    let Some(b) = Basis::new(world) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (angle, r) in [(outer, 0.37), (outer, range), (inner, range)]
+        .into_iter()
+        .take(if selected && inner < outer {
+            3
+        } else if selected {
+            2
+        } else {
+            1
+        })
+    {
+        if !r.is_finite() || r <= 0.0 || !angle.is_finite() || !(0.0..90.0).contains(&angle) {
+            continue;
+        }
+        // Runtime range is measured from the light position, not along its axis.
+        let (s, c) = angle.to_radians().sin_cos();
+        let points = circle(b.origin + b.front * (r * c), b.right, b.up, r * s);
+        loop_edges(&points, &mut out);
+        out.extend((0..STEPS).step_by(STEPS / 4).map(|i| [b.origin, points[i]]));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_shapes_follow_projection_range_and_forward() {
+        let m = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let camera = camera(m, ProjectionSettings::default(), 2.0, true);
+        assert_eq!(camera.len(), 24);
+        let corners = camera[16];
+        assert!(corners.iter().all(|p| p.x < -1.0));
+        let wire = directional(m, true);
+        assert!(wire[32][1].x < wire[32][0].x);
+        let sphere = point(m, 10.0, true);
+        assert!(
+            sphere[72..]
+                .iter()
+                .flatten()
+                .all(|p| (p.length() - 10.0).abs() < 1e-5)
+        );
+        let cone = spot(m, 10.0, 20.0, 30.0, true);
+        assert_eq!(cone.len(), 84);
+        assert!((cone[28][0].x + 10.0 * 30_f32.to_radians().cos()).abs() < 1e-5);
+        assert!((cone[28][0].length() - 10.0).abs() < 1e-5);
+    }
+}

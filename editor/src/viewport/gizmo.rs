@@ -80,6 +80,16 @@ pub fn gizmo_axes(world: Mat4, tool: GizmoTool, space: GizmoSpace) -> (Vec3, [Ve
     (translation, axes)
 }
 
+/// Ортонормальные оси Rotate из мировой ориентации, без масштаба и shear.
+pub fn rotate_axes(orientation: Quat, space: GizmoSpace) -> [Vec3; 3] {
+    let orientation = if space == GizmoSpace::Local {
+        orientation
+    } else {
+        Quat::IDENTITY
+    };
+    [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| orientation * axis)
+}
+
 /// Параметр на оси `origin + direction * t`, ближайший к лучу; ось вдоль взгляда даёт `None`.
 pub fn closest_axis_parameter(ray: Ray, origin: Vec3, direction: Vec3) -> Option<f32> {
     let offset = origin - ray.origin;
@@ -120,6 +130,7 @@ pub struct DragTarget {
     pub id: String,
     pub start: SceneTransform,
     pub parent_world: Mat4,
+    pub parent_rotation: Quat,
     /// Мировое положение объекта; вокруг центра гизмо поворачиваются положения группы.
     pub world_position: Vec3,
 }
@@ -140,6 +151,12 @@ pub struct GizmoFrame {
 }
 
 impl GizmoFrame {
+    pub fn ring_point(self, normal: usize, angle: f32) -> Vec3 {
+        let (u, v) = self.tangents(normal);
+        let (sin, cos) = angle.sin_cos();
+        self.origin + (u * cos + v * sin) * self.length
+    }
+
     pub fn tangents(self, normal: usize) -> (Vec3, Vec3) {
         (self.axes[(normal + 1) % 3], self.axes[(normal + 2) % 3])
     }
@@ -190,8 +207,7 @@ pub struct GizmoDrag {
 }
 
 impl GizmoDrag {
-    /// Для поворота приходит луч ортографической накладки колец; у остальных ручек
-    /// луч перспективной Scene. Диагональ экрана задаёт жест центральной ручки Scale.
+    /// Используется луч Scene. Диагональ экрана задаёт жест центральной ручки Scale.
     pub fn begin(
         tool: GizmoTool,
         handle: GizmoHandle,
@@ -342,7 +358,8 @@ impl GizmoDrag {
                 };
                 let rotation = Quat::from_axis_angle(axis, snap(angle, step));
                 Some(apply(&|target| {
-                    let rotated = rotate(target.start, target.parent_world, rotation);
+                    let rotated =
+                        rotate_with_parent(target.start, target.parent_rotation, rotation);
                     let offset = target.world_position - self.frame.origin;
                     translate(rotated, target.parent_world, rotation * offset - offset)
                 }))
@@ -394,8 +411,17 @@ pub fn translate(start: SceneTransform, parent_world: Mat4, world_delta: Vec3) -
 }
 
 /// Поворачивает объект на мировое вращение, сохраняя его локальные положение и масштаб.
-pub fn rotate(start: SceneTransform, parent_world: Mat4, world_rotation: Quat) -> SceneTransform {
+#[cfg(test)]
+fn rotate(start: SceneTransform, parent_world: Mat4, world_rotation: Quat) -> SceneTransform {
     let (_, parent_rotation, _) = parent_world.to_scale_rotation_translation();
+    rotate_with_parent(start, parent_rotation, world_rotation)
+}
+
+fn rotate_with_parent(
+    start: SceneTransform,
+    parent_rotation: Quat,
+    world_rotation: Quat,
+) -> SceneTransform {
     let radians = Vec3::from_array(start.rotation) * (std::f32::consts::PI / 180.0);
     let local = Quat::from_euler(EulerRot::YXZ, radians.y, radians.x, radians.z);
     let updated =
@@ -436,6 +462,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn local_ring_and_axis_rotation_ignore_parent_scale_and_global_uses_the_same_pivot() {
+        let parent = Quat::from_euler(EulerRot::YXZ, 0.53, -0.49, 0.33);
+        let local = Quat::from_euler(EulerRot::YXZ, -0.25, 0.42, -0.19);
+        let origin = Vec3::new(7.0, -9.0, 4.0);
+        for space in [GizmoSpace::Global, GizmoSpace::Local] {
+            let axes = rotate_axes(parent * local, space);
+            let frame = GizmoFrame {
+                origin,
+                axes,
+                length: 1.8,
+            };
+            for (i, axis) in axes.into_iter().enumerate() {
+                let (u, v) = frame.tangents(i);
+                assert_near(u.cross(v), axis);
+                let offset = frame.ring_point(i, 1.2) - origin;
+                assert!(offset.dot(axis).abs() < 1e-5);
+                assert!((offset.length() - 1.8).abs() < 1e-5);
+            }
+        }
+        let (y, x, z) = local.to_euler(EulerRot::YXZ);
+        let initial = SceneTransform {
+            rotation: [x, y, z].map(f32::to_degrees),
+            scale: [2.0, 0.5, 3.0],
+            ..SceneTransform::default()
+        };
+        let axis = rotate_axes(parent * local, GizmoSpace::Local)[2];
+        let result = rotate_with_parent(initial, parent, Quat::from_axis_angle(axis, 0.42));
+        let [x, y, z] = result.rotation.map(f32::to_radians);
+        let expected = local * Quat::from_rotation_z(0.42);
+        assert!(expected.dot(Quat::from_euler(EulerRot::YXZ, y, x, z)).abs() > 0.99999);
+        assert_eq!(result.scale, initial.scale);
+    }
     #[test]
     fn closest_parameter_is_where_the_ray_crosses_the_axis() {
         assert!(
@@ -547,6 +606,7 @@ mod tests {
             id: id.to_owned(),
             start,
             parent_world: Mat4::IDENTITY,
+            parent_rotation: Quat::IDENTITY,
             world_position: Vec3::from_array(start.position),
         }
     }
