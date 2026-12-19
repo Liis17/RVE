@@ -186,6 +186,8 @@ pub(crate) struct MaterialTextures<T> {
     pub normal: Option<T>,
     pub emissive: Option<T>,
     pub occlusion: Option<T>,
+    pub roughness: Option<T>,
+    pub metallic: Option<T>,
 }
 
 /// GPU-операции, нужные загрузке префабов. В `Renderer` это прямые вызовы; тесты подставляют
@@ -287,6 +289,8 @@ impl GpuResources for Renderer {
                 normal_texture: textures.normal,
                 emissive_texture: textures.emissive,
                 occlusion_texture: textures.occlusion,
+                roughness_texture: textures.roughness,
+                metallic_texture: textures.metallic,
                 normal_scale: resolved.normal_scale,
                 occlusion_strength: resolved.occlusion_strength,
             },
@@ -753,6 +757,22 @@ impl<G: GpuResources> PrefabGpu<G> {
                 TextureRole::Color,
                 keys,
             )?,
+            roughness: self.acquire_slot(
+                gpu,
+                sources,
+                resolved.roughness_texture.as_ref(),
+                TextureColorSpace::Linear,
+                TextureRole::Color,
+                keys,
+            )?,
+            metallic: self.acquire_slot(
+                gpu,
+                sources,
+                resolved.metallic_texture.as_ref(),
+                TextureColorSpace::Linear,
+                TextureRole::Color,
+                keys,
+            )?,
         };
         let mut user_textures = [None; 8];
         for (slot, source) in resolved.user_texture_sources.iter().enumerate() {
@@ -841,6 +861,8 @@ impl<G: GpuResources> PrefabGpu<G> {
                 normal: None,
                 emissive: None,
                 occlusion: None,
+                roughness: None,
+                metallic: None,
             },
             None,
             [None; 8],
@@ -1487,6 +1509,8 @@ mod tests {
         materials_created: usize,
         texture_roles: Vec<TextureRole>,
         chains_created: usize,
+        /// Карты roughness и metallic каждого созданного материала.
+        lit_maps: Vec<(Option<u32>, Option<u32>)>,
     }
 
     impl FakeGpu {
@@ -1528,11 +1552,12 @@ mod tests {
         fn create_material(
             &mut self,
             _: &ResolvedMaterial,
-            _: MaterialTextures<u32>,
+            textures: MaterialTextures<u32>,
             _: Option<u32>,
             _: [Option<u32>; 8],
         ) -> Result<u32, RenderError> {
             self.materials_created += 1;
+            self.lit_maps.push((textures.roughness, textures.metallic));
             if self.fail_material_at == Some(self.materials_created) {
                 return Err(RenderError::InvalidState("сбой материала"));
             }
@@ -1813,6 +1838,50 @@ mod tests {
         );
         state.release(&mut gpu, &load);
         assert!(gpu.live.is_empty(), "fallback и ресурсы модели освобождены");
+    }
+
+    #[test]
+    fn lit_material_slot_uploads_separate_roughness_and_metallic_maps() {
+        let mut gpu = FakeGpu::default();
+        let mut state = PrefabGpu::default();
+        let mut model = model(1);
+        model.meshes[0].material.base_color_texture = None;
+        let mut loaded = prefab(
+            token("prefabs/pbr.rveprefab", 1),
+            &[("m.fbx", model)],
+            false,
+        );
+        loaded.levels[0].as_mut().unwrap().material_slots =
+            vec![Some("materials/pbr.rvemat".to_owned())];
+        let assets = Arc::get_mut(&mut loaded.material_assets).unwrap();
+        assets.material_assets.insert(
+            "materials/pbr.rvemat".to_owned(),
+            engine_scene::MaterialAsset::parse(
+                "/materials/pbr.rvemat",
+                "[properties]\nroughness_texture = \"/textures/rough.png\"\nmetallic_texture = \"/textures/metal.png\"\n",
+            )
+            .map_err(|error| error.to_string()),
+        );
+        for path in ["textures/rough.png", "textures/metal.png"] {
+            assets.textures.insert(
+                path.to_owned(),
+                TextureData {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![128; 4],
+                },
+            );
+        }
+        state.submit(loaded);
+
+        run_to_completion(&mut state, &mut gpu);
+        let Some((Some(roughness), Some(metallic))) = gpu.lit_maps.last() else {
+            panic!(
+                "материал слота должен получить обе карты: {:?}",
+                gpu.lit_maps
+            );
+        };
+        assert_ne!(roughness, metallic);
     }
 
     #[test]

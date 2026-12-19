@@ -3680,15 +3680,26 @@ fn slot_texture_role(schema: &engine_scene::ShaderSchema, slot: usize) -> Textur
 }
 
 fn set_lit_texture(material: &mut Material, name: &str, texture: Option<TextureId>) {
-    let target = match name {
+    if let Some(target) = lit_texture_field(material, name) {
+        *target = texture;
+    }
+}
+
+/// Поле материала renderer для текстурного слота встроенного Lit.
+fn lit_texture_field<'a>(
+    material: &'a mut Material,
+    name: &str,
+) -> Option<&'a mut Option<TextureId>> {
+    Some(match name {
         "base_color_texture" => &mut material.base_color_texture,
         "metallic_roughness_texture" => &mut material.metallic_roughness_texture,
         "normal_texture" => &mut material.normal_texture,
         "emissive_texture" => &mut material.emissive_texture,
         "occlusion_texture" => &mut material.occlusion_texture,
-        _ => return,
-    };
-    *target = texture;
+        "roughness_texture" => &mut material.roughness_texture,
+        "metallic_texture" => &mut material.metallic_texture,
+        _ => return None,
+    })
 }
 
 /// Свет кадра. Сцена без directional light показывается светом renderer по умолчанию,
@@ -4102,6 +4113,27 @@ fn take_wants_for_role(
 mod tests {
     use super::*;
     use engine_files::VirtualPath;
+
+    #[test]
+    fn every_builtin_lit_texture_slot_has_its_own_renderer_material_field() {
+        let lit = engine_scene::ShaderSchema::lit();
+        let mut material = Material::default();
+        let mut fields = std::collections::HashSet::new();
+        for layout in lit
+            .properties
+            .iter()
+            .filter(|layout| layout.property.kind == ShaderPropertyKind::Texture)
+        {
+            let field = lit_texture_field(&mut material, &layout.property.name)
+                .unwrap_or_else(|| panic!("{} не попадает в материал", layout.property.name));
+            assert!(
+                fields.insert(field as *const Option<TextureId>),
+                "{} делит поле с другим слотом",
+                layout.property.name
+            );
+        }
+        assert_eq!(fields.len(), 7);
+    }
     use engine_scene::{
         EnvironmentComponent, LodLevel, PrefabTemplate, ProceduralSkyComponent, SpawnOptions,
     };

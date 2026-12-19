@@ -1303,6 +1303,9 @@ pub(crate) struct ResolvedMaterial {
     pub(crate) normal_texture: Option<MaterialTextureSource>,
     pub(crate) emissive_texture: Option<MaterialTextureSource>,
     pub(crate) occlusion_texture: Option<MaterialTextureSource>,
+    /// Отдельные карты встроенного Lit из `.rvemat`; у FBX-материалов отсутствуют.
+    pub(crate) roughness_texture: Option<MaterialTextureSource>,
+    pub(crate) metallic_texture: Option<MaterialTextureSource>,
     pub(crate) normal_scale: f32,
     pub(crate) occlusion_strength: f32,
     pub(crate) shader_path: Option<String>,
@@ -1689,6 +1692,8 @@ pub(crate) fn resolve_material(
             override_material.and_then(|material| material.occlusion_texture.as_ref()),
         )
         .or_else(|| model.occlusion_texture.map(MaterialTextureSource::Model)),
+        roughness_texture: None,
+        metallic_texture: None,
         normal_scale: override_material
             .and_then(|material| material.normal_scale)
             .unwrap_or(model.normal_scale),
@@ -1755,6 +1760,8 @@ pub(crate) fn resolve_material_asset(
         result.normal_texture = source(2);
         result.emissive_texture = source(3);
         result.occlusion_texture = source(4);
+        result.roughness_texture = source(5);
+        result.metallic_texture = source(6);
         if let Some(override_material) = override_material {
             result.base_color = override_material.base_color.unwrap_or(result.base_color);
             result.metallic = override_material.metallic.unwrap_or(result.metallic);
@@ -2940,6 +2947,26 @@ fn upload_resolved_material(
         assets,
         texture_cache,
     )?;
+    let roughness_texture = upload_material_texture(
+        renderer,
+        resolved.roughness_texture.as_ref(),
+        TextureColorSpace::Linear,
+        TextureRole::Color,
+        model_path,
+        model,
+        assets,
+        texture_cache,
+    )?;
+    let metallic_texture = upload_material_texture(
+        renderer,
+        resolved.metallic_texture.as_ref(),
+        TextureColorSpace::Linear,
+        TextureRole::Color,
+        model_path,
+        model,
+        assets,
+        texture_cache,
+    )?;
     let mut user_textures = [None; 8];
     for (slot, source) in resolved.user_texture_sources.iter().enumerate() {
         let Some(source) = source else { continue };
@@ -2975,6 +3002,8 @@ fn upload_resolved_material(
         normal_texture,
         emissive_texture,
         occlusion_texture,
+        roughness_texture,
+        metallic_texture,
         normal_scale: resolved.normal_scale,
         occlusion_strength: resolved.occlusion_strength,
     })?;
@@ -2985,6 +3014,8 @@ fn upload_resolved_material(
             normal_texture,
             emissive_texture,
             occlusion_texture,
+            roughness_texture,
+            metallic_texture,
         ]
         .into_iter()
         .flatten()
@@ -4819,6 +4850,39 @@ distance = 10.0
             Some(MaterialTextureSource::Scene("textures/mr.png".to_owned()))
         );
         assert_eq!(resolved.shader_path, None);
+    }
+
+    #[test]
+    fn lit_material_passes_separate_roughness_and_metallic_maps() {
+        let material = MaterialAsset::parse(
+            "/materials/pbr.rvemat",
+            "[properties]\nroughness_texture = \"/textures/rough.png\"\nmetallic_texture = \"/textures/metal.png\"\n",
+        )
+        .unwrap();
+        let resolved = resolve_material_asset(
+            &ModelMaterial::default(),
+            "materials/pbr.rvemat",
+            &material,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.roughness_texture,
+            Some(MaterialTextureSource::Scene(
+                "textures/rough.png".to_owned()
+            ))
+        );
+        assert_eq!(
+            resolved.metallic_texture,
+            Some(MaterialTextureSource::Scene(
+                "textures/metal.png".to_owned()
+            ))
+        );
+        assert_eq!(resolved.metallic_roughness_texture, None);
+        let fbx = resolve_material(&ModelMaterial::default(), None, None);
+        assert_eq!((fbx.roughness_texture, fbx.metallic_texture), (None, None));
     }
 
     #[test]

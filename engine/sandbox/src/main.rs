@@ -1024,6 +1024,8 @@ impl Sandbox {
                     normal_texture,
                     emissive_texture,
                     occlusion_texture,
+                    roughness_texture: None,
+                    metallic_texture: None,
                     normal_scale: mesh.material.normal_scale,
                     occlusion_strength: mesh.material.occlusion_strength,
                 })

@@ -33,7 +33,7 @@ impl Renderer {
                 .descriptor_count(2),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(13),
+                .descriptor_count(15),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1),
@@ -41,7 +41,7 @@ impl Renderer {
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
             .pool_sizes(&pool_sizes);
-        // SAFETY: the pool holds two material uniforms, thirteen images and one sampler.
+        // SAFETY: the pool holds two material uniforms, fifteen images and one sampler.
         let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }?;
         let result = (|| {
             let layouts = [self.material_set_layout()?];
@@ -69,6 +69,8 @@ impl Renderer {
                 texture_for(material.normal_texture, FLAT_NORMAL_TEXTURE)?,
                 texture_for(material.emissive_texture, WHITE_SRGB_TEXTURE)?,
                 texture_for(material.occlusion_texture, WHITE_LINEAR_TEXTURE)?,
+                texture_for(material.roughness_texture, WHITE_LINEAR_TEXTURE)?,
+                texture_for(material.metallic_texture, WHITE_LINEAR_TEXTURE)?,
             ];
             let user_texture_refs: [Arc<Texture>; 8] = (0..8)
                 .map(|slot| {
@@ -97,7 +99,7 @@ impl Renderer {
                 .collect::<Result<Vec<_>, _>>()?
                 .try_into()
                 .map_err(|_| RenderError::InvalidState("неверное число user textures"))?;
-            let image_infos: [vk::DescriptorImageInfo; 5] = std::array::from_fn(|index| {
+            let image_infos: [vk::DescriptorImageInfo; 7] = std::array::from_fn(|index| {
                 vk::DescriptorImageInfo::default()
                     .image_view(texture_refs[index].image.view)
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -141,6 +143,15 @@ impl Renderer {
                     vk::WriteDescriptorSet::default()
                         .dst_set(set)
                         .dst_binding(index as u32 + 1)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&image_infos[index..index + 1]),
+                );
+            }
+            for (index, binding) in [(5, 16), (6, 17)] {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                         .image_info(&image_infos[index..index + 1]),
                 );
@@ -202,7 +213,7 @@ pub(crate) struct GpuMaterial {
     pub(crate) double_sided: bool,
     pub(crate) _uniform_buffer: HostBuffer,
     pub(crate) _user_uniform_buffer: Arc<HostBuffer>,
-    pub(crate) _textures: [Arc<Texture>; 5],
+    pub(crate) _textures: [Arc<Texture>; 7],
     pub(crate) _user_textures: [Arc<Texture>; 8],
     pub(crate) alpha_mode: AlphaMode,
     pub(crate) shader: Option<ShaderId>,

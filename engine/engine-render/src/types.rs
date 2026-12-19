@@ -145,6 +145,10 @@ pub struct Material {
     pub normal_texture: Option<TextureId>,
     pub emissive_texture: Option<TextureId>,
     pub occlusion_texture: Option<TextureId>,
+    /// Linear-карта roughness (канал R); умножается на G из `metallic_roughness_texture`.
+    pub roughness_texture: Option<TextureId>,
+    /// Linear-карта metallic (канал R); умножается на B из `metallic_roughness_texture`.
+    pub metallic_texture: Option<TextureId>,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
 }
@@ -167,6 +171,8 @@ impl Default for Material {
             normal_texture: None,
             emissive_texture: None,
             occlusion_texture: None,
+            roughness_texture: None,
+            metallic_texture: None,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
         }

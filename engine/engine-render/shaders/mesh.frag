@@ -93,6 +93,8 @@ layout(set = 1, binding = 12) uniform texture2D rve_user_texture4;
 layout(set = 1, binding = 13) uniform texture2D rve_user_texture5;
 layout(set = 1, binding = 14) uniform texture2D rve_user_texture6;
 layout(set = 1, binding = 15) uniform texture2D rve_user_texture7;
+layout(set = 1, binding = 16) uniform texture2D roughness_texture;
+layout(set = 1, binding = 17) uniform texture2D metallic_texture;
 #else
 layout(set = 1, binding = 0) uniform utexture2DArray terrain_chunk_heights;
 layout(set = 1, binding = 1) uniform texture2DArray terrain_chunk_normals;
@@ -810,6 +812,12 @@ Surface rve_default_surface() {
     vec4 metallic_roughness_sample = texture(
         sampler2D(metallic_roughness_texture, material_sampler), in_uv, frame.render_params.z
     );
+    float roughness_sample = texture(
+        sampler2D(roughness_texture, material_sampler), in_uv, frame.render_params.z
+    ).r;
+    float metallic_sample = texture(
+        sampler2D(metallic_texture, material_sampler), in_uv, frame.render_params.z
+    ).r;
     vec3 normal_sample = texture(
         sampler2D(normal_texture, material_sampler), in_uv, frame.render_params.z
     ).rgb;
@@ -838,8 +846,12 @@ Surface rve_default_surface() {
     result.opacity = base_sample.a * material.alpha_parameters.x;
     result.geometric_normal = geometric_normal;
     result.normal = normal;
-    result.metallic = clamp(material.parameters.x * metallic_roughness_sample.b, 0.0, 1.0);
-    result.roughness = clamp(material.parameters.y * metallic_roughness_sample.g, 0.0, 1.0);
+    result.metallic = clamp(
+        material.parameters.x * metallic_roughness_sample.b * metallic_sample, 0.0, 1.0
+    );
+    result.roughness = clamp(
+        material.parameters.y * metallic_roughness_sample.g * roughness_sample, 0.0, 1.0
+    );
     result.occlusion = mix(1.0, occlusion, material.alpha_parameters.w);
     result.emissive = material.emissive.rgb * emissive_sample;
     return result;
