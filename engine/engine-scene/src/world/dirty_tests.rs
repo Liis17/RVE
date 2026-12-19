@@ -527,3 +527,40 @@ fn spawn_caches_new_objects_immediately_and_under_dirty_ancestor_after_recalc() 
     world.recalculate_world_matrices();
     assert_cache_matches_full_recalc(&world, "spawn под грязным предком после пересчёта");
 }
+
+#[test]
+fn root_pose_batch_flushes_only_the_successful_prefix_and_visits_topology_once() {
+    let mut w = world(TREE);
+    let (root, other, child) = (handle(&w, "root"), handle(&w, "other"), handle(&w, "a"));
+    let set = |h, x| (h, Vec3::splat(x), Quat::IDENTITY);
+    let passes = || super::DIRTY_PASSES.with(|n| n.replace(0));
+    w.set_local_transform(other, moved(Vec3::splat(6.)))
+        .unwrap();
+    passes();
+    w.set_root_poses([]).unwrap();
+    assert_eq!(passes(), 0);
+    assert_eq!(w.set_root_poses([set(child, 6.)]).unwrap_err().0, 0);
+    assert_eq!(passes(), 0);
+    let expected = w.world_matrix(other).unwrap();
+    assert_ne!(expected.w_axis.truncate(), Vec3::splat(6.));
+    let batch = [
+        set(root, 1.),
+        set(root, 2.),
+        set(child, 3.),
+        set(other, 40.),
+    ];
+    assert_eq!(w.set_root_poses(batch).unwrap_err().0, 2);
+    assert_eq!(passes(), 1);
+    assert_eq!(
+        w.world_matrix(other).unwrap().w_axis.truncate(),
+        Vec3::splat(6.)
+    );
+    assert_eq!(
+        w.world_matrix(root).unwrap().w_axis.truncate(),
+        Vec3::splat(2.)
+    );
+    assert_cache_matches_full_recalc(&w, "valid prefix");
+    w.set_root_poses([set(root, 5.), set(other, 7.)]).unwrap();
+    assert_eq!(passes(), 1);
+    assert_cache_matches_full_recalc(&w, "two roots");
+}

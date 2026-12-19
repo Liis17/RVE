@@ -991,6 +991,39 @@ impl World {
         position: Vec3,
         rotation: Quat,
     ) -> Result<(), SceneError> {
+        self.write_root_pose(handle, position, rotation)?;
+        self.recalculate_world_matrices();
+        Ok(())
+    }
+
+    /// Sets root poses in input order, preserving scales. Updates world transforms once for
+    /// the entire successful prefix; an empty prefix leaves unrelated pending dirtiness alone.
+    /// On error, returns the zero-based index and error of the first rejected pose.
+    pub fn set_root_poses(
+        &mut self,
+        poses: impl IntoIterator<Item = (ObjectHandle, Vec3, Quat)>,
+    ) -> Result<(), (usize, SceneError)> {
+        let mut changed = false;
+        let result = poses
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(i, (handle, p, q))| {
+                self.write_root_pose(handle, p, q).map_err(|e| (i, e))?;
+                changed = true;
+                Ok(())
+            });
+        if changed {
+            self.recalculate_world_matrices();
+        }
+        result
+    }
+
+    fn write_root_pose(
+        &mut self,
+        handle: ObjectHandle,
+        position: Vec3,
+        rotation: Quat,
+    ) -> Result<(), SceneError> {
         let length_squared = rotation.length_squared();
         if !position.is_finite()
             || !rotation.is_finite()
@@ -1020,7 +1053,6 @@ impl World {
         object.transform.rotation_deg =
             Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI);
         self.mark_dirty(index);
-        self.recalculate_world_matrices();
         Ok(())
     }
 
@@ -1412,6 +1444,8 @@ impl World {
         if !self.any_dirty {
             return;
         }
+        #[cfg(test)]
+        DIRTY_PASSES.with(|count| count.set(count.get() + 1));
         for position in 0..self.topological_order.len() {
             let index = self.topological_order[position];
             let parent = self.parent_index(index);
@@ -2091,6 +2125,7 @@ fn spawned_ids(root_id: &str, template: &PrefabTemplate) -> Vec<String> {
 
 #[cfg(test)]
 thread_local! {
+    static DIRTY_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TRANSFORM_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

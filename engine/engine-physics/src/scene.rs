@@ -232,6 +232,9 @@ pub struct PhysicsSceneSync {
     bindings: Vec<PhysicsSceneBinding>,
     binding_indices: HashMap<BodyHandle, usize>,
     last_synced: Vec<Pose>,
+    // The public constructor permits multiple bodies to write one object; preserve
+    // per-body readback order in that case. insert_objects never creates aliases.
+    shared_objects: bool,
     /// Следующий клиентский хендл тела. Удалённые хендлы не переиспользуются.
     next_body: u64,
     /// Тела, удалённые после последнего применённого результата шага.
@@ -277,6 +280,7 @@ impl PhysicsSceneSync {
             })
             .collect();
         Ok(Self {
+            shared_objects: shared_objects(&bindings),
             bindings,
             binding_indices,
             last_synced,
@@ -407,6 +411,9 @@ impl PhysicsSceneSync {
                 self.last_synced.push(pose);
             }
         }
+        if self.shared_objects {
+            self.shared_objects = shared_objects(&self.bindings);
+        }
         self.binding_indices = self
             .bindings
             .iter()
@@ -424,18 +431,35 @@ impl PhysicsSceneSync {
         poses: &[(BodyHandle, Pose)],
     ) -> Result<(), PhysicsSceneSyncError> {
         self.retired_bodies = std::mem::take(&mut self.removed_bodies);
-        for (body, pose) in poses {
-            let Some(&index) = self.binding_indices.get(body) else {
-                continue;
-            };
-            let binding = self.bindings[index];
-            if binding.kind != BodyKind::Dynamic {
-                continue;
+        let updates = poses.iter().filter_map(|(body, pose)| {
+            let &index = self.binding_indices.get(body)?;
+            let binding = &self.bindings[index];
+            (binding.kind == BodyKind::Dynamic).then_some((index, binding.object, pose))
+        });
+        if self.shared_objects || poses.len() <= 1 {
+            for (index, object, pose) in updates {
+                world
+                    .set_root_pose(object, pose.position, pose.rotation)
+                    .map_err(|_| PhysicsSceneSyncError::MissingObject(object))?;
+                self.last_synced[index] = world_pose(world, object)?;
             }
-            world
-                .set_root_pose(binding.object, pose.position, pose.rotation)
-                .map_err(|_| PhysicsSceneSyncError::MissingObject(binding.object))?;
-            self.last_synced[index] = world_pose(world, binding.object)?;
+            return Ok(());
+        }
+
+        // After conversion through LocalTransform, read *canonical* poses back from the
+        // world cache. With unique bindings, repeated writes to a body need only its final
+        // value. On error, only the successful prefix is visible, as on the scalar path.
+        let batch = world.set_root_poses(
+            updates
+                .clone()
+                .map(|(_, obj, p)| (obj, p.position, p.rotation)),
+        );
+        let failed = batch.err().map(|(i, _)| i);
+        for (i, (index, object, _)) in updates.enumerate() {
+            if Some(i) == failed {
+                return Err(PhysicsSceneSyncError::MissingObject(object));
+            }
+            self.last_synced[index] = world_pose(world, object)?;
         }
         Ok(())
     }
@@ -559,6 +583,11 @@ impl PhysicsSceneSync {
         }
         Ok(commands)
     }
+}
+
+fn shared_objects(bindings: &[PhysicsSceneBinding]) -> bool {
+    let mut seen = HashSet::with_capacity(bindings.len());
+    bindings.iter().any(|binding| !seen.insert(binding.object))
 }
 
 /// Тип тела и контроллер привязки берутся из компонентов мира. Скрипты меняют их в World при коммите,
@@ -2066,3 +2095,6 @@ mod tests {
         sync.restore_physics_poses(&mut scene);
     }
 }
+
+#[cfg(test)]
+mod pose_batch_tests;
