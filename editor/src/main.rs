@@ -16,6 +16,7 @@ mod file_drag;
 mod gestures;
 mod icons;
 mod ide;
+mod image_convert;
 mod input;
 mod layout;
 mod materials;

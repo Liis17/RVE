@@ -310,17 +310,20 @@ impl AssetsDir {
     }
 
     pub fn trash(&self, paths: &[String]) -> io::Result<TrashOutcome> {
-        self.trash_with(paths, |target| {
-            #[cfg(target_os = "macos")]
-            {
-                use trash::macos::TrashContextExtMacos;
-                let mut context = trash::TrashContext::default();
-                context.set_delete_method(trash::macos::DeleteMethod::NsFileManager);
-                context.delete(target).map_err(io::Error::other)
-            }
-            #[cfg(windows)]
-            trash::delete(target).map_err(io::Error::other)
-        })
+        self.trash_with(paths, Self::recycle)
+    }
+
+    /// Перемещает файл в системную корзину.
+    pub fn recycle(target: &Path) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            use trash::macos::TrashContextExtMacos;
+            let mut context = trash::TrashContext::default();
+            context.set_delete_method(trash::macos::DeleteMethod::NsFileManager);
+            context.delete(target).map_err(io::Error::other)
+        }
+        #[cfg(windows)]
+        trash::delete(target).map_err(io::Error::other)
     }
 
     pub(crate) fn trash_with(

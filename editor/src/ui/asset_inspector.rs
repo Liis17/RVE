@@ -5,7 +5,7 @@ use crate::assets_fs::AssetKind;
 use crate::icons::{file_icon, folder_icon};
 use crate::materials::{material_to_toml_value, shader_schema, sorted_paths};
 use crate::project::OpenProject;
-use crate::state::{Action, EditorState};
+use crate::state::{Action, AssetDrag, EditorState};
 use engine_files::VirtualPath;
 use engine_scene::{
     AcousticMaterialAsset, AcousticMaterialPreset, CameraSettings, CombineMode, MaterialAlphaMode,
@@ -624,6 +624,24 @@ fn show_file_actions(ui: &mut egui::Ui, state: &mut EditorState, path: &str, kin
                 open_external(state, path);
             }
         }
+        AssetKind::Other if crate::image_convert::is_convertible(path) => {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Движок загружает текстуры только из PNG.",
+            );
+            let target = crate::image_convert::png_path(path);
+            if ui
+                .button("Convert to PNG")
+                .on_hover_text(format!(
+                    "Создаёт {target} и перемещает исходный файл в корзину"
+                ))
+                .clicked()
+            {
+                convert_image(state, path, &target, |file| {
+                    crate::assets_fs::AssetsDir::recycle(file)
+                });
+            }
+        }
         AssetKind::Texture | AssetKind::Hdr => {
             let project = state.project.as_ref();
             let texture = state.previews.get(path, || {
@@ -639,6 +657,40 @@ fn show_file_actions(ui: &mut egui::Ui, state: &mut EditorState, path: &str, kin
         }
         _ => {}
     }
+}
+
+/// Заменяет файл неподдерживаемого формата на PNG с тем же именем: исходник уходит в корзину
+/// только после успешной записи PNG. Конвертация идёт синхронно по явному нажатию кнопки.
+pub(crate) fn convert_image(
+    state: &mut EditorState,
+    path: &str,
+    target: &str,
+    recycle: impl FnMut(&std::path::Path) -> std::io::Result<()>,
+) {
+    let Some(project) = state.project.as_ref() else {
+        return;
+    };
+    let files = project
+        .assets_dir
+        .resolve(path)
+        .and_then(|source| Ok((source, project.assets_dir.resolve(target)?)));
+    let result = files
+        .map_err(|error| error.to_string())
+        .and_then(|(source, png)| crate::image_convert::convert_to_png(&source, &png));
+    if let Err(error) = result {
+        state
+            .log
+            .error(format!("Не удалось конвертировать {path}: {error}"));
+        return;
+    }
+    state.log.info(format!("{path} конвертирован в {target}"));
+    match project.assets_dir.trash_with(&[path.to_owned()], recycle) {
+        Ok(outcome) => super::project_panel::apply_trash_outcome(state, outcome),
+        Err(error) => state.log.error(error.to_string()),
+    }
+    state.project_selection = Some(target.to_owned());
+    state.inspected_asset = Some(target.to_owned());
+    state.action(Action::RefreshTree);
 }
 
 /// Поля `.rvephysmat`, `.camerasettings` и `.postprocess`; во время Play только для чтения.
@@ -987,65 +1039,60 @@ fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
             }
         });
         ui.separator();
-        egui::Grid::new(("material-header", path))
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Shader");
-                let shader_paths = sorted_paths(state.materials.shader_paths().map(str::to_owned));
-                let mut shader = material.shader.clone();
-                egui::ComboBox::from_id_salt(("material-shader", path))
-                    .selected_text(
-                        shader
-                            .as_ref()
-                            .map_or("Lit (built-in)", |value| value.as_str()),
-                    )
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut shader, None, "Lit (built-in)");
-                        for shader_path in shader_paths {
-                            if let Ok(shader_path) = VirtualPath::parse(&shader_path) {
-                                ui.selectable_value(
-                                    &mut shader,
-                                    Some(shader_path.clone()),
-                                    shader_path.as_str(),
-                                );
-                            }
+        let shader_paths = sorted_paths(state.materials.shader_paths().map(str::to_owned));
+        let mut shader = material.shader.clone();
+        dotted_row(ui, "Shader", |ui| {
+            egui::ComboBox::from_id_salt(("material-shader", path))
+                .selected_text(
+                    shader
+                        .as_ref()
+                        .map_or("Lit (built-in)", |value| value.as_str()),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut shader, None, "Lit (built-in)");
+                    for shader_path in shader_paths {
+                        if let Ok(shader_path) = VirtualPath::parse(&shader_path) {
+                            ui.selectable_value(
+                                &mut shader,
+                                Some(shader_path.clone()),
+                                shader_path.as_str(),
+                            );
                         }
-                    });
-                if shader != material.shader {
-                    material.shader = shader;
-                    changed = true;
-                }
-                ui.end_row();
-                ui.label("Alpha Mode");
-                let before = material.alpha_mode;
-                egui::ComboBox::from_id_salt(("material-alpha", path))
-                    .selected_text(alpha_label(&material.alpha_mode))
-                    .show_ui(ui, |ui| {
-                        for mode in [
-                            MaterialAlphaMode::Opaque,
-                            MaterialAlphaMode::Mask,
-                            MaterialAlphaMode::Blend,
-                        ] {
-                            ui.selectable_value(&mut material.alpha_mode, mode, alpha_label(&mode));
-                        }
-                    });
-                changed |= before != material.alpha_mode;
-                ui.end_row();
-                if material.alpha_mode == MaterialAlphaMode::Mask {
-                    ui.label("Alpha Cutoff");
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut material.alpha_cutoff)
-                                .range(0.0..=1.0)
-                                .speed(0.01),
-                        )
-                        .changed();
-                    ui.end_row();
-                }
-                ui.label("Double Sided");
-                changed |= ui.checkbox(&mut material.double_sided, "").changed();
-                ui.end_row();
+                    }
+                });
+        });
+        if shader != material.shader {
+            material.shader = shader;
+            changed = true;
+        }
+        let before = material.alpha_mode;
+        dotted_row(ui, "Alpha Mode", |ui| {
+            egui::ComboBox::from_id_salt(("material-alpha", path))
+                .selected_text(alpha_label(&material.alpha_mode))
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        MaterialAlphaMode::Opaque,
+                        MaterialAlphaMode::Mask,
+                        MaterialAlphaMode::Blend,
+                    ] {
+                        ui.selectable_value(&mut material.alpha_mode, mode, alpha_label(&mode));
+                    }
+                });
+        });
+        changed |= before != material.alpha_mode;
+        if material.alpha_mode == MaterialAlphaMode::Mask {
+            changed |= dotted_row(ui, "Alpha Cutoff", |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut material.alpha_cutoff)
+                        .range(0.0..=1.0)
+                        .speed(0.01),
+                )
+                .changed()
             });
+        }
+        changed |= dotted_row(ui, "Double Sided", |ui| {
+            ui.checkbox(&mut material.double_sided, "").changed()
+        });
 
         let selected_shader = material
             .shader
@@ -1072,8 +1119,14 @@ fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
                     .unwrap_or(toml::Value::Float(0.0));
                 let mut value = current;
                 let mut reset = false;
-                ui.horizontal(|ui| {
-                    ui.label(&property.label);
+                dotted_row(ui, &property.label, |ui| {
+                    if ui
+                        .small_button("↺")
+                        .on_hover_text("Reset to default")
+                        .clicked()
+                    {
+                        reset = true;
+                    }
                     if property_widget(ui, property, &mut value, state) {
                         changed = true;
                         if property.kind == ShaderPropertyKind::Texture
@@ -1083,13 +1136,6 @@ fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
                         } else {
                             material.properties.insert(key.to_owned(), value.clone());
                         }
-                    }
-                    if ui
-                        .small_button("↺")
-                        .on_hover_text("Reset to default")
-                        .clicked()
-                    {
-                        reset = true;
                     }
                 });
                 if reset {
@@ -1151,25 +1197,195 @@ fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
     }
 }
 
+/// Строка Inspector: подпись слева, поля у правого края, между ними пунктир.
+/// `add` работает в раскладке справа налево: первый добавленный виджет стоит правее всех.
+fn dotted_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.horizontal(|ui| {
+        let label = ui.label(label);
+        let fields = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
+        let gap = ui.spacing().item_spacing.x;
+        let left = label.rect.right() + gap;
+        let right = fields.response.rect.left() - gap;
+        if right > left {
+            let y = label.rect.center().y;
+            let color = ui.visuals().weak_text_color().gamma_multiply(0.5);
+            ui.painter().extend(egui::Shape::dashed_line(
+                &[egui::pos2(left, y), egui::pos2(right, y)],
+                egui::Stroke::new(1.0, color),
+                3.0,
+                3.0,
+            ));
+        }
+        fields.inner
+    })
+    .inner
+}
+
+const TEXTURE_TILE: f32 = 64.0;
+const TEXTURE_COLUMNS: usize = 4;
+
+fn texture_preview(state: &mut EditorState, path: &str) -> Option<egui::TextureId> {
+    let project = state.project.as_ref();
+    state
+        .previews
+        .get(path, || {
+            project.and_then(|project| project.assets_dir.resolve(path).ok())
+        })
+        .or_else(|| file_icon(AssetKind::Texture).and_then(|name| state.icons.get(name)))
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Плитка выбора текстуры: превью 64×64 и имя файла под ним.
+/// Превью запрашивается только для видимой плитки, чтобы длинный список
+/// не вытеснял LRU-кэш `PreviewCache` каждый кадр.
+fn texture_tile(
+    ui: &mut egui::Ui,
+    texture: impl FnOnce() -> Option<egui::TextureId>,
+    name: &str,
+    selected: bool,
+) -> egui::Response {
+    let size = egui::vec2(TEXTURE_TILE + 8.0, TEXTURE_TILE + 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let visuals = ui.style().interact_selectable(&response, selected);
+    if selected || response.hovered() {
+        ui.painter().rect_filled(rect, 3.0, visuals.weak_bg_fill);
+    }
+    let image = egui::Rect::from_min_size(
+        rect.min + egui::vec2(4.0, 4.0),
+        egui::vec2(TEXTURE_TILE, TEXTURE_TILE),
+    );
+    let texture = ui.is_rect_visible(rect).then(texture).flatten();
+    match texture {
+        Some(texture) => ui.painter().image(
+            texture,
+            image,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        ),
+        None => ui
+            .painter()
+            .rect_filled(image, 2.0, ui.visuals().extreme_bg_color),
+    };
+    let galley = egui::WidgetText::from(name).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        TEXTURE_TILE,
+        egui::TextStyle::Small,
+    );
+    let text = egui::pos2(
+        rect.center().x - galley.size().x / 2.0,
+        image.bottom() + 3.0,
+    );
+    ui.painter().galley(text, galley, visuals.text_color());
+    response
+}
+
+/// Поле текстуры: клик открывает сетку превью, текстуру можно перетащить из Project.
+fn texture_field(
+    ui: &mut egui::Ui,
+    property: &ShaderProperty,
+    current: &str,
+    state: &mut EditorState,
+) -> Option<String> {
+    let thumbnail = (!current.is_empty())
+        .then(|| texture_preview(state, current))
+        .flatten();
+    let name = if current.is_empty() {
+        "None"
+    } else {
+        file_name(current)
+    };
+    let button = match thumbnail {
+        Some(texture) => egui::Button::image_and_text(
+            egui::load::SizedTexture::new(texture, egui::vec2(16.0, 16.0)),
+            name,
+        ),
+        None => egui::Button::new(name),
+    };
+    let field = ui
+        .add_sized(
+            [
+                ui.available_width().min(180.0),
+                ui.spacing().interact_size.y,
+            ],
+            button.sense(egui::Sense::click_and_drag()),
+        )
+        .on_hover_text(if current.is_empty() { "None" } else { current });
+    let mut next = None;
+    if let Some(valid) = field
+        .dnd_hover_payload::<AssetDrag>()
+        .map(|payload| AssetKind::of(&payload.0) == AssetKind::Texture)
+    {
+        let color = if valid {
+            ui.visuals().selection.stroke.color
+        } else {
+            ui.visuals().error_fg_color
+        };
+        ui.painter().rect_stroke(
+            field.rect,
+            3.0,
+            egui::Stroke::new(1.5, color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(payload) = field.dnd_release_payload::<AssetDrag>()
+        && AssetKind::of(&payload.0) == AssetKind::Texture
+    {
+        next = Some(payload.0.clone());
+    }
+    egui::Popup::menu(&field)
+        .id(ui.make_persistent_id(("material-texture", &property.name)))
+        .show(|ui| {
+            let textures = sorted_paths(state.assets_of_kind(AssetKind::Texture).into_iter());
+            egui::ScrollArea::vertical()
+                .max_height(4.0 * (TEXTURE_TILE + 28.0))
+                .show(ui, |ui| {
+                    egui::Grid::new("material-texture-grid")
+                        .spacing([4.0, 4.0])
+                        .show(ui, |ui| {
+                            let options = std::iter::once(String::new()).chain(textures);
+                            for (index, path) in options.enumerate() {
+                                let name = if path.is_empty() {
+                                    "None"
+                                } else {
+                                    file_name(&path)
+                                };
+                                let texture = || {
+                                    (!path.is_empty())
+                                        .then(|| texture_preview(state, &path))
+                                        .flatten()
+                                };
+                                let tile = texture_tile(ui, texture, name, path == current);
+                                if tile.on_hover_text(name_or_path(&path)).clicked() {
+                                    next = Some(path);
+                                }
+                                if (index + 1) % TEXTURE_COLUMNS == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+        });
+    next
+}
+
+fn name_or_path(path: &str) -> &str {
+    if path.is_empty() { "None" } else { path }
+}
+
 fn property_widget(
     ui: &mut egui::Ui,
     property: &ShaderProperty,
     value: &mut toml::Value,
-    state: &EditorState,
+    state: &mut EditorState,
 ) -> bool {
     match property.kind {
         ShaderPropertyKind::Texture => {
-            let textures = sorted_paths(state.assets_of_kind(AssetKind::Texture).into_iter());
             let current = value.as_str().unwrap_or_default().to_owned();
-            let mut next = current.clone();
-            egui::ComboBox::from_id_salt(("material-texture", &property.name))
-                .selected_text(if next.is_empty() { "None" } else { &next })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut next, String::new(), "None");
-                    for path in textures {
-                        ui.selectable_value(&mut next, path.clone(), path);
-                    }
-                });
+            let next = texture_field(ui, property, &current, state).unwrap_or(current.clone());
             if next == current {
                 false
             } else if next.is_empty() {
@@ -1195,7 +1411,8 @@ fn property_widget(
                 egui::color_picker::color_edit_button_rgb(ui, &mut color);
                 values.copy_from_slice(&color);
             } else {
-                for value in &mut values {
+                // Раскладка строки идёт справа налево: компоненты добавляются с конца.
+                for value in values.iter_mut().rev() {
                     let mut drag = egui::DragValue::new(value).speed(0.01);
                     if count == 1 {
                         if let Some(min) = property.min {

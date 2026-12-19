@@ -713,6 +713,15 @@ fn tile(
                 );
             }
         }
+        if !entry.is_dir && crate::image_convert::is_convertible(&entry.path) {
+            painter.text(
+                image_rect.right_top(),
+                egui::Align2::RIGHT_TOP,
+                "→PNG",
+                egui::FontId::proportional(10.0),
+                ui.visuals().warn_fg_color,
+            );
+        }
         let name_rect = egui::Rect::from_min_max(
             egui::pos2(rect.min.x + 2.0, image_rect.max.y + 2.0),
             rect.max - egui::vec2(2.0, 0.0),
@@ -731,7 +740,14 @@ fn tile(
             visuals.text_color(),
         );
     }
-    let response = response.on_hover_text(&entry.path);
+    let response = if !entry.is_dir && crate::image_convert::is_convertible(&entry.path) {
+        response.on_hover_text(format!(
+            "{}\nФормат не загружается движком: конвертируйте в PNG в Inspector",
+            entry.path
+        ))
+    } else {
+        response.on_hover_text(&entry.path)
+    };
     if response.double_clicked() {
         if AssetKind::of(&entry.path) == AssetKind::Ui && !entry.is_dir {
             crate::ui_editor::open(state, &entry.path);
@@ -953,23 +969,23 @@ pub fn show_dialog(ctx: &egui::Context, state: &mut EditorState) {
         match &mut dialog {
             ProjectDialog::NewUi { name, .. } => {
                 ui.heading("New UI Canvas");
-                ui.text_edit_singleline(name);
+                super::new_name_field(ui, name);
             }
             ProjectDialog::NewTerrain { name, .. } => {
                 ui.heading("New Terrain");
-                ui.text_edit_singleline(name).request_focus();
+                super::new_name_field(ui, name);
             }
             ProjectDialog::NewFolder { name, .. } => {
                 ui.heading("New Folder");
-                ui.text_edit_singleline(name).request_focus();
+                super::new_name_field(ui, name);
             }
             ProjectDialog::NewPhysicsMaterial { name, .. } => {
                 ui.heading("New Physics Material");
-                ui.text_edit_singleline(name).request_focus();
+                super::new_name_field(ui, name);
             }
             ProjectDialog::NewAcousticMaterial { name, draft, .. } => {
                 ui.heading("New Acoustic Material");
-                ui.text_edit_singleline(name).request_focus();
+                super::new_name_field(ui, name);
                 super::asset_inspector::acoustic_material_fields(
                     ui,
                     "new_acoustic_material",
@@ -980,15 +996,15 @@ pub fn show_dialog(ctx: &egui::Context, state: &mut EditorState) {
             | ProjectDialog::NewPostProcess { name, .. }
             | ProjectDialog::NewScene { name, .. } => {
                 ui.heading("Create Asset");
-                ui.text_edit_singleline(name).request_focus();
+                super::new_name_field(ui, name);
             }
             ProjectDialog::NewMaterial { name, .. } => {
                 ui.heading("New Material");
-                ui.text_edit_singleline(name).request_focus();
+                super::new_name_field(ui, name);
             }
             ProjectDialog::NewShader { name, .. } => {
                 ui.heading("New Shader");
-                ui.text_edit_singleline(name).request_focus();
+                super::new_name_field(ui, name);
             }
             ProjectDialog::Rename {
                 name,
@@ -1112,6 +1128,7 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
                         Some(id) => {
                             state.pending_frame = Some(id.clone());
                             state.log.info(format!("Создан объект Terrain {id}"));
+                            state.name_new_object(id);
                         }
                         None => state.log.error("Не удалось добавить тирейн в сцену"),
                     }
