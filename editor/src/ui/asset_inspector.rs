@@ -1161,6 +1161,10 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
                 if property.kind == ShaderPropertyKind::Texture {
                     let mut scale = material.texture_scales.get(key).copied().unwrap_or(1.0);
                     dotted_row(ui, "Texture Scale", |ui| {
+                        let reset_scale = ui
+                            .small_button("↺")
+                            .on_hover_text("Reset texture scale to 1")
+                            .clicked();
                         let response = ui
                             .add(
                                 egui::DragValue::new(&mut scale)
@@ -1171,10 +1175,6 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
                             .on_hover_text(
                                 "Repeats per UV tile. 2: smaller repeats; 0.5: larger repeats.",
                             );
-                        let reset_scale = ui
-                            .small_button("↺")
-                            .on_hover_text("Reset texture scale to 1")
-                            .clicked();
                         if reset_scale || response.changed() {
                             if reset_scale || scale == 1.0 {
                                 material.texture_scales.remove(key);
@@ -1249,7 +1249,14 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
 fn dotted_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
         let label = ui.label(label);
-        let fields = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
+        let fields = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The floating scrollbar hit-tests its full width even when collapsed.
+            let scroll = ui.spacing().scroll;
+            if scroll.floating {
+                ui.add_space(scroll.bar_width + scroll.bar_outer_margin);
+            }
+            add(ui)
+        });
         let gap = ui.spacing().item_spacing.x;
         let left = label.rect.right() + gap;
         let right = fields.response.rect.left() - gap;

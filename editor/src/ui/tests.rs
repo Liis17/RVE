@@ -1606,7 +1606,10 @@ fn escape_keeps_the_selection_while_a_dialog_is_open_or_playing() {
 
 #[test]
 fn dropping_a_model_on_the_scene_places_it_on_the_floor_under_the_cursor() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("models/a.fbx", "");
     let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
     harness.panel(Vec::new(), scene_view::show);
     let at = pos2(640.0, 500.0);
     harness.panel(vec![Event::PointerMoved(at)], scene_view::show);
