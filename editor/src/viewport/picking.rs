@@ -63,8 +63,10 @@ fn ray_triangle_eps(
 /// Треугольники всех мешей в локальных координатах модели.
 ///
 /// Треугольник с индексом вне вершин пропускается.
-fn local_triangles(model: &Model) -> impl Iterator<Item = [Vec3; 3]> + '_ {
-    model.meshes.iter().flat_map(|mesh| {
+type Triangle = ([Vec3; 3], usize);
+
+fn local_triangles(model: &Model) -> impl Iterator<Item = Triangle> + '_ {
+    model.meshes.iter().enumerate().flat_map(|(part, mesh)| {
         mesh.indices
             .as_chunks::<3>()
             .0
@@ -75,27 +77,35 @@ fn local_triangles(model: &Model) -> impl Iterator<Item = [Vec3; 3]> + '_ {
                         .get(index as usize)
                         .map(|vertex| Vec3::from_array(vertex.position))
                 };
-                Some([
-                    position(triangle[0])?,
-                    position(triangle[1])?,
-                    position(triangle[2])?,
-                ])
+                Some((
+                    [
+                        position(triangle[0])?,
+                        position(triangle[1])?,
+                        position(triangle[2])?,
+                    ],
+                    part,
+                ))
             })
     })
 }
 
 /// Ближайшее попадание луча в модель, размещённую матрицей `model_matrix`, перебором всех треугольников.
+#[cfg(test)]
 pub fn ray_model(ray: Ray, model: &Model, model_matrix: Mat4) -> Option<f32> {
-    let mut nearest: Option<f32> = None;
-    for triangle in local_triangles(model) {
-        let [a, b, c] = triangle.map(|point| model_matrix.transform_point3(point));
-        if let Some(t) = ray_triangle(ray, a, b, c)
-            && nearest.is_none_or(|best| t < best)
-        {
-            nearest = Some(t);
-        }
-    }
-    nearest
+    ray_model_part(ray, model, model_matrix).map(|(distance, _)| distance)
+}
+
+fn ray_model_part(ray: Ray, model: &Model, model_matrix: Mat4) -> Option<(f32, usize)> {
+    local_triangles(model)
+        .filter_map(|(triangle, part)| {
+            let [a, b, c] = triangle.map(|point| model_matrix.transform_point3(point));
+            Some((ray_triangle(ray, a, b, c)?, part))
+        })
+        .min_by(compare_hits)
+}
+
+fn compare_hits(a: &(f32, usize), b: &(f32, usize)) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
 }
 
 /// Луч в локальных координатах модели.
@@ -128,7 +138,7 @@ fn to_local(ray: Ray, model_matrix: Mat4) -> Option<LocalRay> {
 /// BVH по треугольникам модели в локальных координатах (bind pose).
 pub struct ModelBvh {
     /// Треугольники, переставленные так, что каждый лист — непрерывный отрезок.
-    triangles: Vec<[Vec3; 3]>,
+    triangles: Vec<Triangle>,
     /// Корень — первый узел; пустой список значит пустую модель.
     nodes: Vec<Node>,
 }
@@ -148,7 +158,7 @@ enum NodeKind {
 
 impl ModelBvh {
     pub fn new(model: &Model) -> Self {
-        let mut triangles: Vec<[Vec3; 3]> = local_triangles(model).collect();
+        let mut triangles: Vec<Triangle> = local_triangles(model).collect();
         let mut nodes = Vec::new();
         if !triangles.is_empty() {
             build_node(&mut triangles, 0, 0, &mut nodes);
@@ -157,25 +167,36 @@ impl ModelBvh {
     }
 
     /// Ближайшее попадание луча в локальных координатах; `det_epsilon` — порог локального определителя.
+    #[cfg(test)]
     pub fn raycast(&self, origin: Vec3, direction: Vec3, det_epsilon: f32) -> Option<f32> {
+        self.raycast_part(origin, direction, det_epsilon)
+            .map(|(distance, _)| distance)
+    }
+
+    fn raycast_part(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        det_epsilon: f32,
+    ) -> Option<(f32, usize)> {
         if self.nodes.is_empty() {
             return None;
         }
-        let mut nearest: Option<f32> = None;
+        let mut nearest: Option<(f32, usize)> = None;
         let mut stack = vec![0usize];
         while let Some(index) = stack.pop() {
             let node = self.nodes[index];
-            let limit = nearest.unwrap_or(f32::INFINITY);
+            let limit = nearest.map_or(f32::INFINITY, |(distance, _)| distance);
             if !slab_hit(node.min, node.max, origin, direction, limit) {
                 continue;
             }
             match node.kind {
                 NodeKind::Leaf { start, len } => {
-                    for &[a, b, c] in &self.triangles[start..start + len] {
+                    for &([a, b, c], part) in &self.triangles[start..start + len] {
                         if let Some(t) = ray_triangle_eps(origin, direction, a, b, c, det_epsilon)
-                            && nearest.is_none_or(|best| t < best)
+                            && nearest.is_none_or(|best| compare_hits(&(t, part), &best).is_lt())
                         {
-                            nearest = Some(t);
+                            nearest = Some((t, part));
                         }
                     }
                 }
@@ -193,7 +214,7 @@ impl ModelBvh {
 ///
 /// Делит по медиане центроидов вдоль самой длинной оси.
 fn build_node(
-    triangles: &mut [[Vec3; 3]],
+    triangles: &mut [Triangle],
     start: usize,
     depth: u32,
     nodes: &mut Vec<Node>,
@@ -211,16 +232,21 @@ fn build_node(
     if triangles.len() <= LEAF_TRIANGLES || depth >= MAX_DEPTH {
         return index;
     }
-    let (centroid_min, centroid_max) = triangles.iter().map(centroid).fold(
-        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-        |(lo, hi), point| (lo.min(point), hi.max(point)),
-    );
+    let (centroid_min, centroid_max) = triangles
+        .iter()
+        .map(|(triangle, _)| centroid(triangle))
+        .fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(lo, hi), point| (lo.min(point), hi.max(point)),
+        );
     let extent = centroid_max - centroid_min;
     let axis = (0..3)
         .max_by(|&a, &b| extent[a].total_cmp(&extent[b]))
         .unwrap_or(0);
     let mid = triangles.len() / 2;
-    triangles.select_nth_unstable_by(mid, |a, b| centroid(a)[axis].total_cmp(&centroid(b)[axis]));
+    triangles.select_nth_unstable_by(mid, |a, b| {
+        centroid(&a.0)[axis].total_cmp(&centroid(&b.0)[axis])
+    });
     let (left_part, right_part) = triangles.split_at_mut(mid);
     let left = build_node(left_part, start, depth + 1, nodes);
     let right = build_node(right_part, start + mid, depth + 1, nodes);
@@ -229,8 +255,8 @@ fn build_node(
 }
 
 /// AABB треугольников с запасом `BOUNDS_PADDING`.
-fn bounds(triangles: &[[Vec3; 3]]) -> (Vec3, Vec3) {
-    let (min, max) = triangles.iter().flatten().fold(
+fn bounds(triangles: &[Triangle]) -> (Vec3, Vec3) {
+    let (min, max) = triangles.iter().flat_map(|(triangle, _)| triangle).fold(
         (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
         |(lo, hi), point| (lo.min(*point), hi.max(*point)),
     );
@@ -270,6 +296,7 @@ fn slab_hit(min: Vec3, max: Vec3, origin: Vec3, direction: Vec3, limit: f32) -> 
 /// Ближайшее попадание луча в модель через BVH; при вырожденной матрице — через `ray_model`.
 ///
 /// `key` — путь модели в `EditorState::models`; `model` должен быть тем же `Arc`, что лежит по этому пути.
+#[cfg(test)]
 pub fn ray_model_cached(
     cache: &mut PickCache,
     key: &str,
@@ -277,12 +304,23 @@ pub fn ray_model_cached(
     ray: Ray,
     model_matrix: Mat4,
 ) -> Option<f32> {
+    ray_model_part_cached(cache, key, model, ray, model_matrix).map(|(distance, _)| distance)
+}
+
+/// Same hit test as scene selection, with the index of the actual FBX part hit.
+pub fn ray_model_part_cached(
+    cache: &mut PickCache,
+    key: &str,
+    model: &Arc<Model>,
+    ray: Ray,
+    model_matrix: Mat4,
+) -> Option<(f32, usize)> {
     let Some(local) = to_local(ray, model_matrix) else {
-        return ray_model(ray, model, model_matrix);
+        return ray_model_part(ray, model, model_matrix);
     };
     cache
         .get_or_build(key, model)
-        .raycast(local.origin, local.direction, local.det_epsilon)
+        .raycast_part(local.origin, local.direction, local.det_epsilon)
 }
 
 /// Кэш BVH по ключу модели.
@@ -380,6 +418,28 @@ mod tests {
             skeleton: None,
             animations: Vec::new(),
         }
+    }
+
+    #[test]
+    fn nearest_surface_keeps_its_fbx_part_index_through_bvh_reordering() {
+        let base = [A.to_array(), B.to_array(), C.to_array()];
+        let meshes = (0..12)
+            .map(|index| {
+                let z = index as f32 - 12.0;
+                mesh(&base.map(|[x, y, _]| [x, y, z]), vec![0, 1, 2])
+            })
+            .collect();
+        let model = Arc::new(model(meshes));
+        assert_eq!(
+            ray_model_part_cached(
+                &mut PickCache::default(),
+                "parts",
+                &model,
+                ray(5.0, 0.0),
+                Mat4::IDENTITY,
+            ),
+            Some((6.0, 11))
+        );
     }
 
     fn triangle_model() -> Model {

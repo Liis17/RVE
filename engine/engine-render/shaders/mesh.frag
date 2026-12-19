@@ -95,7 +95,11 @@ layout(set = 1, binding = 3) uniform texture2D normal_texture;
 layout(set = 1, binding = 4) uniform texture2D emissive_texture;
 layout(set = 1, binding = 5) uniform texture2D occlusion_texture;
 layout(set = 1, binding = 6) uniform sampler material_sampler;
-layout(set = 1, binding = 7) uniform UserMaterialUniforms { vec4 values[16]; } rve_user;
+layout(set = 1, binding = 7) uniform UserMaterialUniforms {
+    vec4 values[16];
+    vec4 uv_scales[2];
+} rve_user;
+float rve_texture_scale(int slot) { return rve_user.uv_scales[slot / 4][slot % 4]; }
 layout(set = 1, binding = 8) uniform texture2D rve_user_texture0;
 layout(set = 1, binding = 9) uniform texture2D rve_user_texture1;
 layout(set = 1, binding = 10) uniform texture2D rve_user_texture2;
@@ -907,8 +911,10 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
 
     int layers = int(mix(32.0, 8.0, facing));
     float layer_step = 1.0 / float(layers);
+    float height_tiling = rve_texture_scale(7);
+    vec2 height_grad_x = grad_x * height_tiling, height_grad_y = grad_y * height_tiling;
     float prev_gap = textureGrad(sampler2D(rve_lit_height_texture, material_sampler),
-        in_uv, grad_x, grad_y).r - 1.0;
+        in_uv * height_tiling, height_grad_x, height_grad_y).r - 1.0;
     if (prev_gap >= 0.0) return in_uv;
     // First ray/height crossing: refine between the last two layers. Explicit
     // gradients keep mip selection valid even when neighbouring rays exit early.
@@ -916,7 +922,7 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
         float depth = min(float(i) * layer_step, 1.0);
         vec2 uv = in_uv - travel * depth;
         float gap = depth - (1.0 - textureGrad(sampler2D(rve_lit_height_texture,
-            material_sampler), uv, grad_x, grad_y).r);
+            material_sampler), uv * height_tiling, height_grad_x, height_grad_y).r);
         if (gap >= 0.0) {
             float weight = clamp(-prev_gap / max(gap - prev_gap, 1e-8), 0.0, 1.0);
             return in_uv - travel * ((float(i - 1) + weight) * layer_step);
@@ -927,15 +933,24 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
 }
 #endif
 
-vec4 rve_lit_sample(texture2D map, vec2 uv, vec2 grad_x, vec2 grad_y) {
+vec4 rve_lit_sample(texture2D map, vec2 uv, vec2 grad_x, vec2 grad_y, int slot) {
 #ifndef CUSTOM_SURFACE
+    float tiling = rve_texture_scale(slot);
+    uv *= tiling;
     if (material.emissive.w > 0.0) {
-        return textureGrad(sampler2D(map, material_sampler), uv, grad_x, grad_y);
+        return textureGrad(sampler2D(map, material_sampler), uv, grad_x * tiling, grad_y * tiling);
     }
 #endif
     // Keep the old implicit-LOD path for legacy materials and user surface shaders.
     return texture(sampler2D(map, material_sampler), uv, frame.render_params.z);
 }
+#ifndef CUSTOM_SURFACE
+// Shared with height-aware shading effects: sample the same displaced UV at the
+// height texture's frequency, including when parallax itself is switched off.
+vec4 rve_lit_sample(texture2D height_map, vec2 uv, vec2 grad_x, vec2 grad_y) {
+    return rve_lit_sample(height_map, uv, grad_x, grad_y, 7);
+}
+#endif
 #endif
 
 Surface rve_default_surface() {
@@ -952,13 +967,13 @@ Surface rve_default_surface() {
         uv = rve_parallax_uv(grad_x, grad_y);
     }
 #endif
-    vec4 base_sample = rve_lit_sample(base_color_texture, uv, grad_x, grad_y);
-    vec4 metallic_roughness_sample = rve_lit_sample(metallic_roughness_texture, uv, grad_x, grad_y);
-    float roughness_sample = rve_lit_sample(roughness_texture, uv, grad_x, grad_y).r;
-    float metallic_sample = rve_lit_sample(metallic_texture, uv, grad_x, grad_y).r;
-    vec3 normal_sample = rve_lit_sample(normal_texture, uv, grad_x, grad_y).rgb;
-    vec3 emissive_sample = rve_lit_sample(emissive_texture, uv, grad_x, grad_y).rgb;
-    float occlusion = rve_lit_sample(occlusion_texture, uv, grad_x, grad_y).r;
+    vec4 base_sample = rve_lit_sample(base_color_texture, uv, grad_x, grad_y, 0);
+    vec4 metallic_roughness_sample = rve_lit_sample(metallic_roughness_texture, uv, grad_x, grad_y, 1);
+    float roughness_sample = rve_lit_sample(roughness_texture, uv, grad_x, grad_y, 5).r;
+    float metallic_sample = rve_lit_sample(metallic_texture, uv, grad_x, grad_y, 6).r;
+    vec3 normal_sample = rve_lit_sample(normal_texture, uv, grad_x, grad_y, 2).rgb;
+    vec3 emissive_sample = rve_lit_sample(emissive_texture, uv, grad_x, grad_y, 3).rgb;
+    float occlusion = rve_lit_sample(occlusion_texture, uv, grad_x, grad_y, 4).r;
     vec3 geometric_normal = safe_normalize(in_normal, vec3(0.0, 0.0, 1.0));
     vec3 normal = geometric_normal;
     if (material.parameters.w > 0.5) {

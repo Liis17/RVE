@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
+/// Keep UV frequencies positive and bounded, including hand-edited materials.
+pub const TEXTURE_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.01..=100.0;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialAsset {
@@ -30,6 +33,9 @@ pub struct MaterialAsset {
     pub double_sided: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub properties: BTreeMap<String, toml::Value>,
+    /// Frequency per texture property. Absent entries repeat once per UV tile.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub texture_scales: BTreeMap<String, f32>,
 }
 
 impl Default for MaterialAsset {
@@ -40,6 +46,7 @@ impl Default for MaterialAsset {
             alpha_cutoff: 0.5,
             double_sided: false,
             properties: BTreeMap::new(),
+            texture_scales: BTreeMap::new(),
         }
     }
 }
@@ -78,6 +85,15 @@ impl MaterialAsset {
                 field_line(source, "alpha_cutoff"),
                 "alpha_cutoff должен быть конечным и находиться в диапазоне [0, 1]",
             ));
+        }
+        for (key, scale) in &self.texture_scales {
+            if !TEXTURE_SCALE_RANGE.contains(scale) {
+                return Err(MaterialAssetError::new(
+                    path,
+                    None,
+                    format!("texture_scales.{key}: expected a finite value in [0.01, 100]"),
+                ));
+            }
         }
         for (key, value) in &self.properties {
             match value {
@@ -136,6 +152,7 @@ impl MaterialAsset {
         let mut uniforms = [[0.0; 4]; 16];
         let mut textures: [Option<(VirtualPath, ShaderColorSpace)>; 8] =
             std::array::from_fn(|_| None);
+        let mut texture_scales = [1.0; 8];
         let mut warnings = Vec::new();
         let mut lit = schema.builtin_lit.then_some(LitValues::default());
         let mut used = BTreeSet::new();
@@ -170,6 +187,12 @@ impl MaterialAsset {
                     let resolved = supplied_path.or(default);
                     if let Some(slot) = textures.get_mut(layout.slot) {
                         *slot = resolved.map(|path| (path, color_space));
+                        texture_scales[layout.slot] = self
+                            .texture_scales
+                            .get(&property.name)
+                            .copied()
+                            .filter(|scale| TEXTURE_SCALE_RANGE.contains(scale))
+                            .unwrap_or(1.0);
                     }
                 }
                 kind => {
@@ -207,6 +230,7 @@ impl MaterialAsset {
         ResolvedMaterialAsset {
             uniforms,
             textures,
+            texture_scales,
             lit,
             alpha: ResolvedAlpha {
                 mode: self.alpha_mode,
@@ -279,6 +303,7 @@ impl LitValues {
 pub struct ResolvedMaterialAsset {
     pub uniforms: [[f32; 4]; 16],
     pub textures: [Option<(VirtualPath, ShaderColorSpace)>; 8],
+    pub texture_scales: [f32; 8],
     pub lit: Option<LitValues>,
     pub alpha: ResolvedAlpha,
     pub double_sided: bool,
@@ -401,6 +426,46 @@ mod tests {
         assert_eq!(lit.normal_scale, 1.0);
         assert_eq!(lit.occlusion_strength, 1.0);
         assert!(resolved.textures.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn per_slot_texture_scales_round_trip_and_leave_parallax_depth_unchanged() {
+        let legacy = MaterialAsset::parse(
+            "legacy.rvemat",
+            "[properties]\nbase_color_texture='/tile.png'\nheight_scale=0.07\n",
+        )
+        .unwrap();
+        let schema = ShaderSchema::lit();
+        assert_eq!(legacy.resolve(&schema).texture_scales, [1.0; 8]);
+        let mut edited = legacy.clone();
+        for (name, scale) in [
+            ("base_color_texture", 2.0),
+            ("normal_texture", 0.5),
+            ("height_texture", 4.0),
+        ] {
+            edited.texture_scales.insert(name.to_owned(), scale);
+        }
+        let reopened = MaterialAsset::parse("saved.rvemat", &edited.to_toml().unwrap()).unwrap();
+        assert_eq!(reopened, edited);
+        let resolved = reopened.resolve(&schema);
+        assert_eq!(
+            resolved.texture_scales,
+            [2.0, 1.0, 0.5, 1.0, 1.0, 1.0, 1.0, 4.0]
+        );
+        assert_eq!(
+            resolved.lit.unwrap().height_scale,
+            legacy.resolve(&schema).lit.unwrap().height_scale
+        );
+        assert_eq!(reopened.dependencies(), legacy.dependencies());
+        for invalid in ["0", "-1", "101", "nan", "inf"] {
+            assert!(
+                MaterialAsset::parse(
+                    "invalid.rvemat",
+                    &format!("[texture_scales]\nbase_color_texture={invalid}")
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

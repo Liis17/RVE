@@ -220,6 +220,13 @@ pub enum RenameFocus {
     SelectAll,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SceneMaterialDrag {
+    pub path: VirtualPath,
+    pub object: String,
+    pub part: usize,
+}
+
 pub struct EditorState {
     pub ui_document: Option<crate::ui_editor::CanvasEditor>,
     pub ui_pending_path: Option<String>,
@@ -326,6 +333,10 @@ pub struct EditorState {
     pub icons: IconCache,
     pub viewport_texture: Option<egui::TextureId>,
     pub scene_view: SceneViewInfo,
+    pub(crate) scene_pick_lod: std::collections::HashMap<String, Option<usize>>,
+    pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
+    pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
+    pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
     pub terrain_chunk_editing: bool,
     pub terrain_chunk_coord: [i32; 2],
     pub selected_terrain_chunk: Option<(String, ChunkCoord)>,
@@ -446,6 +457,10 @@ impl EditorState {
             previews: PreviewCache::default(),
             icons: IconCache::default(),
             viewport_texture: None,
+            placement_preview_bounds: None,
+            scene_pick_lod: Default::default(),
+            scene_material_drag: None,
+            placement_preview: None,
             scene_view: SceneViewInfo {
                 show_grid: true,
                 ..Default::default()

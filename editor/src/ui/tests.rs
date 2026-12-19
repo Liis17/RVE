@@ -4679,6 +4679,51 @@ fn scene_press_routes_same_frame_wasd_away_from_a_number_edit() {
 }
 
 #[test]
+fn inspector_texture_scale_reset_persists_one_slot_without_touching_the_others() {
+    let fixture = ProjectFixture::new("");
+    let path = "materials/tiled.rvemat";
+    fixture.write_asset(
+        path,
+        "[texture_scales]\nbase_color_texture = 2.0\nnormal_texture = 0.5\n",
+    );
+    let mut harness = Harness::new();
+    let project = OpenProject::open(&fixture.0).unwrap();
+    let entries = project.assets_dir.list().unwrap();
+    harness.state.materials.refresh_all(&project, &entries);
+    harness.state.project = Some(project);
+    harness.state.inspected_asset = Some(path.to_owned());
+    let words = inspector_frame(&mut harness, vec![]);
+    let first_scale = words
+        .iter()
+        .find(|(word, _)| word == "Texture Scale")
+        .unwrap()
+        .1;
+    let reset_text_origin = words
+        .iter()
+        .filter(|(word, _)| word == "↺")
+        .min_by(|(_, a), (_, b)| {
+            (a.y - first_scale.y)
+                .abs()
+                .total_cmp(&(b.y - first_scale.y).abs())
+        })
+        .unwrap()
+        .1;
+    assert!((reset_text_origin.y - first_scale.y).abs() < 6.0);
+    inspector_click(&mut harness, reset_text_origin);
+    let reopened = OpenProject::open(&fixture.0).unwrap();
+    let parsed =
+        engine_scene::MaterialAsset::parse(path, &reopened.read_text(path).unwrap()).unwrap();
+    assert!(!parsed.texture_scales.contains_key("base_color_texture"));
+    assert_eq!(parsed.texture_scales["normal_texture"], 0.5);
+    assert_eq!(
+        parsed
+            .resolve(&engine_scene::ShaderSchema::lit())
+            .texture_scales[0],
+        1.0
+    );
+}
+
+#[test]
 fn object_inspector_edits_one_shared_asset_without_per_object_copies() {
     let fixture = ProjectFixture::new("");
     fixture.write_asset("materials/shared.rvemat", "[properties]\nroughness = 0.5\n");
@@ -4761,4 +4806,176 @@ fn object_inspector_edits_one_shared_asset_without_per_object_copies() {
         value(&OpenProject::open(&fixture.0).unwrap(), &shared),
         0.77
     );
+}
+
+/// Run the real Project drag source and Scene drop target in the same egui pass.
+fn drag_to_scene_frame(h: &mut Harness, events: Vec<Event>) -> Vec<(String, Pos2)> {
+    let input = h.input(events);
+    let state = &mut h.state;
+    let mut output = h.ctx.run_ui(input, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let split = 410.0;
+                let project = Rect::from_min_max(SCREEN.min, pos2(split, SCREEN.max.y));
+                let scene = Rect::from_min_max(pos2(split, SCREEN.min.y), SCREEN.max);
+                let mut left = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("drag_project")
+                        .max_rect(project),
+                );
+                left.set_clip_rect(project);
+                project_panel::show(&mut left, state);
+                let mut right =
+                    ui.new_child(egui::UiBuilder::new().id_salt("drag_scene").max_rect(scene));
+                right.set_clip_rect(scene);
+                scene_view::show(&mut right, state);
+            });
+    });
+    output.textures_delta.clear();
+    texts(&output.shapes)
+}
+
+fn start_project_drag(h: &mut Harness, asset: &str, at: Pos2) {
+    let texts = drag_to_scene_frame(h, Vec::new());
+    let source = position_of(&texts, asset);
+    for event in [
+        Event::PointerMoved(source),
+        button(source, PointerButton::Primary, true),
+        Event::PointerMoved(at),
+    ] {
+        drag_to_scene_frame(h, vec![event]);
+    }
+    drag_to_scene_frame(h, Vec::new());
+}
+
+fn project_scene_panel(h: &Harness, position: Vec3) -> Pos2 {
+    let rect = h.state.scene_view.rect.unwrap();
+    let [width, height] = h.state.scene_view.size;
+    let [x, y] = project_point(
+        h.state.camera.camera().view_projection(width, height),
+        position,
+    )
+    .unwrap();
+    rect.min + vec2(rect.width() * x, rect.height() * y)
+}
+
+fn setup_project_scene_drag() -> (ProjectFixture, Harness, String, String) {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("paint.rvemat", "[properties]\nbase_color = [0.8, 0.1, 0.2]");
+    fixture.write_asset(
+        "cube.fbx",
+        "not read by UI hit testing: CPU fixture is installed below",
+    );
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    h.state.camera.set_view(View::Front);
+    let path = VirtualPath::parse("/cube.fbx").unwrap();
+    let a = h
+        .scene_mut()
+        .create_object(&NewObject::Mesh(path.clone(), [-2.4, 0.0, 0.0]), None)
+        .unwrap();
+    let b = h
+        .scene_mut()
+        .create_object(&NewObject::Mesh(path, [2.4, 0.0, 0.0]), None)
+        .unwrap();
+    let scene_path = "main.rvescene";
+    let file = fixture.0.join("Assets").join(scene_path);
+    let path = VirtualPath::parse(scene_path).unwrap();
+    h.scene_mut().save(&file, path.clone()).unwrap();
+    let source = std::fs::read_to_string(file).unwrap();
+    h.state.scene =
+        Some(EditorScene::parse(path, &source, crate::scene_edit::no_prefabs()).unwrap());
+    h.scene_mut().select(Some(&a));
+    h.state.models.insert("cube.fbx".to_owned(), cube());
+    drag_to_scene_frame(&mut h, Vec::new());
+    (fixture, h, a, b)
+}
+
+#[test]
+fn scene_material_drag_previews_a_then_b_without_edits_and_commits_only_on_release() {
+    let (fixture, mut h, a, b) = setup_project_scene_drag();
+    let revision = h.scene().revision();
+    let a_at = project_scene_panel(&h, Vec3::new(-2.4, 0.0, 0.0));
+    let b_at = project_scene_panel(&h, Vec3::new(2.4, 0.0, 0.0));
+    let rect = h.state.scene_view.rect.unwrap();
+    let empty = pos2(rect.center().x, rect.top() + 10.0);
+    let asset = "paint.rvemat";
+    start_project_drag(&mut h, asset, a_at);
+    assert_eq!(h.state.scene_material_drag.as_ref().unwrap().object, a);
+    drag_to_scene_frame(&mut h, vec![Event::PointerMoved(b_at)]);
+    assert_eq!(h.state.scene_material_drag.as_ref().unwrap().object, b);
+    drag_to_scene_frame(&mut h, vec![Event::PointerMoved(empty)]);
+    assert!(h.state.scene_material_drag.is_none());
+    drag_to_scene_frame(&mut h, vec![button(empty, PointerButton::Primary, false)]);
+    assert_eq!(h.scene().revision(), revision);
+    assert!(!h.scene().is_dirty() && !h.scene().can_undo());
+    assert_eq!(h.scene().selection(), Some(a.as_str()));
+    assert!(h.state.project_files.paths.is_empty());
+
+    start_project_drag(&mut h, asset, b_at);
+    drag_to_scene_frame(&mut h, vec![key(egui::Key::Escape)]);
+    assert!(h.state.scene_material_drag.is_none());
+    drag_to_scene_frame(&mut h, vec![button(b_at, PointerButton::Primary, false)]);
+    assert_eq!(h.scene().revision(), revision);
+    assert!(!h.scene().is_dirty() && !h.scene().can_undo());
+
+    start_project_drag(&mut h, asset, b_at);
+    drag_to_scene_frame(&mut h, vec![button(b_at, PointerButton::Primary, false)]);
+    let has_assignment = |h: &Harness, id: &str| {
+        h.scene()
+            .object(id)
+            .unwrap()
+            .mesh_renderer
+            .as_ref()
+            .unwrap()
+            .materials
+            .first()
+            .and_then(Option::as_ref)
+            .is_some_and(|path| path.as_str() == asset)
+    };
+    assert!(h.state.scene_material_drag.is_none());
+    assert!(!has_assignment(&h, &a) && has_assignment(&h, &b));
+    assert_eq!(h.scene().revision(), revision + 1);
+    assert!(h.scene().is_dirty() && h.scene().can_undo());
+    assert_eq!(h.scene().selection(), Some(a.as_str()));
+    assert!(h.scene_mut().undo());
+    assert!(!has_assignment(&h, &b) && !h.scene().can_undo());
+    assert_eq!(
+        std::fs::read_to_string(fixture.0.join("Assets").join(asset)).unwrap(),
+        "[properties]\nbase_color = [0.8, 0.1, 0.2]"
+    );
+}
+
+#[test]
+fn scene_model_drag_places_once_at_snapped_preview_position_and_undo_removes_it() {
+    let (_fixture, mut h, a, _) = setup_project_scene_drag();
+    h.state.snap.enabled = true;
+    h.state.snap.move_step = 0.5;
+    let revision = h.scene().revision();
+    let count = h.scene().document().objects.len();
+    let at = project_scene_panel(&h, Vec3::new(-2.3, 0.21, 0.0));
+    start_project_drag(&mut h, "cube.fbx", at);
+    let preview = h.state.placement_preview.clone().unwrap();
+    assert_eq!(preview.position, [-2.0, 0.0, 1.0]);
+    assert!(h.state.scene_material_drag.is_none());
+    assert_eq!(h.scene().revision(), revision);
+    assert_eq!(h.scene().selection(), Some(a.as_str()));
+    drag_to_scene_frame(&mut h, vec![Event::PointerGone]);
+    assert!(h.state.placement_preview.is_none() && !h.scene().is_dirty());
+    drag_to_scene_frame(&mut h, vec![button(at, PointerButton::Primary, false)]);
+
+    start_project_drag(&mut h, "cube.fbx", at);
+    let preview = h.state.placement_preview.clone().unwrap();
+    drag_to_scene_frame(&mut h, vec![button(at, PointerButton::Primary, false)]);
+    assert!(h.state.placement_preview.is_none());
+    assert_eq!(h.scene().document().objects.len(), count + 1);
+    assert_eq!(h.scene().revision(), revision + 1);
+    let id = h.scene().selection().unwrap();
+    assert_eq!(
+        h.scene().object(id).unwrap().transform.position,
+        preview.position
+    );
+    assert!(h.scene_mut().undo());
+    assert_eq!(h.scene().document().objects.len(), count);
 }

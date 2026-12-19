@@ -1158,6 +1158,33 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
                         }
                     }
                 });
+                if property.kind == ShaderPropertyKind::Texture {
+                    let mut scale = material.texture_scales.get(key).copied().unwrap_or(1.0);
+                    dotted_row(ui, "Texture Scale", |ui| {
+                        let response = ui
+                            .add(
+                                egui::DragValue::new(&mut scale)
+                                    .range(engine_scene::TEXTURE_SCALE_RANGE)
+                                    .speed(0.01)
+                                    .update_while_editing(false),
+                            )
+                            .on_hover_text(
+                                "Repeats per UV tile. 2: smaller repeats; 0.5: larger repeats.",
+                            );
+                        let reset_scale = ui
+                            .small_button("↺")
+                            .on_hover_text("Reset texture scale to 1")
+                            .clicked();
+                        if reset_scale || response.changed() {
+                            if reset_scale || scale == 1.0 {
+                                material.texture_scales.remove(key);
+                            } else {
+                                material.texture_scales.insert(key.to_owned(), scale);
+                            }
+                            changed = true;
+                        }
+                    });
+                }
                 if reset {
                     match default {
                         Some(value) => {

@@ -142,9 +142,12 @@ pub fn show_with_mcp(
         state.view_commands.clear();
     }
     scene_camera_input(ui.ctx(), state, dock);
+    scene_view::cancel_lost_asset_drag(ui.ctx(), state);
     state.scene_view.visible = false;
     state.scene_view.hovered = false;
     state.scene_view.rect = None;
+    state.scene_material_drag = None;
+    state.placement_preview = None;
     state.game_view.visible = false;
     state.game_view.hovered = false;
     state.game_view.rect = None;
@@ -220,6 +223,11 @@ pub fn show_with_mcp(
             focus_border_stroke(preferences.appearance()),
             egui::StrokeKind::Inside,
         );
+    }
+    if scene_view::asset_drag_blocked(ui.ctx(), state) {
+        scene_view::cancel_lost_asset_drag(ui.ctx(), state);
+        state.scene_material_drag = None;
+        state.placement_preview = None;
     }
     project_panel::show_external_drag_preview(ui.ctx(), state);
     state.smart_zoom = false;

@@ -2716,16 +2716,20 @@ fn height_uses_linear_data_and_only_enables_parallax_for_active_lit_maps() {
 }
 
 #[test]
-fn user_material_uniforms_are_sixteen_vec4s_and_keep_zero_defaults() {
+fn user_material_uniforms_keep_numeric_offsets_and_independent_uv_scales() {
     let mut material = Material::default();
     material.user_values[3] = [1.0, 2.0, 3.0, 4.0];
+    material.texture_scales = [0.5, 1.0, 2.0, 1.0, 8.0, 1.0, 1.0, 4.0];
     let bytes = super::user_material_uniform_bytes(&material);
-    assert_eq!(bytes.len(), 16 * 16);
+    assert_eq!(bytes.len(), 18 * 16);
     assert_eq!(floats(&bytes)[12..16], [1.0, 2.0, 3.0, 4.0]);
-    assert_eq!(
-        floats(&super::user_material_uniform_bytes(&Material::default())),
-        [0.0; 64]
-    );
+    assert_eq!(floats(&bytes)[64..], material.texture_scales);
+    assert_eq!(floats(&material_uniform_bytes(&material))[3], 0.5);
+    material.shader = Some(super::ShaderId(0));
+    assert_eq!(floats(&material_uniform_bytes(&material))[3], 1.0);
+    let defaults = floats(&super::user_material_uniform_bytes(&Material::default()));
+    assert_eq!(defaults[..64], [0.0; 64]);
+    assert_eq!(defaults[64..], [1.0; 8]);
 }
 
 #[test]
@@ -2735,6 +2739,9 @@ fn only_builtin_materials_with_zero_user_values_share_the_user_uniform() {
     let mut with_values = Material::default();
     with_values.user_values[0] = [0.5, 0.0, 0.0, 0.0];
     assert!(!super::uses_shared_user_uniform(&with_values));
+    let mut tiled = builtin;
+    tiled.texture_scales[3] = 2.0;
+    assert!(!super::uses_shared_user_uniform(&tiled));
     let custom = Material {
         shader: Some(super::ShaderId(0)),
         ..Material::default()

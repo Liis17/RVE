@@ -59,6 +59,7 @@ pub use audio_zone::{
 pub use light::ShadowSettings;
 pub use material_asset::{
     LitValues, MaterialAsset, MaterialAssetError, ResolvedAlpha, ResolvedMaterialAsset,
+    TEXTURE_SCALE_RANGE,
 };
 pub use mix_asset::{
     MAX_MIX_SNAPSHOT_BYTES, MAX_MIX_VOLUME_DB, MIN_MIX_VOLUME_DB, MIX_SNAPSHOT_EXTENSION,

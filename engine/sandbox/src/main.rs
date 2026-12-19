@@ -1008,6 +1008,7 @@ impl Sandbox {
                 .create_material(&Material {
                     shader: None,
                     user_values: [[0.0; 4]; 16],
+                    texture_scales: [1.0; 8],
                     user_textures: [None; 8],
                     base_color: mesh.material.base_color,
                     metallic: mesh.material.metallic,

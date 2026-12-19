@@ -133,6 +133,8 @@ pub struct Material {
     pub user_values: [[f32; 4]; 16],
     /// User texture properties indexed by shader texture slot.
     pub user_textures: [Option<TextureId>; 8],
+    /// UV repeat frequency in Lit schema order, or user texture slot order for custom shaders.
+    pub texture_scales: [f32; 8],
     pub base_color: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
@@ -167,6 +169,7 @@ impl Default for Material {
             shader: None,
             user_values: [[0.0; 4]; 16],
             user_textures: [None; 8],
+            texture_scales: [1.0; 8],
             base_color: [1.0; 3],
             metallic: 0.0,
             roughness: 1.0,
