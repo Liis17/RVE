@@ -11,12 +11,14 @@ use crate::viewport::colliders::{
     ColliderWire, WireSource, WireStyle, acoustic_probes_wire, acoustic_shape_wire,
     audio_zone_wire, source_wires,
 };
-use crate::viewport::gizmo::{DragTarget, GizmoDrag, GizmoFrame, GizmoTool, gizmo_axes};
+use crate::viewport::gizmo::{
+    DragTarget, GizmoDrag, GizmoFrame, GizmoTool, gizmo_axes, rotate_axes,
+};
 use crate::viewport::picking::{nearest_hit, ray_model_cached};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use engine_physics::object_world_transform;
 use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain, global_cell_location};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 pub(super) const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(230, 70, 70),
@@ -85,6 +87,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
                 ui.checkbox(&mut state.scene_view.show_grid, "Grid");
+                let mut components = !state.scene_view.hide_component_wires;
+                ui.checkbox(&mut components, "Cameras and Lights");
+                state.scene_view.hide_component_wires = !components;
                 ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
                 ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
                 ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
@@ -111,6 +116,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let pixels_per_point = ui.ctx().pixels_per_point();
     state.scene_view.visible = true;
+    state.scene_view.rect = Some(rect);
     state.scene_view.hovered = response.contains_pointer();
     state.scene_view.size = [
         (rect.width() * pixels_per_point).round().max(0.0) as u32,
@@ -156,6 +162,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     draw_selection_bounds(ui, state, &markers, view_projection, rect);
     let wires = collider_wires(state);
     draw_colliders(ui, &wires, view_projection, rect);
+    draw_component_wires(ui, state, view_projection, rect);
     let gizmo_taken =
         chunk_marker_taken || handle_gizmo(ui, state, &response, view_projection, rect);
     if !gizmo_taken
@@ -221,8 +228,10 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             input.stable_dt.min(0.1),
         )
     });
-    if secondary {
-        state.camera.look(delta.x, delta.y);
+    if state.scene_camera_flying || secondary {
+        if secondary {
+            state.camera.look(delta.x, delta.y);
+        }
         if forward != 0.0 || right != 0.0 || up != 0.0 {
             let step = FLY_UNITS_PER_SECOND * dt;
             state.camera.fly(forward * step, right * step, up * step);
@@ -641,6 +650,88 @@ fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
     wires
 }
 
+fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection: Mat4, rect: Rect) {
+    use crate::viewport::component_wires as wires;
+    if state.scene_view.hide_component_wires {
+        return;
+    }
+    let selected = state
+        .scene
+        .as_ref()
+        .map(|scene| {
+            scene
+                .selected_ids()
+                .iter()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let size = state.game_view.size;
+    let aspect = if size[0] > 0 && size[1] > 0 {
+        size[0] as f32 / size[1] as f32
+    } else {
+        rect.width() / rect.height().max(1.0)
+    };
+    let Some(world) = state.world_mut() else {
+        return;
+    };
+    let painter = ui.painter_at(rect);
+    for object in world.objects().iter().filter(|object| {
+        object.camera.is_some()
+            || object.directional_light.is_some()
+            || object.point_light.is_some()
+            || object.spot_light.is_some()
+    }) {
+        if world.active_in_hierarchy(object.handle) != Some(true) {
+            continue;
+        }
+        let Some(matrix) = world.world_matrix(object.handle) else {
+            continue;
+        };
+        let is_selected = selected.contains(&object.id);
+        let draw = |segments: Vec<[Vec3; 2]>, color: Color32| {
+            let stroke = Stroke::new(if is_selected { 1.4 } else { 1.0 }, color);
+            for [a, b] in segments {
+                if let (Some(a), Some(b)) = (
+                    to_screen(view_projection, rect, a),
+                    to_screen(view_projection, rect, b),
+                ) {
+                    painter.line_segment([a, b], stroke);
+                }
+            }
+        };
+        if object.camera.is_some() {
+            let settings = world
+                .camera_settings(object.handle)
+                .copied()
+                .unwrap_or_default();
+            draw(
+                wires::camera(matrix, settings.projection, aspect, is_selected),
+                Color32::from_rgb(107, 221, 255),
+            );
+        }
+        let light_color = Color32::from_rgb(255, 221, 126);
+        if object.directional_light.is_some() {
+            draw(wires::directional(matrix, is_selected), light_color);
+        }
+        if let Some(light) = object.point_light {
+            draw(wires::point(matrix, light.range, is_selected), light_color);
+        }
+        if let Some(light) = object.spot_light {
+            draw(
+                wires::spot(
+                    matrix,
+                    light.range,
+                    light.inner_angle_deg,
+                    light.outer_angle_deg,
+                    is_selected,
+                ),
+                light_color,
+            );
+        }
+    }
+}
+
 fn draw_colliders(ui: &egui::Ui, wires: &[ColliderWire], view_projection: Mat4, rect: Rect) {
     let painter = ui.painter_at(rect);
     for wire in wires {
@@ -817,6 +908,8 @@ fn handle_gizmo(
         }
         return false;
     };
+    let tool = state.tool;
+    let space = state.space;
     let Some(world) = state.world_mut() else {
         return false;
     };
@@ -827,10 +920,16 @@ fn handle_gizmo(
         .into_iter()
         .filter_map(|(start, id)| {
             let (matrix, parent_world) = world_matrices(world, &id)?;
+            let parent_rotation = world
+                .object_by_id(&id)?
+                .parent
+                .and_then(|parent| world.world_rotation(parent))
+                .unwrap_or(Quat::IDENTITY);
             Some(DragTarget {
                 id,
                 start,
                 parent_world,
+                parent_rotation,
                 world_position: matrix.w_axis.truncate(),
             })
         })
@@ -838,14 +937,26 @@ fn handle_gizmo(
     if targets.is_empty() {
         return false;
     }
-    let (_, axes) = gizmo_axes(active_world, state.tool, state.space);
+    let axes = if tool == GizmoTool::Rotate {
+        let orientation = world
+            .object_by_id(&selection)
+            .and_then(|object| world.world_rotation(object.handle))
+            .unwrap_or(Quat::IDENTITY);
+        rotate_axes(orientation, space)
+    } else {
+        gizmo_axes(active_world, tool, space).1
+    };
     let origin = targets
         .iter()
         .map(|target| target.world_position)
         .sum::<Vec3>()
         / targets.len() as f32;
     let eye = state.camera.eye();
-    let handle = origin.distance(eye) * HANDLE_SCREEN_FRACTION;
+    let mut handle = origin.distance(eye) * HANDLE_SCREEN_FRACTION;
+    if tool == GizmoTool::Rotate {
+        let depth = (view_projection * origin.extend(1.0)).w;
+        handle = handle.min(depth * 0.45);
+    }
     let pointer = ui.input(|input| input.pointer.latest_pos());
     let view = HandleView {
         matrix: view_projection,
@@ -871,8 +982,7 @@ fn handle_gizmo(
     if state.gizmo_drag.is_none()
         && starting
         && !ui.input(|i| i.modifiers.alt)
-        && let (Some(handle), Some(ray)) =
-            (hovered, probe.and_then(|p| view.ray(state.tool, frame, p)))
+        && let (Some(handle), Some(ray)) = (hovered, probe.and_then(|p| view.ray(p)))
     {
         state.gizmo_drag = GizmoDrag::begin(
             state.tool,
@@ -890,7 +1000,7 @@ fn handle_gizmo(
         let mut scales = [1.0; 3];
         let down = ui.input(|i| i.pointer.primary_down());
         if (down || ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)))
-            && let Some(ray) = pointer.and_then(|p| view.ray(drag.tool, drag.frame, p))
+            && let Some(ray) = pointer.and_then(|p| view.ray(p))
             && let Some(transforms) = drag.update(ray, step)
         {
             let key = format!("{selection}/gizmo");
@@ -898,7 +1008,7 @@ fn handle_gizmo(
             scales = drag.display_scales(ray, step, &selection);
         }
         if down {
-            let display = if drag.tool == GizmoTool::Move {
+            let display = if drag.tool != GizmoTool::Scale {
                 frame
             } else {
                 drag.frame

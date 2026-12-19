@@ -69,6 +69,7 @@ pub enum Action {
     ImportFiles(Vec<PathBuf>),
     /// Отразить собственную файловую операцию в дереве Project.
     RefreshTree,
+    AssetsRelocated,
     /// Выбрать каталог и собрать релиз проекта через `rve-build`; сцена сохраняется заранее.
     BuildPlayer {
         with_server: bool,
@@ -171,6 +172,8 @@ pub struct SceneViewInfo {
     /// Render diagnostic selected for this panel.
     pub debug_view: DebugView,
     pub show_grid: bool,
+    /// Скрывает каркасы камер и света в Scene.
+    pub hide_component_wires: bool,
     /// Рисовать рёбра всех коллайдеров; выделенный объект рисуется всегда.
     pub show_colliders: bool,
     /// Рисовать аудиозоны всех объектов; выделенная зона рисуется всегда.
@@ -328,6 +331,7 @@ pub struct EditorState {
     pub selected_terrain_chunk: Option<(String, ChunkCoord)>,
     pub game_viewport_texture: Option<egui::TextureId>,
     pub game_view: SceneViewInfo,
+    pub scene_camera_flying: bool,
     /// Захват курсора панелью Game во время Play.
     pub play_cursor: PlayCursor,
     /// Optional renderer features used to filter the debug-view controls.
@@ -450,6 +454,7 @@ impl EditorState {
             terrain_chunk_coord: [0, 0],
             selected_terrain_chunk: None,
             game_viewport_texture: None,
+            scene_camera_flying: false,
             game_view: SceneViewInfo::default(),
             play_cursor: PlayCursor::default(),
             wireframe_supported: false,
@@ -876,6 +881,23 @@ impl EditorState {
     }
 
     pub fn create_object(&mut self, kind: &NewObject, parent: Option<&str>) {
+        if let NewObject::Primitive(primitive) = kind {
+            if self.is_playing() || self.scene.is_none() {
+                return;
+            }
+            let Some(project) = self.project.as_ref() else {
+                self.log.error("Откройте проект, чтобы создать примитив");
+                return;
+            };
+            match crate::primitive_assets::ensure_asset(&project.assets_dir, *primitive) {
+                Ok(path) => {
+                    self.create_object(&NewObject::Mesh(path, [0.0; 3]), parent);
+                    self.action(Action::RefreshTree);
+                }
+                Err(error) => self.log.error(error),
+            }
+            return;
+        }
         if matches!(kind, NewObject::Terrain) {
             if self.project.is_some() && self.scene.is_some() && !self.is_playing() {
                 self.project_dialog = Some(crate::ui::project_panel::ProjectDialog::NewTerrain {

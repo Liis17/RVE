@@ -216,6 +216,10 @@ pub fn scan(project_root: &Path, assets: &AssetsDir, remap: &PathRemap) -> ScanR
                 ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
                     count_terrain_layer_references(&text, remap)
                 }
+                ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Material => {
+                    let (_, count) = rewrite_material(&text, remap, false)?;
+                    Ok(count)
+                }
                 _ => count_in_text(&text, remap),
             });
         match counted {
@@ -239,11 +243,69 @@ fn collect_documents(entries: &[AssetEntry], files: &mut Vec<String>) {
             collect_documents(&entry.children, files);
         } else if matches!(
             AssetKind::of(&entry.path),
-            AssetKind::Scene | AssetKind::Prefab | AssetKind::Terrain
+            AssetKind::Scene | AssetKind::Prefab | AssetKind::Terrain | AssetKind::Material
         ) {
             files.push(entry.path.clone());
         }
     }
+}
+
+// У материала строковые свойства — virtual paths, а shader — отдельная ссылка.
+// Поддерживаем обе легальные формы, не переписывая enum-поля и комментарии.
+fn rewrite_material(
+    text: &str,
+    remap: &PathRemap,
+    replace: bool,
+) -> Result<(String, usize), String> {
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| error.to_string())?;
+    let mut count = 0;
+    let mut visit = |value: &mut toml_edit::Value| {
+        if let toml_edit::Value::String(node) = value {
+            let mapped = if node.value().starts_with('/') {
+                remap.map(node.value())
+            } else {
+                remap.map_asset_path(node.value())
+            };
+            if let Some(mapped) = mapped {
+                count += 1;
+                if replace {
+                    let decor = node.decor().clone();
+                    *node = toml_edit::Formatted::new(mapped);
+                    *node.decor_mut() = decor;
+                }
+            }
+        }
+    };
+    if let Some(shader) = doc
+        .get_mut("shader")
+        .and_then(toml_edit::Item::as_value_mut)
+    {
+        visit(shader);
+    }
+    if let Some(properties) = doc.get_mut("properties") {
+        if let Some(table) = properties.as_table_mut() {
+            for (_, item) in table.iter_mut() {
+                if let Some(value) = item.as_value_mut() {
+                    visit(value);
+                }
+            }
+        } else if let Some(table) = properties.as_inline_table_mut() {
+            for (_, value) in table.iter_mut() {
+                visit(value);
+            }
+        }
+    }
+    let result = doc.to_string();
+    Ok((
+        if text.contains("\r\n") {
+            result.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            result
+        },
+        count,
+    ))
 }
 
 /// Запись файла; в тестах подменяется, чтобы воспроизвести сбой посередине.
@@ -300,7 +362,91 @@ fn rename_with_writer(
     )
 }
 
+/// Подготавливает все ссылки до любых перемещений, затем переносит и записывает
+/// пакет целиком. Rollback восстанавливает исходные байты и пути.
+pub fn move_batch(
+    project_root: &Path,
+    assets: &AssetsDir,
+    moves: &[(String, String)],
+) -> Result<Vec<ReferenceSource>, String> {
+    let remaps = moves
+        .iter()
+        .map(|(a, b)| PathRemap::new(a, b))
+        .collect::<Vec<_>>();
+    let mut sources = Vec::new();
+    for remap in &remaps {
+        let found = scan(project_root, assets, remap);
+        if !found.errors.is_empty() {
+            return Err(format!("Перенос отменён: {}", found.errors.join("; ")));
+        }
+        for found in found.references {
+            if !sources.contains(&found.source) {
+                sources.push(found.source);
+            }
+        }
+    }
+    let mut rewrites = Vec::new();
+    for source in sources {
+        let file = source_file(project_root, assets, &source)?;
+        let original =
+            std::fs::read_to_string(file).map_err(|error| format!("{source}: {error}"))?;
+        let mut rewritten = original.clone();
+        for remap in &remaps {
+            if let Some(next) = rewrite_source(&source, &rewritten, remap)? {
+                rewritten = next;
+            }
+        }
+        let target = match &source {
+            ReferenceSource::Asset(path) => ReferenceSource::Asset(
+                remaps
+                    .iter()
+                    .find_map(|r| r.map_asset_path(path))
+                    .unwrap_or_else(|| path.clone()),
+            ),
+            ReferenceSource::ProjectPrefabs => source.clone(),
+        };
+        validate(&target, &rewritten)?;
+        rewrites.push(PreparedRewrite {
+            source: target,
+            original,
+            rewritten,
+        });
+    }
+    let mut relocated: Vec<(&str, &str)> = Vec::new();
+    let mut written = Vec::new();
+    let transaction: Result<(), String> = (|| {
+        for (source, target) in moves {
+            assets
+                .relocate_with_terrain_chunks(source, target)
+                .map_err(|error| format!("{source} → {target}: {error}"))?;
+            relocated.push((source, target));
+        }
+        for rewrite in &rewrites {
+            let file = source_file(project_root, assets, &rewrite.source)?;
+            write_atomic(&file, rewrite.rewritten.as_bytes())?;
+            written.push((rewrite, file));
+        }
+        Ok(())
+    })();
+    if let Err(error) = transaction {
+        let mut message = format!("Перенос отменён: {error}");
+        for (rewrite, file) in written.into_iter().rev() {
+            if let Err(error) = write_atomic(&file, rewrite.original.as_bytes()) {
+                message.push_str(&format!("; не восстановлен {}: {error}", rewrite.source));
+            }
+        }
+        for (source, target) in relocated.into_iter().rev() {
+            if let Err(error) = assets.relocate_with_terrain_chunks(target, source) {
+                message.push_str(&format!("; {target} не возвращён в {source}: {error}"));
+            }
+        }
+        return Err(message);
+    }
+    Ok(rewrites.into_iter().map(|rewrite| rewrite.source).collect())
+}
+
 /// Переносит ресурс между папками с теми же проверками и откатом, что и переименование.
+#[cfg(test)]
 pub fn move_with_references(
     project_root: &Path,
     assets: &AssetsDir,
@@ -379,12 +525,7 @@ fn prepare_rewrite(
 ) -> Result<Option<PreparedRewrite>, String> {
     let file = source_file(project_root, assets, source)?;
     let original = std::fs::read_to_string(&file).map_err(|error| error.to_string())?;
-    let rewritten = match source {
-        ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
-            rewrite_terrain_layer_references(&original, remap)?
-        }
-        _ => rewrite_text(&original, remap)?,
-    };
+    let rewritten = rewrite_source(source, &original, remap)?;
     let Some(rewritten) = rewritten else {
         return Ok(None);
     };
@@ -401,6 +542,23 @@ fn prepare_rewrite(
         original,
         rewritten,
     }))
+}
+
+fn rewrite_source(
+    source: &ReferenceSource,
+    original: &str,
+    remap: &PathRemap,
+) -> Result<Option<String>, String> {
+    Ok(match source {
+        ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
+            rewrite_terrain_layer_references(original, remap)?
+        }
+        ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Material => {
+            let (text, count) = rewrite_material(original, remap, true)?;
+            (count > 0).then_some(text)
+        }
+        _ => rewrite_text(original, remap)?,
+    })
 }
 
 fn source_file(
@@ -423,6 +581,11 @@ fn validate(source: &ReferenceSource, text: &str) -> Result<(), String> {
         }
         ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
             engine_terrain::TerrainDesc::from_toml(text)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        }
+        ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Material => {
+            engine_scene::MaterialAsset::parse(path, text)
                 .map(drop)
                 .map_err(|error| error.to_string())
         }

@@ -4028,7 +4028,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.67.0"
+version = "0.68.0"
 dependencies = [
  "base64",
  "blake3",
@@ -4064,6 +4064,8 @@ dependencies = [
  "image",
  "libc",
  "notify",
+ "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
  "png",
  "resvg",
  "rfd",

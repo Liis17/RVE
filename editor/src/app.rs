@@ -339,6 +339,7 @@ impl EditorApp {
         state.external_editor.ide = user.ide.resolve(&crate::ide::detect());
         let mut preferences = Preferences::default();
         preferences.set_ide(user.ide.clone());
+        preferences.set_appearance(user.appearance);
         Self {
             state,
             acoustic_bake: AcousticBakeManager::default(),
@@ -518,6 +519,7 @@ impl EditorApp {
             .log
             .info(format!("Открыт проект {}", project.settings.name));
         let start = project.settings.starting_scene().map(str::to_owned);
+        let last = crate::editor_session::last_scene(&project.root);
         UserSettings::remember_project(&mut self.state.recent_projects, project.root.clone());
         self.state.advance_mcp_generation();
         self.state.project = Some(project);
@@ -542,6 +544,16 @@ impl EditorApp {
                 .is_some_and(|project| project.settings.heavy_scripts.is_some())
         {
             self.start_scripts_build();
+        }
+        if let Some(last) = last.as_deref() {
+            match self.open_scene_with_recovery(last, true) {
+                Ok(()) => return Ok(()),
+                Err(error) if start.as_deref() == Some(last) => {
+                    self.state.log.error(error);
+                    return Ok(());
+                }
+                Err(_) => {}
+            }
         }
         match start {
             Some(path) => self.open_scene(&path),
@@ -828,13 +840,19 @@ impl EditorApp {
         self.state.project_files = Default::default();
         self.state.project_selection = None;
         self.asset_changes = ChangeBatch::default();
+        self.state.inspected_asset = None;
+        self.state.materials = crate::materials::MaterialLibrary::default();
+        self.invalidate_relocated_assets();
+    }
+
+    // Discard queued decodes for paths that a successful internal move just retired.
+    // Keep the watcher running: external edits and real deletes still follow normal rules.
+    fn invalidate_relocated_assets(&mut self) {
         self.state.previews.clear();
         self.state.clear_lite_schemas();
         self.state.models.clear();
         self.state.pick_cache.clear();
         self.state.screen_shader_errors.clear();
-        self.state.materials = crate::materials::MaterialLibrary::default();
-        self.state.inspected_asset = None;
         if let Some(texture) = self.state.material_preview_texture.take() {
             self.bridge.unregister(texture);
         }
@@ -929,7 +947,7 @@ impl EditorApp {
     }
 
     /// Записывает недавние проекты и раскладку панелей; ошибка только пишется в Console.
-    fn save_settings(&mut self) {
+    pub(crate) fn save_settings(&mut self) {
         let Some(store) = &self.settings else {
             return;
         };
@@ -1375,13 +1393,25 @@ impl EditorApp {
                 for warning in warnings {
                     self.state.log.push(LogLevel::Warn, warning);
                 }
+                let remember = !scene.document().is_prefab();
                 self.set_scene(scene);
+                if remember {
+                    self.remember_scene(path);
+                }
                 if offer_recovery {
                     self.offer_recovery();
                 }
                 Ok(())
             }
             Err(error) => Err(error),
+        }
+    }
+
+    fn remember_scene(&mut self, path: &str) {
+        if let Some(project) = &self.state.project
+            && let Err(error) = crate::editor_session::remember_scene(&project.root, path)
+        {
+            self.state.log.push(LogLevel::Warn, error);
         }
     }
 
@@ -1797,6 +1827,9 @@ impl EditorApp {
             .map_err(|error| error.to_string())?;
         scene.terrains_mut().save_dirty(project.assets_dir.root())?;
         scene.save(&file, target.clone())?;
+        if !scene.document().is_prefab() {
+            self.remember_scene(target.as_str());
+        }
         self.state
             .log
             .info(format!("Сохранено {}", target.as_str()));
@@ -2276,6 +2309,15 @@ impl EditorApp {
                 }
                 Action::ImportFiles(files) => self.import(&files),
                 Action::RefreshTree => self.refresh_tree_only(),
+                Action::AssetsRelocated => {
+                    self.invalidate_relocated_assets();
+                    self.refresh_tree_only();
+                    if let Some(project) = &self.state.project {
+                        self.state
+                            .materials
+                            .refresh_all(project, &self.state.asset_tree);
+                    }
+                }
                 action @ (Action::BuildPlayer { .. } | Action::BuildPlayerAt { .. }) => {
                     if self.state.is_playing() {
                         self.state.log.error("Сначала остановите Play-режим");
@@ -2504,6 +2546,18 @@ impl EditorApp {
             }
             state.text_focused_last_frame = ui.ctx().egui_wants_keyboard_input();
         });
+        // Project can complete an internal relocation during egui drawing. Retire old
+        // asynchronous jobs before this frame submits another viewport draw with new paths.
+        if self
+            .state
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::AssetsRelocated))
+            && let Some(project) = &self.state.project
+        {
+            gpu.scene.restart_asset_readers(project);
+            self.state.model_loader.restart(project.assets.clone());
+        }
         if let Some(command) = console_output.submitted {
             submit_console_command(&mut self.state, &command);
             window.request_redraw();
@@ -3384,6 +3438,7 @@ impl WindowHandler for EditorApp {
     }
 
     fn init(&mut self, window: Arc<Window>) -> bool {
+        crate::editor_session::place_window(&window, self.user_settings.window_size);
         let size = window.inner_size();
         let renderer = Renderer::new(
             Arc::clone(&window),
@@ -3460,6 +3515,15 @@ impl WindowHandler for EditorApp {
     }
 
     fn window_event(&mut self, window: &Window, event: &WindowEvent) {
+        if let WindowEvent::Resized(size) = event
+            && !window.is_maximized()
+            && window.is_minimized() != Some(true)
+            && window.fullscreen().is_none()
+            && let Some(size) =
+                crate::editor_session::logical_window_size(*size, window.scale_factor())
+        {
+            self.user_settings.window_size = Some(size);
+        }
         if matches!(event, WindowEvent::DoubleTapGesture { .. }) {
             self.state.smart_zoom = true;
             window.request_redraw();
@@ -3564,6 +3628,11 @@ impl WindowHandler for EditorApp {
         let now = Instant::now();
         self.apply_mcp_preferences();
         self.apply_ide_preference();
+        let appearance = self.preferences.appearance();
+        if self.user_settings.appearance != appearance {
+            self.user_settings.appearance = appearance;
+            self.save_settings();
+        }
         let previous_mcp_status = self.mcp_host.status().clone();
         self.mcp_host.apply_settings(
             &self.user_settings.mcp,
@@ -3853,6 +3922,53 @@ mod tests {
         )
         .unwrap();
         root
+    }
+
+    #[test]
+    fn editor_reopen_uses_the_last_successful_scene_of_each_project() {
+        let a = project_without_bootstrap("last-a");
+        let b = project_without_bootstrap("last-b");
+        for root in [&a, &b] {
+            std::fs::copy(
+                root.join("Assets/scenes/start.rvescene"),
+                root.join("Assets/scenes/other.rvescene"),
+            )
+            .unwrap();
+        }
+        let mut one = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        one.open_project(&a, false).unwrap();
+        one.mcp_open_scene("scenes/other.rvescene", true).unwrap();
+        assert!(one.mcp_open_scene("scenes/missing.rvescene", true).is_err());
+        let mut two = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        two.open_project(&b, false).unwrap();
+        assert_eq!(
+            two.state.scene.as_ref().unwrap().path().unwrap().as_str(),
+            "scenes/start.rvescene"
+        );
+        two.open_project(&a, false).unwrap();
+        assert_eq!(
+            two.state.scene.as_ref().unwrap().path().unwrap().as_str(),
+            "scenes/other.rvescene"
+        );
+        assert!(
+            two.state
+                .project
+                .as_ref()
+                .unwrap()
+                .settings
+                .starting_scene()
+                .is_some_and(|path| path.trim_start_matches('/') == "scenes/start.rvescene")
+        );
+        std::fs::remove_file(a.join("Assets/scenes/other.rvescene")).unwrap();
+        two.open_project(&a, false).unwrap();
+        assert_eq!(
+            two.state.scene.as_ref().unwrap().path().unwrap().as_str(),
+            "scenes/start.rvescene"
+        );
+        drop(two);
+        drop(one);
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
     }
 
     #[test]

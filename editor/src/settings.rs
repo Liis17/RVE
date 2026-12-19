@@ -87,8 +87,25 @@ pub struct McpPermissionSettings {
     pub build: bool,
 }
 
+pub const DEFAULT_FOCUS_BORDER: f32 = 2.0;
+pub const FOCUS_BORDER_RANGE: std::ops::RangeInclusive<f32> = 1.0..=6.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppearanceSettings {
+    pub focus_border: f32,
+}
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            focus_border: DEFAULT_FOCUS_BORDER,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct UserSettings {
+    pub appearance: AppearanceSettings,
+    pub window_size: Option<[u32; 2]>,
     pub scroll_navigation: crate::gestures::ScrollNavigation,
     /// Каталоги проектов, последний открытый — первым.
     pub recent_projects: Vec<PathBuf>,
@@ -181,6 +198,13 @@ impl SettingsStore {
         };
         let mut problems = Vec::new();
         let settings = UserSettings {
+            appearance: AppearanceSettings {
+                focus_border: field(&value, "focus_border", &mut problems)
+                    .filter(|width| FOCUS_BORDER_RANGE.contains(width))
+                    .unwrap_or(DEFAULT_FOCUS_BORDER),
+            },
+            window_size: field(&value, "window_size", &mut problems)
+                .filter(|size: &[u32; 2]| size.iter().all(|d| *d > 0)),
             recent_projects: field(&value, "recent_projects", &mut problems).unwrap_or_default(),
             scroll_navigation: field(&value, "scroll_navigation", &mut problems)
                 .unwrap_or_default(),
@@ -210,6 +234,8 @@ impl SettingsStore {
             std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
         }
         let value = serde_json::json!({
+            "focus_border": settings.appearance.focus_border,
+            "window_size": settings.window_size,
             "recent_projects": settings.recent_projects,
             "layout": settings.layout,
             "scroll_navigation": settings.scroll_navigation,
@@ -331,6 +357,7 @@ mod tests {
     fn missing_file_gives_defaults_without_a_message() {
         let dir = TempDir::new();
         let (settings, message) = SettingsStore::in_dir(&dir.0).load();
+        assert_eq!(settings.appearance.focus_border, DEFAULT_FOCUS_BORDER);
         assert!(settings.recent_projects.is_empty());
         assert!(settings.layout.is_none());
         assert_eq!(message, None);
@@ -362,6 +389,8 @@ mod tests {
         layout.remove_tab(console);
         let settings = UserSettings {
             recent_projects: vec![PathBuf::from("a"), PathBuf::from("b")],
+            window_size: Some([1100, 780]),
+            appearance: AppearanceSettings { focus_border: 4.0 },
             scroll_navigation: crate::gestures::ScrollNavigation::Trackpad,
             layout: Some(layout.clone()),
             ide: crate::ide::IdeSetting::System,
@@ -370,6 +399,8 @@ mod tests {
         store.save(&settings).unwrap();
         let (loaded, message) = store.load();
         assert_eq!(message, None);
+        assert_eq!(loaded.appearance.focus_border, 4.0);
+        assert_eq!(loaded.window_size, Some([1100, 780]));
         assert_eq!(loaded.ide, crate::ide::IdeSetting::System);
         assert_eq!(loaded.recent_projects, settings.recent_projects);
         assert_eq!(loaded.scroll_navigation, settings.scroll_navigation);

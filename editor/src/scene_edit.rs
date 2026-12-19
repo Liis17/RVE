@@ -78,6 +78,7 @@ pub enum NewObject {
     SpotLight,
     Environment,
     Terrain,
+    Primitive(crate::primitive_assets::Primitive),
     /// Модель и локальная позиция нового объекта.
     Mesh(VirtualPath, [f32; 3]),
     /// Экземпляр префаба и локальная позиция его корня.
@@ -936,8 +937,8 @@ impl EditorScene {
         if let NewObject::Prefab(path, position) = kind {
             return self.instantiate(path, parent, *position);
         }
-        if matches!(kind, NewObject::Terrain) {
-            return Err("terrain creation requires a project asset path".to_owned());
+        if matches!(kind, NewObject::Terrain | NewObject::Primitive(_)) {
+            return Err("terrain or primitive creation requires a project asset path".to_owned());
         }
         let (base, name) = match kind {
             NewObject::Empty => ("object".to_owned(), "Empty".to_owned()),
@@ -946,7 +947,7 @@ impl EditorScene {
             NewObject::PointLight => ("point_light".to_owned(), "Point Light".to_owned()),
             NewObject::SpotLight => ("spot_light".to_owned(), "Spot Light".to_owned()),
             NewObject::Environment => ("environment".to_owned(), "Environment".to_owned()),
-            NewObject::Terrain => ("terrain".to_owned(), "Terrain".to_owned()),
+            NewObject::Terrain | NewObject::Primitive(_) => unreachable!("project asset required"),
             NewObject::Mesh(path, _) | NewObject::Prefab(path, _) => {
                 let stem = file_stem(path);
                 (stem.to_owned(), stem.to_owned())
@@ -962,8 +963,8 @@ impl EditorScene {
         self.edit(None, |document| {
             match kind {
                 NewObject::Empty | NewObject::Prefab(..) => {}
-                NewObject::Terrain => {
-                    unreachable!("terrain creation requires a project asset path")
+                NewObject::Terrain | NewObject::Primitive(_) => {
+                    unreachable!("project asset required")
                 }
                 NewObject::Camera => {
                     if !document
