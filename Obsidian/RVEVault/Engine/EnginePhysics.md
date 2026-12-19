@@ -44,6 +44,8 @@ Broadphase сравнивает только «активные» тела: бо
 
 Для нескольких входящих поз `PhysicsSceneSync::apply_physics_poses` передаёт позы dynamic-тел в `World::set_root_poses` (см. [[EngineScene]]) и читает принятые позы из мирового кеша. Если несколько привязок указывают на один объект, синхронизация остаётся последовательной, чтобы сохранить последнюю позу каждой привязки.
 
+Бенчмарк `engine/engine-physics/examples/rve_scene_perf.rs` измеряет перенос поз, подготовку кадра и совместный сценарий с шагом физики без окна и GPU. Запуск из `build/` командой `cargo run --locked --release -p engine-physics --example rve_scene_perf -- ../examples/demo-game/Assets/scenes/physics.rvescene`.
+
 ## Интерполяция поз
 
 Шаг симуляции остаётся фиксированным; сглаживается только изображение. `StepResult.previous_poses` параллелен `poses` и содержит позу тела перед последним подшагом этого вызова, а `interpolation_alpha` — остаток аккумулятора `FixedStepClock` в долях fixed step (`0..=1`). При нуле подшагов отрезок вырожден (`previous == pose`), поэтому телепорт и вставка не растягиваются. `PhysicsStepResult` несёт те же поля. `PhysicsSceneSync::record_interpolation` хранит отрезки dynamic-тел: шаг с подшагами заменяет все отрезки (тело без отчёта на последнем подшаге не двигалось), шаг без подшагов только сдвигает alpha, а тела из его отчёта показываются без отрезка. Поза объекта, изменённая в сцене и ушедшая в `sync_world_commands` как Teleport, тоже сбрасывает отрезок.
