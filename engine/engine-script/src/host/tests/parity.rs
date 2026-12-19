@@ -398,7 +398,9 @@ path = "/api.lua"
             HostCapability::MeshGetVisible => abi.mesh_get_visible.is_some(),
             HostCapability::MeshSetVisible => abi.mesh_set_visible.is_some(),
             HostCapability::MeshSetMaterialParams => {
-                abi.mesh_set_material_params.is_some() && abi.mesh_set_wetness.is_some()
+                abi.mesh_set_material_params.is_some()
+                    && abi.mesh_set_wetness.is_some()
+                    && abi.mesh_set_ripple_strength.is_some()
             }
             HostCapability::MeshSetMaterialPath => abi.mesh_set_material_path.is_some(),
             HostCapability::ParticlesGetPlaying => abi.particles_get_playing.is_some(),

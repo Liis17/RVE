@@ -1147,6 +1147,7 @@ fn show_material(
         metallic: None,
         roughness: None,
         wetness: None,
+        ripple_strength: None,
         emissive: None,
         opacity: None,
         alpha_mode: None,
@@ -1204,6 +1205,14 @@ fn show_material(
             ui,
             "Wetness",
             &mut material.wetness,
+            0.0,
+            factor,
+            &mut response,
+        );
+        toggled |= optional_value(
+            ui,
+            "Ripple Strength",
+            &mut material.ripple_strength,
             0.0,
             factor,
             &mut response,

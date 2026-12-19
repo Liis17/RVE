@@ -35,7 +35,8 @@ pub const RVE_SCRIPT_ABI_MIN_VERSION: u32 = 3;
 /// Version 29 appends sound-event parameter and mix callbacks after the v27 host tail.
 /// Version 30 appends spatializer and acoustic group callbacks after the v29 audio tail.
 /// Version 31 appends per-instance Lit wetness without changing the mesh factors' C layout.
-pub const RVE_SCRIPT_ABI_VERSION: u32 = 31;
+/// Version 32 appends per-instance Lit ripple strength after the v31 wetness callback.
+pub const RVE_SCRIPT_ABI_VERSION: u32 = 32;
 
 /// Validate an external property write before any `Script::set_property` hook runs.
 pub const RVE_PROPERTY_PHASE_VALIDATE: u32 = 0;
@@ -2073,6 +2074,8 @@ pub struct RveHost {
     pub object_set_acoustic_group: Option<RveObjectSetAcousticGroupFn>,
     /// Streams a per-object Lit wetness override; appended in ABI v31.
     pub mesh_set_wetness: Option<unsafe extern "C" fn(*mut c_void, u64, f32) -> bool>,
+    /// Streams a per-object Lit ripple strength override; appended in ABI v32.
+    pub mesh_set_ripple_strength: Option<unsafe extern "C" fn(*mut c_void, u64, f32) -> bool>,
 }
 
 impl RveHost {
@@ -3134,7 +3137,7 @@ mod tests {
 
     #[test]
     fn post_process_settings_are_c_layout_and_appended_to_host_in_v12() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         assert_eq!(RVE_EXPOSURE_MODE_AUTO, 1);
         assert_eq!(RVE_AO_QUALITY_HIGH, 2);
         assert_eq!(std::mem::align_of::<RvePostProcessSettings>(), 4);
@@ -3188,7 +3191,7 @@ mod tests {
     fn runtime_physics_callbacks_follow_the_hierarchy_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         assert_eq!(RVE_TRIGGER_STAY, 4);
         assert_eq!(
             offset_of!(RveHost, physics_get_collider),
@@ -3215,7 +3218,7 @@ mod tests {
     fn abi20_clock_and_script_callbacks_append_to_the_v19_prefixes() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(size_of::<super::RveScriptTime>(), 40);
         assert_eq!(align_of::<super::RveScriptTime>(), 8);
@@ -3293,7 +3296,7 @@ mod tests {
     fn abi21_callbacks_append_after_the_abi20_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         assert_eq!(
             offset_of!(super::RveHost, save_set),
             offset_of!(super::RveHost, save_get) + size_of::<Option<super::RveSaveGetFn>>()
@@ -3364,7 +3367,7 @@ mod tests {
     fn abi23_app_quit_callback_appends_after_the_scene_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(
             offset_of!(super::RveHost, app_quit),
@@ -3381,7 +3384,7 @@ mod tests {
     fn abi24_window_and_dialog_callbacks_append_after_the_abi23_quit_callback() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveWindowFullscreenFn>>(), pointer);
         assert_eq!(
@@ -3410,7 +3413,7 @@ mod tests {
     fn abi25_interrupt_flag_appends_after_the_abi24_dialog_callbacks() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         let pointer = size_of::<usize>();
         assert_eq!(
             offset_of!(super::RveHost, interrupt),
@@ -3426,7 +3429,7 @@ mod tests {
     fn abi26_audio_callbacks_append_after_the_abi25_interrupt_flag() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_stop_source_fade),
@@ -3451,7 +3454,7 @@ mod tests {
     fn abi27_ui_language_callbacks_append_after_the_abi26_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveUiLanguageFn>>(), pointer);
         assert_eq!(
@@ -3511,10 +3514,23 @@ mod tests {
     }
 
     #[test]
+    fn abi32_ripple_callback_keeps_the_wetness_and_material_factor_abi() {
+        use std::mem::{offset_of, size_of};
+        let pointer = size_of::<usize>();
+        let ripple_offset = offset_of!(super::RveHost, mesh_set_ripple_strength);
+        assert_eq!(
+            ripple_offset,
+            offset_of!(super::RveHost, mesh_set_wetness) + pointer
+        );
+        assert_eq!(size_of::<super::RveHost>(), ripple_offset + pointer);
+        assert_eq!(size_of::<super::RveMeshMaterialParams>(), 36);
+    }
+
+    #[test]
     fn abi30_appends_acoustic_callbacks_after_the_abi29_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 31);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 32);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_set_spatializer),

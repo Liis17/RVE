@@ -65,6 +65,11 @@ pub(crate) fn validate_material(
             "wetness должен быть конечным числом".to_owned(),
         ));
     }
+    if !material.ripple_strength.is_finite() {
+        return Err(RenderError::InvalidMaterial(
+            "ripple_strength должен быть конечным числом".to_owned(),
+        ));
+    }
     if !material.height_scale.is_finite() || !(0.0..=0.2).contains(&material.height_scale) {
         return Err(RenderError::InvalidMaterial(
             "height_scale должен быть в [0, 0.2]".to_owned(),
@@ -339,7 +344,6 @@ pub(crate) fn validate_overlay(vertices: &[OverlayVertex]) -> Result<(), RenderE
     Ok(())
 }
 
-/// Байты `FrameUniforms` в порядке std140: девять матриц и девять `vec4`.
 /// Viewport рисуется в кадре один раз: его цель и uniform-буфер принадлежат одной сцене.
 pub(crate) fn validate_scene_viewports(
     viewports: impl Iterator<Item = ViewportId>,

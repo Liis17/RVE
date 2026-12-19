@@ -3553,6 +3553,42 @@ fn dragging_lit_wetness_in_the_asset_inspector_saves_and_resets_the_value() {
 }
 
 #[test]
+fn editing_ripple_strength_keeps_wetness_and_resets_the_ripple_independently() {
+    let (fixture, mut harness) = material_texture_fixture();
+    let path = "materials/test.rvemat";
+    let mut material = engine_scene::MaterialAsset::default();
+    material
+        .properties
+        .insert("wetness".to_owned(), toml::Value::Float(0.75));
+    harness.state.materials.set_material_draft(path, material);
+    let labels = inspector_frame(&mut harness, Vec::new());
+    let y = position_of(&labels, "Ripple Strength").y;
+    let reset = labels
+        .iter()
+        .find(|(text, pos)| text == "↺" && (pos.y - y).abs() < 5.0)
+        .unwrap()
+        .1;
+    inspector_click(&mut harness, pos2(reset.x - 78.0, y));
+    let values = || {
+        engine_scene::MaterialAsset::parse("test.rvemat", &saved_material(&fixture))
+            .unwrap()
+            .resolve(&engine_scene::ShaderSchema::lit())
+            .lit
+            .unwrap()
+    };
+    let edited = values();
+    assert!(
+        edited.ripple_strength > 0.0 && edited.ripple_strength < 1.0,
+        "{edited:?}"
+    );
+    assert_eq!(edited.wetness, 0.75);
+    inspector_click(&mut harness, reset);
+    let reset = values();
+    assert_eq!(reset.ripple_strength, 0.0);
+    assert_eq!(reset.wetness, 0.75);
+}
+
+#[test]
 fn material_rows_align_reset_buttons_at_the_right_edge() {
     let (_fixture, mut harness) = material_texture_fixture();
     let labels = inspector_frame(&mut harness, Vec::new());

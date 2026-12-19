@@ -119,6 +119,47 @@ fn live_wetness_streams_each_lua_update_without_reloading_materials() {
 }
 
 #[test]
+fn live_ripple_stages_and_streams_with_wetness_without_rebuilding_materials() {
+    let (mut world, mut host) = load(
+        r#"
+        local script = {}
+        local values, step = {0, 0.5, 1, 0, 2, -1}, 0
+        function script:on_update()
+            step = step + 1
+            local object = rve.find("crate")
+            if step == 1 then
+                object:set_material_params({wetness = 0.5, ripple_strength = 0.75})
+            end
+            object:set_material_params({ripple_strength = values[step]})
+            if step == 3 then
+                local valid = pcall(function()
+                    object:set_material_params({ripple_strength = 0/0, wetness = 1})
+                end)
+                assert(not valid)
+            end
+        end
+        return script
+    "#,
+    );
+    let object = world.handle("crate").unwrap();
+    let initial_revision = world.mesh_material_revision(object);
+    for expected in [0.0, 0.5, 1.0, 0.0, 1.0, 0.0] {
+        run_once(&mut world, &mut host);
+        assert!(errors(&mut host).is_empty());
+        let frame = world.build_frame().0;
+        let instance = frame
+            .meshes
+            .iter()
+            .find(|mesh| mesh.object == object)
+            .unwrap();
+        assert_eq!(instance.ripple_strength, Some(expected));
+        assert_eq!(instance.wetness, Some(0.5));
+        assert_eq!(world.mesh_material_revision(object), initial_revision);
+        assert!(world.take_mesh_material_changes().is_empty());
+    }
+}
+
+#[test]
 fn component_writes_reach_the_world_after_a_successful_call() {
     let (mut world, mut host) = load(
         r#"
