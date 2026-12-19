@@ -55,8 +55,8 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Instant;
 
-const GRID_HALF_CELLS: i32 = 20;
-const GRID_LINE_WIDTH: f32 = 0.02;
+const GRID_HALF_CELLS: f32 = 2000.0;
+const GRID_FADE_END: f32 = 100.0;
 
 struct GpuModel {
     meshes: Vec<(MeshId, Material, MaterialId)>,
@@ -1994,7 +1994,8 @@ impl SceneRenderer {
             }
         }
         self.retire_unused_surface_shaders(renderer, preview_shader_path)?;
-        if let Some(distance) = grid_camera_distance {
+        if let Some(model) = grid_camera_distance.and_then(|d| grid_model(scene_camera.position, d))
+        {
             let grid = match self.grid {
                 Some(grid) => grid,
                 None => {
@@ -2011,6 +2012,7 @@ impl SceneRenderer {
                     self.grid_shader = Some(shader);
                     let material = renderer.create_material(&Material {
                         shader: Some(shader),
+                        alpha_mode: AlphaMode::Blend,
                         double_sided: true,
                         ..Material::default()
                     })?;
@@ -2021,7 +2023,7 @@ impl SceneRenderer {
             self.scene_draws.push(DrawCommand {
                 mesh: grid,
                 material: Some(grid_material),
-                model: Mat4::from_scale(Vec3::splat(grid_scale(distance))).to_cols_array_2d(),
+                model: model.to_cols_array_2d(),
                 previous_model: None,
                 lod_level: 0,
                 casts_shadow: false,
@@ -3827,65 +3829,78 @@ fn editor_procedural_sky(state: &EnvironmentState) -> Option<ProceduralSky> {
     })
 }
 
-/// Шаг сетки — степень десяти по расстоянию камеры: линии сохраняют толщину на экране.
+/// Шаг сетки — степень десяти по расстоянию камеры.
 fn grid_scale(camera_distance: f32) -> f32 {
     10_f32.powf(camera_distance.max(1e-3).log10().floor())
 }
 
-/// Unlit-поверхность для сетки: без освещения сетка не получает тени от объектов и AO.
+// Перенос на целое число крупных ячеек сохраняет привязку линий к мировым координатам.
+fn grid_model(position: Vec3, distance: f32) -> Option<Mat4> {
+    // Даже ближайшая точка плоскости XZ уже за пределом видимости.
+    if position.y.abs() >= GRID_FADE_END {
+        return None;
+    }
+    let step = grid_scale(distance);
+    let period = 5.0 * step;
+    let center = (Vec3::new(position.x, 0.0, position.z) / period).round() * period;
+    Some(Mat4::from_translation(center) * Mat4::from_scale(Vec3::splat(step)))
+}
+
 fn grid_surface_source() -> SurfaceShaderSource {
     SurfaceShaderSource {
         lighting: SurfaceLighting::Unlit,
         properties: Vec::new(),
-        code: "void surface(inout Surface s) {}".to_owned(),
+        code: format!("const float GRID_FADE_END = {GRID_FADE_END:.1};\n")
+            + r#"
+// Euclidean gradient keeps diagonal lines as wide as horizontal ones.
+// Linear coverage distributes one pixel across the nearest samples.
+vec2 grid_coverage(vec2 offset, vec2 units_per_pixel) {
+    return clamp(1.0 - abs(offset) / units_per_pixel, 0.0, 1.0);
+}
+
+vec2 grid_pixel(vec2 p) {
+    vec2 dx = dFdx(p);
+    vec2 dy = dFdy(p);
+    return max(sqrt(dx * dx + dy * dy), vec2(1e-7));
+}
+
+void surface(inout Surface s) {
+    vec2 p = s.uv;
+    vec2 pixel = grid_pixel(p);
+
+    // Fade each family separately before adjacent strokes merge at grazing angles.
+    vec2 minor = grid_coverage(p - round(p), pixel) * (1.0 - smoothstep(0.125, 0.25, pixel));
+    vec2 major = grid_coverage(p - 5.0 * round(p / 5.0), pixel)
+               * (1.0 - smoothstep(0.625, 1.25, pixel));
+    vec2 axes = grid_coverage(s.position.xz, grid_pixel(s.position.xz));
+    float minor_alpha = max(minor.x, minor.y);
+    float major_alpha = max(major.x, major.y);
+    float axis = max(axes.x, axes.y);
+    float coverage = max(max(minor_alpha, major_alpha), axis);
+    float range = distance(frame.camera_position.xyz, s.position);
+    s.opacity = coverage * (1.0 - smoothstep(60.0, GRID_FADE_END, range));
+    if (s.opacity == 0.0) {
+        discard;
+    }
+    vec3 axis_color = axes.y > axes.x ? vec3(0.75, 0.2, 0.2) : vec3(0.2, 0.35, 0.8);
+    vec3 grey = mix(vec3(0.2), vec3(0.32), major_alpha / coverage);
+    s.albedo = mix(grey, axis_color, axis / coverage);
+}
+"#,
     }
 }
 
-/// Сетка пола из тонких квадратов: renderer рисует только треугольники.
-fn grid_mesh() -> (Vec<Vertex>, Vec<u32>) {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let extent = GRID_HALF_CELLS as f32;
-    let half = GRID_LINE_WIDTH * 0.5;
-    let mut quad = |corners: [[f32; 2]; 4], color: [f32; 3]| {
-        let first = vertices.len() as u32;
-        vertices.extend(corners.map(|[x, z]| Vertex {
-            position: [x, 0.0, z],
-            normal: [0.0, 1.0, 0.0],
-            uv: [0.0, 0.0],
-            color,
-            tangent: [0.0; 4],
-        }));
-        indices.extend([first, first + 2, first + 1, first, first + 3, first + 2]);
-    };
-    for line in -GRID_HALF_CELLS..=GRID_HALF_CELLS {
-        let offset = line as f32;
-        let (x_color, z_color) = match line {
-            0 => ([0.75, 0.2, 0.2], [0.2, 0.35, 0.8]),
-            _ if line % 5 == 0 => ([0.32; 3], [0.32; 3]),
-            _ => ([0.2; 3], [0.2; 3]),
-        };
-        // Линия вдоль X в точке Z = offset и линия вдоль Z в точке X = offset.
-        quad(
-            [
-                [-extent, offset - half],
-                [extent, offset - half],
-                [extent, offset + half],
-                [-extent, offset + half],
-            ],
-            x_color,
-        );
-        quad(
-            [
-                [offset - half, -extent],
-                [offset + half, -extent],
-                [offset + half, extent],
-                [offset - half, extent],
-            ],
-            z_color,
-        );
-    }
-    (vertices, indices)
+/// UV в единицах шага сетки, начало в центре плоскости.
+fn grid_mesh() -> ([Vertex; 4], [u32; 6]) {
+    let e = GRID_HALF_CELLS;
+    let vertices = [[-e, -e], [e, -e], [e, e], [-e, e]].map(|[x, z]| Vertex {
+        position: [x, 0.0, z],
+        normal: [0.0, 1.0, 0.0],
+        uv: [x, z],
+        color: [1.0; 3],
+        tangent: [0.0; 4],
+    });
+    (vertices, [0, 2, 1, 0, 3, 2])
 }
 
 /// Переводит постобработку камеры в настройки renderer. Scene-вид редактора не выполняет DoF и
@@ -4607,11 +4622,17 @@ distance=10.0
     }
 
     #[test]
-    fn grid_is_flat_indexed_quads_with_two_lines_per_row() {
+    fn grid_covers_four_thousand_cells_with_world_aligned_coordinates() {
         let (vertices, indices) = grid_mesh();
-        let rows = (GRID_HALF_CELLS * 2 + 1) as usize;
-        assert_eq!(vertices.len(), rows * 2 * 4);
-        assert_eq!(indices.len(), rows * 2 * 6);
+        for x in [-2000.0, 2000.0] {
+            for z in [-2000.0, 2000.0] {
+                assert!(
+                    vertices
+                        .iter()
+                        .any(|v| v.position == [x, 0.0, z] && v.uv == [x, z])
+                );
+            }
+        }
         assert!(vertices.iter().all(|vertex| vertex.position[1] == 0.0));
         assert!(
             indices
@@ -4628,13 +4649,37 @@ distance=10.0
     }
 
     #[test]
+    fn grid_follows_the_camera_without_shifting_the_major_lines() {
+        for distance in [0.2, 8.0, 25.0] {
+            let eye = Vec3::new(12345.0, 20.0, -6789.0);
+            let model = grid_model(eye, distance).unwrap();
+            let center = model.transform_point3(Vec3::ZERO);
+            let step = grid_scale(distance);
+            assert_eq!(center.y, 0.0);
+            for (origin, camera) in [(center.x, eye.x), (center.z, eye.z)] {
+                assert!((origin - camera).abs() <= 2.5 * step);
+                assert_eq!((origin / step).round() % 5.0, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn grid_visibility_depends_on_height_above_or_below_the_plane_not_orbit_radius() {
+        for sign in [-1.0, 1.0] {
+            assert!(grid_model(Vec3::Y * (99.0 * sign), 500.0).is_some());
+            assert!(grid_model(Vec3::Y * (100.0 * sign), 1.0).is_none());
+            assert!(grid_model(Vec3::Y * (120.0 * sign), 1.0).is_none());
+        }
+    }
+
+    #[test]
     fn grid_surface_is_unlit_and_compiles() {
         let source = grid_surface_source();
         assert_eq!(source.lighting, SurfaceLighting::Unlit);
         assert!(source.properties.is_empty());
         let variants = engine_render::compile_surface_shader(&source)
             .expect("unlit grid surface must compile");
-        assert!(!variants.opaque.is_empty());
+        assert!(!variants.blend.is_empty());
     }
 
     #[test]

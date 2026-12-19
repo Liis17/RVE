@@ -170,6 +170,7 @@ pub struct SceneViewInfo {
     pub rect: Option<egui::Rect>,
     /// Render diagnostic selected for this panel.
     pub debug_view: DebugView,
+    pub show_grid: bool,
     /// Рисовать рёбра всех коллайдеров; выделенный объект рисуется всегда.
     pub show_colliders: bool,
     /// Рисовать аудиозоны всех объектов; выделенная зона рисуется всегда.
@@ -433,7 +434,10 @@ impl EditorState {
             previews: PreviewCache::default(),
             icons: IconCache::default(),
             viewport_texture: None,
-            scene_view: SceneViewInfo::default(),
+            scene_view: SceneViewInfo {
+                show_grid: true,
+                ..Default::default()
+            },
             terrain_chunk_editing: false,
             terrain_chunk_coord: [0, 0],
             selected_terrain_chunk: None,
