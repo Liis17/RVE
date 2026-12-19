@@ -3474,6 +3474,85 @@ fn material_property_reset_writes_the_asset_file() {
     assert!(saved.contains("base_color"), "{saved}");
 }
 
+fn material_texture_fixture() -> (ProjectFixture, Harness) {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset(
+        "materials/test.rvemat",
+        &engine_scene::MaterialAsset::default().to_toml().unwrap(),
+    );
+    fixture.write_asset("textures/brick.png", "");
+    fixture.write_asset("models/a.fbx", "");
+    let mut harness = Harness::new();
+    open_asset_fixture(&mut harness, &fixture);
+    harness.state.inspected_asset = Some("materials/test.rvemat".to_owned());
+    (fixture, harness)
+}
+
+fn saved_material(fixture: &ProjectFixture) -> String {
+    std::fs::read_to_string(fixture.0.join("Assets/materials/test.rvemat")).unwrap()
+}
+
+#[test]
+fn material_rows_align_reset_buttons_at_the_right_edge() {
+    let (_fixture, mut harness) = material_texture_fixture();
+    let labels = inspector_frame(&mut harness, Vec::new());
+    let resets = labels
+        .iter()
+        .filter(|(text, _)| text == "↺")
+        .map(|(_, at)| at.x)
+        .collect::<Vec<_>>();
+    assert!(resets.len() > 3, "{labels:?}");
+    assert!(
+        resets.iter().all(|x| (x - resets[0]).abs() < 0.5),
+        "{resets:?}"
+    );
+    let label = position_of(&labels, "base color texture");
+    assert!(resets[0] - label.x > 150.0, "{label:?} {resets:?}");
+}
+
+#[test]
+fn material_texture_field_accepts_only_textures_dropped_from_project() {
+    let (fixture, mut harness) = material_texture_fixture();
+    let labels = inspector_frame(&mut harness, Vec::new());
+    let field = position_of(&labels, "None");
+
+    drop_payload(&mut harness, field, AssetDrag("models/a.fbx".to_owned()));
+    inspector_frame(&mut harness, Vec::new());
+    assert!(!saved_material(&fixture).contains("models/a.fbx"));
+
+    drop_payload(
+        &mut harness,
+        field,
+        AssetDrag("textures/brick.png".to_owned()),
+    );
+    inspector_frame(&mut harness, Vec::new());
+    let saved = saved_material(&fixture);
+    assert!(
+        saved.contains("base_color_texture = \"textures/brick.png\""),
+        "{saved}"
+    );
+}
+
+#[test]
+fn material_texture_picker_shows_a_tile_grid_and_assigns_the_clicked_texture() {
+    let (fixture, mut harness) = material_texture_fixture();
+    let labels = inspector_frame(&mut harness, Vec::new());
+    let field = position_of(&labels, "None");
+    inspector_click(&mut harness, field);
+    let popup = inspector_frame(&mut harness, Vec::new());
+    let tile = position_of(&popup, "brick.png");
+    assert!(
+        !popup.iter().any(|(text, _)| text == "a.fbx"),
+        "only textures are offered: {popup:?}"
+    );
+    inspector_click(&mut harness, tile);
+    let saved = saved_material(&fixture);
+    assert!(
+        saved.contains("base_color_texture = \"textures/brick.png\""),
+        "{saved}"
+    );
+}
+
 #[test]
 fn create_material_context_menu_uses_the_folder_where_it_was_opened() {
     let fixture = ProjectFixture::new("");
