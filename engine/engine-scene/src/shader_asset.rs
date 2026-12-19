@@ -148,6 +148,18 @@ impl ShaderSchema {
                 ShaderColorSpace::Linear,
                 TextureFallback::White,
             ),
+            // Отдельные карты в канале R, как в наборах PBR-текстур; умножаются на
+            // соответствующий канал metallic_roughness_texture.
+            (
+                "roughness_texture",
+                ShaderColorSpace::Linear,
+                TextureFallback::White,
+            ),
+            (
+                "metallic_texture",
+                ShaderColorSpace::Linear,
+                TextureFallback::White,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -568,6 +580,8 @@ fn is_macro_conflict(name: &str) -> bool {
         "normal_texture",
         "emissive_texture",
         "occlusion_texture",
+        "roughness_texture",
+        "metallic_texture",
         "safe_normalize",
         "distribution_ggx",
         "visibility_smith_ggx_correlated",

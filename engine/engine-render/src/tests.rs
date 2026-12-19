@@ -2452,6 +2452,14 @@ fn material_validation_checks_factors_texture_ids_and_color_spaces() {
             occlusion_texture: Some(TextureId(5)),
             ..Material::default()
         },
+        Material {
+            roughness_texture: Some(TextureId(0)),
+            ..Material::default()
+        },
+        Material {
+            metallic_texture: Some(TextureId(0)),
+            ..Material::default()
+        },
     ] {
         assert!(matches!(
             validate_material(&material, &spaces),
@@ -2466,6 +2474,8 @@ fn material_validation_checks_factors_texture_ids_and_color_spaces() {
                 normal_texture: Some(TextureId(1)),
                 emissive_texture: Some(TextureId(3)),
                 occlusion_texture: Some(TextureId(4)),
+                roughness_texture: Some(TextureId(1)),
+                metallic_texture: Some(TextureId(1)),
                 ..Material::default()
             },
             &spaces

@@ -113,6 +113,16 @@ pub(crate) fn validate_material(
         "metallic_roughness_texture",
     )?;
     check_texture(
+        material.roughness_texture,
+        TextureColorSpace::Linear,
+        "roughness_texture",
+    )?;
+    check_texture(
+        material.metallic_texture,
+        TextureColorSpace::Linear,
+        "metallic_texture",
+    )?;
+    check_texture(
         material.normal_texture,
         TextureColorSpace::Linear,
         "normal_texture",

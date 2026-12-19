@@ -421,6 +421,33 @@ mod tests {
     }
 
     #[test]
+    fn lit_resolves_separate_roughness_and_metallic_maps_as_linear_textures() {
+        let source = "[properties]\nroughness_texture=\"/textures/rough.png\"\nmetallic_texture=\"/textures/metal.png\"\n";
+        let material = MaterialAsset::parse("/materials/pbr.rvemat", source).unwrap();
+        let schema = ShaderSchema::lit();
+        let resolved = material.resolve(&schema);
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+        let slot = |name: &str| {
+            schema
+                .properties
+                .iter()
+                .find(|layout| layout.property.name == name)
+                .unwrap()
+                .slot
+        };
+        for (name, path) in [
+            ("roughness_texture", "textures/rough.png"),
+            ("metallic_texture", "textures/metal.png"),
+        ] {
+            let (texture, color_space) = resolved.textures[slot(name)].as_ref().unwrap();
+            assert_eq!(texture.as_str(), path);
+            assert_eq!(*color_space, ShaderColorSpace::Linear);
+        }
+        assert_eq!(slot("roughness_texture"), 5);
+        assert_eq!(slot("metallic_texture"), 6);
+    }
+
+    #[test]
     fn absent_properties_use_defaults_without_warnings() {
         let material = MaterialAsset::default();
         let resolved = material.resolve(&ShaderSchema::lit());
