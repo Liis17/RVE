@@ -296,6 +296,19 @@ pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFO
         alpha_cutoff,
         alpha_mode,
         material.occlusion_strength,
+        // A bound fallback is not an authored map. This is independent of optical POM scale.
+        if material.shader.is_none() {
+            material.wetness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        if material.shader.is_none() && material.height_texture.is_some() {
+            1.0
+        } else {
+            0.0
+        },
+        0.0,
+        0.0,
     ])
 }
 

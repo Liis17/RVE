@@ -234,6 +234,7 @@ pub struct LitValues {
     pub normal_scale: f32,
     pub occlusion_strength: f32,
     pub height_scale: f32,
+    pub wetness: f32,
 }
 
 impl Default for LitValues {
@@ -247,6 +248,7 @@ impl Default for LitValues {
             normal_scale: 1.0,
             occlusion_strength: 1.0,
             height_scale: 0.04,
+            wetness: 0.0,
         }
     }
 }
@@ -261,6 +263,7 @@ impl LitValues {
             "opacity" if values.len() == 1 => self.opacity = values[0],
             "normal_scale" if values.len() == 1 => self.normal_scale = values[0],
             "occlusion_strength" if values.len() == 1 => self.occlusion_strength = values[0],
+            "wetness" if values.len() == 1 => self.wetness = values[0].clamp(0.0, 1.0),
             "height_scale" if values.len() == 1 => self.height_scale = values[0].clamp(0.0, 0.2),
             _ => {}
         }
@@ -498,6 +501,41 @@ mod tests {
         assert!(resolved.warnings.is_empty());
         assert_eq!(resolved.textures[map.slot], None);
         assert_eq!(resolved.lit.unwrap().height_scale, 0.04);
+    }
+
+    #[test]
+    fn lit_wetness_schema_roundtrip_and_legacy_default() {
+        let schema = ShaderSchema::lit();
+        let property = &schema
+            .properties
+            .iter()
+            .find(|p| p.property.name == "wetness")
+            .unwrap()
+            .property;
+        assert_eq!((property.min, property.max), (Some(0.0), Some(1.0)));
+        assert_eq!(
+            MaterialAsset::default()
+                .resolve(&schema)
+                .lit
+                .unwrap()
+                .wetness,
+            0.0
+        );
+        for (value, expected) in [
+            (-1.0, 0.0),
+            (0.25, 0.25),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (2.0, 1.0),
+        ] {
+            let asset =
+                MaterialAsset::parse("tile.rvemat", &format!("[properties]\nwetness={value:.3}"))
+                    .unwrap();
+            let read = MaterialAsset::parse("tile.rvemat", &asset.to_toml().unwrap()).unwrap();
+            assert_eq!(asset, read);
+            assert_eq!(read.resolve(&schema).lit.unwrap().wetness, expected);
+            assert!(read.dependencies().is_empty());
+        }
     }
 
     #[test]

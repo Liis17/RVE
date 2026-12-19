@@ -450,6 +450,7 @@ impl<'a> AbiCallContext<'a> {
             audio_get_spatializer: Some(components::host_audio_get_spatializer),
             audio_set_acoustic_group: Some(components::host_audio_set_acoustic_group),
             object_set_acoustic_group: Some(components::host_object_set_acoustic_group),
+            mesh_set_wetness: Some(components::host_mesh_set_wetness),
         }
     }
 

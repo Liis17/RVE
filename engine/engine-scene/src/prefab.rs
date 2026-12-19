@@ -435,6 +435,9 @@ fn merge_material(target: &mut MaterialOverride, change: &MaterialOverride) {
     if change.roughness.is_some() {
         target.roughness = change.roughness;
     }
+    if change.wetness.is_some() {
+        target.wetness = change.wetness;
+    }
     if change.emissive.is_some() {
         target.emissive = change.emissive;
     }

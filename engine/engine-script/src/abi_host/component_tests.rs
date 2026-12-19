@@ -310,6 +310,7 @@ fn mesh_visibility_material_and_particle_state_read_back_pending_writes() {
     let set_playing = host.particles_set_playing.unwrap();
     let command = host.particles_command.unwrap();
     let set_params = host.mesh_set_material_params.unwrap();
+    let wetness = host.mesh_set_wetness.unwrap();
     // SAFETY: output and input pointers are valid for each synchronous callback.
     unsafe {
         let mut visible = false;
@@ -349,6 +350,9 @@ fn mesh_visibility_material_and_particle_state_read_back_pending_writes() {
         };
         assert!(!set_params(host.ctx, crate_handle, &params));
         assert!(!set_params(host.ctx, crate_handle, std::ptr::null()));
+        assert!(wetness(host.ctx, crate_handle, 0.25));
+        assert!(!wetness(host.ctx, crate_handle, f32::NAN));
+        assert!(!wetness(host.ctx, camera, 1.0));
     }
 }
 

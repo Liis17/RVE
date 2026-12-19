@@ -4270,6 +4270,9 @@ impl ScriptTransaction {
         if params.roughness.is_some() {
             merged.roughness = params.roughness;
         }
+        if let Some(value) = params.wetness {
+            merged.wetness = Some(value.clamp(0.0, 1.0));
+        }
         Ok(())
     }
 

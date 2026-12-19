@@ -86,6 +86,39 @@ fn errors(host: &mut ScriptHost) -> Vec<String> {
 }
 
 #[test]
+fn live_wetness_streams_each_lua_update_without_reloading_materials() {
+    let (mut world, mut host) = load(
+        r#"
+        local script = {}
+        local values, step = {0, 0.25, 0.5, 1, 0, -2, 3}, 0
+        function script:on_update()
+            step = step + 1
+            rve.find("crate"):set_material_params({wetness = values[step]})
+        end
+        return script
+    "#,
+    );
+    let object = world.handle("crate").unwrap();
+    let initial_revision = world.mesh_material_revision(object);
+    for expected in [0.0, 0.25, 0.5, 1.0, 0.0, 0.0, 1.0] {
+        run_once(&mut world, &mut host);
+        assert!(errors(&mut host).is_empty());
+        let frame = world.build_frame().0;
+        assert_eq!(
+            frame
+                .meshes
+                .iter()
+                .find(|m| m.object == object)
+                .unwrap()
+                .wetness,
+            Some(expected)
+        );
+        assert_eq!(world.mesh_material_revision(object), initial_revision);
+        assert!(world.take_mesh_material_changes().is_empty());
+    }
+}
+
+#[test]
 fn component_writes_reach_the_world_after_a_successful_call() {
     let (mut world, mut host) = load(
         r#"

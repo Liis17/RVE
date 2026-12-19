@@ -1146,6 +1146,7 @@ fn show_material(
         base_color: None,
         metallic: None,
         roughness: None,
+        wetness: None,
         emissive: None,
         opacity: None,
         alpha_mode: None,
@@ -1196,6 +1197,14 @@ fn show_material(
             "Roughness",
             &mut material.roughness,
             0.5,
+            factor,
+            &mut response,
+        );
+        toggled |= optional_value(
+            ui,
+            "Wetness",
+            &mut material.wetness,
+            0.0,
             factor,
             &mut response,
         );

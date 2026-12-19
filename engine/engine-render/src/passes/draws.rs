@@ -749,7 +749,13 @@ pub(crate) fn pack_instances<'a>(
         bases.push((bytes.len() / INSTANCE_STRIDE) as u32);
         bytes.reserve(draws.len() * INSTANCE_STRIDE);
         for draw in draws {
-            let normal_from_model = normal_matrix(&draw.model);
+            let mut normal_from_model = normal_matrix(&draw.model);
+            // The vertex shader uses only xyz of these three columns. Keep the instance stride
+            // and draw batching unchanged; zero inherits the material even for old instance data.
+            normal_from_model[0][3] = draw
+                .wetness
+                .filter(|w| w.is_finite())
+                .map_or(0.0, |w| 1.0 + w.clamp(0.0, 1.0));
             bytes.extend_from_slice(&float_bytes::<64>(draw.model.as_flattened()));
             bytes.extend_from_slice(&float_bytes::<48>(normal_from_model[..3].as_flattened()));
             bytes.extend_from_slice(&float_bytes::<64>(

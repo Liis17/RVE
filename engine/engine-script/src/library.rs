@@ -911,7 +911,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi20_and_abi21_descriptor_tables_use_the_historical_stride_on_the_current_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -966,7 +966,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi22_and_abi27_guest_descriptor_tables_use_the_historical_layout() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1025,7 +1025,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi28_guest_descriptor_table_loads_on_the_abi29_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1047,7 +1047,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi29_guest_descriptor_table_loads_on_the_abi30_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 30);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 31);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
