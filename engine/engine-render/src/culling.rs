@@ -338,6 +338,7 @@ mod tests {
 
     fn draw(mesh: usize, model: [[f32; 4]; 4]) -> DrawCommand {
         DrawCommand {
+            wetness: None,
             mesh: MeshId(mesh),
             material: None,
             model,

@@ -107,16 +107,25 @@ impl ShaderSchema {
             ("normal_scale", ShaderPropertyKind::Float, vec![1.0]),
             ("occlusion_strength", ShaderPropertyKind::Float, vec![1.0]),
             ("height_scale", ShaderPropertyKind::Float, vec![0.04]),
+            ("wetness", ShaderPropertyKind::Float, vec![0.0]),
         ];
         for (slot, (name, kind, values)) in numeric.into_iter().enumerate() {
             properties.push(ShaderPropertyLayout {
                 property: ShaderProperty {
                     name: name.to_owned(),
-                    label: name.replace('_', " "),
+                    label: if name == "wetness" {
+                        "Wetness".to_owned()
+                    } else {
+                        name.replace('_', " ")
+                    },
                     kind,
                     default: ShaderPropertyDefault::Numeric(values),
-                    min: (name == "height_scale").then_some(0.0),
-                    max: (name == "height_scale").then_some(0.2),
+                    min: matches!(name, "height_scale" | "wetness").then_some(0.0),
+                    max: match name {
+                        "height_scale" => Some(0.2),
+                        "wetness" => Some(1.0),
+                        _ => None,
+                    },
                     color_space: None,
                     fallback: None,
                 },

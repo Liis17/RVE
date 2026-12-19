@@ -23,6 +23,7 @@ pub struct MeshMaterialParams {
     pub emissive: Option<[f32; 3]>,
     pub metallic: Option<f32>,
     pub roughness: Option<f32>,
+    pub wetness: Option<f32>,
 }
 
 /// Команда эмиттеру частиц, которую применяют потоки рендера (runtime и редактор).
@@ -106,6 +107,9 @@ pub fn mesh_material_problem(params: &MeshMaterialParams) -> Option<&'static str
     }
     if params.metallic.is_some_and(|value| !unit(value)) {
         return Some("material.metallic должен быть конечным и находиться в диапазоне [0, 1]");
+    }
+    if params.wetness.is_some_and(|value| !value.is_finite()) {
+        return Some("material.wetness должен быть конечным числом");
     }
     if params.roughness.is_some_and(|value| !unit(value)) {
         return Some("material.roughness должен быть конечным и находиться в диапазоне [0, 1]");
@@ -285,6 +289,17 @@ impl World {
         }
         if params.roughness.is_some() {
             material.roughness = params.roughness;
+        }
+        if let Some(wetness) = params.wetness {
+            material.wetness = Some(wetness.clamp(0.0, 1.0));
+            // Wetness travels in the frame snapshot, not the asynchronous material-rebuild queue.
+            if params.base_color.is_none()
+                && params.metallic.is_none()
+                && params.roughness.is_none()
+                && params.emissive.is_none()
+            {
+                return Ok(());
+            }
         }
         self.mark_mesh_material_changed(handle);
         Ok(())
@@ -550,6 +565,7 @@ mod tests {
             emissive: Some([4.0, 0.0, 1.0]),
             metallic: Some(1.0),
             roughness: Some(0.0),
+            wetness: None,
         };
         assert_eq!(mesh_material_problem(&ok), None);
         for bad in [

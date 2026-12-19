@@ -1127,7 +1127,7 @@ fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
                     {
                         reset = true;
                     }
-                    if property_widget(ui, property, &mut value, state) {
+                    if property_widget(ui, property, &mut value, state, schema.builtin_lit) {
                         changed = true;
                         if property.kind == ShaderPropertyKind::Texture
                             && value.as_str().is_some_and(str::is_empty)
@@ -1413,8 +1413,19 @@ fn property_widget(
     property: &ShaderProperty,
     value: &mut toml::Value,
     state: &mut EditorState,
+    builtin_lit: bool,
 ) -> bool {
     match property.kind {
+        ShaderPropertyKind::Float if builtin_lit && property.name == "wetness" => {
+            let mut wetness = numeric_values(value, 1)
+                .and_then(|values| values.first().copied())
+                .unwrap_or(0.0);
+            let changed = ui.add(egui::Slider::new(&mut wetness, 0.0..=1.0)).changed();
+            if changed {
+                *value = toml::Value::Float(f64::from(wetness));
+            }
+            changed
+        }
         ShaderPropertyKind::Texture => {
             let current = value.as_str().unwrap_or_default().to_owned();
             let next = texture_field(ui, property, &current, state).unwrap_or(current.clone());

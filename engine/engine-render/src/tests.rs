@@ -2257,6 +2257,7 @@ fn assert_close(actual: [f32; 3], expected: [f32; 3]) {
 #[test]
 fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
     let draw = |mesh, casts_shadow| DrawCommand {
+        wetness: None,
         mesh: MeshId(mesh),
         material: None,
         model: IDENTITY,
@@ -2282,6 +2283,7 @@ fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
 #[test]
 fn shadow_culling_uses_the_current_cascade_frustum() {
     let draw = DrawCommand {
+        wetness: None,
         mesh: MeshId(0),
         material: None,
         model: IDENTITY,
@@ -2327,6 +2329,7 @@ fn shadow_array_has_four_depth_layers_and_tracks_sample_layout_dependencies() {
 #[test]
 fn draw_validation_rejects_unknown_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        wetness: None,
         mesh: MeshId(mesh),
         material: material.map(MaterialId),
         model: IDENTITY,
@@ -2529,7 +2532,7 @@ fn rasterization_state_uses_material_sidedness_and_model_determinant() {
 }
 
 #[test]
-fn material_uniforms_pack_four_std140_vec4s_with_declared_offsets() {
+fn material_uniforms_pack_five_std140_vec4s_with_declared_offsets() {
     let material = Material {
         base_color: [0.2, 0.4, 0.8],
         metallic: 0.3,
@@ -2542,11 +2545,12 @@ fn material_uniforms_pack_four_std140_vec4s_with_declared_offsets() {
         occlusion_strength: 0.7,
         ..Material::default()
     };
-    assert_eq!(MATERIAL_UNIFORMS_SIZE, 64);
+    assert_eq!(MATERIAL_UNIFORMS_SIZE, 80);
     assert_eq!(
         floats(&material_uniform_bytes(&material)),
         [
-            0.2, 0.4, 0.8, 1.0, 0.3, 0.7, 1.5, 1.0, 2.0, 3.0, 4.0, 0.0, 0.6, 0.25, 1.0, 0.7
+            0.2, 0.4, 0.8, 1.0, 0.3, 0.7, 1.5, 1.0, 2.0, 3.0, 4.0, 0.0, 0.6, 0.25, 1.0, 0.7, 0.0,
+            0.0, 0.0, 0.0
         ]
     );
     assert_eq!(
@@ -2557,6 +2561,45 @@ fn material_uniforms_pack_four_std140_vec4s_with_declared_offsets() {
         &floats(&material_uniform_bytes(&Material::default()))[12..16],
         &[1.0, 0.0, 0.0, 1.0]
     );
+}
+
+#[test]
+fn wetness_distinguishes_a_real_height_map_from_fallback_and_runtime_override() {
+    let flags = |m: &Material| floats(&material_uniform_bytes(m))[16..18].to_vec();
+    let dry = Material::default();
+    assert_eq!(flags(&dry), [0.0, 0.0]);
+    let wet = Material {
+        wetness: 0.5,
+        ..dry
+    };
+    assert_eq!(flags(&wet), [0.5, 0.0]); // uniform, not a white high plateau
+    let mapped = Material {
+        height_texture: Some(TextureId(2)),
+        height_scale: 0.0,
+        ..wet
+    };
+    assert_eq!(flags(&mapped), [0.5, 1.0]); // no UV offset but real height for the film
+    assert_eq!(floats(&material_uniform_bytes(&mapped))[11], 0.0);
+    assert_eq!(
+        flags(&Material {
+            shader: Some(super::ShaderId(0)),
+            ..mapped
+        }),
+        [0.0, 0.0]
+    );
+    for (value, encoded) in [
+        (None, 0.0),
+        (Some(0.0), 1.0),
+        (Some(0.25), 1.25),
+        (Some(1.0), 2.0),
+    ] {
+        let draw = DrawCommand {
+            wetness: value,
+            ..instance_draw(IDENTITY, None)
+        };
+        let (bytes, _) = pack_instances([&[draw][..]]);
+        assert_eq!(floats(&bytes)[19], encoded);
+    }
 }
 
 #[test]
@@ -2709,6 +2752,7 @@ fn indirect_batches_address_per_draw_commands_within_the_draw_count_limit() {
 fn occlusion_culling_skips_empty_frames_and_overdraw_view() {
     use super::occlusion_culling_enabled;
     let draw = DrawCommand {
+        wetness: None,
         mesh: MeshId(0),
         material: None,
         model: IDENTITY,
@@ -2843,6 +2887,7 @@ fn derivative_tangent_basis_maps_v_down_texels_and_preserves_mirrored_orientatio
 #[test]
 fn draw_validation_rejects_destroyed_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        wetness: None,
         mesh: MeshId(mesh),
         material: material.map(MaterialId),
         model: IDENTITY,
@@ -3112,6 +3157,7 @@ fn push_constants_hold_lod_and_shadow_layer() {
 
 fn instance_draw(model: [[f32; 4]; 4], previous_model: Option<[[f32; 4]; 4]>) -> DrawCommand {
     DrawCommand {
+        wetness: None,
         mesh: MeshId(0),
         material: None,
         model,

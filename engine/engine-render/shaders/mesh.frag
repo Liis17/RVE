@@ -1,5 +1,9 @@
 #version 450
 
+#if !defined(TERRAIN) && !defined(CUSTOM_SURFACE) && !defined(UNLIT)
+#define RVE_LIT_WATER_FILM
+#endif
+
 layout(location = 0) in vec3 in_normal;
 layout(location = 1) in vec2 in_uv;
 layout(location = 2) in vec3 in_color;
@@ -9,6 +13,9 @@ layout(location = 8) in vec4 in_current_clip;
 layout(location = 9) in vec4 in_previous_clip;
 // Tangent из vertex shader: xyz — направление ∂P/∂u в мире, w — знак bitangent.
 layout(location = 10) in vec4 in_tangent;
+#ifdef RVE_LIT_WATER_FILM
+layout(location = 11) flat in float in_instance_film;
+#endif
 #ifdef TERRAIN
 layout(location = 11) in vec3 in_terrain_local_position;
 layout(location = 12) flat in uint in_terrain_lod;
@@ -77,6 +84,7 @@ layout(set = 1, binding = 0) uniform MaterialUniforms {
     vec4 parameters;
     vec4 emissive;
     vec4 alpha_parameters;
+    vec4 film_parameters; // x: fill; y: real height map assigned, not a white fallback
 } material;
 layout(set = 1, binding = 1) uniform texture2D base_color_texture;
 layout(set = 1, binding = 2) uniform texture2D metallic_roughness_texture;
@@ -148,6 +156,9 @@ struct Surface {
     float roughness;
     float occlusion;
     vec3 emissive;
+#ifdef RVE_LIT_WATER_FILM
+    float water_coverage;
+#endif
 };
 
 layout(set = 2, binding = 0) uniform textureCube environment_map;
@@ -206,6 +217,15 @@ vec3 fresnel_schlick(float view_dot_half, vec3 f0) {
     return f0 + (1.0 - f0) * factor;
 }
 
+#ifdef RVE_LIT_WATER_FILM
+// Water (IOR ~1.333), not an extra metallic highlight on top of the original BRDF.
+const float FILM_F0 = 0.0204;
+const float FILM_ROUGHNESS = 0.16;
+float film_fresnel(float cosine) {
+    return FILM_F0 + (1.0 - FILM_F0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+}
+#endif
+
 vec3 direct_brdf(
     vec3 light,
     vec3 normal,
@@ -214,7 +234,9 @@ vec3 direct_brdf(
     vec3 base_color,
     float metallic,
     float alpha,
-    float normal_dot_view
+    float normal_dot_view,
+    vec3 coat_normal,
+    float coverage
 ) {
     vec3 half_vector = safe_normalize(view + light, normal);
     float normal_dot_light = max(dot(normal, light), 0.0);
@@ -229,7 +251,21 @@ vec3 direct_brdf(
     vec3 diffuse_color = (1.0 - metallic) * base_color;
     vec3 diffuse = (1.0 - fresnel) * diffuse_color / PI;
     vec3 specular = distribution * visibility * fresnel;
-    return (diffuse + specular) * normal_dot_light * PI;
+    vec3 substrate = (diffuse + specular) * normal_dot_light * PI;
+#ifdef RVE_LIT_WATER_FILM
+    if (coverage > 0.0) {
+        float nl = max(dot(coat_normal, light), 0.0);
+        float nv = max(dot(coat_normal, view), 0.0);
+        float nh = max(dot(coat_normal, half_vector), 0.0);
+        float ca = FILM_ROUGHNESS * FILM_ROUGHNESS;
+        float through = (1.0 - film_fresnel(nv)) * (1.0 - film_fresnel(nl));
+        float reflected_water = distribution_ggx(nh, ca)
+            * visibility_smith_ggx_correlated(nl, nv, ca)
+            * film_fresnel(dot(half_vector, view)) * nl * PI;
+        return mix(substrate, through * substrate + vec3(reflected_water), coverage);
+    }
+#endif
+    return substrate;
 }
 
 float range_attenuation(float distance_squared, float range) {
@@ -903,6 +939,21 @@ Surface rve_default_surface() {
     Surface result;
     result.uv = uv;
     result.albedo = base_sample.rgb * material.base_color.rgb * in_color;
+#ifdef RVE_LIT_WATER_FILM
+    float fill = in_instance_film >= 1.0 ? in_instance_film - 1.0 : material.film_parameters.x;
+    result.water_coverage = fill;
+    // Exactly dry/full and no-map materials take no extra texture sample. R = elevation,
+    // the opposite of POM ray depth. Sample the visible point, not the undisplaced UV.
+    if (fill > 0.0 && fill < 1.0 && material.film_parameters.y > 0.5) {
+        float height = clamp(rve_lit_sample(rve_lit_height_texture, uv, grad_x, grad_y).r, 0.0, 1.0);
+        const float band = 0.08;
+        float start = height * (1.0 - band);
+        result.water_coverage = smoothstep(start, start + band, fill);
+    }
+    if (result.water_coverage > 0.0) {
+        result.albedo *= mix(1.0, 0.84, result.water_coverage);
+    }
+#endif
     result.position = in_world_position;
     result.opacity = base_sample.a * material.alpha_parameters.x;
     result.geometric_normal = geometric_normal;
@@ -964,6 +1015,14 @@ void main() {
 
     vec3 view = safe_normalize(frame.camera_position.xyz - in_world_position, geometric_normal);
     float normal_dot_view = max(dot(normal, view), 1e-4);
+    float coverage = 0.0;
+    vec3 coat_normal = geometric_normal;
+#ifdef RVE_LIT_WATER_FILM
+    coverage = surface_data.water_coverage;
+    if (coverage > 0.0) {
+        coat_normal = safe_normalize(mix(normal, geometric_normal, 0.75), geometric_normal);
+    }
+#endif
     vec3 diffuse_color = (1.0 - metallic) * base_color;
     vec3 directional_light = safe_normalize(-frame.light_direction.xyz, geometric_normal);
     float geometric_light_dot = dot(geometric_normal, directional_light);
@@ -1019,7 +1078,7 @@ void main() {
         base_color,
         metallic,
         alpha,
-        normal_dot_view
+        normal_dot_view, coat_normal, coverage
     ) * frame.light_color.rgb * shadow;
     float view_depth = -(frame.view * vec4(in_world_position, 1.0)).z;
     float near_depth = frame.cluster_params.x;
@@ -1085,7 +1144,7 @@ void main() {
             base_color,
             metallic,
             alpha,
-            normal_dot_view
+            normal_dot_view, coat_normal, coverage
         ) * local_light.color_intensity.rgb * attenuation
             * local_shadow_visibility(local_light, geometric_normal, local_light_direction);
     }
@@ -1105,6 +1164,22 @@ void main() {
     ).rg;
     vec3 indirect_diffuse = irradiance * diffuse_color / PI;
     vec3 indirect_specular = prefiltered * (f0 * brdf.x + brdf.y);
+#ifdef RVE_LIT_WATER_FILM
+    if (coverage > 0.0) {
+        float nv = clamp(dot(coat_normal, view), 0.0, 1.0);
+        // Cosine-weighted hemispherical mean of Schlick Fresnel for incoming environment light.
+        float mean_fresnel = FILM_F0 + (1.0 - FILM_F0) / 21.0;
+        float through = mix(1.0, (1.0 - film_fresnel(nv)) * (1.0 - mean_fresnel), coverage);
+        vec3 film_reflection = world_to_environment * reflect(-view, coat_normal);
+        vec3 film_environment = textureLod(samplerCube(prefiltered_map, environment_sampler),
+            film_reflection, FILM_ROUGHNESS * 5.0).rgb;
+        vec2 film_brdf = textureLod(sampler2D(brdf_lut, brdf_sampler),
+            vec2(max(nv, 1e-4), FILM_ROUGHNESS), 0.0).rg;
+        indirect_diffuse *= through;
+        indirect_specular = through * indirect_specular
+            + coverage * film_environment * (FILM_F0 * film_brdf.x + film_brdf.y);
+    }
+#endif
 #ifndef NO_SCREEN_AO
     // AO ослабляет только непрямое освещение; маска и прозрачность его не получают.
     ivec2 ao_size = textureSize(ao_image, 0);

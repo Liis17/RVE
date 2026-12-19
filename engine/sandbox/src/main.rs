@@ -1028,6 +1028,7 @@ impl Sandbox {
                     metallic_texture: None,
                     height_texture: None,
                     height_scale: 0.0,
+                    wetness: 0.0,
                     normal_scale: mesh.material.normal_scale,
                     occlusion_strength: mesh.material.occlusion_strength,
                 })
@@ -1238,6 +1239,7 @@ impl WindowHandler for Sandbox {
                 transforms
                     .iter()
                     .map(move |&(model, previous_model)| DrawCommand {
+                        wetness: None,
                         mesh,
                         material: Some(material),
                         model,

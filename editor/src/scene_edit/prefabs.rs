@@ -859,6 +859,7 @@ fn material_diff(
         base_color: field(&from.base_color, &to.base_color)?,
         metallic: field(&from.metallic, &to.metallic)?,
         roughness: field(&from.roughness, &to.roughness)?,
+        wetness: field(&from.wetness, &to.wetness)?,
         emissive: field(&from.emissive, &to.emissive)?,
         opacity: field(&from.opacity, &to.opacity)?,
         alpha_mode,
@@ -881,6 +882,7 @@ fn merge_material(target: &mut MaterialOverride, change: &MaterialOverride) {
     target.base_color = change.base_color.or(target.base_color);
     target.metallic = change.metallic.or(target.metallic);
     target.roughness = change.roughness.or(target.roughness);
+    target.wetness = change.wetness.or(target.wetness);
     target.emissive = change.emissive.or(target.emissive);
     target.opacity = change.opacity.or(target.opacity);
     if change.alpha_mode.is_some() {

@@ -3521,6 +3521,38 @@ fn saved_material(fixture: &ProjectFixture) -> String {
 }
 
 #[test]
+fn dragging_lit_wetness_in_the_asset_inspector_saves_and_resets_the_value() {
+    let (fixture, mut harness) = material_texture_fixture();
+    let labels = inspector_frame(&mut harness, Vec::new());
+    let y = position_of(&labels, "Wetness").y;
+    let reset = labels
+        .iter()
+        .find(|(text, pos)| text == "↺" && (pos.y - y).abs() < 5.0)
+        .unwrap()
+        .1;
+    inspector_click(&mut harness, pos2(reset.x - 78.0, y));
+    let source = saved_material(&fixture);
+    let asset = engine_scene::MaterialAsset::parse("test.rvemat", &source).unwrap();
+    let wetness = asset
+        .resolve(&engine_scene::ShaderSchema::lit())
+        .lit
+        .unwrap()
+        .wetness;
+    assert!(wetness > 0.0 && wetness < 1.0, "{source}");
+    inspector_click(&mut harness, reset);
+    let asset =
+        engine_scene::MaterialAsset::parse("test.rvemat", &saved_material(&fixture)).unwrap();
+    assert_eq!(
+        asset
+            .resolve(&engine_scene::ShaderSchema::lit())
+            .lit
+            .unwrap()
+            .wetness,
+        0.0
+    );
+}
+
+#[test]
 fn material_rows_align_reset_buttons_at_the_right_edge() {
     let (_fixture, mut harness) = material_texture_fixture();
     let labels = inspector_frame(&mut harness, Vec::new());

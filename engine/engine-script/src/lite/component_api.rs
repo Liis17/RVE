@@ -149,7 +149,7 @@ fn add_mesh_methods(
             let table = table_argument(arguments, "object.set_material_params")?;
             reject_unknown_fields(
                 &table,
-                &["base_color", "emissive", "metallic", "roughness"],
+                &["base_color", "emissive", "metallic", "roughness", "wetness"],
                 "material params",
             )?;
             let params = MeshMaterialParams {
@@ -157,6 +157,7 @@ fn add_mesh_methods(
                 emissive: vector_field(&table, "emissive")?,
                 metallic: number_field(&table, "metallic")?,
                 roughness: number_field(&table, "roughness")?,
+                wetness: number_field(&table, "wetness")?,
             };
             if !object_alive(&material_active, handle)? {
                 return Ok(false);

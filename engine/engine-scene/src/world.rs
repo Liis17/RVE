@@ -346,6 +346,8 @@ struct LastValidLocalLights {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshInstance {
     pub object: ObjectHandle,
+    /// Live Lit wetness override. None inherits each part's material asset.
+    pub wetness: Option<f32>,
     pub model: Mat4,
 }
 
@@ -1560,6 +1562,11 @@ impl World {
             })
             .map(|(index, object)| MeshInstance {
                 object: object.handle,
+                wetness: object
+                    .mesh_renderer
+                    .as_ref()
+                    .and_then(|mesh| mesh.material.as_ref())
+                    .and_then(|m| m.wetness),
                 model: self.world_matrices[index],
             })
             .collect();
