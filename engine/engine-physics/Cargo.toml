@@ -15,3 +15,6 @@ log.workspace = true
 
 [dev-dependencies]
 engine-files = { path = "../engine-files" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(count_allocs)"] }

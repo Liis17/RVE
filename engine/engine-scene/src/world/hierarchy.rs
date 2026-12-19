@@ -83,9 +83,12 @@ impl World {
 
     /// Действующая активность всех объектов по плотным индексам.
     pub(crate) fn active_flags(&self) -> Vec<bool> {
-        (0..self.objects.len())
-            .map(|index| self.active_in_hierarchy_at(index))
-            .collect()
+        let mut active = vec![false; self.objects.len()];
+        for &index in &self.topological_order {
+            active[index] = self.objects[index].active
+                && self.parent_index(index).is_none_or(|parent| active[parent]);
+        }
+        active
     }
 
     /// Объекты, у которых действующая активность изменилась с последнего вызова. Мёртвые хендлы

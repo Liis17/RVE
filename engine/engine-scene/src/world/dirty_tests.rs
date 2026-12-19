@@ -527,3 +527,138 @@ fn spawn_caches_new_objects_immediately_and_under_dirty_ancestor_after_recalc() 
     world.recalculate_world_matrices();
     assert_cache_matches_full_recalc(&world, "spawn под грязным предком после пересчёта");
 }
+
+#[test]
+fn root_pose_batch_flushes_only_the_successful_prefix_and_visits_topology_once() {
+    let mut w = world(TREE);
+    let (root, other, child) = (handle(&w, "root"), handle(&w, "other"), handle(&w, "a"));
+    let set = |h, x| (h, Vec3::splat(x), Quat::IDENTITY);
+    let passes = || super::DIRTY_PASSES.with(|n| n.replace(0));
+    w.set_local_transform(other, moved(Vec3::splat(6.)))
+        .unwrap();
+    passes();
+    w.set_root_poses([]).unwrap();
+    assert_eq!(passes(), 0);
+    assert_eq!(w.set_root_poses([set(child, 6.)]).unwrap_err().0, 0);
+    assert_eq!(passes(), 0);
+    let expected = w.world_matrix(other).unwrap();
+    assert_ne!(expected.w_axis.truncate(), Vec3::splat(6.));
+    let batch = [
+        set(root, 1.),
+        set(root, 2.),
+        set(child, 3.),
+        set(other, 40.),
+    ];
+    assert_eq!(w.set_root_poses(batch).unwrap_err().0, 2);
+    assert_eq!(passes(), 1);
+    assert_eq!(
+        w.world_matrix(other).unwrap().w_axis.truncate(),
+        Vec3::splat(6.)
+    );
+    assert_eq!(
+        w.world_matrix(root).unwrap().w_axis.truncate(),
+        Vec3::splat(2.)
+    );
+    assert_cache_matches_full_recalc(&w, "valid prefix");
+    w.set_root_poses([set(root, 5.), set(other, 7.)]).unwrap();
+    assert_eq!(passes(), 1);
+    assert_cache_matches_full_recalc(&w, "two roots");
+}
+
+fn check_active_mask(w: &World) {
+    let expected: Vec<_> = w
+        .objects()
+        .iter()
+        .map(|o| w.active_in_hierarchy(o.handle).unwrap())
+        .collect();
+    assert_eq!(w.active_flags(), expected);
+}
+
+#[test]
+fn dense_activity_mask_survives_mutations_and_slot_reuse() {
+    for seed in [1, 7, 42] {
+        let mut rng = Lcg(seed);
+        let mut w = world(&random_scene(&mut rng, 40));
+        let camera = handle(&w, "camera");
+        let new_root = template("[[objects]]\nid='replacement'");
+        for i in 0..100 {
+            let live: Vec<_> = w
+                .objects()
+                .iter()
+                .map(|o| o.handle)
+                .filter(|h| *h != camera)
+                .collect();
+            let object = live[rng.below(live.len())];
+            match i % 3 {
+                0 => w.set_active(object, rng.chance(50)).unwrap(),
+                1 => {
+                    // World rejects cycles; the mask must remain correct after rejection too.
+                    let parent = live[rng.below(live.len())];
+                    let _ = w.set_parent(object, Some(parent), false);
+                }
+                _ => {
+                    let removed = w.despawn_many(&[object]).unwrap();
+                    for _ in &removed {
+                        spawn(&mut w, &new_root, SpawnOptions::default());
+                    }
+                    assert!(removed.iter().all(|&h| !w.is_alive(h)));
+                }
+            }
+            check_active_mask(&w);
+        }
+    }
+}
+
+#[test]
+fn frame_filters_by_parent_first_activity_without_reordering_dense_results() {
+    let mut w = world(&format!(
+        "[[assets]]\npath='/m.fbx'\n{CAMERA}\n\
+        [[objects]]\nid='first'\nparent='last'\n[objects.mesh_renderer]\nmodel='/m.fbx'\n[objects.point_light]\nintensity=2\n[objects.spot_light]\n\
+        [[objects]]\nid='second'\n[objects.mesh_renderer]\nmodel='/m.fbx'\n[objects.point_light]\nintensity=3\n[objects.spot_light]\n\
+        [[objects]]\nid='last'\nactive=false\n"
+    ));
+    let first = handle(&w, "first");
+    let second = handle(&w, "second");
+    let last = handle(&w, "last");
+    let (hidden, _) = w.build_frame();
+    assert_eq!(
+        hidden.meshes.iter().map(|m| m.object).collect::<Vec<_>>(),
+        [second]
+    );
+    w.set_active(last, true).unwrap();
+    let (shown, _) = w.build_frame();
+    assert_eq!(
+        shown.meshes.iter().map(|m| m.object).collect::<Vec<_>>(),
+        [first, second]
+    );
+    let intensities: Vec<_> = shown
+        .local_lights
+        .iter()
+        .filter_map(|l| match l {
+            super::LocalLightState::Point { intensity, .. } => Some(*intensity),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(intensities, [2., 3.]);
+    assert_eq!(hidden.camera, shown.camera);
+
+    for h in [first, second] {
+        w.set_local_transform(
+            h,
+            LocalTransform {
+                scale: Vec3::ZERO,
+                ..LocalTransform::default()
+            },
+        )
+        .unwrap();
+    }
+    let (_, warnings) = w.build_frame();
+    assert_eq!(
+        warnings
+            .iter()
+            .map(|w| w.object_id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert!(w.build_frame().1.is_empty());
+}
