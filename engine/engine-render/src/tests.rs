@@ -2560,6 +2560,60 @@ fn material_uniforms_pack_four_std140_vec4s_with_declared_offsets() {
 }
 
 #[test]
+fn height_uses_linear_data_and_only_enables_parallax_for_active_lit_maps() {
+    let spaces = [
+        Some(TextureColorSpace::Srgb),
+        Some(TextureColorSpace::Linear),
+    ];
+    let height = Material {
+        height_texture: Some(TextureId(1)),
+        ..Material::default()
+    };
+    assert!(validate_material(&height, &spaces).is_ok());
+    let depth = |m: &Material| floats(&material_uniform_bytes(m))[11];
+    assert_eq!(depth(&height), 0.04);
+    assert_eq!(depth(&Material::default()), 0.0);
+    assert_eq!(
+        depth(&Material {
+            height_scale: 0.0,
+            ..height
+        }),
+        0.0
+    );
+    assert_eq!(
+        depth(&Material {
+            shader: Some(super::ShaderId(0)),
+            ..height
+        }),
+        0.0
+    );
+    for id in [0, 2] {
+        assert!(
+            validate_material(
+                &Material {
+                    height_texture: Some(TextureId(id)),
+                    ..height
+                },
+                &spaces
+            )
+            .is_err()
+        );
+    }
+    for value in [f32::NAN, -0.01, 1.0] {
+        assert!(
+            validate_material(
+                &Material {
+                    height_scale: value,
+                    ..height
+                },
+                &spaces
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn user_material_uniforms_are_sixteen_vec4s_and_keep_zero_defaults() {
     let mut material = Material::default();
     material.user_values[3] = [1.0, 2.0, 3.0, 4.0];
@@ -2999,11 +3053,11 @@ fn skinned_tangent_keeps_source_without_weight_and_ignores_zero_weights() {
 }
 
 #[test]
-fn perturb_normal_takes_screen_derivatives_before_any_tangent_branch() {
+fn tangent_basis_takes_screen_derivatives_before_any_tangent_branch() {
     // dFdx/dFdy требуют uniform control flow, поэтому производные вычисляются до ветвления по tangent.
     let shader = include_str!("../shaders/mesh.frag");
-    let perturb = shader.find("vec3 rve_perturb_normal(").unwrap();
-    let body = &shader[perturb..];
+    let basis = shader.find("bool rve_tangent_basis(").unwrap();
+    let body = &shader[basis..];
     let derivative = body.find("dFdx(in_world_position)").unwrap();
     let vertex_branch = body.find("if (!any(isnan(in_tangent))").unwrap();
     assert!(derivative < vertex_branch);

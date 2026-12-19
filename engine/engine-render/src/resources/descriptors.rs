@@ -157,7 +157,8 @@ impl Renderer {
         ];
         let material_layout_info =
             vk::DescriptorSetLayoutCreateInfo::default().bindings(&material_bindings);
-        // SAFETY: the bindings match the fragment material uniform, seven Lit maps, user maps and sampler.
+        // SAFETY: bindings match the fragment uniforms, Lit maps, user maps and sampler.
+        // Binding 15 serves either the Lit height map or custom texture slot 7.
         self.material_set_layout =
             Some(unsafe { device.create_descriptor_set_layout(&material_layout_info, None) }?);
 

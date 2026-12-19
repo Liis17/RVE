@@ -233,6 +233,7 @@ pub struct LitValues {
     pub opacity: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
+    pub height_scale: f32,
 }
 
 impl Default for LitValues {
@@ -245,6 +246,7 @@ impl Default for LitValues {
             opacity: 1.0,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
+            height_scale: 0.04,
         }
     }
 }
@@ -259,6 +261,7 @@ impl LitValues {
             "opacity" if values.len() == 1 => self.opacity = values[0],
             "normal_scale" if values.len() == 1 => self.normal_scale = values[0],
             "occlusion_strength" if values.len() == 1 => self.occlusion_strength = values[0],
+            "height_scale" if values.len() == 1 => self.height_scale = values[0].clamp(0.0, 0.2),
             _ => {}
         }
     }
@@ -445,6 +448,56 @@ mod tests {
         }
         assert_eq!(slot("roughness_texture"), 5);
         assert_eq!(slot("metallic_texture"), 6);
+    }
+
+    #[test]
+    fn height_map_round_trips_as_an_optional_linear_dependency() {
+        let schema = ShaderSchema::lit();
+        let path = "/textures/brick_wall_disp_4k.png";
+        let map = schema
+            .properties
+            .iter()
+            .find(|p| p.property.name == "height_texture")
+            .unwrap();
+        let scale = schema
+            .properties
+            .iter()
+            .find(|p| p.property.name == "height_scale")
+            .unwrap();
+        assert_eq!(
+            (map.slot, map.property.color_space),
+            (7, Some(ShaderColorSpace::Linear))
+        );
+        assert_eq!(
+            (scale.property.min, scale.property.max),
+            (Some(0.0), Some(0.2))
+        );
+        for (stored, expected) in [(0.0, 0.0), (0.075, 0.075), (-0.01, 0.0), (1.0, 0.2)] {
+            let input =
+                format!("[properties]\nheight_texture='{path}'\nheight_scale={stored:.3}\n");
+            let asset = MaterialAsset::parse("wall.rvemat", &input).unwrap();
+            let saved = MaterialAsset::parse("wall.rvemat", &asset.to_toml().unwrap()).unwrap();
+            assert_eq!(saved, asset);
+            assert_eq!(
+                saved.dependencies(),
+                vec![VirtualPath::parse(path).unwrap()]
+            );
+            let resolved = saved.resolve(&schema);
+            assert!(resolved.warnings.is_empty());
+            assert_eq!(resolved.lit.unwrap().height_scale, expected);
+            assert_eq!(
+                resolved.textures[map.slot],
+                Some((VirtualPath::parse(path).unwrap(), ShaderColorSpace::Linear))
+            );
+        }
+
+        let old = MaterialAsset::parse("old.rvemat", "[properties]\nroughness=0.8\n").unwrap();
+        let old_saved = old.to_toml().unwrap();
+        assert!(!old_saved.contains("height"));
+        let resolved = old.resolve(&schema);
+        assert!(resolved.warnings.is_empty());
+        assert_eq!(resolved.textures[map.slot], None);
+        assert_eq!(resolved.lit.unwrap().height_scale, 0.04);
     }
 
     #[test]

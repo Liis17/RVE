@@ -60,6 +60,11 @@ pub(crate) fn validate_material(
             "факторы должны быть конечными; base_color/metallic/roughness/opacity/occlusion_strength — в [0, 1]".to_owned(),
         ));
     }
+    if !material.height_scale.is_finite() || !(0.0..=0.2).contains(&material.height_scale) {
+        return Err(RenderError::InvalidMaterial(
+            "height_scale должен быть в [0, 0.2]".to_owned(),
+        ));
+    }
     if !material
         .emissive
         .into_iter()
@@ -121,6 +126,11 @@ pub(crate) fn validate_material(
         material.metallic_texture,
         TextureColorSpace::Linear,
         "metallic_texture",
+    )?;
+    check_texture(
+        material.height_texture,
+        TextureColorSpace::Linear,
+        "height_texture",
     )?;
     check_texture(
         material.normal_texture,

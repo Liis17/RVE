@@ -188,6 +188,7 @@ pub(crate) struct MaterialTextures<T> {
     pub occlusion: Option<T>,
     pub roughness: Option<T>,
     pub metallic: Option<T>,
+    pub height: Option<T>,
 }
 
 /// GPU-операции, нужные загрузке префабов. В `Renderer` это прямые вызовы; тесты подставляют
@@ -291,6 +292,8 @@ impl GpuResources for Renderer {
                 occlusion_texture: textures.occlusion,
                 roughness_texture: textures.roughness,
                 metallic_texture: textures.metallic,
+                height_texture: textures.height,
+                height_scale: resolved.height_scale,
                 normal_scale: resolved.normal_scale,
                 occlusion_strength: resolved.occlusion_strength,
             },
@@ -773,6 +776,14 @@ impl<G: GpuResources> PrefabGpu<G> {
                 TextureRole::Color,
                 keys,
             )?,
+            height: self.acquire_slot(
+                gpu,
+                sources,
+                resolved.height_texture.as_ref(),
+                TextureColorSpace::Linear,
+                TextureRole::Color,
+                keys,
+            )?,
         };
         let mut user_textures = [None; 8];
         for (slot, source) in resolved.user_texture_sources.iter().enumerate() {
@@ -863,6 +874,7 @@ impl<G: GpuResources> PrefabGpu<G> {
                 occlusion: None,
                 roughness: None,
                 metallic: None,
+                height: None,
             },
             None,
             [None; 8],
@@ -1511,6 +1523,8 @@ mod tests {
         chains_created: usize,
         /// Карты roughness и metallic каждого созданного материала.
         lit_maps: Vec<(Option<u32>, Option<u32>)>,
+        height_maps: Vec<(Option<u32>, f32)>,
+        color_spaces: Vec<TextureColorSpace>,
     }
 
     impl FakeGpu {
@@ -1535,11 +1549,12 @@ mod tests {
         fn create_texture(
             &mut self,
             _: &TextureData,
-            _: TextureColorSpace,
+            space: TextureColorSpace,
             role: TextureRole,
         ) -> Result<u32, RenderError> {
             self.created += 1;
             self.texture_roles.push(role);
+            self.color_spaces.push(space);
             Ok(self.id())
         }
 
@@ -1551,13 +1566,15 @@ mod tests {
 
         fn create_material(
             &mut self,
-            _: &ResolvedMaterial,
+            resolved: &ResolvedMaterial,
             textures: MaterialTextures<u32>,
             _: Option<u32>,
             _: [Option<u32>; 8],
         ) -> Result<u32, RenderError> {
             self.materials_created += 1;
             self.lit_maps.push((textures.roughness, textures.metallic));
+            self.height_maps
+                .push((textures.height, resolved.height_scale));
             if self.fail_material_at == Some(self.materials_created) {
                 return Err(RenderError::InvalidState("сбой материала"));
             }
@@ -1882,6 +1899,43 @@ mod tests {
             );
         };
         assert_ne!(roughness, metallic);
+    }
+
+    #[test]
+    fn lit_height_map_is_uploaded_as_linear_data_and_released_with_the_prefab() {
+        let mut gpu = FakeGpu::default();
+        let mut state = PrefabGpu::default();
+        let mut model = model(1);
+        model.meshes[0].material.base_color_texture = None;
+        let load = token("prefabs/wall.rveprefab", 1);
+        let mut loaded = prefab(load.clone(), &[("wall.fbx", model)], false);
+        loaded.levels[0].as_mut().unwrap().material_slots = vec![Some("wall.rvemat".to_owned())];
+        let assets = Arc::get_mut(&mut loaded.material_assets).unwrap();
+        let path = "textures/wall_disp_4k.png";
+        assets.material_assets.insert(
+            "wall.rvemat".to_owned(),
+            engine_scene::MaterialAsset::parse(
+                "wall.rvemat",
+                &format!("[properties]\nheight_texture='/{path}'\nheight_scale=0.075\n"),
+            )
+            .map_err(|error| error.to_string()),
+        );
+        assets.textures.insert(
+            path.to_owned(),
+            TextureData {
+                width: 1,
+                height: 1,
+                rgba: vec![128; 4],
+            },
+        );
+        state.submit(loaded);
+        let replies = run_to_completion(&mut state, &mut gpu);
+        assert!(matches!(replies.as_slice(), [PrefabReplyOf::Ready(_)]));
+        assert!(matches!(gpu.height_maps.last(), Some((Some(_), scale)) if *scale == 0.075));
+        assert_eq!(gpu.color_spaces, [TextureColorSpace::Linear]);
+        assert_eq!(gpu.texture_roles, [TextureRole::Color]);
+        state.release(&mut gpu, &load);
+        assert!(gpu.live.is_empty());
     }
 
     #[test]

@@ -74,6 +74,11 @@ impl Renderer {
             ];
             let user_texture_refs: [Arc<Texture>; 8] = (0..8)
                 .map(|slot| {
+                    // Binding 15 is shared, never aliased within a shader: Lit reads height,
+                    // custom surfaces keep their eighth texture. No new descriptor limit.
+                    if material.shader.is_none() && slot == 7 {
+                        return texture_for(material.height_texture, WHITE_LINEAR_TEXTURE);
+                    }
                     let property = shader_properties.iter().find(|property| {
                         property.kind == SurfacePropertyKind::Texture && property.slot == slot
                     });
@@ -281,7 +286,12 @@ pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFO
         material.emissive[0],
         material.emissive[1],
         material.emissive[2],
-        0.0,
+        // Previously padding; preserve the existing uniform and shadow-pass layout.
+        if material.shader.is_none() && material.height_texture.is_some() {
+            material.height_scale
+        } else {
+            0.0
+        },
         material.opacity,
         alpha_cutoff,
         alpha_mode,
