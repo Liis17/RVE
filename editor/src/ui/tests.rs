@@ -2922,11 +2922,11 @@ fn an_inactive_parent_marks_its_whole_subtree_inactive_in_the_hierarchy() {
 }
 
 #[test]
-fn project_settings_tab_shows_saved_tags_and_layers_and_starts_clean() {
+fn project_settings_tab_shows_subtabs_and_starts_clean() {
     let fixture = ProjectFixture::new("");
     std::fs::write(
         fixture.0.join("project.rveproject"),
-        "id = \"fixture\"\nname = \"Fixture\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/main.rvescene\"\n\n[tags]\nnames = [\"Player\"]\n\n[layers]\nnames = [\"UI\"]\n",
+        "id = \"fixture\"\nname = \"Fixture\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/main.rvescene\"\n\n[tags]\nnames = [\"Player\"]\n\n[layers]\nnames = [\"Default\", \"UI\", \"Gameplay\"]\n",
     )
     .unwrap();
     let mut harness = Harness::new();
@@ -2937,12 +2937,31 @@ fn project_settings_tab_shows_saved_tags_and_layers_and_starts_clean() {
         egui::CentralPanel::default().show(ui, |ui| crate::ui::project_tags::show(ui, state));
     });
     output.textures_delta.clear();
-    let texts = texts(&output.shapes);
-    position_of(&texts, "Save");
-    position_of(&texts, "Add Tag");
-    position_of(&texts, "Add Layer");
+    let general_texts = texts(&output.shapes);
+    position_of(&general_texts, "Save");
+    position_of(&general_texts, "General");
+    position_of(&general_texts, "Tags & Layers");
+    position_of(&general_texts, "Physics");
+    position_of(&general_texts, "Game name");
+    position_of(&general_texts, "Start scene");
+    let general = harness.state.project_general.as_ref().unwrap();
+    assert!(!general.is_dirty());
+
+    harness.state.project_settings_subtab = crate::state::ProjectSettingsSubtab::TagsLayers;
+    let input = harness.input(Vec::new());
+    let state = &mut harness.state;
+    let mut output = harness.ctx.run_ui(input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| crate::ui::project_tags::show(ui, state));
+    });
+    output.textures_delta.clear();
+    let layer_texts = texts(&output.shapes);
+    position_of(&layer_texts, "Add Tag");
+    position_of(&layer_texts, "Add Layer");
+    position_of(&layer_texts, "Удалить");
+    position_of(&layer_texts, "Очистить");
     let draft = harness.state.tags_layers.as_ref().unwrap();
     assert!(!draft.is_dirty());
+    assert_eq!(draft.layers(), ["Default", "UI", "Gameplay"]);
 }
 
 fn project_panel_frame(harness: &mut Harness, events: Vec<Event>) -> Vec<(String, Pos2)> {

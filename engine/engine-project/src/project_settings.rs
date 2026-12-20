@@ -11,7 +11,11 @@ use std::path::{Path, PathBuf};
 pub struct ProjectSettings {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer: Option<String>,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_scene: Option<String>,
     #[serde(default)]
     pub heavy_scripts: Option<String>,
     #[serde(default)]
@@ -515,28 +519,42 @@ impl ProjectSettings {
         Self::parse_with_path(&contents, &path.display().to_string())
     }
 
-    /// Returns the first enabled scene path, which is the project's startup scene.
+    /// Returns the explicit startup scene, or the first enabled scene for older projects.
     pub fn starting_scene(&self) -> Option<&str> {
-        self.scenes
-            .iter()
-            .find(|scene| scene.enabled)
-            .map(|scene| scene.path.as_str())
+        self.start_scene.as_deref().or_else(|| {
+            self.scenes
+                .iter()
+                .find(|scene| scene.enabled)
+                .map(|scene| scene.path.as_str())
+        })
     }
 
     /// Serializes the validated settings as TOML.
     pub fn to_toml(&self) -> Result<String, String> {
-        self.validate()
+        let mut settings = self.clone();
+        settings.normalize_builtin_layers();
+        settings
+            .validate()
             .map_err(|error| format!("project.rveproject: {error}"))?;
-        toml::to_string(self).map_err(|error| format!("project.rveproject: {error}"))
+        toml::to_string(&settings).map_err(|error| format!("project.rveproject: {error}"))
     }
 
     fn parse_with_path(contents: &str, path: &str) -> Result<Self, String> {
-        let settings: Self =
+        let mut settings: Self =
             toml::from_str(contents).map_err(|error| format!("{path}: {error}"))?;
+        settings.normalize_builtin_layers();
         settings
             .validate()
             .map_err(|error| format!("{path}: {error}"))?;
         Ok(settings)
+    }
+
+    fn normalize_builtin_layers(&mut self) {
+        self.layers
+            .names
+            .resize(self.layers.names.len().max(2), String::new());
+        self.layers.names[0] = "Default".to_owned();
+        self.layers.names[1] = "UI".to_owned();
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -551,6 +569,12 @@ impl ProjectSettings {
         }
         if self.name.trim().is_empty() {
             return Err("name не должен быть пустым".to_owned());
+        }
+        if let Some(developer) = &self.developer
+            && !developer.is_empty()
+            && !is_safe_path_component(developer)
+        {
+            return Err("developer должен соответствовать [A-Za-z0-9_-]{1,64}".to_owned());
         }
         if self.version.trim().is_empty() {
             return Err("version не должен быть пустым".to_owned());
@@ -590,6 +614,21 @@ impl ProjectSettings {
         }
         if !has_enabled_scene {
             return Err("проект должен содержать хотя бы одну включённую сцену".to_owned());
+        }
+        if let Some(start_scene) = &self.start_scene {
+            let start_path = VirtualPath::parse(start_scene).map_err(|_| {
+                format!("start_scene {start_scene:?} должен быть virtual path сцены")
+            })?;
+            if !start_path.as_str().ends_with(".rvescene")
+                || !self.scenes.iter().any(|scene| {
+                    scene.enabled
+                        && VirtualPath::parse(&scene.path).is_ok_and(|path| path == start_path)
+                })
+            {
+                return Err(format!(
+                    "start_scene {start_scene:?} должен ссылаться на включённую сцену из [[scenes]]"
+                ));
+            }
         }
         if self.runtime.background_tick_hz == 0 {
             return Err("runtime.background_tick_hz должен быть больше нуля".to_owned());
@@ -715,6 +754,13 @@ fn is_relative_project_path(value: &str) -> bool {
         && !value.split(['/', '\\']).any(|component| component == "..")
 }
 
+fn is_safe_path_component(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
 fn default_enabled() -> bool {
     true
 }
@@ -805,10 +851,10 @@ mod tests {
         let plain =
             ProjectSettings::parse(&project("[[scenes]]\npath = \"scene.rvescene\"\n")).unwrap();
         assert!(plain.tags.names.is_empty());
-        assert!(plain.layers.names.is_empty());
+        assert_eq!(plain.layers.names, ["Default", "UI"]);
         let serialized = plain.to_toml().unwrap();
         assert!(!serialized.contains("tags"), "{serialized}");
-        assert!(!serialized.contains("layers"), "{serialized}");
+        assert!(serialized.contains("[layers]"), "{serialized}");
 
         let settings = ProjectSettings::parse(&format!(
             "{}\n[tags]\nnames = [\"Player\", \"enemy_1\"]\n[layers]\nnames = [\"Default\", \"UI\"]\n",
@@ -825,10 +871,10 @@ mod tests {
     fn cleared_layer_slots_are_allowed_but_empty_tags_and_duplicates_are_not() {
         let scene = "[[scenes]]\npath = \"scene.rvescene\"\n";
         let settings = ProjectSettings::parse(&project(&format!(
-            "{scene}[layers]\nnames = [\"Default\", \"\", \"UI\", \"\"]\n"
+            "{scene}[layers]\nnames = [\"old_default\", \"old_ui\", \"\", \"FX\"]\n"
         )))
         .unwrap();
-        assert_eq!(settings.layers.names, ["Default", "", "UI", ""]);
+        assert_eq!(settings.layers.names, ["Default", "UI", "", "FX"]);
         let text = settings.to_toml().unwrap();
         assert_eq!(
             ProjectSettings::parse(&text).unwrap().layers.names,
@@ -839,7 +885,7 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("[tags]"), "{error}");
         let error = ProjectSettings::parse(&project(&format!(
-            "{scene}[layers]\nnames = [\"UI\", \"UI\"]\n"
+            "{scene}[layers]\nnames = [\"Default\", \"UI\", \"UI\"]\n"
         )))
         .unwrap_err();
         assert!(error.contains("[layers]"), "{error}");
@@ -881,8 +927,8 @@ mod tests {
             "[tags]\nnames = [\"Player\", \"Player\"]\n".to_owned(),
             "[tags]\nnames = [\"bad name\"]\n".to_owned(),
             "[tags]\nnames = [\"\"]\n".to_owned(),
-            "[layers]\nnames = [\"UI\", \"UI\"]\n".to_owned(),
-            format!("[layers]\nnames = [\"{long_name}\"]\n"),
+            "[layers]\nnames = [\"Default\", \"UI\", \"UI\"]\n".to_owned(),
+            format!("[layers]\nnames = [\"Default\", \"UI\", \"{long_name}\"]\n"),
         ];
         for section in sections {
             let error = ProjectSettings::parse(&format!("{scene}\n{section}")).unwrap_err();
@@ -925,6 +971,79 @@ mod tests {
                 collision_matrix: Default::default(),
             }
         );
+    }
+
+    #[test]
+    fn explicit_start_scene_and_developer_parse_and_round_trip() {
+        let settings = ProjectSettings::parse(
+            "id = \"demo-game\"\nname = \"Demo Game\"\ndeveloper = \"Liis17\"\nversion = \"1.2.3\"\nstart_scene = \"/levels/second.rvescene\"\n\
+             [[scenes]]\npath = \"levels/main.rvescene\"\n\
+             [[scenes]]\npath = \"levels/second.rvescene\"\nenabled = true\n",
+        )
+        .unwrap();
+
+        assert_eq!(settings.developer.as_deref(), Some("Liis17"));
+        assert_eq!(
+            settings.start_scene.as_deref(),
+            Some("/levels/second.rvescene")
+        );
+        assert_eq!(settings.starting_scene(), Some("/levels/second.rvescene"));
+        let serialized = settings.to_toml().unwrap();
+        assert_eq!(ProjectSettings::parse(&serialized).unwrap(), settings);
+    }
+
+    #[test]
+    fn old_projects_fall_back_to_first_enabled_scene_and_invalid_start_scenes_are_rejected() {
+        let legacy = ProjectSettings::parse(
+            "id = \"demo-game\"\nname = \"Demo Game\"\nversion = \"1.2.3\"\n\
+             [[scenes]]\npath = \"levels/menu.rvescene\"\nenabled = false\n\
+             [[scenes]]\npath = \"levels/main.rvescene\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy.start_scene, None);
+        assert_eq!(legacy.starting_scene(), Some("levels/main.rvescene"));
+
+        for (start_scene, scenes) in [
+            (
+                "levels/missing.rvescene",
+                "[[scenes]]\npath = \"levels/main.rvescene\"\n",
+            ),
+            (
+                "levels/main.rvescene",
+                "[[scenes]]\npath = \"levels/main.rvescene\"\nenabled = false\n[[scenes]]\npath = \"levels/other.rvescene\"\n",
+            ),
+            (
+                "levels/main.txt",
+                "[[scenes]]\npath = \"levels/main.rvescene\"\n",
+            ),
+        ] {
+            let error = ProjectSettings::parse(&format!(
+                "id = \"demo-game\"\nname = \"Demo Game\"\nversion = \"1.2.3\"\nstart_scene = \"{start_scene}\"\n{scenes}"
+            ))
+            .unwrap_err();
+            assert!(error.contains("start_scene"), "{error}");
+        }
+    }
+
+    #[test]
+    fn developer_must_be_a_safe_path_component_when_nonempty() {
+        for developer in [
+            "../outside",
+            "bad/name",
+            "bad name",
+            "CON:",
+            &"x".repeat(65),
+        ] {
+            let error = ProjectSettings::parse(&format!(
+                "id = \"demo-game\"\nname = \"Demo Game\"\ndeveloper = \"{developer}\"\nversion = \"1.2.3\"\n[[scenes]]\npath = \"scene.rvescene\"\n"
+            ))
+            .unwrap_err();
+            assert!(error.contains("developer"), "{developer}: {error}");
+        }
+        let empty = ProjectSettings::parse(
+            "id = \"demo-game\"\nname = \"Demo Game\"\ndeveloper = \"\"\nversion = \"1.2.3\"\n[[scenes]]\npath = \"scene.rvescene\"\n",
+        );
+        assert!(empty.is_ok());
     }
 
     #[test]

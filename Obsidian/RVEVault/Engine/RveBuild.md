@@ -36,6 +36,7 @@ macOS SDK — с host stable toolchain и Vulkan runtime из Homebrew.
 включённых сцен, их `[[assets]]`, внешние PNG-зависимости FBX через
 `Assets::model_dependencies`, заданный `BootstrapConfig.app_icon` и таблицы строк `[localization].tables` проекта; каждая таблица должна быть обычным файлом Assets и разбираться `StringTable::parse` ([[Engine/EngineGui#Локализация]]), иначе ошибка проекта с кодом 2. Каждый объявленный
 asset `.camerasettings` проверяется как UTF-8/TOML с диапазонами настроек до сборки; asset `.postprocess` проверяется тем же парсером `PostProcessSettings`, а его LUT `color_grading.lut` становится зависимостью того же владельца и архива и проверяется `CubeLut::parse`; `.rvephysmat` проверяется так же и пакуется вместе со сценой, которая на него ссылается. Asset `.glsl` проверяется `compile_screen_shader` для обеих стадий тем же кодом, что и renderer; ошибка отклоняет сборку с путём файла и номером строки ([[Engine/EngineScreenShaders]]).
+`ProjectSettings::parse` также проверяет, что явный `start_scene` входит во включённый список; builder сохраняет это поле в release `project.toml`, а сцены упаковывает по всему включённому списку.
 Иконка должна
 иметь расширение `.png` и успешно загружаться через `Assets::load_texture`.
 Неиспользуемые файлы каталога Assets не копируются.
