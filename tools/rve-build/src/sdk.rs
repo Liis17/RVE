@@ -262,6 +262,7 @@ pub(crate) fn build_sdk(
 
     let staging = TempDir::create(&output_parent, "rve-build-sdk")?;
     let root = player::repo_root()?;
+    let docs_directory = sdk_docs_directory(staging.path());
     #[cfg(target_os = "macos")]
     let binary_dir = {
         let contents = staging.path().join("RVE Editor.app/Contents");
@@ -300,6 +301,8 @@ pub(crate) fn build_sdk(
             rve_server: &rve_server,
             rve_crash_monitor: &rve_crash_monitor,
             rve_sdk: &root.join("engine/rve-sdk"),
+            docs: &root.join("engine-docs"),
+            docs_directory: &docs_directory,
             engine_version: env!("CARGO_PKG_VERSION"),
             abi_version: rve_sdk::abi::RVE_SCRIPT_ABI_VERSION,
             target: &current_target(),
@@ -341,12 +344,23 @@ struct SdkSources<'a> {
     rve_server: &'a Path,
     rve_crash_monitor: &'a Path,
     rve_sdk: &'a Path,
+    docs: &'a Path,
+    docs_directory: &'a Path,
     engine_version: &'a str,
     abi_version: u32,
     target: &'a str,
     dlss_enabled: bool,
     prebuilt_model_version: u32,
     prepared_audio_version: u32,
+}
+
+/// User documentation lives outside `Contents/MacOS`: codesign treats that folder as nested code.
+fn sdk_docs_directory(staging: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        staging.join("RVE Editor.app/Contents/Resources/docs")
+    } else {
+        staging.join("docs")
+    }
 }
 
 fn assemble_sdk_layout(staging: &Path, sources: &SdkSources<'_>) -> Result<(), BuildError> {
@@ -392,6 +406,7 @@ fn assemble_sdk_layout(staging: &Path, sources: &SdkSources<'_>) -> Result<(), B
         &sdk_directory.join("Cargo.toml"),
     )?;
     copy_directory(&sources.rve_sdk.join("src"), &sdk_directory.join("src"))?;
+    copy_directory(sources.docs, sources.docs_directory)?;
 
     let marker = format!(
         "engine_version = {:?}\nabi_version = {}\ntarget = {:?}\ndlss_enabled = {}\nprebuilt_model_version = {}\nprepared_audio_version = {}\n",
@@ -1033,7 +1048,12 @@ mod tests {
         )
         .unwrap();
         fs::write(sdk_source.join("target/ignored"), b"not packaged").unwrap();
+        let docs_source = source.join("engine-docs");
+        fs::create_dir_all(docs_source.join("scripting/lua")).unwrap();
+        fs::write(docs_source.join("README.md"), b"# Docs\n").unwrap();
+        fs::write(docs_source.join("scripting/lua/README.md"), b"# Lua\n").unwrap();
         fs::create_dir(&staging).unwrap();
+        let docs_directory = super::sdk_docs_directory(&staging);
 
         let toolchain = source.join("toolchain");
         fs::create_dir_all(toolchain.join("bin")).unwrap();
@@ -1085,6 +1105,8 @@ mod tests {
                 rve_server: &rve_server,
                 rve_crash_monitor: &rve_crash_monitor,
                 rve_sdk: &sdk_source,
+                docs: &docs_source,
+                docs_directory: &docs_directory,
                 engine_version: "0.1.0-test",
                 abi_version: 42,
                 target: &target,
@@ -1151,6 +1173,20 @@ mod tests {
             b"rustc"
         );
         assert!(!staging.join("rve-sdk/target").exists());
+        let expected_docs = if cfg!(target_os = "macos") {
+            staging.join("RVE Editor.app/Contents/Resources/docs")
+        } else {
+            staging.join("docs")
+        };
+        assert_eq!(docs_directory, expected_docs);
+        assert_eq!(
+            fs::read(expected_docs.join("README.md")).unwrap(),
+            b"# Docs\n"
+        );
+        assert_eq!(
+            fs::read(expected_docs.join("scripting/lua/README.md")).unwrap(),
+            b"# Lua\n"
+        );
         let marker = fs::read_to_string(staging.join("rve-sdk.toml")).unwrap();
         assert!(marker.contains("engine_version = \"0.1.0-test\""));
         assert!(marker.contains("abi_version = 42"));

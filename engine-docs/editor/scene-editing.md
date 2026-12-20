@@ -1,0 +1,72 @@
+# Scene editing and Inspector
+
+Build an object hierarchy in edit mode. The last selected object is active. Inspector and frame selection use that object.
+
+## Concepts
+
+Use **GameObject** to create an empty object, Camera, Directional Light, Point Light, Spot Light, Terrain, Environment or a mesh from an FBX. Only one Environment is available. Hierarchy also offers Cube, Pyramid, Sphere and Capsule primitives. First use creates reusable models under `Assets/RVE Primitives/`.
+
+## Reference
+
+### Hierarchy
+
+Select objects in Hierarchy or Scene. Drag a Hierarchy entry onto a parent to organize the subtree. Copy and duplicate include descendants. Deleting a parent also deletes its descendants.
+### Inspector
+
+Use Inspector for name, ID, active state, tag, layer and local Transform. Distinguish a display name from the ID used for references. Mark stationary objects Static. **Apply to children** extends the setting down the subtree. Clearing Static clears descendants. Change prefab static flags in the prefab.
+### Transform tools
+
+Choose **Move**, **Rotate** or **Scale**. Drag a handle along its axis. **Global** uses world axes and **Local** follows object orientation. **Snap** defaults to steps of 0.5 units, 15 degrees and 0.1 scale. Edit each step in the toolbar (minimum 0.001). Translation and rotation count steps from the grab point. Axis scaling rounds to multiples with a minimum of one step.
+### Add Component
+
+Use **Add Component** for supported components. Existing sections expose fields, asset pickers and removal where permitted. Transform is required. Undo and redo scene edits through Edit. Save after checking Game.
+
+| Inspector area | What to check |
+|---|---|
+| Camera | Active camera, cursor behavior, camera settings and post-processing assets. Configure anti-aliasing and screen shaders on assigned settings |
+| Mesh Renderer and LOD Group | Model, materials and detail levels. Select a material or shader in Project for Material Preview. Orbit by dragging and compare Plane, Cube and Sphere |
+| Lights and Environment | Choose the light type, adjust illumination and check Game. Use environment settings for the scene background |
+| Collider, Rigid Body, Character Controller | Check shape, motion and layer assignment together |
+| Audio Source, Audio Zone, Acoustic Shape and Acoustic Probes | Assign the clip or sound event, check attenuation and acoustic geometry. Use Bake acoustics after relevant changes |
+| Animator and Particle Emitter | Configure clips, markers and blend trees or emitter properties |
+| Network Identity and Network Transform | Review network identity and transform replication on networked objects |
+| UI Canvas | Choose a saved UI document and check visibility and layer |
+| Lua Script / Rust Script | Select a Lua asset or enter the registered Rust script name and click Add. Set declared parameters on the object. Numeric sliders require two distinct finite bounds |
+
+## Examples
+
+### Move the starter cube
+
+1. Select Cube in **Hierarchy**. In **Inspector**, change the Y position in **Transform** to 3.
+2. Choose **File → Save**. Check the transform under cube in main.rvescene.
+
+```toml
+[objects.transform]
+position = [0.0, 3.0, 0.0]
+```
+
+### Restore the jump binding
+
+1. In a copy of main.rvescene remove the existing Lua binding from Cube.
+2. Choose **Add Component → Lua Script**, select jump.lua, set height and duration and save. These values belong under the cube object.
+
+```toml
+[[objects.lite_scripts]]
+path = "/scripts/jump.lua"
+params = { height = 2.0, duration = 0.8 }
+```
+
+**Light a prop.** Open the starter scene, create a point light, set position to `(0, 3, 0)` and compare Game with the light enabled and disabled. Undo the last change and save.
+
+**Rebuild the starter script bindings.** In a copy of the starter scene, use objects without the corresponding binding or remove the old bindings first.
+
+1. Select cube. Choose Add Component → Lua Script → `/scripts/jump.lua` from `Assets/scripts`. Set height to 2 and duration to 0.8.
+2. Select camera. Choose Add Component → Rust Script, type `Orbit` and click Add. Set radius to 6, height to 2.2 and speed to 20. Save, allow the starter project's scripts to build and run Play.
+
+## Pitfalls
+
+Editing assigned camera settings can save the shared file immediately and rewrite TOML formatting and comments. Scene undo cannot be relied on to revert external files. In **Autosave found**, Restore opens recovered work and Discard rejects it. Use Save As to compare with the original.
+
+## See also
+
+[Shortcuts](shortcuts.md) · [Prefabs](prefabs.md) · [Terrain](terrain-tools.md) · [Play](play-mode.md)

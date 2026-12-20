@@ -1,0 +1,671 @@
+# Component catalog
+
+Attach a component with `[objects.component_name]` after its object's properties. Omission leaves the component absent. The values below are defaults unless marked required. Paths must be declared in `[[assets]]`.
+
+## Concepts
+
+Each pair shows a minimal declaration followed by a configured alternative. Insert one after the properties of a fresh `[[objects]]` entry with a unique ID. Declare each referenced file under its shown path. Use the camera example in place of the existing camera. Numbers must be finite. Vectors are arrays in XYZ order. Invalid component data rejects the document.
+
+## Reference
+
+### `camera`
+
+Select the initial viewpoint independently of object activity. See [rendering](../rendering/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `settings` | path | absent | .camerasettings projection and view |
+| `post_process` | path | absent | .postprocess effects |
+| `active` | bool | false | Select exactly one if multiple cameras exist |
+| `cursor` | table | {} | Startup cursor policy |
+| `cursor.hide_on_start` | bool | false | Hide cursor |
+| `cursor.lock_on_start` | bool | false | Lock cursor |
+| `screen_shaders` | tables | [] | Up to four passes in order |
+| `screen_shaders.shader` | path | required | Shader asset |
+| `screen_shaders.stage` | string | required | before_post or after_post |
+| `screen_shaders.enabled` | bool | true | Run pass |
+| `screen_shaders.params` | numbers | [] | Up to 16 values padded with zeros |
+
+```toml
+[objects.camera]
+```
+
+```toml
+[objects.camera]
+active = true
+[objects.camera.cursor]
+hide_on_start = true
+lock_on_start = true
+```
+
+### `directional_light`
+
+Use at most one sun per scene. See [rendering](../rendering/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `color` | RGB | [1,1,1] | Nonnegative linear light color |
+| `ambient` | RGB | [0.15,0.15,0.15] | Nonnegative ambient light |
+| `shadows` | bool | false | Cast shadows |
+| `shadow_distance` | number | 100 | Positive shadow reach |
+| `shadow_cascades` | integer | 4 | 1–4 shadow splits |
+
+```toml
+[objects.directional_light]
+```
+
+```toml
+[objects.directional_light]
+shadows = true
+shadow_distance = 60.0
+shadow_cascades = 3
+```
+
+### `point_light`
+
+Emit in all directions. See [rendering](../rendering/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `color` | RGB | [1,1,1] | Nonnegative linear light color |
+| `intensity` | number | 1 | Nonnegative brightness |
+| `range` | number | 10 | Positive reach |
+| `shadows` | bool | false | Cast shadows |
+
+```toml
+[objects.point_light]
+```
+
+```toml
+[objects.point_light]
+color = [1.0,0.5,0.2]
+range = 4.0
+```
+
+### `spot_light`
+
+Aim along local −Z. See [rendering](../rendering/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `color` | RGB | [1,1,1] | Nonnegative linear light color |
+| `intensity` | number | 1 | Nonnegative brightness |
+| `range` | number | 10 | Positive reach |
+| `shadows` | bool | false | Cast shadows |
+| `inner_angle_deg` | number | 20 | Positive full-strength cone angle up to outer angle |
+| `outer_angle_deg` | number | 30 | At most 90 degrees |
+
+```toml
+[objects.spot_light]
+```
+
+```toml
+[objects.spot_light]
+inner_angle_deg = 12.0
+outer_angle_deg = 25.0
+range = 18.0
+```
+
+### `environment`
+
+Choose exactly one sky source. Only one environment is allowed. See [rendering](../rendering/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `hdr` | path | absent | Radiance .hdr panorama |
+| `procedural` | table | absent | Generated sky |
+| `intensity` | number | 1 | Nonnegative environment brightness |
+| `skybox` | bool | true | Draw background |
+| `procedural.zenith_color` | RGB | required | Overhead color |
+| `procedural.horizon_color` | RGB | required | Horizon color |
+| `procedural.ground_color` | RGB | required | Lower hemisphere |
+| `procedural.sun_size_deg` | number | required | Sun angle above zero up to 180 degrees |
+| `procedural.sun_intensity` | number | required | Nonnegative sun brightness |
+
+```toml
+[objects.environment]
+hdr = "/skies/studio.hdr"
+```
+
+```toml
+[objects.environment]
+[objects.environment.procedural]
+zenith_color = [0.1,0.3,0.8]
+horizon_color = [0.7,0.8,1.0]
+ground_color = [0.2,0.2,0.2]
+sun_size_deg = 2.0
+sun_intensity = 4.0
+```
+
+### `mesh_renderer`
+
+Prepare [models and textures](assets.md) before assignment. See [rendering](../rendering/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `model` | path | required | FBX geometry |
+| `texture` | path | absent | PNG base color |
+| `materials` | paths | [] | One per part in import order, empty string retains slot |
+| `material` | table | absent | Override individual properties |
+| `material.base_color` | RGB | inherited | Albedo in 0–1 |
+| `material.emissive` | RGB | inherited | Nonnegative emission |
+| `material.metallic` | number | inherited | 0–1 metallic factor |
+| `material.roughness` | number | inherited | 0–1 roughness factor |
+| `material.wetness` | number | inherited | 0–1 wetness factor |
+| `material.ripple_strength` | number | inherited | 0–1 ripple strength factor |
+| `material.opacity` | number | inherited | 0–1 opacity factor |
+| `material.occlusion_strength` | number | inherited | 0–1 occlusion strength factor |
+| `material.alpha_mode` | string | inherited | opaque, mask or blend |
+| `material.alpha_cutoff` | number | inherited | 0–1 mask threshold only |
+| `material.double_sided` | bool | inherited | Draw back faces |
+| `material.normal_scale` | number | inherited | Normal map strength |
+| `material.normal_texture` | path | inherited | PNG normal map |
+| `material.metallic_roughness_texture` | path | inherited | PNG metallic roughness map |
+| `material.emissive_texture` | path | inherited | PNG emissive map |
+| `material.occlusion_texture` | path | inherited | PNG occlusion map |
+
+```toml
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+```
+
+```toml
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+[objects.mesh_renderer.material]
+base_color = [0.8,0.2,0.1]
+roughness = 0.6
+```
+
+### `lod_group`
+
+The base mesh covers near views. Switching uses 10% hysteresis. See [rendering](../rendering/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `levels` | tables | required | 1–6 increasingly distant models |
+| `levels.model` | path | required | Replacement FBX |
+| `levels.distance` | number | required | Positive strictly increasing threshold |
+| `levels.texture` | path | absent | PNG replacement |
+| `cull_distance` | number | absent | Hide beyond this distance above final threshold |
+
+```toml
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+[objects.lod_group]
+[[objects.lod_group.levels]]
+model = "/models/far.fbx"
+distance = 20.0
+```
+
+```toml
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+[objects.lod_group]
+cull_distance = 100.0
+[[objects.lod_group.levels]]
+model = "/models/far.fbx"
+distance = 20.0
+[[objects.lod_group.levels]]
+model = "/models/distant.fbx"
+distance = 60.0
+```
+
+### `terrain`
+
+Use an untranslated or translated static root with identity rotation and scale. See [Terrain](terrain.md). See [rendering](../rendering/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `terrain` | path | required | .rveterrain grid |
+| `casts_shadow` | bool | true | Include in shadow pass |
+
+```toml
+static = true
+[objects.terrain]
+terrain = "/terrain/hill.rveterrain"
+```
+
+```toml
+static = true
+[objects.terrain]
+terrain = "/terrain/hill.rveterrain"
+casts_shadow = false
+```
+
+### `animator`
+
+Requires a non-static skinned mesh. See [Animation](animation.md) for nested fields.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `clips` | paths | [] | Additional FBX motions with distinct stems |
+| `default_motion` | string | absent | Nonempty startup motion |
+| `play_on_start` | bool | true | Start automatically |
+| `looping` | bool | true | Repeat playback |
+| `speed` | number | 1 | Nonnegative playback rate |
+| `blend_trees` | tables | [] | Named parameter blends |
+| `matching` | tables | [] | Motion matching definitions |
+| `markers` | tables | [] | Timed clip events |
+| `marker_min_weight` | number | 0.5 | 0–1 minimum event weight |
+
+```toml
+[objects.mesh_renderer]
+model = "/models/worm.fbx"
+[objects.animator]
+```
+
+```toml
+[objects.mesh_renderer]
+model = "/models/worm.fbx"
+[objects.animator]
+clips = ["/anims/worm_curl.fbx"]
+default_motion = "worm_curl"
+looping = false
+```
+
+### `particle_emitter`
+
+Pairs specify ordered minimum and maximum values. See [rendering](../rendering/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `capacity` | integer | 256 | 1–262144 additive or 1–65536 alpha particles |
+| `blend` | string | additive | additive or alpha |
+| `seed` | u32 | 1 | Random sequence |
+| `shape` | table | point | Spawn geometry |
+| `shape.kind` | string | required | point, sphere, cone or box |
+| `shape.radius` | number | required | Nonnegative for sphere and cone |
+| `shape.angle` | number | required | Cone half-angle 0–π/2 radians |
+| `shape.half_extents` | vec3 | required | Nonnegative box half sizes |
+| `rate` | number | 10 | Nonnegative particles per second |
+| `duration` | number | 1 | Positive cycle seconds |
+| `looping` | bool | true | Repeat cycle |
+| `bursts` | tables | [] | Scheduled emissions |
+| `bursts.time` | number | required | From zero to below duration |
+| `bursts.count` | u32 | required | Positive particle count |
+| `lifetime` | pair | [1,2] | Positive seconds |
+| `speed` | pair | [0,1] | Nonnegative initial speed |
+| `size` | pair | [0.1,0.2] | Nonnegative initial size |
+| `rotation` | pair | [0,0] | Initial angle |
+| `angular_velocity` | pair | [0,0] | Spin rate |
+| `gravity` | vec3 | [0,0,0] | Acceleration |
+| `drag` | number | 0 | Nonnegative damping |
+| `color_over_life` | tables | [] | Up to four color keys |
+| `color_over_life.time` | number | required | Strictly increasing 0–1 |
+| `color_over_life.color` | RGBA | required | Nonnegative RGB and alpha 0–1 |
+| `size_over_life` | tables | [] | Up to four size keys |
+| `size_over_life.time` | number | required | Strictly increasing 0–1 |
+| `size_over_life.size` | number | required | Nonnegative size |
+| `texture` | path | absent | PNG atlas |
+| `flipbook` | table | {} | Atlas playback |
+| `flipbook.columns` | integer | 1 | 1–16 across |
+| `flipbook.rows` | integer | 1 | 1–16 down |
+| `flipbook.frames_per_second` | number | 0 | Nonnegative playback rate |
+| `soft_distance` | number | 0 | Nonnegative intersection fade distance |
+| `collision` | table | absent | Enable collisions |
+| `collision.restitution` | number | 0.5 | Bounce 0–1 |
+| `collision.friction` | number | 0.2 | Sliding resistance 0–1 |
+| `collision.thickness` | number | 0.02 | Nonnegative contact thickness |
+
+```toml
+[objects.particle_emitter]
+```
+
+```toml
+[objects.particle_emitter]
+rate = 0.0
+looping = false
+bursts = [{time=0.0,count=40}]
+speed = [1.0,3.0]
+```
+
+### `collider`
+
+Mesh shapes require a mesh renderer. See [physics](../physics/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `shape` | string | box | box, sphere, capsule, convex_mesh or triangle_mesh |
+| `half_extents` | vec3 | [0.5,0.5,0.5] | Positive box half sizes |
+| `radius` | number | 0.5 | Positive sphere or capsule radius |
+| `height` | number | 1 | Positive capsule height |
+| `offset` | vec3 | [0,0,0] | Local center |
+| `trigger` | bool | false | Report overlap only |
+| `friction` | number | 0.5 | Nonnegative contact friction |
+| `restitution` | number | 0 | Bounce 0–1 |
+| `material` | path | absent | .rvephysmat replaces both coefficients |
+
+```toml
+[objects.collider]
+```
+
+```toml
+[objects.collider]
+shape = "sphere"
+radius = 0.75
+trigger = true
+```
+
+### `rigid_body`
+
+Dynamic bodies require a root and exclude triangle meshes. Static objects allow only static bodies. See [physics](../physics/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `kind` | string | dynamic | dynamic, static or kinematic |
+| `mass` | number | 1 | Positive body mass |
+| `linear_damping` | number | 0 | Nonnegative translation damping |
+| `angular_damping` | number | 0.05 | Nonnegative spin damping |
+| `gravity_scale` | number | 1 | Signed gravity multiplier |
+| `lock_rotation` | bool | false | Prevent rotation |
+
+```toml
+[objects.collider]
+[objects.rigid_body]
+```
+
+```toml
+[objects.collider]
+[objects.rigid_body]
+mass = 8.0
+linear_damping = 0.1
+lock_rotation = true
+```
+
+### `character_controller`
+
+Use on a non-static object without a collider or rigid body. See [physics](../physics/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `radius` | number | 0.35 | Positive capsule radius |
+| `height` | number | 1.1 | Positive capsule height |
+| `step_height` | number | 0.3 | Nonnegative step limit |
+| `max_slope_deg` | number | 45 | Walkable slope strictly between 0 and 90 degrees |
+| `snap_distance` | number | 0.2 | Nonnegative ground snap |
+| `skin` | number | 0.02 | Nonnegative contact margin |
+| `push_strength` | number | 1 | Nonnegative body push |
+| `use_gravity` | bool | false | Apply gravity |
+| `gravity_scale` | number | 1 | Nonnegative gravity multiplier |
+| `jump_height` | number | 1 | Nonnegative jump height |
+
+```toml
+[objects.character_controller]
+```
+
+```toml
+[objects.character_controller]
+use_gravity = true
+step_height = 0.25
+jump_height = 1.4
+```
+
+### `audio_source`
+
+Place the source at the object origin. See [audio](../audio/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `clip` | path | required | WAV, Ogg or .rvesound |
+| `group` | string | effects | music, effects or ambient bus |
+| `volume` | number | 1 | Gain 0–4 |
+| `looping` | bool | false | Repeat clip |
+| `play_on_start` | bool | false | Start on load |
+| `spatial_blend` | number | 0 | 0 for 2D through 1 for positional sound |
+| `min_distance` | number | 1 | Positive near distance |
+| `max_distance` | number | 30 | Far distance above minimum |
+| `rolloff` | string | inverse | inverse or linear attenuation |
+| `pitch` | number | 1 | Playback multiplier above 0 through 4 |
+| `force_mono` | bool | false | Mix to mono |
+| `stream` | bool | false | Stream audio |
+| `fade_in` | number | 0 | Fade duration 0–60 seconds |
+| `params` | table | {} | Numeric parameters for .rvesound only |
+
+```toml
+[objects.audio_source]
+clip = "/audio/hum.wav"
+```
+
+```toml
+[objects.audio_source]
+clip = "/audio/wind.ogg"
+group = "ambient"
+looping = true
+play_on_start = true
+fade_in = 2.0
+```
+
+### `audio_zone`
+
+Use the default half-unit box or supply all dimensions for the chosen shape. See [audio](../audio/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `shape` | table | box | Local region |
+| `shape.kind` | string | required | box, sphere or line |
+| `shape.half_extents` | vec3 | [0.5,0.5,0.5] | Box half sizes 0–10000 when using default shape |
+| `shape.radius` | number | required | Sphere radius 0–10000 |
+| `shape.start` | vec3 | required | Line start |
+| `shape.end` | vec3 | required | Line end |
+| `margin` | number | 0 | Border width 0–10000 |
+| `loop` | path | absent | Looping audio |
+| `rules` | tables | [] | Up to 32 scattered events |
+| `rules.event` | path | required | .rvesound event |
+| `rules.per_minute` | number | required | Rate 0–600 |
+| `rules.burst` | integer | required | Count 0–64 |
+| `rules.height` | number | required | Vertical placement 0–10000 |
+
+```toml
+[objects.audio_zone]
+```
+
+```toml
+[objects.audio_zone]
+shape = {kind="sphere", radius=12.0}
+loop = "/audio/wind.ogg"
+rules = [{event="/audio/birds.rvesound", per_minute=8.0, burst=2, height=1.5}]
+```
+
+### `acoustic_shape`
+
+Dimensions cannot exceed 10000. See [audio](../audio/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `shape` | string | box | box, sphere or capsule |
+| `half_extents` | vec3 | [0.5,0.5,0.5] | Positive box half sizes |
+| `radius` | number | 0.5 | Positive sphere or capsule radius |
+| `height` | number | 1 | Positive capsule height |
+| `offset` | vec3 | [0,0,0] | Local center |
+| `material` | path | absent | .rveacoustic surface |
+| `group` | string | empty | Acoustic group name |
+| `role` | string | absent | detail or proxy, requires group and defaults to detail when grouped |
+
+```toml
+[objects.acoustic_shape]
+```
+
+```toml
+[objects.acoustic_shape]
+half_extents = [2.0,3.0,0.2]
+group = "building"
+role = "proxy"
+```
+
+### `acoustic_probes`
+
+Limit the XZ grid to 65536 probes. Each axis has ceil(full size / spacing) + 1 samples. See [audio](../audio/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `half_extents` | vec3 | required | Positive volume half sizes up to 10000 |
+| `spacing` | number | required | Positive grid interval up to 10000 |
+| `height` | number | required | Probe height 0–10000 |
+
+```toml
+[objects.acoustic_probes]
+half_extents = [1.0,1.0,1.0]
+spacing = 1.0
+height = 1.0
+```
+
+```toml
+[objects.acoustic_probes]
+half_extents = [12.0,3.0,8.0]
+spacing = 1.5
+height = 1.2
+```
+
+### `network_identity`
+
+Identify an object for replication. See [networking](../networking/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `authority` | string | server | server or owner controls updates |
+| `always_relevant` | bool | false | Keep relevant regardless of distance |
+
+```toml
+[objects.network_identity]
+```
+
+```toml
+[objects.network_identity]
+authority = "owner"
+always_relevant = true
+```
+
+### `network_transform`
+
+Requires identity and a non-static object. See [networking](../networking/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `sync_position` | bool | true | Replicate translation |
+| `sync_rotation` | bool | true | Replicate orientation |
+| `sync_scale` | bool | false | Replicate scale |
+| `send_rate_hz` | integer | 20 | 1–60 updates per second |
+| `interpolate` | bool | true | Smooth incoming transforms |
+| `interpolation_delay_ms` | integer | 100 | Buffer 0–1000 ms |
+| `snap_distance` | number | 5 | Positive teleport threshold |
+
+```toml
+[objects.network_identity]
+[objects.network_transform]
+```
+
+```toml
+[objects.network_identity]
+[objects.network_transform]
+send_rate_hz = 30
+interpolation_delay_ms = 80
+sync_scale = true
+```
+
+### `ui_canvas`
+
+Attach a UI document. See [ui](../ui/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `document` | path | required | .rveui layout |
+| `visible` | bool | true | Show initially |
+| `layer` | i32 | inherited | Override document draw layer |
+
+```toml
+[objects.ui_canvas]
+document = "/ui/hud.rveui"
+```
+
+```toml
+[objects.ui_canvas]
+document = "/ui/menu.rveui"
+visible = false
+layer = 10
+```
+
+### `lite_scripts`
+
+Repeat the array entry for each Lua script. See [scripting](../scripting/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `path` | path | required | Lua source |
+| `enabled` | bool | true | Run script |
+| `params` | table | {} | Named booleans, integers, floats, strings, object references such as `{object="view"}` or arrays |
+
+```toml
+[[objects.lite_scripts]]
+path = "/scripts/rotate.lua"
+```
+
+```toml
+[[objects.lite_scripts]]
+path = "/scripts/rotate.lua"
+params = {speed=24.0}
+```
+
+### `heavy_scripts`
+
+Register [Intro](animation.md) or [Marker](prefabs.md) in the project library. See [scripting](../scripting/README.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `name` | string | required | Registered Rust factory |
+| `enabled` | bool | true | Run script |
+| `params` | table | {} | Named booleans, integers, floats, strings, object references such as `{object="view"}` or arrays |
+
+```toml
+[[objects.heavy_scripts]]
+name = "Intro"
+```
+
+```toml
+[[objects.heavy_scripts]]
+name = "Marker"
+enabled = true
+```
+
+## Examples
+
+Append either block to the [minimal scene](scene-files.md).
+
+### Steady emission
+
+```toml
+[[objects]]
+id = "dust"
+[objects.transform]
+position = [0.0, 0.0, -4.0]
+[objects.particle_emitter]
+rate = 8.0
+```
+
+### Flash with a short burst
+
+```toml
+[[objects]]
+id = "flash"
+[objects.transform]
+position = [0.0, 0.0, -5.0]
+[objects.point_light]
+color = [1.0, 0.4, 0.1]
+range = 4.0
+[objects.particle_emitter]
+looping = false
+rate = 0.0
+bursts = [{ time = 0.0, count = 80 }]
+shape = { kind = "sphere", radius = 0.2 }
+speed = [1.0, 3.0]
+gravity = [0.0, -3.0, 0.0]
+size_over_life = [{ time = 0.0, size = 1.0 }, { time = 1.0, size = 0.0 }]
+```
+
+## Pitfalls
+
+A new table changes the destination of following keys. Put object flags before components and component settings before nested tables. Declare files once even when several objects share them.
+
+## See also
+
+[Scene files](scene-files.md) · [Assets](assets.md)

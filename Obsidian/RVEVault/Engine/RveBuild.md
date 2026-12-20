@@ -16,8 +16,8 @@ dev-режиме. Инструмент является внешним crate wor
 `.github/scripts/select_sdk_release.py` по графу зависимостей Cargo из
 `affected_packages.py` решает, нужна ли сборка: выпуск нужен при изменении
 `rve-editor`, `rve-build`, `rve-player`, `rve-sdk` или их зависимостей, общих
-настроек сборки и файлов CI и скриптов выпуска. Документация, примеры и независимые
-инструменты пропускаются. Windows SDK собирается MSVC с bundled GNU toolchain;
+настроек сборки, файлов CI и скриптов выпуска, а также пользовательской документации `engine-docs/`.
+Остальная документация, примеры и независимые инструменты пропускаются. Windows SDK собирается MSVC с bundled GNU toolchain;
 macOS SDK — с host stable toolchain и Vulkan runtime из Homebrew.
 `package_sdk_release.py` создаёт `rve-windows.zip` с корнем `sdk-verified/`
 или `rve-macos.zip` с корнем `RVE Editor.app/`. После копирования библиотеки Steamworks в SDK
@@ -272,9 +272,9 @@ SDK-режим не обращается к `CARGO_MANIFEST_DIR` и исходн
 Команда собирает editor, builder, монитор падений, Play-плеер, а также отдельные Release и Debug шаблоны дистрибутива для Player и Server. Play-плеер SDK остаётся оптимизированным и не заменяет Debug-дистрибутив. Пути executable берутся из Cargo JSON. Кэши изолированы в `build/sdk-player`
 и `build/sdk-tools`. На Windows каждому Cargo build передаётся явный target вместе
 с `-C target-feature=+crt-static`, поэтому флаг не затрагивает host proc macros.
-SDK содержит восемь executable (builder, editor, `rve-player`, `rve-player-dev`, `rve-player-debug`, `rve-server`, `rve-server-debug` и `rve-crash-monitor`), marker, гостевой `rve-sdk/Cargo.toml` и `src/**`.
+SDK содержит восемь executable (builder, editor, `rve-player`, `rve-player-dev`, `rve-player-debug`, `rve-server`, `rve-server-debug` и `rve-crash-monitor`), marker, гостевой `rve-sdk/Cargo.toml` и `src/**`, а также копию `engine-docs/` в `docs/` ([[Engine/EngineDocs]]).
 На macOS они находятся в `RVE Editor.app/Contents/MacOS`, Vulkan loader/MoltenVK
-и ICD — в `Contents/Resources/Engine`. Публикация атомарная без замены output.
+и ICD — в `Contents/Resources/Engine`, документация — в `Contents/Resources/docs`, вне вложенного кода для `codesign`. `package_sdk_release.py` не упаковывает SDK без `docs/README.md`. Публикация атомарная без замены output.
 
 Для Windows автономного guest build подходит rustup toolchain
 `stable-x86_64-pc-windows-gnu --profile minimal`; её sysroot получают через

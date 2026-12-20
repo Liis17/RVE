@@ -88,7 +88,9 @@ class PackageSelectionTests(unittest.TestCase):
 
     def test_non_build_documents_and_empty_diff_skip_rust_checks(self):
         self.assertEqual(self.select(["README.md", "AGENTS.md", "LICENSE",
-                                      "Obsidian/RVEVault/.obsidian/app.json"]), [])
+                                      "Obsidian/RVEVault/.obsidian/app.json",
+                                      "engine-docs/README.md",
+                                      "engine-docs/rendering/frame.png"]), [])
         self.assertEqual(self.select([]), [])
 
     def test_shared_or_unrecognized_files_select_every_package(self):
