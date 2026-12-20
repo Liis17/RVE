@@ -69,6 +69,7 @@ fn main() {
             vulkan_sdk,
             with_server,
             server_only,
+            profile,
             compression,
         }) => match player::build_distribution(
             &project_dir,
@@ -77,6 +78,7 @@ fn main() {
             with_server,
             server_only,
             compression,
+            profile,
         ) {
             Ok(()) => 0,
             Err(error) => {

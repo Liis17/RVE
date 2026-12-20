@@ -1734,6 +1734,78 @@ fn build_player_menu_item_queues_the_action() {
 }
 
 #[test]
+fn player_settings_debug_and_cancel_hit_the_real_modal_without_starting_a_job() {
+    let mut harness = Harness::new();
+    let root = std::env::temp_dir().join(format!(
+        "rve-build-dialog-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+    std::fs::write(root.join("project.rveproject"),
+        "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n").unwrap();
+    harness.state.project = Some(OpenProject::open(&root).unwrap());
+    let mut dock = default_layout();
+    let new_settings = || crate::build::BuildSettings {
+        folder: root.join("builds").display().to_string(),
+        with_server: true,
+        profile: crate::build::BuildProfile::Release,
+        tool_error: None,
+        debug_error: None,
+        error: None,
+    };
+    let mut frame = |harness: &mut Harness, events: Vec<Event>| {
+        let input = harness.input(events);
+        let mut out = harness
+            .ctx
+            .run_ui(input, |ui| super::show(ui, &mut harness.state, &mut dock));
+        out.textures_delta.clear();
+        out.shapes
+    };
+    let mut click = |h: &mut Harness, text: &str| {
+        // The first sizing pass of a fresh modal is invisible.
+        frame(h, Vec::new());
+        let shapes = frame(h, Vec::new());
+        let at = find_text(&shapes, text).unwrap_or_else(|| panic!("{text} not shown"));
+        frame(h, vec![Event::PointerMoved(at)]);
+        frame(h, vec![button(at, PointerButton::Primary, true)]);
+        frame(h, vec![button(at, PointerButton::Primary, false)]);
+    };
+    harness.state.build_settings = Some(new_settings());
+    click(&mut harness, "Debug");
+    assert_eq!(
+        harness.state.build_settings.as_ref().unwrap().profile,
+        crate::build::BuildProfile::Debug
+    );
+    click(&mut harness, "Cancel");
+    assert!(harness.state.build_settings.is_none() && harness.state.actions.is_empty());
+    harness.state.build_settings = Some(new_settings());
+    click(&mut harness, "Debug");
+    click(&mut harness, "Build");
+    if !cfg!(any(windows, target_os = "macos")) {
+        assert!(harness.state.actions.is_empty() && harness.state.build_settings.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    assert_eq!(
+        harness.state.actions,
+        [Action::BuildPlayerAt {
+            output: root
+                .join("builds")
+                .join(&harness.state.project.as_ref().unwrap().settings.id),
+            with_server: true,
+            profile: crate::build::BuildProfile::Debug,
+        }]
+    );
+    assert!(harness.state.build.is_none());
+    assert!(!root.join("builds").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn new_project_menu_item_queues_the_action() {
     let mut harness = Harness::new();
     let mut dock = default_layout();

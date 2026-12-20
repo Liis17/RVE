@@ -22,14 +22,13 @@ macOS SDK — с host stable toolchain и Vulkan runtime из Homebrew.
 `package_sdk_release.py` создаёт `rve-windows.zip` с корнем `sdk-verified/`
 или `rve-macos.zip` с корнем `RVE Editor.app/`. На macOS упаковка и распаковка
 через `ditto` сохраняют права исполняемых файлов и симлинки toolchain.
-Скрипт распаковывает архив во временный каталог и проверяет `scripts` и `build`
-на шаблоне New Project при PATH только с системными каталогами платформы.
+Скрипт распаковывает архив во временный каталог и проверяет `scripts`, Release и Debug (включая сервер) на шаблоне New Project при PATH только с системными каталогами платформы. После переноса пакетов проверяются запуск самих бинарников, путь к bootstrap и признак dev-console; `--run-player` дополнительно проверяет два кадра на машине с Vulkan и графической сессией.
 После успеха обеих платформ `publish` скачивает проверенные архивы и публикует
 оба в одном обычном GitHub Release `sdk-<полный SHA>` с отметкой latest;
 повторный запуск заменяет assets того же релиза. При падении одной платформы
-публикация не выполняется. Проверка не запускает GUI или GPU.
+публикация не выполняется. По умолчанию для проверок не нужен рабочий GPU.
 
-`rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server | --server-only] [--compression none|lz4|zstd]` читает
+`rve-build build <project-dir> --output <dir> [--debug] [--vulkan-sdk <dir>] [--with-server | --server-only] [--compression none|lz4|zstd]` читает
 `project.rveproject` и `bootstrap.rves`, открывает `<project>/Assets` через
 `ResourceSystem` в `SourceMode::Loose`, затем проверяет каждую включённую сцену с
 помощью `SceneDocument`. Выключенные сцены не открываются. В сборку попадают файлы
@@ -221,7 +220,7 @@ tools/rve-build/src/project.rs валидирует каждый использ�
 `rve-build` не генерирует отдельный player crate. Режим определяется наличием
 `rve-sdk.toml` рядом с исполняемым файлом `rve-build`.
 
-Без маркера используется checkout-режим. Distribution flavor собирает пакеты
+Без маркера используется checkout-режим. В профиле Release (по умолчанию) distribution flavor собирает пакеты
 `rve-player` и `rve-crash-monitor` одним вызовом `cargo build --release --locked -p rve-player -p rve-crash-monitor
 --no-default-features --features rve-player/crash-dumps,rve-crash-monitor/server` и задаёт `CARGO_TARGET_DIR=<checkout>/build/player`; dev flavor
 собирает default features (включая `crash-dumps`) вместе с монитором в `build/player-dev`. Для Windows-проекта с
@@ -230,7 +229,7 @@ tools/rve-build/src/project.rs валидирует каждый использ�
 Cargo `compiler-artifact`; вывод сообщает `rebuilt` или `up to date` по полю `fresh`
 этого артефакта.
 
-Выделенный checkout-сервер `rve-server` собирается командой `cargo build --release --locked -p rve-server -p rve-crash-monitor --no-default-features --features rve-server/crash-dumps,rve-crash-monitor/server` в `build/server`, без dev-console, DLSS и FBX. SDK-сборка сервера дополнительно включает `rve-server/fbx`, чтобы `rve-server --project` в SDK мог читать FBX. В SDK сервер копируется как соседний executable `rve-server` (`rve-server.exe` на Windows), монитор — рядом с ним.
+В Release выделенный checkout-сервер `rve-server` собирается командой `cargo build --release --locked -p rve-server -p rve-crash-monitor --no-default-features --features rve-server/crash-dumps,rve-crash-monitor/server` в `build/server`, без dev-console, DLSS и FBX. SDK-сборка сервера дополнительно включает `rve-server/fbx`, чтобы `rve-server --project` в SDK мог читать FBX. В SDK сервер копируется как соседний executable `rve-server` (`rve-server.exe` на Windows), монитор — рядом с ним.
 
 С маркером используется SDK-режим: `rve-sdk.toml` разбирается как TOML и содержит
 `engine_version`, `abi_version`, `target`, `dlss_enabled`, `prebuilt_model_version` и
@@ -241,7 +240,7 @@ Cargo `compiler-artifact`; вывод сообщает `rebuilt` или `up to d
 `RVE_SCRIPT_ABI_MIN_VERSION..=RVE_SCRIPT_ABI_VERSION`, чтобы загружать v3-модули с
 таблицей скриптов предыдущей версии. `target` должен совпадать с парой `ARCH-OS`, например
 `x86_64-windows` или `aarch64-macos`. Команды `run` и `build` выбирают соответственно
-соседний `rve-player-dev[.exe]` и `rve-player[.exe]`. Отсутствующий player,
+соседний `rve-player-dev[.exe]` и `rve-player[.exe]` (Release) или `rve-player-debug[.exe]` (Debug). При отсутствии Debug-шаблона обновлённый сборщик явно отклоняет Debug: Release и Play не подменяют запрошенный профиль. Отсутствующий player,
 ошибка TOML, несовпадение ABI, платформы, версии готовой модели или RVEAUDIO завершают команду операционной ошибкой. `sdk` записывает текущие версии форматов; SDK player без поля версии или с другой версией нельзя использовать для `build`. Сообщение называет версию формата, которую читает SDK player, и версию, требуемую `rve-build`. `run` не проверяет версии готовых ресурсов, потому что dev-player читает FBX и исходные WAV/Ogg.
 SDK-режим не обращается к `CARGO_MANIFEST_DIR` и исходникам checkout.
 
@@ -252,11 +251,10 @@ SDK-режим не обращается к `CARGO_MANIFEST_DIR` и исходн
 содержать `bin/cargo` и `bin/rustc` (на Windows `.exe`) и целиком копируется в
 `toolchain/`. `--no-rust-toolchain` предназначен для CI и пакетов без autobuild.
 
-Команда пересобирает release editor, builder, оба player, `rve-server` и монитор падений (SDK-сборка монитора идёт отдельным вызовом, `rve-crash-monitor` кладётся рядом с игроком); distribution player без
-console. Пути executable берутся из Cargo JSON. Кэши изолированы в `build/sdk-player`
+Команда собирает editor, builder, монитор падений, Play-плеер, а также отдельные Release и Debug шаблоны дистрибутива для Player и Server. Play-плеер SDK остаётся оптимизированным и не заменяет Debug-дистрибутив. Пути executable берутся из Cargo JSON. Кэши изолированы в `build/sdk-player`
 и `build/sdk-tools`. На Windows каждому Cargo build передаётся явный target вместе
 с `-C target-feature=+crt-static`, поэтому флаг не затрагивает host proc macros.
-SDK содержит шесть executable (builder, editor, `rve-player`, `rve-player-dev`, `rve-server` и `rve-crash-monitor`), marker, гостевой `rve-sdk/Cargo.toml` и `src/**`.
+SDK содержит восемь executable (builder, editor, `rve-player`, `rve-player-dev`, `rve-player-debug`, `rve-server`, `rve-server-debug` и `rve-crash-monitor`), marker, гостевой `rve-sdk/Cargo.toml` и `src/**`.
 На macOS они находятся в `RVE Editor.app/Contents/MacOS`, Vulkan loader/MoltenVK
 и ICD — в `Contents/Resources/Engine`. Публикация атомарная без замены output.
 
@@ -277,8 +275,8 @@ Apple Command Line Tools; `rve-build scripts` запускает `xcode-select -
 Если `project.rveproject` содержит `heavy_scripts`, каталог обязан содержать
 `Cargo.toml` с lib-target `crate-type = ["cdylib"]`. Сборщик читает Cargo metadata,
 затем выполняет `cargo build --lib --manifest-path ... --message-format=json` без
-`--locked` и с `CARGO_TARGET_DIR=<project>/.rve/target`; для `build` добавляется
-`--release`, а `run` использует debug-профиль. Библиотека выбирается из
+`--locked` и с `CARGO_TARGET_DIR=<project>/.rve/target`; для Release добавляется
+`--release`, а `build --debug` и `run` используют профиль Cargo dev. Библиотека выбирается из
 `compiler-artifact` по package id из metadata, имени target, kind `cdylib` и
 расширению текущей платформы. Cargo.lock скриптов остаётся в зоне проекта.
 
@@ -309,13 +307,25 @@ developer console из checkout `build/player-dev` или `rve-player-dev[.exe]`
 dev-вариант показывает developer console внутри окна. Cargo-команда
 `cargo run -p rve-player` использует default feature и включает её. Монитор падений в этой раскладке не собирается: нужна отдельная `cargo build -p rve-crash-monitor`, иначе игра пишет предупреждение `[crash]` и работает без дампов.
 
-Команда `build` собирает release cdylib и checkout distribution-player без developer
+Без флагов профиля команда `build` собирает release cdylib и checkout distribution-player без developer
 console либо использует соседний distribution player из SDK, затем копирует
 исполняемый файл в релиз и библиотеку в `Engine/` под фиксированным именем
 `game_scripts.dll` (Windows) или `libgame_scripts.dylib` (macOS). Windows executable,
 `Engine/` и `Assets/` размещаются рядом; на macOS executable входит в
 `<name>.app/Contents/MacOS`, а `Engine/` и `Assets/` находятся в
 `Contents/Resources`.
+
+Профиль `build --debug` использует ту же раскладку дистрибутива, архивы и валидацию.
+Игрок запускается у тестера без редактора, Rust, параметра `--project` или связи с редактором.
+Игра, её heavy-скрипты и запрошенный сервер собираются с профилем Cargo dev; только
+игрок получает существующую feature `rve-player/dev-console` (консоль на физической клавише Backquote).
+В SDK им соответствуют отдельные шаблоны `rve-player-debug` и `rve-server-debug`.
+Имя игры и упакованного сервера не меняются. Для обеих платформ экспорт нативный:
+Windows создаёт Windows-пакет, macOS создаёт macOS-пакет.
+При `RVE_BUILD_PROGRESS=1` сборщик сообщает редактору границы этапов в stderr
+строками `RVE_BUILD_STAGE:<этап>` (`prepare`, `scripts` при наличии heavy-скриптов,
+`runtime`, `assets`, `package`). Это текущая работа, а не оценка времени и не результат:
+успешный выход процесса означает, что публикация каталога завершена.
 
 На Windows AppIcon преобразуется в ICO с PNG payload; каждая сторона не больше 256
 пикселей. Иконка применяется к копии executable через `BeginUpdateResourceW`,

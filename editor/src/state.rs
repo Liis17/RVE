@@ -2,7 +2,7 @@
 
 use crate::asset_watch::AssetChanges;
 use crate::assets_fs::{AssetEntry, AssetKind};
-use crate::build::{BuildJob, ScriptGeneration, ScriptsJob};
+use crate::build::{BuildJob, BuildProfile, BuildSettings, ScriptGeneration, ScriptsJob};
 use crate::console::ConsoleLog;
 use crate::external_editor::ExternalEditor;
 use crate::icons::IconCache;
@@ -70,12 +70,13 @@ pub enum Action {
     /// Отразить собственную файловую операцию в дереве Project.
     RefreshTree,
     AssetsRelocated,
-    /// Выбрать каталог и собрать релиз проекта через `rve-build`; сцена сохраняется заранее.
+    /// Открыть настройки экспорта, не сохраняя сцену до подтверждения.
     BuildPlayer {
         with_server: bool,
     },
-    /// Собрать релиз в явно заданный каталог без системного диалога.
+    /// После подтверждения собрать игру в итоговый каталог без системного диалога.
     BuildPlayerAt {
+        profile: BuildProfile,
         output: PathBuf,
         with_server: bool,
     },
@@ -397,7 +398,9 @@ pub struct EditorState {
     pub pick_cache: PickCache,
     /// Объект, чьи overrides ждут подтверждения переноса в префаб.
     pub apply_prompt: Option<String>,
-    /// Идущая сборка релиза; одновременно — не больше одной.
+    pub build_settings: Option<BuildSettings>,
+    pub build_profile: BuildProfile,
+    /// Идущая сборка игры; одновременно — не больше одной.
     pub build: Option<BuildJob>,
     /// Хвост вывода последней/текущей сборки для MCP build_status.
     pub build_output_tail: Vec<String>,
@@ -536,6 +539,8 @@ impl EditorState {
             pending_frame: None,
             models: HashMap::new(),
             pick_cache: PickCache::default(),
+            build_settings: None,
+            build_profile: BuildProfile::Release,
             build: None,
             build_output_tail: Vec::new(),
             build_succeeded: None,
@@ -1028,6 +1033,11 @@ impl EditorState {
         self.inspected_asset = None;
         self.material_preview_asset = None;
         self.preview_requested = false;
+    }
+
+    /// Настройки и запущенный экспорт блокируют остальные команды редактора.
+    pub fn player_build_modal_open(&self) -> bool {
+        self.build.is_some() || self.build_settings.is_some()
     }
 
     /// Есть ли несохранённые правки сцены или списка тяжёлых префабов.

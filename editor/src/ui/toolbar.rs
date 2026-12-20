@@ -23,7 +23,8 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     // Команды numpad забираются всегда: при модальном окне или вводе текста они отбрасываются.
     let view_commands = std::mem::take(&mut state.view_commands);
     // Модальное окно перекрывает указатель, но не клавиатуру: правки за ним запрещены.
-    if state.unsaved_prompt.is_some()
+    if state.player_build_modal_open()
+        || state.unsaved_prompt.is_some()
         || state.project_dialog.is_some()
         || state.recovery_prompt.is_some()
         || state.apply_prompt.is_some()
@@ -230,7 +231,7 @@ fn show_menus(
         }
         ui.add_enabled_ui(
             !state.is_playing() && !state.recent_projects.is_empty(),
-            |ui| ui.menu_button("Open Recent", |ui| super::recent_projects(ui, state)),
+            |ui| ui.menu_button("Open Recent", |ui| super::recent_projects(ui, state, true)),
         );
         if ui
             .add_enabled(editing, egui::Button::new("Open Scene…"))
@@ -252,7 +253,7 @@ fn show_menus(
         ui.separator();
         if ui
             .add_enabled(
-                editing && state.build.is_none(),
+                editing && !state.pending_play && state.build.is_none(),
                 egui::Button::new("Build Player…"),
             )
             .clicked()
@@ -261,7 +262,7 @@ fn show_menus(
         }
         if ui
             .add_enabled(
-                editing && state.build.is_none(),
+                editing && !state.pending_play && state.build.is_none(),
                 egui::Button::new("Build Player with Server…"),
             )
             .clicked()

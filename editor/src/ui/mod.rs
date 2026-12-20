@@ -8,6 +8,7 @@ pub mod hierarchy;
 pub mod inspector;
 pub mod material_preview;
 pub mod pad_presets;
+mod player_build;
 pub mod preferences;
 pub mod profiler;
 pub mod project_panel;
@@ -27,6 +28,13 @@ use crate::layout::EditorTabs;
 use crate::layout::Tab;
 use crate::state::{Action, AssetDrag, EditorState};
 use egui_dock::DockState;
+
+/// Editor scrollbars reserve room instead of intercepting clicks on the content's right edge.
+pub(crate) fn editor_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| style.spacing.scroll = egui::style::ScrollStyle::solid());
+    ctx
+}
 
 /// Единый цвет выделения элементов Project и Hierarchy, не меняет тему остальных панелей.
 const ITEM_SELECTION: egui::Color32 = egui::Color32::from_rgb(0x70, 0x4b, 0x34);
@@ -81,7 +89,8 @@ pub(super) fn scene_camera_input(
     state: &mut EditorState,
     dock: &mut DockState<Tab>,
 ) {
-    let blocked = state.is_playing()
+    let blocked = state.player_build_modal_open()
+        || state.is_playing()
         || state.console_open
         || ctx.any_popup_open()
         || ctx.memory(|memory| memory.top_modal_layer().is_some())
@@ -133,6 +142,29 @@ fn focus_border_stroke(appearance: crate::settings::AppearanceSettings) -> egui:
 }
 
 pub fn show_with_mcp(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    dock: &mut DockState<Tab>,
+    preferences: &mut preferences::Preferences,
+    mcp_settings: &crate::settings::McpSettings,
+    mcp_status: &crate::mcp::McpStatus,
+) {
+    if state.player_build_modal_open() {
+        // Many editor widgets handle raw keyboard events in addition to widget responses.
+        // Leave this frame's input to the modal only (including its editable output path).
+        let ctx = ui.ctx().clone();
+        let events = ctx.input_mut(|input| std::mem::take(&mut input.events));
+        ui.scope_builder(egui::UiBuilder::new().disabled(), |ui| {
+            show_workspace(ui, state, dock, preferences, mcp_settings, mcp_status);
+        });
+        ctx.input_mut(|input| input.events = events);
+        player_build::show(&ctx, state);
+    } else {
+        show_workspace(ui, state, dock, preferences, mcp_settings, mcp_status);
+    }
+}
+
+fn show_workspace(
     ui: &mut egui::Ui,
     state: &mut EditorState,
     dock: &mut DockState<Tab>,
@@ -209,6 +241,9 @@ pub fn show_with_mcp(
         crate::layout::show_dock(ui, state, dock);
     }
 
+    if state.player_build_modal_open() {
+        return; // Other dialogs must not steal input or replace the build modal.
+    }
     show_unsaved_prompt(ui.ctx(), state);
     show_apply_prompt(ui.ctx(), state);
     show_recovery_prompt(ui.ctx(), state);
@@ -509,7 +544,7 @@ fn show_welcome(ui: &mut egui::Ui, state: &mut EditorState) {
             ui.add_space(16.0);
             ui.label("Recent Projects");
             ui.add_space(4.0);
-            recent_projects(ui, state);
+            recent_projects(ui, state, false);
         }
     });
 }
@@ -606,7 +641,7 @@ pub(crate) fn prefab_drop_zone(ui: &mut egui::Ui, text: &str) -> Option<String> 
 
 /// Список недавних проектов. Отсутствующие проекты помечены и недоступны;
 /// Remove Missing убирает их из списка.
-pub(crate) fn recent_projects(ui: &mut egui::Ui, state: &mut EditorState) {
+pub(crate) fn recent_projects(ui: &mut egui::Ui, state: &mut EditorState, menu: bool) {
     let is_project = |dir: &std::path::Path| dir.join("project.rveproject").is_file();
     let mut any_missing = false;
     for dir in &state.recent_projects {
@@ -619,7 +654,9 @@ pub(crate) fn recent_projects(ui: &mut egui::Ui, state: &mut EditorState) {
         };
         if ui.add_enabled(exists, egui::Button::new(label)).clicked() {
             state.actions.push(Action::OpenProjectAt(dir.clone()));
-            ui.close();
+            if menu {
+                ui.close();
+            }
         }
     }
     if any_missing && ui.button("Remove Missing").clicked() {
@@ -641,6 +678,9 @@ fn show_unsaved_prompt(ctx: &egui::Context, state: &mut EditorState) {
         ui.set_max_width(360.0);
         ui.heading("Unsaved changes");
         ui.label(format!("Сохранить изменения в {name}?"));
+        if matches!(prompt.then, Action::BuildPlayerAt { .. }) {
+            ui.weak("Discard builds from the last save; your edits stay open.");
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button("Save").clicked() {
