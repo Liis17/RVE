@@ -412,4 +412,16 @@ mod tests {
         assert!(error.contains("rve-missing"), "{error}");
         assert!(decode_video_audio(Path::new("/rve-missing/splash.mp4")).is_err());
     }
+
+    /// Файл без дорожек проходит через классы AVFoundation и даёт ошибку, а не панику.
+    #[test]
+    fn file_without_tracks_is_an_error() {
+        let path = std::env::temp_dir().join(format!("rve-not-video-{}.mp4", std::process::id()));
+        std::fs::write(&path, b"not a video").unwrap();
+        let opened = VideoReader::open(&path).map(|_| ());
+        let audio = decode_video_audio(&path).map(|audio| audio.is_some());
+        let _ = std::fs::remove_file(&path);
+        assert!(opened.is_err());
+        assert!(!matches!(audio, Ok(true)));
+    }
 }

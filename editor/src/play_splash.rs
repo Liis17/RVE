@@ -149,9 +149,10 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn image_item_paints_its_background_and_texture_and_a_click_skips_it() {
-        let root = std::env::temp_dir().join(format!("rve-play-splash-{}", std::process::id()));
+    /// Проект с одной картинкой сплешскрина на зелёном фоне.
+    fn image_project(name: &str) -> (std::path::PathBuf, OpenProject) {
+        let root =
+            std::env::temp_dir().join(format!("rve-play-splash-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Assets/splash")).unwrap();
         std::fs::create_dir_all(root.join("Assets/scenes")).unwrap();
@@ -167,6 +168,12 @@ mod tests {
         )
         .unwrap();
         let project = OpenProject::open(&root).unwrap();
+        (root, project)
+    }
+
+    #[test]
+    fn image_item_paints_its_background_and_texture_and_a_click_skips_it() {
+        let (root, project) = image_project("paint");
         let mut splash = PlaySplash::new(&project.settings.splash, &project.resource_handle());
         splash.update(Instant::now());
 
@@ -194,6 +201,41 @@ mod tests {
         assert!(!splash.is_finished());
         splash.skip();
         assert!(splash.is_finished());
+        drop(project);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn play_session_stays_paused_until_the_splash_screens_end() {
+        let (root, project) = image_project("pause");
+        let document = engine_scene::SceneDocument::parse(
+            "scene.rvescene",
+            "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+        )
+        .unwrap();
+        let mut state = crate::state::EditorState::new(None);
+        state.play =
+            Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
+        let splash = PlaySplash::new(&project.settings.splash, &project.resource_handle());
+        state.begin_play_splash(splash);
+
+        let now = Instant::now();
+        assert!(state.advance_play_splash(now));
+        assert!(state.play.as_ref().unwrap().is_paused());
+
+        state.play_splash.as_mut().unwrap().skip();
+        assert!(!state.advance_play_splash(now));
+        assert!(state.play_splash.is_none());
+        assert!(!state.play.as_ref().unwrap().is_paused());
+
+        // Stop во время показа убирает и показ.
+        state.play = None;
+        state.play_splash = Some(PlaySplash::new(
+            &project.settings.splash,
+            &project.resource_handle(),
+        ));
+        assert!(!state.advance_play_splash(now));
+        assert!(state.play_splash.is_none());
         drop(project);
         let _ = std::fs::remove_dir_all(root);
     }

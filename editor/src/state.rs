@@ -545,6 +545,36 @@ impl EditorState {
         self.hierarchy_rename_focus = None;
     }
 
+    /// Начинает показ сплешскринов перед сценой Play. Сессия стоит на паузе до конца показа,
+    /// поэтому звук `play_on_start` и шаги скриптов не идут под сплешскринами.
+    pub fn begin_play_splash(&mut self, splash: crate::play_splash::PlaySplash) {
+        if let Some(play) = self.play.as_mut() {
+            play.set_paused(true);
+            self.play_splash = Some(splash);
+        }
+    }
+
+    /// Продвигает показ сплешскринов к `now`; по его окончании снимает паузу сессии.
+    /// Возвращает `true`, пока показ идёт.
+    pub fn advance_play_splash(&mut self, now: std::time::Instant) -> bool {
+        if self.play.is_none() {
+            self.play_splash = None;
+            return false;
+        }
+        let Some(splash) = self.play_splash.as_mut() else {
+            return false;
+        };
+        splash.update(now);
+        if !splash.is_finished() {
+            return true;
+        }
+        self.play_splash = None;
+        if let Some(play) = self.play.as_mut() {
+            play.set_paused(false);
+        }
+        false
+    }
+
     /// Конец Play-сессии для геймпадов: вибрация останавливается, пады читаются как отпущенные.
     /// Сам backend остаётся открытым для следующей сессии.
     pub fn end_play_gamepads(&mut self) {

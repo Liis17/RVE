@@ -2092,7 +2092,9 @@ impl EditorApp {
                     return;
                 }
                 self.state.enter_play(session);
-                self.state.play_splash = splash;
+                if let Some(splash) = splash {
+                    self.state.begin_play_splash(splash);
+                }
                 self.state.play_cursor.reset();
                 play_cursor::focus_game_tab(&mut self.dock);
                 self.state.log.info("Play");
@@ -2668,19 +2670,7 @@ impl EditorApp {
         let pads_accepted = ui_accepting;
         apply_play_scene_request(&mut self.state);
         apply_play_platform_requests(&mut self.state, run_play_file_dialog);
-        if self.state.play.is_none()
-            || self
-                .state
-                .play_splash
-                .as_ref()
-                .is_some_and(crate::play_splash::PlaySplash::is_finished)
-        {
-            self.state.play_splash = None;
-        }
-        if let Some(splash) = self.state.play_splash.as_mut() {
-            splash.update(Instant::now());
-        }
-        let splash_shown = self.state.play_splash.is_some();
+        let splash_shown = self.state.advance_play_splash(Instant::now());
         let play_error = self
             .state
             .play
@@ -2780,11 +2770,13 @@ impl EditorApp {
         output.textures_delta.clear();
 
         // Пропущенный кадр не показал обновление, поэтому он повторяется.
+        // Сплешскрины идут при сессии на паузе, но им тоже нужны кадры.
         let playing_now = self
             .state
             .play
             .as_ref()
-            .is_some_and(|play| !play.is_paused());
+            .is_some_and(|play| !play.is_paused())
+            || self.state.play_splash.is_some();
         let size = window.inner_size();
         let skipped = status == FrameStatus::Skipped && size.width != 0 && size.height != 0;
         // Превью проигрывается без Play: кадры нужны, пока оно идёт.
