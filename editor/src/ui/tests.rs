@@ -5054,3 +5054,56 @@ fn scene_model_drag_places_once_at_snapped_preview_position_and_undo_removes_it(
     assert!(h.scene_mut().undo());
     assert_eq!(h.scene().document().objects.len(), count);
 }
+
+#[test]
+fn new_pad_preset_dialog_creates_the_file_and_opens_it_in_the_pad_presets_window() {
+    use project_panel::ProjectDialog;
+    let fixture = ProjectFixture::new("");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    h.state.project_dialog = Some(ProjectDialog::NewPadPreset {
+        folder: String::new(),
+        name: "Hit".into(),
+    });
+    let input = h.input(vec![key(egui::Key::Enter)]);
+    let state = &mut h.state;
+    let mut output = h
+        .ctx
+        .run_ui(input, |ui| project_panel::show_dialog(ui.ctx(), state));
+    output.textures_delta.clear();
+    assert!(fixture.0.join("Assets/Hit.rvepadpreset").is_file());
+    assert_eq!(
+        h.state.pad_preset.as_ref().map(|doc| doc.path.as_str()),
+        Some("Hit.rvepadpreset")
+    );
+    assert!(h.state.pad_preset_requested);
+
+    // The window draws the preset and a dirty preset blocks opening another one.
+    h.panel(Vec::new(), super::pad_presets::show);
+    fixture.write_asset("Other.rvepadpreset", "");
+    h.state.pad_preset.as_mut().unwrap().preset.name = "Changed".into();
+    h.state.open_pad_preset("Other.rvepadpreset");
+    assert_eq!(
+        h.state.pad_preset.as_ref().unwrap().path,
+        "Hit.rvepadpreset"
+    );
+}
+
+#[test]
+fn pad_preset_test_outside_play_holds_a_backend_session_until_the_preset_ends() {
+    let mut h = Harness::new();
+    let mut preset = engine_input::PadPreset::new(
+        engine_input::new_guid(),
+        "Hit".into(),
+        rve_sdk::GamepadKind::DualSense,
+    );
+    preset.length = 0.05;
+    h.state.test_pad_preset(std::sync::Arc::new(preset.clone()));
+    assert!(h.state.pad_test_session);
+    assert!(h.state.gamepads.as_ref().unwrap().preset_playing(1));
+
+    h.state.stop_pad_preset_test();
+    assert!(!h.state.pad_test_session);
+    assert!(!h.state.gamepads.as_ref().unwrap().preset_playing(1));
+    assert!(!h.state.tick_pad_preset_test());
+}

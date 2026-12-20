@@ -18,8 +18,8 @@ pub use mapper::{
 pub use preset::{
     BUILT_IN_DEVICES, CurveKey, CustomDevice, Interpolation, MAX_PRESET_SECONDS,
     PAD_PRESET_EXTENSION, PadPreset, PlayState, PlayerLightsKey, PresetCache, PresetChannel,
-    PresetFrame, PresetTrack, PresetTrigger, TriggerEffectKey, TriggerMode, new_guid, play_state,
-    sample_curve,
+    PresetFrame, PresetTrack, PresetTrigger, TriggerEffectKey, TriggerMode, device_capabilities,
+    new_guid, play_state, sample_curve,
 };
 pub use translate::MapperEvent;
 

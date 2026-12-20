@@ -44,7 +44,7 @@
 ## Связи
 
 - [[Engine/EngineRuntime]] — опрос и доставка на scene-потоке.
-- [[Engine/RveEditor]] — опрос в `PlaySession`, общий бэкенд редактора и вибрация Play.
+- [[Engine/RveEditor]] — опрос в `PlaySession`, общий бэкенд редактора, вибрация Play и окно Pad Presets.
 - [[Engine/EngineScript]] — `ScriptInput::set_pad`, действия, Lua-API и очередь вибрации.
 - [[Engine/RveSdk]] — гостевой API, коды ABI v11 и управление падами ABI v33.
 - [[Engine/EngineProject]] — секция `[input.gamepad]` и имена источников.

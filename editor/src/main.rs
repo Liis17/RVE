@@ -23,6 +23,7 @@ mod layout;
 mod materials;
 mod mcp;
 mod new_project;
+mod pad_preset_edit;
 mod play;
 mod play_cursor;
 mod play_network;

@@ -22,10 +22,12 @@ pub enum Tab {
     Profiler,
     UiEditor,
     MaterialPreview,
+    /// Окно пресетов геймпада `.rvepadpreset`.
+    PadPresets,
 }
 
 impl Tab {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Scene,
         Self::Game,
         Self::Hierarchy,
@@ -38,6 +40,7 @@ impl Tab {
         Self::Profiler,
         Self::UiEditor,
         Self::MaterialPreview,
+        Self::PadPresets,
     ];
 
     pub fn title(self) -> &'static str {
@@ -54,6 +57,7 @@ impl Tab {
             Self::Profiler => "Profiler",
             Self::UiEditor => "UI Editor",
             Self::MaterialPreview => "Material Preview",
+            Self::PadPresets => "Pad Presets",
         }
     }
 }
@@ -82,6 +86,15 @@ impl TabViewer for EditorTabs<'_> {
     type Tab = Tab;
 
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
+        if *tab == Tab::PadPresets
+            && self
+                .state
+                .pad_preset
+                .as_ref()
+                .is_some_and(crate::pad_preset_edit::PadPresetDocument::is_dirty)
+        {
+            return "Pad Presets *".into();
+        }
         if *tab == Tab::UiEditor
             && self
                 .state
@@ -122,6 +135,7 @@ impl TabViewer for EditorTabs<'_> {
                 crate::ui_editor::show(ui, self.state);
             }
             Tab::MaterialPreview => ui::material_preview::show(ui, self.state),
+            Tab::PadPresets => ui::pad_presets::show(ui, self.state),
         }
     }
 
@@ -148,10 +162,15 @@ mod tests {
                 .iter_all_tabs()
                 .filter(|(_, open)| **open == tab)
                 .count();
-            // Scene Assets, Project Prefabs, Project Settings and UI Editor open from menus.
+            // Scene Assets, Project Prefabs, Project Settings, UI Editor and Pad Presets open
+            // from menus.
             let optional = matches!(
                 tab,
-                Tab::SceneAssets | Tab::ProjectPrefabs | Tab::ProjectSettings | Tab::UiEditor
+                Tab::SceneAssets
+                    | Tab::ProjectPrefabs
+                    | Tab::ProjectSettings
+                    | Tab::UiEditor
+                    | Tab::PadPresets
             );
             let expected = usize::from(!optional);
             assert_eq!(count, expected, "{tab:?}");

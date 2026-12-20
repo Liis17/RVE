@@ -227,6 +227,27 @@ pub(crate) struct SceneMaterialDrag {
     pub part: usize,
 }
 
+/// Настройки кнопки Test окна Pad Presets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PadTestSettings {
+    /// Слот 1–4 или 0 для всех падов.
+    pub pad: u8,
+    /// Задержка перед началом, в секундах.
+    pub delay: f32,
+    /// Сколько раз подряд проиграть пресет.
+    pub repeats: u32,
+}
+
+impl Default for PadTestSettings {
+    fn default() -> Self {
+        Self {
+            pad: 0,
+            delay: 0.0,
+            repeats: 1,
+        }
+    }
+}
+
 pub struct EditorState {
     pub ui_document: Option<crate::ui_editor::CanvasEditor>,
     pub ui_pending_path: Option<String>,
@@ -273,8 +294,17 @@ pub struct EditorState {
     pub play_in_process: bool,
     /// Действие, отложенное до выхода Play-процесса: выход или смена проекта.
     pub play_deferred: Option<Action>,
-    /// The editor's gamepad backend, created by the first Play and kept across Play sessions.
+    /// The editor's gamepad backend, created by the first Play or preset test and kept across
+    /// sessions.
     pub gamepads: Option<GamepadBackend>,
+    /// Пресет геймпада, открытый в окне Pad Presets.
+    pub pad_preset: Option<crate::pad_preset_edit::PadPresetDocument>,
+    /// Показать окно Pad Presets на следующем кадре.
+    pub pad_preset_requested: bool,
+    pub pad_test: PadTestSettings,
+    /// Тест пресета вне in-process Play держит сессию бэкенда: пады зарегистрированы, опрос идёт
+    /// каждый кадр, пока пресет играет.
+    pub pad_test_session: bool,
     pub scripts_path: Option<PathBuf>,
     /// Недавние проекты из настроек пользователя, последний открытый — первым.
     pub recent_projects: Vec<PathBuf>,
@@ -434,6 +464,10 @@ impl EditorState {
             play_in_process: false,
             play_deferred: None,
             gamepads: None,
+            pad_preset: None,
+            pad_preset_requested: false,
+            pad_test: PadTestSettings::default(),
+            pad_test_session: false,
             scripts_path,
             recent_projects: Vec::new(),
             library: None,
@@ -581,6 +615,88 @@ impl EditorState {
         if let Some(gamepads) = self.gamepads.as_mut() {
             gamepads.end_session();
         }
+    }
+
+    /// Открывает пресет геймпада в окне Pad Presets. Несохранённые правки другого пресета не
+    /// теряются: окно остаётся на нём, а в журнал пишется ошибка.
+    pub fn open_pad_preset(&mut self, path: &str) {
+        self.pad_preset_requested = true;
+        if self
+            .pad_preset
+            .as_ref()
+            .is_some_and(|document| document.path == path)
+        {
+            return;
+        }
+        if let Some(document) = self.pad_preset.as_ref()
+            && document.is_dirty()
+        {
+            self.log.error(format!(
+                "{} не сохранён: сохраните или перечитайте его перед открытием {path}",
+                document.path
+            ));
+            return;
+        }
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        match crate::pad_preset_edit::PadPresetDocument::open(&project.assets_dir, path) {
+            Ok(document) => self.pad_preset = Some(document),
+            Err(error) => self.log.error(error),
+        }
+    }
+
+    /// Запускает пресет на паде из настроек теста. Вне in-process Play начинается сессия
+    /// бэкенда, которую `tick_pad_preset_test` закрывает, когда пресет доиграл.
+    pub fn test_pad_preset(&mut self, preset: std::sync::Arc<engine_input::PadPreset>) {
+        let tuning = self
+            .project
+            .as_ref()
+            .map(|project| crate::play::gamepad_tuning(&project.settings.input.gamepad))
+            .unwrap_or_default();
+        let gamepads = crate::play::editor_gamepads(&mut self.gamepads, tuning);
+        if self.play.is_none() && !self.pad_test_session {
+            gamepads.begin_session(tuning);
+            self.pad_test_session = true;
+        }
+        let PadTestSettings {
+            pad,
+            delay,
+            repeats,
+        } = self.pad_test;
+        gamepads.play_preset(pad, preset, delay, repeats);
+    }
+
+    /// Останавливает тест пресета; сессия теста закрывается и возвращает пады к умолчанию.
+    pub fn stop_pad_preset_test(&mut self) {
+        let Some(gamepads) = self.gamepads.as_mut() else {
+            return;
+        };
+        if self.pad_test_session {
+            gamepads.end_session();
+            self.pad_test_session = false;
+        } else {
+            gamepads.stop_preset(0);
+        }
+    }
+
+    /// Кадр теста вне Play: опрашивает пады и закрывает сессию, когда ни один пресет не играет.
+    /// Возвращает `true`, пока тест идёт.
+    pub fn tick_pad_preset_test(&mut self) -> bool {
+        if !self.pad_test_session {
+            return false;
+        }
+        let Some(gamepads) = self.gamepads.as_mut() else {
+            self.pad_test_session = false;
+            return false;
+        };
+        gamepads.poll();
+        if (1..=4).any(|pad| gamepads.preset_playing(pad)) {
+            return true;
+        }
+        gamepads.end_session();
+        self.pad_test_session = false;
+        false
     }
 
     /// Курсор над изображением сцены: ввод Play-режима относится к игре.
@@ -898,6 +1014,7 @@ impl EditorState {
         self.project_splash = None;
         self.ui_document = None;
         self.ui_pending_path = None;
+        self.pad_preset = None;
         self.materials = MaterialLibrary::default();
         self.inspected_asset = None;
         self.material_preview_asset = None;

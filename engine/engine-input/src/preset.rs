@@ -18,6 +18,26 @@ pub const BUILT_IN_DEVICES: [GamepadKind; 3] = [
     GamepadKind::SteamDeck,
 ];
 
+/// Capability bits of a built-in device; 0 for other kinds.
+pub fn device_capabilities(kind: GamepadKind) -> u32 {
+    use rve_sdk::abi::{
+        RVE_PAD_CAP_ADAPTIVE_TRIGGERS, RVE_PAD_CAP_LIGHT, RVE_PAD_CAP_PLAYER_LIGHTS,
+        RVE_PAD_CAP_RUMBLE, RVE_PAD_CAP_TOUCHPAD, RVE_PAD_CAP_TRIGGER_RUMBLE,
+    };
+    match kind {
+        GamepadKind::DualSense => {
+            RVE_PAD_CAP_RUMBLE
+                | RVE_PAD_CAP_LIGHT
+                | RVE_PAD_CAP_PLAYER_LIGHTS
+                | RVE_PAD_CAP_ADAPTIVE_TRIGGERS
+                | RVE_PAD_CAP_TOUCHPAD
+        }
+        GamepadKind::Xbox => RVE_PAD_CAP_RUMBLE | RVE_PAD_CAP_TRIGGER_RUMBLE,
+        GamepadKind::SteamDeck => RVE_PAD_CAP_RUMBLE,
+        _ => 0,
+    }
+}
+
 /// One pad preset as stored in a `.rvepadpreset` file.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -383,6 +403,13 @@ impl PadPreset {
         Ok(())
     }
 
+    /// Capability bits of the target device: the known set of a built-in device or the listed
+    /// capabilities of a custom one.
+    pub fn capabilities(&self) -> u32 {
+        self.built_in_device()
+            .map_or_else(|| self.custom_capabilities(), device_capabilities)
+    }
+
     /// Capability bits of a custom device; 0 for a built-in device.
     pub fn custom_capabilities(&self) -> u32 {
         self.custom.as_ref().map_or(0, |custom| {
@@ -555,6 +582,27 @@ pub fn new_guid() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capabilities_come_from_the_built_in_device_or_the_custom_list() {
+        use rve_sdk::abi::{RVE_PAD_CAP_ADAPTIVE_TRIGGERS, RVE_PAD_CAP_LIGHT, RVE_PAD_CAP_RUMBLE};
+        let guid = "0123456789abcdef0123456789abcdef".to_owned();
+        let dualsense = PadPreset::new(guid.clone(), "P".to_owned(), GamepadKind::DualSense);
+        assert_ne!(dualsense.capabilities() & RVE_PAD_CAP_ADAPTIVE_TRIGGERS, 0);
+        let xbox = PadPreset::new(guid.clone(), "P".to_owned(), GamepadKind::Xbox);
+        assert_eq!(xbox.capabilities() & RVE_PAD_CAP_LIGHT, 0);
+        let mut custom = PadPreset::new(guid, "P".to_owned(), GamepadKind::Xbox);
+        custom.device = "Pad".to_owned();
+        custom.custom = Some(CustomDevice {
+            name: "Pad".to_owned(),
+            capabilities: vec!["Rumble".to_owned(), "Light".to_owned()],
+            ..CustomDevice::default()
+        });
+        assert_eq!(
+            custom.capabilities(),
+            RVE_PAD_CAP_RUMBLE | RVE_PAD_CAP_LIGHT
+        );
+    }
 
     #[test]
     fn preset_cache_reads_each_path_once_and_remembers_failures() {

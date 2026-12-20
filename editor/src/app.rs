@@ -51,6 +51,8 @@ const PREVIEW_POLL: Duration = Duration::from_millis(30);
 const BUILD_POLL: Duration = Duration::from_millis(50);
 /// Как часто дренировать очередь геймпадов вне Play: без этого события копятся до следующего Play.
 const IDLE_GAMEPAD_POLL: Duration = Duration::from_secs(1);
+/// Шаг опроса геймпадов вне Play, пока играет тест пресета: время пресета идёт в опросе.
+const PAD_TEST_POLL: Duration = Duration::from_millis(16);
 /// Как часто забирать готовый захват `capture_view`, пока задача активна.
 const CAPTURE_POLL: Duration = Duration::from_millis(16);
 
@@ -2016,6 +2018,8 @@ impl EditorApp {
         let network_summary = network.as_ref().map(|plan| plan.summary.clone());
         let tuning = gamepad_tuning(&project.settings.input.gamepad);
         editor_gamepads(&mut self.state.gamepads, tuning).begin_session(tuning);
+        // Play забирает сессию бэкенда у теста пресета.
+        self.state.pad_test_session = false;
         let mut ui_images = None;
         let player_save_path = player_save_path(&project.root);
         let mut save_warning = None;
@@ -3825,7 +3829,9 @@ impl WindowHandler for EditorApp {
             window.request_redraw();
         }
         // Вне Play очередь геймпадов дренируется без доставки в скрипты; в Play опрос идёт в кадре.
+        // Тест пресета вне Play опрашивает пады сам, пока пресет играет.
         if self.state.play.is_none()
+            && !self.state.tick_pad_preset_test()
             && let Some(gamepads) = self.state.gamepads.as_mut()
         {
             gamepads.discard_events();
@@ -3874,8 +3880,14 @@ impl WindowHandler for EditorApp {
             .scripts_job
             .is_some()
             .then(|| Instant::now() + BUILD_POLL);
-        let idle_pads = (self.state.play.is_none() && self.state.gamepads.is_some())
-            .then(|| Instant::now() + IDLE_GAMEPAD_POLL);
+        let idle_pads = (self.state.play.is_none() && self.state.gamepads.is_some()).then(|| {
+            let step = if self.state.pad_test_session {
+                PAD_TEST_POLL
+            } else {
+                IDLE_GAMEPAD_POLL
+            };
+            Instant::now() + step
+        });
         let capture = self
             .state
             .mcp_capture
