@@ -312,6 +312,7 @@ pub struct EditorState {
     /// Показать окно Pad Presets на следующем кадре.
     pub pad_preset_requested: bool,
     pub pad_test: PadTestSettings,
+    pub pad_wizard: Option<crate::pad_preset_edit::Wizard>,
     /// Тест пресета вне in-process Play держит сессию бэкенда: пады зарегистрированы, опрос идёт
     /// каждый кадр, пока пресет играет.
     pub pad_test_session: bool,
@@ -481,6 +482,7 @@ impl EditorState {
             pad_preset: None,
             pad_preset_requested: false,
             pad_test: PadTestSettings::default(),
+            pad_wizard: None,
             pad_test_session: false,
             scripts_path,
             recent_projects: Vec::new(),
@@ -698,6 +700,7 @@ impl EditorState {
 
     /// Останавливает тест пресета; сессия теста закрывается и возвращает пады к умолчанию.
     pub fn stop_pad_preset_test(&mut self) {
+        self.pad_wizard = None;
         self.pad_test.live_lights = false;
         self.pad_test.live_triggers = false;
         let Some(gamepads) = self.gamepads.as_mut() else {

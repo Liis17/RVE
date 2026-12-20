@@ -61,6 +61,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(16));
             }
+            if available {
+                device_wizard(ui, state, preset);
+            }
             let old_pad = state.pad_test.pad;
             ui.group(|ui| {
                 ui.set_min_width(ui.available_width());
@@ -143,6 +146,168 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         }
     }
     state.pad_preset = Some(document);
+}
+
+fn device_wizard(ui: &mut egui::Ui, state: &mut EditorState, preset: &mut PadPreset) {
+    use pad_preset_edit::Wizard;
+    const TARGETS: &[&str] = &[
+        "a",
+        "b",
+        "x",
+        "y",
+        "back",
+        "guide",
+        "start",
+        "leftstick",
+        "rightstick",
+        "leftshoulder",
+        "rightshoulder",
+        "dpup",
+        "dpdown",
+        "dpleft",
+        "dpright",
+        "leftx",
+        "lefty",
+        "rightx",
+        "righty",
+        "lefttrigger",
+        "righttrigger",
+        "touchpad",
+        "misc1",
+    ];
+    let Some(pads) = &mut state.gamepads else {
+        return;
+    };
+    if state.pad_wizard.is_none() {
+        if ui.button("Add device…").clicked() {
+            state.pad_wizard = Some(Wizard {
+                devices: pads.joysticks(),
+                ..Default::default()
+            });
+        }
+        return;
+    }
+    let Some(mut w) = state.pad_wizard.take() else {
+        return;
+    };
+    let mut done = false;
+    ui.group(|ui| {
+        ui.strong("Add device");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Refresh").clicked() {
+                pads.cancel_capture();
+                w = Wizard {
+                    devices: pads.joysticks(),
+                    ..Default::default()
+                };
+            }
+            if ui.button("Cancel").clicked() {
+                done = true;
+            }
+        });
+        if w.devices.is_empty() {
+            ui.label("Connect a joystick and refresh.");
+            return;
+        }
+        let old = w.selected;
+        egui::ComboBox::from_label("Joystick")
+            .selected_text(&w.devices[old].name)
+            .show_ui(ui, |ui| {
+                for (i, d) in w.devices.iter().enumerate() {
+                    ui.selectable_value(&mut w.selected, i, format!("{} · #{}", d.name, d.id));
+                }
+            });
+        if old != w.selected {
+            pads.cancel_capture();
+            w.listening = false;
+            w.bindings.clear();
+            w.target = 0;
+            w.error = None;
+        }
+        let previous = w.target;
+        egui::ComboBox::from_label("Control")
+            .selected_text(TARGETS[w.target])
+            .show_ui(ui, |ui| {
+                for (i, &t) in TARGETS.iter().enumerate() {
+                    let binding = w.bindings.get(t).map(String::as_str).unwrap_or("—");
+                    ui.selectable_value(&mut w.target, i, format!("{t}   {binding}"));
+                }
+            });
+        if previous != w.target {
+            pads.cancel_capture();
+            w.listening = false;
+        }
+        let target = TARGETS[w.target];
+        ui.label("Release controls before Record. Move sticks right for X and down for Y.");
+        if w.listening {
+            ui.label(format!("Waiting for {target}…"));
+            match pads.captured_control(target) {
+                Ok(None) => {}
+                Ok(Some(value)) => {
+                    w.listening = false;
+                    if w.bindings.iter().any(|(&t, b)| t != target && b == &value) {
+                        w.error = Some(format!("{value} is already assigned"));
+                    } else {
+                        w.bindings.insert(target, value);
+                        w.target = (w.target + 1).min(TARGETS.len() - 1);
+                    }
+                }
+                Err(e) => {
+                    w.listening = false;
+                    w.error = Some(e);
+                }
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Record").clicked() {
+                w.error = pads.listen_for_control(w.devices[w.selected].id).err();
+                w.listening = w.error.is_none();
+            }
+            if ui.button("Clear").clicked() {
+                pads.cancel_capture();
+                w.listening = false;
+                w.bindings.remove(target);
+            }
+            ui.label(format!("{} assigned", w.bindings.len()));
+            if ui
+                .add_enabled(
+                    !w.listening && !w.bindings.is_empty(),
+                    egui::Button::new("Use mapping"),
+                )
+                .clicked()
+            {
+                let name = &w.devices[w.selected].name;
+                match w.mapping(name).and_then(|mapping| {
+                    pads.add_mapping(&mapping)?;
+                    Ok(mapping)
+                }) {
+                    Ok(mapping) => {
+                        pad_preset_edit::set_device(preset, DeviceChoice::Custom);
+                        if let Some(custom) = &mut preset.custom {
+                            custom.name = name.clone();
+                            preset.device = name.clone();
+                            if preset.built_in_device().is_some() {
+                                preset.device.push_str(" Custom");
+                            }
+                            let custom = preset.custom.as_mut().unwrap();
+                            custom.name = preset.device.clone();
+                            custom.mapping = mapping;
+                        }
+                        done = true;
+                    }
+                    Err(e) => w.error = Some(e),
+                }
+            }
+        });
+        if let Some(e) = &w.error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+    });
+    if done {
+        pads.cancel_capture();
+    } else {
+        state.pad_wizard = Some(w);
+    }
 }
 
 fn general(ui: &mut egui::Ui, preset: &mut PadPreset) {

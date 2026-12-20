@@ -2,6 +2,8 @@
 //! assigns up to four pads to slots 1..=4 and builds processed snapshots.
 
 mod backend;
+mod capture;
+pub use capture::JoystickInfo;
 mod effects;
 mod gate;
 mod mapper;

@@ -34,6 +34,7 @@ const PRESET_MOTOR_REFRESH: Duration = Duration::from_millis(100);
 /// Owns the SDL gamepad subsystem. Create it on the thread that polls it: the runtime and the
 /// editor each keep one instance and call [`GamepadBackend::poll`] once per update.
 pub struct GamepadBackend {
+    capture: Option<crate::capture::Capture>,
     sdl: Option<SdlPads>,
     mapper: GamepadMapper,
     /// Outputs scripts set, by slot. They outlive focus loss and reach a pad that connects later.
@@ -114,6 +115,7 @@ impl GamepadBackend {
     /// snapshots stay empty and rumble does nothing.
     pub fn without_devices(tuning: GamepadTuning) -> Self {
         Self {
+            capture: None,
             sdl: None,
             mapper: GamepadMapper::new(tuning),
             outputs: [PadOutput::default(); SLOT_COUNT],
@@ -124,9 +126,49 @@ impl GamepadBackend {
         }
     }
 
+    pub fn joysticks(&self) -> Vec<crate::JoystickInfo> {
+        if self.sdl.is_some() {
+            crate::capture::devices()
+        } else {
+            vec![]
+        }
+    }
+
+    pub fn listen_for_control(&mut self, id: u32) -> Result<(), String> {
+        self.capture = self
+            .sdl
+            .as_ref()
+            .and_then(|_| crate::capture::Capture::open(id));
+        self.capture
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(|| "Cannot open joystick".into())
+    }
+
+    pub fn captured_control(&mut self, target: &str) -> Result<Option<String>, String> {
+        let Some(capture) = self.capture.as_mut() else {
+            return Ok(None);
+        };
+        let result = capture.read(
+            matches!(
+                target,
+                "leftx" | "lefty" | "rightx" | "righty" | "lefttrigger" | "righttrigger"
+            ),
+            target.ends_with("trigger"),
+        );
+        if !matches!(result, Ok(None)) {
+            self.capture = None;
+        }
+        result
+    }
+    pub fn cancel_capture(&mut self) {
+        self.capture = None;
+    }
+
     /// Prepares the backend for a new Play session: discards queued input and pad state, applies
     /// `tuning`, and registers the pads that are already connected.
     pub fn begin_session(&mut self, tuning: GamepadTuning) {
+        self.cancel_capture();
         self.stop_rumble();
         self.discard_events();
         self.mapper = GamepadMapper::new(tuning);
@@ -157,6 +199,7 @@ impl GamepadBackend {
 
     /// Ends a Play session: stops rumble and releases every pad. SDL stays initialized.
     pub fn end_session(&mut self) {
+        self.cancel_capture();
         self.stop_rumble();
         self.outputs = [PadOutput::default(); SLOT_COUNT];
         self.plays = [const { None }; SLOT_COUNT];

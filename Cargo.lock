@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "engine-input"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "getrandom 0.4.3",
  "log",
@@ -3991,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "base64",
  "blake3",
