@@ -314,12 +314,24 @@ jobs:
       group: sdk-release-${{ github.sha }}
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.x"
       - name: Download verified SDKs
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           pattern: rve-*
           merge-multiple: true
           path: release
+      - name: Generate release title and notes
+        env:
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: python -B .github/scripts/sdk_release_notes.py "$RELEASE_REPOSITORY" "$RELEASE_SHA" release
       - name: Publish both verified ZIPs
         working-directory: release
         env:
@@ -330,11 +342,12 @@ jobs:
           test -f rve-windows.zip
           test -f rve-macos.zip
           tag="sdk-$RELEASE_SHA"
-          title="RVE SDK Windows and macOS (${RELEASE_SHA:0:12})"
-          notes="Autonomous Windows x64 and macOS Apple Silicon editors, players, guest SDK and Rust toolchains. Scripts and Build Player verified without system Rust. Commit: $RELEASE_SHA"
+          title=$(<title.txt)
+          test -n "$title"
+          test -s notes.md
           if gh release view "$tag" > /dev/null 2>&1; then
             gh release upload "$tag" rve-windows.zip rve-macos.zip --clobber
-            gh release edit "$tag" --title "$title" --notes "$notes" --prerelease=false --latest
+            gh release edit "$tag" --title "$title" --notes-file notes.md --prerelease=false --latest
           else
-            gh release create "$tag" rve-windows.zip rve-macos.zip --target "$RELEASE_SHA" --title "$title" --latest --notes "$notes"
+            gh release create "$tag" rve-windows.zip rve-macos.zip --target "$RELEASE_SHA" --title "$title" --latest --notes-file notes.md
           fi

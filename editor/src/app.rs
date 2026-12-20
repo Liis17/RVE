@@ -51,6 +51,8 @@ const PREVIEW_POLL: Duration = Duration::from_millis(30);
 const BUILD_POLL: Duration = Duration::from_millis(50);
 /// Как часто дренировать очередь геймпадов вне Play: без этого события копятся до следующего Play.
 const IDLE_GAMEPAD_POLL: Duration = Duration::from_secs(1);
+/// Шаг опроса геймпадов вне Play, пока играет тест пресета: время пресета идёт в опросе.
+const PAD_TEST_POLL: Duration = Duration::from_millis(16);
 /// Как часто забирать готовый захват `capture_view`, пока задача активна.
 const CAPTURE_POLL: Duration = Duration::from_millis(16);
 
@@ -92,6 +94,53 @@ fn load_project_starting_scene(project: &OpenProject) -> Result<EditorScene, Str
     })
 }
 
+fn open_scene_for_play(scene: Option<&EditorScene>) -> Option<&EditorScene> {
+    scene.filter(|scene| !scene.document().is_prefab())
+}
+
+/// Play показывает сплешскрины, только когда открыта стартовая сцена проекта и включён
+/// `show_in_start_scene`; другие сцены и запуск без открытой сцены идут без них.
+fn play_shows_splash(
+    settings: &engine_project::ProjectSettings,
+    open: Option<&EditorScene>,
+) -> bool {
+    settings.splash.is_active()
+        && settings.splash.show_in_start_scene
+        && open
+            .filter(|scene| !scene.document().is_prefab())
+            .and_then(EditorScene::path)
+            .zip(settings.starting_scene())
+            .is_some_and(|(path, start)| {
+                VirtualPath::parse(start).is_ok_and(|start| &start == path)
+            })
+}
+
+enum PlaySceneSource<'a> {
+    Open(&'a EditorScene),
+    ProjectStart(Box<EditorScene>),
+}
+
+impl PlaySceneSource<'_> {
+    fn scene(&self) -> &EditorScene {
+        match self {
+            Self::Open(scene) => scene,
+            Self::ProjectStart(scene) => scene,
+        }
+    }
+}
+
+fn select_play_scene<'a>(
+    project: &OpenProject,
+    scene: Option<&'a EditorScene>,
+) -> Result<PlaySceneSource<'a>, String> {
+    match open_scene_for_play(scene) {
+        Some(scene) => Ok(PlaySceneSource::Open(scene)),
+        None => load_project_starting_scene(project)
+            .map(Box::new)
+            .map(PlaySceneSource::ProjectStart),
+    }
+}
+
 /// Включённые сцены проекта: только они принимаются `rve.scene.load` в Play.
 fn enabled_scene_paths(project: &OpenProject) -> Vec<String> {
     project
@@ -112,16 +161,9 @@ fn prepare_play_scene(
 ) -> Result<(PlayScene, Vec<String>), String> {
     let text = project.read_text(path)?;
     let virtual_path = VirtualPath::parse(path).map_err(|error| error.to_string())?;
-    let scene = EditorScene::parse(virtual_path, &text, project.prefab_loader())?;
-    let heavy = play_catalog(&project.root, edited_prefabs)?;
-    let (prefabs, warnings) = PlayPrefabs::load(
-        scene.view(),
-        &mut |label| project.read_text(label),
-        scene.instanced_prefabs(),
-        &heavy,
-    );
-    let mut prefabs = prefabs.with_resources(project.resource_handle());
-    let mut world = World::from_document(scene.view()).map_err(|error| error.to_string())?;
+    let editor_scene = EditorScene::parse(virtual_path, &text, project.prefab_loader())?;
+    let (mut prefabs, warnings) = load_play_prefabs(project, edited_prefabs, &editor_scene)?;
+    let mut world = World::from_document(editor_scene.view()).map_err(|error| error.to_string())?;
     project.apply_camera_settings(&mut world)?;
     project.apply_physics_materials(&mut world)?;
     prefabs.prepare_ui(&world, &project.assets)?;
@@ -133,6 +175,21 @@ fn prepare_play_scene(
         &project.assets,
     )?;
     Ok((scene, warnings))
+}
+
+fn load_play_prefabs(
+    project: &OpenProject,
+    edited_prefabs: Option<&ProjectPrefabs>,
+    editor_scene: &EditorScene,
+) -> Result<(PlayPrefabs, Vec<String>), String> {
+    let heavy = play_catalog(&project.root, edited_prefabs)?;
+    let (prefabs, warnings) = PlayPrefabs::load(
+        editor_scene.view(),
+        &mut |label| project.read_text(label),
+        editor_scene.instanced_prefabs(),
+        &heavy,
+    );
+    Ok((prefabs.with_resources(project.resource_handle()), warnings))
 }
 
 /// Выполняет запросы окна и диалогов скриптов Play. Диалог открывается синхронно, как другие
@@ -223,6 +280,8 @@ pub struct EditorApp {
     settings: Option<SettingsStore>,
     user_settings: UserSettings,
     preferences: Preferences,
+    #[cfg(windows)]
+    native_backdrop: Option<crate::window_backdrop::AppliedBackdrop>,
     mcp_host: McpHost,
     mcp_cli_enabled: bool,
     stored_mcp_enabled: bool,
@@ -279,12 +338,14 @@ impl EditorApp {
             settings: None,
             user_settings,
             preferences: Preferences::default(),
+            #[cfg(windows)]
+            native_backdrop: None,
             mcp_host: McpHost::default(),
             mcp_cli_enabled: false,
             stored_mcp_enabled: false,
             initial_project: None,
             gpu: None,
-            egui_ctx: egui::Context::default(),
+            egui_ctx: ui::editor_context(),
             egui_state: None,
             native_drag: Default::default(),
             console_overlay: ConsoleOverlay::default(),
@@ -318,7 +379,7 @@ impl EditorApp {
     ) -> Self {
         let engine_log = editor_log_buffer();
         let mut state = EditorState::new(scripts);
-        let pipeline_cache_path = engine_platform::pipeline_cache_path("rve-editor");
+        let pipeline_cache_path = engine_platform::pipeline_cache_path(None, "rve-editor");
         let pipeline_cache = engine_platform::load_pipeline_cache(pipeline_cache_path.as_deref());
         let settings = SettingsStore::default_location();
         let (mut user, problem) = settings
@@ -333,6 +394,11 @@ impl EditorApp {
             user.mcp.enabled = true;
         }
         let dock = user.layout_or_default();
+        state.dock_pins.tabs = user.pinned_tabs.clone();
+        state
+            .dock_pins
+            .tabs
+            .retain(|tab| crate::layout::is_open(&dock, *tab));
         state.scroll_navigation = user.scroll_navigation;
         state.play_in_process = user.play_in_process;
         state.recent_projects = user.recent_projects.clone();
@@ -340,6 +406,8 @@ impl EditorApp {
         let mut preferences = Preferences::default();
         preferences.set_ide(user.ide.clone());
         preferences.set_appearance(user.appearance);
+        let egui_ctx = ui::editor_context();
+        ui::appearance::set_accent(&egui_ctx, user.appearance.accent_color);
         Self {
             state,
             acoustic_bake: AcousticBakeManager::default(),
@@ -350,12 +418,14 @@ impl EditorApp {
             settings,
             user_settings: user,
             preferences,
+            #[cfg(windows)]
+            native_backdrop: None,
             mcp_host: McpHost::default(),
             mcp_cli_enabled: mcp,
             stored_mcp_enabled,
             initial_project: project,
             gpu: None,
-            egui_ctx: egui::Context::default(),
+            egui_ctx,
             egui_state: None,
             native_drag: Default::default(),
             console_overlay: ConsoleOverlay::default(),
@@ -525,7 +595,6 @@ impl EditorApp {
         self.state.project = Some(project);
         self.state.project_replaced();
         self.save_settings();
-        self.state.current_folder.clear();
         self.reset_project_assets();
         self.watch_project_assets();
         self.refresh_tree_only();
@@ -787,6 +856,7 @@ impl EditorApp {
             return Err("save or discard unsaved changes before building".to_owned());
         }
         self.run_explicit_path_action(Action::BuildPlayerAt {
+            profile: crate::build::BuildProfile::Release,
             output: output.to_owned(),
             with_server,
         })
@@ -820,12 +890,24 @@ impl EditorApp {
             Action::BuildPlayerAt {
                 output,
                 with_server,
-            } => self.start_build_at(&output, with_server),
+                profile,
+            } => {
+                let result = self.start_build_at(&output, with_server, profile);
+                if let Err(error) = &result
+                    && self.state.build.is_none()
+                    && self.state.scripts_job.is_none()
+                {
+                    self.state.build_succeeded = Some(false);
+                    self.state.build_output_tail = vec![format!("Build failed to start: {error}")];
+                }
+                result
+            }
             _ => Err("action does not carry an explicit path".to_owned()),
         }
     }
 
     fn cancel_project_jobs(&mut self) {
+        self.state.build_settings = None;
         self.acoustic_bake.reset();
         if let Some(job) = self.state.build.take() {
             job.kill();
@@ -893,6 +975,9 @@ impl EditorApp {
     }
 
     fn start_scripts_build(&mut self) -> bool {
+        if self.state.build.is_some() {
+            return false;
+        }
         if self.state.scripts_job.is_some() {
             return true;
         }
@@ -954,6 +1039,9 @@ impl EditorApp {
         };
         self.user_settings.recent_projects = self.state.recent_projects.clone();
         self.user_settings.layout = Some(self.dock.clone());
+        self.user_settings
+            .pinned_tabs
+            .clone_from(&self.state.dock_pins.tabs);
         self.user_settings.scroll_navigation = self.state.scroll_navigation;
         self.user_settings.play_in_process = self.state.play_in_process;
         let runtime_enabled = self.user_settings.mcp.enabled;
@@ -1471,7 +1559,6 @@ impl EditorApp {
             }
             Action::NewProject | Action::CreateProject { .. } => {}
             Action::Exit => self.exit = true,
-            Action::BuildPlayer { with_server } => self.start_build(with_server),
             Action::CreatePrefab(id) => {
                 if let Err(error) = self.create_prefab(&id) {
                     self.state.log.error(error);
@@ -1481,29 +1568,45 @@ impl EditorApp {
         }
     }
 
-    /// Запускает `rve-build` в выбранный каталог `<папка>/<id проекта>`; сцена уже
-    /// сохранена, потому что сборщик читает её с диска.
-    fn start_build(&mut self, with_server: bool) {
-        if self.state.build.is_some() {
-            self.state.log.error("Сборка уже идёт");
-            return;
-        }
-        let Some(project) = &self.state.project else {
+    fn open_build_settings(&mut self, with_server: bool) {
+        let Some(project) = self.state.project.as_ref() else {
             return;
         };
-        let id = project.settings.id.clone();
-        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+        if self.state.is_playing() || self.state.pending_play {
             return;
-        };
-        let output = folder.join(id);
-        if let Err(error) = self.start_build_at(&output, with_server) {
-            self.state.log.error(error);
         }
+        let tool = crate::build::BuildTool::for_editor();
+        let debug_error = tool
+            .as_ref()
+            .ok()
+            .and_then(|tool| tool.check_debug(with_server).err());
+        self.state.build_settings = Some(crate::build::BuildSettings {
+            folder: project.root.join("Builds").display().to_string(),
+            with_server,
+            profile: crate::build::BuildProfile::Release,
+            tool_error: tool.err(),
+            debug_error,
+            error: None,
+        });
+        self.egui_ctx.memory_mut(|memory| memory.stop_text_input());
     }
 
-    fn start_build_at(&mut self, output: &Path, with_server: bool) -> Result<(), String> {
+    fn start_build_at(
+        &mut self,
+        output: &Path,
+        with_server: bool,
+        profile: crate::build::BuildProfile,
+    ) -> Result<(), String> {
         if self.state.build.is_some() {
-            return Err("a build is already running".to_owned());
+            return Err("a build is already running".into());
+        }
+        if self.state.is_playing() || self.state.pending_play {
+            return Err("stop Play before building".into());
+        }
+        if self.state.scripts_job.is_some() {
+            return Err(
+                "Scripts are still compiling. Wait for them to finish before exporting.".into(),
+            );
         }
         let project_dir = self
             .state
@@ -1519,22 +1622,22 @@ impl EditorApp {
                 output.display()
             ));
         }
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_owned));
-        let tool = crate::build::locate_build_tool(
-            exe_dir.as_deref(),
-            &crate::build::checkout_workspace(),
-            std::env::var_os("CARGO"),
-        )?;
-        let command = tool.command(&project_dir, &output, with_server);
+        let tool = crate::build::BuildTool::for_editor()?;
+        if profile == crate::build::BuildProfile::Debug {
+            tool.check_debug(with_server)?;
+        }
+        let command = tool.command(&project_dir, &output, with_server, profile);
         let job = crate::build::BuildJob::spawn(command, output.clone())
             .map_err(|error| format!("rve-build: {error}"))?;
         self.state.build_output_tail.clear();
         self.state.build_succeeded = None;
-        self.state
-            .log
-            .info(format!("Build Player: {}", output.display()));
+        self.state.log.info(format!(
+            "Build Player ({}): {}",
+            profile.label(),
+            output.display()
+        ));
+        self.state.build_profile = profile;
+        self.egui_ctx.memory_mut(|memory| memory.stop_text_input());
         self.state.build = Some(job);
         Ok(())
     }
@@ -1847,7 +1950,7 @@ impl EditorApp {
     fn refresh_tree_only(&mut self) {
         if let Some(project) = &self.state.project {
             match project.assets_dir.list() {
-                Ok(tree) => self.state.asset_tree = tree,
+                Ok(tree) => ui::project_panel::replace_tree(&mut self.state, tree),
                 Err(error) => self.state.log.error(error.to_string()),
             }
         }
@@ -1866,15 +1969,6 @@ impl EditorApp {
             self.state.log.error(message);
             return;
         }
-        let Some(scene) = &self.state.scene else {
-            return;
-        };
-        if scene.document().is_prefab() {
-            self.state
-                .log
-                .error("Play недоступен для префаба: откройте сцену");
-            return;
-        }
         if !self.state.request_play() {
             if self.state.scripts_job.is_none() && !self.start_scripts_build() {
                 self.state.pending_play = false;
@@ -1885,6 +1979,7 @@ impl EditorApp {
     }
 
     fn start_play_now(&mut self) {
+        self.state.stop_pad_preset_test();
         if self.state.project.is_none() {
             return;
         }
@@ -1893,25 +1988,25 @@ impl EditorApp {
             return;
         }
         self.write_autosave();
+        if let (Some(project), Some(scene)) =
+            (self.state.project.as_ref(), self.state.scene.as_mut())
+            && let Err(error) = scene
+                .terrains_mut()
+                .save_dirty(&project.root.join("Assets"))
+        {
+            self.state
+                .log
+                .error(format!("Не удалось сохранить тирейны перед Play: {error}"));
+            return;
+        }
         if self.state.play_in_process {
-            if let (Some(project), Some(scene)) =
-                (self.state.project.as_ref(), self.state.scene.as_mut())
-                && let Err(error) = scene
-                    .terrains_mut()
-                    .save_dirty(&project.root.join("Assets"))
-            {
-                self.state.log.error(format!(
-                    "Не удалось сохранить тирейны перед Process Play: {error}"
-                ));
-                return;
-            }
             self.start_player_process();
             return;
         }
         let Some(project) = &self.state.project else {
             return;
         };
-        let play_scene = match load_project_starting_scene(project) {
+        let play_scene = match select_play_scene(project, self.state.scene.as_ref()) {
             Ok(scene) => scene,
             Err(error) => {
                 self.state
@@ -1920,25 +2015,21 @@ impl EditorApp {
                 return;
             }
         };
-        let heavy = match play_catalog(&project.root, self.state.project_prefabs.as_ref()) {
-            Ok(heavy) => heavy,
-            Err(error) => {
-                self.state.log.error(error);
-                return;
-            }
-        };
-        let (prefabs, warnings) = PlayPrefabs::load(
-            play_scene.view(),
-            &mut |path| project.read_text(path),
-            play_scene.instanced_prefabs(),
-            &heavy,
-        );
-        let mut prefabs = prefabs
-            .with_resources(project.resource_handle())
-            .with_enabled_scenes(enabled_scene_paths(project));
+        let editor_scene = play_scene.scene();
+        let (prefabs, warnings) =
+            match load_play_prefabs(project, self.state.project_prefabs.as_ref(), editor_scene) {
+                Ok(scene) => scene,
+                Err(error) => {
+                    self.state
+                        .log
+                        .error(format!("Не удалось подготовить сцену для Play: {error}"));
+                    return;
+                }
+            };
+        let play_document = editor_scene.view().clone();
+        let mut prefabs = prefabs.with_enabled_scenes(enabled_scene_paths(project));
         let needs_library = prefabs.has_heavy_scripts()
-            || play_scene
-                .view()
+            || play_document
                 .objects
                 .iter()
                 .any(|object| !object.heavy_scripts.is_empty());
@@ -1963,7 +2054,7 @@ impl EditorApp {
         let network = match self.state.play_network.plan(
             &project.settings.network,
             protocol,
-            engine_network::replication::scene_hash(play_scene.view()),
+            engine_network::replication::scene_hash(&play_document),
         ) {
             Ok(network) => network,
             Err(error) => {
@@ -1973,13 +2064,23 @@ impl EditorApp {
         };
         let network_summary = network.as_ref().map(|plan| plan.summary.clone());
         let tuning = gamepad_tuning(&project.settings.input.gamepad);
-        editor_gamepads(&mut self.state.gamepads, tuning).begin_session(tuning);
+        let pads = editor_gamepads(&mut self.state.gamepads, tuning);
+        pads.begin_session(tuning);
+        pads.start_steam(project.settings.steam.map(|s| s.app_id));
+        // Play забирает сессию бэкенда у теста пресета.
+        self.state.pad_test_session = false;
         let mut ui_images = None;
         let player_save_path = player_save_path(&project.root);
         let mut save_warning = None;
+        let splash = play_shows_splash(&project.settings, self.state.scene.as_ref()).then(|| {
+            crate::play_splash::PlaySplash::new(
+                &project.settings.splash,
+                &project.resource_handle(),
+            )
+        });
         let result: Result<PlaySession, String> = (|| {
             let mut world =
-                World::from_document(play_scene.view()).map_err(|error| error.to_string())?;
+                World::from_document(&play_document).map_err(|error| error.to_string())?;
             project.apply_camera_settings(&mut world)?;
             project.apply_physics_materials(&mut world)?;
             prefabs.prepare_ui(&world, &project.assets)?;
@@ -1998,7 +2099,7 @@ impl EditorApp {
                 engine_project::AudioSpatializer::Panning => engine_audio::Spatializer::Panning,
             };
             let mut session = PlaySession::start_with_world_and_physics(
-                play_scene.view(),
+                &play_document,
                 world,
                 self.state.library.as_ref(),
                 &project.settings.input,
@@ -2044,6 +2145,9 @@ impl EditorApp {
                     return;
                 }
                 self.state.enter_play(session);
+                if let Some(splash) = splash {
+                    self.state.begin_play_splash(splash);
+                }
                 self.state.play_cursor.reset();
                 play_cursor::focus_game_tab(&mut self.dock);
                 self.state.log.info("Play");
@@ -2059,10 +2163,13 @@ impl EditorApp {
     /// передаётся путём к копии, несохранённый список тяжёлых префабов — временным файлом. Редактор
     /// библиотеку на этом пути не загружает: её грузит только Inspector.
     fn start_player_process(&mut self) {
+        self.state.stop_pad_preset_test();
         let Some(project) = &self.state.project else {
             return;
         };
         let root = project.root.clone();
+        let editor_scene = open_scene_for_play(self.state.scene.as_ref());
+        let splash = play_shows_splash(&project.settings, editor_scene);
         let network = match self
             .state
             .play_network
@@ -2110,6 +2217,8 @@ impl EditorApp {
             &root,
             scripts.as_deref(),
             snapshot,
+            editor_scene,
+            splash,
             program,
             &network_args,
             password,
@@ -2243,6 +2352,10 @@ impl EditorApp {
 
     fn run_actions(&mut self) {
         for action in std::mem::take(&mut self.state.actions) {
+            if self.state.player_build_modal_open() {
+                // The dialog dismisses itself before posting its confirmed action.
+                continue;
+            }
             match action {
                 Action::Save => {
                     if !self.state.is_playing() {
@@ -2319,7 +2432,8 @@ impl EditorApp {
                             .refresh_all(project, &self.state.asset_tree);
                     }
                 }
-                action @ (Action::BuildPlayer { .. } | Action::BuildPlayerAt { .. }) => {
+                Action::BuildPlayer { with_server } => self.open_build_settings(with_server),
+                action @ Action::BuildPlayerAt { .. } => {
                     if self.state.is_playing() {
                         self.state.log.error("Сначала остановите Play-режим");
                     } else {
@@ -2327,13 +2441,16 @@ impl EditorApp {
                     }
                 }
                 Action::Discard(then) => {
-                    // Отказ от изменений делает копию ненужной.
-                    let scene = self
-                        .state
-                        .scene
-                        .as_ref()
-                        .and_then(|scene| scene.path().cloned());
-                    self.remove_autosave(scene.as_ref());
+                    // При экспорте Discard означает «собрать с диска», а не бросить работу
+                    // в редакторе. Не удалять её единственную актуальную копию восстановления.
+                    if !matches!(&*then, Action::BuildPlayerAt { .. }) {
+                        let scene = self
+                            .state
+                            .scene
+                            .as_ref()
+                            .and_then(|scene| scene.path().cloned());
+                        self.remove_autosave(scene.as_ref());
+                    }
                     self.run_confirmed(*then);
                 }
                 Action::RestoreAutosave(index) => self.restore_autosave(index),
@@ -2536,11 +2653,19 @@ impl EditorApp {
         let mut console_output = Default::default();
         let mut cursor_request = None;
         let mut output = self.egui_ctx.run_ui(raw_input, |ui| {
+            state.pad_test.visible = false;
             ui::show_with_mcp(ui, state, dock, preferences, mcp_settings, &mcp_status);
+            if state.pad_test_session && (!state.pad_test.visible || !window_focused) {
+                state.stop_pad_preset_test();
+            }
             cursor_request = play_cursor::sync(ui.ctx(), state, dock, window_focused);
-            if console_open && let Some(rect) = state.game_view.rect {
-                console_output =
-                    console_overlay.show(ui.ctx(), rect, &console_lines, &command_catalog);
+            if !state.player_build_modal_open()
+                && console_open
+                && let Some(rect) = state.game_view.rect
+            {
+                console_output = ui::appearance::with_game_selection(ui.ctx(), || {
+                    console_overlay.show(ui.ctx(), rect, &console_lines, &command_catalog)
+                });
             }
             if console_output.toggled {
                 state.console_open = console_overlay.is_open();
@@ -2615,13 +2740,19 @@ impl EditorApp {
         let pads_accepted = ui_accepting;
         apply_play_scene_request(&mut self.state);
         apply_play_platform_requests(&mut self.state, run_play_file_dialog);
-        let play_error = self.state.play.as_mut().and_then(|play| {
-            if let Some(gamepads) = self.state.gamepads.as_mut() {
-                play.poll_gamepads(gamepads, pads_accepted);
-            }
-            play.update_ui_input(ui_tick);
-            play.tick().err()
-        });
+        let splash_shown = self.state.advance_play_splash(Instant::now());
+        let play_error = self
+            .state
+            .play
+            .as_mut()
+            .filter(|_| !splash_shown)
+            .and_then(|play| {
+                if let Some(gamepads) = self.state.gamepads.as_mut() {
+                    play.poll_gamepads(gamepads, pads_accepted);
+                }
+                play.update_ui_input(ui_tick);
+                play.tick().err()
+            });
         if play_error.is_none() {
             Self::stop_play_if_requested(&mut self.state, Some(gpu));
         }
@@ -2707,13 +2838,17 @@ impl EditorApp {
             .managed
             .apply_frees(&output.textures_delta, &mut gpu.renderer)?;
         output.textures_delta.clear();
+        #[cfg(windows)]
+        self.sync_native_backdrop();
 
         // Пропущенный кадр не показал обновление, поэтому он повторяется.
+        // Сплешскрины идут при сессии на паузе, но им тоже нужны кадры.
         let playing_now = self
             .state
             .play
             .as_ref()
-            .is_some_and(|play| !play.is_paused());
+            .is_some_and(|play| !play.is_paused())
+            || self.state.play_splash.is_some();
         let size = window.inner_size();
         let skipped = status == FrameStatus::Skipped && size.width != 0 && size.height != 0;
         // Превью проигрывается без Play: кадры нужны, пока оно идёт.
@@ -2734,6 +2869,55 @@ impl EditorApp {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn sync_native_backdrop(&mut self) {
+        use crate::window_backdrop::Effect;
+
+        if self.native_backdrop.is_none() {
+            return;
+        }
+        let Some(gpu) = &self.gpu else {
+            return;
+        };
+        let effect = match gpu.renderer.premultiplied_window_alpha() {
+            Some(true) => Effect::SystemMaterial,
+            Some(false) => Effect::UnsupportedSurface,
+            None => Effect::PendingSurface,
+        };
+        if effect == self.preferences.backdrop.effect {
+            return;
+        }
+        self.preferences.backdrop.effect = effect;
+        let device = &gpu.renderer.capabilities().device_name;
+        match effect {
+            Effect::SystemMaterial => {
+                self.state.log.info(format!(
+                    "Window backdrop: {} with premultiplied Vulkan alpha ({device}). Windows controls the visible effect.",
+                    self.preferences.backdrop.requested.label(),
+                ));
+            }
+            Effect::UnsupportedSurface => {
+                // The frame which changes swapchains is skipped; restore DWM before the
+                // next frame can paint the ordinary Solid shell.
+                if let Some(mut native) = self.native_backdrop.take()
+                    && let Err(error) = native.restore_original()
+                {
+                    self.state.log.push(
+                        LogLevel::Warn,
+                        format!("Could not restore the original native window backdrop: {error}"),
+                    );
+                }
+                self.state.log.push(
+                    LogLevel::Warn,
+                    format!(
+                        "Window backdrop: using Solid; {device} did not enable a premultiplied 8-bit Vulkan window swapchain."
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn drain_engine_log(&mut self) {
         let lines = self
             .engine_log
@@ -2752,7 +2936,8 @@ impl EditorApp {
 }
 
 pub(crate) fn console_modal_open(state: &EditorState) -> bool {
-    state.unsaved_prompt.is_some()
+    state.player_build_modal_open()
+        || state.unsaved_prompt.is_some()
         || state.project_dialog.is_some()
         || state.new_project_dialog.is_some()
         || state.recovery_prompt.is_some()
@@ -2845,29 +3030,55 @@ fn submit_console_command(state: &mut EditorState, text: &str) {
 /// Запуск `rve-player --editor-ipc`. `snapshot` — несохранённый список префабов: он пишется во
 /// временный файл `--prefab-catalog`, который удаляется после выхода процесса или при сбое запуска.
 /// Библиотека скриптов сюда только передаётся путём; редактор её не загружает.
+#[allow(clippy::too_many_arguments)]
 fn spawn_play_process(
     root: &Path,
     scripts: Option<&Path>,
     snapshot: Option<&ProjectPrefabs>,
+    editor_scene: Option<&EditorScene>,
+    splash: bool,
     program: PathBuf,
     network_args: &[String],
     password: Option<String>,
     waker: Waker,
 ) -> Result<PlayProcess, String> {
     let mut temp_files = Vec::new();
-    if snapshot.is_some() {
-        temp_files.push(write_play_catalog(root, snapshot)?);
-    }
+    let prefab_catalog = if snapshot.is_some() {
+        let path = write_play_catalog(root, snapshot)?;
+        temp_files.push(path.clone());
+        Some(path)
+    } else {
+        None
+    };
+    let scene = match editor_scene
+        .map(|scene| write_play_scene_snapshot(root, scene))
+        .transpose()
+    {
+        Ok(scene) => {
+            if let Some((path, _)) = &scene {
+                temp_files.push(path.clone());
+            }
+            scene.map(|(_, virtual_path)| virtual_path)
+        }
+        Err(error) => {
+            for path in &temp_files {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error);
+        }
+    };
     let launch = PlayerLaunch {
         program,
         args: play_process::player_args(
             root,
             &player_save_path(root),
             scripts,
-            temp_files.first().map(PathBuf::as_path),
+            prefab_catalog.as_deref(),
             network_args,
         ),
         password,
+        scene,
+        splash,
         temp_files: temp_files.clone(),
         env: Vec::new(),
     };
@@ -2877,6 +3088,24 @@ fn spawn_play_process(
         }
         format!("не удалось запустить rve-player: {error}")
     })
+}
+
+fn write_play_scene_snapshot(
+    root: &Path,
+    scene: &EditorScene,
+) -> Result<(PathBuf, String), String> {
+    let text = scene
+        .document()
+        .to_toml()
+        .map_err(|error| error.to_string())?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let file_name = format!("rve-play-{}-{nanos}.rvescene", std::process::id());
+    let virtual_path = VirtualPath::parse(&file_name).map_err(|error| error.to_string())?;
+    let path = root.join("Assets").join(&file_name);
+    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok((path, virtual_path.as_str().to_owned()))
 }
 
 /// Снимок несохранённого списка тяжёлых префабов для `--prefab-catalog`. Файл живёт в каталоге
@@ -2962,6 +3191,11 @@ fn render_scene_frame(
     ui: &[UiPrimitive<'_>],
     game_ui: &[UiPrimitive<'_>],
 ) -> Result<(FrameStatus, bool), RenderError> {
+    let window_clear = if state.backdrop_dock_gaps {
+        [0.0; 4]
+    } else {
+        WINDOW_CLEAR
+    };
     let drawable = |view: crate::state::SceneViewInfo| {
         (view.visible && view.size[0] > 0 && view.size[1] > 0).then_some(view.size)
     };
@@ -2980,7 +3214,7 @@ fn render_scene_frame(
     if !capture::needs_scene_frame(scene_size.is_some(), game_size.is_some(), offscreen_capture)
         && preview_size.is_none()
     {
-        return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
+        return render_ui_only(renderer, ui, &[], window_clear).map(|status| (status, false));
     }
     let scene_material_drag = if state.is_playing() || scene_size.is_none() {
         None
@@ -3027,7 +3261,7 @@ fn render_scene_frame(
         placement_bounds,
     ) = {
         let Some(mut parts) = state.frame_parts() else {
-            return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
+            return render_ui_only(renderer, ui, &[], window_clear).map(|status| (status, false));
         };
         scene.sync_assets(
             renderer,
@@ -3174,7 +3408,7 @@ fn render_scene_frame(
                 play.restore_particle_dt(particle_dt);
             }
         }
-        return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
+        return render_ui_only(renderer, ui, &[], window_clear).map(|status| (status, false));
     };
     let capture_camera = capture_frame
         .as_ref()
@@ -3414,7 +3648,7 @@ fn render_scene_frame(
         .any(|frame| {
             frame.debug_view == DebugView::Lit && renderer.draws_have_water_ripples(frame.draws)
         });
-    let result = renderer.render_frame_with_ui(&scenes, &primitives, WINDOW_CLEAR);
+    let result = renderer.render_frame_with_ui(&scenes, &primitives, window_clear);
     state.scene_pick_lod = scene_pick_lod;
     if result.is_ok() {
         scene.commit_motion_history();
@@ -3473,9 +3707,10 @@ fn render_ui_only(
     renderer: &mut Renderer,
     primitives: &[UiPrimitive<'_>],
     drawn: &[ViewportId],
+    window_clear: [f32; 4],
 ) -> Result<FrameStatus, RenderError> {
     let filtered = visible_primitives(primitives, drawn);
-    renderer.render_frame_with_ui(&[], &filtered, WINDOW_CLEAR)
+    renderer.render_frame_with_ui(&[], &filtered, window_clear)
 }
 
 impl WindowHandler for EditorApp {
@@ -3485,6 +3720,28 @@ impl WindowHandler for EditorApp {
 
     fn init(&mut self, window: Arc<Window>) -> bool {
         crate::editor_session::place_window(&window, self.user_settings.window_size);
+        #[cfg(windows)]
+        {
+            use crate::window_backdrop::{AppliedBackdrop, Effect, NativeError};
+
+            let mode = self.user_settings.appearance.window_backdrop;
+            self.preferences.backdrop.requested = mode;
+            match AppliedBackdrop::apply(&window, mode) {
+                Ok(applied) => self.native_backdrop = applied,
+                Err(error) => {
+                    self.preferences.backdrop.effect =
+                        if matches!(error, NativeError::Unsupported(_)) {
+                            Effect::UnsupportedWindows
+                        } else {
+                            Effect::NativeFailure
+                        };
+                    self.state.log.push(
+                        LogLevel::Warn,
+                        format!("Window backdrop: using Solid; {error}"),
+                    );
+                }
+            }
+        }
         let size = window.inner_size();
         let renderer = Renderer::new(
             Arc::clone(&window),
@@ -3498,6 +3755,8 @@ impl WindowHandler for EditorApp {
                     Some(BootstrapReflexMode::Off) | None => LowLatencyMode::Off,
                 },
                 pipeline_cache: self.pipeline_cache.clone(),
+                #[cfg(windows)]
+                premultiplied_window_alpha: self.native_backdrop.is_some(),
                 ..RendererConfig::default()
             },
         );
@@ -3531,6 +3790,8 @@ impl WindowHandler for EditorApp {
             game_ui: engine_ui::game::GameUi::default(),
         });
         self.window = Some(Arc::clone(&window));
+        #[cfg(windows)]
+        self.sync_native_backdrop();
         self.state
             .log
             .info(format!("RVE Editor {}", crate::VERSION));
@@ -3570,7 +3831,18 @@ impl WindowHandler for EditorApp {
         {
             self.user_settings.window_size = Some(size);
         }
-        if matches!(event, WindowEvent::DoubleTapGesture { .. }) {
+        let building = self.state.player_build_modal_open();
+        if building
+            && matches!(
+                event,
+                WindowEvent::DroppedFile(_)
+                    | WindowEvent::HoveredFile(_)
+                    | WindowEvent::HoveredFileCancelled
+            )
+        {
+            return;
+        }
+        if !building && matches!(event, WindowEvent::DoubleTapGesture { .. }) {
             self.state.smart_zoom = true;
             window.request_redraw();
         }
@@ -3601,6 +3873,7 @@ impl WindowHandler for EditorApp {
             ..
         } = event
             && let PhysicalKey::Code(code) = event.physical_key
+            && !building
             && let Some(command) = numpad_command(code, self.modifiers.control_key())
             && event.state == ElementState::Pressed
             && (!event.repeat || command.repeats())
@@ -3620,7 +3893,8 @@ impl WindowHandler for EditorApp {
         {
             return;
         }
-        if !self.state.project_files.drag_paths().is_empty()
+        if !building
+            && !self.state.project_files.drag_paths().is_empty()
             && matches!(
                 event,
                 WindowEvent::CursorLeft { .. } | WindowEvent::CursorMoved { .. }
@@ -3676,8 +3950,10 @@ impl WindowHandler for EditorApp {
         self.apply_ide_preference();
         let appearance = self.preferences.appearance();
         if self.user_settings.appearance != appearance {
+            ui::appearance::set_accent(&self.egui_ctx, appearance.accent_color);
             self.user_settings.appearance = appearance;
             self.save_settings();
+            window.request_redraw();
         }
         let previous_mcp_status = self.mcp_host.status().clone();
         self.mcp_host.apply_settings(
@@ -3709,16 +3985,23 @@ impl WindowHandler for EditorApp {
         for error in self.state.external_editor.drain_errors() {
             self.state.log.error(error);
         }
-        if let Some(changes) = self.asset_changes.take_ready(now) {
+        if self.state.build.is_none()
+            && let Some(changes) = self.asset_changes.take_ready(now)
+        {
             self.apply_asset_changes(changes);
             window.request_redraw();
         }
-        if self.state.scene_file_check_pending && !self.state.is_playing() {
+        if self.state.scene_file_check_pending
+            && !self.state.is_playing()
+            && self.state.build.is_none()
+        {
             self.state.check_scene_file();
             window.request_redraw();
         }
         // Вне Play очередь геймпадов дренируется без доставки в скрипты; в Play опрос идёт в кадре.
+        // Тест пресета вне Play опрашивает пады сам, пока пресет играет.
         if self.state.play.is_none()
+            && !self.state.tick_pad_preset_test()
             && let Some(gamepads) = self.state.gamepads.as_mut()
         {
             gamepads.discard_events();
@@ -3767,8 +4050,14 @@ impl WindowHandler for EditorApp {
             .scripts_job
             .is_some()
             .then(|| Instant::now() + BUILD_POLL);
-        let idle_pads = (self.state.play.is_none() && self.state.gamepads.is_some())
-            .then(|| Instant::now() + IDLE_GAMEPAD_POLL);
+        let idle_pads = (self.state.play.is_none() && self.state.gamepads.is_some()).then(|| {
+            let step = if self.state.pad_test_session {
+                PAD_TEST_POLL
+            } else {
+                IDLE_GAMEPAD_POLL
+            };
+            Instant::now() + step
+        });
         let capture = self
             .state
             .mcp_capture
@@ -3801,7 +4090,11 @@ impl WindowHandler for EditorApp {
             play_deadline,
             self.mcp_host.next_wakeup(),
             self.autosave_deadline(),
-            self.asset_changes.deadline(),
+            self.state
+                .build
+                .is_none()
+                .then(|| self.asset_changes.deadline())
+                .flatten(),
         ]
         .into_iter()
         .flatten()
@@ -3818,6 +4111,7 @@ impl WindowHandler for EditorApp {
     }
 
     fn exiting(&mut self) {
+        self.state.stop_pad_preset_test();
         if let Some(mut process) = self.state.play_process.take() {
             process.shutdown(play_process::SHUTDOWN_GRACE);
         }
@@ -3848,6 +4142,10 @@ impl WindowHandler for EditorApp {
         // Renderer удерживает окно и освобождается до него.
         self.gpu = None;
         self.egui_state = None;
+        #[cfg(windows)]
+        {
+            self.native_backdrop = None;
+        }
         self.window = None;
     }
 
@@ -3908,6 +4206,9 @@ impl WindowHandler for EditorApp {
 
     fn focused(&mut self, focused: bool) {
         self.window_focused = focused;
+        if !focused {
+            self.state.stop_pad_preset_test();
+        }
         if !focused && let Some(play) = &mut self.state.play {
             play.clear_input();
         }
@@ -4159,7 +4460,7 @@ mod tests {
     }
 
     #[test]
-    fn play_loads_project_starting_scene_without_changing_open_document() {
+    fn play_uses_open_scene_document_and_falls_back_only_when_none_is_open() {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -4180,23 +4481,75 @@ mod tests {
         let mut app = EditorApp::new(None, None, None, false);
         app.state.scene = Some(
             EditorScene::parse(
-                VirtualPath::parse("prefabs/test.rveprefab").unwrap(),
-                "[[objects]]\nid = \"edit-root\"\n",
+                VirtualPath::parse("scenes/open.rvescene").unwrap(),
+                "[[objects]]\nid = \"edit-root\"\n[[objects]]\nid = \"edit-camera\"\n[objects.camera]\n",
                 crate::scene_edit::no_prefabs(),
             )
             .unwrap(),
         );
         app.state.project = Some(project);
 
-        let loaded = load_project_starting_scene(app.state.project.as_ref().unwrap()).unwrap();
+        let selected = select_play_scene(
+            app.state.project.as_ref().unwrap(),
+            app.state.scene.as_ref(),
+        )
+        .unwrap();
 
-        assert_eq!(loaded.view().objects[0].id, "project-camera");
+        assert_eq!(
+            selected.scene().path().unwrap().as_str(),
+            "scenes/open.rvescene"
+        );
+        assert_eq!(selected.scene().view().objects[0].id, "edit-root");
+        let fallback = select_play_scene(app.state.project.as_ref().unwrap(), None).unwrap();
+        assert_eq!(fallback.scene().view().objects[0].id, "project-camera");
+        assert!(matches!(&fallback, PlaySceneSource::ProjectStart(_)));
+
+        let prefab = EditorScene::parse(
+            VirtualPath::parse("prefabs/test.rveprefab").unwrap(),
+            "[[objects]]\nid = \"prefab-root\"\n",
+            crate::scene_edit::no_prefabs(),
+        )
+        .unwrap();
+        let fallback =
+            select_play_scene(app.state.project.as_ref().unwrap(), Some(&prefab)).unwrap();
+        assert_eq!(fallback.scene().view().objects[0].id, "project-camera");
+        assert!(matches!(&fallback, PlaySceneSource::ProjectStart(_)));
         assert_eq!(
             app.state.scene.as_ref().unwrap().view().objects[0].id,
             "edit-root"
         );
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn play_shows_splash_only_for_the_open_start_scene() {
+        let settings = engine_project::ProjectSettings::parse(
+            "id = \"game\"\nname = \"Game\"\nversion = \"1\"\nstart_scene = \"/scenes/start.rvescene\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n\n[[scenes]]\npath = \"/scenes/other.rvescene\"\n\n[splash]\nenabled = true\nshow_in_start_scene = true\n\n[[splash.items]]\npath = \"/splash/logo.png\"\n",
+        )
+        .unwrap();
+        let scene = |path: &str| {
+            EditorScene::parse(
+                VirtualPath::parse(path).unwrap(),
+                "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+                crate::scene_edit::no_prefabs(),
+            )
+            .unwrap()
+        };
+        let start = scene("scenes/start.rvescene");
+
+        assert!(play_shows_splash(&settings, Some(&start)));
+        assert!(!play_shows_splash(
+            &settings,
+            Some(&scene("scenes/other.rvescene"))
+        ));
+        assert!(!play_shows_splash(&settings, None));
+        let mut hidden = settings.clone();
+        hidden.splash.show_in_start_scene = false;
+        assert!(!play_shows_splash(&hidden, Some(&start)));
+        let mut disabled = settings;
+        disabled.splash.enabled = false;
+        assert!(!play_shows_splash(&disabled, Some(&start)));
     }
 
     #[test]
@@ -4212,8 +4565,7 @@ mod tests {
             "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n",
         )
         .unwrap();
-        // Стартовой сцены на диске нет: Play остановится на её загрузке, уже после записи копии,
-        // и тест не запускает звук и физику.
+        // Play использует открытый документ и не требует, чтобы его файл уже был сохранён.
         let scene_path = VirtualPath::parse("scenes/start.rvescene").unwrap();
         let mut app = EditorApp::new(None, None, None, false);
         app.state.project = Some(OpenProject::open(&root).unwrap());
@@ -4234,7 +4586,7 @@ mod tests {
 
         app.start_play_now();
 
-        assert!(!app.state.is_playing());
+        assert!(app.state.is_playing());
         let copy = store
             .read(Some(&scene_path))
             .copies
@@ -4245,6 +4597,8 @@ mod tests {
         let objects = app.state.scene.as_ref().unwrap().view().objects.len();
         assert_eq!(copy.matches("[[objects]]").count(), objects);
         assert_eq!(objects, 2);
+        app.stop_play();
+        assert!(!app.state.is_playing());
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4580,6 +4934,138 @@ mod tests {
 
         // Первая запись заполняет один слот, вторая и третья пытаются удалить прежний файл.
         assert_eq!(warnings(&app), 1);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn player_settings_precede_the_save_prompt_and_preserve_the_confirmed_request() {
+        let root = temp_project("player-settings");
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        let mut scene = EditorScene::new_untitled().unwrap();
+        scene
+            .create_object(&crate::scene_edit::NewObject::Empty, None)
+            .unwrap();
+        app.state.scene = Some(scene);
+        app.state.action(Action::BuildPlayer { with_server: true });
+        app.run_actions();
+        let dialog = app.state.build_settings.as_ref().unwrap();
+        assert!(dialog.with_server);
+        assert_eq!(dialog.profile, crate::build::BuildProfile::Release);
+        assert!(app.state.unsaved_prompt.is_none());
+        assert!(app.state.build.is_none());
+        app.state.action(Action::NewScene); // Queued input behind the settings modal is ignored.
+        app.run_actions();
+        assert!(app.state.unsaved_prompt.is_none());
+        app.state.build_settings.take();
+        let action = Action::BuildPlayerAt {
+            output: root.join("export"),
+            with_server: true,
+            profile: crate::build::BuildProfile::Debug,
+        };
+        app.state.action(action.clone());
+        app.run_actions();
+        assert_eq!(app.state.unsaved_prompt.as_ref().unwrap().then, action);
+        assert!(app.state.build.is_none());
+        assert!(!root.join("export").exists());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn build_from_disk_keeps_unsaved_scene_and_its_recovery_copy() {
+        let root = temp_project("build-autosave");
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        app.state.scene = Some(EditorScene::new_untitled().unwrap());
+        app.state
+            .create_object(&crate::scene_edit::NewObject::Empty, None);
+        app.write_autosave();
+        let store = AutosaveStore::for_project(&root);
+        let copy = store.read(None).copies.remove(0).contents;
+        // If the destination appeared after preview, starting the build must fail cleanly.
+        app.state
+            .action(Action::Discard(Box::new(Action::BuildPlayerAt {
+                output: root.clone(),
+                with_server: false,
+                profile: crate::build::BuildProfile::Release,
+            })));
+        app.run_actions();
+        assert_eq!(app.state.build_succeeded, Some(false));
+        assert!(app.state.scene.as_ref().unwrap().is_dirty());
+        assert!(app.state.build_output_tail[0].contains("already exists"));
+        assert_eq!(store.read(None).copies[0].contents, copy);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A fake exporter stays alive after its last stage until the test permits real exit.
+    #[test]
+    fn waiting_export_helper() {
+        let Ok(gate) = std::env::var("RVE_TEST_EXPORT_GATE") else {
+            return;
+        };
+        eprintln!("RVE_BUILD_STAGE:package");
+        println!("Build completed: this text is not an exit status");
+        while !Path::new(&gate).is_file() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!("rve-build: simulated export failure");
+        std::process::exit(2);
+    }
+
+    #[test]
+    fn player_progress_only_unlocks_after_process_exit_and_drained_logs() {
+        let root = temp_project("export-gate");
+        let gate = root.join("exit");
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "app::tests::waiting_export_helper",
+                "--nocapture",
+                "-q",
+            ])
+            .env("RVE_TEST_EXPORT_GATE", &gate);
+        app.state.build =
+            Some(crate::build::BuildJob::spawn(command, root.join("export")).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.state.build.as_ref().and_then(|job| job.stage)
+            != Some(crate::build::BuildStage::Package)
+        {
+            assert!(Instant::now() < deadline);
+            app.poll_build();
+            std::thread::yield_now();
+        }
+        assert!(app.state.player_build_modal_open());
+        assert_eq!(app.state.build_succeeded, None);
+        app.state.action(Action::Exit);
+        app.state.action(Action::BuildPlayer { with_server: false });
+        app.run_actions();
+        assert!(!app.exit && app.state.build_settings.is_none());
+        assert!(console_modal_open(&app.state)); // also blocks the Backquote overlay
+        std::fs::write(&gate, []).unwrap();
+        while app.state.player_build_modal_open() {
+            assert!(Instant::now() < deadline);
+            app.poll_build();
+            std::thread::yield_now();
+        }
+        assert_eq!(app.state.build_succeeded, Some(false));
+        assert!(
+            app.state
+                .build_output_tail
+                .iter()
+                .any(|line| line == "rve-build: simulated export failure")
+        );
+        assert!(
+            app.state
+                .build_output_tail
+                .last()
+                .unwrap()
+                .starts_with("Build failed:")
+        );
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5004,6 +5490,32 @@ return S
     }
 
     #[test]
+    fn process_play_scene_snapshot_contains_the_open_document() {
+        let root =
+            std::env::temp_dir().join(format!("rve-play-scene-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Assets")).unwrap();
+        let scene = EditorScene::parse(
+            VirtualPath::parse("scenes/open.rvescene").unwrap(),
+            "[[objects]]\nid = \"unsaved-object\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+            crate::scene_edit::no_prefabs(),
+        )
+        .unwrap();
+
+        let (path, virtual_path) = write_play_scene_snapshot(&root, &scene).unwrap();
+
+        assert!(virtual_path.starts_with("rve-play-"));
+        assert!(virtual_path.ends_with(".rvescene"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("id = \"unsaved-object\"")
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unsaved_prefab_snapshot_lives_until_the_player_exits_and_is_removed_on_a_failed_start() {
         let root = std::env::temp_dir().join(format!("rve-play-snapshot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -5018,6 +5530,8 @@ return S
             &root,
             None,
             Some(&list),
+            None,
+            false,
             root.join("no-such-player"),
             &[],
             None,
@@ -5032,6 +5546,8 @@ return S
             &root,
             Some(Path::new("/nonexistent/lib.dylib")),
             Some(&list),
+            None,
+            false,
             std::env::current_exe().unwrap(),
             &[],
             None,

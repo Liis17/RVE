@@ -1,5 +1,6 @@
 //! Панель Hierarchy: дерево объектов сцены.
 
+use super::workspace_chrome as chrome;
 use crate::icons::{IconCache, object_icon};
 use crate::scene_edit::{EditorScene, NewObject};
 use crate::state::{Action, AssetDrag, EditorState, ObjectDrag, RenameFocus};
@@ -148,11 +149,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         ui.label("Сцена не открыта");
         return;
     }
-    ui.add(
-        egui::TextEdit::singleline(&mut state.hierarchy_filter)
-            .hint_text("Search")
-            .desired_width(f32::INFINITY),
-    );
+    ui.add_space(3.0);
+    chrome::search(ui, &mut state.hierarchy_filter, ui.available_width());
+    chrome::section(ui, "Scene objects");
     let Some(scene) = state.scene.as_ref() else {
         return;
     };
@@ -172,6 +171,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let visible = (!query.is_empty()).then(|| filter_visible(&scene.view().objects, query));
     let inactive = scene.inactive_in_hierarchy();
     egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+        chrome::tree_spacing(ui);
         ui.add_enabled_ui(editable, |ui| {
             // Регистрируем фон ДО строк: подпись/иконка по-прежнему начинает ObjectDrag,
             // а пустое место справа или под деревом начинает выделение рамкой.
@@ -418,34 +418,35 @@ impl TreeContext<'_> {
         let instance = self.scene.instance(&object.id);
         let part = self.scene.is_prefab_part(&object.id);
         // Корень экземпляра помечен значком, объекты префаба — цветом, как в Unity.
-        let mut text = egui::RichText::new(match instance {
-            Some(_) => format!("📦 {}", row_name(object)),
-            None => row_name(object).to_owned(),
+        let prefab_icon = instance.and_then(|_| self.icons.get("prefab"));
+        let mut text = egui::RichText::new(if instance.is_some() && prefab_icon.is_none() {
+            format!("📦 {}", row_name(object))
+        } else {
+            row_name(object).to_owned()
         });
-        if instance.is_some() || part {
-            text = text.color(PREFAB_COLOR);
+        if selected {
+            text = text.color(chrome::selected_ink(ui));
+            if instance.is_some() || part {
+                // Keep a prefab cue even when its usual blue would disappear into the accent.
+                text = text.underline();
+            }
+        } else if instance.is_some() || part {
+            // Preserve prefab semantics with an ink that also reads on light surfaces.
+            text = text.color(if ui.visuals().dark_mode {
+                PREFAB_COLOR
+            } else {
+                ui.visuals().hyperlink_color
+            });
         }
         if self.inactive.contains(&object.id) {
-            text = text.weak();
+            text = if selected {
+                text.italics()
+            } else {
+                text.weak()
+            };
         }
-        let image = object_icon(object)
-            .and_then(|name| self.icons.get(name))
-            .map(|texture| {
-                let size = ui.spacing().interact_size.y;
-                egui::Image::new(egui::load::SizedTexture::new(
-                    texture,
-                    egui::vec2(size, size),
-                ))
-            });
-        let button = egui::Button::opt_image_and_text(image, Some(text.into()))
-            .selected(selected)
-            .frame_when_inactive(selected)
-            .sense(egui::Sense::click_and_drag());
-        let response = ui.add(if selected {
-            button.fill(super::ITEM_SELECTION)
-        } else {
-            button
-        });
+        let image = prefab_icon.or_else(|| self.icons.get(object_icon(object)));
+        let response = chrome::tree_row(ui, image, text, selected);
         rows.push((object.id.clone(), response.rect));
         let response = match instance {
             Some(instance) => response.on_hover_text(format!("/{}", instance.prefab.as_str())),

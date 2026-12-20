@@ -311,7 +311,16 @@ fn show_terrain_chunks(ui: &mut egui::Ui, state: &mut EditorState, object_id: &s
         return;
     };
     ui.separator();
-    ui.label(format!("Terrain Chunks ({})", chunks.len()));
+    ui.horizontal(|ui| {
+        if let Some(texture) = component_icon(state, ComponentKind::Terrain) {
+            let side = ui.spacing().interact_size.y;
+            ui.image(egui::load::SizedTexture::new(
+                texture,
+                egui::Vec2::splat(side),
+            ));
+        }
+        ui.label(format!("Terrain Chunks ({})", chunks.len()));
+    });
     ui.horizontal(|ui| {
         ui.add(egui::DragValue::new(&mut state.terrain_chunk_coord[0]).prefix("X "));
         ui.add(egui::DragValue::new(&mut state.terrain_chunk_coord[1]).prefix("Z "));
@@ -427,8 +436,10 @@ fn layer_combo(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     egui::ComboBox::from_id_salt(("object_layer", id))
         .selected_text(layer_label(before, &names))
         .show_ui(ui, |ui| {
-            for index in 0..LAYER_COUNT {
-                ui.selectable_value(&mut layer, index, layer_label(index, &names));
+            for (index, name) in names.iter().enumerate().take(usize::from(LAYER_COUNT)) {
+                if !name.is_empty() {
+                    ui.selectable_value(&mut layer, index as u8, name);
+                }
             }
         });
     if layer != before {
@@ -443,7 +454,7 @@ fn layer_combo(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
 
 fn layer_label(layer: u8, names: &[String]) -> String {
     match names.get(usize::from(layer)) {
-        Some(name) if !name.is_empty() => format!("{layer}: {name}"),
+        Some(name) if !name.is_empty() => name.clone(),
         _ => layer.to_string(),
     }
 }
@@ -739,7 +750,7 @@ struct HeaderTitle<'a> {
 
 /// Загруженная иконка компонента; без рисунка или до загрузки — `None`.
 fn component_icon(state: &EditorState, kind: ComponentKind) -> Option<egui::TextureId> {
-    icons::component_icon(kind).and_then(|name| state.icons.get(name))
+    state.icons.get(icons::component_icon(kind))
 }
 
 /// Заголовок компонента: иконка (если есть), кнопка удаления и контекстное меню Reset/Copy/Paste по щелчку ПКМ.
@@ -5039,9 +5050,10 @@ fn navigate_asset(state: &mut EditorState, path: &str) {
     state.project_files = Default::default();
     state.project_files.paths.insert(path.to_owned());
     state.project_selection = Some(path.to_owned());
-    state.current_folder = path
-        .rsplit_once('/')
-        .map_or_else(String::new, |(folder, _)| folder.to_owned());
+    super::project_panel::navigate(
+        state,
+        path.rsplit_once('/').map_or("", |(folder, _)| folder),
+    );
 }
 
 fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
@@ -5302,6 +5314,15 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
 mod tests {
     use super::*;
     use crate::scene_edit::{EditorScene, NewObject};
+
+    #[test]
+    fn object_layer_labels_use_names_and_numeric_fallbacks() {
+        let names = ["Default".to_owned(), String::new(), "Gameplay".to_owned()];
+        assert_eq!(layer_label(0, &names), "Default");
+        assert_eq!(layer_label(1, &names), "1");
+        assert_eq!(layer_label(2, &names), "Gameplay");
+        assert_eq!(layer_label(3, &names), "3");
+    }
 
     fn state() -> EditorState {
         let mut state = EditorState::new(None);

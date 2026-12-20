@@ -1,9 +1,10 @@
+use crate::player::BuildProfile;
 use engine_files::VirtualPath;
 use engine_pak::{BuildCompression, Codec};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage:\n  rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server | --server-only] [--compression none|lz4|zstd]\n  rve-build run <project-dir> [-- <rve-player args...>]\n  rve-build sdk --output <dir> (--rust-toolchain <dir> | --no-rust-toolchain) [--vulkan-sdk <dir>]\n  rve-build scripts <project-dir>\n  rve-build check <project-dir>\n    проверяет проект без сборки архивов, player и скриптов; heavy-скрипты (cdylib), Vulkan и Windows-DLL не проверяются\n  rve-build explain <project-dir> <virtual-path>\n    показывает архив ресурса, причину выбора и кратчайшие цепочки ссылок от корней сборки\n  rve-build --help";
+pub(crate) const USAGE: &str = "Usage:\n  rve-build build <project-dir> --output <dir> [--debug] [--vulkan-sdk <dir>] [--with-server | --server-only] [--compression none|lz4|zstd]\n  rve-build run <project-dir> [-- <rve-player args...>]\n  rve-build sdk --output <dir> (--rust-toolchain <dir> | --no-rust-toolchain) [--vulkan-sdk <dir>]\n  rve-build scripts <project-dir>\n  rve-build check <project-dir>\n    проверяет проект без сборки архивов, player и скриптов; heavy-скрипты (cdylib), Vulkan и Windows-DLL не проверяются\n  rve-build explain <project-dir> <virtual-path>\n    показывает архив ресурса, причину выбора и кратчайшие цепочки ссылок от корней сборки\n  rve-build --help";
 
 pub(crate) enum CommandLine {
     Help,
@@ -21,6 +22,7 @@ pub(crate) enum CommandLine {
         project_dir: PathBuf,
         output: PathBuf,
         vulkan_sdk: Option<PathBuf>,
+        profile: BuildProfile,
         with_server: bool,
         server_only: bool,
         compression: BuildCompression,
@@ -169,6 +171,7 @@ fn parse_build(mut args: impl Iterator<Item = OsString>) -> Result<CommandLine, 
     let project_dir = PathBuf::from(first);
     let mut output = None;
     let mut vulkan_sdk = None;
+    let mut profile = BuildProfile::Release;
     let mut with_server = false;
     let mut server_only = false;
     let mut compression = None;
@@ -185,6 +188,12 @@ fn parse_build(mut args: impl Iterator<Item = OsString>) -> Result<CommandLine, 
                     Some(PathBuf::from(args.next().ok_or_else(|| {
                         "после --output требуется каталог".to_owned()
                     })?));
+            }
+            Some("--debug") => {
+                if profile == BuildProfile::Debug {
+                    return Err("параметр --debug указан повторно".to_owned());
+                }
+                profile = BuildProfile::Debug;
             }
             Some("--with-server") => {
                 if with_server {
@@ -230,6 +239,7 @@ fn parse_build(mut args: impl Iterator<Item = OsString>) -> Result<CommandLine, 
         project_dir,
         output,
         vulkan_sdk,
+        profile,
         with_server,
         server_only,
         compression: compression.unwrap_or_default(),
@@ -291,6 +301,41 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn debug_is_opt_in_and_only_applies_to_build() {
+        use crate::player::BuildProfile;
+        assert!(matches!(
+            parse(args(&["build", "game", "--output", "out"])).unwrap(),
+            CommandLine::Build {
+                profile: BuildProfile::Release,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(args(&[
+                "build",
+                "game",
+                "--debug",
+                "--with-server",
+                "--output",
+                "out"
+            ]))
+            .unwrap(),
+            CommandLine::Build {
+                profile: BuildProfile::Debug,
+                with_server: true,
+                ..
+            }
+        ));
+        for values in [
+            vec!["build", "game", "--output", "out", "--debug", "--debug"],
+            vec!["scripts", "game", "--debug"],
+            vec!["run", "game", "--debug"],
+        ] {
+            assert!(parse(args(&values)).is_err(), "{values:?}");
+        }
     }
 
     #[test]

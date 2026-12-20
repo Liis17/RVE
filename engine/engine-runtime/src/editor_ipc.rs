@@ -15,7 +15,11 @@ use std::time::Duration;
 const PARENT_EXIT_GRACE: Duration = Duration::from_secs(15);
 
 enum StartSignal {
-    Started(Option<String>),
+    Started {
+        password: Option<String>,
+        scene: Option<String>,
+        splash: bool,
+    },
     Stopped,
     ParentGone,
 }
@@ -46,14 +50,19 @@ impl EditorIpc {
         })
     }
 
-    pub(crate) fn wait_for_start(&self) -> Option<Option<String>> {
+    /// Ждёт `start`: пароль сети, сцена Play и показ сплешскринов.
+    pub(crate) fn wait_for_start(&self) -> Option<(Option<String>, Option<String>, bool)> {
         match self
             .start_receiver
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .recv()
         {
-            Ok(StartSignal::Started(password)) => Some(password),
+            Ok(StartSignal::Started {
+                password,
+                scene,
+                splash,
+            }) => Some((password, scene, splash)),
             Ok(StartSignal::Stopped | StartSignal::ParentGone) | Err(_) => None,
         }
     }
@@ -168,9 +177,17 @@ fn read_commands(
         let line = String::from_utf8_lossy(&line);
         let line = line.strip_suffix('\n').unwrap_or(&line);
         match decode_editor_line(line) {
-            Ok(Some(EditorMessage::Start { password })) if !start_sent => {
+            Ok(Some(EditorMessage::Start {
+                password,
+                scene,
+                splash,
+            })) if !start_sent => {
                 start_sent = true;
-                let _ = start_sender.send(StartSignal::Started(password));
+                let _ = start_sender.send(StartSignal::Started {
+                    password,
+                    scene,
+                    splash,
+                });
             }
             Ok(Some(EditorMessage::Start { .. })) => {}
             Ok(Some(EditorMessage::Stop)) => {
@@ -239,14 +256,18 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let mut armed = false;
         read_commands(
-            Cursor::new(b"garbage\nstart\tpa\\nss\nstop\n"),
+            Cursor::new(b"garbage\nstart\tpa\\nss\tscenes/open.rvescene\tsplash\nstop\n"),
             &pending,
             &sender,
             || armed = true,
         );
         assert!(matches!(
             receiver.recv().unwrap(),
-            StartSignal::Started(Some(password)) if password == "pa\nss"
+            StartSignal::Started {
+                password: Some(password),
+                scene: Some(scene),
+                splash: true,
+            } if password == "pa\nss" && scene == "scenes/open.rvescene"
         ));
         assert!(pending.stop_requested());
         assert!(receiver.try_recv().is_err());
@@ -274,7 +295,11 @@ mod tests {
         });
         assert!(matches!(
             receiver.recv().unwrap(),
-            StartSignal::Started(None)
+            StartSignal::Started {
+                password: None,
+                scene: None,
+                splash: false,
+            }
         ));
         assert!(pending.stop_requested());
         assert!(armed, "EOF after stop must reach the watchdog");
@@ -310,7 +335,11 @@ mod tests {
         read_commands(Cursor::new(b"start\n"), &pending, &sender, || armed = true);
         assert!(matches!(
             receiver.recv().unwrap(),
-            StartSignal::Started(None)
+            StartSignal::Started {
+                password: None,
+                scene: None,
+                splash: false,
+            }
         ));
         assert!(pending.stop_requested());
         assert!(armed);

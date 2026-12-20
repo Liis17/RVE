@@ -1622,7 +1622,7 @@ fn main_after_vulkan_environment() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let pipeline_cache_path = engine_platform::pipeline_cache_path("sandbox");
+    let pipeline_cache_path = engine_platform::pipeline_cache_path(None, "sandbox");
     let pipeline_cache = engine_platform::load_pipeline_cache(pipeline_cache_path.as_deref());
     let post_file = match load_post_process(&options, &resources.handle()) {
         Ok(settings) => settings,

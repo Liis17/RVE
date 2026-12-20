@@ -111,6 +111,28 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             Color32::WHITE,
         );
     }
+    if let Some(splash) = state.play_splash.as_mut() {
+        // Клик или клавиша над панелью Game пропускают показ по режиму `[splash] skip`.
+        let skip = response.hovered()
+            && ui.input(|input| {
+                input.pointer.any_pressed()
+                    || input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key {
+                                pressed: true,
+                                repeat: false,
+                                ..
+                            }
+                        )
+                    })
+            });
+        if skip {
+            splash.skip();
+        }
+        splash.paint(ui.ctx(), ui.painter(), rect);
+        return;
+    }
     if state.is_playing() {
         feed_play_pointer(ui, state, rect, pixels_per_point);
     }

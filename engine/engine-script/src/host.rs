@@ -26,7 +26,7 @@ use crate::transaction::{
     ScriptObjectRef, ScriptTransaction, ScriptTransactionInit,
 };
 use crate::types::{
-    RumbleRequest, ScriptCursor, ScriptEvent, ScriptEventLevel, ScriptFrameTime, ScriptInput,
+    GamepadRequest, ScriptCursor, ScriptEvent, ScriptEventLevel, ScriptFrameTime, ScriptInput,
     ScriptParams, ScriptTime, ScriptTransform,
 };
 use crate::ui::{QueuedUiEvent, UiDelivery, UiScriptState, owner_key, queue_live};
@@ -256,7 +256,7 @@ pub struct ScriptHost {
     audio_requests: Vec<AudioRequest>,
     animation_requests: Vec<AnimationRequest>,
     particle_requests: Vec<engine_scene::world::ParticleCommand>,
-    rumble_requests: Vec<RumbleRequest>,
+    rumble_requests: Vec<GamepadRequest>,
     delivery_messages: Vec<PendingMessage>,
     lua_time: Table,
     call_deadline: lite::CallDeadline,
@@ -1955,8 +1955,9 @@ impl ScriptHost {
         }
     }
 
-    /// Takes gamepad rumble requests committed by scripts since the previous drain, in commit order.
-    pub fn take_rumble_requests(&mut self) -> Vec<RumbleRequest> {
+    /// Takes gamepad requests (rumble, lights, trigger effects, presets) committed by scripts
+    /// since the previous drain, in commit order.
+    pub fn take_gamepad_requests(&mut self) -> Vec<GamepadRequest> {
         std::mem::take(&mut self.rumble_requests)
     }
 

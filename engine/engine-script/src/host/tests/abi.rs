@@ -2322,7 +2322,7 @@ name = "RumbleProbe"
         events
             .iter()
             .any(|event| event.level == ScriptEventLevel::Error
-                && event.message.starts_with("rumble requests limit")),
+                && event.message.starts_with("gamepad requests limit")),
         "{events:?}"
     );
     assert!(
@@ -2330,9 +2330,12 @@ name = "RumbleProbe"
             .iter()
             .any(|event| event.message == "rumble accepted 256")
     );
-    let rumble = host.take_rumble_requests();
+    let rumble = host.take_gamepad_requests();
     assert_eq!(rumble.len(), 256);
-    assert!(rumble.iter().all(|request| request.pad == 1));
+    assert!(rumble.iter().all(|request| matches!(
+        request,
+        crate::GamepadRequest::Rumble(rumble) if rumble.pad == 1
+    )));
 }
 
 #[test]
@@ -2355,7 +2358,7 @@ params = { panic_after = true }
             .iter()
             .any(|message| message.contains("rumble panic"))
     );
-    assert!(host.take_rumble_requests().is_empty());
+    assert!(host.take_gamepad_requests().is_empty());
 }
 
 #[test]

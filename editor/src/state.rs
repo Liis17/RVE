@@ -2,7 +2,7 @@
 
 use crate::asset_watch::AssetChanges;
 use crate::assets_fs::{AssetEntry, AssetKind};
-use crate::build::{BuildJob, ScriptGeneration, ScriptsJob};
+use crate::build::{BuildJob, BuildProfile, BuildSettings, ScriptGeneration, ScriptsJob};
 use crate::console::ConsoleLog;
 use crate::external_editor::ExternalEditor;
 use crate::icons::IconCache;
@@ -25,7 +25,7 @@ use crate::viewport::picking::PickCache;
 use engine_animation::AnimationBridge;
 use engine_assets::Model;
 use engine_files::VirtualPath;
-use engine_input::GilrsBackend;
+use engine_input::GamepadBackend;
 use engine_render::DebugView;
 use engine_scene::{AntiAliasing, CameraSettings, World};
 use engine_script::{ParamSchema, ScriptInterruptHandle, ScriptLibrary};
@@ -70,12 +70,13 @@ pub enum Action {
     /// Отразить собственную файловую операцию в дереве Project.
     RefreshTree,
     AssetsRelocated,
-    /// Выбрать каталог и собрать релиз проекта через `rve-build`; сцена сохраняется заранее.
+    /// Открыть настройки экспорта, не сохраняя сцену до подтверждения.
     BuildPlayer {
         with_server: bool,
     },
-    /// Собрать релиз в явно заданный каталог без системного диалога.
+    /// После подтверждения собрать игру в итоговый каталог без системного диалога.
     BuildPlayerAt {
+        profile: BuildProfile,
         output: PathBuf,
         with_server: bool,
     },
@@ -227,7 +228,39 @@ pub(crate) struct SceneMaterialDrag {
     pub part: usize,
 }
 
+/// Настройки кнопки Test окна Pad Presets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PadTestSettings {
+    /// Слот 1–4 или 0 для всех падов.
+    pub pad: u8,
+    /// Задержка перед началом, в секундах.
+    pub delay: f32,
+    /// Сколько раз подряд проиграть пресет.
+    pub repeats: u32,
+    pub cursor: f32,
+    pub live_lights: bool,
+    pub live_triggers: bool,
+    pub visible: bool,
+}
+
+impl Default for PadTestSettings {
+    fn default() -> Self {
+        Self {
+            pad: 0,
+            delay: 0.0,
+            repeats: 1,
+            cursor: 0.0,
+            live_lights: false,
+            live_triggers: false,
+            visible: false,
+        }
+    }
+}
+
 pub struct EditorState {
+    pub dock_pins: crate::layout::DockPins,
+    /// Native alpha is effective and this frame has an open, split main dock.
+    pub(crate) backdrop_dock_gaps: bool,
     pub ui_document: Option<crate::ui_editor::CanvasEditor>,
     pub ui_pending_path: Option<String>,
     pub ui_editor_requested: bool,
@@ -243,8 +276,15 @@ pub struct EditorState {
     pub project: Option<OpenProject>,
     /// Открытый в подокне «Project Prefabs» список тяжёлых префабов; хранится с несохранёнными правками.
     pub project_prefabs: Option<ProjectPrefabs>,
+    /// Вкладка Project Settings, выбранная в текущем открытом проекте.
+    pub project_settings_subtab: ProjectSettingsSubtab,
+    pub steam_draft: Option<String>,
+    /// Несохранённые общие параметры проекта и bootstrap.
+    pub project_general: Option<crate::project_general::ProjectGeneralDraft>,
     /// Несохранённые теги и слои проекта (вкладка Project Settings).
     pub tags_layers: Option<crate::project_tags::TagsLayersDraft>,
+    /// Несохранённые сплешскрины проекта (вкладка Project Settings).
+    pub project_splash: Option<crate::project_splash::ProjectSplashDraft>,
     pub scene: Option<EditorScene>,
     pub log: ConsoleLog,
     pub profile: EditorProfile,
@@ -259,14 +299,26 @@ pub struct EditorState {
     pub smart_zoom: bool,
     pub gizmo_drag: Option<GizmoDrag>,
     pub play: Option<PlaySession>,
+    /// Сплешскрины перед сценой in-process Play; пока показ идёт, сессия не тикает.
+    pub play_splash: Option<crate::play_splash::PlaySplash>,
     /// Play в отдельном процессе `rve-player`: процесс и журнал его сессии.
     pub play_process: Option<PlayProcess>,
     /// Следующий Play запускается отдельным процессом; копия настройки `play_in_process`.
     pub play_in_process: bool,
     /// Действие, отложенное до выхода Play-процесса: выход или смена проекта.
     pub play_deferred: Option<Action>,
-    /// The editor's gamepad backend, created by the first Play and kept across Play sessions.
-    pub gamepads: Option<GilrsBackend>,
+    /// The editor's gamepad backend, created by the first Play or preset test and kept across
+    /// sessions.
+    pub gamepads: Option<GamepadBackend>,
+    /// Пресет геймпада, открытый в окне Pad Presets.
+    pub pad_preset: Option<crate::pad_preset_edit::PadPresetDocument>,
+    /// Показать окно Pad Presets на следующем кадре.
+    pub pad_preset_requested: bool,
+    pub pad_test: PadTestSettings,
+    pub pad_wizard: Option<crate::pad_preset_edit::Wizard>,
+    /// Тест пресета вне in-process Play держит сессию бэкенда: пады зарегистрированы, опрос идёт
+    /// каждый кадр, пока пресет играет.
+    pub pad_test_session: bool,
     pub scripts_path: Option<PathBuf>,
     /// Недавние проекты из настроек пользователя, последний открытый — первым.
     pub recent_projects: Vec<PathBuf>,
@@ -291,6 +343,7 @@ pub struct EditorState {
     pub scene_file_check_pending: bool,
     pub asset_tree: Vec<AssetEntry>,
     pub current_folder: String,
+    pub folder_history: crate::ui::project_panel::FolderHistory,
     /// Ресурс, на который перешёл Inspector.
     pub project_selection: Option<String>,
     pub project_files: crate::ui::project_panel::FileSelection,
@@ -357,7 +410,9 @@ pub struct EditorState {
     pub pick_cache: PickCache,
     /// Объект, чьи overrides ждут подтверждения переноса в префаб.
     pub apply_prompt: Option<String>,
-    /// Идущая сборка релиза; одновременно — не больше одной.
+    pub build_settings: Option<BuildSettings>,
+    pub build_profile: BuildProfile,
+    /// Идущая сборка игры; одновременно — не больше одной.
     pub build: Option<BuildJob>,
     /// Хвост вывода последней/текущей сборки для MCP build_status.
     pub build_output_tail: Vec<String>,
@@ -381,9 +436,21 @@ pub struct EditorState {
     camera_settings_error_revision: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProjectSettingsSubtab {
+    #[default]
+    General,
+    TagsLayers,
+    Physics,
+    Steam,
+    Splash,
+}
+
 impl EditorState {
     pub fn new(scripts_path: Option<PathBuf>) -> Self {
         Self {
+            dock_pins: Default::default(),
+            backdrop_dock_gaps: false,
             ui_document: None,
             ui_pending_path: None,
             ui_editor_requested: false,
@@ -395,6 +462,10 @@ impl EditorState {
             png_encoder: crate::mcp::capture::PngEncoder::new(),
             project: None,
             project_prefabs: None,
+            project_settings_subtab: ProjectSettingsSubtab::General,
+            steam_draft: None,
+            project_general: None,
+            project_splash: None,
             tags_layers: None,
             scene: None,
             log: ConsoleLog::default(),
@@ -409,10 +480,16 @@ impl EditorState {
             smart_zoom: false,
             gizmo_drag: None,
             play: None,
+            play_splash: None,
             play_process: None,
             play_in_process: false,
             play_deferred: None,
             gamepads: None,
+            pad_preset: None,
+            pad_preset_requested: false,
+            pad_test: PadTestSettings::default(),
+            pad_wizard: None,
+            pad_test_session: false,
             scripts_path,
             recent_projects: Vec::new(),
             library: None,
@@ -428,6 +505,7 @@ impl EditorState {
             scene_file_check_pending: false,
             asset_tree: Vec::new(),
             current_folder: String::new(),
+            folder_history: Default::default(),
             project_selection: None,
             project_files: Default::default(),
             project_dialog: None,
@@ -477,6 +555,8 @@ impl EditorState {
             pending_frame: None,
             models: HashMap::new(),
             pick_cache: PickCache::default(),
+            build_settings: None,
+            build_profile: BuildProfile::Release,
             build: None,
             build_output_tail: Vec::new(),
             build_succeeded: None,
@@ -524,12 +604,143 @@ impl EditorState {
         self.hierarchy_rename_focus = None;
     }
 
+    /// Начинает показ сплешскринов перед сценой Play. Сессия стоит на паузе до конца показа,
+    /// поэтому звук `play_on_start` и шаги скриптов не идут под сплешскринами.
+    pub fn begin_play_splash(&mut self, splash: crate::play_splash::PlaySplash) {
+        if let Some(play) = self.play.as_mut() {
+            play.set_paused(true);
+            self.play_splash = Some(splash);
+        }
+    }
+
+    /// Продвигает показ сплешскринов к `now`; по его окончании снимает паузу сессии.
+    /// Возвращает `true`, пока показ идёт.
+    pub fn advance_play_splash(&mut self, now: std::time::Instant) -> bool {
+        if self.play.is_none() {
+            self.play_splash = None;
+            return false;
+        }
+        let Some(splash) = self.play_splash.as_mut() else {
+            return false;
+        };
+        splash.update(now);
+        if !splash.is_finished() {
+            return true;
+        }
+        self.play_splash = None;
+        if let Some(play) = self.play.as_mut() {
+            play.set_paused(false);
+        }
+        false
+    }
+
     /// Конец Play-сессии для геймпадов: вибрация останавливается, пады читаются как отпущенные.
     /// Сам backend остаётся открытым для следующей сессии.
     pub fn end_play_gamepads(&mut self) {
         if let Some(gamepads) = self.gamepads.as_mut() {
             gamepads.end_session();
         }
+    }
+
+    /// Открывает пресет геймпада в окне Pad Presets. Несохранённые правки другого пресета не
+    /// теряются: окно остаётся на нём, а в журнал пишется ошибка.
+    pub fn open_pad_preset(&mut self, path: &str) {
+        self.pad_preset_requested = true;
+        if self
+            .pad_preset
+            .as_ref()
+            .is_some_and(|document| document.path == path)
+        {
+            return;
+        }
+        if let Some(document) = self.pad_preset.as_ref()
+            && document.is_dirty()
+        {
+            self.log.error(format!(
+                "{} не сохранён: сохраните или перечитайте его перед открытием {path}",
+                document.path
+            ));
+            return;
+        }
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        match crate::pad_preset_edit::PadPresetDocument::open(&project.assets_dir, path) {
+            Ok(document) => {
+                self.stop_pad_preset_test();
+                self.pad_test.cursor = 0.0;
+                self.pad_preset = Some(document);
+            }
+            Err(error) => self.log.error(error),
+        }
+    }
+
+    pub fn monitor_pad(&mut self) {
+        if self.is_playing() || self.pad_test_session {
+            return;
+        }
+        let tuning = self
+            .project
+            .as_ref()
+            .map(|project| crate::play::gamepad_tuning(&project.settings.input.gamepad))
+            .unwrap_or_default();
+        let gamepads = crate::play::editor_gamepads(&mut self.gamepads, tuning);
+        gamepads.begin_session(tuning);
+        gamepads.start_steam(
+            self.project
+                .as_ref()
+                .and_then(|p| p.settings.steam)
+                .map(|s| s.app_id),
+        );
+        self.pad_test_session = true;
+    }
+
+    pub fn test_pad_preset(&mut self, preset: std::sync::Arc<engine_input::PadPreset>) {
+        if self.is_playing() {
+            return;
+        }
+        self.monitor_pad();
+        self.pad_test.live_lights = false;
+        self.pad_test.live_triggers = false;
+        let settings = self.pad_test;
+        if let Some(pads) = &mut self.gamepads {
+            pads.preview_outputs(0, engine_input::PresetFrame::default());
+            pads.stop_preset(0);
+            pads.play_preset(settings.pad, preset, settings.delay, settings.repeats);
+        }
+    }
+
+    /// Останавливает тест пресета; сессия теста закрывается и возвращает пады к умолчанию.
+    pub fn stop_pad_preset_test(&mut self) {
+        self.pad_wizard = None;
+        self.pad_test.live_lights = false;
+        self.pad_test.live_triggers = false;
+        let Some(gamepads) = self.gamepads.as_mut() else {
+            return;
+        };
+        if self.pad_test_session {
+            gamepads.end_session();
+            self.pad_test_session = false;
+        }
+    }
+
+    /// Опрос вне Play продолжается, пока видна панель или идёт тест.
+    /// Возвращает `true`, пока тест идёт.
+    pub fn tick_pad_preset_test(&mut self) -> bool {
+        if !self.pad_test_session {
+            return false;
+        }
+        let Some(gamepads) = self.gamepads.as_mut() else {
+            self.pad_test_session = false;
+            return false;
+        };
+        gamepads.poll();
+        if self.pad_test.visible || (1..=4).any(|pad| gamepads.preset_playing(pad)) {
+            return true;
+        }
+        gamepads.end_session();
+        self.pad_test_session = false;
+        false
     }
 
     /// Курсор над изображением сцены: ввод Play-режима относится к игре.
@@ -842,14 +1053,26 @@ impl EditorState {
     /// Список тяжёлых префабов относится к проекту, который открыт сейчас: при открытии другого
     /// проекта несохранённые правки прошлого списка не переносятся.
     pub fn project_replaced(&mut self) {
+        self.current_folder.clear();
+        self.folder_history = Default::default();
+        self.project_filter.clear();
         self.project_prefabs = None;
         self.tags_layers = None;
+        self.project_splash = None;
         self.ui_document = None;
         self.ui_pending_path = None;
+        self.stop_pad_preset_test();
+        self.steam_draft = None;
+        self.pad_preset = None;
         self.materials = MaterialLibrary::default();
         self.inspected_asset = None;
         self.material_preview_asset = None;
         self.preview_requested = false;
+    }
+
+    /// Настройки и запущенный экспорт блокируют остальные команды редактора.
+    pub fn player_build_modal_open(&self) -> bool {
+        self.build.is_some() || self.build_settings.is_some()
     }
 
     /// Есть ли несохранённые правки сцены или списка тяжёлых префабов.

@@ -139,6 +139,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         );
     }
     let [width, height] = state.scene_view.size;
+    if state.player_build_modal_open() {
+        return;
+    }
 
     if state.is_playing() {
         feed_play_pointer(ui, state, rect, pixels_per_point);
@@ -175,7 +178,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
 }
 
 pub(super) fn asset_drag_blocked(ctx: &egui::Context, state: &EditorState) -> bool {
-    state.is_playing()
+    state.player_build_modal_open()
+        || state.is_playing()
         || state.console_open
         || state.scene_camera_flying
         || ctx.any_popup_open()

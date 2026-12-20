@@ -2,6 +2,15 @@
 
 mod transform_controls;
 
+#[path = "tests/appearance.rs"]
+mod appearance_tests;
+#[path = "tests/backdrop.rs"]
+mod backdrop_tests;
+mod dock_pins;
+mod material_form;
+mod workflow_panels;
+mod workspace_panels;
+
 use super::*;
 use crate::layout::default_layout;
 use crate::project::OpenProject;
@@ -1732,6 +1741,78 @@ fn build_player_menu_item_queues_the_action() {
 }
 
 #[test]
+fn player_settings_debug_and_cancel_hit_the_real_modal_without_starting_a_job() {
+    let mut harness = Harness::new();
+    let root = std::env::temp_dir().join(format!(
+        "rve-build-dialog-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+    std::fs::write(root.join("project.rveproject"),
+        "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n").unwrap();
+    harness.state.project = Some(OpenProject::open(&root).unwrap());
+    let mut dock = default_layout();
+    let new_settings = || crate::build::BuildSettings {
+        folder: root.join("builds").display().to_string(),
+        with_server: true,
+        profile: crate::build::BuildProfile::Release,
+        tool_error: None,
+        debug_error: None,
+        error: None,
+    };
+    let mut frame = |harness: &mut Harness, events: Vec<Event>| {
+        let input = harness.input(events);
+        let mut out = harness
+            .ctx
+            .run_ui(input, |ui| super::show(ui, &mut harness.state, &mut dock));
+        out.textures_delta.clear();
+        out.shapes
+    };
+    let mut click = |h: &mut Harness, text: &str| {
+        // The first sizing pass of a fresh modal is invisible.
+        frame(h, Vec::new());
+        let shapes = frame(h, Vec::new());
+        let at = find_text(&shapes, text).unwrap_or_else(|| panic!("{text} not shown"));
+        frame(h, vec![Event::PointerMoved(at)]);
+        frame(h, vec![button(at, PointerButton::Primary, true)]);
+        frame(h, vec![button(at, PointerButton::Primary, false)]);
+    };
+    harness.state.build_settings = Some(new_settings());
+    click(&mut harness, "Debug");
+    assert_eq!(
+        harness.state.build_settings.as_ref().unwrap().profile,
+        crate::build::BuildProfile::Debug
+    );
+    click(&mut harness, "Cancel");
+    assert!(harness.state.build_settings.is_none() && harness.state.actions.is_empty());
+    harness.state.build_settings = Some(new_settings());
+    click(&mut harness, "Debug");
+    click(&mut harness, "Build");
+    if !cfg!(any(windows, target_os = "macos")) {
+        assert!(harness.state.actions.is_empty() && harness.state.build_settings.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    assert_eq!(
+        harness.state.actions,
+        [Action::BuildPlayerAt {
+            output: root
+                .join("builds")
+                .join(&harness.state.project.as_ref().unwrap().settings.id),
+            with_server: true,
+            profile: crate::build::BuildProfile::Debug,
+        }]
+    );
+    assert!(harness.state.build.is_none());
+    assert!(!root.join("builds").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn new_project_menu_item_queues_the_action() {
     let mut harness = Harness::new();
     let mut dock = default_layout();
@@ -2922,11 +3003,11 @@ fn an_inactive_parent_marks_its_whole_subtree_inactive_in_the_hierarchy() {
 }
 
 #[test]
-fn project_settings_tab_shows_saved_tags_and_layers_and_starts_clean() {
+fn project_settings_tab_shows_subtabs_and_starts_clean() {
     let fixture = ProjectFixture::new("");
     std::fs::write(
         fixture.0.join("project.rveproject"),
-        "id = \"fixture\"\nname = \"Fixture\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/main.rvescene\"\n\n[tags]\nnames = [\"Player\"]\n\n[layers]\nnames = [\"UI\"]\n",
+        "id = \"fixture\"\nname = \"Fixture\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/main.rvescene\"\n\n[tags]\nnames = [\"Player\"]\n\n[layers]\nnames = [\"Default\", \"UI\", \"Gameplay\"]\n",
     )
     .unwrap();
     let mut harness = Harness::new();
@@ -2937,12 +3018,84 @@ fn project_settings_tab_shows_saved_tags_and_layers_and_starts_clean() {
         egui::CentralPanel::default().show(ui, |ui| crate::ui::project_tags::show(ui, state));
     });
     output.textures_delta.clear();
-    let texts = texts(&output.shapes);
-    position_of(&texts, "Save");
-    position_of(&texts, "Add Tag");
-    position_of(&texts, "Add Layer");
+    let general_texts = texts(&output.shapes);
+    position_of(&general_texts, "Save");
+    position_of(&general_texts, "General");
+    position_of(&general_texts, "Tags & Layers");
+    position_of(&general_texts, "Physics");
+    position_of(&general_texts, "Game name");
+    position_of(&general_texts, "Start scene");
+    let general = harness.state.project_general.as_ref().unwrap();
+    assert!(!general.is_dirty());
+
+    harness.state.project_settings_subtab = crate::state::ProjectSettingsSubtab::TagsLayers;
+    let input = harness.input(Vec::new());
+    let state = &mut harness.state;
+    let mut output = harness.ctx.run_ui(input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| crate::ui::project_tags::show(ui, state));
+    });
+    output.textures_delta.clear();
+    let layer_texts = texts(&output.shapes);
+    position_of(&layer_texts, "Add Tag");
+    position_of(&layer_texts, "Add Layer");
+    position_of(&layer_texts, "Удалить");
+    position_of(&layer_texts, "Очистить");
     let draft = harness.state.tags_layers.as_ref().unwrap();
     assert!(!draft.is_dirty());
+    assert_eq!(draft.layers(), ["Default", "UI", "Gameplay"]);
+}
+
+fn splash_settings_frame(harness: &mut Harness, events: Vec<Event>) -> Vec<(String, Pos2)> {
+    let input = harness.input(events);
+    let state = &mut harness.state;
+    let mut output = harness.ctx.run_ui(input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| crate::ui::project_tags::show(ui, state));
+    });
+    output.textures_delta.clear();
+    texts(&output.shapes)
+}
+
+#[test]
+fn dropping_media_on_the_splash_tab_adds_items_with_their_own_fields() {
+    let fixture = ProjectFixture::new("");
+    std::fs::write(
+        fixture.0.join("project.rveproject"),
+        "id = \"fixture\"\nname = \"Fixture\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/main.rvescene\"\n\n[splash]\nenabled = true\n",
+    )
+    .unwrap();
+    let mut harness = Harness::new();
+    harness.state.project = Some(OpenProject::open(&fixture.0).unwrap());
+    harness.state.project_settings_subtab = crate::state::ProjectSettingsSubtab::Splash;
+    let texts = splash_settings_frame(&mut harness, Vec::new());
+    position_of(&texts, "Show splash screens");
+    position_of(&texts, "All at once");
+    position_of(&texts, "Preload the start scene during splash screens");
+    let zone = position_of(
+        &texts,
+        "Drag a PNG image or an MP4, M4V or MOV video here from Project",
+    );
+    splash_settings_frame(&mut harness, vec![Event::PointerMoved(zone)]);
+
+    egui::DragAndDrop::set_payload(&harness.ctx, AssetDrag("models/a.fbx".to_owned()));
+    splash_settings_frame(
+        &mut harness,
+        vec![button(zone, PointerButton::Primary, false)],
+    );
+    let draft = harness.state.project_splash.as_ref().unwrap();
+    assert!(!draft.is_dirty());
+    assert_eq!(harness.state.log.entries().count(), 1);
+
+    egui::DragAndDrop::set_payload(&harness.ctx, AssetDrag("splash/intro.mp4".to_owned()));
+    splash_settings_frame(
+        &mut harness,
+        vec![button(zone, PointerButton::Primary, false)],
+    );
+    assert!(harness.state.project_splash.as_ref().unwrap().is_dirty());
+    let texts = splash_settings_frame(&mut harness, Vec::new());
+    position_of(&texts, "/splash/intro.mp4");
+    position_of(&texts, "Mute");
+    position_of(&texts, "Center");
+    assert!(!texts.iter().any(|(text, _)| text == "Duration"));
 }
 
 fn project_panel_frame(harness: &mut Harness, events: Vec<Event>) -> Vec<(String, Pos2)> {
@@ -3136,7 +3289,7 @@ fn project_drags_move_the_selection_to_tree_and_grid_folders() {
 }
 
 #[test]
-fn project_toolbar_keeps_only_the_path_and_search() {
+fn project_toolbar_keeps_navigation_and_search_apart_from_file_actions() {
     let fixture = ProjectFixture::new("");
     let mut h = Harness::new();
     open_asset_fixture(&mut h, &fixture);
@@ -3153,8 +3306,128 @@ fn project_toolbar_keeps_only_the_path_and_search() {
     ] {
         assert!(!labels.iter().any(|(text, _)| text == gone), "{gone}");
     }
-    position_of(&labels, "Assets");
-    position_of(&labels, "Search");
+    let x = |label: &str| position_of(&labels, label).x;
+    assert!(x("↑") < x("←") && x("←") < x("→"));
+    assert!(x("→") < x("Assets") && x("Assets") < x("Search"));
+}
+
+#[test]
+fn project_icon_controls_work_with_uploaded_rasters_in_a_narrow_panel() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("Sounds/hit.WAV", "test");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let tex = ["nav-up", "nav-back", "nav-forward", "audio-file"]
+        .map(|name| h.state.icons.load_test_texture(&h.ctx, name));
+    let labels = project_panel_frame(&mut h, Vec::new());
+    project_click_with(&mut h, position_of(&labels, "Sounds"), Modifiers::NONE);
+    let draw = |h: &mut Harness, events| {
+        let mut input = h.input(events);
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 280.0)));
+        let output = h.ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| project_panel::show(ui, &mut h.state));
+        });
+        h.ctx.tessellate(output.shapes, output.pixels_per_point)
+    };
+    let mesh_rect = |draw: &[egui::ClippedPrimitive], id| {
+        draw.iter()
+            .find_map(|p| match &p.primitive {
+                egui::epaint::Primitive::Mesh(m) if m.texture_id == id => {
+                    Some(m.calc_bounds().intersect(p.clip_rect))
+                }
+                _ => None,
+            })
+            .filter(|rect| rect.is_positive())
+            .expect("visible icon mesh")
+    };
+    let first = draw(&mut h, vec![]);
+    let [up, back, forward, file] = tex.each_ref().map(|t| mesh_rect(&first, t.id()));
+    assert!(up.right() < back.left() && back.right() < forward.left());
+    assert_eq!(
+        project_panel::drag_icon(&h.state.asset_tree, "Sounds/hit.WAV"),
+        "audio-file"
+    );
+    assert!(file.width() > up.width());
+    let click = |h: &mut Harness, at| {
+        draw(h, vec![Event::PointerMoved(at)]);
+        draw(h, vec![button(at, PointerButton::Primary, true)]);
+        draw(h, vec![button(at, PointerButton::Primary, false)]);
+    };
+    click(&mut h, up.center());
+    assert!(h.state.current_folder.is_empty());
+    click(&mut h, up.center()); // disabled at Assets
+    assert!(h.state.current_folder.is_empty());
+    click(&mut h, back.center());
+    assert_eq!(h.state.current_folder, "Sounds");
+    click(&mut h, forward.center());
+    assert!(h.state.current_folder.is_empty());
+}
+
+#[test]
+fn project_parent_history_and_breadcrumb_update_the_grid_and_clear_search() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("Textures/Brick/wall.txt", "");
+    fixture.write_asset("Scenes/demo.txt", "");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let click = |h: &mut Harness, label| {
+        let labels = project_panel_frame(h, Vec::new());
+        project_click_with(h, position_of(&labels, label), Modifiers::NONE);
+    };
+    click(&mut h, "Brick"); // tree, outside the current directory
+    assert_eq!(h.state.current_folder, "Textures/Brick");
+    h.state.project_filter = "demo".into();
+    click(&mut h, "↑");
+    assert_eq!(h.state.current_folder, "Textures");
+    assert_eq!(h.state.inspected_asset.as_deref(), Some("Textures"));
+    assert!(h.state.project_filter.is_empty());
+    click(&mut h, "←");
+    assert_eq!(h.state.current_folder, "Textures/Brick");
+    position_of(&project_panel_frame(&mut h, Vec::new()), "wall.txt");
+    click(&mut h, "→");
+    assert_eq!(h.state.current_folder, "Textures");
+    click(&mut h, "←");
+    click(&mut h, "Assets"); // breadcrumb, not the identically named root tree row
+    assert!(h.state.current_folder.is_empty());
+    assert!(h.state.project_selection.is_none());
+    click(&mut h, "→"); // unavailable: the breadcrumb forked the old history
+    assert!(h.state.current_folder.is_empty());
+    click(&mut h, "←");
+    assert_eq!(h.state.current_folder, "Textures/Brick");
+    h.state.project_replaced();
+    assert!(h.state.current_folder.is_empty());
+    click(&mut h, "←");
+    assert!(h.state.current_folder.is_empty());
+}
+
+#[test]
+fn project_search_folder_opens_outside_the_query_and_refresh_recovers_to_parent() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("Long/Needle/Inside/contents.txt", "");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    h.state.project_filter = "Needle".into();
+    let at = last_position_of(&project_panel_frame(&mut h, Vec::new()), "Needle");
+    // A fast native-like double-click on the result tile, not its tree row.
+    for pressed in [true, false, true, false] {
+        project_panel_frame(
+            &mut h,
+            vec![
+                Event::PointerMoved(at),
+                button(at, PointerButton::Primary, pressed),
+            ],
+        );
+    }
+    assert_eq!(h.state.current_folder, "Long/Needle");
+    assert!(h.state.project_filter.is_empty());
+    assert_eq!(h.state.project_selection.as_deref(), Some("Long/Needle"));
+    std::fs::remove_dir_all(fixture.0.join("Assets/Long/Needle")).unwrap();
+    let tree = h.state.project.as_ref().unwrap().assets_dir.list().unwrap();
+    project_panel::replace_tree(&mut h.state, tree);
+    assert_eq!(h.state.current_folder, "Long");
+    assert_eq!(h.state.inspected_asset.as_deref(), Some("Long"));
 }
 
 #[test]
@@ -4981,4 +5254,57 @@ fn scene_model_drag_places_once_at_snapped_preview_position_and_undo_removes_it(
     );
     assert!(h.scene_mut().undo());
     assert_eq!(h.scene().document().objects.len(), count);
+}
+
+#[test]
+fn new_pad_preset_dialog_creates_the_file_and_opens_it_in_the_pad_presets_window() {
+    use project_panel::ProjectDialog;
+    let fixture = ProjectFixture::new("");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    h.state.project_dialog = Some(ProjectDialog::NewPadPreset {
+        folder: String::new(),
+        name: "Hit".into(),
+    });
+    let input = h.input(vec![key(egui::Key::Enter)]);
+    let state = &mut h.state;
+    let mut output = h
+        .ctx
+        .run_ui(input, |ui| project_panel::show_dialog(ui.ctx(), state));
+    output.textures_delta.clear();
+    assert!(fixture.0.join("Assets/Hit.rvepadpreset").is_file());
+    assert_eq!(
+        h.state.pad_preset.as_ref().map(|doc| doc.path.as_str()),
+        Some("Hit.rvepadpreset")
+    );
+    assert!(h.state.pad_preset_requested);
+
+    // The window draws the preset and a dirty preset blocks opening another one.
+    h.panel(Vec::new(), super::pad_presets::show);
+    fixture.write_asset("Other.rvepadpreset", "");
+    h.state.pad_preset.as_mut().unwrap().preset.name = "Changed".into();
+    h.state.open_pad_preset("Other.rvepadpreset");
+    assert_eq!(
+        h.state.pad_preset.as_ref().unwrap().path,
+        "Hit.rvepadpreset"
+    );
+}
+
+#[test]
+fn pad_preset_test_outside_play_holds_a_backend_session_until_the_preset_ends() {
+    let mut h = Harness::new();
+    let mut preset = engine_input::PadPreset::new(
+        engine_input::new_guid(),
+        "Hit".into(),
+        rve_sdk::GamepadKind::DualSense,
+    );
+    preset.length = 0.05;
+    h.state.test_pad_preset(std::sync::Arc::new(preset.clone()));
+    assert!(h.state.pad_test_session);
+    assert!(h.state.gamepads.as_ref().unwrap().preset_playing(1));
+
+    h.state.stop_pad_preset_test();
+    assert!(!h.state.pad_test_session);
+    assert!(!h.state.gamepads.as_ref().unwrap().preset_playing(1));
+    assert!(!h.state.tick_pad_preset_test());
 }

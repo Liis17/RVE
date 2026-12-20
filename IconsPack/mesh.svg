@@ -1,12 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="RVE Mesh — Unity-inspired grid">
-  <!-- Original vector design inspired by the flat grid language of Unity's Mesh icon. -->
-  <defs>
-    <linearGradient id="gridColor" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#91E8FF"/>
-      <stop offset="1" stop-color="#55C3ED"/>
-    </linearGradient>
-  </defs>
-  <!-- Flat nine-cell mesh grid: no 3D cube, nodes or heavy shading -->
-  <rect x="12.2" y="12.2" width="39.6" height="39.6" rx="2.4" fill="#56C7EB" fill-opacity=".10" stroke="url(#gridColor)" stroke-width="3.2"/>
-  <path d="M25.4 13.8V50.2 M38.6 13.8V50.2 M13.8 25.4H50.2 M13.8 38.6H50.2" fill="none" stroke="url(#gridColor)" stroke-width="3.0" stroke-linecap="butt"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Mesh">
+  <g fill="none" stroke="#508eb9" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m4.2 6.3 13.8-2.4 2.2 14-14 2.3Z" fill="#294f70"/>
+    <path d="m4.5 6.6 15.4 11.1M6.3 19.5l11.5-15.3"/>
+    <circle cx="12.3" cy="11.7" r="1.4" fill="#c2e3f7" stroke="none"/>
+  </g>
 </svg>

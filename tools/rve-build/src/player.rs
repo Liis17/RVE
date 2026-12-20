@@ -23,27 +23,33 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BuildProfile {
+    Release,
+    Debug,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PlayerFlavor {
-    Distribution,
+    Distribution(BuildProfile),
+    /// Play работает из каталога проекта и может читать исходные модели.
     Dev,
-    /// Выделенный сервер `rve-server`: release без функций, без DLSS.
-    Server,
+    Server(BuildProfile),
 }
 
 impl PlayerFlavor {
     fn target_directory(self) -> &'static str {
         match self {
-            Self::Distribution => "player",
+            Self::Distribution(_) => "player",
             Self::Dev => "player-dev",
-            Self::Server => "server",
+            Self::Server(_) => "server",
         }
     }
 
     /// Пакет Cargo, который собирает этот вариант.
     pub(crate) fn package(self) -> &'static str {
         match self {
-            Self::Server => "rve-server",
-            Self::Distribution | Self::Dev => "rve-player",
+            Self::Server(_) => "rve-server",
+            Self::Distribution(_) | Self::Dev => "rve-player",
         }
     }
 
@@ -53,7 +59,10 @@ impl PlayerFlavor {
     fn cargo_arguments(self, dlss: bool) -> Vec<String> {
         let package = self.package();
         let mut arguments = vec!["build".to_owned()];
-        if self != Self::Dev {
+        if matches!(
+            self,
+            Self::Distribution(BuildProfile::Release) | Self::Server(BuildProfile::Release)
+        ) {
             arguments.push("--release".to_owned());
         }
         arguments
@@ -64,6 +73,9 @@ impl PlayerFlavor {
         let mut features = Vec::new();
         if self != Self::Dev {
             features.push(format!("{package}/crash-dumps"));
+        }
+        if self == Self::Distribution(BuildProfile::Debug) {
+            features.push(format!("{package}/dev-console"));
         }
         if dlss {
             features.push(format!("{package}/dlss"));
@@ -84,6 +96,13 @@ impl PlayerFlavor {
 /// Пакет монитора падений; собирается вместе с игроком и сервером, см. `build_checkout_player`.
 pub(crate) const CRASH_MONITOR_PACKAGE: &str = "rve-crash-monitor";
 
+/// Служебные отметки только для редактора; CLI по умолчанию сохраняет прежний вывод.
+fn progress(stage: &str) {
+    if std::env::var_os("RVE_BUILD_PROGRESS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!("RVE_BUILD_STAGE:{stage}");
+    }
+}
+
 pub(crate) fn build_distribution(
     project_dir: &Path,
     output: &Path,
@@ -91,7 +110,9 @@ pub(crate) fn build_distribution(
     with_server: bool,
     server_only: bool,
     compression: BuildCompression,
+    profile: BuildProfile,
 ) -> Result<(), BuildError> {
+    progress("prepare");
     let output = absolute_output_path(output)?;
     ensure_output_missing(&output)?;
     let project = if server_only {
@@ -99,14 +120,18 @@ pub(crate) fn build_distribution(
     } else {
         prepare_project_for_build(project_dir)?
     };
-    let scripts_library = build_game_scripts(&project, true)?;
+    if project.settings.heavy_scripts.is_some() {
+        progress("scripts");
+    }
+    let scripts_library = build_game_scripts(&project, profile == BuildProfile::Release)?;
+    progress("runtime");
     let player_flavor = if server_only {
-        PlayerFlavor::Server
+        PlayerFlavor::Server(profile)
     } else {
-        PlayerFlavor::Distribution
+        PlayerFlavor::Distribution(profile)
     };
     let executable_name = if server_only {
-        sdk::player_filename(PlayerFlavor::Server).to_owned()
+        sdk::player_filename(PlayerFlavor::Server(BuildProfile::Release)).to_owned()
     } else {
         player_file_name(&project.settings.name, &project.settings.id)?
     };
@@ -131,7 +156,7 @@ pub(crate) fn build_distribution(
     let player_monitor =
         select_crash_monitor(player.crash_monitor, &executable, &mut monitor_warnings);
     let (server_executable, server_monitor) = match (with_server && !server_only)
-        .then(|| locate_player(PlayerFlavor::Server, false))
+        .then(|| locate_player(PlayerFlavor::Server(profile), false))
         .transpose()?
     {
         Some(server) => {
@@ -206,10 +231,12 @@ pub(crate) fn build_distribution(
     if !server_only {
         copy_steam_audio_library(&project, &resources_dir)?;
     }
+    progress("assets");
     let assets_dir = resources_dir.join("Assets");
     let mut pak_cache = open_pak_cache(&project.project_dir);
     build_project_archives(&project, &assets_dir, compression, pak_cache.as_mut())?;
     validate_staged_archives(&assets_dir)?;
+    progress("package");
 
     #[cfg(target_os = "macos")]
     if let Some(vulkan_files) = &vulkan_files {
@@ -218,6 +245,9 @@ pub(crate) fn build_distribution(
 
     let output_binary = binary_dir.join(&executable_name);
     copy_file(&executable, &output_binary)?;
+    if !server_only && project.settings.steam.is_some() {
+        stage_steam(&executable_directory(&executable)?, &binary_dir)?;
+    }
     stage_crash_monitor(player_monitor.as_deref(), &binary_dir)?;
     stage_server(server_executable.as_deref(), staging.path())?;
     stage_crash_monitor(server_monitor.as_deref(), staging.path())?;
@@ -249,11 +279,29 @@ pub(crate) fn build_distribution(
 }
 
 /// Сервер лежит рядом с Engine (Windows) или рядом с `.app` (macOS), а не внутри бандла: без окна.
+fn stage_steam(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    let name = if cfg!(windows) {
+        "steam_api64.dll"
+    } else {
+        "libsteam_api.dylib"
+    };
+    let library = source.join(name);
+    if !library.is_file() {
+        return Err(BuildError::operational(format!(
+            "Steam project requires {} beside the player template",
+            library.display()
+        )));
+    }
+    copy_file(&library, &destination.join(name))
+}
+
 fn stage_server(server_executable: Option<&Path>, release_root: &Path) -> Result<(), BuildError> {
     match server_executable {
         Some(server) => copy_file(
             server,
-            &release_root.join(sdk::player_filename(PlayerFlavor::Server)),
+            &release_root.join(sdk::player_filename(PlayerFlavor::Server(
+                BuildProfile::Release,
+            ))),
         ),
         None => Ok(()),
     }
@@ -792,9 +840,9 @@ pub(crate) fn build_checkout_player(
             .current_dir(&root)
             .env("CARGO_TARGET_DIR", &target_dir),
         match flavor {
-            PlayerFlavor::Distribution => "сборка distribution rve-player",
+            PlayerFlavor::Distribution(_) => "сборка distribution rve-player",
             PlayerFlavor::Dev => "сборка dev rve-player",
-            PlayerFlavor::Server => "сборка rve-server",
+            PlayerFlavor::Server(_) => "сборка rve-server",
         },
         CargoFailure::Operational,
     )?;
@@ -835,12 +883,9 @@ fn crash_monitor_from_cargo_output(stdout: &str) -> Result<PathBuf, String> {
 }
 
 /// Сборка игрока и монитора для SDK (`sdk`): обе через `build_sdk_binary`, т.е. из Cargo JSON.
-pub(crate) fn build_sdk_player(
-    distribution: bool,
-    dlss: bool,
-) -> Result<sdk::CheckoutPlayer, BuildError> {
-    let executable = build_sdk_binary("rve-player", distribution, dlss, false)?;
-    let crash_monitor = build_sdk_binary(CRASH_MONITOR_PACKAGE, false, false, false)?;
+pub(crate) fn build_sdk_player(dlss: bool) -> Result<sdk::CheckoutPlayer, BuildError> {
+    let executable = build_sdk_binary("rve-player", Some(BuildProfile::Release), dlss, false)?;
+    let crash_monitor = build_sdk_binary(CRASH_MONITOR_PACKAGE, None, false, false)?;
     Ok(sdk::CheckoutPlayer {
         executable,
         crash_monitor,
@@ -889,11 +934,11 @@ fn stage_crash_monitor(monitor: Option<&Path>, directory: &Path) -> Result<(), B
 
 pub(crate) fn build_sdk_binary(
     package: &str,
-    distribution_player: bool,
+    distribution: Option<BuildProfile>,
     dlss: bool,
     fbx: bool,
 ) -> Result<PathBuf, BuildError> {
-    let mut command = sdk_build_command(package, distribution_player, dlss, fbx)?;
+    let mut command = sdk_build_command(package, distribution, dlss, fbx)?;
     let stdout = run_cargo(&mut command, "SDK build", CargoFailure::Operational)?;
     let artifact =
         parse_cargo_output(&stdout, package, "bin", None).map_err(BuildError::operational)?;
@@ -905,35 +950,35 @@ pub(crate) fn build_sdk_binary(
 
 fn sdk_build_command(
     package: &str,
-    distribution_player: bool,
+    distribution: Option<BuildProfile>,
     dlss: bool,
     fbx: bool,
 ) -> Result<Command, BuildError> {
     let root = repo_root()?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let cache = if distribution_player {
+    let cache = if distribution.is_some() {
         "sdk-player"
     } else {
         "sdk-tools"
     };
     let mut command = Command::new(cargo);
+    command.arg("build");
+    if distribution != Some(BuildProfile::Debug) {
+        command.arg("--release");
+    }
     command
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            package,
-            "--message-format=json",
-        ])
+        .args(["--locked", "-p", package, "--message-format=json"])
         .current_dir(root.join("build"))
         .env("CARGO_TARGET_DIR", root.join("build").join(cache));
-    if distribution_player {
+    if distribution.is_some() {
         command.arg("--no-default-features");
     }
     let mut features = Vec::new();
-    if distribution_player {
+    if distribution.is_some() {
         features.push(format!("{package}/crash-dumps"));
+    }
+    if distribution == Some(BuildProfile::Debug) && package == "rve-player" {
+        features.push(format!("{package}/dev-console"));
     }
     if dlss {
         features.push(format!("{package}/dlss"));
@@ -1290,8 +1335,8 @@ pub(crate) fn normalize_build_path(path: &Path) -> Result<PathBuf, BuildError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CargoArtifact, CargoFailure, PlayerFlavor, build_distribution, checkout_player_target_dir,
-        copy_dlss_runtime, copy_fsr_runtime, copy_steam_audio_library,
+        BuildProfile, CargoArtifact, CargoFailure, PlayerFlavor, build_distribution,
+        checkout_player_target_dir, copy_dlss_runtime, copy_fsr_runtime, copy_steam_audio_library,
         crash_monitor_from_cargo_output, heavy_scripts_manifest, missing_crash_monitor_warning,
         parse_cargo_output, parse_cdylib_target, player_file_name, sdk_build_command,
         select_crash_monitor, select_library_file, stage_crash_monitor,
@@ -1368,6 +1413,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn steam_export_requires_the_native_library_and_excludes_app_id_file() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-steam-stage").unwrap();
+        let dest = root.path().join("export");
+        fs::create_dir(&dest).unwrap();
+        assert!(super::stage_steam(root.path(), &dest).is_err());
+        let name = if cfg!(windows) {
+            "steam_api64.dll"
+        } else {
+            "libsteam_api.dylib"
+        };
+        fs::write(root.path().join(name), b"library").unwrap();
+        fs::write(root.path().join("steam_appid.txt"), b"480").unwrap();
+        super::stage_steam(root.path(), &dest).unwrap();
+        assert_eq!(fs::read(dest.join(name)).unwrap(), b"library");
+        assert!(!dest.join("steam_appid.txt").exists());
+    }
+
     #[cfg(windows)]
     #[test]
     fn bundled_windows_gnu_toolchain_uses_its_self_contained_linker() {
@@ -1441,10 +1504,46 @@ mod tests {
     }
 
     #[test]
+    fn debug_export_builds_real_dev_artifacts_but_keeps_distribution_features() {
+        for (flavor, console, dlss) in [
+            (PlayerFlavor::Distribution(BuildProfile::Debug), true, true),
+            (PlayerFlavor::Server(BuildProfile::Debug), false, false),
+        ] {
+            let checkout = flavor.cargo_arguments(dlss);
+            let command =
+                sdk_build_command(flavor.package(), Some(BuildProfile::Debug), dlss, false)
+                    .unwrap();
+            let sdk: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap().to_owned())
+                .collect();
+            for args in [checkout, sdk] {
+                assert!(!args.iter().any(|arg| arg == "--release"));
+                assert!(args.iter().any(|arg| arg == "--no-default-features"));
+                let features = args
+                    .windows(2)
+                    .find(|pair| pair[0] == "--features")
+                    .unwrap()[1]
+                    .split(',')
+                    .collect::<Vec<_>>();
+                assert!(features.contains(&format!("{}/crash-dumps", flavor.package()).as_str()));
+                assert_eq!(features.contains(&"rve-player/dev-console"), console);
+                assert_eq!(features.contains(&"rve-player/dlss"), dlss);
+            }
+        }
+    }
+
+    #[test]
     fn sdk_player_builds_preserve_dlss_and_distribution_settings() {
         for distribution in [false, true] {
             for dlss in [false, true] {
-                let command = sdk_build_command("rve-player", distribution, dlss, false).unwrap();
+                let command = sdk_build_command(
+                    "rve-player",
+                    distribution.then_some(BuildProfile::Release),
+                    dlss,
+                    false,
+                )
+                .unwrap();
                 let arguments: Vec<_> = command
                     .get_args()
                     .map(|arg| arg.to_str().unwrap())
@@ -1481,7 +1580,8 @@ mod tests {
             }
         }
 
-        let server = sdk_build_command("rve-server", true, false, true).unwrap();
+        let server =
+            sdk_build_command("rve-server", Some(BuildProfile::Release), false, true).unwrap();
         let arguments: Vec<_> = server.get_args().map(|arg| arg.to_str().unwrap()).collect();
         let features = arguments
             .windows(2)
@@ -1495,7 +1595,7 @@ mod tests {
     fn checkout_player_build_arguments_and_targets_follow_flavor() {
         let root = Path::new("checkout");
         assert_eq!(
-            PlayerFlavor::Distribution.cargo_arguments(false),
+            PlayerFlavor::Distribution(BuildProfile::Release).cargo_arguments(false),
             [
                 "build",
                 "--release",
@@ -1523,7 +1623,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            PlayerFlavor::Distribution.cargo_arguments(true)[8..10],
+            PlayerFlavor::Distribution(BuildProfile::Release).cargo_arguments(true)[8..10],
             [
                 "--features",
                 "rve-player/crash-dumps,rve-player/dlss,rve-crash-monitor/server"
@@ -1534,7 +1634,7 @@ mod tests {
             ["--features", "rve-player/dlss"]
         );
         assert_eq!(
-            checkout_player_target_dir(root, PlayerFlavor::Distribution),
+            checkout_player_target_dir(root, PlayerFlavor::Distribution(BuildProfile::Release)),
             root.join("build/player")
         );
         assert_eq!(
@@ -1542,7 +1642,7 @@ mod tests {
             root.join("build/player-dev")
         );
         assert_eq!(
-            PlayerFlavor::Server.cargo_arguments(false),
+            PlayerFlavor::Server(BuildProfile::Release).cargo_arguments(false),
             [
                 "build",
                 "--release",
@@ -1558,7 +1658,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            checkout_player_target_dir(root, PlayerFlavor::Server),
+            checkout_player_target_dir(root, PlayerFlavor::Server(BuildProfile::Release)),
             root.join("build/server")
         );
     }
@@ -1630,15 +1730,18 @@ mod tests {
     }
 
     #[test]
-    fn network_settings_survive_the_project_toml_written_for_release() {
-        // Релиз пишет project.toml через to_toml: сетевые настройки должны вернуться без изменений.
+    fn project_settings_survive_the_project_toml_written_for_release() {
+        // Релиз пишет project.toml через to_toml: основные настройки должны вернуться без изменений.
         let settings = ProjectSettings::parse(
-            "id = \"net\"\nname = \"Net\"\nversion = \"1\"\n[[scenes]]\npath = \"scene.rvescene\"\n[network]\nenabled = true\nport = 9100\nmax_clients = 16\ntick_hz = 20\ntimeout_ms = 5000\n",
+            "id = \"net\"\nname = \"Net\"\ndeveloper = \"Studio\"\nversion = \"1\"\nstart_scene = \"scene.rvescene\"\n[[scenes]]\npath = \"scene.rvescene\"\n[network]\nenabled = true\nport = 9100\nmax_clients = 16\ntick_hz = 20\ntimeout_ms = 5000\n",
         )
         .unwrap();
         let written = settings.to_toml().unwrap();
         assert!(written.contains("[network]"), "{written}");
         let reread = ProjectSettings::parse(&written).unwrap();
+        assert_eq!(reread.developer.as_deref(), Some("Studio"));
+        assert_eq!(reread.start_scene.as_deref(), Some("scene.rvescene"));
+        assert_eq!(reread.layers.names, ["Default", "UI"]);
         assert_eq!(reread.network, settings.network);
         assert!(reread.network.enabled);
         assert_eq!(reread.network.port, 9100);
@@ -2108,7 +2211,9 @@ id = "plain"
         fs::write(&server, b"server binary").unwrap();
         let staged = root
             .path()
-            .join(crate::sdk::player_filename(PlayerFlavor::Server));
+            .join(crate::sdk::player_filename(PlayerFlavor::Server(
+                BuildProfile::Release,
+            )));
 
         super::stage_server(None, root.path()).unwrap();
         assert!(!staged.exists());
@@ -2159,6 +2264,7 @@ id = "plain"
             false,
             false,
             BuildCompression::default(),
+            BuildProfile::Release,
         )
         .unwrap_err();
         assert_eq!(error.exit_code(), 2);

@@ -23,7 +23,8 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     // Команды numpad забираются всегда: при модальном окне или вводе текста они отбрасываются.
     let view_commands = std::mem::take(&mut state.view_commands);
     // Модальное окно перекрывает указатель, но не клавиатуру: правки за ним запрещены.
-    if state.unsaved_prompt.is_some()
+    if state.player_build_modal_open()
+        || state.unsaved_prompt.is_some()
         || state.project_dialog.is_some()
         || state.recovery_prompt.is_some()
         || state.apply_prompt.is_some()
@@ -230,7 +231,7 @@ fn show_menus(
         }
         ui.add_enabled_ui(
             !state.is_playing() && !state.recent_projects.is_empty(),
-            |ui| ui.menu_button("Open Recent", |ui| super::recent_projects(ui, state)),
+            |ui| ui.menu_button("Open Recent", |ui| super::recent_projects(ui, state, true)),
         );
         if ui
             .add_enabled(editing, egui::Button::new("Open Scene…"))
@@ -252,7 +253,7 @@ fn show_menus(
         ui.separator();
         if ui
             .add_enabled(
-                editing && state.build.is_none(),
+                editing && !state.pending_play && state.build.is_none(),
                 egui::Button::new("Build Player…"),
             )
             .clicked()
@@ -261,7 +262,7 @@ fn show_menus(
         }
         if ui
             .add_enabled(
-                editing && state.build.is_none(),
+                editing && !state.pending_play && state.build.is_none(),
                 egui::Button::new("Build Player with Server…"),
             )
             .clicked()
@@ -378,6 +379,7 @@ fn show_menus(
         ui.separator();
         if ui.button("Reset Layout").clicked() {
             *dock = default_layout();
+            state.dock_pins = Default::default();
         }
     });
 }
@@ -482,14 +484,7 @@ fn tool_button(
     label: &str,
     selected: bool,
 ) -> egui::Response {
-    let image = state.icons.get(icon).map(|texture| {
-        let size = ui.spacing().interact_size.y - 4.0;
-        egui::Image::new(egui::load::SizedTexture::new(
-            texture,
-            egui::vec2(size, size),
-        ))
-    });
-    ui.add(egui::Button::opt_image_and_text(image, Some(label.into())).selected(selected))
+    ui.add(state.icons.button(ui, icon, label).selected(selected))
 }
 
 fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
@@ -536,7 +531,10 @@ fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
     ui.separator();
     let playing = state.is_playing();
     let bake_enabled = !playing && !state.pending_play && state.acoustic_bake_unavailable.is_none();
-    let bake_button = ui.add_enabled(bake_enabled, egui::Button::new("Bake acoustics"));
+    let bake_button = ui.add_enabled(
+        bake_enabled,
+        state.icons.button(ui, "bake-acoustics", "Bake acoustics"),
+    );
     let bake_clicked = bake_button.clicked();
     if let Some(reason) = &state.acoustic_bake_unavailable {
         bake_button.on_hover_text(reason);
@@ -567,7 +565,11 @@ fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
     ui.separator();
     let play_pending = state.pending_play;
     let can_stop = playing || play_pending;
-    if ui.selectable_label(can_stop, "Play").clicked() {
+    if state
+        .icons
+        .compact(ui, "play", "Play", "Play", true, Some(can_stop))
+        .clicked()
+    {
         state.action(if can_stop { Action::Stop } else { Action::Play });
     }
     let _ = ui.add_enabled_ui(!can_stop, |ui| {
@@ -581,18 +583,24 @@ fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
     }
     show_play_network(ui, state, can_stop);
     let paused = state.play.as_ref().is_some_and(|play| play.is_paused());
-    if ui
-        .add_enabled(
+    if state
+        .icons
+        .compact(
+            ui,
+            "pause",
+            "Pause",
+            "Pause",
             state.play.is_some(),
-            egui::Button::selectable(paused, "Pause"),
+            Some(paused),
         )
         .clicked()
         && let Some(play) = &mut state.play
     {
         play.set_paused(!paused);
     }
-    if ui
-        .add_enabled(can_stop, egui::Button::new("Stop"))
+    if state
+        .icons
+        .compact(ui, "stop", "Stop", "Stop", can_stop, None)
         .clicked()
     {
         state.action(Action::Stop);

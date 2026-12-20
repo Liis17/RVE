@@ -2,7 +2,11 @@ id = "new-project"
 name = "New Project"
 version = "1.0.0"
 heavy_scripts = "Scripts"
+start_scene = "/scenes/main.rvescene"
 
 [[scenes]]
 path = "/scenes/main.rvescene"
 enabled = true
+
+[layers]
+names = ["Default", "UI"]

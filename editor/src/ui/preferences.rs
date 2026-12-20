@@ -1,5 +1,6 @@
-//! Окно Preferences: вкладки MCP, External Tools (редактор кода), Cache и About.
+//! Editor Settings: MCP, External Tools, Appearance, Cache, Libraries and About.
 
+use super::workspace_chrome as chrome;
 use crate::ide::{Ide, IdeSetting};
 use crate::mcp::McpStatus;
 use crate::project_cache::{CacheJob, CacheReport, PROJECT_CACHES, format_size};
@@ -14,6 +15,7 @@ pub enum PreferencesTab {
     ExternalTools,
     Appearance,
     Cache,
+    Libraries,
     About,
 }
 
@@ -36,6 +38,8 @@ pub struct Preferences {
     detected_ides: Vec<Ide>,
     pending_ide: Option<IdeSetting>,
     appearance: crate::settings::AppearanceSettings,
+    #[cfg(any(windows, test))]
+    pub(crate) backdrop: crate::window_backdrop::Session,
     cache_job: Option<CacheJob>,
     /// Отчёт и проект, к которому он относится.
     cache_report: Option<(PathBuf, CacheReport)>,
@@ -47,6 +51,17 @@ impl Preferences {
     }
     pub fn set_appearance(&mut self, appearance: crate::settings::AppearanceSettings) {
         self.appearance = appearance;
+    }
+
+    pub(crate) fn shows_dock_gaps(&self) -> bool {
+        #[cfg(any(windows, test))]
+        {
+            self.backdrop.shows_dock_gaps()
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            false
+        }
     }
 
     pub fn open(&mut self, settings: &McpSettings) {
@@ -106,20 +121,30 @@ pub fn show(
         .open(&mut open)
         .show(ctx, |ui| {
             ui.set_min_width(280.0);
-            ui.horizontal_wrapped(|ui| {
-                for (tab, label) in [
-                    (PreferencesTab::Mcp, "MCP"),
-                    (PreferencesTab::ExternalTools, "External Tools"),
-                    (PreferencesTab::Appearance, "Appearance"),
-                    (PreferencesTab::Cache, "Cache"),
-                    (PreferencesTab::About, "About"),
-                ] {
-                    ui.selectable_value(&mut preferences.tab, tab, label);
-                }
+            chrome::shelf(ui, |ui| {
+                chrome::quiet_controls(ui);
+                ui.horizontal_wrapped(|ui| {
+                    for (tab, label) in [
+                        (PreferencesTab::Mcp, "MCP"),
+                        (PreferencesTab::ExternalTools, "External Tools"),
+                        (PreferencesTab::Appearance, "Appearance"),
+                        (PreferencesTab::Cache, "Cache"),
+                        (PreferencesTab::Libraries, "Libraries"),
+                        (PreferencesTab::About, "About"),
+                    ] {
+                        let response = ui.add(chrome::choice(label, preferences.tab == tab));
+                        chrome::focus(ui, &response);
+                        if response.clicked() {
+                            preferences.tab = tab;
+                        }
+                    }
+                });
             });
-            ui.separator();
+            ui.add_space(5.0);
             if preferences.tab == PreferencesTab::About {
                 show_about(ui);
+            } else if preferences.tab == PreferencesTab::Libraries {
+                show_libraries(ui);
             } else {
                 egui::ScrollArea::both()
                     .id_salt(("settings_body", preferences.tab as u8))
@@ -127,23 +152,113 @@ pub fn show(
                     .show(ui, |ui| match preferences.tab {
                         PreferencesTab::Mcp => show_mcp(ui, preferences, status),
                         PreferencesTab::ExternalTools => show_external_tools(ui, preferences),
-                        PreferencesTab::Appearance => {
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut preferences.appearance.focus_border,
-                                    crate::settings::FOCUS_BORDER_RANGE,
-                                )
-                                .step_by(0.5)
-                                .suffix(" px")
-                                .text("Active panel border"),
-                            );
-                        }
+                        PreferencesTab::Appearance => show_appearance(ui, preferences),
                         PreferencesTab::Cache => show_cache(ui, preferences, context),
-                        PreferencesTab::About => unreachable!(),
+                        PreferencesTab::Libraries | PreferencesTab::About => unreachable!(),
                     });
             }
         });
     preferences.open = open;
+}
+
+fn show_appearance(ui: &mut egui::Ui, preferences: &mut Preferences) {
+    chrome::banner(
+        ui,
+        "Personalization",
+        "Set colors and the frame of the active panel.",
+    );
+    chrome::section(ui, "Colors");
+    let native = ui.visuals().selection.bg_fill;
+    color_setting(
+        ui,
+        "Accent color",
+        &mut preferences.appearance.accent_color,
+        native,
+    );
+    color_setting(
+        ui,
+        "Active panel border color",
+        &mut preferences.appearance.focus_border_color,
+        super::ITEM_SELECTION,
+    );
+    ui.add(
+        egui::Slider::new(
+            &mut preferences.appearance.focus_border,
+            crate::settings::FOCUS_BORDER_RANGE,
+        )
+        .step_by(0.5)
+        .suffix(" px")
+        .text("Active panel border"),
+    );
+    #[cfg(any(windows, test))]
+    {
+        ui.add_space(6.0);
+        chrome::section(ui, "Window material");
+        window_backdrop_setting(
+            ui,
+            &mut preferences.appearance.window_backdrop,
+            preferences.backdrop,
+        );
+    }
+}
+
+#[cfg(any(windows, test))]
+fn window_backdrop_setting(
+    ui: &mut egui::Ui,
+    mode: &mut crate::settings::WindowBackdrop,
+    session: crate::window_backdrop::Session,
+) {
+    use crate::settings::WindowBackdrop;
+
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label("Window backdrop");
+        egui::ComboBox::from_id_salt("window_backdrop")
+            .selected_text(mode.label())
+            .show_ui(ui, |ui| {
+                for option in [
+                    WindowBackdrop::Solid,
+                    WindowBackdrop::Mica,
+                    WindowBackdrop::Acrylic,
+                ] {
+                    ui.selectable_value(mode, option, option.label());
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
+    ui.weak(session.description());
+    if *mode != session.requested {
+        ui.label("Restart the editor to apply this change.");
+    }
+}
+
+fn color_setting(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: &mut Option<[u8; 3]>,
+    default: egui::Color32,
+) {
+    ui.push_id(title, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(title);
+            let mut color = value.unwrap_or([default.r(), default.g(), default.b()]);
+            if ui
+                .color_edit_button_srgb(&mut color)
+                .labelled_by(label.id)
+                .on_hover_text(title)
+                .changed()
+            {
+                *value = Some(color);
+            }
+            if ui
+                .add_enabled(value.is_some(), egui::Button::new("Reset"))
+                .on_hover_text(format!("Reset {title}"))
+                .clicked()
+            {
+                *value = None;
+            }
+        })
+    });
 }
 
 fn ide_label(setting: &IdeSetting, detected: &[Ide]) -> String {
@@ -158,8 +273,12 @@ fn ide_label(setting: &IdeSetting, detected: &[Ide]) -> String {
 }
 
 fn show_external_tools(ui: &mut egui::Ui, preferences: &mut Preferences) {
-    ui.heading("Code Editor");
-    ui.label("Opens Lua scripts, shaders and materials from Open in Editor.");
+    chrome::banner(
+        ui,
+        "Code Editor",
+        "Opens Lua scripts, shaders and materials from Open in Editor.",
+    );
+    chrome::section(ui, "Editor application");
     let mut choice = preferences.ide.clone();
     egui::ComboBox::from_id_salt("preferences_ide")
         .width(ui.available_width().min(320.0))
@@ -188,12 +307,23 @@ fn show_external_tools(ui: &mut egui::Ui, preferences: &mut Preferences) {
 }
 
 fn show_cache(ui: &mut egui::Ui, preferences: &mut Preferences, context: &PreferencesContext) {
-    ui.heading("Project Cache");
+    chrome::banner(
+        ui,
+        "Project Cache",
+        "Inspect generated files and the space they use.",
+    );
     let Some(root) = &context.project_root else {
         ui.label("Open a project to see its cache.");
         return;
     };
-    ui.label(format!("{}", root.join(".rve").display()));
+    ui.add(
+        egui::Label::new(egui::RichText::new(root.join(".rve").display().to_string()).monospace())
+            .wrap(),
+    );
+    if context.cache_locked {
+        ui.label("Stop Play and wait for builds to finish to clear the cache.");
+    }
+    chrome::section(ui, "Disk usage");
     if let Some(job) = &preferences.cache_job
         && let Some(report) = job.poll()
     {
@@ -227,7 +357,8 @@ fn show_cache(ui: &mut egui::Ui, preferences: &mut Preferences, context: &Prefer
             "Project volume statistics are unavailable."
         });
     }
-    ui.separator();
+    ui.add_space(4.0);
+    chrome::section(ui, "Managed caches");
     let can_clear = !busy && !context.cache_locked;
     let mut clear = None;
     egui::Grid::new("preferences_cache")
@@ -252,7 +383,7 @@ fn show_cache(ui: &mut egui::Ui, preferences: &mut Preferences, context: &Prefer
             }
         });
     let total = report.map(|report| report.sizes.iter().sum::<u64>());
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.strong(format!(
             "Total: {}",
             total.map_or_else(|| "…".to_owned(), format_size)
@@ -273,9 +404,7 @@ fn show_cache(ui: &mut egui::Ui, preferences: &mut Preferences, context: &Prefer
             preferences.cache_job = Some(CacheJob::start(root.clone(), Vec::new()));
         }
     });
-    if context.cache_locked {
-        ui.label("Stop Play and wait for builds to finish to clear the cache.");
-    } else {
+    if !context.cache_locked {
         ui.label("Caches are rebuilt on the next script compile or game build.");
     }
     if let Some(error) = report.and_then(|report| report.error.as_deref()) {
@@ -403,60 +532,115 @@ pub fn engine_versions() -> Vec<(&'static str, String)> {
 }
 
 fn show_about(ui: &mut egui::Ui) {
-    ui.heading(format!("RVE Editor {}", crate::VERSION));
-    ui.label(format!(
-        "Platform: {} {}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    ));
+    chrome::banner(
+        ui,
+        format!("RVE Editor {}", crate::VERSION),
+        format!(
+            "Platform: {} {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
     let versions = engine_versions();
-    if ui.button("Copy versions").clicked() {
-        let text = versions
-            .iter()
-            .map(|(name, version)| format!("{name} {version}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        ui.ctx().copy_text(text);
-    }
-    ui.separator();
-    about_versions(ui, versions);
+    ui.horizontal(|ui| {
+        chrome::quiet_controls(ui);
+        let response = ui.add(chrome::action("Copy versions"));
+        chrome::focus(ui, &response);
+        if response.clicked() {
+            let text = versions
+                .iter()
+                .map(|(name, version)| format!("{name} {version}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            ui.ctx().copy_text(text);
+        }
+    });
+    chrome::section(ui, "Component versions");
+    version_list(ui, "preferences_versions_scroll", |ui| {
+        version_rows(ui, versions)
+    });
 }
 
-fn about_versions(
+type Versions = &'static [(&'static str, &'static str)];
+const LIBRARIES: (Versions, Versions) = include!(concat!(env!("OUT_DIR"), "/library_versions.rs"));
+
+fn show_libraries(ui: &mut egui::Ui) {
+    chrome::banner(
+        ui,
+        "Libraries",
+        "Workspace versions include build tools and dependencies for other platforms.",
+    );
+    version_list(ui, "preferences_libraries_scroll", |ui| {
+        chrome::section(ui, "Steam");
+        version_rows(
+            ui,
+            [
+                ("Steam Input interface", "ISteamInput006"),
+                (
+                    "steamworks-sys (SDK package)",
+                    include_str!("../../../engine/engine-input/steamworks-sys.version").trim(),
+                ),
+                ("Steam Audio SDK required", "4.8.1"),
+            ],
+        );
+        chrome::section(ui, "RVE workspace");
+        version_rows(ui, LIBRARIES.0.iter().copied());
+        chrome::section(ui, "SDL3 and direct dependencies");
+        version_rows(ui, LIBRARIES.1.iter().copied());
+    });
+}
+
+fn version_list(
     ui: &mut egui::Ui,
-    versions: Vec<(&'static str, String)>,
+    id: &'static str,
+    rows: impl FnOnce(&mut egui::Ui),
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
     // A non-floating scrollbar reserves its column; long ABI text cannot paint beneath it.
     ui.scope(|ui| {
         ui.spacing_mut().scroll.floating = false;
         ui.spacing_mut().interact_size.y = 0.0;
         egui::ScrollArea::vertical()
-            .id_salt("preferences_versions_scroll")
+            .id_salt(id)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let gap = ui.spacing().item_spacing.x;
-                let width = ui.available_width();
-                let first = (width * 0.45).clamp(48.0, 205.0);
-                let second = (width - first - gap).max(35.0);
-                for (name, version) in versions {
-                    ui.horizontal(|ui| {
-                        let label = egui::Label::new(name).wrap();
-                        ui.add_sized([first, 0.0], label);
-                        ui.add_sized(
-                            [second, 0.0],
-                            egui::Label::new(egui::RichText::new(version).monospace()).wrap(),
-                        );
-                    });
-                }
-            })
+            .show(ui, rows)
     })
     .inner
+}
+
+fn version_rows(
+    ui: &mut egui::Ui,
+    versions: impl IntoIterator<Item = (&'static str, impl Into<String>)>,
+) {
+    let gap = ui.spacing().item_spacing.x;
+    let width = ui.available_width();
+    let first = (width * 0.45).clamp(48.0, 205.0);
+    let second = (width - first - gap).max(35.0);
+    let painter = ui.painter().clone();
+    let row_fill = chrome::Surfaces::new(ui).card;
+    for (index, (name, version)) in versions.into_iter().enumerate() {
+        let backing = (index % 2 == 0).then(|| painter.add(egui::Shape::Noop));
+        let row = ui.horizontal(|ui| {
+            let label = egui::Label::new(name).wrap();
+            ui.add_sized([first, 0.0], label);
+            ui.add_sized(
+                [second, 0.0],
+                egui::Label::new(egui::RichText::new(version).monospace()).wrap(),
+            );
+        });
+        if let Some(backing) = backing {
+            painter.set(
+                backing,
+                egui::Shape::rect_filled(row.response.rect, 4, row_fill),
+            );
+        }
+    }
 }
 
 fn show_mcp(ui: &mut egui::Ui, preferences: &mut Preferences, status: &McpStatus) {
     let ctx = ui.ctx().clone();
     let ctx = &ctx;
-    ui.heading("MCP Server");
+    chrome::banner(ui, "MCP Server", "Connect a local tool to this editor.");
+    chrome::section(ui, "Connection");
     ui.checkbox(&mut preferences.draft.enabled, "Enable local MCP server");
     ui.horizontal(|ui| {
         ui.label("Port");
@@ -508,13 +692,13 @@ fn show_mcp(ui: &mut egui::Ui, preferences: &mut Preferences, status: &McpStatus
         }
     });
 
-    ui.separator();
-    ui.label("Permissions");
+    ui.add_space(4.0);
+    chrome::section(ui, "Permissions");
     ui.checkbox(&mut preferences.draft.permissions.edit_scene, "Edit scene");
     ui.checkbox(&mut preferences.draft.permissions.assets, "Write assets");
     if preferences.draft.permissions.assets {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            chrome::readable_ink(ui.visuals().warn_fg_color, ui.visuals().panel_fill),
             "Copies external files into the project; open_project can open any directory with project.rveproject.",
         );
     }
@@ -522,13 +706,16 @@ fn show_mcp(ui: &mut egui::Ui, preferences: &mut Preferences, status: &McpStatus
     ui.checkbox(&mut preferences.draft.permissions.build, "Build");
     if preferences.draft.permissions.build {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            chrome::readable_ink(ui.visuals().warn_fg_color, ui.visuals().panel_fill),
             "Runs cargo for heavy scripts and writes player builds to any output_dir, even outside the project.",
         );
     }
 
     if let Some(error) = &preferences.error {
-        ui.colored_label(egui::Color32::RED, error);
+        ui.colored_label(
+            chrome::readable_ink(ui.visuals().error_fg_color, ui.visuals().panel_fill),
+            error,
+        );
     }
     if ui.button("Apply").clicked() {
         if preferences.draft.port < 1024 {
@@ -550,6 +737,24 @@ fn connection_command(settings: &McpSettings) -> String {
 #[cfg(test)]
 mod about_layout_tests {
     use super::*;
+
+    #[test]
+    fn libraries_include_workspace_and_resolved_external_versions() {
+        let (rve, external) = LIBRARIES;
+        for (name, version) in engine_versions() {
+            if name != "Script ABI" {
+                assert!(rve.contains(&(name, version.as_str())), "{name} {version}");
+            }
+        }
+        assert!(external.iter().any(|(name, _)| *name == "egui"));
+        let version = |name| external.iter().find(|row| row.0 == name).unwrap().1;
+        assert_eq!(
+            version("sdl3-sys").split_once("+SDL-").unwrap().1,
+            version("SDL3")
+        );
+        assert!(!external.iter().any(|(name, _)| name.starts_with("engine-")));
+    }
+
     #[test]
     fn switching_settings_tabs_keeps_window_size() {
         let ctx = egui::Context::default();
@@ -562,6 +767,7 @@ mod about_layout_tests {
         let mut sizes = Vec::new();
         for tab in [
             PreferencesTab::About,
+            PreferencesTab::Libraries,
             PreferencesTab::Appearance,
             PreferencesTab::Cache,
             PreferencesTab::Mcp,
@@ -610,7 +816,8 @@ mod about_layout_tests {
                     |ui| {
                         egui::CentralPanel::default().show(ui, |ui| {
                             let outer = ui.available_rect_before_wrap();
-                            let report = about_versions(ui, engine_versions());
+                            let report =
+                                version_list(ui, "about", |ui| version_rows(ui, engine_versions()));
                             measured.push((outer, report.inner_rect, report.content_size));
                         });
                     },

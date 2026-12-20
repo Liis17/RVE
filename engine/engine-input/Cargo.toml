@@ -1,6 +1,6 @@
 [package]
 name = "engine-input"
-version = "0.1.0"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 
@@ -8,6 +8,10 @@ license.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-gilrs.workspace = true
+libloading.workspace = true
+getrandom.workspace = true
+sdl3-sys.workspace = true
+serde.workspace = true
+toml.workspace = true
 log.workspace = true
 rve-sdk = { path = "../rve-sdk" }

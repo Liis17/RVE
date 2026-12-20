@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Hdr Environment">
+  <g fill="none" stroke="#4a907e" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 7.4q9-4.2 18 0v9q-9 4.2-18 0Z" fill="#284e49"/>
+    <path d="m4.9 14.6 4.2-3 3.7 3 3-2 3.4 1.4" stroke="#c1ebdc"/>
+    <circle cx="15.9" cy="9.1" r="1.4" fill="#c1ebdc" stroke="none"/>
+  </g>
+</svg>

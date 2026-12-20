@@ -22,6 +22,7 @@ pub struct LogEntry {
 #[derive(Default)]
 pub struct ConsoleLog {
     entries: VecDeque<LogEntry>,
+    revision: u64,
 }
 
 impl ConsoleLog {
@@ -39,6 +40,7 @@ impl ConsoleLog {
             self.entries.pop_front();
         }
         self.entries.push_back(entry);
+        self.revision += 1;
     }
 
     pub fn info(&mut self, message: impl Into<String>) {
@@ -68,8 +70,17 @@ impl ConsoleLog {
         self.entries.iter()
     }
 
+    /// Ключ содержимого и начальной записи. Добавление без вытеснения сохраняет
+    /// начало диапазона выделения, очистка и вытеснение его инвалидируют.
+    pub fn snapshot_key(&self) -> (u64, u64) {
+        (self.revision, self.revision - self.entries.len() as u64)
+    }
+
     pub fn clear(&mut self) {
-        self.entries.clear();
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.revision += 1;
+        }
     }
 }
 
