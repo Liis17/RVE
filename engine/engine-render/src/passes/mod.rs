@@ -277,6 +277,7 @@ pub(crate) struct ScenePass<'a> {
     /// (proj[0][0], proj[1][1]) камеры для восстановления позиции по глубине в AO.
     pub(crate) projection_scale: [f32; 2],
     pub(crate) particles: Option<ParticlePass<'a>>,
+    pub(crate) terrain: &'a TerrainViewDraws,
     /// Счётчики draw'ов кадра, общие для всех видов и проходов.
     pub(crate) stats: &'a Cell<DrawStats>,
 }
@@ -294,6 +295,8 @@ pub(crate) struct ShadowPass<'a> {
     pub(crate) local_pipeline: vk::Pipeline,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) frame_set: vk::DescriptorSet,
+    pub(crate) environment_set: vk::DescriptorSet,
+    pub(crate) terrain: &'a TerrainViewDraws,
     pub(crate) meshes: &'a [Option<MeshBuffers>],
     pub(crate) materials: &'a [Option<GpuMaterial>],
     pub(crate) draws: &'a [DrawCommand],

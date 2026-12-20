@@ -6,6 +6,7 @@ pub enum AssetKind {
     Ui,
     Scene,
     Prefab,
+    Terrain,
     CameraSettings,
     PostProcess,
     ScreenShader,
@@ -31,6 +32,7 @@ impl AssetKind {
             Some("rveui") => Self::Ui,
             Some("rvescene") => Self::Scene,
             Some("rveprefab") => Self::Prefab,
+            Some("rveterrain") => Self::Terrain,
             Some("camerasettings") => Self::CameraSettings,
             Some("postprocess") => Self::PostProcess,
             Some("glsl") => Self::ScreenShader,
@@ -40,7 +42,7 @@ impl AssetKind {
             Some("fbx") => Self::Model,
             Some("png") => Self::Texture,
             Some("hdr") => Self::Hdr,
-            Some("wav" | "ogg") => Self::Audio,
+            Some("wav" | "ogg" | "rvesound") => Self::Audio,
             Some("lua") => Self::Script,
             _ => Self::Other,
         }
@@ -51,6 +53,7 @@ impl AssetKind {
             "ui" => Self::Ui,
             "scene" => Self::Scene,
             "prefab" => Self::Prefab,
+            "terrain" => Self::Terrain,
             "camera_settings" => Self::CameraSettings,
             "post_process" => Self::PostProcess,
             "screen_shader" => Self::ScreenShader,
@@ -72,6 +75,7 @@ impl AssetKind {
             Self::Ui => "ui",
             Self::Scene => "scene",
             Self::Prefab => "prefab",
+            Self::Terrain => "terrain",
             Self::CameraSettings => "camera_settings",
             Self::PostProcess => "post_process",
             Self::ScreenShader => "screen_shader",
@@ -97,5 +101,22 @@ mod tests {
         assert_eq!(AssetKind::of("ui/hud.RVEUI"), AssetKind::Ui);
         assert_eq!(AssetKind::parse("ui"), Some(AssetKind::Ui));
         assert_eq!(AssetKind::Ui.name(), "ui");
+    }
+
+    #[test]
+    fn sound_events_are_audio_assets() {
+        assert_eq!(AssetKind::of("audio/hit.RVESOUND"), AssetKind::Audio);
+        assert_eq!(AssetKind::of("audio/hit.wav"), AssetKind::Audio);
+        assert_eq!(AssetKind::of("audio/hit.ogg"), AssetKind::Audio);
+    }
+
+    #[test]
+    fn terrain_assets_are_classified_and_round_trip_by_name() {
+        assert_eq!(
+            AssetKind::of("terrain/island.RVETERRAIN"),
+            AssetKind::Terrain
+        );
+        assert_eq!(AssetKind::parse("terrain"), Some(AssetKind::Terrain));
+        assert_eq!(AssetKind::Terrain.name(), "terrain");
     }
 }

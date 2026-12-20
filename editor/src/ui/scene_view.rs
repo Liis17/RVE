@@ -1,17 +1,28 @@
 //! Панель Scene: изображение сцены, камера редактора, выделение и гизмо.
 
-use super::game_view;
-use crate::play_cursor::MotionSource;
-use crate::state::{AssetDrag, EditorState, ViewCommand};
-use crate::viewport::camera::{Ray, ground_point, project_point, screen_ray};
-use crate::viewport::colliders::{ColliderWire, WireSource, WireStyle, source_wires};
-use crate::viewport::gizmo::{DragTarget, GizmoDrag, GizmoTool, gizmo_axes};
-use crate::viewport::picking::{nearest_hit, ray_model_cached};
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
-use engine_physics::object_world_transform;
-use glam::{Mat4, Vec3};
+mod transform_handles;
+use transform_handles::{Projected, View as HandleView};
 
-const AXIS_COLORS: [Color32; 3] = [
+use super::game_view;
+use crate::assets_fs::AssetKind;
+use crate::play_cursor::MotionSource;
+use crate::state::{AssetDrag, EditorState, SceneMaterialDrag, ViewCommand};
+use crate::viewport::camera::{Ray, ground_point, project_point, screen_ray};
+use crate::viewport::colliders::{
+    ColliderWire, WireSource, WireStyle, acoustic_probes_wire, acoustic_shape_wire,
+    audio_zone_wire, source_wires,
+};
+use crate::viewport::gizmo::{
+    DragTarget, GizmoDrag, GizmoFrame, GizmoTool, gizmo_axes, rotate_axes,
+};
+use crate::viewport::picking::{nearest_hit, ray_model_part_cached};
+use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use engine_files::VirtualPath;
+use engine_physics::object_world_transform;
+use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain, global_cell_location};
+use glam::{Mat4, Quat, Vec3};
+
+pub(super) const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(230, 70, 70),
     Color32::from_rgb(90, 200, 90),
     Color32::from_rgb(80, 130, 240),
@@ -19,9 +30,7 @@ const AXIS_COLORS: [Color32; 3] = [
 const ACTIVE_COLOR: Color32 = Color32::from_rgb(250, 220, 90);
 /// Длина ручки — доля расстояния до камеры: гизмо сохраняет размер на экране.
 const HANDLE_SCREEN_FRACTION: f32 = 0.18;
-const HANDLE_HIT_POINTS: f32 = 8.0;
 const MARKER_HIT_POINTS: f32 = 12.0;
-const RING_SEGMENTS: usize = 64;
 const FLY_UNITS_PER_SECOND: f32 = 6.0;
 /// Брошенная модель ложится на пол не дальше этого числа расстояний до цели камеры.
 const MAX_DROP_DISTANCE_FACTOR: f32 = 10.0;
@@ -41,6 +50,21 @@ fn pointer_ray(view_projection: Mat4, rect: Rect, pointer: Pos2) -> Option<Ray> 
     )
 }
 
+fn raycast_terrain(
+    ray: Ray,
+    world: Mat4,
+    terrain: &Terrain,
+    max_t: f64,
+) -> Option<(f32, ChunkCoord)> {
+    let local_origin = (ray.origin - world.w_axis.truncate()).as_dvec3();
+    let (distance, point) = terrain.raycast(local_origin, ray.direction.as_dvec3(), max_t)?;
+    let cell_x = (point.x / terrain.desc().cell_size).floor() as i64;
+    let cell_z = (point.z / terrain.desc().cell_size).floor() as i64;
+    let (chunk_x, _) = global_cell_location(cell_x)?;
+    let (chunk_z, _) = global_cell_location(cell_z)?;
+    Some((distance as f32, ChunkCoord::new(chunk_x, chunk_z)))
+}
+
 fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     let segment = b - a;
     let length_squared = segment.length_sq();
@@ -52,6 +76,8 @@ fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
+    state.scene_material_drag = None;
+    state.placement_preview = None;
     ui.horizontal(|ui| {
         ui.label("View");
         super::debug_view::picker(
@@ -60,12 +86,41 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             &mut state.scene_view.debug_view,
             state.wireframe_supported,
         );
-        ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
+        egui::ComboBox::from_id_salt("scene_overlays")
+            .selected_text("Overlays")
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                ui.checkbox(&mut state.scene_view.show_grid, "Grid");
+                let mut components = !state.scene_view.hide_component_wires;
+                ui.checkbox(&mut components, "Cameras and Lights");
+                state.scene_view.hide_component_wires = !components;
+                ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
+                ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
+                ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
+                ui.checkbox(&mut state.terrain_chunk_editing, "Edit Chunks");
+            });
     });
+    if let Some(scene) = &mut state.scene {
+        for entry in scene.terrains_mut().iter_mut() {
+            if let Some(error) = entry.render_error() {
+                let warning = format!(
+                    "Terrain {} is not displayed up to date: {error}",
+                    entry.path()
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Retry").clicked() {
+                        entry.retry_render();
+                    }
+                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                });
+            }
+        }
+    }
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let pixels_per_point = ui.ctx().pixels_per_point();
     state.scene_view.visible = true;
+    state.scene_view.rect = Some(rect);
     state.scene_view.hovered = response.contains_pointer();
     state.scene_view.size = [
         (rect.width() * pixels_per_point).round().max(0.0) as u32,
@@ -90,31 +145,212 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         return;
     }
 
-    handle_camera(ui, state, &response, rect);
-    let view_projection = state.camera.camera().view_projection(width, height);
-    if let Some(asset) = response.dnd_release_payload::<AssetDrag>() {
-        let drop_point = ui
-            .input(|input| input.pointer.latest_pos())
-            .and_then(|pointer| pointer_ray(view_projection, rect, pointer))
-            .and_then(|ray| ground_point(ray, state.camera.distance * MAX_DROP_DISTANCE_FACTOR))
-            .unwrap_or(state.camera.target);
-        state.create_from_asset(&asset.0, None, drop_point.to_array());
+    cancel_lost_asset_drag(ui.ctx(), state);
+    if !egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ui.ctx()) {
+        handle_camera(ui, state, &response, rect);
     }
-
+    let view_projection = state.camera.camera().view_projection(width, height);
     let Some(markers) = collect_markers(state) else {
         return;
     };
+    let asset_owns_pointer = scene_asset_drag(ui, state, &response, &markers, view_projection);
     draw_markers(ui, &markers, view_projection, rect);
+    let chunk_markers = collect_chunk_markers(state, &markers, view_projection, rect);
+    draw_chunk_markers(ui, rect, &chunk_markers);
+    let chunk_marker_taken = handle_chunk_marker_click(state, &response, &chunk_markers);
     draw_selection_bounds(ui, state, &markers, view_projection, rect);
     let wires = collider_wires(state);
     draw_colliders(ui, &wires, view_projection, rect);
-    let gizmo_taken = handle_gizmo(ui, state, &response, view_projection, rect);
+    draw_component_wires(ui, state, view_projection, rect);
+    let gizmo_taken = asset_owns_pointer
+        || chunk_marker_taken
+        || handle_gizmo(ui, state, &response, view_projection, rect);
     if !gizmo_taken
         && response.clicked()
         && let Some(pointer) = response.interact_pointer_pos()
     {
         let modifiers = ui.input(|input| input.modifiers);
         pick(state, &markers, view_projection, rect, pointer, modifiers);
+    }
+}
+
+pub(super) fn asset_drag_blocked(ctx: &egui::Context, state: &EditorState) -> bool {
+    state.is_playing()
+        || state.console_open
+        || state.scene_camera_flying
+        || ctx.any_popup_open()
+        || ctx.memory(|memory| memory.top_modal_layer().is_some())
+        || state.unsaved_prompt.is_some()
+        || state.project_dialog.is_some()
+        || state.new_project_dialog.is_some()
+        || state.recovery_prompt.is_some()
+        || state.apply_prompt.is_some()
+        || state.project_repair.is_some()
+        || state.external_scene_prompt.is_some()
+}
+
+pub(super) fn cancel_lost_asset_drag(ctx: &egui::Context, state: &EditorState) {
+    if egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ctx)
+        && (asset_drag_blocked(ctx, state)
+            || ctx.input(|input| {
+                !input.focused
+                    || input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::PointerGone))
+            }))
+    {
+        egui::DragAndDrop::clear_payload(ctx);
+    }
+}
+
+fn scene_asset_drag(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    response: &egui::Response,
+    markers: &[Marker],
+    view_projection: Mat4,
+) -> bool {
+    let Some(asset) = response.dnd_hover_payload::<AssetDrag>() else {
+        return false;
+    };
+    let rect = response.rect;
+    let (pressed, released, escape, pointer, focused, snap_key) = ui.input(|input| {
+        (
+            input.pointer.primary_down(),
+            input.pointer.button_released(egui::PointerButton::Primary),
+            input.key_pressed(egui::Key::Escape),
+            input.pointer.interact_pos(),
+            input.focused,
+            input.modifiers.command || input.modifiers.ctrl,
+        )
+    });
+    if asset_drag_blocked(ui.ctx(), state) || escape || !focused {
+        // Do not allow the same drag to be committed under a just-opened dialog or after Escape.
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        return true;
+    }
+    if !pressed && !released {
+        return true;
+    }
+    let Some(pointer) = pointer.filter(|&point| rect.contains(point)) else {
+        return true;
+    };
+    let Some(ray) = pointer_ray(view_projection, rect, pointer) else {
+        return true;
+    };
+    let kind = AssetKind::of(&asset.0);
+    if !matches!(
+        kind,
+        AssetKind::Material | AssetKind::Model | AssetKind::Prefab | AssetKind::Terrain
+    ) {
+        // Leave non-placeable resources alone and let egui retire the payload normally.
+        return true;
+    }
+    let file_exists = state.project.as_ref().is_some_and(|project| {
+        project
+            .assets_dir
+            .resolve(&asset.0)
+            .is_ok_and(|file| file.is_file())
+    });
+    if !file_exists {
+        return true;
+    }
+    let hit = nearest_geometry(state, markers, ray);
+    if released && response.dnd_release_payload::<AssetDrag>().is_none() {
+        return true;
+    }
+    if kind == AssetKind::Material {
+        let Some((hit, part)) = hit.and_then(|hit| Some((hit, hit.part?))) else {
+            return true;
+        };
+        let Some(scene) = &state.scene else {
+            return true;
+        };
+        let Some(object) = scene.object(&hit.marker.id) else {
+            return true;
+        };
+        // A locked/incapable foreground object occludes other targets, it never lets a drop through.
+        if scene.is_prefab_part(&object.id) || hit.marker.label.is_some() {
+            return true;
+        }
+        let Ok(path) = VirtualPath::parse(&asset.0) else {
+            return true;
+        };
+        if released {
+            state.edit_scene(|scene| {
+                scene.assign_mesh_material_part(&hit.marker.id, part, Some(path))
+            });
+        } else {
+            state.scene_material_drag = Some(SceneMaterialDrag {
+                path,
+                object: hit.marker.id.clone(),
+                part,
+            });
+        }
+        return true;
+    }
+    let limit = state.camera.distance * MAX_DROP_DISTANCE_FACTOR;
+    let hit = hit.filter(|hit| hit.distance <= limit);
+    let position = placement_position(
+        ray,
+        hit.map(|hit| hit.distance),
+        limit,
+        state.camera.target,
+        (state.snap.enabled || snap_key).then_some(state.snap.move_step),
+    );
+    if released {
+        state.create_from_asset(&asset.0, None, position.to_array());
+    } else if matches!(kind, AssetKind::Model | AssetKind::Prefab) {
+        state.placement_preview = Some(crate::viewport::placement::PlacementPreview {
+            path: asset.0.clone(),
+            position: position.to_array(),
+        });
+        if let Some((_, bounds)) = state
+            .placement_preview_bounds
+            .as_ref()
+            .filter(|(path, _)| path == &asset.0)
+        {
+            crate::viewport::placement::draw_bounds(
+                ui.painter(),
+                rect,
+                view_projection,
+                position.to_array(),
+                *bounds,
+            );
+        }
+        if let Some(at) = to_screen(view_projection, rect, position) {
+            let painter = ui.painter_at(rect);
+            painter.circle_stroke(at, 7.0, Stroke::new(1.5, ACTIVE_COLOR));
+            painter.text(
+                at + Vec2::new(10.0, 8.0),
+                egui::Align2::LEFT_TOP,
+                format!("Placing {}", asset.0.rsplit('/').next().unwrap_or(&asset.0)),
+                egui::FontId::proportional(12.0),
+                ACTIVE_COLOR,
+            );
+        }
+        ui.ctx().request_repaint();
+    }
+    true
+}
+
+/// Exactly the same world-space point is used for the transient draw and ordinary drop command.
+fn placement_position(
+    ray: Ray,
+    distance: Option<f32>,
+    limit: f32,
+    fallback: Vec3,
+    snap: Option<f32>,
+) -> Vec3 {
+    let position = distance
+        .map(|t| ray.origin + ray.direction * t)
+        .or_else(|| ground_point(ray, limit))
+        .unwrap_or(fallback);
+    if let Some(step) = snap.filter(|step| step.is_finite() && *step > 0.0) {
+        (position / step).round() * step
+    } else {
+        position
     }
 }
 
@@ -172,15 +408,18 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             input.stable_dt.min(0.1),
         )
     });
-    let flying = secondary && (forward != 0.0 || right != 0.0 || up != 0.0);
-    if flying {
-        state.camera.look(delta.x, delta.y);
-        let step = FLY_UNITS_PER_SECOND * dt;
-        state.camera.fly(forward * step, right * step, up * step);
-        ui.ctx().request_repaint();
+    if state.scene_camera_flying || secondary {
+        if secondary {
+            state.camera.look(delta.x, delta.y);
+        }
+        if forward != 0.0 || right != 0.0 || up != 0.0 {
+            let step = FLY_UNITS_PER_SECOND * dt;
+            state.camera.fly(forward * step, right * step, up * step);
+            ui.ctx().request_repaint();
+        }
     } else if primary_alt && ui.input(|input| input.modifiers.command) {
         state.camera.pan(delta.x, delta.y, rect.height());
-    } else if secondary || primary_alt {
+    } else if primary_alt {
         state.camera.orbit(delta.x, delta.y);
     } else if middle {
         state.camera.pan(delta.x, delta.y, rect.height());
@@ -223,12 +462,15 @@ struct Marker {
     world: Mat4,
     label: Option<&'static str>,
     model: Option<String>,
+    terrain: Option<String>,
 }
 
 fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
-    let world = state.world_mut()?;
-    world.recalculate_world_matrices();
-    Some(
+    let camera = state.camera.camera();
+    let drawn_lod = std::mem::take(&mut state.scene_pick_lod);
+    let world = state.world_mut();
+    let markers = world.map(|world| {
+        world.recalculate_world_matrices();
         world
             .objects()
             .iter()
@@ -248,14 +490,32 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                     id: object.id.clone(),
                     world: matrix,
                     label,
-                    model: object
-                        .mesh_renderer
+                    model: object.mesh_renderer.as_ref().and_then(|mesh| {
+                        let group = object.lod_group.as_ref();
+                        let level = match group {
+                            None => 0,
+                            Some(group) => {
+                                let distance = world.lod_distance(
+                                    object.handle,
+                                    camera.position,
+                                    camera.fov_narrow,
+                                )?;
+                                group.select_level(distance, drawn_lod.get(&object.id).copied())?
+                            }
+                        };
+                        crate::viewport::render::lod_model_path(mesh, group, level)
+                            .map(str::to_owned)
+                    }),
+                    terrain: object
+                        .terrain
                         .as_ref()
-                        .map(|mesh| mesh.model.as_str().to_owned()),
+                        .map(|terrain| terrain.terrain.as_str().to_owned()),
                 })
             })
-            .collect(),
-    )
+            .collect()
+    });
+    state.scene_pick_lod = drawn_lod;
+    markers
 }
 
 fn draw_markers(ui: &egui::Ui, markers: &[Marker], view_projection: Mat4, rect: Rect) {
@@ -275,6 +535,195 @@ fn draw_markers(ui: &egui::Ui, markers: &[Marker], view_projection: Mat4, rect: 
             );
         }
     }
+}
+
+struct ChunkMarker {
+    object_id: String,
+    path: String,
+    coord: ChunkCoord,
+    position: Pos2,
+    add: bool,
+}
+
+fn chunk_marker_coordinates(
+    chunks: impl IntoIterator<Item = ChunkCoord>,
+    allow_add: bool,
+) -> Vec<(ChunkCoord, bool)> {
+    let chunks = chunks
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut markers = chunks
+        .iter()
+        .copied()
+        .map(|coord| (coord, false))
+        .collect::<Vec<_>>();
+    if allow_add {
+        let mut neighbors = std::collections::BTreeSet::new();
+        for coord in &chunks {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let Some(x) = coord.x.checked_add(dx) else {
+                    continue;
+                };
+                let Some(z) = coord.z.checked_add(dz) else {
+                    continue;
+                };
+                let neighbor = ChunkCoord::new(x, z);
+                if !chunks.contains(&neighbor) {
+                    neighbors.insert(neighbor);
+                }
+            }
+        }
+        markers.extend(neighbors.into_iter().map(|coord| (coord, true)));
+    }
+    markers
+}
+
+fn collect_chunk_markers(
+    state: &EditorState,
+    markers: &[Marker],
+    view_projection: Mat4,
+    rect: Rect,
+) -> Vec<ChunkMarker> {
+    if !state.terrain_chunk_editing {
+        return Vec::new();
+    }
+    let Some(scene) = &state.scene else {
+        return Vec::new();
+    };
+    let Some(object_id) = scene.selection() else {
+        return Vec::new();
+    };
+    let Some(entry) = scene.terrain_for_object(object_id) else {
+        return Vec::new();
+    };
+    let Some(marker) = markers.iter().find(|marker| marker.id == object_id) else {
+        return Vec::new();
+    };
+    let terrain = entry.terrain();
+    let desc = terrain.desc();
+    let allow_add = desc.chunks.len() < crate::terrain_edit::MAX_TERRAIN_CHUNKS;
+    let coordinates = chunk_marker_coordinates(desc.chunks.iter().copied(), allow_add);
+    let mut neighbor_heights = std::collections::BTreeMap::<ChunkCoord, (f64, usize)>::new();
+    if allow_add {
+        for source in &desc.chunks {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let Some(x) = source.x.checked_add(dx) else {
+                    continue;
+                };
+                let Some(z) = source.z.checked_add(dz) else {
+                    continue;
+                };
+                let candidate = ChunkCoord::new(x, z);
+                if terrain.chunk(candidate).is_some() {
+                    continue;
+                }
+                let (local_x, local_z) = match (dx, dz) {
+                    (1, 0) => (CHUNK_CELLS, CHUNK_CELLS / 2),
+                    (-1, 0) => (0, CHUNK_CELLS / 2),
+                    (0, 1) => (CHUNK_CELLS / 2, CHUNK_CELLS),
+                    (0, -1) => (CHUNK_CELLS / 2, 0),
+                    _ => continue,
+                };
+                let Some(height) = terrain
+                    .chunk(*source)
+                    .and_then(|chunk| chunk.height_q(local_x, local_z))
+                    .map(|height| height as f64 * desc.height_step)
+                else {
+                    continue;
+                };
+                let edge = neighbor_heights.entry(candidate).or_default();
+                edge.0 += height;
+                edge.1 += 1;
+            }
+        }
+    }
+    coordinates
+        .into_iter()
+        .filter_map(|(coord, add)| {
+            let center_x = (f64::from(coord.x) * CHUNK_CELLS as f64 + CHUNK_CELLS as f64 * 0.5)
+                * desc.cell_size;
+            let center_z = (f64::from(coord.z) * CHUNK_CELLS as f64 + CHUNK_CELLS as f64 * 0.5)
+                * desc.cell_size;
+            let height = if add {
+                neighbor_heights
+                    .get(&coord)
+                    .map(|(sum, count)| sum / *count as f64)
+                    .unwrap_or(0.0)
+            } else {
+                terrain.height_at(center_x, center_z).unwrap_or(0.0)
+            };
+            let world = marker.world.transform_point3(Vec3::new(
+                center_x as f32,
+                height as f32,
+                center_z as f32,
+            ));
+            Some(ChunkMarker {
+                object_id: object_id.to_owned(),
+                path: entry.path().to_owned(),
+                coord,
+                position: to_screen(view_projection, rect, world)?,
+                add,
+            })
+        })
+        .collect()
+}
+
+fn draw_chunk_markers(ui: &egui::Ui, rect: Rect, markers: &[ChunkMarker]) {
+    let painter = ui.painter_at(rect);
+    for marker in markers {
+        let color = if marker.add {
+            Color32::from_rgb(45, 150, 90)
+        } else {
+            Color32::from_rgb(175, 70, 55)
+        };
+        painter.circle_filled(marker.position, 10.0, Color32::from_black_alpha(190));
+        painter.circle_stroke(marker.position, 10.0, Stroke::new(1.5, color));
+        painter.text(
+            marker.position,
+            egui::Align2::CENTER_CENTER,
+            if marker.add { "+" } else { "×" },
+            egui::FontId::proportional(16.0),
+            Color32::WHITE,
+        );
+    }
+}
+
+fn handle_chunk_marker_click(
+    state: &mut EditorState,
+    response: &egui::Response,
+    markers: &[ChunkMarker],
+) -> bool {
+    if !response.clicked() {
+        return false;
+    }
+    let Some(pointer) = response.interact_pointer_pos() else {
+        return false;
+    };
+    let Some(marker) = markers
+        .iter()
+        .filter_map(|marker| {
+            let distance = marker.position.distance(pointer);
+            (distance <= MARKER_HIT_POINTS).then_some((marker, distance))
+        })
+        .min_by(|left, right| left.1.total_cmp(&right.1))
+        .map(|(marker, _)| marker)
+    else {
+        return false;
+    };
+    if marker.add {
+        if state
+            .edit_scene(|scene| scene.add_terrain_chunk(&marker.object_id, marker.coord))
+            .is_some()
+        {
+            state.selected_terrain_chunk = Some((marker.path.clone(), marker.coord));
+        }
+    } else {
+        state.edit_scene(|scene| scene.remove_terrain_chunk(&marker.object_id, marker.coord));
+        if state.selected_terrain_chunk.as_ref() == Some(&(marker.path.clone(), marker.coord)) {
+            state.selected_terrain_chunk = None;
+        }
+    }
+    true
 }
 
 /// Пары вершин рёбер параллелепипеда из `box_corners`.
@@ -307,10 +756,12 @@ fn box_corners(matrix: Mat4, (min, max): ([f32; 3], [f32; 3])) -> [Vec3; 8] {
     })
 }
 
-/// Рёбра коллайдеров: при флажке «Colliders» — все объекты, иначе только выделенные.
-/// Ошибку геометрии здесь не показываем: её видно в инспекторе.
+/// Рёбра коллайдеров и аудиозон: при соответствующем флажке — все объекты, иначе выделенные.
+/// Ошибку физической геометрии здесь не показываем: её видно в инспекторе.
 fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
     let show_all = state.scene_view.show_colliders;
+    let show_all_zones = state.scene_view.show_audio_zones;
+    let show_all_acoustics = state.scene_view.show_acoustics;
     let selected: Vec<String> = state
         .scene
         .as_ref()
@@ -337,13 +788,144 @@ fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
             })
         })
         .collect();
+    let zone_sources = world
+        .objects()
+        .iter()
+        .filter(|object| world.active_in_hierarchy(object.handle) == Some(true))
+        .filter(|object| object.audio_zone.is_some())
+        .filter(|object| show_all_zones || selected.contains(&object.id))
+        .filter_map(|object| {
+            Some((
+                world.world_matrix(object.handle)?,
+                object.audio_zone.as_ref()?.shape,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let acoustic_shapes = world
+        .objects()
+        .iter()
+        .filter(|object| world.active_in_hierarchy(object.handle) == Some(true))
+        .filter(|object| object.acoustic_shape.is_some())
+        .filter(|object| show_all_acoustics || selected.contains(&object.id))
+        .filter_map(|object| {
+            Some((
+                world.world_matrix(object.handle)?,
+                object.acoustic_shape.clone()?,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let probe_volumes = world
+        .objects()
+        .iter()
+        .filter(|object| world.active_in_hierarchy(object.handle) == Some(true))
+        .filter(|object| object.acoustic_probes.is_some())
+        .filter(|object| show_all_acoustics || selected.contains(&object.id))
+        .filter_map(|object| Some((world.world_matrix(object.handle)?, object.acoustic_probes?)))
+        .collect::<Vec<_>>();
     let mut wires = Vec::new();
     for source in &sources {
         if let Ok(found) = source_wires(&mut state.collider_cache, &state.models, source) {
             wires.extend(found);
         }
     }
+    wires.extend(
+        zone_sources
+            .iter()
+            .map(|(transform, shape)| audio_zone_wire(*transform, *shape)),
+    );
+    wires.extend(
+        acoustic_shapes
+            .iter()
+            .map(|(transform, shape)| acoustic_shape_wire(*transform, shape)),
+    );
+    wires.extend(
+        probe_volumes
+            .iter()
+            .map(|(transform, probes)| acoustic_probes_wire(*transform, *probes)),
+    );
     wires
+}
+
+fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection: Mat4, rect: Rect) {
+    use crate::viewport::component_wires as wires;
+    if state.scene_view.hide_component_wires {
+        return;
+    }
+    let selected = state
+        .scene
+        .as_ref()
+        .map(|scene| {
+            scene
+                .selected_ids()
+                .iter()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let size = state.game_view.size;
+    let aspect = if size[0] > 0 && size[1] > 0 {
+        size[0] as f32 / size[1] as f32
+    } else {
+        rect.width() / rect.height().max(1.0)
+    };
+    let Some(world) = state.world_mut() else {
+        return;
+    };
+    let painter = ui.painter_at(rect);
+    for object in world.objects().iter().filter(|object| {
+        object.camera.is_some()
+            || object.directional_light.is_some()
+            || object.point_light.is_some()
+            || object.spot_light.is_some()
+    }) {
+        if world.active_in_hierarchy(object.handle) != Some(true) {
+            continue;
+        }
+        let Some(matrix) = world.world_matrix(object.handle) else {
+            continue;
+        };
+        let is_selected = selected.contains(&object.id);
+        let draw = |segments: Vec<[Vec3; 2]>, color: Color32| {
+            let stroke = Stroke::new(if is_selected { 1.4 } else { 1.0 }, color);
+            for [a, b] in segments {
+                if let (Some(a), Some(b)) = (
+                    to_screen(view_projection, rect, a),
+                    to_screen(view_projection, rect, b),
+                ) {
+                    painter.line_segment([a, b], stroke);
+                }
+            }
+        };
+        if object.camera.is_some() {
+            let settings = world
+                .camera_settings(object.handle)
+                .copied()
+                .unwrap_or_default();
+            draw(
+                wires::camera(matrix, settings.projection, aspect, is_selected),
+                Color32::from_rgb(107, 221, 255),
+            );
+        }
+        let light_color = Color32::from_rgb(255, 221, 126);
+        if object.directional_light.is_some() {
+            draw(wires::directional(matrix, is_selected), light_color);
+        }
+        if let Some(light) = object.point_light {
+            draw(wires::point(matrix, light.range, is_selected), light_color);
+        }
+        if let Some(light) = object.spot_light {
+            draw(
+                wires::spot(
+                    matrix,
+                    light.range,
+                    light.inner_angle_deg,
+                    light.outer_angle_deg,
+                    is_selected,
+                ),
+                light_color,
+            );
+        }
+    }
 }
 
 fn draw_colliders(ui: &egui::Ui, wires: &[ColliderWire], view_projection: Mat4, rect: Rect) {
@@ -353,6 +935,10 @@ fn draw_colliders(ui: &egui::Ui, wires: &[ColliderWire], view_projection: Mat4, 
             WireStyle::Body => Color32::from_rgb(120, 230, 150),
             WireStyle::Trigger => Color32::from_rgb(110, 210, 255),
             WireStyle::Character => Color32::from_rgb(255, 170, 90),
+            WireStyle::AudioZone => Color32::from_rgb(210, 125, 255),
+            WireStyle::AcousticDetail => Color32::from_rgb(255, 190, 90),
+            WireStyle::AcousticProxy => Color32::from_rgb(100, 210, 255),
+            WireStyle::AcousticProbes => Color32::from_rgb(190, 225, 110),
         };
         let stroke = Stroke::new(1.0, color);
         for [a, b] in &wire.segments {
@@ -418,19 +1004,76 @@ fn pick(
             let distance = position.distance(pointer);
             (distance <= MARKER_HIT_POINTS).then_some((marker.id.clone(), distance))
         });
-    let selected = nearest_hit(marker).or_else(|| {
-        let ray = pointer_ray(view_projection, rect, pointer)?;
-        nearest_hit(markers.iter().filter_map(|marker| {
-            let key = marker.model.as_deref()?;
-            let model = state.models.get(key)?;
-            let distance = ray_model_cached(&mut state.pick_cache, key, model, ray, marker.world)?;
-            Some((marker.id.clone(), distance))
-        }))
+    let marker_selected = nearest_hit(marker);
+    let ray = pointer_ray(view_projection, rect, pointer);
+    let mut chunk_hit = None;
+    let selected = marker_selected.or_else(|| {
+        let hit = nearest_geometry(state, markers, ray?)?;
+        chunk_hit = hit.terrain.map(|(path, coord)| (path.to_owned(), coord));
+        Some(hit.marker.id.clone())
     });
     if let Some(scene) = &mut state.scene {
         state.inspected_asset = None;
         apply_click_selection(scene, selected.as_deref(), modifiers);
     }
+    state.selected_terrain_chunk = if state.terrain_chunk_editing {
+        chunk_hit
+    } else {
+        None
+    };
+}
+
+#[derive(Clone, Copy)]
+struct GeometryHit<'a> {
+    marker: &'a Marker,
+    distance: f32,
+    part: Option<usize>,
+    terrain: Option<(&'a str, ChunkCoord)>,
+}
+
+fn nearest_geometry<'a>(
+    state: &mut EditorState,
+    markers: &'a [Marker],
+    ray: Ray,
+) -> Option<GeometryHit<'a>> {
+    let max_t = state.camera.camera().far;
+    let models = &state.models;
+    let pick_cache = &mut state.pick_cache;
+    let terrains = state.scene.as_ref().map(|scene| scene.terrains());
+    let mut closest: Option<GeometryHit<'a>> = None;
+    let mut consider = |hit: GeometryHit<'a>| {
+        if hit.distance <= max_t && closest.is_none_or(|previous| hit.distance < previous.distance)
+        {
+            closest = Some(hit);
+        }
+    };
+    for marker in markers {
+        if let Some(key) = marker.model.as_deref()
+            && let Some(model) = models.get(key)
+            && let Some((distance, part)) =
+                ray_model_part_cached(pick_cache, key, model, ray, marker.world)
+        {
+            consider(GeometryHit {
+                marker,
+                distance,
+                part: Some(part),
+                terrain: None,
+            });
+        }
+        if let (Some(path), Some(terrains)) = (marker.terrain.as_deref(), terrains)
+            && let Some(entry) = terrains.by_path(path)
+            && let Some((distance, coord)) =
+                raycast_terrain(ray, marker.world, entry.terrain(), f64::from(max_t))
+        {
+            consider(GeometryHit {
+                marker,
+                distance,
+                part: None,
+                terrain: Some((path, coord)),
+            });
+        }
+    }
+    closest
 }
 
 /// Щелчок по объекту: Ctrl/Cmd переключает его в выделении, Shift добавляет,
@@ -486,6 +1129,8 @@ fn handle_gizmo(
         }
         return false;
     };
+    let tool = state.tool;
+    let space = state.space;
     let Some(world) = state.world_mut() else {
         return false;
     };
@@ -496,10 +1141,16 @@ fn handle_gizmo(
         .into_iter()
         .filter_map(|(start, id)| {
             let (matrix, parent_world) = world_matrices(world, &id)?;
+            let parent_rotation = world
+                .object_by_id(&id)?
+                .parent
+                .and_then(|parent| world.world_rotation(parent))
+                .unwrap_or(Quat::IDENTITY);
             Some(DragTarget {
                 id,
                 start,
                 parent_world,
+                parent_rotation,
                 world_position: matrix.w_axis.truncate(),
             })
         })
@@ -507,179 +1158,94 @@ fn handle_gizmo(
     if targets.is_empty() {
         return false;
     }
-    let (_, axes) = gizmo_axes(active_world, state.tool, state.space);
+    let axes = if tool == GizmoTool::Rotate {
+        let orientation = world
+            .object_by_id(&selection)
+            .and_then(|object| world.world_rotation(object.handle))
+            .unwrap_or(Quat::IDENTITY);
+        rotate_axes(orientation, space)
+    } else {
+        gizmo_axes(active_world, tool, space).1
+    };
     let origin = targets
         .iter()
         .map(|target| target.world_position)
         .sum::<Vec3>()
         / targets.len() as f32;
     let eye = state.camera.eye();
-    let handle = origin.distance(eye) * HANDLE_SCREEN_FRACTION;
+    let mut handle = origin.distance(eye) * HANDLE_SCREEN_FRACTION;
+    if tool == GizmoTool::Rotate {
+        let depth = (view_projection * origin.extend(1.0)).w;
+        handle = handle.min(depth * 0.45);
+    }
     let pointer = ui.input(|input| input.pointer.latest_pos());
-
-    // Завершение или продолжение активного перетаскивания.
-    if let Some(drag) = state.gizmo_drag.clone() {
-        let snapping = state.snap.enabled || ui.input(|input| input.modifiers.command);
-        let step = snapping.then(|| state.snap.step(drag.tool));
-        if !ui.input(|input| input.pointer.primary_down()) {
-            state.gizmo_drag = None;
-            if let Some(scene) = &mut state.scene {
-                scene.end_continuous_edit();
-            }
-        } else if let Some(pointer) = pointer
-            && let Some(ray) = pointer_ray(view_projection, rect, pointer)
+    let view = HandleView {
+        matrix: view_projection,
+        rect,
+    };
+    let frame = GizmoFrame {
+        origin,
+        axes,
+        length: handle,
+    };
+    let starting = response.drag_started_by(egui::PointerButton::Primary);
+    let probe = if starting {
+        ui.input(|i| i.pointer.press_origin())
+    } else {
+        pointer
+    };
+    let idle = Projected::new(state.tool, frame, [1.0; 3], view);
+    let hovered = state.gizmo_drag.as_ref().map(|d| d.handle).or_else(|| {
+        probe
+            .filter(|p| rect.contains(*p) && (starting || !response.dragged()))
+            .and_then(|p| idle.hit(p))
+    });
+    if state.gizmo_drag.is_none()
+        && starting
+        && !ui.input(|i| i.modifiers.alt)
+        && let (Some(handle), Some(ray)) = (hovered, probe.and_then(|p| view.ray(p)))
+    {
+        state.gizmo_drag = GizmoDrag::begin(
+            state.tool,
+            handle,
+            ray,
+            frame,
+            state.camera.right() + state.camera.up(),
+            targets,
+        );
+    }
+    let painter = ui.painter_at(rect);
+    if let Some(drag) = state.gizmo_drag.take() {
+        let step = (state.snap.enabled || ui.input(|i| i.modifiers.command))
+            .then(|| state.snap.step(drag.tool));
+        let mut scales = [1.0; 3];
+        let down = ui.input(|i| i.pointer.primary_down());
+        if (down || ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)))
+            && let Some(ray) = pointer.and_then(|p| view.ray(p))
             && let Some(transforms) = drag.update(ray, step)
         {
             let key = format!("{selection}/gizmo");
             state.edit_scene(|scene| scene.set_transforms(&transforms, Some(&key)));
+            scales = drag.display_scales(ray, step, &selection);
         }
-    }
-
-    // Перетаскивание начинается с порогом; ручка определяется по точке нажатия, а не по курсору.
-    let drag_starting = response.drag_started_by(egui::PointerButton::Primary);
-    let press_origin = ui.input(|input| input.pointer.press_origin());
-    let probe = if drag_starting { press_origin } else { pointer };
-    let hovered = match (&state.gizmo_drag, probe) {
-        (Some(drag), _) => Some(drag.axis_index),
-        (None, Some(pointer))
-            if rect.contains(pointer) && (drag_starting || !response.dragged()) =>
-        {
-            hovered_axis(
-                state.tool,
-                pointer,
-                origin,
-                &axes,
-                handle,
-                view_projection,
-                rect,
-            )
-        }
-        _ => None,
-    };
-    draw_gizmo(
-        ui,
-        state.tool,
-        origin,
-        &axes,
-        handle,
-        hovered,
-        view_projection,
-        rect,
-    );
-
-    if state.gizmo_drag.is_none()
-        && drag_starting
-        && !ui.input(|input| input.modifiers.alt)
-        && let Some(axis_index) = hovered
-        && let Some(pointer) = press_origin
-        && let Some(ray) = pointer_ray(view_projection, rect, pointer)
-    {
-        state.gizmo_drag = GizmoDrag::begin(
-            state.tool,
-            axis_index,
-            ray,
-            (origin, axes[axis_index]),
-            handle,
-            targets,
-        );
-    }
-    state.gizmo_drag.is_some() || hovered.is_some()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn hovered_axis(
-    tool: GizmoTool,
-    pointer: Pos2,
-    origin: Vec3,
-    axes: &[Vec3; 3],
-    handle: f32,
-    view_projection: Mat4,
-    rect: Rect,
-) -> Option<usize> {
-    let mut best = None;
-    let mut best_distance = HANDLE_HIT_POINTS;
-    for (index, axis) in axes.iter().enumerate() {
-        let distance = match tool {
-            GizmoTool::Move | GizmoTool::Scale => {
-                let start = to_screen(view_projection, rect, origin);
-                let end = to_screen(view_projection, rect, origin + *axis * handle);
-                match (start, end) {
-                    (Some(start), Some(end)) => distance_to_segment(pointer, start, end),
-                    _ => f32::INFINITY,
-                }
-            }
-            GizmoTool::Rotate => ring_points(origin, *axis, handle, view_projection, rect)
-                .windows(2)
-                .map(|segment| distance_to_segment(pointer, segment[0], segment[1]))
-                .fold(f32::INFINITY, f32::min),
-        };
-        if distance < best_distance {
-            best_distance = distance;
-            best = Some(index);
-        }
-    }
-    best
-}
-
-fn ring_points(
-    origin: Vec3,
-    axis: Vec3,
-    radius: f32,
-    view_projection: Mat4,
-    rect: Rect,
-) -> Vec<Pos2> {
-    let (tangent, bitangent) = axis.any_orthonormal_pair();
-    (0..=RING_SEGMENTS)
-        .filter_map(|segment| {
-            let angle = segment as f32 / RING_SEGMENTS as f32 * std::f32::consts::TAU;
-            let point = origin + (tangent * angle.cos() + bitangent * angle.sin()) * radius;
-            to_screen(view_projection, rect, point)
-        })
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_gizmo(
-    ui: &egui::Ui,
-    tool: GizmoTool,
-    origin: Vec3,
-    axes: &[Vec3; 3],
-    handle: f32,
-    hovered: Option<usize>,
-    view_projection: Mat4,
-    rect: Rect,
-) {
-    let painter = ui.painter_at(rect);
-    for (index, axis) in axes.iter().enumerate() {
-        let color = if hovered == Some(index) {
-            ACTIVE_COLOR
+        if down {
+            let display = if drag.tool != GizmoTool::Scale {
+                frame
+            } else {
+                drag.frame
+            };
+            Projected::new(drag.tool, display, scales, view).paint(&painter, Some(drag.handle));
+            state.gizmo_drag = Some(drag);
         } else {
-            AXIS_COLORS[index]
-        };
-        let stroke = Stroke::new(2.5, color);
-        match tool {
-            GizmoTool::Rotate => {
-                let points = ring_points(origin, *axis, handle, view_projection, rect);
-                painter.add(egui::Shape::line(points, stroke));
+            if let Some(scene) = &mut state.scene {
+                scene.end_continuous_edit();
             }
-            GizmoTool::Move | GizmoTool::Scale => {
-                let start = to_screen(view_projection, rect, origin);
-                let end = to_screen(view_projection, rect, origin + *axis * handle);
-                if let (Some(start), Some(end)) = (start, end) {
-                    painter.line_segment([start, end], stroke);
-                    if tool == GizmoTool::Scale {
-                        painter.rect_filled(
-                            Rect::from_center_size(end, Vec2::splat(9.0)),
-                            0.0,
-                            color,
-                        );
-                    } else {
-                        painter.circle_filled(end, 5.0, color);
-                    }
-                }
-            }
+            idle.paint(&painter, None);
         }
+        return true;
     }
+    idle.paint(&painter, hovered);
+    hovered.is_some()
 }
 
 /// Наводит камеру на выделенный объект; размер берётся из границ его модели.
@@ -775,33 +1341,28 @@ mod tests {
         let rect = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0));
         let view_projection = camera.camera().view_projection(800, 600);
         let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        let frame = GizmoFrame {
+            origin: Vec3::ZERO,
+            axes,
+            length: 1.0,
+        };
+        let geometry = Projected::new(
+            GizmoTool::Move,
+            frame,
+            [1.0; 3],
+            HandleView {
+                matrix: view_projection,
+                rect,
+            },
+        );
         for (index, axis) in axes.iter().enumerate() {
             let tip = to_screen(view_projection, rect, *axis).unwrap();
             assert_eq!(
-                hovered_axis(
-                    GizmoTool::Move,
-                    tip,
-                    Vec3::ZERO,
-                    &axes,
-                    1.0,
-                    view_projection,
-                    rect
-                ),
-                Some(index)
+                geometry.hit(tip),
+                Some(crate::viewport::gizmo::GizmoHandle::Axis(index))
             );
         }
-        assert_eq!(
-            hovered_axis(
-                GizmoTool::Move,
-                rect.min,
-                Vec3::ZERO,
-                &axes,
-                1.0,
-                view_projection,
-                rect
-            ),
-            None
-        );
+        assert_eq!(geometry.hit(rect.min), None);
     }
 
     #[test]
@@ -836,5 +1397,55 @@ mod tests {
         let along = (point - ray.origin).dot(ray.direction);
         let closest = ray.origin + ray.direction * along;
         assert!(closest.distance(point) < 1e-2);
+    }
+
+    #[test]
+    fn terrain_picking_returns_the_hit_chunk_in_local_grid_coordinates() {
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0,
+            "Default",
+            "default.png",
+        )]);
+        desc.chunks.push(ChunkCoord::new(-1, 0));
+        let terrain = Terrain::new(desc).unwrap();
+        let world = Mat4::from_translation(Vec3::new(10.0, 0.0, 3.0));
+        let ray = Ray {
+            origin: Vec3::new(8.5, 10.0, 4.5),
+            direction: Vec3::NEG_Y,
+        };
+
+        assert_eq!(
+            raycast_terrain(ray, world, &terrain, 100.0),
+            Some((10.0, ChunkCoord::new(-1, 0)))
+        );
+    }
+
+    #[test]
+    fn chunk_markers_cover_existing_and_empty_cardinal_neighbors() {
+        let chunks = [ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+        let markers = chunk_marker_coordinates(chunks, true);
+        let existing = markers
+            .iter()
+            .filter_map(|(coord, add)| (!add).then_some(*coord))
+            .collect::<std::collections::BTreeSet<_>>();
+        let add = markers
+            .iter()
+            .filter_map(|(coord, add)| (*add).then_some(*coord))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(existing, chunks.into_iter().collect());
+        assert_eq!(
+            add,
+            [
+                ChunkCoord::new(-1, 0),
+                ChunkCoord::new(0, -1),
+                ChunkCoord::new(0, 1),
+                ChunkCoord::new(1, -1),
+                ChunkCoord::new(1, 1),
+                ChunkCoord::new(2, 0),
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(chunk_marker_coordinates(chunks, false).len(), 2);
     }
 }

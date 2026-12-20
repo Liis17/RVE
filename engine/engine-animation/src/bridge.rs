@@ -8,11 +8,15 @@ use crate::animator::{
     Animator, Motion, MotionEvent, MotionSource, PlayOptions, SampleBuffers, TreePoint,
 };
 use crate::clip::Clip;
+use crate::ik::Correction;
+use crate::matching::{MatchClip, MatchDatabase, MatchSettings};
 use crate::pose::Pose;
 use crate::skeleton::Skeleton;
 use engine_assets::{Model, ModelAnimation, ModelMarker};
 use engine_files::VirtualPath;
-use engine_scene::{AnimationRequest, AnimatorComponent, ObjectHandle, World};
+use engine_scene::{
+    AnimationMatch, AnimationRequest, AnimatorComponent, MotionMatching, ObjectHandle, World,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -42,6 +46,7 @@ struct ObjectAnimation {
     animator: Animator,
     skeleton: Skeleton,
     scratch: Pose,
+    corrections: std::collections::BTreeMap<usize, Correction>,
     palette: Vec<[[f32; 4]; 4]>,
 }
 
@@ -186,6 +191,9 @@ impl AnimationBridge {
                 AnimationRequest::Play { object, .. }
                 | AnimationRequest::SetWeight { object, .. }
                 | AnimationRequest::SetParameter { object, .. }
+                | AnimationRequest::FootIk { object, .. }
+                | AnimationRequest::BoneOffset { object, .. }
+                | AnimationRequest::MatchGoal { object, .. }
                 | AnimationRequest::SetSpeed { object, .. }
                 | AnimationRequest::Stop { object } => *object,
             };
@@ -218,6 +226,47 @@ impl AnimationBridge {
                 } => state.animator.set_weight(&motion, weight, fade),
                 AnimationRequest::SetParameter { name, value, .. } => {
                     state.animator.set_parameter(&name, value)
+                }
+                AnimationRequest::FootIk {
+                    name,
+                    target,
+                    yaw,
+                    weight,
+                    ..
+                } => {
+                    if let Some(i) = state.skeleton.node_index(&name) {
+                        if weight > 0.
+                            && weight.is_finite()
+                            && yaw.is_finite()
+                            && glam::Vec3::from(target).is_finite()
+                        {
+                            state.corrections.insert(
+                                i,
+                                Correction::Foot {
+                                    target: target.into(),
+                                    yaw,
+                                    weight: weight.min(1.),
+                                },
+                            );
+                        } else {
+                            state.corrections.remove(&i);
+                        }
+                    }
+                    Ok(())
+                }
+                AnimationRequest::BoneOffset { name, offset, .. } => {
+                    if let Some(i) = state.skeleton.node_index(&name) {
+                        let v = glam::Vec3::from(offset);
+                        if v.length_squared().is_finite() && v != glam::Vec3::ZERO {
+                            state.corrections.insert(i, Correction::Offset(v));
+                        } else {
+                            state.corrections.remove(&i);
+                        }
+                    }
+                    Ok(())
+                }
+                AnimationRequest::MatchGoal { velocity, tag, .. } => {
+                    state.animator.set_goal(velocity, &tag)
                 }
                 AnimationRequest::SetSpeed { speed, .. } => state.animator.set_speed(speed),
                 AnimationRequest::Stop { .. } => state.animator.stop(0.0),
@@ -256,6 +305,9 @@ impl AnimationBridge {
             state
                 .animator
                 .sample_into(&state.skeleton, &mut self.buffers, &mut state.scratch);
+            for (&i, correction) in &state.corrections {
+                correction.apply(&state.skeleton, &mut state.scratch, i);
+            }
             state
                 .scratch
                 .skin_matrices(&state.skeleton, &mut state.palette);
@@ -268,6 +320,24 @@ impl AnimationBridge {
         self.objects
             .get(&object)
             .map(|state| state.palette.as_slice())
+    }
+
+    /// Текущие кадры motion matching в порядке объектов сцены, для чтения скриптами.
+    pub fn matches(&self) -> Vec<(ObjectHandle, AnimationMatch)> {
+        self.order
+            .iter()
+            .filter_map(|&object| {
+                let frame = self.objects.get(&object)?.animator.matched()?;
+                Some((
+                    object,
+                    AnimationMatch {
+                        motion: frame.motion.to_owned(),
+                        clip: frame.clip.to_owned(),
+                        time: frame.time,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Аниматор объекта для запросов состояния, например веса или времени в редакторе.
@@ -392,12 +462,19 @@ impl AnimationBridge {
             .blend_trees
             .iter()
             .map(|tree| tree.name.as_str())
+            .chain(component.matching.iter().map(|m| m.name.as_str()))
             .collect();
         let mut motions = Vec::new();
         for (name, &index) in &clip_names {
             if tree_names.contains(name.as_str()) {
+                let kind = if component.matching.iter().any(|m| &m.name == name) {
+                    "motion matching"
+                } else {
+                    "tree"
+                };
+                let owner = if kind == "tree" { "blend tree" } else { kind };
                 self.warn(format!(
-                    "{id}: имя клипа `{name}` совпадает с blend tree; побеждает tree"
+                    "{id}: имя клипа `{name}` совпадает с {owner}; побеждает {kind}"
                 ));
                 continue;
             }
@@ -435,10 +512,25 @@ impl AnimationBridge {
                 });
             }
         }
+        for matching in &component.matching {
+            match build_matching(matching, &clips, &clip_names, &skeleton) {
+                Ok(database) => motions.push(Motion {
+                    name: matching.name.clone(),
+                    source: MotionSource::Matching {
+                        database: Arc::new(database),
+                    },
+                }),
+                Err(reason) => self.warn(format!(
+                    "{id}: motion matching `{}`: {reason}; движение пропущено",
+                    matching.name
+                )),
+            }
+        }
         // Порядок движений детерминирован: клипы по порядку загрузки, затем деревья.
         motions.sort_by_key(|motion| match &motion.source {
             MotionSource::Clip { clip } => (0, *clip),
             MotionSource::Tree { .. } => (1, 0),
+            MotionSource::Matching { .. } => (2, 0),
         });
 
         let mut animator =
@@ -467,6 +559,7 @@ impl AnimationBridge {
         let mut state = ObjectAnimation {
             id: id.to_owned(),
             animator,
+            corrections: Default::default(),
             scratch: Pose::rest(&skeleton),
             skeleton,
             palette: Vec::new(),
@@ -479,6 +572,46 @@ impl AnimationBridge {
             .skin_matrices(&state.skeleton, &mut state.palette);
         Ok(state)
     }
+}
+
+/// Собирает базу motion matching по именам клипов и костей.
+fn build_matching(
+    matching: &MotionMatching,
+    clips: &[Clip],
+    clip_names: &HashMap<String, usize>,
+    skeleton: &Skeleton,
+) -> Result<MatchDatabase, String> {
+    let mut entries = Vec::with_capacity(matching.clips.len());
+    for clip in &matching.clips {
+        let index = *clip_names
+            .get(&clip.clip)
+            .ok_or_else(|| format!("клип `{}` не найден", clip.clip))?;
+        entries.push(MatchClip {
+            clip: index,
+            velocity: clip.velocity,
+            tag: clip.tag.clone(),
+            looping: clip.looping,
+        });
+    }
+    let bones = matching
+        .bones
+        .iter()
+        .map(|bone| {
+            skeleton
+                .node_index(bone)
+                .ok_or_else(|| format!("кость `{bone}` не найдена"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let settings = MatchSettings {
+        bones,
+        search_interval: matching.search_interval,
+        blend_time: matching.blend_time,
+        pose_weight: matching.pose_weight,
+        velocity_weight: matching.velocity_weight,
+        trajectory_weight: matching.trajectory_weight,
+    };
+    MatchDatabase::build(&matching.name, clips, skeleton, entries, settings)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -968,5 +1101,91 @@ model = \"/models/hero.fbx\"
         );
         let names: Vec<&str> = bridge.animator(hero).unwrap().motion_names().collect();
         assert_eq!(names, ["Walk"], "имя остаётся одним движением");
+    }
+
+    /// `Walk` из [`walk_model`] и неподвижный `Idle` с костью в x = 5.
+    fn matching_model() -> Model {
+        let mut model = walk_model();
+        let mut idle = model.animations[0].clone();
+        idle.name = "Idle".to_owned();
+        for key in &mut idle.tracks[0].translation {
+            key.value = [5.0, 0.0, 0.0];
+        }
+        model.animations.push(idle);
+        model
+    }
+
+    const MATCHING: &str = "default_motion = \"loco\"\n\n[[objects.animator.matching]]\nname = \"loco\"\nbones = [\"bone\"]\nblend_time = 0.0\n\n[[objects.animator.matching.clips]]\nclip = \"Walk\"\nvelocity = [2.0, 0.0, 0.0]\ntag = \"move\"\n\n[[objects.animator.matching.clips]]\nclip = \"Idle\"\ntag = \"rest\"\n";
+
+    #[test]
+    fn match_goal_requests_drive_motion_matching_and_matches_report_the_frame() {
+        let world = world(MATCHING);
+        let model = Arc::new(matching_model());
+        let mut bridge =
+            AnimationBridge::build(&world, |_| Ok(model.clone()), |_| Ok(Arc::new(Vec::new())));
+        assert!(bridge.take_warnings().is_empty());
+        let hero = world.handle("hero").unwrap();
+        assert!(bridge.matches().is_empty(), "до продвижения кадра нет");
+
+        let goal = |tag: &str| AnimationRequest::MatchGoal {
+            object: hero,
+            velocity: [0.0; 3],
+            tag: tag.to_owned(),
+        };
+        bridge.apply([goal("rest")]);
+        bridge.advance(0.05);
+        let matches = bridge.matches();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].0, hero);
+        assert_eq!(
+            (matches[0].1.motion.as_str(), matches[0].1.clip.as_str()),
+            ("loco", "Idle")
+        );
+        assert!((palette_x(&bridge, hero) - 5.0).abs() < 1e-5);
+
+        bridge.apply([goal("move")]);
+        bridge.advance(0.01);
+        assert_eq!(bridge.matches()[0].1.clip, "Walk");
+        assert!(
+            palette_x(&bridge, hero) <= 2.0,
+            "без смешивания поза берётся из Walk"
+        );
+
+        bridge.apply([AnimationRequest::MatchGoal {
+            object: hero,
+            velocity: [f32::NAN, 0.0, 0.0],
+            tag: "rest".to_owned(),
+        }]);
+        assert!(bridge.take_warnings()[0].contains("скорость цели"));
+    }
+
+    #[test]
+    fn unresolved_motion_matching_is_skipped_with_a_warning() {
+        let model = Arc::new(matching_model());
+        for (from, to, expected) in [
+            (
+                "bones = [\"bone\"]",
+                "bones = [\"nope\"]",
+                "кость `nope` не найдена",
+            ),
+            ("clip = \"Idle\"", "clip = \"Run\"", "клип `Run` не найден"),
+        ] {
+            let animator = MATCHING
+                .replace(from, to)
+                .replace("default_motion = \"loco\"", "default_motion = \"Walk\"");
+            let world = world(&animator);
+            let mut bridge =
+                AnimationBridge::build(&world, |_| Ok(model.clone()), |_| Ok(Arc::new(Vec::new())));
+            let warnings = bridge.take_warnings();
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains(expected) && warning.contains("`loco`")),
+                "{warnings:?}"
+            );
+            let hero = world.handle("hero").unwrap();
+            let names: Vec<&str> = bridge.animator(hero).unwrap().motion_names().collect();
+            assert_eq!(names, ["Walk", "Idle"]);
+        }
     }
 }

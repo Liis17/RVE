@@ -83,9 +83,12 @@ impl World {
 
     /// Действующая активность всех объектов по плотным индексам.
     pub(crate) fn active_flags(&self) -> Vec<bool> {
-        (0..self.objects.len())
-            .map(|index| self.active_in_hierarchy_at(index))
-            .collect()
+        let mut active = vec![false; self.objects.len()];
+        for &index in &self.topological_order {
+            active[index] = self.objects[index].active
+                && self.parent_index(index).is_none_or(|parent| active[parent]);
+        }
+        active
     }
 
     /// Объекты, у которых действующая активность изменилась с последнего вызова. Мёртвые хендлы
@@ -468,6 +471,9 @@ fn component_present(object: &WorldObject, kind: &ComponentKind) -> bool {
         ComponentKind::RigidBody => object.rigid_body.is_some(),
         ComponentKind::CharacterController => object.character_controller.is_some(),
         ComponentKind::AudioSource => object.audio_source.is_some(),
+        ComponentKind::AudioZone => object.audio_zone.is_some(),
+        ComponentKind::AcousticShape => object.acoustic_shape.is_some(),
+        ComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ComponentKind::NetworkIdentity => object.network_identity.is_some(),

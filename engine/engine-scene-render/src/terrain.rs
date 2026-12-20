@@ -1,0 +1,574 @@
+//! CPU conversions between `engine-terrain` data and renderer terrain inputs.
+
+use engine_render::{
+    TerrainChunkData as RenderTerrainChunkData, TerrainDesc as RenderTerrainDesc,
+    TerrainLayerDesc as RenderTerrainLayerDesc, TerrainTileVariation as RenderTerrainTileVariation,
+    TerrainVariationProjections as RenderTerrainVariationProjections,
+};
+use engine_terrain::{
+    CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, MAX_TERRAIN_LAYERS, TERRAIN_PALETTE_SIZE, Terrain,
+    TerrainDesc, TerrainTileVariation, TerrainVariationProjections,
+};
+use std::collections::BTreeSet;
+
+/// Decoded RGBA8 image used for a terrain material map.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainImage<'a> {
+    pub size: [u32; 2],
+    pub rgba: &'a [u8],
+}
+
+/// Decoded images for one terrain layer, in manifest order.
+#[derive(Clone, Copy, Debug)]
+pub struct TerrainLayerImages<'a> {
+    pub albedo: TerrainImage<'a>,
+    pub normal: Option<TerrainImage<'a>>,
+    pub height: Option<TerrainImage<'a>>,
+}
+
+/// Resampled maps for one terrain layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainLayerMap {
+    pub albedo: Vec<u8>,
+    pub normal: Option<Vec<u8>>,
+    pub height: Option<Vec<u8>>,
+}
+
+/// Terrain maps at a common size, with warnings for source-size mismatches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainLayerMaps {
+    pub size: [u32; 2],
+    pub layers: Vec<TerrainLayerMap>,
+    pub warnings: Vec<String>,
+}
+
+/// Owned upload buffers for one terrain chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainChunkBuffers {
+    pub coord: [i32; 2],
+    pub heights_q: Vec<i32>,
+    pub palette: [u8; TERRAIN_PALETTE_SIZE],
+    pub weights: [Vec<u8>; 2],
+}
+
+impl TerrainChunkBuffers {
+    pub fn render_data(&self) -> RenderTerrainChunkData<'_> {
+        RenderTerrainChunkData {
+            heights_q: &self.heights_q,
+            palette: self.palette,
+            weights: [&self.weights[0], &self.weights[1]],
+        }
+    }
+}
+
+/// Converts one CPU chunk to the renderer's bordered height and weight maps.
+pub fn terrain_chunk_data(
+    terrain: &Terrain,
+    coord: ChunkCoord,
+) -> Result<TerrainChunkBuffers, String> {
+    let chunk = terrain
+        .chunk(coord)
+        .ok_or_else(|| format!("terrain chunk {coord} is missing"))?;
+    let mut heights_q = Vec::with_capacity((CHUNK_VERTICES + 2) * (CHUNK_VERTICES + 2));
+    for z in -1_i64..=CHUNK_CELLS as i64 + 1 {
+        for x in -1_i64..=CHUNK_CELLS as i64 + 1 {
+            let global_x = i64::from(coord.x) * CHUNK_CELLS as i64 + x;
+            let global_z = i64::from(coord.z) * CHUNK_CELLS as i64 + z;
+            let local_x = x.clamp(0, CHUNK_CELLS as i64) as usize;
+            let local_z = z.clamp(0, CHUNK_CELLS as i64) as usize;
+            let height = terrain
+                .height_q_at(global_x, global_z)
+                .or_else(|| chunk.height_q(local_x, local_z))
+                .ok_or_else(|| format!("terrain chunk {coord} has no height at ({x}, {z})"))?;
+            heights_q.push(
+                i32::try_from(height)
+                    .map_err(|_| format!("terrain height {height} exceeds i32"))?,
+            );
+        }
+    }
+
+    let palette = std::array::from_fn(|slot| {
+        let layer_id = chunk.palette()[slot];
+        if layer_id == u8::MAX {
+            u8::MAX
+        } else {
+            terrain
+                .desc()
+                .layers
+                .iter()
+                .position(|layer| layer.id == layer_id)
+                .expect("chunk palette references a declared layer") as u8
+        }
+    });
+    let mut weights = [
+        vec![0_u8; CHUNK_VERTICES * CHUNK_VERTICES * 4],
+        vec![0_u8; CHUNK_VERTICES * CHUNK_VERTICES * 4],
+    ];
+    for z in 0..CHUNK_VERTICES {
+        for x in 0..CHUNK_VERTICES {
+            let vertex = z * CHUNK_VERTICES + x;
+            for slot in 0..TERRAIN_PALETTE_SIZE {
+                let layer_id = chunk.palette()[slot];
+                let value = if layer_id == u8::MAX {
+                    0
+                } else {
+                    chunk.layer_weight(x, z, layer_id).unwrap_or(0)
+                };
+                let map = slot / 4;
+                let channel = slot % 4;
+                weights[map][vertex * 4 + channel] = value;
+            }
+        }
+    }
+    Ok(TerrainChunkBuffers {
+        coord: [coord.x, coord.z],
+        heights_q,
+        palette,
+        weights,
+    })
+}
+
+/// Returns changed chunks and loaded neighbors whose height borders need republishing.
+pub fn terrain_publish_group(terrain: &Terrain, changed: &[ChunkCoord]) -> Vec<ChunkCoord> {
+    let mut group = BTreeSet::new();
+    for coord in changed {
+        if terrain.chunk(*coord).is_some() {
+            group.insert(*coord);
+        }
+        for z in -1..=1 {
+            for x in -1..=1 {
+                if let (Some(x), Some(z)) = (coord.x.checked_add(x), coord.z.checked_add(z)) {
+                    let neighbor = ChunkCoord::new(x, z);
+                    if terrain.chunk(neighbor).is_some() {
+                        group.insert(neighbor);
+                    }
+                }
+            }
+        }
+    }
+    group.into_iter().collect()
+}
+
+/// Resamples every decoded layer map to the maximum width and height across all maps.
+pub fn terrain_layer_maps(layers: &[TerrainLayerImages<'_>]) -> Result<TerrainLayerMaps, String> {
+    if layers.is_empty() {
+        return Err("terrain requires at least one decoded layer".to_owned());
+    }
+    let mut size = [0_u32; 2];
+    for layer in layers {
+        for image in [Some(layer.albedo), layer.normal, layer.height]
+            .into_iter()
+            .flatten()
+        {
+            validate_image(image)?;
+            size[0] = size[0].max(image.size[0]);
+            size[1] = size[1].max(image.size[1]);
+        }
+    }
+
+    let mismatched = layers.iter().any(|layer| {
+        [Some(layer.albedo), layer.normal, layer.height]
+            .into_iter()
+            .flatten()
+            .any(|image| image.size != size)
+    });
+    let mut maps = Vec::with_capacity(layers.len());
+    for layer in layers {
+        maps.push(TerrainLayerMap {
+            albedo: resample_rgba(layer.albedo, size, false)?,
+            normal: layer
+                .normal
+                .map(|image| resample_rgba(image, size, true))
+                .transpose()?,
+            height: layer
+                .height
+                .map(|image| resample_red(image, size))
+                .transpose()?,
+        });
+    }
+    let warnings = mismatched
+        .then(|| {
+            format!(
+                "terrain layer maps have different sizes; resampled to {}x{}",
+                size[0], size[1]
+            )
+        })
+        .into_iter()
+        .collect();
+    Ok(TerrainLayerMaps {
+        size,
+        layers: maps,
+        warnings,
+    })
+}
+
+/// Maps a validated terrain manifest and decoded maps to renderer descriptor inputs.
+///
+/// `layer_descs` owns the temporary renderer layer descriptions referenced by the returned value.
+pub fn terrain_render_desc<'a>(
+    desc: &TerrainDesc,
+    layer_maps: &'a TerrainLayerMaps,
+    chunk_capacity: u32,
+    layer_descs: &'a mut Vec<RenderTerrainLayerDesc<'a>>,
+) -> Result<RenderTerrainDesc<'a>, String> {
+    if desc.layers.len() != layer_maps.layers.len() {
+        return Err(format!(
+            "terrain has {} manifest layers but {} decoded layers",
+            desc.layers.len(),
+            layer_maps.layers.len()
+        ));
+    }
+    if desc.layers.len() > MAX_TERRAIN_LAYERS {
+        return Err(format!("terrain has more than {MAX_TERRAIN_LAYERS} layers"));
+    }
+    let settings = desc.render.as_ref().map_or_else(
+        || engine_terrain::TerrainRenderSettings::default().resolve(desc.cell_size),
+        |settings| settings.resolve(desc.cell_size),
+    );
+    layer_descs.clear();
+    for (manifest_layer, maps) in desc.layers.iter().zip(&layer_maps.layers) {
+        layer_descs.push(RenderTerrainLayerDesc {
+            size: layer_maps.size,
+            albedo: &maps.albedo,
+            normal: maps.normal.as_deref(),
+            height: maps.height.as_deref(),
+            tiling: manifest_layer.tiling as f32,
+            roughness: manifest_layer.roughness,
+            variation: render_variation(manifest_layer.variation),
+        });
+    }
+    Ok(RenderTerrainDesc {
+        cell_size: desc.cell_size as f32,
+        height_step: desc.height_step,
+        chunk_capacity,
+        lod_base_distance: settings.lod_base_distance,
+        height_blend_depth: settings.height_blend_depth,
+        triplanar_threshold: settings.triplanar_threshold,
+        variation_projections: render_variation_projections(settings.variation_projections),
+        layers: layer_descs,
+    })
+}
+
+fn render_variation(value: TerrainTileVariation) -> RenderTerrainTileVariation {
+    match value {
+        TerrainTileVariation::Off => RenderTerrainTileVariation::Off,
+        TerrainTileVariation::Offset => RenderTerrainTileVariation::Offset,
+        TerrainTileVariation::QuarterTurns => RenderTerrainTileVariation::QuarterTurns,
+        TerrainTileVariation::Free => RenderTerrainTileVariation::Free,
+    }
+}
+
+fn render_variation_projections(
+    value: TerrainVariationProjections,
+) -> RenderTerrainVariationProjections {
+    match value {
+        TerrainVariationProjections::All => RenderTerrainVariationProjections::All,
+        TerrainVariationProjections::TopOnly => RenderTerrainVariationProjections::TopOnly,
+    }
+}
+
+fn validate_image(image: TerrainImage<'_>) -> Result<(), String> {
+    if image.size.contains(&0) {
+        return Err("terrain layer image dimensions must be positive".to_owned());
+    }
+    let expected = (image.size[0] as usize)
+        .checked_mul(image.size[1] as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "terrain layer image dimensions overflow".to_owned())?;
+    if image.rgba.len() != expected {
+        return Err(format!(
+            "terrain layer image has {} RGBA bytes, expected {expected}",
+            image.rgba.len()
+        ));
+    }
+    Ok(())
+}
+
+fn resample_rgba(
+    image: TerrainImage<'_>,
+    target: [u32; 2],
+    normalize_normal: bool,
+) -> Result<Vec<u8>, String> {
+    let byte_count = (target[0] as usize)
+        .checked_mul(target[1] as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "terrain target image dimensions overflow".to_owned())?;
+    let mut output = vec![0_u8; byte_count];
+    for y in 0..target[1] {
+        let (y0, y1, ty) = sample_axis(y, image.size[1], target[1]);
+        for x in 0..target[0] {
+            let (x0, x1, tx) = sample_axis(x, image.size[0], target[0]);
+            let index = (y as usize * target[0] as usize + x as usize) * 4;
+            for channel in 0..4 {
+                output[index + channel] =
+                    bilinear_channel(image, (x0, x1, tx), (y0, y1, ty), channel);
+            }
+            if normalize_normal {
+                normalize_normal_pixel(&mut output[index..index + 4]);
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn resample_red(image: TerrainImage<'_>, target: [u32; 2]) -> Result<Vec<u8>, String> {
+    let pixel_count = (target[0] as usize)
+        .checked_mul(target[1] as usize)
+        .ok_or_else(|| "terrain target image dimensions overflow".to_owned())?;
+    let mut output = vec![0_u8; pixel_count];
+    for y in 0..target[1] {
+        let (y0, y1, ty) = sample_axis(y, image.size[1], target[1]);
+        for x in 0..target[0] {
+            let (x0, x1, tx) = sample_axis(x, image.size[0], target[0]);
+            output[y as usize * target[0] as usize + x as usize] =
+                bilinear_channel(image, (x0, x1, tx), (y0, y1, ty), 0);
+        }
+    }
+    Ok(output)
+}
+
+fn sample_axis(position: u32, source: u32, target: u32) -> (u32, u32, f32) {
+    let source_position = ((position as f32 + 0.5) * source as f32 / target as f32 - 0.5)
+        .clamp(0.0, source as f32 - 1.0);
+    let low = source_position.floor() as u32;
+    (low, (low + 1).min(source - 1), source_position - low as f32)
+}
+
+fn bilinear_channel(
+    image: TerrainImage<'_>,
+    x: (u32, u32, f32),
+    y: (u32, u32, f32),
+    channel: usize,
+) -> u8 {
+    let (x0, x1, tx) = x;
+    let (y0, y1, ty) = y;
+    let sample = |x: u32, y: u32| {
+        f32::from(image.rgba[(y as usize * image.size[0] as usize + x as usize) * 4 + channel])
+    };
+    let top = sample(x0, y0) * (1.0 - tx) + sample(x1, y0) * tx;
+    let bottom = sample(x0, y1) * (1.0 - tx) + sample(x1, y1) * tx;
+    (top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0) as u8
+}
+
+fn normalize_normal_pixel(pixel: &mut [u8]) {
+    let x = f32::from(pixel[0]) / 127.5 - 1.0;
+    let y = f32::from(pixel[1]) / 127.5 - 1.0;
+    let z = f32::from(pixel[2]) / 127.5 - 1.0;
+    let length = (x * x + y * y + z * z).sqrt();
+    let [x, y, z] = if length > 1e-6 {
+        [x / length, y / length, z / length]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    pixel[0] = ((x * 0.5 + 0.5) * 255.0).round() as u8;
+    pixel[1] = ((y * 0.5 + 0.5) * 255.0).round() as u8;
+    pixel[2] = ((z * 0.5 + 0.5) * 255.0).round() as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        TerrainImage, TerrainLayerImages, terrain_chunk_data, terrain_layer_maps,
+        terrain_publish_group, terrain_render_desc,
+    };
+    use engine_render::{
+        TerrainTileVariation as RenderVariation, TerrainVariationProjections as RenderProjections,
+    };
+    use engine_terrain::{
+        CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, GridRect, Terrain, TerrainDesc, TerrainLayer,
+        TerrainRenderSettings, TerrainTileVariation, TerrainVariationProjections,
+        minimum_lod_base_distance,
+    };
+
+    fn image(size: [u32; 2], rgba: &[u8]) -> TerrainImage<'_> {
+        TerrainImage { size, rgba }
+    }
+
+    #[test]
+    fn chunk_conversion_keeps_neighbor_borders_and_remaps_palette_indices() {
+        let coord = ChunkCoord::new(0, 0);
+        let left = ChunkCoord::new(-1, 0);
+        let mut desc = TerrainDesc::new(vec![
+            TerrainLayer::new(12, "second", "layers/second.png"),
+            TerrainLayer::new(4, "first", "layers/first.png"),
+        ]);
+        desc.chunks = vec![left, coord];
+        let mut terrain = Terrain::new(desc).unwrap();
+        terrain.set_height_q(-1, 5, 777).unwrap();
+        terrain.set_layer_weight(0, 0, 12, 128).unwrap();
+
+        let converted = terrain_chunk_data(&terrain, coord).unwrap();
+        assert_eq!(converted.coord, [0, 0]);
+        assert_eq!(converted.heights_q.len(), (CHUNK_VERTICES + 2).pow(2));
+        assert_eq!(converted.palette[0..2], [1, 0]);
+        let border_index = (5 + 1) * (CHUNK_VERTICES + 2);
+        assert_eq!(converted.heights_q[border_index], 777);
+        assert_eq!(&converted.weights[0][0..4], &[127, 128, 0, 0]);
+        assert_eq!(converted.render_data().palette, converted.palette);
+    }
+
+    #[test]
+    fn chunk_conversion_repeats_edge_border_without_neighbor() {
+        let coord = ChunkCoord::new(0, 0);
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "ground.png")]);
+        desc.chunks = vec![coord];
+        let mut terrain = Terrain::new(desc).unwrap();
+        terrain.set_height_q(0, 5, 321).unwrap();
+
+        let converted = terrain_chunk_data(&terrain, coord).unwrap();
+        let row = 5 + 1;
+        let border = row * (CHUNK_VERTICES + 2);
+        let interior = border + 1;
+        assert_eq!(converted.heights_q[border], 321);
+        assert_eq!(converted.heights_q[border], converted.heights_q[interior]);
+    }
+
+    #[test]
+    fn missing_chunk_conversion_has_a_coordinate_error() {
+        let terrain = Terrain::new(TerrainDesc::new(vec![TerrainLayer::new(
+            0,
+            "ground",
+            "layers/ground.png",
+        )]))
+        .unwrap();
+        assert!(
+            terrain_chunk_data(&terrain, ChunkCoord::new(2, -3))
+                .unwrap_err()
+                .contains("(2, -3)")
+        );
+    }
+
+    #[test]
+    fn publish_group_contains_loaded_neighbors_in_coordinate_order() {
+        let changed = ChunkCoord::new(0, 0);
+        let coords = (-1..=1)
+            .flat_map(|z| (-1..=1).map(move |x| ChunkCoord::new(x, z)))
+            .collect::<Vec<_>>();
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "ground.png")]);
+        desc.chunks = coords;
+        let terrain = Terrain::new(desc).unwrap();
+        let group = terrain_publish_group(&terrain, &[changed]);
+        assert_eq!(group.len(), 9);
+        assert_eq!(group[0], ChunkCoord::new(-1, -1));
+        assert_eq!(group[8], ChunkCoord::new(1, 1));
+        assert!(terrain_publish_group(&terrain, &[ChunkCoord::new(4, 4)]).is_empty());
+    }
+
+    #[test]
+    fn layer_maps_resample_bilinearly_and_extract_height_red_channel() {
+        let albedo = [0, 20, 40, 255, 100, 120, 140, 255];
+        let normal = [
+            255, 255, 128, 255, 255, 255, 128, 255, 255, 255, 128, 255, 255, 255, 128, 255, 255,
+            255, 128, 255, 255, 255, 128, 255,
+        ];
+        let height = [7, 200, 201, 255, 80, 180, 170, 255];
+        let layers = [TerrainLayerImages {
+            albedo: image([2, 1], &albedo),
+            normal: Some(image([3, 2], &normal)),
+            height: Some(image([2, 1], &height)),
+        }];
+
+        let maps = terrain_layer_maps(&layers).unwrap();
+        assert_eq!(maps.size, [3, 2]);
+        assert_eq!(maps.warnings.len(), 1);
+        assert_eq!(&maps.layers[0].albedo[..4], &[0, 20, 40, 255]);
+        assert_eq!(
+            maps.layers[0].height.as_ref().unwrap(),
+            &[7, 44, 80, 7, 44, 80]
+        );
+        let normal = maps.layers[0].normal.as_ref().unwrap();
+        assert_eq!(normal.len(), 3 * 2 * 4);
+        assert!((215..=220).contains(&normal[0]));
+        assert!((215..=220).contains(&normal[1]));
+        assert_eq!(normal[3], 255);
+        let decoded = normal[..3]
+            .iter()
+            .map(|channel| f32::from(*channel) / 127.5 - 1.0)
+            .collect::<Vec<_>>();
+        let length = decoded
+            .iter()
+            .map(|channel| channel * channel)
+            .sum::<f32>()
+            .sqrt();
+        assert!((length - 1.0).abs() < 0.02, "normal length = {length}");
+    }
+
+    #[test]
+    fn layer_map_inputs_reject_invalid_rgba_buffers() {
+        let error = terrain_layer_maps(&[TerrainLayerImages {
+            albedo: image([1, 1], &[1, 2, 3]),
+            normal: None,
+            height: None,
+        }])
+        .unwrap_err();
+        assert!(error.contains("expected 4"), "{error}");
+    }
+
+    #[test]
+    fn manifest_maps_to_render_settings_and_layer_metadata() {
+        let mut grass = TerrainLayer::new(0, "grass", "grass.png");
+        grass.tiling = 18.0;
+        grass.roughness = 0.65;
+        grass.variation = TerrainTileVariation::QuarterTurns;
+        let mut desc = TerrainDesc::new(vec![grass]);
+        desc.cell_size = 2.0;
+        desc.render = Some(TerrainRenderSettings {
+            lod_base_distance: Some(minimum_lod_base_distance(2.0) as f32),
+            height_blend_depth: Some(0.3),
+            triplanar_threshold: Some(0.6),
+            variation_projections: Some(TerrainVariationProjections::TopOnly),
+        });
+        let albedo = [1, 2, 3, 255];
+        let maps = terrain_layer_maps(&[TerrainLayerImages {
+            albedo: image([1, 1], &albedo),
+            normal: None,
+            height: None,
+        }])
+        .unwrap();
+        let mut layers = Vec::new();
+        let render = terrain_render_desc(&desc, &maps, 9, &mut layers).unwrap();
+
+        assert_eq!(render.cell_size, 2.0);
+        assert_eq!(render.height_step, desc.height_step);
+        assert_eq!(render.chunk_capacity, 9);
+        assert_eq!(
+            render.lod_base_distance,
+            minimum_lod_base_distance(2.0) as f32
+        );
+        assert_eq!(render.height_blend_depth, 0.3);
+        assert_eq!(render.triplanar_threshold, 0.6);
+        assert_eq!(render.variation_projections, RenderProjections::TopOnly);
+        assert_eq!(render.layers[0].tiling, 18.0);
+        assert_eq!(render.layers[0].roughness, 0.65);
+        assert_eq!(render.layers[0].variation, RenderVariation::QuarterTurns);
+        assert!(render.layers[0].normal.is_none());
+        assert_eq!(render.layers[0].albedo, &albedo);
+        assert_eq!(engine_render::TERRAIN_CHUNK_CELLS, CHUNK_CELLS);
+    }
+
+    #[test]
+    fn chunk_height_conversion_preserves_maximum_renderer_height() {
+        let coord = ChunkCoord::new(0, 0);
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "ground.png")]);
+        desc.chunks = vec![coord];
+        let mut terrain = Terrain::new(desc).unwrap();
+        let values = vec![i64::from(i32::MAX); CHUNK_VERTICES * CHUNK_VERTICES];
+        terrain
+            .write_heights_q(
+                GridRect::new(0, 0, CHUNK_CELLS as i64 + 1, CHUNK_CELLS as i64 + 1),
+                &values,
+            )
+            .unwrap();
+        let converted = terrain_chunk_data(&terrain, coord).unwrap();
+        assert_eq!(converted.heights_q[CHUNK_VERTICES + 1], i32::MAX);
+    }
+
+    #[test]
+    fn engine_terrain_lod_minimum_matches_renderer_boundary() {
+        let renderer_minimum = engine_render::TerrainDesc::default().lod_base_distance;
+        for cell_size in [0.25_f32, 1.0, 4.0] {
+            let engine_terrain_minimum = minimum_lod_base_distance(f64::from(cell_size)) as f32;
+            assert_eq!(engine_terrain_minimum, renderer_minimum * cell_size);
+        }
+    }
+}

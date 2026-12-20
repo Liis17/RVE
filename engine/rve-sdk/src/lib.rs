@@ -973,6 +973,55 @@ impl AudioGroup {
     }
 }
 
+/// Spatial output mode for [`Context::set_spatializer`]. Needs ABI v30.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Spatializer {
+    /// HRTF binaural output, intended for headphones.
+    Hrtf,
+    /// Speaker panning.
+    Panning,
+}
+
+impl Spatializer {
+    fn code(self) -> u32 {
+        match self {
+            Self::Hrtf => abi::RVE_SPATIALIZER_HRTF,
+            Self::Panning => abi::RVE_SPATIALIZER_PANNING,
+        }
+    }
+
+    fn from_code(code: u32) -> Option<Self> {
+        match code {
+            abi::RVE_SPATIALIZER_HRTF => Some(Self::Hrtf),
+            abi::RVE_SPATIALIZER_PANNING => Some(Self::Panning),
+            _ => None,
+        }
+    }
+}
+
+/// Mode of an acoustic group for [`Context::set_acoustic_group`] and
+/// [`Object::set_acoustic_group`]. Needs ABI v30.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcousticGroupMode {
+    /// Detail while the listener is inside the group's bounds, otherwise proxy.
+    Auto,
+    Detail,
+    Proxy,
+    /// No shapes of the group are simulated.
+    Off,
+}
+
+impl AcousticGroupMode {
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Self::Auto => abi::RVE_ACOUSTIC_GROUP_AUTO,
+            Self::Detail => abi::RVE_ACOUSTIC_GROUP_DETAIL,
+            Self::Proxy => abi::RVE_ACOUSTIC_GROUP_PROXY,
+            Self::Off => abi::RVE_ACOUSTIC_GROUP_OFF,
+        }
+    }
+}
+
 /// Options for [`Context::play_clip`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipOptions {
@@ -1138,6 +1187,131 @@ impl Context<'_> {
             .ok_or(AudioError::Unavailable)?;
         // SAFETY: host callback is valid during this script call.
         audio_status(unsafe { callback(self.host.call_ctx(), group.code(), volume) })
+    }
+
+    /// Sets one live parameter of a `.rvesound` voice. Unknown names and out-of-range values are
+    /// reported asynchronously by the audio core. Needs ABI v29.
+    pub fn set_param(&mut self, voice: u64, name: &str, value: f32) -> Result<(), AudioError> {
+        if voice == 0 || !value.is_finite() {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = self.host.audio_set_param.ok_or(AudioError::Unavailable)?;
+        // SAFETY: name remains valid during this synchronous callback.
+        audio_status(unsafe {
+            callback(
+                self.host.call_ctx(),
+                voice,
+                abi::RveStr::from_str_ref(name),
+                value,
+            )
+        })
+    }
+
+    /// Pushes a `.rvemix` and returns the id used by [`Context::pop_mix`]. Needs ABI v29.
+    pub fn push_mix(&mut self, path: &str) -> Result<u64, AudioError> {
+        let callback = self.host.audio_push_mix.ok_or(AudioError::Unavailable)?;
+        let mut mix = 0;
+        // SAFETY: path and output storage remain valid during this synchronous callback.
+        audio_status(unsafe {
+            callback(
+                self.host.call_ctx(),
+                abi::RveStr::from_str_ref(path),
+                &mut mix,
+            )
+        })?;
+        Ok(mix)
+    }
+
+    /// Pops a script-visible mix id. Unknown nonzero ids are ignored by the host. Needs ABI v29.
+    pub fn pop_mix(&mut self, mix: u64) -> Result<(), AudioError> {
+        if mix == 0 {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = self.host.audio_pop_mix.ok_or(AudioError::Unavailable)?;
+        // SAFETY: host callback is valid during this script call.
+        audio_status(unsafe { callback(self.host.call_ctx(), mix) })
+    }
+
+    /// Selects HRTF or speaker panning for spatial voices. Needs ABI v30.
+    pub fn set_spatializer(&mut self, spatializer: Spatializer) -> Result<(), AudioError> {
+        let callback = self
+            .host
+            .audio_set_spatializer
+            .ok_or(AudioError::Unavailable)?;
+        // SAFETY: host callback is valid during this script call.
+        audio_status(unsafe { callback(self.host.call_ctx(), spatializer.code()) })
+    }
+
+    /// Spatializer visible to this call, including a change made earlier in it. Needs ABI v30.
+    pub fn spatializer(&mut self) -> Option<Spatializer> {
+        let callback = self.host.audio_get_spatializer?;
+        let mut code = 0;
+        // SAFETY: the output slot is valid during this synchronous callback.
+        unsafe { callback(self.host.call_ctx(), &mut code) }
+            .then(|| Spatializer::from_code(code))
+            .flatten()
+    }
+
+    /// Sets the mode of the scene acoustic group `name`. A group without shapes in the scene
+    /// gets a one-time host warning; the mode still applies to shapes added later. Needs ABI v30.
+    pub fn set_acoustic_group(
+        &mut self,
+        name: &str,
+        mode: AcousticGroupMode,
+    ) -> Result<(), AudioError> {
+        if name.is_empty() {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = self
+            .host
+            .audio_set_acoustic_group
+            .ok_or(AudioError::Unavailable)?;
+        // SAFETY: name remains valid during this synchronous callback.
+        audio_status(unsafe {
+            callback(
+                self.host.call_ctx(),
+                abi::RveStr::from_str_ref(name),
+                mode.code(),
+            )
+        })
+    }
+
+    /// Starts a clip with playback options and initial `.rvesound` parameter values. Needs ABI v29.
+    pub fn play_clip_with_params(
+        &mut self,
+        path: &str,
+        params: &abi::RveAudioPlayExParams,
+        playback: &abi::RveAudioPlayback,
+        event_params: &BTreeMap<String, f32>,
+    ) -> Result<u64, AudioError> {
+        if event_params.values().any(|value| !value.is_finite()) {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = self
+            .host
+            .audio_play_clip_params
+            .ok_or(AudioError::Unavailable)?;
+        let event_params = event_params
+            .iter()
+            .map(|(name, value)| abi::RveAudioEventParam {
+                name: abi::RveStr::from_str_ref(name),
+                value: *value,
+            })
+            .collect::<Vec<_>>();
+        let mut voice = 0;
+        // SAFETY: path, options, params and output storage remain valid during this callback.
+        audio_status(unsafe {
+            callback(
+                self.host.call_ctx(),
+                abi::RveStr::from_str_ref(path),
+                params,
+                playback,
+                event_params.as_ptr(),
+                event_params.len(),
+                &mut voice,
+            )
+        })?;
+        Ok(voice)
     }
 }
 

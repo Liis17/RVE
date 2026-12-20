@@ -24,6 +24,39 @@ use crate::layout::{EditorTabs, Tab};
 use crate::state::{Action, AssetDrag, EditorState};
 use egui_dock::{DockArea, DockState, Style};
 
+/// Единый цвет выделения элементов Project и Hierarchy, не меняет тему остальных панелей.
+const ITEM_SELECTION: egui::Color32 = egui::Color32::from_rgb(0x70, 0x4b, 0x34);
+
+fn paint_marquee(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter()
+        .rect_filled(rect, 0.0, ITEM_SELECTION.gamma_multiply(0.3));
+    ui.painter().rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, ITEM_SELECTION),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn select_name(output: &mut egui::text_edit::TextEditOutput) {
+    let response = &output.response;
+    response.request_focus();
+    output
+        .state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::select_all(&output.galley)));
+    output.state.clone().store(&response.ctx, response.id);
+}
+
+fn new_name_field(ui: &mut egui::Ui, name: &mut String) {
+    let id = ui.make_persistent_id("new_name");
+    let opening = ui.ctx().read_response(id).is_none();
+    let mut output = egui::TextEdit::singleline(name).id(id).show(ui);
+    if opening {
+        select_name(&mut output);
+    }
+}
+
 /// Строит весь интерфейс кадра.
 #[cfg(test)]
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState, dock: &mut DockState<Tab>) {
@@ -35,6 +68,64 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, dock: &mut DockState<Tab
         &crate::settings::McpSettings::default(),
         &crate::mcp::McpStatus::Off,
     );
+}
+
+// Do this before any dock widget processes events. Egui has already stored held keys, so
+// removing keyboard events here leaves WASD available to the camera but not to text/shortcuts.
+pub(super) fn scene_camera_input(
+    ctx: &egui::Context,
+    state: &mut EditorState,
+    dock: &mut DockState<Tab>,
+) {
+    let blocked = state.is_playing()
+        || state.console_open
+        || ctx.any_popup_open()
+        || ctx.memory(|memory| memory.top_modal_layer().is_some())
+        || state.unsaved_prompt.is_some()
+        || state.project_dialog.is_some()
+        || state.recovery_prompt.is_some()
+        || state.apply_prompt.is_some();
+    if blocked || !state.scene_view.visible {
+        state.scene_camera_flying = false;
+        return;
+    }
+    let starts = ctx.input(|input| input.events.iter().any(|event| {
+        matches!(event, egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. }
+            if state.scene_view.rect.is_some_and(|rect| rect.contains(*pos)))
+    }));
+    if starts {
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+        if let Some(path) = dock.find_tab(&Tab::Scene) {
+            dock.set_focused_node_and_surface(path.node_path());
+        }
+    }
+    let routed = starts || state.scene_camera_flying;
+    state.scene_camera_flying =
+        routed && ctx.input(|input| input.focused && input.pointer.secondary_down());
+    if routed {
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Text(_)
+                        | egui::Event::Key { .. }
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                        | egui::Event::Ime(_)
+                )
+            })
+        });
+        state.view_commands.clear();
+    }
+}
+
+fn focus_border_stroke(appearance: crate::settings::AppearanceSettings) -> egui::Stroke {
+    egui::Stroke::new(appearance.focus_border, ITEM_SELECTION)
 }
 
 pub fn show_with_mcp(
@@ -50,9 +141,13 @@ pub fn show_with_mcp(
     if state.is_playing() && (!state.scene_view.visible || state.game_view.hovered) {
         state.view_commands.clear();
     }
+    scene_camera_input(ui.ctx(), state, dock);
+    scene_view::cancel_lost_asset_drag(ui.ctx(), state);
     state.scene_view.visible = false;
     state.scene_view.hovered = false;
     state.scene_view.rect = None;
+    state.scene_material_drag = None;
+    state.placement_preview = None;
     state.game_view.visible = false;
     state.game_view.hovered = false;
     state.game_view.rect = None;
@@ -72,7 +167,9 @@ pub fn show_with_mcp(
             dock.push_to_first_leaf(Tab::MaterialPreview);
         }
     }
-    toolbar::handle_shortcuts(ui.ctx(), state);
+    if !state.scene_camera_flying {
+        toolbar::handle_shortcuts(ui.ctx(), state);
+    }
     state.ui_editor_rect = None;
     if std::mem::take(&mut state.ui_editor_requested) {
         if !crate::layout::is_open(dock, Tab::UiEditor) {
@@ -106,11 +203,33 @@ pub fn show_with_mcp(
     show_unsaved_prompt(ui.ctx(), state);
     show_apply_prompt(ui.ctx(), state);
     show_recovery_prompt(ui.ctx(), state);
+    show_project_repair(ui.ctx(), state);
     show_external_scene_prompt(ui.ctx(), state);
     project_panel::show_dialog(ui.ctx(), state);
     crate::ui_editor::pending_dialog(ui.ctx(), state);
     show_new_project_dialog(ui.ctx(), state);
-    preferences::show(ui.ctx(), preferences, mcp_status);
+    let context = preferences::PreferencesContext {
+        project_root: state.project.as_ref().map(|project| project.root.clone()),
+        cache_locked: state.is_playing() || state.scripts_job.is_some() || state.build.is_some(),
+    };
+    preferences::show(ui.ctx(), preferences, mcp_status, &context);
+    if state.project.is_some()
+        && let Some((rect, _)) = dock.find_active_focused()
+        && rect.is_positive()
+    {
+        ui.painter().rect_stroke(
+            rect,
+            0.0,
+            focus_border_stroke(preferences.appearance()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if scene_view::asset_drag_blocked(ui.ctx(), state) {
+        scene_view::cancel_lost_asset_drag(ui.ctx(), state);
+        state.scene_material_drag = None;
+        state.placement_preview = None;
+    }
+    project_panel::show_external_drag_preview(ui.ctx(), state);
     state.smart_zoom = false;
     state.text_focused_last_frame = ui.ctx().egui_wants_keyboard_input();
 }
@@ -124,7 +243,7 @@ fn show_new_project_dialog(ctx: &egui::Context, state: &mut EditorState) {
         ui.set_min_width(420.0);
         ui.heading("New Project");
         ui.label("Project name");
-        ui.text_edit_singleline(&mut dialog.name);
+        new_name_field(ui, &mut dialog.name);
         ui.add_space(6.0);
         ui.label("Parent folder");
         ui.horizontal(|ui| {
@@ -192,8 +311,81 @@ fn show_external_scene_prompt(ctx: &egui::Context, state: &mut EditorState) {
                 state.resolve_external_scene(false);
             }
         });
-        ui.label("Reload отбрасывает правки (их можно вернуть Undo); Keep — следующее сохранение перезапишет файл.");
+        ui.label("Reload отбрасывает правки и очищает историю Undo/Redo. При выборе Keep следующее сохранение перезапишет файл.");
     });
+}
+
+fn show_project_repair(ctx: &egui::Context, state: &mut EditorState) {
+    use crate::project_repair::RepairPhase;
+    let Some(dialog) = &state.project_repair else {
+        return;
+    };
+    let mut action = None;
+    egui::Modal::new(egui::Id::new("project_repair")).show(ctx, |ui| {
+        ui.set_max_width(440.0);
+        ui.heading("Project needs repair");
+        ui.label(format!(
+            "В проекте {} не хватает частей, без которых игра не запустится или не соберётся.",
+            dialog.dir.display()
+        ));
+        ui.add_space(6.0);
+        for step in &dialog.plan.steps {
+            ui.label(format!("• {}", step.describe()));
+        }
+        for warning in &dialog.plan.warnings {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
+        }
+        ui.add_space(8.0);
+        match &dialog.phase {
+            RepairPhase::Confirm => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Недостающие файлы будут созданы из шаблона нового проекта; существующие файлы не изменяются.",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Repair").clicked() {
+                        action = Some(Action::RepairProject);
+                    }
+                    if ui.button("Open without repair").clicked() {
+                        action = Some(Action::OpenProjectUnrepaired);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(Action::CloseProjectRepair);
+                    }
+                });
+            }
+            RepairPhase::Running { done } => {
+                let text = dialog
+                    .plan
+                    .steps
+                    .get(*done)
+                    .map_or_else(|| "Открытие проекта".to_owned(), |step| step.describe());
+                ui.add(
+                    egui::ProgressBar::new(dialog.progress())
+                        .text(text)
+                        .animate(true),
+                );
+            }
+            RepairPhase::BuildingScripts => {
+                ui.add(
+                    egui::ProgressBar::new(dialog.progress())
+                        .text("Сборка Rust-скриптов")
+                        .animate(true),
+                );
+            }
+            RepairPhase::Failed(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    action = Some(Action::CloseProjectRepair);
+                }
+            }
+        }
+    });
+    if let Some(action) = action {
+        state.action(action);
+    }
 }
 
 fn show_recovery_prompt(ctx: &egui::Context, state: &mut EditorState) {

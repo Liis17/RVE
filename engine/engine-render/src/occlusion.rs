@@ -767,6 +767,8 @@ mod tests {
 
     fn draw(model: [[f32; 4]; 4]) -> DrawCommand {
         DrawCommand {
+            wetness: None,
+            ripple_strength: None,
             mesh: MeshId(0),
             material: None,
             model,

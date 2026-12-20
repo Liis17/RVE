@@ -50,6 +50,8 @@ mod particle_gpu;
 mod particles;
 mod post;
 mod screen_shader;
+mod terrain;
+mod terrain_gpu;
 
 use ambient_occlusion::{AoPipelines, AoRecord, AoTarget, record_ambient_occlusion};
 use bloom::{
@@ -82,6 +84,14 @@ pub use post::{
     ColorLutId, DepthOfField, Exposure, ExposureMode, FilmGrain, MotionBlur, PostProcess, Vignette,
 };
 use post::{COMPOSITE_PUSH_CONSTANTS_SIZE, OUTPUT_PUSH_CONSTANTS_SIZE, PostFrame};
+pub use terrain::{
+    MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS, TERRAIN_PALETTE_SLOTS,
+    TerrainChunkData, TerrainDesc, TerrainFrame, TerrainId, TerrainLayerDesc, TerrainTileVariation,
+    TerrainVariationProjections,
+};
+use terrain_gpu::{
+    TerrainDrawBatch, TerrainFrameSource, TerrainResource, TerrainSystem, TerrainViewDraws,
+};
 #[cfg(any(test, all(windows, feature = "dlss")))]
 mod dlss;
 #[allow(dead_code)]
@@ -161,6 +171,13 @@ const NO_GRAPHICS_COMPUTE_QUEUE_FAMILY_REASON: &str =
     "нет graphics queue family с поддержкой compute";
 const NO_GRAPHICS_PRESENT_QUEUE_FAMILY_REASON: &str = "нет общей graphics + present queue family";
 const MESH_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.vert.spv"));
+const TERRAIN_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv"));
+const TERRAIN_SHADOW_VERTEX_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/terrain.shadow.vert.spv"));
+const TERRAIN_LOCAL_SHADOW_VERTEX_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/terrain.shadow.local.vert.spv"));
+const TERRAIN_FRAGMENT_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.terrain.spv"));
 const CLUSTER_COMPUTE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cluster.comp.spv"));
 const SKIN_COMPUTE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/skin.comp.spv"));
 const MESH_OPAQUE_FRAGMENT_SHADER: &[u8] =
@@ -224,8 +241,8 @@ const MESH_INSTANCE_BINDING: u32 = 2;
 /// Привязка данных экземпляров в shadow-пайплайнах.
 const SHADOW_INSTANCE_BINDING: u32 = 1;
 const FRAME_UNIFORMS_SIZE: usize =
-    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 9 * size_of::<[f32; 4]>();
-const MATERIAL_UNIFORMS_SIZE: usize = 4 * size_of::<[f32; 4]>();
+    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 10 * size_of::<[f32; 4]>();
+const MATERIAL_UNIFORMS_SIZE: usize = 5 * size_of::<[f32; 4]>();
 const USER_MATERIAL_UNIFORMS_SIZE: usize = 16 * size_of::<[f32; 4]>();
 const LOCAL_LIGHT_GPU_SIZE: usize = 7 * size_of::<[f32; 4]>();
 const LOCAL_SHADOW_MATRIX_BUFFER_SIZE: usize = MAX_LOCAL_SHADOW_LAYERS * size_of::<[[f32; 4]; 4]>();
@@ -374,8 +391,10 @@ pub struct Renderer {
     captures: Vec<CaptureRecord>,
     next_capture_ticket: u64,
     particles: ParticleSystem,
+    terrains: TerrainSystem,
     frame_slot: usize,
     submission_generation: u64,
+    completed_frame_generation: u64,
     swapchain_generation: u64,
     #[cfg(windows)]
     fsr_api: Option<Arc<fsr::FfxApi>>,

@@ -1,8 +1,11 @@
 //! Формат сцен `.rvescene`, runtime-граф `World` и математика камеры, трансформаций и света.
 
+pub mod acoustic_asset;
+pub mod acoustics;
 pub mod animation;
 pub mod asset_kind;
 pub mod audio;
+pub mod audio_zone;
 pub mod camera;
 pub mod camera_settings;
 pub mod color_lut;
@@ -10,6 +13,7 @@ pub mod document;
 pub mod light;
 pub mod material_asset;
 pub(crate) mod material_slots_serde;
+pub mod mix_asset;
 pub mod network;
 pub mod params;
 pub mod particles;
@@ -17,6 +21,8 @@ pub mod physics_material;
 pub mod post_process;
 pub mod prefab;
 pub mod shader_asset;
+pub mod sound_asset;
+pub mod terrain;
 pub mod transform;
 pub mod ui_canvas;
 pub mod world;
@@ -24,9 +30,20 @@ pub mod world;
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub use acoustic_asset::{
+    ACOUSTIC_MATERIAL_EXTENSION, AcousticMaterialAsset, AcousticMaterialError,
+    AcousticMaterialPreset, MAX_ACOUSTIC_MATERIAL_BYTES,
+};
+pub use acoustics::{
+    AcousticGroupMode, AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind,
+    AcousticShapeRole, AudioSpatializer, MAX_ACOUSTIC_PROBE_COUNT, MAX_ACOUSTIC_PROBE_EXTENT,
+    MAX_ACOUSTIC_PROBE_HEIGHT, MAX_ACOUSTIC_PROBE_SPACING, MAX_ACOUSTIC_SHAPE_EXTENT,
+    acoustic_probes_problem, acoustic_shape_problem,
+};
 pub use animation::{
-    AnimationMarker, AnimationRequest, AnimatorComponent, BlendTree, BlendTreePoint,
-    MAX_BLEND_TREE_POINTS,
+    AnimationMarker, AnimationMatch, AnimationRequest, AnimatorComponent, BlendTree,
+    BlendTreePoint, MAX_BLEND_TREE_POINTS, MAX_MATCHING_BONES, MAX_MATCHING_CLIPS, MatchingClip,
+    MotionMatching,
 };
 pub use asset_kind::AssetKind;
 pub use audio::{
@@ -34,9 +51,19 @@ pub use audio::{
     ClipParams, MAX_AUDIO_FADE, MAX_AUDIO_FILTER_HZ, MAX_AUDIO_PITCH, MAX_AUDIO_VOLUME,
     MIN_AUDIO_FILTER_HZ, VoiceId, activity_audio_requests, fade_problem, group_effects_problem,
 };
+pub use audio_zone::{
+    AudioZoneComponent, AudioZoneRule, AudioZoneShape, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT,
+    MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE,
+    MAX_AUDIO_ZONE_RULES, audio_zone_problem,
+};
 pub use light::ShadowSettings;
 pub use material_asset::{
     LitValues, MaterialAsset, MaterialAssetError, ResolvedAlpha, ResolvedMaterialAsset,
+    TEXTURE_SCALE_RANGE,
+};
+pub use mix_asset::{
+    MAX_MIX_SNAPSHOT_BYTES, MAX_MIX_VOLUME_DB, MIN_MIX_VOLUME_DB, MIX_SNAPSHOT_EXTENSION,
+    MixGroupSnapshot, MixSnapshot,
 };
 pub use network::{
     MAX_INTERPOLATION_DELAY_MS, MAX_MESSAGE_DEPTH, MAX_MESSAGE_ELEMENTS, MAX_MESSAGE_STRING_BYTES,
@@ -55,6 +82,13 @@ pub use shader_asset::{
     ShaderColorSpace, ShaderLighting, ShaderProperty, ShaderPropertyDefault, ShaderPropertyKind,
     ShaderPropertyLayout, ShaderSchema, TextureFallback,
 };
+pub use sound_asset::{
+    MAX_SOUND_CURVE_POINTS, MAX_SOUND_EVENT_DEPTH, MAX_SOUND_EVENT_NODES,
+    MAX_SOUND_EVENT_PARAMETERS, SOUND_EVENT_EXTENSION, SoundClipNode, SoundCurve, SoundEvent,
+    SoundEventCatalog, SoundLayerNode, SoundModifiers, SoundNode, SoundParameter, SoundRandomNode,
+    SoundSwitchCase, SoundSwitchNode, evaluate_curve,
+};
+pub use terrain::{TerrainComponent, TerrainInstance};
 pub use ui_canvas::UiCanvasComponent;
 
 pub use camera_settings::{

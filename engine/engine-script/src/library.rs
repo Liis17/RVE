@@ -911,7 +911,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi20_and_abi21_descriptor_tables_use_the_historical_stride_on_the_current_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -966,7 +966,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi22_and_abi27_guest_descriptor_tables_use_the_historical_layout() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 28);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1020,6 +1020,86 @@ mod abi_compat_tests {
                 assert!(descriptor.set_property.is_some());
                 assert!(descriptor.animation_marker.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn abi28_guest_descriptor_table_loads_on_the_abi29_host() {
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
+        let current = rve_sdk::script_module! {
+            "Probe" => probe,
+            "SecondProbe" => second_probe,
+        };
+        let guest_v28 = Box::leak(Box::new(RveModule {
+            header: RveHeader {
+                abi_version: 28,
+                header_size: std::mem::size_of::<RveHeader>() as u32,
+            },
+            scripts: current.scripts,
+            script_count: current.script_count,
+        }));
+        // SAFETY: the v28 module and its SDK-owned descriptor table are process-lifetime values.
+        let library = unsafe { ScriptLibrary::from_module(std::ptr::from_ref(guest_v28)) }.unwrap();
+        assert_eq!(library.abi_version(), 28);
+        assert!(library.script("Probe").is_some());
+        assert!(library.script("SecondProbe").is_some());
+    }
+
+    #[test]
+    fn abi29_through_abi32_guest_descriptor_tables_load_on_the_current_host() {
+        let current = rve_sdk::script_module! {
+            "Probe" => probe,
+            "SecondProbe" => second_probe,
+        };
+        for abi_version in [29, 30, 31, 32] {
+            let guest = Box::leak(Box::new(RveModule {
+                header: RveHeader {
+                    abi_version,
+                    header_size: std::mem::size_of::<RveHeader>() as u32,
+                },
+                scripts: current.scripts,
+                script_count: current.script_count,
+            }));
+            // SAFETY: the ABI keeps the same descriptor layout, and both values are leaked.
+            let library = unsafe { ScriptLibrary::from_module(std::ptr::from_ref(guest)) }.unwrap();
+            assert_eq!(library.abi_version(), abi_version);
+            assert!(library.script("Probe").is_some());
+            assert!(library.script("SecondProbe").is_some());
+        }
+    }
+
+    /// A v29 guest has its own copy of the 18-name list and passes names as strings, so new names
+    /// must only be appended and every old name must still resolve on the host.
+    #[test]
+    fn component_names_keep_the_abi29_prefix_and_all_resolve_on_the_host() {
+        const ABI29_NAMES: [&str; 18] = [
+            "transform",
+            "camera",
+            "mesh_renderer",
+            "lod_group",
+            "directional_light",
+            "point_light",
+            "spot_light",
+            "environment",
+            "collider",
+            "rigid_body",
+            "character_controller",
+            "audio_source",
+            "animator",
+            "particle_emitter",
+            "network_identity",
+            "network_transform",
+            "ui_canvas",
+            "audio_zone",
+        ];
+        let names = rve_sdk::abi::RVE_COMPONENT_NAMES;
+        assert_eq!(names[..18], ABI29_NAMES);
+        assert_eq!(names[18..], ["acoustic_shape", "acoustic_probes"]);
+        for name in names {
+            assert!(
+                engine_scene::ComponentKind::parse(name).is_some(),
+                "{name} must resolve on the host"
+            );
         }
     }
 }

@@ -29,6 +29,10 @@ pub struct PhysicsStepResult {
     pub sequence: u64,
     pub substeps: usize,
     pub poses: Vec<(BodyHandle, Pose)>,
+    /// Позы тел из `poses` перед последним подшагом, см. `StepResult::previous_poses`.
+    pub previous_poses: Vec<Pose>,
+    /// Доля fixed step в остатке аккумулятора, см. `StepResult::interpolation_alpha`.
+    pub interpolation_alpha: f32,
     pub events: Vec<PhysicsEvent>,
     pub snapshot: Arc<QuerySnapshot>,
     /// Команды коллайдера и свойств тела, которые солвер отверг; их тела сохранили прежние значения.
@@ -505,6 +509,8 @@ fn snapshot_result(
         sequence,
         substeps: step.substeps,
         poses: step.poses,
+        previous_poses: step.previous_poses,
+        interpolation_alpha: step.interpolation_alpha,
         events: step.events,
         snapshot,
         skipped_commands: step.skipped_commands,
@@ -596,6 +602,8 @@ mod tests {
                 sequence: 0,
                 substeps: 0,
                 poses: Vec::new(),
+                previous_poses: Vec::new(),
+                interpolation_alpha: 0.0,
                 events: Vec::new(),
                 snapshot: PhysicsWorld::new(Vec3::ZERO)
                     .unwrap()

@@ -14,10 +14,11 @@ use engine_files::VirtualPath;
 use engine_scene::audio::{AudioRolloff, AudioSourceComponent};
 use engine_scene::world::{MAX_PARTICLE_BURST, MeshMaterialParams, ParticleCommand};
 use engine_scene::{
-    AudioGroup, DirectionalLightComponent, ObjectHandle, PointLightComponent,
-    ProceduralSkyComponent, SpotLightComponent,
+    AudioGroup, DirectionalLightComponent, MAX_SOUND_EVENT_PARAMETERS, ObjectHandle,
+    PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
 };
 use mlua::{Error as LuaError, Lua, MultiValue, Table, Value};
+use std::collections::BTreeMap;
 
 /// Свет объекта: первый найденный из направленного, точечного и конического.
 #[derive(Clone, Copy)]
@@ -148,7 +149,14 @@ fn add_mesh_methods(
             let table = table_argument(arguments, "object.set_material_params")?;
             reject_unknown_fields(
                 &table,
-                &["base_color", "emissive", "metallic", "roughness"],
+                &[
+                    "base_color",
+                    "emissive",
+                    "metallic",
+                    "roughness",
+                    "wetness",
+                    "ripple_strength",
+                ],
                 "material params",
             )?;
             let params = MeshMaterialParams {
@@ -156,6 +164,8 @@ fn add_mesh_methods(
                 emissive: vector_field(&table, "emissive")?,
                 metallic: number_field(&table, "metallic")?,
                 roughness: number_field(&table, "roughness")?,
+                wetness: number_field(&table, "wetness")?,
+                ripple_strength: number_field(&table, "ripple_strength")?,
             };
             if !object_alive(&material_active, handle)? {
                 return Ok(false);
@@ -668,7 +678,45 @@ fn audio_table(lua: &Lua, audio: &AudioSourceComponent) -> mlua::Result<Table> {
     table.set("force_mono", audio.force_mono)?;
     table.set("stream", audio.stream)?;
     table.set("fade_in", audio.fade_in)?;
+    let params = lua.create_table()?;
+    for (name, value) in &audio.params {
+        params.set(name.as_str(), *value)?;
+    }
+    table.set("params", params)?;
     Ok(table)
+}
+
+pub(super) fn read_audio_event_params(table: &Table) -> mlua::Result<BTreeMap<String, f32>> {
+    let mut params = BTreeMap::new();
+    for pair in table.clone().pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        let Value::String(key) = key else {
+            return Err(LuaError::runtime(
+                "audio event parameter names must be strings",
+            ));
+        };
+        let value = match value {
+            Value::Integer(value) => value as f64,
+            Value::Number(value) => value,
+            _ => {
+                return Err(LuaError::runtime(
+                    "audio event parameter values must be numbers",
+                ));
+            }
+        } as f32;
+        if !value.is_finite() {
+            return Err(LuaError::runtime(
+                "audio event parameter values must be finite",
+            ));
+        }
+        if params.len() >= MAX_SOUND_EVENT_PARAMETERS {
+            return Err(LuaError::runtime(format!(
+                "audio event params accepts up to {MAX_SOUND_EVENT_PARAMETERS} parameters"
+            )));
+        }
+        params.insert(key.to_str()?.to_owned(), value);
+    }
+    Ok(params)
 }
 
 /// Применяет поля Lua-таблицы к источнику. Клип не меняется: он задаётся сценой и `[[assets]]`.
@@ -692,6 +740,7 @@ fn audio_from_table(
             "force_mono",
             "stream",
             "fade_in",
+            "params",
         ],
         "audio source",
     )?;
@@ -753,6 +802,11 @@ fn audio_from_table(
     }
     if let Some(fade_in) = number_field(table, "fade_in")? {
         audio.fade_in = fade_in;
+    }
+    match table.get::<Value>("params")? {
+        Value::Nil => {}
+        Value::Table(params) => audio.params = read_audio_event_params(&params)?,
+        _ => return Err(LuaError::runtime("audio source params must be a table")),
     }
     Ok(audio)
 }

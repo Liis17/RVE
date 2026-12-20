@@ -1,6 +1,6 @@
 use super::paths;
 use crate::app::EditorApp;
-use crate::assets_fs::AssetKind;
+use crate::assets_fs::{AssetKind, AssetsDir};
 use engine_files::VirtualPath;
 use engine_mcp::{Permission, Permissions, ToolSpec};
 use engine_scene::{CameraSettings, PhysicsMaterialSettings, PostProcessSettings};
@@ -199,26 +199,50 @@ fn call_file_tool(app: &mut EditorApp, tool: &str, arguments: &Value) -> Result<
             let destination = required_string(arguments, "new_path")?;
             let (source_path, destination_path) =
                 paths::resolve_rename_paths(&root, source, destination)?;
+            let source_relative = virtual_asset_path(&root, &source_path)?;
+            let destination_relative = virtual_asset_path(&root, &destination_path)?;
+            ensure_terrain_assets_clean(app, &source_relative)?;
             if destination_path.exists() && !is_case_only_rename(&source_path, &destination_path) {
                 return Err(format!(
                     "{destination} already exists; rename does not overwrite"
                 ));
             }
-            fs::rename(&source_path, &destination_path)
-                .map_err(|error| format!("{source} -> {destination}: {error}"))?;
+            if AssetKind::of(&source_relative) == AssetKind::Terrain {
+                AssetsDir::new(root.join("Assets"))
+                    .relocate_with_terrain_chunks(&source_relative, &destination_relative)
+                    .map_err(|error| format!("{source} -> {destination}: {error}"))?;
+            } else {
+                fs::rename(&source_path, &destination_path)
+                    .map_err(|error| format!("{source} -> {destination}: {error}"))?;
+            }
             json!({"path": normalized_path(&root, &destination_path)?})
         }
         "delete_asset" => {
             let input = required_string(arguments, "path")?;
             let target = paths::resolve_delete_path(&root, input)?;
-            let metadata =
-                fs::symlink_metadata(&target).map_err(|error| format!("{input}: {error}"))?;
-            if metadata.is_dir() {
-                fs::remove_dir_all(&target).map_err(|error| format!("{input}: {error}"))?;
+            let relative = virtual_asset_path(&root, &target)?;
+            ensure_terrain_assets_clean(app, &relative)?;
+            if AssetKind::of(&relative) == AssetKind::Terrain {
+                let outcome = AssetsDir::new(root.join("Assets"))
+                    .trash(std::slice::from_ref(&relative))
+                    .map_err(|error| format!("{input}: {error}"))?;
+                if let Some(error) = outcome.errors.first() {
+                    return Err(error.clone());
+                }
+                if !outcome.trashed.contains(&relative) {
+                    return Err(format!("{input} was not moved to the Recycle Bin"));
+                }
+                json!({"deleted": normalized_path(&root, &target)?})
             } else {
-                fs::remove_file(&target).map_err(|error| format!("{input}: {error}"))?;
+                let metadata =
+                    fs::symlink_metadata(&target).map_err(|error| format!("{input}: {error}"))?;
+                if metadata.is_dir() {
+                    fs::remove_dir_all(&target).map_err(|error| format!("{input}: {error}"))?;
+                } else {
+                    fs::remove_file(&target).map_err(|error| format!("{input}: {error}"))?;
+                }
+                json!({"deleted": normalized_path(&root, &target)?})
             }
-            json!({"deleted": normalized_path(&root, &target)?})
         }
         "import_files" => import_files(&root, arguments)?,
         _ => return Err(format!("unknown file tool: {tool}")),
@@ -433,6 +457,24 @@ fn scene_dirty(app: &mut EditorApp) -> bool {
         .scene
         .as_ref()
         .is_some_and(crate::scene_edit::EditorScene::is_dirty)
+}
+
+fn ensure_terrain_assets_clean(app: &mut EditorApp, path: &str) -> Result<(), String> {
+    let state = app.mcp_state_mut();
+    let Some(scene) = &state.scene else {
+        return Ok(());
+    };
+    for slot in scene.terrains().touched_by(path) {
+        if let Some(terrain) = scene.terrains().by_slot(slot)
+            && terrain.is_dirty()
+        {
+            return Err(format!(
+                "cannot move or delete {path}: terrain {} has unsaved changes",
+                terrain.path()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn virtual_asset_path(root: &Path, file: &Path) -> Result<String, String> {
@@ -788,6 +830,39 @@ mod tests {
             fs::read_to_string(root.join("Assets/b.txt")).unwrap(),
             "second"
         );
+    }
+
+    #[test]
+    fn terrain_asset_rename_moves_its_chunk_directory() {
+        let mut fixture = TempProject::new();
+        let state = std::mem::replace(&mut fixture.state, EditorState::new(None));
+        let mut app = EditorApp::new_for_mcp_tests_with_state(state);
+        let root = app.mcp_state_mut().project.as_ref().unwrap().root.clone();
+        fs::create_dir_all(root.join("Assets/terrains/Island.chunks")).unwrap();
+        fs::write(root.join("Assets/terrains/Island.rveterrain"), "manifest").unwrap();
+        fs::write(
+            root.join("Assets/terrains/Island.chunks/chunk.bin"),
+            "chunk",
+        )
+        .unwrap();
+
+        call_file_tool(
+            &mut app,
+            "rename_asset",
+            &json!({
+                "path":"terrains/Island.rveterrain",
+                "new_path":"terrains/Coast.rveterrain"
+            }),
+        )
+        .unwrap();
+
+        assert!(root.join("Assets/terrains/Coast.rveterrain").is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("Assets/terrains/Coast.chunks/chunk.bin")).unwrap(),
+            "chunk"
+        );
+        assert!(!root.join("Assets/terrains/Island.rveterrain").exists());
+        assert!(!root.join("Assets/terrains/Island.chunks").exists());
     }
 
     #[test]

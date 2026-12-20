@@ -8,16 +8,23 @@ use crate::scene_edit::{
 use crate::state::{Action, AssetDrag, EditorState, ObjectDrag};
 use engine_files::VirtualPath;
 use engine_scene::ComponentKind as ScriptComponentKind;
-use engine_scene::document::MaterialOverride;
 use engine_scene::{
-    AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff, AudioSourceComponent, CameraComponent,
+    AcousticMaterialPreset, AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind,
+    AcousticShapeRole, AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff,
+    AudioSourceComponent, AudioZoneComponent, AudioZoneRule, AudioZoneShape, CameraComponent,
     CharacterControllerComponent, ColliderComponent, ColliderShape, EnvironmentComponent,
-    HeavyScript, LAYER_COUNT, LodGroup, LodLevel, MAX_LOD_LEVELS, MaterialAlphaMode, NetAuthority,
-    NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
-    ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind,
-    SceneObject, SceneTransform, SpotLightComponent,
+    HeavyScript, LAYER_COUNT, LodGroup, LodLevel, MAX_ACOUSTIC_PROBE_COUNT,
+    MAX_ACOUSTIC_PROBE_EXTENT, MAX_ACOUSTIC_PROBE_HEIGHT, MAX_ACOUSTIC_PROBE_SPACING,
+    MAX_ACOUSTIC_SHAPE_EXTENT, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT, MAX_AUDIO_ZONE_HEIGHT,
+    MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS,
+    NetAuthority, NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema,
+    ParamSpec, ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent,
+    RigidBodyKind, SceneObject, SceneTransform, SpotLightComponent, acoustic_probes_problem,
+    acoustic_shape_problem,
 };
+use engine_terrain::ChunkCoord;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     if let Some(path) = state.inspected_asset.clone() {
@@ -214,6 +221,17 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     if object.mesh_renderer.is_some() {
         show_mesh(ui, state, object);
     }
+    if object.terrain.is_some() {
+        show_terrain_chunks(ui, state, id);
+        if let Some(path) = state
+            .scene
+            .as_ref()
+            .and_then(|scene| scene.terrain_for_object(id))
+            .map(|terrain| terrain.path().to_owned())
+        {
+            super::asset_inspector::show_terrain_manifest(ui, state, &path);
+        }
+    }
     if object.lod_group.is_some() {
         show_lod_group(ui, state, object);
     }
@@ -228,6 +246,15 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
     if let Some(audio) = &object.audio_source {
         show_audio_source(ui, state, id, audio);
+    }
+    if let Some(zone) = &object.audio_zone {
+        show_audio_zone(ui, state, id, zone);
+    }
+    if let Some(shape) = &object.acoustic_shape {
+        show_acoustic_shape(ui, state, id, shape);
+    }
+    if let Some(probes) = object.acoustic_probes {
+        show_acoustic_probes(ui, state, id, probes);
     }
     if let Some(animator) = &object.animator {
         show_animator(ui, state, id, animator);
@@ -265,6 +292,60 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     ui.separator();
     if !part {
         show_add_component(ui, state, object);
+    }
+}
+
+fn show_terrain_chunks(ui: &mut egui::Ui, state: &mut EditorState, object_id: &str) {
+    let terrain = state
+        .scene
+        .as_ref()
+        .and_then(|scene| scene.terrain_for_object(object_id))
+        .map(|terrain| {
+            (
+                terrain.path().to_owned(),
+                terrain.terrain().desc().chunks.clone(),
+            )
+        });
+    let Some((path, chunks)) = terrain else {
+        ui.colored_label(ui.visuals().error_fg_color, "Terrain asset is not loaded");
+        return;
+    };
+    ui.separator();
+    ui.label(format!("Terrain Chunks ({})", chunks.len()));
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(&mut state.terrain_chunk_coord[0]).prefix("X "));
+        ui.add(egui::DragValue::new(&mut state.terrain_chunk_coord[1]).prefix("Z "));
+        let coord = ChunkCoord::new(state.terrain_chunk_coord[0], state.terrain_chunk_coord[1]);
+        if ui
+            .add_enabled(
+                !state.is_playing() && chunks.len() < crate::terrain_edit::MAX_TERRAIN_CHUNKS,
+                egui::Button::new("+").small(),
+            )
+            .clicked()
+        {
+            state.edit_scene(|scene| scene.add_terrain_chunk(object_id, coord));
+        }
+    });
+    for coord in chunks {
+        ui.horizontal(|ui| {
+            let selected = state.selected_terrain_chunk.as_ref() == Some(&(path.clone(), coord));
+            if ui
+                .selectable_label(selected, format!("({}, {})", coord.x, coord.z))
+                .clicked()
+            {
+                state.selected_terrain_chunk = Some((path.clone(), coord));
+                state.terrain_chunk_coord = [coord.x, coord.z];
+            }
+            if ui
+                .add_enabled(!state.is_playing(), egui::Button::new("×").small())
+                .clicked()
+            {
+                state.edit_scene(|scene| scene.remove_terrain_chunk(object_id, coord));
+                if state.selected_terrain_chunk.as_ref() == Some(&(path.clone(), coord)) {
+                    state.selected_terrain_chunk = None;
+                }
+            }
+        });
     }
 }
 
@@ -406,23 +487,67 @@ fn show_prefab_bar(ui: &mut egui::Ui, state: &mut EditorState, id: &str) {
     ui.separator();
 }
 
-fn vec3_row(ui: &mut egui::Ui, label: &str, value: &mut [f32; 3], speed: f64) -> egui::Response {
+/// Подписи осей X, Y, Z; цвета совпадают с осями гизмо во вьюпорте.
+const AXES: [&str; 3] = ["X", "Y", "Z"];
+
+/// Подписи каналов перед числовыми полями цвета.
+const CHANNELS: [&str; 4] = ["R ", "G ", "B ", "A "];
+
+/// Три поля X/Y/Z с цветными подписями осей.
+fn axis_fields(
+    ui: &mut egui::Ui,
+    value: &mut [f32; 3],
+    speed: f64,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let mut combined = None;
+        for ((component, axis), color) in value
+            .iter_mut()
+            .zip(AXES)
+            .zip(super::scene_view::AXIS_COLORS)
+        {
+            ui.label(egui::RichText::new(axis).strong().color(color));
+            let field = egui::DragValue::new(component)
+                .speed(speed)
+                .range(range.clone())
+                .suffix(suffix);
+            merge_response(&mut combined, ui.add(field));
+        }
+        combined.expect("вектор содержит три компонента")
+    })
+    .inner
+}
+
+fn vec3_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut [f32; 3],
+    speed: f64,
+    suffix: &str,
+) -> egui::Response {
     ui.label(label);
-    let response = ui
-        .horizontal(|ui| {
-            let mut combined: Option<egui::Response> = None;
-            for component in value.iter_mut() {
-                let response = ui.add(egui::DragValue::new(component).speed(speed));
-                combined = Some(match combined {
-                    Some(previous) => previous | response,
-                    None => response,
-                });
-            }
-            combined.expect("вектор содержит три компонента")
-        })
-        .inner;
+    let response = axis_fields(ui, value, speed, f32::MIN..=f32::MAX, suffix);
     ui.end_row();
     response
+}
+
+/// Числовые поля каналов цвета с подписями R, G, B (и A).
+fn channel_fields(
+    ui: &mut egui::Ui,
+    channels: &mut [f32],
+    range: std::ops::RangeInclusive<f32>,
+    combined: &mut Option<egui::Response>,
+) {
+    for (channel, prefix) in channels.iter_mut().zip(CHANNELS) {
+        let field = egui::DragValue::new(channel)
+            .speed(0.01)
+            .range(range.clone())
+            .prefix(prefix);
+        merge_response(combined, ui.add(field));
+    }
 }
 
 /// Строка цвета: палитра для выбора на глаз и поля для точных значений.
@@ -434,22 +559,56 @@ fn color_row(ui: &mut egui::Ui, label: &str, value: &mut [f32; 3]) -> (bool, egu
         .horizontal(|ui| {
             // Палитра получает копию: её преобразование цвета не должно трогать HDR-значения.
             let mut shown = *value;
-            let picked = ui.color_edit_button_rgb(&mut shown).changed();
+            let picked = ui
+                .color_edit_button_rgb(&mut shown)
+                .on_hover_text("Значения выше 1 (HDR) задаются в полях R, G, B")
+                .changed();
             if picked {
                 *value = shown.map(|channel| channel.max(0.0));
             }
             let mut combined = None;
-            for channel in value.iter_mut() {
-                let field = egui::DragValue::new(channel)
-                    .speed(0.01)
-                    .range(0.0..=f32::MAX);
-                merge_response(&mut combined, ui.add(field));
-            }
+            channel_fields(ui, value, 0.0..=f32::MAX, &mut combined);
             (picked, combined.expect("цвет содержит три компонента"))
         })
         .inner;
     ui.end_row();
     (picked, response)
+}
+
+/// Ширина полосы слайдера: в узкой панели поле значения справа остаётся видимым.
+fn slider_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width() - 70.0).clamp(60.0, 160.0)
+}
+
+/// Слайдер для значения с известными границами. Поле справа принимает точный ввод
+/// в тех же границах; ответ объединяет полосу и поле, поэтому `finish_edit` видит
+/// и конец перетаскивания, и потерю фокуса.
+fn slider(ui: &mut egui::Ui, slider: egui::Slider<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = slider_width(ui);
+        ui.add(slider)
+    })
+    .inner
+}
+
+/// Показ значения слайдера с `count` знаками после запятой. В отличие от `Slider::max_decimals`,
+/// не округляет само значение: иначе простой показ поля менял бы сцену.
+fn decimals(count: usize) -> impl Fn(f64, std::ops::RangeInclusive<usize>) -> String {
+    move |value, _| format!("{value:.count$}")
+}
+
+/// Строка сетки: метка и слайдер.
+fn slider_row(ui: &mut egui::Ui, label: &str, widget: egui::Slider<'_>) -> egui::Response {
+    ui.label(label);
+    let response = slider(ui, widget);
+    ui.end_row();
+    response
+}
+
+/// Строка сетки с заголовком группы полей компонента.
+fn section_row(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).strong());
+    ui.end_row();
 }
 
 /// Применяет выбор в палитре. Палитра не сообщает об окончании перетаскивания, поэтому
@@ -495,9 +654,9 @@ fn show_transform(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
         |ui| {
             egui::Grid::new("transform").num_columns(2).show(ui, |ui| {
                 let mut transform: SceneTransform = object.transform;
-                let position = vec3_row(ui, "Position", &mut transform.position, 0.05);
-                let rotation = vec3_row(ui, "Rotation", &mut transform.rotation, 0.5);
-                let scale = vec3_row(ui, "Scale", &mut transform.scale, 0.02);
+                let position = vec3_row(ui, "Position", &mut transform.position, 0.05, "");
+                let rotation = vec3_row(ui, "Rotation", &mut transform.rotation, 0.5, "°");
+                let scale = vec3_row(ui, "Scale", &mut transform.scale, 0.02, "");
                 let response = position | rotation | scale;
                 if response.changed() {
                     let key = format!("{id}/transform");
@@ -764,7 +923,7 @@ fn show_camera(ui: &mut egui::Ui, state: &mut EditorState, id: &str, camera: &Ca
 
 const CAMERA_CURSOR_TIP: &str = "Действует, если камера активна при старте сцены";
 
-const ANTI_ALIASING_OPTIONS: [(AntiAliasing, &str); 5] = [
+pub(super) const ANTI_ALIASING_OPTIONS: [(AntiAliasing, &str); 5] = [
     (AntiAliasing::Fxaa, "FXAA"),
     (AntiAliasing::None, "None"),
     (AntiAliasing::Taa, "TAA"),
@@ -772,7 +931,7 @@ const ANTI_ALIASING_OPTIONS: [(AntiAliasing, &str); 5] = [
     (AntiAliasing::Dlss, "DLSS"),
 ];
 
-const fn anti_aliasing_label(value: AntiAliasing) -> &'static str {
+pub(super) const fn anti_aliasing_label(value: AntiAliasing) -> &'static str {
     match value {
         AntiAliasing::Fxaa => "FXAA",
         AntiAliasing::None => "None",
@@ -891,7 +1050,7 @@ fn show_mesh(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
                 });
             }
             ui.separator();
-            show_material(ui, state, id, mesh.material.as_ref(), &textures);
+            show_assigned_materials(ui, state, id, &mesh.materials, mesh.material.is_some());
         },
     );
     if model_choice.is_some() || texture_choice.is_some() {
@@ -916,8 +1075,7 @@ fn show_mesh(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
             parse_path(state, &path).map(Some)
         };
         if let Some(slot) = slot {
-            let materials = materials_with_choice(&mesh.materials, slot_count, index, slot);
-            state.edit_scene(|scene| scene.set_mesh_materials(id, materials));
+            state.edit_scene(|scene| scene.assign_mesh_material_part(id, index, slot));
         }
     }
     if action == HeaderAction::Revert {
@@ -930,257 +1088,42 @@ fn show_mesh(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
     run_menu_action(state, id, ComponentKind::MeshRenderer, action);
 }
 
-/// Список слотов после выбора в части `index`. Дополнение до числа частей происходит только здесь,
-/// поэтому отображение без выбора не записывает пустые слоты в сцену.
-fn materials_with_choice(
-    current: &[Option<VirtualPath>],
-    slot_count: usize,
-    index: usize,
-    slot: Option<VirtualPath>,
-) -> Vec<Option<VirtualPath>> {
-    let mut materials = current.to_vec();
-    materials.resize(slot_count, None);
-    materials[index] = slot;
-    materials
-}
-
-/// Поле override: флажок включает замену значения FBX, без него поле не показывается.
-/// Возвращает `true`, если флажок переключён.
-fn optional_value<T: Copy>(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut Option<T>,
-    default: T,
-    field: impl FnOnce(&mut egui::Ui, &mut T) -> Option<egui::Response>,
-    response: &mut Option<egui::Response>,
-) -> bool {
-    ui.label(label);
-    let toggled = ui
-        .horizontal(|ui| {
-            let mut enabled = value.is_some();
-            let toggled = ui.checkbox(&mut enabled, "").changed();
-            if toggled {
-                *value = enabled.then_some(default);
-            }
-            if let Some(value) = value
-                && let Some(field) = field(ui, value)
-            {
-                merge_response(response, field);
-            }
-            toggled
-        })
-        .inner;
-    ui.end_row();
-    toggled
-}
-
-/// Scene material override: заданные поля заменяют значения материалов FBX.
-fn show_material(
+/// Общие свойства хранятся исключительно в назначенном .rvemat. Старый override
+/// по-прежнему читается рендерером, но удаляется только явной командой с undo сцены.
+fn show_assigned_materials(
     ui: &mut egui::Ui,
     state: &mut EditorState,
     id: &str,
-    current: Option<&MaterialOverride>,
-    textures: &[String],
+    materials: &[Option<VirtualPath>],
+    legacy_override: bool,
 ) {
-    let mut material = current.cloned().unwrap_or(MaterialOverride {
-        base_color: None,
-        metallic: None,
-        roughness: None,
-        emissive: None,
-        opacity: None,
-        alpha_mode: None,
-        alpha_cutoff: None,
-        metallic_roughness_texture: None,
-        normal_texture: None,
-        emissive_texture: None,
-        occlusion_texture: None,
-        normal_scale: None,
-        occlusion_strength: None,
-        double_sided: None,
-    });
-    let mut toggled = false;
-    let mut picked = false;
-    let mut alpha_mode_picked = false;
-    let mut response = None;
-    let mut texture_choices = [None, None, None, None];
-    ui.label("Material Override");
-    egui::Grid::new("material").num_columns(2).show(ui, |ui| {
-        toggled |= optional_value(
-            ui,
-            "Base Color",
-            &mut material.base_color,
-            [1.0; 3],
-            |ui, color| {
-                let mut shown = *color;
-                if ui.color_edit_button_rgb(&mut shown).changed() {
-                    *color = shown.map(|channel| channel.clamp(0.0, 1.0));
-                    picked = true;
-                }
-                let mut combined = None;
-                for channel in color.iter_mut() {
-                    let field = egui::DragValue::new(channel).speed(0.01).range(0.0..=1.0);
-                    merge_response(&mut combined, ui.add(field));
-                }
-                combined
-            },
-            &mut response,
+    ui.label("Material Assets");
+    if legacy_override {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Legacy override: this object may mask some values of the shared material.",
         );
-        let factor =
-            |ui: &mut egui::Ui, value: &mut f32| Some(ui.add(egui::Slider::new(value, 0.0..=1.0)));
-        toggled |= optional_value(
-            ui,
-            "Metallic",
-            &mut material.metallic,
-            0.0,
-            factor,
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Roughness",
-            &mut material.roughness,
-            0.5,
-            factor,
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Emissive",
-            &mut material.emissive,
-            [0.0; 3],
-            |ui, color| {
-                let mut combined = None;
-                for channel in color.iter_mut() {
-                    let field = egui::DragValue::new(channel)
-                        .speed(0.1)
-                        .range(0.0..=f32::MAX);
-                    merge_response(&mut combined, ui.add(field));
-                }
-                combined
-            },
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Opacity",
-            &mut material.opacity,
-            1.0,
-            factor,
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Occlusion Strength",
-            &mut material.occlusion_strength,
-            1.0,
-            factor,
-            &mut response,
-        );
-        toggled |= optional_value(
-            ui,
-            "Alpha Mode",
-            &mut material.alpha_mode,
-            MaterialAlphaMode::Opaque,
-            |ui, mode| {
-                let label = match mode {
-                    MaterialAlphaMode::Opaque => "Opaque",
-                    MaterialAlphaMode::Mask => "Mask",
-                    MaterialAlphaMode::Blend => "Blend",
-                };
-                let response = egui::ComboBox::from_id_salt(format!("material_alpha_mode_{id}"))
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        alpha_mode_picked |= ui
-                            .selectable_value(mode, MaterialAlphaMode::Opaque, "Opaque")
-                            .changed();
-                        alpha_mode_picked |= ui
-                            .selectable_value(mode, MaterialAlphaMode::Mask, "Mask")
-                            .changed();
-                        alpha_mode_picked |= ui
-                            .selectable_value(mode, MaterialAlphaMode::Blend, "Blend")
-                            .changed();
-                    })
-                    .response;
-                Some(response)
-            },
-            &mut response,
-        );
-        if material.alpha_mode != Some(MaterialAlphaMode::Mask)
-            && material.alpha_cutoff.take().is_some()
-        {
-            toggled = true;
+        if ui.button("Clear legacy override on this object").clicked() {
+            state.edit_scene(|scene| scene.set_material(id, None, None));
         }
-        if material.alpha_mode == Some(MaterialAlphaMode::Mask) {
-            toggled |= optional_value(
-                ui,
-                "Alpha Cutoff",
-                &mut material.alpha_cutoff,
-                0.5,
-                factor,
-                &mut response,
-            );
-        }
-        toggled |= optional_value(
-            ui,
-            "Normal Scale",
-            &mut material.normal_scale,
-            1.0,
-            |ui, value| Some(ui.add(egui::DragValue::new(value).speed(0.01))),
-            &mut response,
-        );
-        let maps = [
-            ("Metal/Rough Map", &material.metallic_roughness_texture),
-            ("Normal Map", &material.normal_texture),
-            ("Emissive Map", &material.emissive_texture),
-            ("Occlusion Map", &material.occlusion_texture),
-        ];
-        for (index, (label, path)) in maps.into_iter().enumerate() {
-            ui.label(label);
-            let current = path.as_ref().map_or("", |path| path.as_str());
-            texture_choices[index] =
-                asset_picker(ui, label, current, textures).filter(|choice| choice != current);
-            ui.end_row();
-        }
-    });
-
-    let mut discrete = toggled || alpha_mode_picked;
-    for (choice, slot) in texture_choices.into_iter().zip([
-        &mut material.metallic_roughness_texture,
-        &mut material.normal_texture,
-        &mut material.emissive_texture,
-        &mut material.occlusion_texture,
-    ]) {
-        let Some(choice) = choice else {
+    }
+    let mut any = false;
+    for (slot, asset) in materials.iter().enumerate() {
+        let Some(asset) = asset else {
             continue;
         };
-        if choice.is_empty() {
-            *slot = None;
-        } else if let Some(path) = parse_path(state, &choice) {
-            *slot = Some(path);
-        } else {
-            continue;
-        }
-        discrete = true;
+        any = true;
+        let path = asset.as_str();
+        egui::CollapsingHeader::new(format!("Element {slot}: {path}"))
+            .id_salt((id, slot, path))
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.weak("Edits change this asset for every object that uses it.");
+                super::asset_inspector::show_material(ui, state, path);
+            });
     }
-    let picker_key = format!("{id}/material-picker");
-    if discrete {
-        state.edit_scene(|scene| scene.set_material(id, Some(material), None));
-        if let Some(scene) = &mut state.scene {
-            scene.end_continuous_edit();
-        }
-    } else if picked {
-        state.edit_scene(|scene| scene.set_material(id, Some(material), Some(&picker_key)));
-    } else if let Some(response) = &response {
-        if response.changed() {
-            let key = format!("{id}/material");
-            state.edit_scene(|scene| scene.set_material(id, Some(material), Some(&key)));
-        }
-        finish_edit(state, response);
-    }
-    if !ui.input(|input| input.pointer.any_down())
-        && let Some(scene) = &mut state.scene
-    {
-        scene.end_continuous_edit_for(&picker_key);
+    if !any {
+        ui.weak("Assign a .rvemat above to edit a shared asset. Built-in FBX materials have no editable asset file.");
     }
 }
 
@@ -1271,8 +1214,11 @@ fn show_lod_group(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
                                 ui.end_row();
 
                                 ui.label("Distance");
-                                let distance =
-                                    ui.add(egui::DragValue::new(&mut level.distance).speed(0.1));
+                                let distance = ui.add(
+                                    egui::DragValue::new(&mut level.distance)
+                                        .speed(0.1)
+                                        .suffix(" m"),
+                                );
                                 merge_response(&mut response, distance);
                                 ui.end_row();
                             });
@@ -1318,7 +1264,8 @@ fn show_lod_group(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
                         ui.end_row();
                         if let Some(mut distance) = group.cull_distance {
                             ui.label("Distance");
-                            let value = ui.add(egui::DragValue::new(&mut distance).speed(0.1));
+                            let value =
+                                ui.add(egui::DragValue::new(&mut distance).speed(0.1).suffix(" m"));
                             group.cull_distance = Some(distance);
                             merge_response(&mut response, value);
                             ui.end_row();
@@ -1381,7 +1328,8 @@ fn show_light(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) 
                 let distance_response = ui.add(
                     egui::DragValue::new(&mut distance)
                         .speed(0.1)
-                        .range(0.01..=f32::MAX),
+                        .range(0.01..=f32::MAX)
+                        .suffix(" m"),
                 );
                 value.shadow_distance = if distance.is_finite() {
                     distance.max(0.01)
@@ -1390,10 +1338,9 @@ fn show_light(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) 
                 };
                 ui.end_row();
                 ui.label("Shadow Cascades");
-                let mut cascades = u32::from(value.shadow_cascades);
-                let cascades_response =
-                    ui.add(egui::DragValue::new(&mut cascades).speed(1.0).range(1..=4));
-                value.shadow_cascades = cascades as u8;
+                let mut cascades = value.shadow_cascades;
+                let cascades_response = slider(ui, egui::Slider::new(&mut cascades, 1..=4));
+                value.shadow_cascades = cascades;
                 ui.end_row();
                 let response = color | ambient | shadows | distance_response | cascades_response;
                 let picked = color_picked || ambient_picked;
@@ -1457,7 +1404,8 @@ fn show_point_light(
                     let range = ui.add(
                         egui::DragValue::new(&mut value.range)
                             .speed(0.05)
-                            .range(f32::MIN_POSITIVE..=f32::MAX),
+                            .range(f32::MIN_POSITIVE..=f32::MAX)
+                            .suffix(" m"),
                     );
                     ui.end_row();
                     ui.label("Shadows");
@@ -1580,10 +1528,9 @@ fn show_animator(
             ui.label("Markers");
             ui.horizontal(|ui| {
                 ui.label("Marker min weight");
-                response |= ui.add(
-                    egui::DragValue::new(&mut value.marker_min_weight)
-                        .speed(0.01)
-                        .range(0.0..=1.0),
+                response |= slider(
+                    ui,
+                    egui::Slider::new(&mut value.marker_min_weight, 0.0..=1.0),
                 );
             });
             let mut remove_marker = None;
@@ -1675,6 +1622,31 @@ fn show_animator(
                 response.mark_changed();
             }
 
+            ui.separator();
+            ui.label("Motion matching");
+            let mut remove_matching = None;
+            for (matching_index, matching) in value.matching.iter_mut().enumerate() {
+                ui.push_id(("motion_matching", matching_index), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        response |= ui.text_edit_singleline(&mut matching.name);
+                        if ui.small_button("Remove matching").clicked() {
+                            remove_matching = Some(matching_index);
+                        }
+                    });
+                    show_motion_matching(ui, matching, &mut response);
+                });
+            }
+            if let Some(index) = remove_matching {
+                value.matching.remove(index);
+                response.mark_changed();
+            }
+            if ui.button("Add motion matching").clicked() {
+                let matching = new_motion_matching(&value);
+                value.matching.push(matching);
+                response.mark_changed();
+            }
+
             if !state.is_playing() {
                 ui.separator();
                 show_animation_preview(ui, state, id, &value.blend_trees);
@@ -1698,6 +1670,138 @@ fn show_animator(
         state.edit_scene(|scene| scene.remove_animator(id));
     }
     run_menu_action(state, id, ComponentKind::Animator, action);
+}
+
+/// Настройки, кости и клипы одного движения motion matching.
+fn show_motion_matching(
+    ui: &mut egui::Ui,
+    matching: &mut engine_scene::MotionMatching,
+    response: &mut egui::Response,
+) {
+    egui::Grid::new("motion_matching_fields")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Search interval");
+            *response |= ui.add(
+                egui::DragValue::new(&mut matching.search_interval)
+                    .speed(0.005)
+                    .range(0.001..=f32::MAX)
+                    .suffix(" s"),
+            );
+            ui.end_row();
+            ui.label("Blend time");
+            *response |= ui.add(
+                egui::DragValue::new(&mut matching.blend_time)
+                    .speed(0.005)
+                    .range(0.0..=f32::MAX)
+                    .suffix(" s"),
+            );
+            ui.end_row();
+            for (label, weight) in [
+                ("Pose weight", &mut matching.pose_weight),
+                ("Velocity weight", &mut matching.velocity_weight),
+                ("Trajectory weight", &mut matching.trajectory_weight),
+            ] {
+                ui.label(label);
+                *response |= ui.add(
+                    egui::DragValue::new(weight)
+                        .speed(0.01)
+                        .range(0.0..=f32::MAX),
+                );
+                ui.end_row();
+            }
+        });
+    ui.label("Bones");
+    let mut remove_bone = None;
+    for (bone_index, bone) in matching.bones.iter_mut().enumerate() {
+        ui.push_id(("matching_bone", bone_index), |ui| {
+            ui.horizontal(|ui| {
+                *response |= ui.text_edit_singleline(bone);
+                if ui.small_button("×").clicked() {
+                    remove_bone = Some(bone_index);
+                }
+            });
+        });
+    }
+    if let Some(index) = remove_bone {
+        matching.bones.remove(index);
+        response.mark_changed();
+    }
+    if ui.small_button("Add bone").clicked() {
+        matching.bones.push("bone".to_owned());
+        response.mark_changed();
+    }
+    ui.label("Clips");
+    let mut remove_clip = None;
+    for (clip_index, clip) in matching.clips.iter_mut().enumerate() {
+        ui.push_id(("matching_clip", clip_index), |ui| {
+            egui::Grid::new("matching_clip_fields")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Clip");
+                    ui.horizontal(|ui| {
+                        *response |= ui.text_edit_singleline(&mut clip.clip);
+                        if ui.small_button("×").clicked() {
+                            remove_clip = Some(clip_index);
+                        }
+                    });
+                    ui.end_row();
+                    *response |= vec3_row(ui, "Velocity", &mut clip.velocity, 0.01, " m/s");
+                    ui.label("Tag");
+                    *response |= ui.text_edit_singleline(&mut clip.tag);
+                    ui.end_row();
+                    ui.label("Loop");
+                    *response |= ui.checkbox(&mut clip.looping, "");
+                    ui.end_row();
+                });
+        });
+    }
+    if let Some(index) = remove_clip {
+        matching.clips.remove(index);
+        response.mark_changed();
+    }
+    if ui.small_button("Add matching clip").clicked() {
+        let clip = matching
+            .clips
+            .last()
+            .map_or_else(|| "clip".to_owned(), |clip| clip.clip.clone());
+        matching.clips.push(engine_scene::MatchingClip {
+            clip,
+            velocity: [0.0; 3],
+            tag: String::new(),
+            looping: true,
+        });
+        response.mark_changed();
+    }
+}
+
+/// Новое движение motion matching: первое свободное имя и одна запись с первым клипом
+/// компонента, чтобы правка сразу проходила проверку сцены.
+fn new_motion_matching(animator: &engine_scene::AnimatorComponent) -> engine_scene::MotionMatching {
+    let mut index = 1;
+    let name = loop {
+        let name = format!("matching{index}");
+        let taken = animator.matching.iter().any(|other| other.name == name)
+            || animator.blend_trees.iter().any(|tree| tree.name == name);
+        if !taken {
+            break name;
+        }
+        index += 1;
+    };
+    let clip = animator
+        .clips
+        .first()
+        .map(|clip| engine_scene::animation::clip_stem(clip).to_owned())
+        .unwrap_or_else(|| "clip".to_owned());
+    engine_scene::MotionMatching {
+        clips: vec![engine_scene::MatchingClip {
+            clip,
+            velocity: [0.0; 3],
+            tag: String::new(),
+            looping: true,
+        }],
+        ..engine_scene::MotionMatching::new(name)
+    }
 }
 
 fn new_animation_marker(animator: &engine_scene::AnimatorComponent) -> AnimationMarker {
@@ -1825,7 +1929,17 @@ fn show_audio_source(
 ) {
     let field = OverrideField::AudioSource;
     let clips = state.assets_of_kind(AssetKind::Audio);
+    let event_asset = audio_source_settings_overridden_by_event(audio.clip.as_str());
+    let event = if event_asset {
+        state.project.as_ref().map_or_else(
+            || Err("проект не открыт".to_owned()),
+            |project| project.sound_event(audio.clip.as_str()),
+        )
+    } else {
+        Ok(None)
+    };
     let mut clip_choice = None;
+    let mut selection_changed = false;
     let action = component_header(
         ui,
         HeaderTitle {
@@ -1844,92 +1958,132 @@ fn show_audio_source(
                     ui.label("Clip");
                     clip_choice = asset_picker(ui, "audio_clip", audio.clip.as_str(), &clips);
                     ui.end_row();
-                    ui.label("Group");
-                    let group = egui::ComboBox::from_id_salt("audio_group")
-                        .selected_text(audio_group_label(value.group))
-                        .show_ui(ui, |ui| {
-                            for option in
-                                [AudioGroup::Music, AudioGroup::Effects, AudioGroup::Ambient]
-                            {
-                                ui.selectable_value(
-                                    &mut value.group,
-                                    option,
-                                    audio_group_label(option),
-                                );
-                            }
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Group"));
+                    let group = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            egui::ComboBox::from_id_salt("audio_group")
+                                .selected_text(audio_group_label(value.group))
+                                .show_ui(ui, |ui| {
+                                    for option in [
+                                        AudioGroup::Music,
+                                        AudioGroup::Effects,
+                                        AudioGroup::Ambient,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut value.group,
+                                            option,
+                                            audio_group_label(option),
+                                        );
+                                    }
+                                })
+                                .response
                         })
-                        .response;
+                        .inner;
+                    selection_changed |= value.group != audio.group;
                     ui.end_row();
-                    ui.label("Volume");
-                    let volume = ui.add(
-                        egui::DragValue::new(&mut value.volume)
-                            .speed(0.01)
-                            .range(0.0..=engine_scene::MAX_AUDIO_VOLUME),
+                    let volume = slider_row(
+                        ui,
+                        "Volume",
+                        egui::Slider::new(&mut value.volume, 0.0..=engine_scene::MAX_AUDIO_VOLUME),
                     );
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Pitch"));
+                    let pitch = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            slider(
+                                ui,
+                                egui::Slider::new(
+                                    &mut value.pitch,
+                                    0.01..=engine_scene::MAX_AUDIO_PITCH,
+                                ),
+                            )
+                        })
+                        .inner;
                     ui.end_row();
-                    ui.label("Loop");
-                    let looping = ui.checkbox(&mut value.looping, "");
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Loop"));
+                    let looping = ui
+                        .add_enabled_ui(!event_asset, |ui| ui.checkbox(&mut value.looping, ""))
+                        .inner;
                     ui.end_row();
                     ui.label("Play on start");
                     let play_on_start = ui.checkbox(&mut value.play_on_start, "");
                     ui.end_row();
-                    ui.label("Spatial blend");
-                    let spatial = ui.add(
-                        egui::DragValue::new(&mut value.spatial_blend)
-                            .speed(0.01)
-                            .range(0.0..=1.0),
+                    let fade_in = slider_row(
+                        ui,
+                        "Fade in",
+                        egui::Slider::new(&mut value.fade_in, 0.0..=engine_scene::MAX_AUDIO_FADE)
+                            .logarithmic(true)
+                            .custom_formatter(decimals(2))
+                            .suffix(" s"),
                     );
+                    ui.add_enabled_ui(!event_asset, |ui| {
+                        ui.label("Stream").on_hover_text(
+                            "Декодировать клип по частям при воспроизведении: длинная музыка не \
+                             держится в памяти целиком",
+                        )
+                    });
+                    let stream = ui
+                        .add_enabled_ui(!event_asset, |ui| ui.checkbox(&mut value.stream, ""))
+                        .inner;
                     ui.end_row();
-                    ui.label("Rolloff");
-                    let rolloff = egui::ComboBox::from_id_salt(("audio_rolloff", id))
-                        .selected_text(audio_rolloff_label(value.rolloff))
-                        .show_ui(ui, |ui| {
-                            for option in [AudioRolloff::Inverse, AudioRolloff::Linear] {
-                                ui.selectable_value(
-                                    &mut value.rolloff,
-                                    option,
-                                    audio_rolloff_label(option),
-                                );
-                            }
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Force mono"));
+                    let force_mono = ui
+                        .add_enabled_ui(!event_asset, |ui| ui.checkbox(&mut value.force_mono, ""))
+                        .inner;
+                    ui.end_row();
+
+                    section_row(ui, "3D Sound");
+                    ui.add_enabled_ui(!event_asset, |ui| {
+                        ui.label("Spatial blend")
+                            .on_hover_text("0 — звук без позиции (2D), 1 — полностью 3D")
+                    });
+                    let spatial = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            slider(ui, egui::Slider::new(&mut value.spatial_blend, 0.0..=1.0))
                         })
-                        .response;
+                        .inner;
                     ui.end_row();
-                    ui.label("Pitch");
-                    let pitch = ui.add(
-                        egui::DragValue::new(&mut value.pitch)
-                            .speed(0.01)
-                            .range(0.01..=engine_scene::MAX_AUDIO_PITCH),
-                    );
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Rolloff"));
+                    let rolloff = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            egui::ComboBox::from_id_salt(("audio_rolloff", id))
+                                .selected_text(audio_rolloff_label(value.rolloff))
+                                .show_ui(ui, |ui| {
+                                    for option in [AudioRolloff::Inverse, AudioRolloff::Linear] {
+                                        ui.selectable_value(
+                                            &mut value.rolloff,
+                                            option,
+                                            audio_rolloff_label(option),
+                                        );
+                                    }
+                                })
+                                .response
+                        })
+                        .inner;
+                    selection_changed |= value.rolloff != audio.rolloff;
                     ui.end_row();
-                    ui.label("Force mono");
-                    let force_mono = ui.checkbox(&mut value.force_mono, "");
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Min distance"));
+                    let min = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut value.min_distance)
+                                    .speed(0.05)
+                                    .range(f32::MIN_POSITIVE..=f32::MAX)
+                                    .suffix(" m"),
+                            )
+                        })
+                        .inner;
                     ui.end_row();
-                    ui.label("Stream").on_hover_text(
-                        "Декодировать клип по частям при воспроизведении: длинная музыка не \
-                         держится в памяти целиком",
-                    );
-                    let stream = ui.checkbox(&mut value.stream, "");
-                    ui.end_row();
-                    ui.label("Fade in, s");
-                    let fade_in = ui.add(
-                        egui::DragValue::new(&mut value.fade_in)
-                            .speed(0.05)
-                            .range(0.0..=engine_scene::MAX_AUDIO_FADE),
-                    );
-                    ui.end_row();
-                    ui.label("Min distance");
-                    let min = ui.add(
-                        egui::DragValue::new(&mut value.min_distance)
-                            .speed(0.05)
-                            .range(f32::MIN_POSITIVE..=f32::MAX),
-                    );
-                    ui.end_row();
-                    ui.label("Max distance");
-                    let max = ui.add(
-                        egui::DragValue::new(&mut value.max_distance)
-                            .speed(0.05)
-                            .range(f32::MIN_POSITIVE..=f32::MAX),
-                    );
+                    ui.add_enabled_ui(!event_asset, |ui| ui.label("Max distance"));
+                    let max = ui
+                        .add_enabled_ui(!event_asset, |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut value.max_distance)
+                                    .speed(0.05)
+                                    .range(f32::MIN_POSITIVE..=f32::MAX)
+                                    .suffix(" m"),
+                            )
+                        })
+                        .inner;
                     ui.end_row();
                     let response = group
                         | volume
@@ -1943,25 +2097,73 @@ fn show_audio_source(
                         | fade_in
                         | min
                         | max;
-                    commit(state, id, "audio_source", &response, |object| {
-                        object.audio_source = Some(value.clone());
-                    });
+                    if selection_changed {
+                        state.edit_scene(|scene| {
+                            scene.set_component(id, Component::AudioSource(value))
+                        });
+                    } else {
+                        commit(state, id, "audio_source", &response, |object| {
+                            object.audio_source = Some(value.clone());
+                        });
+                    }
                 });
         },
     );
+    if let Ok(Some(event)) = &event {
+        let mut value = audio.clone();
+        let mut params_response = None;
+        ui.collapsing("Event parameters", |ui| {
+            egui::Grid::new(("audio_event_parameters", id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (name, parameter) in &event.parameters {
+                        ui.label(format!(
+                            "{name} ({:.3}..={:.3}, default {:.3})",
+                            parameter.min, parameter.max, parameter.default
+                        ));
+                        let mut current =
+                            value.params.get(name).copied().unwrap_or(parameter.default);
+                        let response = ui.add(
+                            egui::DragValue::new(&mut current)
+                                .speed(((parameter.max - parameter.min) / 100.0).max(0.001))
+                                .range(parameter.min..=parameter.max)
+                                .clamp_existing_to_range(false),
+                        );
+                        if response.changed() {
+                            value.params.insert(name.clone(), current);
+                        }
+                        merge_response(&mut params_response, response);
+                        ui.end_row();
+                    }
+                });
+        });
+        if let Some(response) = params_response {
+            commit(state, id, "audio_source_params", &response, |object| {
+                object.audio_source = Some(value.clone());
+            });
+        }
+    } else if let Err(error) = &event {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
     if let Some(path) = clip_choice
         && let Some(clip) = parse_path(state, &path)
     {
         // set_component объявляет клип в [[assets]] сцены; прямая правка этого не делает.
-        state.edit_scene(|scene| {
-            scene.set_component(
-                id,
-                Component::AudioSource(AudioSourceComponent {
-                    clip: clip.clone(),
-                    ..audio.clone()
-                }),
-            )
-        });
+        let mut updated = audio.clone();
+        updated.clip = clip;
+        let parameters = state
+            .project
+            .as_ref()
+            .and_then(|project| project.sound_event(updated.clip.as_str()).ok().flatten())
+            .map(|event| event.parameters);
+        if let Some(parameters) = parameters {
+            updated
+                .params
+                .retain(|name, _| parameters.contains_key(name));
+        } else {
+            updated.params.clear();
+        }
+        state.edit_scene(|scene| scene.set_component(id, Component::AudioSource(updated)));
     }
     if action == HeaderAction::Revert {
         revert(state, id, field);
@@ -1971,6 +2173,622 @@ fn show_audio_source(
         state.edit_scene(|scene| scene.remove_audio_source(id));
     }
     run_menu_action(state, id, ComponentKind::AudioSource, action);
+}
+
+pub(super) fn audio_source_settings_overridden_by_event(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rvesound"))
+}
+
+fn show_audio_zone(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    original: &AudioZoneComponent,
+) {
+    let field = OverrideField::AudioZone;
+    let mut zone = original.clone();
+    let clips = state
+        .assets_of_kind(AssetKind::Audio)
+        .into_iter()
+        .filter(|path| is_audio_clip_path(path))
+        .collect::<Vec<_>>();
+    let events = state
+        .assets_of_kind(AssetKind::Audio)
+        .into_iter()
+        .filter(|path| audio_source_settings_overridden_by_event(path))
+        .collect::<Vec<_>>();
+    let mut asset_changed = false;
+    let mut structure_changed = false;
+    let mut response = None;
+    let mut remove_rule = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Audio Zone",
+            icon: component_icon(state, ComponentKind::AudioZone),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(component_menu(state, id, ComponentKind::AudioZone)),
+        true,
+        |ui| {
+            egui::Grid::new(("audio_zone", id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Shape");
+                    let box_shape = audio_zone_shape_option(
+                        zone.shape,
+                        AudioZoneShape::Box {
+                            half_extents: [0.5; 3],
+                        },
+                    );
+                    let sphere_shape =
+                        audio_zone_shape_option(zone.shape, AudioZoneShape::Sphere { radius: 0.5 });
+                    let line_shape = audio_zone_shape_option(
+                        zone.shape,
+                        AudioZoneShape::Line {
+                            start: [0.0; 3],
+                            end: [1.0, 0.0, 0.0],
+                        },
+                    );
+                    let shape_name = audio_zone_shape_label(zone.shape);
+                    let shape_response = egui::ComboBox::from_id_salt(("audio_zone_shape", id))
+                        .selected_text(shape_name)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut zone.shape, box_shape, "Box");
+                            ui.selectable_value(&mut zone.shape, sphere_shape, "Sphere");
+                            ui.selectable_value(&mut zone.shape, line_shape, "Line");
+                        })
+                        .response;
+                    merge_response(&mut response, shape_response);
+                    structure_changed |= std::mem::discriminant(&zone.shape)
+                        != std::mem::discriminant(&original.shape);
+                    ui.end_row();
+
+                    match &mut zone.shape {
+                        AudioZoneShape::Box { half_extents } => {
+                            for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                                ui.label(format!("Half extent {name}"));
+                                let field = ui.add(
+                                    egui::DragValue::new(&mut half_extents[axis])
+                                        .speed(0.05)
+                                        .range(0.0..=MAX_AUDIO_ZONE_EXTENT)
+                                        .suffix(" m"),
+                                );
+                                merge_response(&mut response, field);
+                                ui.end_row();
+                            }
+                        }
+                        AudioZoneShape::Sphere { radius } => {
+                            ui.label("Radius");
+                            let field = ui.add(
+                                egui::DragValue::new(radius)
+                                    .speed(0.05)
+                                    .range(0.0..=MAX_AUDIO_ZONE_EXTENT)
+                                    .suffix(" m"),
+                            );
+                            merge_response(&mut response, field);
+                            ui.end_row();
+                        }
+                        AudioZoneShape::Line { start, end } => {
+                            for (label, point) in [("Start", start), ("End", end)] {
+                                for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                                    ui.label(format!("{label} {name}"));
+                                    let field = ui.add(
+                                        egui::DragValue::new(&mut point[axis])
+                                            .speed(0.05)
+                                            .range(-MAX_AUDIO_ZONE_EXTENT..=MAX_AUDIO_ZONE_EXTENT)
+                                            .suffix(" m"),
+                                    );
+                                    merge_response(&mut response, field);
+                                    ui.end_row();
+                                }
+                            }
+                        }
+                    }
+
+                    ui.label("Margin");
+                    let margin = ui.add(
+                        egui::DragValue::new(&mut zone.margin)
+                            .speed(0.05)
+                            .range(0.0..=MAX_AUDIO_ZONE_MARGIN)
+                            .suffix(" m"),
+                    );
+                    merge_response(&mut response, margin);
+                    ui.end_row();
+
+                    let mut loop_options = vec![String::new()];
+                    loop_options.extend(clips.iter().cloned());
+                    ui.label("Loop");
+                    let current = zone.loop_clip.as_ref().map_or("", |path| path.as_str());
+                    if let Some(choice) =
+                        asset_picker(ui, "audio_zone_loop", current, &loop_options)
+                        && choice != current
+                    {
+                        zone.loop_clip = if choice.is_empty() {
+                            None
+                        } else {
+                            parse_path(state, &choice)
+                        };
+                        asset_changed = true;
+                    }
+                    ui.end_row();
+                });
+
+            ui.separator();
+            ui.label("Rules");
+            for (index, rule) in zone.rules.iter_mut().enumerate() {
+                ui.push_id(("audio_zone_rule", id, index), |ui| {
+                    egui::Grid::new("audio_zone_rule_fields")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label("Event");
+                            if let Some(choice) = asset_picker(
+                                ui,
+                                "audio_zone_rule_event",
+                                rule.event.as_str(),
+                                &events,
+                            ) && choice != rule.event.as_str()
+                                && let Some(path) = parse_path(state, &choice)
+                            {
+                                rule.event = path;
+                                asset_changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.label("Per minute");
+                            let per_minute = ui.add(
+                                egui::DragValue::new(&mut rule.per_minute)
+                                    .speed(0.1)
+                                    .range(0.0..=MAX_AUDIO_ZONE_RATE_PER_MINUTE),
+                            );
+                            merge_response(&mut response, per_minute);
+                            ui.end_row();
+
+                            ui.label("Burst");
+                            let burst = ui.add(
+                                egui::DragValue::new(&mut rule.burst)
+                                    .range(0..=MAX_AUDIO_ZONE_BURST),
+                            );
+                            merge_response(&mut response, burst);
+                            ui.end_row();
+
+                            ui.label("Height");
+                            let height = ui.add(
+                                egui::DragValue::new(&mut rule.height)
+                                    .speed(0.05)
+                                    .range(0.0..=MAX_AUDIO_ZONE_HEIGHT)
+                                    .suffix(" m"),
+                            );
+                            merge_response(&mut response, height);
+                            ui.end_row();
+                        });
+                    if ui.small_button("Remove Rule").clicked() {
+                        remove_rule = Some(index);
+                    }
+                    ui.separator();
+                });
+            }
+            if let Some(index) = remove_rule.take() {
+                zone.rules.remove(index);
+                structure_changed = true;
+            }
+            let can_add_rule = zone.rules.len() < MAX_AUDIO_ZONE_RULES && !events.is_empty();
+            let add = ui.add_enabled(can_add_rule, egui::Button::new("Add Rule"));
+            if add.clicked()
+                && let Some(event) = events.first().and_then(|path| parse_path(state, path))
+            {
+                zone.rules.push(AudioZoneRule {
+                    event,
+                    per_minute: 1.0,
+                    burst: 1,
+                    height: 0.0,
+                });
+                structure_changed = true;
+            }
+            if events.is_empty() {
+                ui.label("Нет .rvesound в проекте");
+            }
+        },
+    );
+
+    if asset_changed || structure_changed {
+        state.edit_scene(|scene| scene.set_component(id, Component::AudioZone(zone)));
+    } else if let Some(response) = response {
+        commit(state, id, "audio_zone", &response, |object| {
+            object.audio_zone = Some(zone.clone());
+        });
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_audio_zone(id));
+    }
+    run_menu_action(state, id, ComponentKind::AudioZone, action);
+}
+
+const DEFAULT_ACOUSTIC_MATERIAL: &str = "Steam Audio Generic (built-in)";
+
+fn show_acoustic_shape(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    original: &AcousticShapeComponent,
+) {
+    let field = OverrideField::AcousticShape;
+    let mut shape = original.clone();
+    let mut material_changed = false;
+    let mut selection_changed = false;
+    let mut response = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Acoustic Shape",
+            icon: component_icon(state, ComponentKind::AcousticShape),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(component_menu(state, id, ComponentKind::AcousticShape)),
+        true,
+        |ui| {
+            egui::Grid::new(("acoustic_shape", id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Shape");
+                    let original_shape = shape.shape;
+                    let selected = acoustic_shape_kind_label(shape.shape);
+                    let kind_response = egui::ComboBox::from_id_salt(("acoustic_shape_kind", id))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut shape.shape, AcousticShapeKind::Box, "Box");
+                            ui.selectable_value(
+                                &mut shape.shape,
+                                AcousticShapeKind::Sphere,
+                                "Sphere",
+                            );
+                            ui.selectable_value(
+                                &mut shape.shape,
+                                AcousticShapeKind::Capsule,
+                                "Capsule",
+                            );
+                        })
+                        .response;
+                    selection_changed |= shape.shape != original_shape;
+                    merge_response(&mut response, kind_response);
+                    ui.end_row();
+
+                    match shape.shape {
+                        AcousticShapeKind::Box => {
+                            for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                                ui.label(format!("Half extent {name}"));
+                                merge_response(
+                                    &mut response,
+                                    ui.add(
+                                        egui::DragValue::new(&mut shape.half_extents[axis])
+                                            .speed(0.05)
+                                            .range(0.001..=MAX_ACOUSTIC_SHAPE_EXTENT)
+                                            .suffix(" m"),
+                                    ),
+                                );
+                                ui.end_row();
+                            }
+                        }
+                        AcousticShapeKind::Sphere => {
+                            ui.label("Radius");
+                            merge_response(
+                                &mut response,
+                                ui.add(
+                                    egui::DragValue::new(&mut shape.radius)
+                                        .speed(0.05)
+                                        .range(0.001..=MAX_ACOUSTIC_SHAPE_EXTENT)
+                                        .suffix(" m"),
+                                ),
+                            );
+                            ui.end_row();
+                        }
+                        AcousticShapeKind::Capsule => {
+                            for (label, value) in [
+                                ("Radius", &mut shape.radius),
+                                ("Cylinder height", &mut shape.height),
+                            ] {
+                                ui.label(label);
+                                merge_response(
+                                    &mut response,
+                                    ui.add(
+                                        egui::DragValue::new(value)
+                                            .speed(0.05)
+                                            .range(0.001..=MAX_ACOUSTIC_SHAPE_EXTENT)
+                                            .suffix(" m"),
+                                    ),
+                                );
+                                ui.end_row();
+                            }
+                        }
+                    }
+
+                    for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        ui.label(format!("Offset {name}"));
+                        merge_response(
+                            &mut response,
+                            ui.add(
+                                egui::DragValue::new(&mut shape.offset[axis])
+                                    .speed(0.05)
+                                    .range(-MAX_ACOUSTIC_SHAPE_EXTENT..=MAX_ACOUSTIC_SHAPE_EXTENT)
+                                    .suffix(" m"),
+                            ),
+                        );
+                        ui.end_row();
+                    }
+
+                    ui.label("Material");
+                    let current = shape
+                        .material
+                        .as_ref()
+                        .map_or(DEFAULT_ACOUSTIC_MATERIAL, |path| path.as_str());
+                    let mut material_options = acoustic_material_options(state);
+                    if let Some(path) = shape.material.as_ref().map(|path| path.as_str())
+                        && !material_options.iter().any(|option| option == path)
+                    {
+                        material_options.push(path.to_owned());
+                        material_options[1..].sort();
+                    }
+                    if let Some(choice) =
+                        asset_picker(ui, "acoustic_shape_material", current, &material_options)
+                        && choice != current
+                    {
+                        if choice == DEFAULT_ACOUSTIC_MATERIAL {
+                            shape.material = None;
+                            material_changed = true;
+                        } else if is_acoustic_material_path(&choice)
+                            && let Some(path) = parse_path(state, &choice)
+                        {
+                            shape.material = Some(path);
+                            material_changed = true;
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            state.project.is_some(),
+                            egui::Button::new("Create…").small(),
+                        )
+                        .on_disabled_hover_text("Откройте проект, чтобы создать материал")
+                        .clicked()
+                    {
+                        state.project_dialog =
+                            Some(super::project_panel::ProjectDialog::NewAcousticMaterial {
+                                folder: state.current_folder.clone(),
+                                name: "Acoustic Material".to_owned(),
+                                draft: super::asset_inspector::AcousticMaterialDraft::Preset(
+                                    AcousticMaterialPreset::Generic,
+                                ),
+                            });
+                    }
+                    ui.end_row();
+
+                    ui.label("Group");
+                    merge_response(&mut response, ui.text_edit_singleline(&mut shape.group));
+                    ui.end_row();
+                    if shape.group.is_empty() {
+                        shape.role = None;
+                    } else {
+                        ui.label("Role");
+                        let original_role = shape.role;
+                        let selected = match shape.role {
+                            None | Some(AcousticShapeRole::Detail) => "Detail",
+                            Some(AcousticShapeRole::Proxy) => "Proxy",
+                        };
+                        let role_response =
+                            egui::ComboBox::from_id_salt(("acoustic_shape_role", id))
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut shape.role,
+                                        Some(AcousticShapeRole::Detail),
+                                        "Detail",
+                                    );
+                                    ui.selectable_value(
+                                        &mut shape.role,
+                                        Some(AcousticShapeRole::Proxy),
+                                        "Proxy",
+                                    );
+                                })
+                                .response;
+                        selection_changed |= shape.role != original_role;
+                        merge_response(&mut response, role_response);
+                        ui.end_row();
+                    }
+                });
+
+            if let Some(problem) = acoustic_shape_problem(&shape) {
+                ui.colored_label(ui.visuals().warn_fg_color, problem);
+            }
+        },
+    );
+
+    if material_changed || selection_changed {
+        state.edit_scene(|scene| scene.set_component(id, Component::AcousticShape(shape)));
+    } else if let Some(response) = response {
+        commit(state, id, "acoustic_shape", &response, |object| {
+            object.acoustic_shape = Some(shape.clone());
+        });
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_acoustic_shape(id));
+    }
+    run_menu_action(state, id, ComponentKind::AcousticShape, action);
+}
+
+fn acoustic_shape_kind_label(kind: AcousticShapeKind) -> &'static str {
+    match kind {
+        AcousticShapeKind::Box => "Box",
+        AcousticShapeKind::Sphere => "Sphere",
+        AcousticShapeKind::Capsule => "Capsule",
+    }
+}
+
+fn acoustic_material_options(state: &EditorState) -> Vec<String> {
+    let mut options = vec![DEFAULT_ACOUSTIC_MATERIAL.to_owned()];
+    options.extend(
+        state
+            .assets_of_kind(AssetKind::Other)
+            .into_iter()
+            .filter(|path| is_acoustic_material_path(path)),
+    );
+    options
+}
+
+fn is_acoustic_material_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("rveacoustic"))
+}
+
+fn show_acoustic_probes(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    original: AcousticProbesComponent,
+) {
+    let field = OverrideField::AcousticProbes;
+    let mut probes = original;
+    let mut response = None;
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Acoustic Probes",
+            icon: component_icon(state, ComponentKind::AcousticProbes),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(component_menu(state, id, ComponentKind::AcousticProbes)),
+        true,
+        |ui| {
+            egui::Grid::new(("acoustic_probes", id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        ui.label(format!("Half extent {name}"));
+                        merge_response(
+                            &mut response,
+                            ui.add(
+                                egui::DragValue::new(&mut probes.half_extents[axis])
+                                    .speed(0.05)
+                                    .range(0.001..=MAX_ACOUSTIC_PROBE_EXTENT)
+                                    .suffix(" m"),
+                            ),
+                        );
+                        ui.end_row();
+                    }
+                    ui.label("Spacing");
+                    merge_response(
+                        &mut response,
+                        ui.add(
+                            egui::DragValue::new(&mut probes.spacing)
+                                .speed(0.05)
+                                .range(0.001..=MAX_ACOUSTIC_PROBE_SPACING)
+                                .suffix(" m"),
+                        ),
+                    );
+                    ui.end_row();
+                    ui.label("Height");
+                    merge_response(
+                        &mut response,
+                        ui.add(
+                            egui::DragValue::new(&mut probes.height)
+                                .speed(0.05)
+                                .range(0.0..=MAX_ACOUSTIC_PROBE_HEIGHT)
+                                .suffix(" m"),
+                        ),
+                    );
+                    ui.end_row();
+                });
+            let estimate = estimated_probe_count(&probes);
+            match estimate {
+                Some(count) => {
+                    ui.label(format!("Estimated probes: {count}"));
+                    if count > MAX_ACOUSTIC_PROBE_COUNT {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!(
+                                "Estimated count exceeds the limit of {MAX_ACOUSTIC_PROBE_COUNT}; increase spacing or reduce the volume"
+                            ),
+                        );
+                    }
+                }
+                None => {
+                    ui.label("Estimated probes: unavailable");
+                }
+            };
+            if let Some(problem) = acoustic_probes_problem(&probes)
+                && estimate.is_none_or(|count| count <= MAX_ACOUSTIC_PROBE_COUNT)
+            {
+                ui.colored_label(ui.visuals().warn_fg_color, problem);
+            }
+        },
+    );
+
+    if let Some(response) = response {
+        commit(state, id, "acoustic_probes", &response, |object| {
+            object.acoustic_probes = Some(probes);
+        });
+    }
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_acoustic_probes(id));
+    }
+    run_menu_action(state, id, ComponentKind::AcousticProbes, action);
+}
+
+fn estimated_probe_count(probes: &AcousticProbesComponent) -> Option<usize> {
+    if !probes.spacing.is_finite()
+        || probes.spacing <= 0.0
+        || probes.half_extents.iter().any(|value| !value.is_finite())
+    {
+        return None;
+    }
+    let spacing = f64::from(probes.spacing);
+    let axis_count = |extent: f32| ((2.0 * f64::from(extent) / spacing).ceil() + 1.0).max(0.0);
+    let estimate = axis_count(probes.half_extents[0]) * axis_count(probes.half_extents[2]);
+    if !estimate.is_finite() {
+        None
+    } else {
+        Some(estimate.min(usize::MAX as f64) as usize)
+    }
+}
+
+fn audio_zone_shape_label(shape: AudioZoneShape) -> &'static str {
+    match shape {
+        AudioZoneShape::Box { .. } => "Box",
+        AudioZoneShape::Sphere { .. } => "Sphere",
+        AudioZoneShape::Line { .. } => "Line",
+    }
+}
+
+fn audio_zone_shape_option(current: AudioZoneShape, option: AudioZoneShape) -> AudioZoneShape {
+    if std::mem::discriminant(&current) == std::mem::discriminant(&option) {
+        current
+    } else {
+        option
+    }
+}
+
+fn is_audio_clip_path(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("wav")
+            || extension.eq_ignore_ascii_case("ogg")
+            || extension.eq_ignore_ascii_case("rvesound")
+    })
 }
 
 fn show_network_identity(
@@ -2008,16 +2826,23 @@ fn show_network_identity(
                             }
                         })
                         .response;
+                    let authority_changed = value.authority != identity.authority;
                     ui.end_row();
                     ui.label("Always relevant");
                     let always = ui.checkbox(&mut value.always_relevant, "");
                     ui.end_row();
-                    commit(state, id, "network_identity", &authority, |object| {
-                        object.network_identity = Some(value);
-                    });
-                    commit(state, id, "network_identity", &always, |object| {
-                        object.network_identity = Some(value);
-                    });
+                    if authority_changed {
+                        state.edit_scene(|scene| {
+                            scene.set_component(id, Component::NetworkIdentity(value))
+                        });
+                    } else {
+                        commit(state, id, "network_identity", &authority, |object| {
+                            object.network_identity = Some(value);
+                        });
+                        commit(state, id, "network_identity", &always, |object| {
+                            object.network_identity = Some(value);
+                        });
+                    }
                 });
         },
     );
@@ -2063,28 +2888,36 @@ fn show_network_transform(
                     ui.label("Sync scale");
                     let scale = ui.checkbox(&mut value.sync_scale, "");
                     ui.end_row();
-                    ui.label("Send rate");
-                    let rate = ui.add(
-                        egui::DragValue::new(&mut value.send_rate_hz)
-                            .range(1..=engine_scene::MAX_SEND_RATE_HZ)
-                            .suffix(" Hz"),
+                    let rate = slider_row(
+                        ui,
+                        "Send rate",
+                        egui::Slider::new(
+                            &mut value.send_rate_hz,
+                            1..=engine_scene::MAX_SEND_RATE_HZ,
+                        )
+                        .suffix(" Hz"),
                     );
-                    ui.end_row();
                     ui.label("Interpolate");
                     let interpolate = ui.checkbox(&mut value.interpolate, "");
                     ui.end_row();
                     ui.label("Interpolation delay");
-                    let delay = ui.add(
-                        egui::DragValue::new(&mut value.interpolation_delay_ms)
-                            .range(0..=engine_scene::MAX_INTERPOLATION_DELAY_MS)
-                            .suffix(" ms"),
+                    let delay = slider(
+                        ui,
+                        egui::Slider::new(
+                            &mut value.interpolation_delay_ms,
+                            0..=engine_scene::MAX_INTERPOLATION_DELAY_MS,
+                        )
+                        .suffix(" ms"),
                     );
                     ui.end_row();
-                    ui.label("Snap distance");
+                    ui.label("Snap distance").on_hover_text(
+                        "При большем расхождении объект переносится без сглаживания",
+                    );
                     let snap = ui.add(
                         egui::DragValue::new(&mut value.snap_distance)
                             .speed(0.05)
-                            .range(f32::MIN_POSITIVE..=f32::MAX),
+                            .range(f32::MIN_POSITIVE..=f32::MAX)
+                            .suffix(" m"),
                     );
                     ui.end_row();
                     let response = position | rotation | scale | rate | interpolate | delay | snap;
@@ -2206,6 +3039,7 @@ fn show_particle_emitter(
                     // выбор в палитре объединяется, пока нажата кнопка мыши.
                     let mut discrete = false;
                     let mut picked = false;
+                    section_row(ui, "Rendering");
                     ui.label("Blend");
                     responses.push(
                         egui::ComboBox::from_id_salt("particle_blend")
@@ -2233,6 +3067,39 @@ fn show_particle_emitter(
                         &textures,
                     );
                     ui.end_row();
+                    ui.label("Soft distance")
+                        .on_hover_text("Мягкое затухание у геометрии; 0 — выключено");
+                    responses.push(
+                        ui.add(
+                            egui::DragValue::new(&mut value.soft_distance)
+                                .speed(0.01)
+                                .range(0.0..=f32::MAX)
+                                .suffix(" m"),
+                        ),
+                    );
+                    ui.end_row();
+                    responses.push(slider_row(
+                        ui,
+                        "Flipbook columns",
+                        egui::Slider::new(&mut value.flipbook.columns, 1..=16),
+                    ));
+                    responses.push(slider_row(
+                        ui,
+                        "Flipbook rows",
+                        egui::Slider::new(&mut value.flipbook.rows, 1..=16),
+                    ));
+                    ui.label("Flipbook speed");
+                    responses.push(
+                        ui.add(
+                            egui::DragValue::new(&mut value.flipbook.frames_per_second)
+                                .speed(0.1)
+                                .range(0.0..=f32::MAX)
+                                .suffix(" fps"),
+                        ),
+                    );
+                    ui.end_row();
+
+                    section_row(ui, "Emission");
                     ui.label("Capacity");
                     responses.push(
                         ui.add(
@@ -2246,7 +3113,8 @@ fn show_particle_emitter(
                         ui.add(
                             egui::DragValue::new(&mut value.rate)
                                 .speed(0.5)
-                                .range(0.0..=f32::MAX),
+                                .range(0.0..=f32::MAX)
+                                .suffix(" /s"),
                         ),
                     );
                     ui.end_row();
@@ -2255,7 +3123,8 @@ fn show_particle_emitter(
                         ui.add(
                             egui::DragValue::new(&mut value.duration)
                                 .speed(0.05)
-                                .range(particle_duration_min(&value.bursts)..=f32::MAX),
+                                .range(particle_duration_min(&value.bursts)..=f32::MAX)
+                                .suffix(" s"),
                         ),
                     );
                     ui.end_row();
@@ -2300,15 +3169,17 @@ fn show_particle_emitter(
                         value.bursts.remove(index);
                         discrete = true;
                     }
-                    responses.push(range_row(ui, "Lifetime", &mut value.lifetime, 0.05));
-                    responses.push(range_row(ui, "Speed", &mut value.speed, 0.05));
-                    responses.push(range_row(ui, "Size", &mut value.size, 0.01));
-                    responses.push(range_row(ui, "Rotation", &mut value.rotation, 0.05));
+                    section_row(ui, "Particles");
+                    responses.push(range_row(ui, "Lifetime", &mut value.lifetime, 0.05, " s"));
+                    responses.push(range_row(ui, "Speed", &mut value.speed, 0.05, " m/s"));
+                    responses.push(range_row(ui, "Size", &mut value.size, 0.01, ""));
+                    responses.push(range_row(ui, "Rotation", &mut value.rotation, 0.05, " rad"));
                     responses.push(range_row(
                         ui,
                         "Angular velocity",
                         &mut value.angular_velocity,
                         0.05,
+                        " rad/s",
                     ));
                     ui.label("Color over life");
                     if ui
@@ -2341,23 +3212,14 @@ fn show_particle_emitter(
                             );
                             // Палитра получает копию: она не показывает HDR-значения выше 1.
                             let mut shown = key.color;
-                            if ui.color_edit_button_rgba_unmultiplied(&mut shown).changed() {
+                            if ui
+                                .color_edit_button_rgba_unmultiplied(&mut shown)
+                                .on_hover_text("Значения выше 1 (HDR) задаются в полях R, G, B")
+                                .changed()
+                            {
                                 key.color = clamp_particle_color(shown);
                                 picked = true;
                             }
-                            let [red, green, blue, alpha] = &mut key.color;
-                            for channel in [red, green, blue] {
-                                responses.push(
-                                    ui.add(
-                                        egui::DragValue::new(channel)
-                                            .speed(0.01)
-                                            .range(0.0..=f32::MAX),
-                                    ),
-                                );
-                            }
-                            responses.push(
-                                ui.add(egui::DragValue::new(alpha).speed(0.01).range(0.0..=1.0)),
-                            );
                             if ui
                                 .small_button("×")
                                 .on_hover_text("Remove color key")
@@ -2367,36 +3229,39 @@ fn show_particle_emitter(
                             }
                         });
                         ui.end_row();
+                        // Точные значения каналов — отдельной строкой, чтобы ключ помещался в узкую панель.
+                        ui.label("");
+                        ui.horizontal(|ui| {
+                            let (rgb, alpha) = key.color.split_at_mut(3);
+                            let mut combined = None;
+                            channel_fields(ui, rgb, 0.0..=f32::MAX, &mut combined);
+                            let alpha_field = egui::DragValue::new(&mut alpha[0])
+                                .speed(0.01)
+                                .range(0.0..=1.0)
+                                .prefix(CHANNELS[3]);
+                            merge_response(&mut combined, ui.add(alpha_field));
+                            responses.extend(combined);
+                        });
+                        ui.end_row();
                     }
                     if let Some(index) = removed_key {
                         value.color_over_life.remove(index);
                         discrete = true;
                     }
-                    ui.label("Gravity");
-                    ui.horizontal(|ui| {
-                        for axis in &mut value.gravity {
-                            responses.push(ui.add(egui::DragValue::new(axis).speed(0.05)));
-                        }
-                    });
-                    ui.end_row();
+                    section_row(ui, "Motion");
+                    responses.push(vec3_row(ui, "Gravity", &mut value.gravity, 0.05, ""));
                     ui.label("Drag");
                     responses.push(
                         ui.add(
                             egui::DragValue::new(&mut value.drag)
                                 .speed(0.01)
-                                .range(0.0..=f32::MAX),
+                                .range(0.0..=f32::MAX)
+                                .suffix(" 1/s"),
                         ),
                     );
                     ui.end_row();
-                    ui.label("Soft distance");
-                    responses.push(
-                        ui.add(
-                            egui::DragValue::new(&mut value.soft_distance)
-                                .speed(0.01)
-                                .range(0.0..=f32::MAX),
-                        ),
-                    );
-                    ui.end_row();
+
+                    section_row(ui, "Shape");
                     ui.label("Shape");
                     responses.push(
                         egui::ComboBox::from_id_salt("particle_shape")
@@ -2422,86 +3287,63 @@ fn show_particle_emitter(
                         engine_scene::ParticleShapeComponent::Point {} => {}
                         engine_scene::ParticleShapeComponent::Sphere { radius } => {
                             ui.label("Radius");
-                            responses.push(ui.add(egui::DragValue::new(radius).speed(0.01)));
+                            responses.push(
+                                ui.add(egui::DragValue::new(radius).speed(0.01).suffix(" m")),
+                            );
                             ui.end_row();
                         }
                         engine_scene::ParticleShapeComponent::Cone { angle, radius } => {
-                            ui.label("Angle");
-                            responses.push(
-                                ui.add(
-                                    egui::DragValue::new(angle)
-                                        .speed(0.01)
-                                        .range(0.0..=std::f32::consts::FRAC_PI_2),
-                                ),
+                            // Угол хранится в радианах, слайдер показывает градусы.
+                            // Значение пишется только при правке, чтобы перевод туда-обратно
+                            // не менял сцену при простом показе.
+                            let mut degrees = angle.to_degrees();
+                            let response = slider_row(
+                                ui,
+                                "Angle",
+                                egui::Slider::new(&mut degrees, 0.0..=90.0)
+                                    .custom_formatter(decimals(1))
+                                    .suffix("°"),
                             );
-                            ui.end_row();
+                            if response.changed() {
+                                *angle = degrees.to_radians().min(std::f32::consts::FRAC_PI_2);
+                            }
+                            responses.push(response);
                             ui.label("Radius");
-                            responses.push(ui.add(egui::DragValue::new(radius).speed(0.01)));
+                            responses.push(
+                                ui.add(egui::DragValue::new(radius).speed(0.01).suffix(" m")),
+                            );
                             ui.end_row();
                         }
                         engine_scene::ParticleShapeComponent::Box { half_extents } => {
                             ui.label("Half extents");
-                            ui.horizontal(|ui| {
-                                for axis in half_extents.iter_mut() {
-                                    responses.push(
-                                        ui.add(
-                                            egui::DragValue::new(axis)
-                                                .speed(0.01)
-                                                .range(0.0..=f32::MAX),
-                                        ),
-                                    );
-                                }
-                            });
+                            responses.push(axis_fields(ui, half_extents, 0.01, 0.0..=f32::MAX, ""));
                             ui.end_row();
                         }
                     }
-                    ui.label("Flipbook");
-                    ui.horizontal(|ui| {
-                        responses.push(
-                            ui.add(egui::DragValue::new(&mut value.flipbook.columns).range(1..=16)),
-                        );
-                        responses.push(
-                            ui.add(egui::DragValue::new(&mut value.flipbook.rows).range(1..=16)),
-                        );
-                        responses.push(
-                            ui.add(
-                                egui::DragValue::new(&mut value.flipbook.frames_per_second)
-                                    .speed(0.1)
-                                    .range(0.0..=f32::MAX),
-                            ),
-                        );
-                    });
-                    ui.end_row();
                     let mut collision_enabled = value.collision.is_some();
-                    ui.label("Collision");
+                    section_row(ui, "Collision");
+                    ui.label("Enabled");
                     responses.push(ui.checkbox(&mut collision_enabled, ""));
                     ui.end_row();
                     if collision_enabled {
                         let collision = value.collision.get_or_insert_with(Default::default);
-                        ui.label("Restitution");
-                        responses.push(
-                            ui.add(
-                                egui::DragValue::new(&mut collision.restitution)
-                                    .speed(0.01)
-                                    .range(0.0..=1.0),
-                            ),
-                        );
-                        ui.end_row();
-                        ui.label("Friction");
-                        responses.push(
-                            ui.add(
-                                egui::DragValue::new(&mut collision.friction)
-                                    .speed(0.01)
-                                    .range(0.0..=1.0),
-                            ),
-                        );
-                        ui.end_row();
+                        responses.push(slider_row(
+                            ui,
+                            "Restitution",
+                            egui::Slider::new(&mut collision.restitution, 0.0..=1.0),
+                        ));
+                        responses.push(slider_row(
+                            ui,
+                            "Friction",
+                            egui::Slider::new(&mut collision.friction, 0.0..=1.0),
+                        ));
                         ui.label("Thickness");
                         responses.push(
                             ui.add(
                                 egui::DragValue::new(&mut collision.thickness)
                                     .speed(0.005)
-                                    .range(0.0..=f32::MAX),
+                                    .range(0.0..=f32::MAX)
+                                    .suffix(" m"),
                             ),
                         );
                         ui.end_row();
@@ -2661,13 +3503,31 @@ fn clamp_particle_color([red, green, blue, alpha]: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Строка диапазона `[min, max]` в сетке инспектора.
-fn range_row(ui: &mut egui::Ui, label: &str, range: &mut [f32; 2], speed: f64) -> egui::Response {
-    ui.label(label);
+/// Строка диапазона `[min, max]` в сетке инспектора: значение выбирается случайно между границами.
+fn range_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    range: &mut [f32; 2],
+    speed: f64,
+    suffix: &str,
+) -> egui::Response {
+    ui.label(label)
+        .on_hover_text("Случайное значение между min и max");
     let response = ui
         .horizontal(|ui| {
-            let low = ui.add(egui::DragValue::new(&mut range[0]).speed(speed));
-            let high = ui.add(egui::DragValue::new(&mut range[1]).speed(speed));
+            let [low, high] = range;
+            let low = ui.add(
+                egui::DragValue::new(low)
+                    .speed(speed)
+                    .prefix("min ")
+                    .suffix(suffix),
+            );
+            let high = ui.add(
+                egui::DragValue::new(high)
+                    .speed(speed)
+                    .prefix("max ")
+                    .suffix(suffix),
+            );
             low | high
         })
         .inner;
@@ -2753,23 +3613,23 @@ fn show_spot_light(
                 let range = ui.add(
                     egui::DragValue::new(&mut value.range)
                         .speed(0.05)
-                        .range(f32::MIN_POSITIVE..=f32::MAX),
+                        .range(f32::MIN_POSITIVE..=f32::MAX)
+                        .suffix(" m"),
                 );
                 ui.end_row();
-                ui.label("Inner Angle");
-                let inner = ui.add(
-                    egui::DragValue::new(&mut value.inner_angle_deg)
-                        .speed(0.5)
-                        .range(0.01..=value.outer_angle_deg),
+                // Внутренний конус не шире внешнего: границы слайдеров зависят друг от друга.
+                let outer_angle = value.outer_angle_deg;
+                let inner = slider_row(
+                    ui,
+                    "Inner Angle",
+                    egui::Slider::new(&mut value.inner_angle_deg, 0.01..=outer_angle).suffix("°"),
                 );
-                ui.end_row();
-                ui.label("Outer Angle");
-                let outer = ui.add(
-                    egui::DragValue::new(&mut value.outer_angle_deg)
-                        .speed(0.5)
-                        .range(value.inner_angle_deg..=90.0),
+                let inner_angle = value.inner_angle_deg;
+                let outer = slider_row(
+                    ui,
+                    "Outer Angle",
+                    egui::Slider::new(&mut value.outer_angle_deg, inner_angle..=90.0).suffix("°"),
                 );
-                ui.end_row();
                 ui.label("Shadows");
                 let shadows = ui.checkbox(&mut value.shadows, "");
                 ui.end_row();
@@ -2821,9 +3681,15 @@ fn drag_row(
     value: &mut f32,
     speed: f64,
     range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
 ) -> egui::Response {
     ui.label(label);
-    let response = ui.add(egui::DragValue::new(value).speed(speed).range(range));
+    let response = ui.add(
+        egui::DragValue::new(value)
+            .speed(speed)
+            .range(range)
+            .suffix(suffix),
+    );
     ui.end_row();
     response
 }
@@ -2831,18 +3697,7 @@ fn drag_row(
 /// Вектор размеров: все компоненты должны быть больше нуля.
 fn size_row(ui: &mut egui::Ui, label: &str, value: &mut [f32; 3]) -> egui::Response {
     ui.label(label);
-    let response = ui
-        .horizontal(|ui| {
-            let mut combined: Option<egui::Response> = None;
-            for component in value.iter_mut() {
-                let field = egui::DragValue::new(component)
-                    .speed(0.02)
-                    .range(f32::MIN_POSITIVE..=f32::MAX);
-                merge_response(&mut combined, ui.add(field));
-            }
-            combined.expect("вектор содержит три компонента")
-        })
-        .inner;
+    let response = axis_fields(ui, value, 0.02, f32::MIN_POSITIVE..=f32::MAX, "");
     ui.end_row();
     response
 }
@@ -2930,6 +3785,7 @@ fn show_collider(
                             &mut value.radius,
                             0.01,
                             f32::MIN_POSITIVE..=f32::MAX,
+                            " m",
                         );
                         merge_response(&mut combined, response);
                     }
@@ -2940,6 +3796,7 @@ fn show_collider(
                             &mut value.radius,
                             0.01,
                             f32::MIN_POSITIVE..=f32::MAX,
+                            " m",
                         );
                         let height = drag_row(
                             ui,
@@ -2947,12 +3804,13 @@ fn show_collider(
                             &mut value.height,
                             0.01,
                             f32::MIN_POSITIVE..=f32::MAX,
+                            " m",
                         );
                         merge_response(&mut combined, radius | height);
                     }
                     ColliderShape::ConvexMesh | ColliderShape::TriangleMesh => {}
                 }
-                let offset = vec3_row(ui, "Offset", &mut value.offset, 0.02);
+                let offset = vec3_row(ui, "Offset", &mut value.offset, 0.02, "");
                 merge_response(&mut combined, offset);
                 ui.label("Trigger");
                 let trigger = ui.checkbox(&mut value.trigger, "");
@@ -2981,10 +3839,14 @@ fn show_collider(
                 ui.end_row();
                 if value.material.is_none() {
                     let friction =
-                        drag_row(ui, "Friction", &mut value.friction, 0.01, 0.0..=f32::MAX);
+                        drag_row(ui, "Friction", &mut value.friction, 0.01, 0.0..=f32::MAX, "");
                     merge_response(&mut combined, friction);
-                    let restitution =
-                        drag_row(ui, "Restitution", &mut value.restitution, 0.01, 0.0..=1.0);
+                    let restitution = slider_row(
+                        ui,
+                        "Restitution",
+                        egui::Slider::new(&mut value.restitution, 0.0..=1.0),
+                    )
+                    .on_hover_text("Упругость: 0 — без отскока, 1 — без потери скорости");
                     merge_response(&mut combined, restitution);
                 }
                 if let Some(response) = combined {
@@ -3066,6 +3928,7 @@ fn show_rigid_body(ui: &mut egui::Ui, state: &mut EditorState, id: &str, body: R
                     &mut value.mass,
                     0.05,
                     f32::MIN_POSITIVE..=f32::MAX,
+                    " kg",
                 );
                 merge_response(&mut combined, mass);
                 let linear = drag_row(
@@ -3074,6 +3937,7 @@ fn show_rigid_body(ui: &mut egui::Ui, state: &mut EditorState, id: &str, body: R
                     &mut value.linear_damping,
                     0.01,
                     0.0..=f32::MAX,
+                    "",
                 );
                 merge_response(&mut combined, linear);
                 let angular = drag_row(
@@ -3082,6 +3946,7 @@ fn show_rigid_body(ui: &mut egui::Ui, state: &mut EditorState, id: &str, body: R
                     &mut value.angular_damping,
                     0.01,
                     0.0..=f32::MAX,
+                    "",
                 );
                 merge_response(&mut combined, angular);
                 let gravity = drag_row(
@@ -3090,6 +3955,7 @@ fn show_rigid_body(ui: &mut egui::Ui, state: &mut EditorState, id: &str, body: R
                     &mut value.gravity_scale,
                     0.01,
                     -f32::MAX..=f32::MAX,
+                    "",
                 );
                 merge_response(&mut combined, gravity);
                 ui.label("Lock Rotation");
@@ -3138,50 +4004,98 @@ fn show_character_controller(
                 .show(ui, |ui| {
                     let mut value = controller;
                     let mut combined: Option<egui::Response> = None;
-                    let fields: [(&str, &mut f32, f64, std::ops::RangeInclusive<f32>); 9] = [
+                    type Field<'a> = (
+                        &'a str,
+                        &'a mut f32,
+                        f64,
+                        std::ops::RangeInclusive<f32>,
+                        &'a str,
+                    );
+                    section_row(ui, "Capsule");
+                    let capsule: [Field; 3] = [
                         (
                             "Radius",
                             &mut value.radius,
                             0.01,
                             f32::MIN_POSITIVE..=f32::MAX,
+                            " m",
                         ),
                         (
                             "Height",
                             &mut value.height,
                             0.01,
                             f32::MIN_POSITIVE..=f32::MAX,
+                            " m",
                         ),
-                        ("Step Height", &mut value.step_height, 0.01, 0.0..=f32::MAX),
-                        ("Max Slope (°)", &mut value.max_slope_deg, 0.5, 0.01..=89.99),
+                        ("Skin", &mut value.skin, 0.001, 0.0..=f32::MAX, " m"),
+                    ];
+                    for (label, field, speed, range, suffix) in capsule {
+                        merge_response(
+                            &mut combined,
+                            drag_row(ui, label, field, speed, range, suffix),
+                        );
+                    }
+                    section_row(ui, "Movement");
+                    merge_response(
+                        &mut combined,
+                        slider_row(
+                            ui,
+                            "Max Slope",
+                            egui::Slider::new(&mut value.max_slope_deg, 0.01..=89.99).suffix("°"),
+                        ),
+                    );
+                    let movement: [Field; 4] = [
+                        (
+                            "Step Height",
+                            &mut value.step_height,
+                            0.01,
+                            0.0..=f32::MAX,
+                            " m",
+                        ),
                         (
                             "Snap Distance",
                             &mut value.snap_distance,
                             0.01,
                             0.0..=f32::MAX,
+                            " m",
                         ),
-                        ("Skin", &mut value.skin, 0.001, 0.0..=f32::MAX),
+                        (
+                            "Jump Height",
+                            &mut value.jump_height,
+                            0.05,
+                            0.0..=f32::MAX,
+                            " m",
+                        ),
                         (
                             "Push Strength",
                             &mut value.push_strength,
                             0.05,
                             0.0..=f32::MAX,
+                            "",
                         ),
-                        (
-                            "Gravity Scale",
-                            &mut value.gravity_scale,
-                            0.01,
-                            0.0..=f32::MAX,
-                        ),
-                        ("Jump Height", &mut value.jump_height, 0.05, 0.0..=f32::MAX),
                     ];
-                    for (label, field, speed, range) in fields {
-                        let response = drag_row(ui, label, field, speed, range);
-                        merge_response(&mut combined, response);
+                    for (label, field, speed, range, suffix) in movement {
+                        merge_response(
+                            &mut combined,
+                            drag_row(ui, label, field, speed, range, suffix),
+                        );
                     }
+                    section_row(ui, "Gravity");
                     ui.label("Use Gravity");
                     let use_gravity = ui.checkbox(&mut value.use_gravity, "");
                     ui.end_row();
                     merge_response(&mut combined, use_gravity);
+                    merge_response(
+                        &mut combined,
+                        drag_row(
+                            ui,
+                            "Gravity Scale",
+                            &mut value.gravity_scale,
+                            0.01,
+                            0.0..=f32::MAX,
+                            "",
+                        ),
+                    );
                     if let Some(response) = combined {
                         commit(state, id, "character_controller", &response, |object| {
                             object.character_controller = Some(value);
@@ -3279,15 +4193,16 @@ fn show_environment(
                         changed |= picked || horizon.changed();
                         let (picked, ground) = color_row(ui, "Ground", &mut sky.ground_color);
                         changed |= picked || ground.changed();
-                        ui.label("Sun Size");
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut sky.sun_size_deg)
-                                    .speed(0.05)
-                                    .range(0.001..=180.0),
-                            )
-                            .changed();
-                        ui.end_row();
+                        // Логарифмическая шкала: типичные размеры солнца — единицы градусов.
+                        changed |= slider_row(
+                            ui,
+                            "Sun Size",
+                            egui::Slider::new(&mut sky.sun_size_deg, 0.001..=180.0)
+                                .logarithmic(true)
+                                .custom_formatter(decimals(3))
+                                .suffix("°"),
+                        )
+                        .changed();
                         ui.label("Sun Intensity");
                         changed |= ui
                             .add(
@@ -3393,7 +4308,7 @@ fn show_lite_script(
         ui,
         HeaderTitle {
             text: &title,
-            icon: None,
+            icon: state.icons.get(icons::SCRIPT_ICON),
         },
         (id, index),
         mark(state, id, field.clone()),
@@ -3477,7 +4392,7 @@ fn show_heavy_script(
         ui,
         HeaderTitle {
             text: &title,
-            icon: None,
+            icon: state.icons.get(icons::SCRIPT_ICON),
         },
         (id, index),
         mark(state, id, field.clone()),
@@ -3747,6 +4662,13 @@ fn integer_bounds(min: f64, max: f64) -> Option<std::ops::RangeInclusive<i64>> {
     (lower <= upper).then_some(lower..=upper)
 }
 
+/// Границы слайдера параметра скрипта: только если схема задала обе конечные границы
+/// и они не совпадают. Иначе параметр редактируется числовым полем.
+fn slider_bounds(min: Option<f64>, max: Option<f64>) -> Option<std::ops::RangeInclusive<f64>> {
+    let (min, max) = (min?, max?);
+    (min.is_finite() && max.is_finite() && min < max).then_some(min..=max)
+}
+
 fn param_widget(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -3791,23 +4713,12 @@ fn param_widget(
                 ParamValue::Int(value) => *value as f32,
                 _ => 0.0,
             });
-            let mut combined = None;
-            let picked = ui.color_edit_button_rgb(&mut rgb).changed();
-            if picked {
+            // Каналы цвета скрипта лежат в [0, 1]: палитра покрывает все значения.
+            let response = ui.color_edit_button_rgb(&mut rgb);
+            if response.changed() {
                 for (target, channel) in values.iter_mut().zip(rgb) {
                     *target = ParamValue::Float(channel as f64);
                 }
-            }
-            for (index, channel) in rgb.iter_mut().enumerate() {
-                let response = ui.add(egui::DragValue::new(channel).speed(0.01).range(0.0..=1.0));
-                if response.changed() {
-                    values[index] = ParamValue::Float(*channel as f64);
-                }
-                merge_response(&mut combined, response);
-            }
-            let mut response = combined.unwrap_or_else(|| ui.label(""));
-            if picked {
-                response.mark_changed();
             }
             return response;
         }
@@ -3860,15 +4771,18 @@ fn param_widget(
     }
     let min = spec.min.unwrap_or(f64::NEG_INFINITY);
     let max = spec.max.unwrap_or(f64::INFINITY);
+    let bounded = slider_bounds(spec.min, spec.max).is_some();
     match value {
         ParamValue::Bool(value) => ui.checkbox(value, ""),
         ParamValue::Int(value) => match integer_bounds(min, max) {
+            Some(bounds) if bounded => slider(ui, egui::Slider::new(value, bounds)),
             Some(bounds) => ui.add(egui::DragValue::new(value).range(bounds)),
             None => ui.label("нет целых значений в диапазоне"),
         },
-        ParamValue::Float(value) => {
-            ui.add(egui::DragValue::new(value).speed(0.05).range(min..=max))
-        }
+        ParamValue::Float(value) => match slider_bounds(spec.min, spec.max) {
+            Some(bounds) => slider(ui, egui::Slider::new(value, bounds)),
+            None => ui.add(egui::DragValue::new(value).speed(0.05).range(min..=max)),
+        },
         ParamValue::String(value) => ui.text_edit_singleline(value),
         ParamValue::Array(values) => {
             ui.horizontal(|ui| {
@@ -4091,6 +5005,9 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::RigidBody => object.rigid_body.is_some(),
         ScriptComponentKind::CharacterController => object.character_controller.is_some(),
         ScriptComponentKind::AudioSource => object.audio_source.is_some(),
+        ScriptComponentKind::AudioZone => object.audio_zone.is_some(),
+        ScriptComponentKind::AcousticShape => object.acoustic_shape.is_some(),
+        ScriptComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
         ScriptComponentKind::Animator => object.animator.is_some(),
         ScriptComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ScriptComponentKind::NetworkIdentity => object.network_identity.is_some(),
@@ -4119,6 +5036,8 @@ fn all_assets(entries: &[crate::assets_fs::AssetEntry]) -> Vec<String> {
 }
 
 fn navigate_asset(state: &mut EditorState, path: &str) {
+    state.project_files = Default::default();
+    state.project_files.paths.insert(path.to_owned());
     state.project_selection = Some(path.to_owned());
     state.current_folder = path
         .rsplit_once('/')
@@ -4218,7 +5137,7 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
             ui.menu_button("Audio Source", |ui| {
                 let clips = state.assets_of_kind(AssetKind::Audio);
                 if clips.is_empty() {
-                    ui.label("Нет .wav или .ogg в проекте");
+                    ui.label("Нет .wav, .ogg или .rvesound в проекте");
                 }
                 for clip in clips {
                     if ui.button(&clip).clicked()
@@ -4232,6 +5151,31 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                         });
                     }
                 }
+            });
+        }
+        if object.audio_zone.is_none() && ui.button("Audio Zone").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(id, Component::AudioZone(AudioZoneComponent::default()))
+            });
+        }
+        if object.acoustic_shape.is_none() && ui.button("Acoustic Shape").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(
+                    id,
+                    Component::AcousticShape(AcousticShapeComponent::default()),
+                )
+            });
+        }
+        if object.acoustic_probes.is_none() && ui.button("Acoustic Probes").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(
+                    id,
+                    Component::AcousticProbes(AcousticProbesComponent {
+                        half_extents: [5.0, 3.0, 5.0],
+                        spacing: 1.0,
+                        height: 1.0,
+                    }),
+                )
             });
         }
         if object.network_identity.is_none() && ui.button("Network Identity").clicked() {
@@ -4432,6 +5376,39 @@ mod tests {
     }
 
     #[test]
+    fn audio_zone_component_reference_matches_component_presence() {
+        let kind = ParamKind::Component(ScriptComponentKind::AudioZone);
+        assert!(!reference_matches(&kind, &SceneObject::default()));
+        let object = SceneObject {
+            audio_zone: Some(engine_scene::AudioZoneComponent::default()),
+            ..SceneObject::default()
+        };
+        assert!(reference_matches(&kind, &object));
+    }
+
+    #[test]
+    fn reselecting_audio_zone_shape_keeps_its_dimensions() {
+        let current = AudioZoneShape::Sphere { radius: 3.0 };
+        assert_eq!(
+            audio_zone_shape_option(current, AudioZoneShape::Sphere { radius: 0.5 }),
+            current
+        );
+        assert_eq!(
+            audio_zone_shape_option(
+                current,
+                AudioZoneShape::Line {
+                    start: [0.0; 3],
+                    end: [1.0, 0.0, 0.0],
+                }
+            ),
+            AudioZoneShape::Line {
+                start: [0.0; 3],
+                end: [1.0, 0.0, 0.0],
+            }
+        );
+    }
+
+    #[test]
     fn camera_antialiasing_picker_covers_every_serialized_mode() {
         assert_eq!(
             ANTI_ALIASING_OPTIONS.map(|(value, _)| value),
@@ -4445,38 +5422,11 @@ mod tests {
         );
         assert_eq!(anti_aliasing_label(AntiAliasing::Dlss), "DLSS");
     }
-
-    fn material_path(value: &str) -> Option<VirtualPath> {
-        Some(VirtualPath::parse(value).unwrap())
-    }
-
-    #[test]
-    fn picking_a_slot_pads_the_list_to_the_part_count_and_keeps_other_slots() {
-        let current = [None, material_path("/materials/a.rvemat")];
-        let picked = materials_with_choice(&current, 3, 0, material_path("/materials/b.rvemat"));
-        assert_eq!(
-            picked,
-            [
-                material_path("/materials/b.rvemat"),
-                material_path("/materials/a.rvemat"),
-                None
-            ]
-        );
-    }
-
-    #[test]
-    fn choosing_none_restores_the_fbx_material_of_that_part() {
-        let current = [material_path("/materials/a.rvemat")];
-        assert_eq!(
-            materials_with_choice(&current, 1, 0, None),
-            [None::<VirtualPath>]
-        );
-    }
 }
 
 #[cfg(test)]
 mod schema_tests {
-    use super::{integer_bounds, reset_schema_param};
+    use super::{integer_bounds, reset_schema_param, slider_bounds};
     use engine_scene::ParamValue;
     use std::collections::BTreeMap;
 
@@ -4489,6 +5439,20 @@ mod schema_tests {
             integer_bounds(f64::NEG_INFINITY, f64::INFINITY),
             Some(i64::MIN..=i64::MAX)
         );
+    }
+
+    #[test]
+    fn script_parameter_gets_a_slider_only_for_two_finite_distinct_bounds() {
+        assert_eq!(slider_bounds(Some(0.0), Some(20.0)), Some(0.0..=20.0));
+        assert_eq!(
+            slider_bounds(Some(-720.0), Some(720.0)),
+            Some(-720.0..=720.0)
+        );
+        assert_eq!(slider_bounds(Some(0.0), None), None);
+        assert_eq!(slider_bounds(None, Some(1.0)), None);
+        assert_eq!(slider_bounds(Some(1.0), Some(1.0)), None);
+        assert_eq!(slider_bounds(Some(f64::NEG_INFINITY), Some(1.0)), None);
+        assert_eq!(slider_bounds(Some(0.0), Some(f64::INFINITY)), None);
     }
 
     #[test]
@@ -4666,14 +5630,7 @@ fn show_post_process_editor(ui: &mut egui::Ui, state: &mut EditorState, path: &V
         .unwrap_or_else(|| cached.clone());
     let mut save = false;
     let mut revert = false;
-    // `.cube` не выделены в отдельный AssetKind: LUT ищутся среди прочих файлов по расширению.
-    let mut lut_options = vec![NO_LUT.to_owned()];
-    lut_options.extend(
-        state
-            .assets_of_kind(AssetKind::Other)
-            .into_iter()
-            .filter(|path| path.ends_with(".cube")),
-    );
+    let lut_options = lut_options(state);
     egui::CollapsingHeader::new("Post Process")
         .id_salt(draft_id)
         .default_open(false)
@@ -4702,274 +5659,368 @@ fn show_post_process_editor(ui: &mut egui::Ui, state: &mut EditorState, path: &V
 /// Пункт выбора LUT, означающий цветокоррекцию без LUT.
 const NO_LUT: &str = "None";
 
+/// `None` и пути `.cube` проекта для выбора LUT в постобработке.
+pub(super) fn lut_options(state: &EditorState) -> Vec<String> {
+    // `.cube` не выделены в отдельный AssetKind: LUT ищутся среди прочих файлов по расширению.
+    let mut options = vec![NO_LUT.to_owned()];
+    options.extend(
+        state
+            .assets_of_kind(AssetKind::Other)
+            .into_iter()
+            .filter(|path| path.ends_with(".cube")),
+    );
+    options
+}
+
 /// Все секции эффектов; поля связаны с полями `PostProcessSettings`. `lut_options` — `None` и
-/// пути `.cube` проекта.
-fn post_process_sections(
+/// пути `.cube` проекта. Поля выключенного эффекта показываются неактивными.
+pub(super) fn post_process_sections(
     ui: &mut egui::Ui,
     post: &mut engine_scene::PostProcessSettings,
     lut_options: &[String],
 ) {
     use engine_scene::{AmbientOcclusionQuality, ExposureMode, Tonemapper};
-    egui::CollapsingHeader::new("Exposure")
-        .id_salt("pp_exposure")
-        .show(ui, |ui| {
-            ui.checkbox(&mut post.exposure.enabled, "Enabled");
-            ui.horizontal(|ui| {
-                ui.label("Mode");
-                egui::ComboBox::from_id_salt("pp_exposure_mode")
-                    .selected_text(match post.exposure.mode {
-                        ExposureMode::Manual => "Manual",
-                        ExposureMode::Auto => "Auto",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut post.exposure.mode,
-                            ExposureMode::Manual,
-                            "Manual",
-                        );
-                        ui.selectable_value(&mut post.exposure.mode, ExposureMode::Auto, "Auto");
-                    });
-            });
-            drag_f32(ui, "EV", &mut post.exposure.ev, -16.0..=16.0);
-            drag_f32(ui, "Min EV", &mut post.exposure.min_ev, -16.0..=16.0);
-            drag_f32(ui, "Max EV", &mut post.exposure.max_ev, -16.0..=16.0);
-            drag_f32(ui, "Speed up", &mut post.exposure.speed_up, 0.01..=20.0);
-            drag_f32(ui, "Speed down", &mut post.exposure.speed_down, 0.01..=20.0);
-            drag_f32(
+    effect_section(
+        ui,
+        "Exposure",
+        "pp_exposure",
+        &mut post.exposure.enabled,
+        |ui| {
+            ui.label("Mode");
+            egui::ComboBox::from_id_salt("pp_exposure_mode")
+                .selected_text(match post.exposure.mode {
+                    ExposureMode::Manual => "Manual",
+                    ExposureMode::Auto => "Auto",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut post.exposure.mode, ExposureMode::Manual, "Manual");
+                    ui.selectable_value(&mut post.exposure.mode, ExposureMode::Auto, "Auto");
+                });
+            ui.end_row();
+            slider_f32(ui, "EV", &mut post.exposure.ev, -16.0..=16.0, "");
+            slider_f32(ui, "Min EV", &mut post.exposure.min_ev, -16.0..=16.0, "");
+            slider_f32(ui, "Max EV", &mut post.exposure.max_ev, -16.0..=16.0, "");
+            slider_f32(ui, "Speed up", &mut post.exposure.speed_up, 0.01..=20.0, "");
+            slider_f32(
+                ui,
+                "Speed down",
+                &mut post.exposure.speed_down,
+                0.01..=20.0,
+                "",
+            );
+            slider_f32(
                 ui,
                 "Low percent",
                 &mut post.exposure.low_percent,
                 0.0..=100.0,
+                "%",
             );
-            drag_f32(
+            slider_f32(
                 ui,
                 "High percent",
                 &mut post.exposure.high_percent,
                 0.0..=100.0,
+                "%",
             );
-        });
-    egui::CollapsingHeader::new("Tonemapping")
-        .id_salt("pp_tonemapping")
-        .show(ui, |ui| {
-            ui.checkbox(&mut post.tonemapping.enabled, "Enabled");
-            ui.horizontal(|ui| {
-                ui.label("Tonemapper");
-                egui::ComboBox::from_id_salt("pp_tonemapper")
-                    .selected_text(match post.tonemapping.tonemapper {
-                        Tonemapper::Aces => "ACES",
-                        Tonemapper::Neutral => "Neutral",
-                        Tonemapper::None => "None",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut post.tonemapping.tonemapper,
-                            Tonemapper::Aces,
-                            "ACES",
-                        );
-                        ui.selectable_value(
-                            &mut post.tonemapping.tonemapper,
-                            Tonemapper::Neutral,
-                            "Neutral",
-                        );
-                        ui.selectable_value(
-                            &mut post.tonemapping.tonemapper,
-                            Tonemapper::None,
-                            "None",
-                        );
-                    });
-            });
-        });
-    egui::CollapsingHeader::new("Bloom")
-        .id_salt("pp_bloom")
-        .show(ui, |ui| {
-            ui.checkbox(&mut post.bloom.enabled, "Enabled");
-            drag_f32(ui, "Intensity", &mut post.bloom.intensity, 0.0..=16.0);
-            drag_f32(ui, "Threshold", &mut post.bloom.threshold, 0.0..=16.0);
-            drag_f32(ui, "Knee", &mut post.bloom.knee, 0.0..=1.0);
-            drag_f32(ui, "Scatter", &mut post.bloom.scatter, 0.0..=1.0);
-            ui.horizontal(|ui| {
-                ui.label("Tint");
-                ui.color_edit_button_rgb(&mut post.bloom.tint);
-            });
-        });
-    egui::CollapsingHeader::new("Ambient occlusion")
-        .id_salt("pp_ao")
-        .show(ui, |ui| {
-            ui.checkbox(&mut post.ambient_occlusion.enabled, "Enabled");
-            drag_f32(
+        },
+    );
+    effect_section(
+        ui,
+        "Tonemapping",
+        "pp_tonemapping",
+        &mut post.tonemapping.enabled,
+        |ui| {
+            ui.label("Tonemapper");
+            egui::ComboBox::from_id_salt("pp_tonemapper")
+                .selected_text(match post.tonemapping.tonemapper {
+                    Tonemapper::Aces => "ACES",
+                    Tonemapper::Neutral => "Neutral",
+                    Tonemapper::None => "None",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut post.tonemapping.tonemapper, Tonemapper::Aces, "ACES");
+                    ui.selectable_value(
+                        &mut post.tonemapping.tonemapper,
+                        Tonemapper::Neutral,
+                        "Neutral",
+                    );
+                    ui.selectable_value(&mut post.tonemapping.tonemapper, Tonemapper::None, "None");
+                });
+            ui.end_row();
+        },
+    );
+    effect_section(ui, "Bloom", "pp_bloom", &mut post.bloom.enabled, |ui| {
+        slider_f32(ui, "Intensity", &mut post.bloom.intensity, 0.0..=16.0, "");
+        slider_f32(ui, "Threshold", &mut post.bloom.threshold, 0.0..=16.0, "");
+        slider_f32(ui, "Knee", &mut post.bloom.knee, 0.0..=1.0, "");
+        slider_f32(ui, "Scatter", &mut post.bloom.scatter, 0.0..=1.0, "");
+        ui.label("Tint");
+        ui.color_edit_button_rgb(&mut post.bloom.tint);
+        ui.end_row();
+    });
+    effect_section(
+        ui,
+        "Ambient occlusion",
+        "pp_ao",
+        &mut post.ambient_occlusion.enabled,
+        |ui| {
+            slider_f32_log(
                 ui,
                 "Radius",
                 &mut post.ambient_occlusion.radius,
                 0.001..=100.0,
+                " m",
             );
-            drag_f32(
+            slider_f32(
                 ui,
                 "Intensity",
                 &mut post.ambient_occlusion.intensity,
                 0.0..=4.0,
+                "",
             );
-            drag_f32(
+            slider_f32(
                 ui,
                 "Falloff",
                 &mut post.ambient_occlusion.falloff,
                 0.0..=1.0,
+                "",
             );
-            ui.horizontal(|ui| {
-                ui.label("Quality");
-                egui::ComboBox::from_id_salt("pp_ao_quality")
-                    .selected_text(match post.ambient_occlusion.quality {
-                        AmbientOcclusionQuality::Low => "Low",
-                        AmbientOcclusionQuality::Medium => "Medium",
-                        AmbientOcclusionQuality::High => "High",
-                    })
-                    .show_ui(ui, |ui| {
-                        let quality = &mut post.ambient_occlusion.quality;
-                        ui.selectable_value(quality, AmbientOcclusionQuality::Low, "Low");
-                        ui.selectable_value(quality, AmbientOcclusionQuality::Medium, "Medium");
-                        ui.selectable_value(quality, AmbientOcclusionQuality::High, "High");
-                    });
-            });
-        });
-    egui::CollapsingHeader::new("Color grading")
-        .id_salt("pp_grading")
-        .show(ui, |ui| {
-            ui.checkbox(&mut post.color_grading.enabled, "Enabled");
-            drag_f32(
+            ui.label("Quality");
+            egui::ComboBox::from_id_salt("pp_ao_quality")
+                .selected_text(match post.ambient_occlusion.quality {
+                    AmbientOcclusionQuality::Low => "Low",
+                    AmbientOcclusionQuality::Medium => "Medium",
+                    AmbientOcclusionQuality::High => "High",
+                })
+                .show_ui(ui, |ui| {
+                    let quality = &mut post.ambient_occlusion.quality;
+                    ui.selectable_value(quality, AmbientOcclusionQuality::Low, "Low");
+                    ui.selectable_value(quality, AmbientOcclusionQuality::Medium, "Medium");
+                    ui.selectable_value(quality, AmbientOcclusionQuality::High, "High");
+                });
+            ui.end_row();
+        },
+    );
+    effect_section(
+        ui,
+        "Color grading",
+        "pp_grading",
+        &mut post.color_grading.enabled,
+        |ui| {
+            slider_f32(
                 ui,
                 "Temperature",
                 &mut post.color_grading.temperature,
                 -1.0..=1.0,
+                "",
             );
-            drag_f32(ui, "Tint", &mut post.color_grading.tint, -1.0..=1.0);
-            drag_f32(ui, "Contrast", &mut post.color_grading.contrast, 0.0..=2.0);
-            drag_f32(
+            slider_f32(ui, "Tint", &mut post.color_grading.tint, -1.0..=1.0, "");
+            slider_f32(
+                ui,
+                "Contrast",
+                &mut post.color_grading.contrast,
+                0.0..=2.0,
+                "",
+            );
+            slider_f32(
                 ui,
                 "Saturation",
                 &mut post.color_grading.saturation,
                 0.0..=2.0,
+                "",
             );
             drag_rgb(ui, "Lift", &mut post.color_grading.lift, -1.0..=1.0);
             drag_rgb(ui, "Gamma", &mut post.color_grading.gamma, 0.001..=4.0);
             drag_rgb(ui, "Gain", &mut post.color_grading.gain, 0.0..=4.0);
-            ui.horizontal(|ui| {
-                ui.label("LUT");
-                let current = post.color_grading.lut.as_deref().unwrap_or(NO_LUT);
-                if let Some(chosen) = asset_picker(ui, "pp_grading_lut", current, lut_options) {
-                    post.color_grading.lut = (chosen != NO_LUT).then_some(chosen);
-                }
-            });
-            drag_f32(
+            ui.label("LUT");
+            let current = post.color_grading.lut.as_deref().unwrap_or(NO_LUT);
+            if let Some(chosen) = asset_picker(ui, "pp_grading_lut", current, lut_options) {
+                post.color_grading.lut = (chosen != NO_LUT).then_some(chosen);
+            }
+            ui.end_row();
+            slider_f32(
                 ui,
                 "LUT intensity",
                 &mut post.color_grading.lut_intensity,
                 0.0..=1.0,
+                "",
             );
-        });
-    egui::CollapsingHeader::new("Vignette")
-        .id_salt("pp_vignette")
-        .show(ui, |ui| {
-            ui.checkbox(&mut post.vignette.enabled, "Enabled");
-            drag_f32(ui, "Intensity", &mut post.vignette.intensity, 0.0..=1.0);
-            drag_f32(ui, "Smoothness", &mut post.vignette.smoothness, 0.0..=1.0);
-            drag_f32(ui, "Roundness", &mut post.vignette.roundness, 0.0..=1.0);
-            ui.horizontal(|ui| {
-                ui.label("Color");
-                ui.color_edit_button_rgb(&mut post.vignette.color);
-            });
-        });
-    egui::CollapsingHeader::new("Chromatic aberration")
-        .id_salt("pp_aberration")
-        .show(ui, |ui| {
-            ui.checkbox(&mut post.chromatic_aberration.enabled, "Enabled");
-            drag_f32(
+        },
+    );
+    effect_section(
+        ui,
+        "Vignette",
+        "pp_vignette",
+        &mut post.vignette.enabled,
+        |ui| {
+            slider_f32(ui, "Intensity", &mut post.vignette.intensity, 0.0..=1.0, "");
+            slider_f32(
+                ui,
+                "Smoothness",
+                &mut post.vignette.smoothness,
+                0.0..=1.0,
+                "",
+            );
+            slider_f32(ui, "Roundness", &mut post.vignette.roundness, 0.0..=1.0, "");
+            ui.label("Color");
+            ui.color_edit_button_rgb(&mut post.vignette.color);
+            ui.end_row();
+        },
+    );
+    effect_section(
+        ui,
+        "Chromatic aberration",
+        "pp_aberration",
+        &mut post.chromatic_aberration.enabled,
+        |ui| {
+            slider_f32(
                 ui,
                 "Intensity",
                 &mut post.chromatic_aberration.intensity,
                 0.0..=1.0,
+                "",
             );
-        });
-    egui::CollapsingHeader::new("Film grain")
-        .id_salt("pp_grain")
-        .show(ui, |ui| {
-            ui.checkbox(&mut post.film_grain.enabled, "Enabled");
-            drag_f32(ui, "Intensity", &mut post.film_grain.intensity, 0.0..=1.0);
-            drag_f32(ui, "Response", &mut post.film_grain.response, 0.0..=1.0);
-        });
-    egui::CollapsingHeader::new("Depth of field")
-        .id_salt("pp_dof")
-        .show(ui, |ui| {
-            ui.checkbox(&mut post.depth_of_field.enabled, "Enabled");
-            drag_f32(
+        },
+    );
+    effect_section(
+        ui,
+        "Film grain",
+        "pp_grain",
+        &mut post.film_grain.enabled,
+        |ui| {
+            slider_f32(
+                ui,
+                "Intensity",
+                &mut post.film_grain.intensity,
+                0.0..=1.0,
+                "",
+            );
+            slider_f32(ui, "Response", &mut post.film_grain.response, 0.0..=1.0, "");
+        },
+    );
+    effect_section(
+        ui,
+        "Depth of field",
+        "pp_dof",
+        &mut post.depth_of_field.enabled,
+        |ui| {
+            // Широкие диапазоны — логарифмическая шкала, иначе малые значения не выбрать.
+            slider_f32_log(
                 ui,
                 "Focus distance",
                 &mut post.depth_of_field.focus_distance,
                 0.001..=10_000.0,
+                " m",
             );
-            drag_f32(
+            slider_f32_log(
                 ui,
                 "Aperture",
                 &mut post.depth_of_field.aperture,
                 0.1..=64.0,
+                "",
             );
-            drag_f32(
+            slider_f32_log(
                 ui,
-                "Focal length (mm)",
+                "Focal length",
                 &mut post.depth_of_field.focal_length_mm,
                 1.0..=1000.0,
+                " mm",
             );
-            drag_f32(
+            slider_f32(
                 ui,
-                "Max blur (px)",
+                "Max blur",
                 &mut post.depth_of_field.max_blur_px,
                 0.0..=256.0,
+                " px",
             );
-        });
-    egui::CollapsingHeader::new("Motion blur")
-        .id_salt("pp_motion")
-        .show(ui, |ui| {
-            ui.checkbox(&mut post.motion_blur.enabled, "Enabled");
-            drag_f32(
+        },
+    );
+    effect_section(
+        ui,
+        "Motion blur",
+        "pp_motion",
+        &mut post.motion_blur.enabled,
+        |ui| {
+            slider_f32(
                 ui,
                 "Shutter angle",
                 &mut post.motion_blur.shutter_angle_deg,
                 0.1..=360.0,
+                "°",
             );
-            ui.horizontal(|ui| {
-                ui.label("Samples");
-                ui.add(egui::DragValue::new(&mut post.motion_blur.samples).range(4..=32));
-            });
-            drag_f32(
+            ui.label("Samples");
+            slider(ui, egui::Slider::new(&mut post.motion_blur.samples, 4..=32));
+            ui.end_row();
+            slider_f32(
                 ui,
-                "Max blur (px)",
+                "Max blur",
                 &mut post.motion_blur.max_blur_px,
                 0.0..=256.0,
+                " px",
             );
+        },
+    );
+}
+
+/// Секция эффекта постобработки: флажок Enabled и сетка полей, неактивная при выключенном эффекте.
+fn effect_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    salt: &str,
+    enabled: &mut bool,
+    fields: impl FnOnce(&mut egui::Ui),
+) {
+    egui::CollapsingHeader::new(title)
+        .id_salt(salt)
+        .show(ui, |ui| {
+            ui.checkbox(enabled, "Enabled");
+            ui.add_enabled_ui(*enabled, |ui| {
+                egui::Grid::new((salt, "fields"))
+                    .num_columns(2)
+                    .show(ui, fields);
+            });
         });
 }
 
-fn drag_f32(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(egui::DragValue::new(value).range(range).speed(0.01));
-    });
+/// Строка сетки со слайдером для поля постобработки.
+fn slider_f32(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+) {
+    slider_row(ui, label, egui::Slider::new(value, range).suffix(suffix));
 }
 
+/// Как `slider_f32`, но с логарифмической шкалой для диапазонов в несколько порядков.
+fn slider_f32_log(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+) {
+    slider_row(
+        ui,
+        label,
+        egui::Slider::new(value, range)
+            .logarithmic(true)
+            .custom_formatter(decimals(3))
+            .suffix(suffix),
+    );
+}
+
+/// Строка сетки с тремя каналами R, G, B.
 fn drag_rgb(
     ui: &mut egui::Ui,
     label: &str,
     value: &mut [f32; 3],
     range: std::ops::RangeInclusive<f32>,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        for channel in value.iter_mut() {
-            ui.add(
-                egui::DragValue::new(channel)
-                    .range(range.clone())
-                    .speed(0.01),
-            );
-        }
-    });
+    ui.label(label);
+    ui.horizontal(|ui| channel_fields(ui, value, range, &mut None));
+    ui.end_row();
 }
 
 #[cfg(test)]
@@ -5504,6 +6555,85 @@ mod animation_marker_tests {
                 }
             ]
         );
+        assert!(state.scene.as_mut().unwrap().undo());
+        assert_eq!(
+            state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object(&id)
+                .unwrap()
+                .animator
+                .as_ref()
+                .unwrap(),
+            &original
+        );
+    }
+
+    #[test]
+    fn add_motion_matching_creates_a_valid_entry_and_undo_removes_it() {
+        let mut state = EditorState::new(None);
+        state.scene = Some(EditorScene::new_untitled().unwrap());
+        let id = state
+            .scene
+            .as_mut()
+            .unwrap()
+            .create_object(
+                &NewObject::Mesh(VirtualPath::parse("models/hero.fbx").unwrap(), [0.0; 3]),
+                None,
+            )
+            .unwrap();
+        let original = engine_scene::AnimatorComponent {
+            clips: vec![VirtualPath::parse("anims/walk.fbx").unwrap()],
+            blend_trees: vec![engine_scene::animation::BlendTree {
+                name: "matching1".to_owned(),
+                parameter: "speed".to_owned(),
+                points: vec![engine_scene::animation::BlendTreePoint {
+                    clip: "walk".to_owned(),
+                    threshold: 0.0,
+                }],
+            }],
+            ..engine_scene::AnimatorComponent::new()
+        };
+        state
+            .scene
+            .as_mut()
+            .unwrap()
+            .set_component(&id, Component::Animator(original.clone()))
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        let mut output = render_animator(&ctx, &mut state, &id, 900.0, 0.0, Vec::new());
+        let position = text_position(&output, "Add motion matching");
+        output.textures_delta.clear();
+        click_add_marker(&ctx, &mut state, &id, position);
+
+        let animator = state
+            .scene
+            .as_ref()
+            .unwrap()
+            .object(&id)
+            .unwrap()
+            .animator
+            .clone()
+            .unwrap();
+        assert_eq!(animator.matching.len(), 1);
+        let matching = &animator.matching[0];
+        assert_eq!(matching.name, "matching2", "имя tree занято");
+        assert_eq!(matching.clips[0].clip, "walk");
+        assert_eq!(matching.search_interval, 0.1);
+
+        let mut output = render_animator(&ctx, &mut state, &id, 900.0, 2.0, Vec::new());
+        for label in [
+            "Search interval",
+            "Blend time",
+            "Velocity",
+            "Add matching clip",
+        ] {
+            text_position(&output, label);
+        }
+        output.textures_delta.clear();
+
         assert!(state.scene.as_mut().unwrap().undo());
         assert_eq!(
             state

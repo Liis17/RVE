@@ -550,10 +550,14 @@ mod tests {
         result
             .paths
             .insert(VirtualPath::parse("look.PostProcess").unwrap());
+        result
+            .paths
+            .insert(VirtualPath::parse("terrain/Upper-Island.RVETERRAIN").unwrap());
         assert_eq!(result.fbx_paths().count(), 1);
         assert_eq!(result.png_paths().count(), 1);
         assert_eq!(result.camera_settings_paths().count(), 1);
         assert_eq!(result.post_process_paths().count(), 1);
+        assert_eq!(result.paths_with_extension("rveterrain").count(), 1);
     }
 
     #[test]

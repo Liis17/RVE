@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 const OGG_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/tone_mono_22050.ogg");
 

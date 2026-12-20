@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
+/// Keep UV frequencies positive and bounded, including hand-edited materials.
+pub const TEXTURE_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.01..=100.0;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialAsset {
@@ -30,6 +33,9 @@ pub struct MaterialAsset {
     pub double_sided: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub properties: BTreeMap<String, toml::Value>,
+    /// Frequency per texture property. Absent entries repeat once per UV tile.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub texture_scales: BTreeMap<String, f32>,
 }
 
 impl Default for MaterialAsset {
@@ -40,6 +46,7 @@ impl Default for MaterialAsset {
             alpha_cutoff: 0.5,
             double_sided: false,
             properties: BTreeMap::new(),
+            texture_scales: BTreeMap::new(),
         }
     }
 }
@@ -78,6 +85,15 @@ impl MaterialAsset {
                 field_line(source, "alpha_cutoff"),
                 "alpha_cutoff должен быть конечным и находиться в диапазоне [0, 1]",
             ));
+        }
+        for (key, scale) in &self.texture_scales {
+            if !TEXTURE_SCALE_RANGE.contains(scale) {
+                return Err(MaterialAssetError::new(
+                    path,
+                    None,
+                    format!("texture_scales.{key}: expected a finite value in [0.01, 100]"),
+                ));
+            }
         }
         for (key, value) in &self.properties {
             match value {
@@ -136,6 +152,7 @@ impl MaterialAsset {
         let mut uniforms = [[0.0; 4]; 16];
         let mut textures: [Option<(VirtualPath, ShaderColorSpace)>; 8] =
             std::array::from_fn(|_| None);
+        let mut texture_scales = [1.0; 8];
         let mut warnings = Vec::new();
         let mut lit = schema.builtin_lit.then_some(LitValues::default());
         let mut used = BTreeSet::new();
@@ -170,6 +187,12 @@ impl MaterialAsset {
                     let resolved = supplied_path.or(default);
                     if let Some(slot) = textures.get_mut(layout.slot) {
                         *slot = resolved.map(|path| (path, color_space));
+                        texture_scales[layout.slot] = self
+                            .texture_scales
+                            .get(&property.name)
+                            .copied()
+                            .filter(|scale| TEXTURE_SCALE_RANGE.contains(scale))
+                            .unwrap_or(1.0);
                     }
                 }
                 kind => {
@@ -207,6 +230,7 @@ impl MaterialAsset {
         ResolvedMaterialAsset {
             uniforms,
             textures,
+            texture_scales,
             lit,
             alpha: ResolvedAlpha {
                 mode: self.alpha_mode,
@@ -233,6 +257,9 @@ pub struct LitValues {
     pub opacity: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
+    pub height_scale: f32,
+    pub wetness: f32,
+    pub ripple_strength: f32,
 }
 
 impl Default for LitValues {
@@ -245,6 +272,9 @@ impl Default for LitValues {
             opacity: 1.0,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
+            height_scale: 0.04,
+            wetness: 0.0,
+            ripple_strength: 0.0,
         }
     }
 }
@@ -259,6 +289,11 @@ impl LitValues {
             "opacity" if values.len() == 1 => self.opacity = values[0],
             "normal_scale" if values.len() == 1 => self.normal_scale = values[0],
             "occlusion_strength" if values.len() == 1 => self.occlusion_strength = values[0],
+            "wetness" if values.len() == 1 => self.wetness = values[0].clamp(0.0, 1.0),
+            "ripple_strength" if values.len() == 1 => {
+                self.ripple_strength = values[0].clamp(0.0, 1.0)
+            }
+            "height_scale" if values.len() == 1 => self.height_scale = values[0].clamp(0.0, 0.2),
             _ => {}
         }
     }
@@ -268,6 +303,7 @@ impl LitValues {
 pub struct ResolvedMaterialAsset {
     pub uniforms: [[f32; 4]; 16],
     pub textures: [Option<(VirtualPath, ShaderColorSpace)>; 8],
+    pub texture_scales: [f32; 8],
     pub lit: Option<LitValues>,
     pub alpha: ResolvedAlpha,
     pub double_sided: bool,
@@ -393,6 +429,46 @@ mod tests {
     }
 
     #[test]
+    fn per_slot_texture_scales_round_trip_and_leave_parallax_depth_unchanged() {
+        let legacy = MaterialAsset::parse(
+            "legacy.rvemat",
+            "[properties]\nbase_color_texture='/tile.png'\nheight_scale=0.07\n",
+        )
+        .unwrap();
+        let schema = ShaderSchema::lit();
+        assert_eq!(legacy.resolve(&schema).texture_scales, [1.0; 8]);
+        let mut edited = legacy.clone();
+        for (name, scale) in [
+            ("base_color_texture", 2.0),
+            ("normal_texture", 0.5),
+            ("height_texture", 4.0),
+        ] {
+            edited.texture_scales.insert(name.to_owned(), scale);
+        }
+        let reopened = MaterialAsset::parse("saved.rvemat", &edited.to_toml().unwrap()).unwrap();
+        assert_eq!(reopened, edited);
+        let resolved = reopened.resolve(&schema);
+        assert_eq!(
+            resolved.texture_scales,
+            [2.0, 1.0, 0.5, 1.0, 1.0, 1.0, 1.0, 4.0]
+        );
+        assert_eq!(
+            resolved.lit.unwrap().height_scale,
+            legacy.resolve(&schema).lit.unwrap().height_scale
+        );
+        assert_eq!(reopened.dependencies(), legacy.dependencies());
+        for invalid in ["0", "-1", "101", "nan", "inf"] {
+            assert!(
+                MaterialAsset::parse(
+                    "invalid.rvemat",
+                    &format!("[texture_scales]\nbase_color_texture={invalid}")
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn resolves_lit_defaults_values_textures_and_preserves_unknown_keys() {
         let source = "shader=\"/shaders/custom.rveshader\"\nalpha_mode=\"mask\"\nalpha_cutoff=0.25\n[properties]\nbase_color=[0.2,0.4,0.6]\nmetallic=0.7\nbase_color_texture=\"/textures/albedo.png\"\nunknown=\"/textures/unused.png\"\n";
         let material = MaterialAsset::parse("/materials/test.rvemat", source).unwrap();
@@ -418,6 +494,145 @@ mod tests {
                 .iter()
                 .any(|path| path.as_str() == "textures/unused.png")
         );
+    }
+
+    #[test]
+    fn lit_resolves_separate_roughness_and_metallic_maps_as_linear_textures() {
+        let source = "[properties]\nroughness_texture=\"/textures/rough.png\"\nmetallic_texture=\"/textures/metal.png\"\n";
+        let material = MaterialAsset::parse("/materials/pbr.rvemat", source).unwrap();
+        let schema = ShaderSchema::lit();
+        let resolved = material.resolve(&schema);
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+        let slot = |name: &str| {
+            schema
+                .properties
+                .iter()
+                .find(|layout| layout.property.name == name)
+                .unwrap()
+                .slot
+        };
+        for (name, path) in [
+            ("roughness_texture", "textures/rough.png"),
+            ("metallic_texture", "textures/metal.png"),
+        ] {
+            let (texture, color_space) = resolved.textures[slot(name)].as_ref().unwrap();
+            assert_eq!(texture.as_str(), path);
+            assert_eq!(*color_space, ShaderColorSpace::Linear);
+        }
+        assert_eq!(slot("roughness_texture"), 5);
+        assert_eq!(slot("metallic_texture"), 6);
+    }
+
+    #[test]
+    fn height_map_round_trips_as_an_optional_linear_dependency() {
+        let schema = ShaderSchema::lit();
+        let path = "/textures/brick_wall_disp_4k.png";
+        let map = schema
+            .properties
+            .iter()
+            .find(|p| p.property.name == "height_texture")
+            .unwrap();
+        let scale = schema
+            .properties
+            .iter()
+            .find(|p| p.property.name == "height_scale")
+            .unwrap();
+        assert_eq!(
+            (map.slot, map.property.color_space),
+            (7, Some(ShaderColorSpace::Linear))
+        );
+        assert_eq!(
+            (scale.property.min, scale.property.max),
+            (Some(0.0), Some(0.2))
+        );
+        for (stored, expected) in [(0.0, 0.0), (0.075, 0.075), (-0.01, 0.0), (1.0, 0.2)] {
+            let input =
+                format!("[properties]\nheight_texture='{path}'\nheight_scale={stored:.3}\n");
+            let asset = MaterialAsset::parse("wall.rvemat", &input).unwrap();
+            let saved = MaterialAsset::parse("wall.rvemat", &asset.to_toml().unwrap()).unwrap();
+            assert_eq!(saved, asset);
+            assert_eq!(
+                saved.dependencies(),
+                vec![VirtualPath::parse(path).unwrap()]
+            );
+            let resolved = saved.resolve(&schema);
+            assert!(resolved.warnings.is_empty());
+            assert_eq!(resolved.lit.unwrap().height_scale, expected);
+            assert_eq!(
+                resolved.textures[map.slot],
+                Some((VirtualPath::parse(path).unwrap(), ShaderColorSpace::Linear))
+            );
+        }
+
+        let old = MaterialAsset::parse("old.rvemat", "[properties]\nroughness=0.8\n").unwrap();
+        let old_saved = old.to_toml().unwrap();
+        assert!(!old_saved.contains("height"));
+        let resolved = old.resolve(&schema);
+        assert!(resolved.warnings.is_empty());
+        assert_eq!(resolved.textures[map.slot], None);
+        assert_eq!(resolved.lit.unwrap().height_scale, 0.04);
+    }
+
+    #[test]
+    fn lit_wetness_schema_roundtrip_and_legacy_default() {
+        let schema = ShaderSchema::lit();
+        let property = &schema
+            .properties
+            .iter()
+            .find(|p| p.property.name == "wetness")
+            .unwrap()
+            .property;
+        assert_eq!((property.min, property.max), (Some(0.0), Some(1.0)));
+        assert_eq!(
+            MaterialAsset::default()
+                .resolve(&schema)
+                .lit
+                .unwrap()
+                .wetness,
+            0.0
+        );
+        for (value, expected) in [
+            (-1.0, 0.0),
+            (0.25, 0.25),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (2.0, 1.0),
+        ] {
+            let asset =
+                MaterialAsset::parse("tile.rvemat", &format!("[properties]\nwetness={value:.3}"))
+                    .unwrap();
+            let read = MaterialAsset::parse("tile.rvemat", &asset.to_toml().unwrap()).unwrap();
+            assert_eq!(asset, read);
+            assert_eq!(read.resolve(&schema).lit.unwrap().wetness, expected);
+            assert!(read.dependencies().is_empty());
+        }
+    }
+
+    #[test]
+    fn ripple_strength_is_optional_for_wet_materials_and_round_trips() {
+        let schema = ShaderSchema::lit();
+        let legacy = MaterialAsset::parse("tile.rvemat", "[properties]\nwetness=0.75").unwrap();
+        let before = legacy.resolve(&schema);
+        assert!(before.warnings.is_empty());
+        assert_eq!(before.lit.unwrap().ripple_strength, 0.0);
+        assert_eq!(before.lit.unwrap().wetness, 0.75);
+        for (input, expected) in [(-1.0, 0.0), (0.5, 0.5), (1.0, 1.0), (2.0, 1.0)] {
+            let doc = MaterialAsset::parse(
+                "tile.rvemat",
+                &format!("[properties]\nwetness=0.75\nripple_strength={input:.2}"),
+            )
+            .unwrap();
+            let reparsed = MaterialAsset::parse("tile.rvemat", &doc.to_toml().unwrap()).unwrap();
+            assert_eq!(doc, reparsed);
+            let values = reparsed.resolve(&schema).lit.unwrap();
+            assert_eq!(values.ripple_strength, expected);
+            assert_eq!(values.wetness, 0.75);
+            assert_eq!(reparsed.dependencies(), legacy.dependencies());
+        }
+        let error =
+            MaterialAsset::parse("tile.rvemat", "[properties]\nripple_strength=nan").unwrap_err();
+        assert_eq!(error.line, Some(2));
+        assert!(error.message.contains("ripple_strength"));
     }
 
     #[test]

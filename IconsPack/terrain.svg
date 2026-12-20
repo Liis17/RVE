@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Terrain">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#97F3D1"/>
+      <stop offset="1" stop-color="#3BC99B"/>
+    </linearGradient>
+  </defs>
+  <g color="#64DDB6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8 48H56" stroke="currentColor" stroke-width="3.5"/>
+    <path d="M9 44 23 23Q24 21 26 23L34 34 40 27Q41 25 43 27L55 44Z" fill="url(#tone)"/>
+    <path d="M16 34 23 23Q24 21 26 23L33 33 26 29 23 33 21 30Z" fill="#C2F8E4"/>
+  </g>
+</svg>

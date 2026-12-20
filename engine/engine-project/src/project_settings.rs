@@ -253,16 +253,119 @@ impl SaveSettings {
     }
 }
 
-/// Звуковые настройки проекта: `[audio] mono_output = true` сводит весь вывод к моно.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Звуковые настройки проекта: `[audio]` задаёт вывод, Steam Audio и режим пространственного звука.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AudioSettings {
     pub mono_output: bool,
+    /// Relative library path inside the project for Windows x64.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steam_audio_windows: Option<String>,
+    /// Relative library path inside the project for macOS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steam_audio_macos: Option<String>,
+    /// Spatial output mode; omitted when it uses the default HRTF mode.
+    #[serde(skip_serializing_if = "AudioSpatializer::is_default")]
+    pub spatializer: AudioSpatializer,
+    /// Distance in meters around an acoustic group's shapes inside which an `auto` group uses
+    /// its detail shapes; `None` uses the engine default (2 m).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acoustic_group_margin: Option<f32>,
 }
+
+/// Upper bound of `[audio] acoustic_group_margin`, in meters.
+pub const MAX_ACOUSTIC_GROUP_MARGIN: f32 = 1_000.0;
 
 impl AudioSettings {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Resolves the current platform's Steam Audio path while keeping it inside the project.
+    pub fn steam_audio_library_path(&self, project_root: &Path) -> Result<Option<PathBuf>, String> {
+        let configured = if cfg!(windows) {
+            self.steam_audio_windows.as_deref()
+        } else if cfg!(target_os = "macos") {
+            self.steam_audio_macos.as_deref()
+        } else {
+            None
+        };
+        let Some(configured) = configured else {
+            return Ok(None);
+        };
+        let relative = Path::new(configured);
+        if !is_relative_project_path(configured) {
+            return Err(format!(
+                "audio Steam Audio library path {configured:?} must stay inside the project"
+            ));
+        }
+        let candidate = project_root.join(relative);
+        let canonical_root = fs::canonicalize(project_root)
+            .map_err(|error| format!("Steam Audio project root: {error}"))?;
+        let resolved = if candidate.exists() {
+            fs::canonicalize(&candidate)
+                .map_err(|error| format!("Steam Audio library path: {error}"))?
+        } else {
+            let mut ancestor = candidate.as_path();
+            while !ancestor.exists() {
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    "Steam Audio library path has no existing project ancestor".to_owned()
+                })?;
+            }
+            let canonical_ancestor = fs::canonicalize(ancestor)
+                .map_err(|error| format!("Steam Audio library path: {error}"))?;
+            canonical_ancestor.join(
+                candidate
+                    .strip_prefix(ancestor)
+                    .map_err(|error| format!("Steam Audio library path: {error}"))?,
+            )
+        };
+        if !resolved.starts_with(&canonical_root) {
+            return Err(format!(
+                "audio Steam Audio library path {configured:?} resolves outside the project"
+            ));
+        }
+        Ok(Some(resolved))
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (name, path) in [
+            ("audio.steam_audio_windows", &self.steam_audio_windows),
+            ("audio.steam_audio_macos", &self.steam_audio_macos),
+        ] {
+            if let Some(path) = path
+                && !is_relative_project_path(path)
+            {
+                return Err(format!(
+                    "{name} должен быть относительным путём внутри каталога проекта"
+                ));
+            }
+        }
+        if let Some(margin) = self.acoustic_group_margin
+            && !(margin.is_finite() && (0.0..=MAX_ACOUSTIC_GROUP_MARGIN).contains(&margin))
+        {
+            return Err(format!(
+                "audio.acoustic_group_margin должен быть числом от 0 до {MAX_ACOUSTIC_GROUP_MARGIN}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Spatial output mode selected by the project.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioSpatializer {
+    /// HRTF output, intended for headphones.
+    #[default]
+    Hrtf,
+    /// Speaker panning.
+    Panning,
+}
+
+impl AudioSpatializer {
+    fn is_default(&self) -> bool {
+        *self == Self::Hrtf
     }
 }
 
@@ -455,6 +558,7 @@ impl ProjectSettings {
         self.input.validate()?;
         self.tags.validate()?;
         self.layers.validate()?;
+        self.audio.validate()?;
         if let Some(localization) = &self.localization {
             localization.validate()?;
         }
@@ -621,7 +725,10 @@ fn default_background_tick_hz() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{NetworkSettings, PhysicsSettings, ProjectSettings, RuntimeSettings, SaveSettings};
+    use super::{
+        AudioSpatializer, NetworkSettings, PhysicsSettings, ProjectSettings, RuntimeSettings,
+        SaveSettings,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1072,6 +1179,90 @@ mod tests {
         let unknown =
             ProjectSettings::parse(&format!("{}\n[window]\nvsync = true\n", project(SCENE)));
         assert!(unknown.unwrap_err().contains("vsync"));
+    }
+
+    #[test]
+    fn audio_settings_default_to_hrtf_and_round_trip_project_library_paths() {
+        const SCENE: &str = "[[scenes]]\npath = \"scene.rvescene\"\n";
+        let defaults = ProjectSettings::parse(&project(SCENE)).unwrap();
+        assert_eq!(defaults.audio.spatializer, AudioSpatializer::Hrtf);
+        assert!(defaults.audio.steam_audio_windows.is_none());
+        assert!(defaults.audio.steam_audio_macos.is_none());
+        assert!(!defaults.to_toml().unwrap().contains("[audio]"));
+
+        let settings = ProjectSettings::parse(&format!(
+            "{}\n[audio]\nsteam_audio_windows = \"vendor/phonon.dll\"\nsteam_audio_macos = \"vendor/libphonon.dylib\"\nspatializer = \"panning\"\n",
+            project(SCENE)
+        ))
+        .unwrap();
+        assert_eq!(
+            settings.audio.steam_audio_windows.as_deref(),
+            Some("vendor/phonon.dll")
+        );
+        assert_eq!(
+            settings.audio.steam_audio_macos.as_deref(),
+            Some("vendor/libphonon.dylib")
+        );
+        assert_eq!(settings.audio.spatializer, AudioSpatializer::Panning);
+        assert_eq!(
+            ProjectSettings::parse(&settings.to_toml().unwrap()).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn acoustic_group_margin_is_optional_and_range_checked() {
+        const SCENE: &str = "[[scenes]]\npath = \"scene.rvescene\"\n";
+        let defaults = ProjectSettings::parse(&project(SCENE)).unwrap();
+        assert_eq!(defaults.audio.acoustic_group_margin, None);
+        let settings = ProjectSettings::parse(&format!(
+            "{}\n[audio]\nacoustic_group_margin = 3.5\n",
+            project(SCENE)
+        ))
+        .unwrap();
+        assert_eq!(settings.audio.acoustic_group_margin, Some(3.5));
+        for value in ["-1.0", "nan", "1000.5"] {
+            let error = ProjectSettings::parse(&format!(
+                "{}\n[audio]\nacoustic_group_margin = {value}\n",
+                project(SCENE)
+            ))
+            .unwrap_err();
+            assert!(
+                error.contains("audio.acoustic_group_margin"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_settings_reject_paths_outside_the_project_and_unknown_spatializers() {
+        const SCENE: &str = "[[scenes]]\npath = \"scene.rvescene\"\n";
+        for (field, path) in [
+            ("steam_audio_windows", "../phonon.dll"),
+            ("steam_audio_windows", "C:/phonon.dll"),
+            ("steam_audio_macos", "/usr/lib/libphonon.dylib"),
+            ("steam_audio_macos", ""),
+        ] {
+            let error = ProjectSettings::parse(&format!(
+                "{}\n[audio]\n{field} = {path:?}\n",
+                project(SCENE)
+            ))
+            .unwrap_err();
+            assert!(
+                error.contains(&format!("audio.{field}")),
+                "{path:?}: {error}"
+            );
+        }
+
+        let error = ProjectSettings::parse(&format!(
+            "{}\n[audio]\nspatializer = \"surround\"\n",
+            project(SCENE)
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains("hrtf") && error.contains("panning"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -32,6 +32,12 @@ impl Renderer {
         for (viewport, frame) in scenes {
             validate_debug_view(frame.debug_view, self.capabilities.wireframe)?;
             validate_draws(frame.draws, &self.meshes, &self.materials)?;
+            terrain::validate_terrain_frames(frame.terrains, |id| {
+                self.terrains
+                    .resources
+                    .get(id.0)
+                    .is_some_and(Option::is_some)
+            })?;
             self.validate_screen_shaders(&frame.view.screen_shaders)?;
             self.validate_color_lut(&frame.view.post)?;
             self.validate_skin_draws(frame)?;
@@ -121,6 +127,7 @@ impl Renderer {
         let uploads_started = Instant::now();
         self.poll_uploads()?;
         self.flush_uploads()?;
+        self.complete_frame_slot(frame_slot);
         let uploads = uploads_started.elapsed();
         let mut cpu = RenderCpuTimings {
             prepare,
@@ -246,11 +253,13 @@ impl Renderer {
                 }
             }
         }
-        let swapchain = self.swapchain.as_ref().ok_or(RenderError::InvalidState(
-            "swapchain отсутствует после создания",
-        ))?;
-        let swapchain_handle = swapchain.handle;
-        let swapchain_image_count = swapchain.images.len();
+        let (swapchain_handle, swapchain_image_count) = self
+            .swapchain
+            .as_ref()
+            .map(|swapchain| (swapchain.handle, swapchain.images.len()))
+            .ok_or(RenderError::InvalidState(
+                "swapchain отсутствует после создания",
+            ))?;
         let queue = self.queue;
         let image_set_layout = self.texture_set_layout()?;
         let post_set_layout = self.post_set_layout()?;
@@ -387,14 +396,6 @@ impl Renderer {
         let taa_pipeline_layout = self
             .taa_pipeline_layout
             .ok_or(RenderError::InvalidState("TAA pipeline layout отсутствует"))?;
-        let shadow_image = self
-            .shadow_image
-            .as_ref()
-            .ok_or(RenderError::InvalidState("shadow map отсутствует"))?;
-        let local_shadow_image = self
-            .local_shadow_image
-            .as_ref()
-            .ok_or(RenderError::InvalidState("local shadow map отсутствует"))?;
         for (viewport, frame) in scenes {
             let extent = self.viewports[viewport.0]
                 .as_ref()
@@ -655,6 +656,15 @@ impl Renderer {
             draws.push((*draw, set, image_is_linear));
         }
         let swapchain_draws = swapchain_start..draws.len();
+        let terrain_sources = rendered
+            .iter()
+            .map(|entry| TerrainFrameSource {
+                frame: entry.1,
+                local_shadow_matrices: entry.9,
+                culling_padding: [entry.2.jitter_ndc[0].abs(), entry.2.jitter_ndc[1].abs()],
+            })
+            .collect::<Vec<_>>();
+        let terrain_draws = self.prepare_terrain_views(&terrain_sources, frame_slot)?;
 
         let acquire_started = Instant::now();
         let acquired = match acquire_image(
@@ -682,6 +692,9 @@ impl Renderer {
                 submitted: false,
             });
         };
+        let swapchain = self.swapchain.as_ref().ok_or(RenderError::InvalidState(
+            "swapchain отсутствует после acquire",
+        ))?;
         let swapchain_image = swapchain.images[image_index];
         let swapchain_view = swapchain.views[image_index];
         let swapchain_extent = swapchain.extent;
@@ -729,6 +742,14 @@ impl Renderer {
             self.physical_device,
             rendered.iter().map(|entry| entry.1.draws),
         )?;
+        let shadow_image = self
+            .shadow_image
+            .as_ref()
+            .ok_or(RenderError::InvalidState("shadow map отсутствует"))?;
+        let local_shadow_image = self
+            .local_shadow_image
+            .as_ref()
+            .ok_or(RenderError::InvalidState("local shadow map отсутствует"))?;
         let mut gpu_layout = GpuProfileLayout::default();
         let bloom_pipelines = self.bloom_pipelines;
         let exposure_pipelines = self.exposure_pipelines;
@@ -780,6 +801,8 @@ impl Renderer {
                             local_pipeline: local_shadow_pipeline,
                             pipeline_layout,
                             frame_set: *frame_set,
+                            environment_set: *environment_set,
+                            terrain: &terrain_draws[index],
                             meshes: &self.meshes,
                             materials: &self.materials,
                             draws: frame.draws,
@@ -857,6 +880,7 @@ impl Renderer {
                                 frame.camera.projection[0][0],
                                 frame.camera.projection[1][1],
                             ],
+                            terrain: &terrain_draws[index],
                             particles: particle_pipelines.map(|pipelines| ParticlePass {
                                 works: &particle_works[index],
                                 pipelines,
@@ -1301,6 +1325,10 @@ impl Renderer {
             timings: &mut cpu,
             temporal_submissions: &temporal_submissions,
             capture_submissions,
+            terrain_ids: scenes
+                .iter()
+                .flat_map(|(_, frame)| frame.terrains.iter().map(|terrain| terrain.id))
+                .collect(),
             shadow_layout,
             local_shadow_layout,
             skin: skin_plan.as_ref(),

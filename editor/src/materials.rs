@@ -13,6 +13,21 @@ use engine_scene::{
 };
 use std::collections::HashMap;
 
+#[derive(Clone, Debug, Default)]
+struct MaterialHistory {
+    undo: Vec<MaterialAsset>,
+    redo: Vec<MaterialAsset>,
+}
+
+impl MaterialHistory {
+    fn push(stack: &mut Vec<MaterialAsset>, value: MaterialAsset) {
+        if stack.len() >= 32 {
+            stack.remove(0);
+        }
+        stack.push(value);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CachedMaterial {
     pub asset: Option<MaterialAsset>,
@@ -20,6 +35,7 @@ pub struct CachedMaterial {
     pub draft: Option<MaterialAsset>,
     pub revision: u64,
     pub error: Option<String>,
+    history: MaterialHistory,
 }
 
 impl CachedMaterial {
@@ -48,6 +64,41 @@ pub struct MaterialLibrary {
 }
 
 impl MaterialLibrary {
+    pub fn remap_paths(&mut self, remap: &crate::asset_refs::PathRemap) {
+        self.materials = std::mem::take(&mut self.materials)
+            .into_iter()
+            .map(|(path, mut entry)| {
+                for material in [entry.asset.as_mut(), entry.draft.as_mut()]
+                    .into_iter()
+                    .flatten()
+                    .chain(entry.history.undo.iter_mut())
+                    .chain(entry.history.redo.iter_mut())
+                {
+                    if let Some(shader) = &mut material.shader
+                        && let Some(path) =
+                            remap.map_asset_path(shader.as_str().trim_start_matches('/'))
+                        && let Ok(mapped) = engine_files::VirtualPath::parse(&path)
+                    {
+                        *shader = mapped;
+                    }
+                    for property in material.properties.values_mut() {
+                        if let toml::Value::String(path) = property {
+                            let mapped = if path.starts_with('/') {
+                                remap.map(path)
+                            } else {
+                                remap.map_asset_path(path)
+                            };
+                            if let Some(mapped) = mapped {
+                                *path = mapped;
+                            }
+                        }
+                    }
+                }
+                (remap.map_asset_path(&path).unwrap_or(path), entry)
+            })
+            .collect();
+    }
+
     pub fn refresh_all(&mut self, project: &OpenProject, entries: &[AssetEntry]) {
         let mut materials = Vec::new();
         let mut shaders = Vec::new();
@@ -120,6 +171,39 @@ impl MaterialLibrary {
         entry.draft = Some(draft);
     }
 
+    pub fn history_value(&self, path: &str, redo: bool) -> Option<&MaterialAsset> {
+        let entry = self.materials.get(path)?;
+        if redo {
+            entry.history.redo.last()
+        } else {
+            entry.history.undo.last()
+        }
+    }
+
+    pub fn accept_history(&mut self, path: &str, asset: MaterialAsset, redo: bool) {
+        let Some(entry) = self.materials.get_mut(path) else {
+            return;
+        };
+        if let Some(old) = entry.asset.take() {
+            if redo {
+                entry.history.redo.pop();
+                MaterialHistory::push(&mut entry.history.undo, old);
+            } else {
+                entry.history.undo.pop();
+                MaterialHistory::push(&mut entry.history.redo, old);
+            }
+        }
+        self.next_revision = self
+            .next_revision
+            .max(entry.revision)
+            .wrapping_add(1)
+            .max(1);
+        entry.revision = self.next_revision;
+        entry.asset = Some(asset);
+        entry.draft = None;
+        entry.error = None;
+    }
+
     /// Marks an atomically written material as committed and clears its in-memory draft.
     pub fn mark_material_saved(&mut self, path: &str, asset: MaterialAsset) {
         let Some(entry) = self.materials.get_mut(path) else {
@@ -133,7 +217,12 @@ impl MaterialLibrary {
                 .max(1);
             entry.revision = self.next_revision;
         }
-        entry.asset = Some(asset);
+        if let Some(old) = entry.asset.replace(asset.clone())
+            && old != asset
+        {
+            MaterialHistory::push(&mut entry.history.undo, old);
+            entry.history.redo.clear();
+        }
         entry.draft = None;
         entry.error = None;
     }
@@ -150,6 +239,7 @@ impl MaterialLibrary {
                 draft: None,
                 revision,
                 error: None,
+                history: MaterialHistory::default(),
             });
         match source.and_then(|source| {
             MaterialAsset::parse(path, &source)
@@ -161,6 +251,7 @@ impl MaterialLibrary {
                 if source_changed {
                     entry.revision = revision;
                     entry.draft = None;
+                    entry.history = MaterialHistory::default();
                 } else if entry.draft.as_ref() == Some(&asset) {
                     entry.draft = None;
                 }
@@ -311,6 +402,7 @@ mod tests {
                 draft: None,
                 revision: 1,
                 error: None,
+                history: MaterialHistory::default(),
             },
         );
         let mut draft = committed.clone();

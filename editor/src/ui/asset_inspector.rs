@@ -1,27 +1,1025 @@
-//! Inspector for `.rvemat` and `.rveshader` project assets.
+//! Inspector for files and folders selected in Project: materials and shaders, physics
+//! materials, camera settings, post-processing and a summary with actions for other assets.
 
 use crate::assets_fs::AssetKind;
+use crate::icons::{file_icon, folder_icon};
 use crate::materials::{material_to_toml_value, shader_schema, sorted_paths};
-use crate::state::EditorState;
+use crate::project::OpenProject;
+use crate::state::{Action, AssetDrag, EditorState};
 use engine_files::VirtualPath;
 use engine_scene::{
-    MaterialAlphaMode, MaterialAsset, ShaderProperty, ShaderPropertyDefault, ShaderPropertyKind,
+    AcousticMaterialAsset, AcousticMaterialPreset, CameraSettings, CombineMode, MaterialAlphaMode,
+    MaterialAsset, PhysicsMaterialSettings, PostProcessSettings, ShaderProperty,
+    ShaderPropertyDefault, ShaderPropertyKind,
 };
-use std::collections::BTreeSet;
+use engine_terrain::{
+    DEFAULT_TERRAIN_HEIGHT_BLEND_DEPTH, DEFAULT_TERRAIN_TRIPLANAR_THRESHOLD, MAX_TERRAIN_LAYERS,
+    TerrainDesc, TerrainLayer, TerrainRenderSettings, TerrainTileVariation,
+    TerrainVariationProjections, minimum_lod_base_distance,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Файл настроек, открытый в Inspector: значения прочитаны с диска при выборе в Project.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssetEdit {
+    pub path: String,
+    /// Ошибка чтения или разбора показывается в Inspector вместо полей.
+    pub data: Result<AssetData, String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssetData {
+    /// Каждое изменение сразу записывается в файл.
+    PhysicsMaterial(PhysicsMaterialSettings),
+    /// Черновик записывается кнопкой Save, чтобы мир не пересобирался на каждом кадре drag.
+    CameraSettings {
+        saved: CameraSettings,
+        draft: CameraSettings,
+    },
+    PostProcess {
+        saved: PostProcessSettings,
+        draft: Box<PostProcessSettings>,
+    },
+    /// Черновик .rveacoustic сохраняется явно, чтобы не менять материал во время редактирования.
+    AcousticMaterial {
+        saved: AcousticMaterialDraft,
+        draft: AcousticMaterialDraft,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AcousticMaterialDraft {
+    Preset(AcousticMaterialPreset),
+    Explicit(AcousticMaterialAsset),
+}
+
+impl AssetEdit {
+    /// Читает файл настроек; для остальных видов ресурсов — `None`.
+    pub fn load(project: &OpenProject, path: &str) -> Option<Self> {
+        if is_acoustic_material_path(path) {
+            let data = project.read_text(path).and_then(|source| {
+                load_acoustic_material(path, &source)
+                    .map(|material| AssetData::AcousticMaterial {
+                        saved: material.clone(),
+                        draft: material,
+                    })
+                    .map_err(|error| error.to_string())
+            });
+            return Some(Self {
+                path: path.to_owned(),
+                data,
+            });
+        }
+        let kind = AssetKind::of(path);
+        if !matches!(
+            kind,
+            AssetKind::PhysicsMaterial | AssetKind::CameraSettings | AssetKind::PostProcess
+        ) {
+            return None;
+        }
+        let data = project.read_text(path).and_then(|source| match kind {
+            AssetKind::PhysicsMaterial => PhysicsMaterialSettings::parse(path, &source)
+                .map(AssetData::PhysicsMaterial)
+                .map_err(|error| error.to_string()),
+            AssetKind::CameraSettings => CameraSettings::parse(path, &source)
+                .map(|saved| AssetData::CameraSettings {
+                    saved,
+                    draft: saved,
+                })
+                .map_err(|error| error.to_string()),
+            _ => PostProcessSettings::parse(path, &source)
+                .map(|saved| AssetData::PostProcess {
+                    draft: Box::new(saved.clone()),
+                    saved,
+                })
+                .map_err(|error| error.to_string()),
+        });
+        Some(Self {
+            path: path.to_owned(),
+            data,
+        })
+    }
+}
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    let is_dir = super::project_panel::find_folder(&state.asset_tree, path).is_some();
+    let kind = AssetKind::of(path);
     egui::ScrollArea::vertical()
         .auto_shrink(false)
-        .show(ui, |ui| match AssetKind::of(path) {
+        .show(ui, |ui| match kind {
+            _ if is_dir => show_folder(ui, state, path),
+            _ if is_acoustic_material_path(path) => {
+                asset_header(ui, state, path, kind);
+                show_acoustic_material_settings(ui, state, path);
+            }
             AssetKind::Material => show_material(ui, state, path),
             AssetKind::Shader => show_shader(ui, state, path),
+            AssetKind::Terrain => {
+                asset_header(ui, state, path, kind);
+                show_terrain_manifest(ui, state, path);
+            }
+            AssetKind::PhysicsMaterial | AssetKind::CameraSettings | AssetKind::PostProcess => {
+                asset_header(ui, state, path, kind);
+                show_settings(ui, state, path);
+            }
             _ => {
-                ui.label("Ассет не выбран");
+                asset_header(ui, state, path, kind);
+                show_file_actions(ui, state, path, kind);
             }
         });
 }
 
-fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+#[derive(Clone)]
+struct TerrainManifestDraft {
+    revision: u64,
+    desc: TerrainDesc,
+    paths: BTreeMap<u8, TerrainLayerPathDraft>,
+}
+
+#[derive(Clone)]
+struct TerrainLayerPathDraft {
+    albedo: String,
+    normal: String,
+    height: String,
+}
+
+impl TerrainManifestDraft {
+    fn new(revision: u64, desc: TerrainDesc) -> Self {
+        let paths = desc
+            .layers
+            .iter()
+            .map(|layer| {
+                (
+                    layer.id,
+                    TerrainLayerPathDraft {
+                        albedo: layer.albedo.clone(),
+                        normal: layer.normal.clone().unwrap_or_default(),
+                        height: layer.height.clone().unwrap_or_default(),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            revision,
+            desc,
+            paths,
+        }
+    }
+}
+
+pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    let Some(assets_root) = state
+        .project
+        .as_ref()
+        .map(|project| project.assets_dir.root().to_owned())
+    else {
+        ui.label("Open a project to edit terrain assets");
+        return;
+    };
+    let loaded = state
+        .scene
+        .as_mut()
+        .map(|scene| scene.load_terrain_path(&assets_root, path));
+    if let Some(Err(error)) = loaded {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+        return;
+    }
+    let terrain = state
+        .scene
+        .as_ref()
+        .and_then(|scene| scene.terrains().by_path(path))
+        .map(|terrain| {
+            (
+                terrain.revision(),
+                terrain.terrain().desc().clone(),
+                terrain.is_dirty(),
+            )
+        });
+    let Some((revision, desc, dirty)) = terrain else {
+        ui.label("Open a scene to edit terrain assets");
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(if dirty {
+            "Unsaved terrain changes"
+        } else {
+            "Terrain is saved"
+        });
+        if dirty
+            && ui
+                .add_enabled(!state.is_playing(), egui::Button::new("Save Terrain"))
+                .clicked()
+        {
+            match state
+                .scene
+                .as_mut()
+                .map(|scene| scene.terrains_mut().save_dirty(&assets_root))
+            {
+                Some(Ok(())) => state.log.info(format!("Сохранён тирейн {path}")),
+                Some(Err(error)) => state.log.error(error),
+                None => {}
+            }
+        }
+    });
+    ui.separator();
+
+    let draft_id = ui.make_persistent_id(("terrain_manifest", path));
+    let mut draft = ui
+        .data_mut(|data| data.get_temp::<TerrainManifestDraft>(draft_id))
+        .filter(|draft| draft.revision == revision)
+        .unwrap_or_else(|| TerrainManifestDraft::new(revision, desc));
+    let key = format!("terrain/{path}/manifest");
+    let mut changed = false;
+    let mut finished = false;
+    let mut discrete_changed = false;
+    let mut add_layer = false;
+    let mut remove_layer = None;
+
+    ui.add_enabled_ui(!state.is_playing(), |ui| {
+        let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        egui::Grid::new(("terrain_manifest_geometry", path))
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Cell Size");
+                let response = ui.add(
+                    egui::DragValue::new(&mut draft.desc.cell_size)
+                        .range(0.25..=4.0)
+                        .speed(0.01)
+                        .suffix(" m"),
+                );
+                note_terrain_response(&response, &mut changed, &mut finished);
+                ui.end_row();
+                ui.label("Height Step");
+                let response = ui.add(
+                    egui::DragValue::new(&mut draft.desc.height_step)
+                        .range(f64::MIN_POSITIVE..=1024.0)
+                        .speed(0.0001),
+                );
+                note_terrain_response(&response, &mut changed, &mut finished);
+                ui.end_row();
+            });
+
+        ui.separator();
+        ui.heading(format!("Layers ({})", draft.desc.layers.len()));
+        let can_remove_layer = draft.desc.layers.len() > 1;
+        for layer in &mut draft.desc.layers {
+            egui::CollapsingHeader::new(format!("{} — {}", layer.id, layer.name))
+                .id_salt(("terrain_layer", path, layer.id))
+                .show(ui, |ui| {
+                    let path_draft =
+                        draft
+                            .paths
+                            .entry(layer.id)
+                            .or_insert_with(|| TerrainLayerPathDraft {
+                                albedo: layer.albedo.clone(),
+                                normal: layer.normal.clone().unwrap_or_default(),
+                                height: layer.height.clone().unwrap_or_default(),
+                            });
+                    egui::Grid::new(("terrain_layer_fields", path, layer.id))
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label("Name");
+                            let response = ui.text_edit_singleline(&mut layer.name);
+                            note_terrain_response(&response, &mut changed, &mut finished);
+                            ui.end_row();
+                            ui.label("Albedo");
+                            let response = ui.text_edit_singleline(&mut path_draft.albedo);
+                            let commit =
+                                response.lost_focus() || (response.has_focus() && enter_pressed);
+                            if commit && path_draft.albedo != layer.albedo {
+                                layer.albedo = path_draft.albedo.clone();
+                                changed = true;
+                            }
+                            finished |= commit;
+                            ui.end_row();
+                            ui.label("Normal");
+                            let response = ui.text_edit_singleline(&mut path_draft.normal);
+                            let commit =
+                                response.lost_focus() || (response.has_focus() && enter_pressed);
+                            let normal = (!path_draft.normal.trim().is_empty())
+                                .then(|| path_draft.normal.clone());
+                            if commit && normal != layer.normal {
+                                layer.normal = normal;
+                                changed = true;
+                            }
+                            finished |= commit;
+                            ui.end_row();
+                            ui.label("Height");
+                            let response = ui.text_edit_singleline(&mut path_draft.height);
+                            let commit =
+                                response.lost_focus() || (response.has_focus() && enter_pressed);
+                            let height = (!path_draft.height.trim().is_empty())
+                                .then(|| path_draft.height.clone());
+                            if commit && height != layer.height {
+                                layer.height = height;
+                                changed = true;
+                            }
+                            finished |= commit;
+                            ui.end_row();
+                            ui.label("Tiling");
+                            let response = ui.add(
+                                egui::DragValue::new(&mut layer.tiling)
+                                    .range(f64::MIN_POSITIVE..=1024.0)
+                                    .speed(0.01),
+                            );
+                            note_terrain_response(&response, &mut changed, &mut finished);
+                            ui.end_row();
+                            ui.label("Roughness");
+                            let response = ui.add(
+                                egui::DragValue::new(&mut layer.roughness)
+                                    .range(0.0..=1.0)
+                                    .speed(0.01),
+                            );
+                            note_terrain_response(&response, &mut changed, &mut finished);
+                            ui.end_row();
+                            ui.label("Variation");
+                            let before_variation = layer.variation;
+                            egui::ComboBox::from_id_salt((
+                                "terrain_layer_variation",
+                                path,
+                                layer.id,
+                            ))
+                            .selected_text(format!("{:?}", layer.variation))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut layer.variation,
+                                    TerrainTileVariation::Off,
+                                    "Off",
+                                );
+                                ui.selectable_value(
+                                    &mut layer.variation,
+                                    TerrainTileVariation::Offset,
+                                    "Offset",
+                                );
+                                ui.selectable_value(
+                                    &mut layer.variation,
+                                    TerrainTileVariation::QuarterTurns,
+                                    "Quarter Turns",
+                                );
+                                ui.selectable_value(
+                                    &mut layer.variation,
+                                    TerrainTileVariation::Free,
+                                    "Free",
+                                );
+                            });
+                            let value_changed = before_variation != layer.variation;
+                            changed |= value_changed;
+                            discrete_changed |= value_changed;
+                            ui.end_row();
+                        });
+                    if can_remove_layer && ui.small_button("Remove Layer").clicked() {
+                        remove_layer = Some(layer.id);
+                    }
+                });
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    draft.desc.layers.len() < MAX_TERRAIN_LAYERS,
+                    egui::Button::new("Add Layer"),
+                )
+                .clicked()
+            {
+                add_layer = true;
+            }
+        });
+
+        ui.separator();
+        ui.heading("Render");
+        let cell_size = draft.desc.cell_size;
+        let render = draft
+            .desc
+            .render
+            .get_or_insert_with(TerrainRenderSettings::default);
+        let resolved = render.resolve(cell_size);
+        egui::Grid::new(("terrain_render_settings", path))
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("LOD Base Distance");
+                let mut value = render
+                    .lod_base_distance
+                    .unwrap_or(resolved.lod_base_distance);
+                let response = ui.add(
+                    egui::DragValue::new(&mut value)
+                        .range(minimum_lod_base_distance(cell_size) as f32..=1_000_000.0)
+                        .speed(0.5)
+                        .suffix(" m"),
+                );
+                if response.changed() {
+                    render.lod_base_distance = Some(value);
+                }
+                note_terrain_response(&response, &mut changed, &mut finished);
+                ui.end_row();
+                ui.label("Height Blend Depth");
+                let mut value = render
+                    .height_blend_depth
+                    .unwrap_or(DEFAULT_TERRAIN_HEIGHT_BLEND_DEPTH);
+                let response = ui.add(
+                    egui::DragValue::new(&mut value)
+                        .range(f32::MIN_POSITIVE..=1.0)
+                        .speed(0.01),
+                );
+                if response.changed() {
+                    render.height_blend_depth = Some(value);
+                }
+                note_terrain_response(&response, &mut changed, &mut finished);
+                ui.end_row();
+                ui.label("Triplanar Threshold");
+                let mut value = render
+                    .triplanar_threshold
+                    .unwrap_or(DEFAULT_TERRAIN_TRIPLANAR_THRESHOLD);
+                let response = ui.add(
+                    egui::DragValue::new(&mut value)
+                        .range(0.0..=1.0)
+                        .speed(0.01),
+                );
+                if response.changed() {
+                    render.triplanar_threshold = Some(value);
+                }
+                note_terrain_response(&response, &mut changed, &mut finished);
+                ui.end_row();
+                ui.label("Variation Projections");
+                let current = render
+                    .variation_projections
+                    .unwrap_or(TerrainVariationProjections::All);
+                let before_variation_projections = render.variation_projections;
+                egui::ComboBox::from_id_salt(("terrain_variation_projection", path))
+                    .selected_text(match current {
+                        TerrainVariationProjections::All => "All",
+                        TerrainVariationProjections::TopOnly => "Top Only",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut render.variation_projections,
+                            Some(TerrainVariationProjections::All),
+                            "All",
+                        );
+                        ui.selectable_value(
+                            &mut render.variation_projections,
+                            Some(TerrainVariationProjections::TopOnly),
+                            "Top Only",
+                        );
+                    });
+                let value_changed = before_variation_projections != render.variation_projections;
+                changed |= value_changed;
+                discrete_changed |= value_changed;
+                ui.end_row();
+            });
+    });
+
+    if let Some(layer_id) = remove_layer {
+        state.edit_scene(|scene| scene.remove_terrain_layer_by_path(path, layer_id));
+        ui.ctx()
+            .data_mut(|data| data.remove::<TerrainManifestDraft>(draft_id));
+        if let Some(scene) = &mut state.scene {
+            scene.end_continuous_edit();
+        }
+        return;
+    }
+    if add_layer {
+        let layer_id =
+            (0..=u8::MAX - 1).find(|id| draft.desc.layers.iter().all(|layer| layer.id != *id));
+        if let Some(layer_id) = layer_id {
+            let layer = TerrainLayer::new(
+                layer_id,
+                format!("Layer {layer_id}"),
+                draft.desc.layers[0].albedo.clone(),
+            );
+            state.edit_scene(|scene| scene.add_terrain_layer_by_path(path, layer));
+        }
+        ui.ctx()
+            .data_mut(|data| data.remove::<TerrainManifestDraft>(draft_id));
+        if let Some(scene) = &mut state.scene {
+            scene.end_continuous_edit();
+        }
+        return;
+    }
+    if changed {
+        let committed = state.edit_scene(|scene| {
+            scene.set_terrain_manifest_by_path(path, draft.desc.clone(), Some(&key))
+        });
+        if committed.is_some()
+            && let Some(revision) = state
+                .scene
+                .as_ref()
+                .and_then(|scene| scene.terrains().by_path(path))
+                .map(|terrain| terrain.revision())
+        {
+            draft.revision = revision;
+        }
+    }
+    if (discrete_changed || finished)
+        && let Some(scene) = &mut state.scene
+    {
+        scene.end_continuous_edit_for(&key);
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(draft_id, draft));
+}
+
+fn note_terrain_response(response: &egui::Response, changed: &mut bool, finished: &mut bool) {
+    *changed |= response.changed();
+    *finished |= response.drag_stopped() || response.lost_focus();
+}
+
+/// Иконка, имя, вид и путь ресурса — общая шапка Inspector для файлов Project.
+fn asset_header(ui: &mut egui::Ui, state: &EditorState, path: &str, kind: AssetKind) {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ui.horizontal(|ui| {
+        if let Some(texture) = file_icon(kind).and_then(|icon| state.icons.get(icon)) {
+            let size = ui.spacing().interact_size.y * 1.5;
+            ui.image(egui::load::SizedTexture::new(
+                texture,
+                egui::vec2(size, size),
+            ));
+        }
+        ui.heading(name);
+    });
+    egui::Grid::new(("asset-header", path))
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Type");
+            ui.label(if is_acoustic_material_path(path) {
+                "Acoustic Material"
+            } else {
+                kind_title(kind)
+            });
+            ui.end_row();
+            ui.label("Path");
+            ui.label(format!("Assets/{path}"));
+            ui.end_row();
+        });
+    ui.separator();
+}
+
+/// Название вида ресурса в шапке Inspector.
+pub fn kind_title(kind: AssetKind) -> &'static str {
+    match kind {
+        AssetKind::Ui => "UI Canvas",
+        AssetKind::Scene => "Scene",
+        AssetKind::Prefab => "Prefab",
+        AssetKind::Terrain => "Terrain",
+        AssetKind::CameraSettings => "Camera Settings",
+        AssetKind::PostProcess => "Post Process",
+        AssetKind::ScreenShader => "Screen Shader",
+        AssetKind::PhysicsMaterial => "Physics Material",
+        AssetKind::Material => "Material",
+        AssetKind::Shader => "Shader",
+        AssetKind::Model => "Model",
+        AssetKind::Texture => "Texture",
+        AssetKind::Hdr => "HDR Texture",
+        AssetKind::Audio => "Audio Clip",
+        AssetKind::Script => "Lua Script",
+        AssetKind::Other => "File",
+    }
+}
+
+fn show_folder(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let count = super::project_panel::find_folder(&state.asset_tree, path).map_or(0, <[_]>::len);
+    ui.horizontal(|ui| {
+        if let Some(texture) = state.icons.get(folder_icon(name, count > 0)) {
+            let size = ui.spacing().interact_size.y * 1.5;
+            ui.image(egui::load::SizedTexture::new(
+                texture,
+                egui::vec2(size, size),
+            ));
+        }
+        ui.heading(name);
+    });
+    egui::Grid::new(("folder-header", path))
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Type");
+            ui.label("Folder");
+            ui.end_row();
+            ui.label("Path");
+            ui.label(format!("Assets/{path}"));
+            ui.end_row();
+            ui.label("Items");
+            ui.label(count.to_string());
+            ui.end_row();
+        });
+    ui.separator();
+    if ui.button("Open Folder").clicked() {
+        state.current_folder = path.to_owned();
+    }
+}
+
+/// Действия для ресурсов без собственных настроек и превью текстуры.
+fn show_file_actions(ui: &mut egui::Ui, state: &mut EditorState, path: &str, kind: AssetKind) {
+    match kind {
+        AssetKind::Scene | AssetKind::Prefab => {
+            if ui.button("Open").clicked() {
+                state.action(Action::OpenScene(Some(path.to_owned())));
+            }
+        }
+        AssetKind::Ui => {
+            if ui.button("Open in UI Editor").clicked() {
+                crate::ui_editor::open(state, path);
+            }
+        }
+        AssetKind::Script | AssetKind::ScreenShader => {
+            if ui.button("Open in Editor").clicked() {
+                open_external(state, path);
+            }
+        }
+        AssetKind::Other if crate::image_convert::is_convertible(path) => {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Движок загружает текстуры только из PNG.",
+            );
+            let target = crate::image_convert::png_path(path);
+            if ui
+                .button("Convert to PNG")
+                .on_hover_text(format!(
+                    "Создаёт {target} и перемещает исходный файл в корзину"
+                ))
+                .clicked()
+            {
+                convert_image(state, path, &target, |file| {
+                    crate::assets_fs::AssetsDir::recycle(file)
+                });
+            }
+        }
+        AssetKind::Texture | AssetKind::Hdr => {
+            let project = state.project.as_ref();
+            let texture = state.previews.get(path, || {
+                project.and_then(|project| project.assets_dir.resolve(path).ok())
+            });
+            if let Some(texture) = texture {
+                let side = ui.available_width().min(256.0);
+                ui.image(egui::load::SizedTexture::new(
+                    texture,
+                    egui::vec2(side, side),
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Заменяет файл неподдерживаемого формата на PNG с тем же именем: исходник уходит в корзину
+/// только после успешной записи PNG. Конвертация идёт синхронно по явному нажатию кнопки.
+pub(crate) fn convert_image(
+    state: &mut EditorState,
+    path: &str,
+    target: &str,
+    recycle: impl FnMut(&std::path::Path) -> std::io::Result<()>,
+) {
+    let Some(project) = state.project.as_ref() else {
+        return;
+    };
+    let files = project
+        .assets_dir
+        .resolve(path)
+        .and_then(|source| Ok((source, project.assets_dir.resolve(target)?)));
+    let result = files
+        .map_err(|error| error.to_string())
+        .and_then(|(source, png)| crate::image_convert::convert_to_png(&source, &png));
+    if let Err(error) = result {
+        state
+            .log
+            .error(format!("Не удалось конвертировать {path}: {error}"));
+        return;
+    }
+    state.log.info(format!("{path} конвертирован в {target}"));
+    match project.assets_dir.trash_with(&[path.to_owned()], recycle) {
+        Ok(outcome) => super::project_panel::apply_trash_outcome(state, outcome),
+        Err(error) => state.log.error(error.to_string()),
+    }
+    state.project_selection = Some(target.to_owned());
+    state.inspected_asset = Some(target.to_owned());
+    state.action(Action::RefreshTree);
+}
+
+/// Поля `.rvephysmat`, `.camerasettings` и `.postprocess`; во время Play только для чтения.
+fn show_settings(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    if state
+        .asset_edit
+        .as_ref()
+        .is_none_or(|edit| edit.path != path)
+    {
+        state.asset_edit = state
+            .project
+            .as_ref()
+            .and_then(|project| AssetEdit::load(project, path));
+    }
+    let Some(mut edit) = state.asset_edit.take() else {
+        return;
+    };
+    let enabled = !state.is_playing();
+    match &mut edit.data {
+        Err(error) => {
+            ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+        }
+        Ok(AssetData::PhysicsMaterial(settings)) => {
+            let changed = ui
+                .add_enabled_ui(enabled, |ui| physics_material_fields(ui, settings))
+                .inner;
+            if changed
+                && let Some(project) = state.project.as_ref()
+                && let Ok(virtual_path) = VirtualPath::parse(path)
+                && let Err(error) = project.save_physics_material(&virtual_path, settings)
+            {
+                state.log.error(error);
+            }
+        }
+        Ok(AssetData::CameraSettings { saved, draft }) => {
+            ui.add_enabled_ui(enabled, |ui| camera_settings_fields(ui, path, draft));
+            if let Some(save) = save_revert(ui, enabled, draft != saved) {
+                if !save {
+                    *draft = *saved;
+                } else if let Ok(virtual_path) = VirtualPath::parse(path)
+                    && state.save_camera_settings(&virtual_path, *draft)
+                {
+                    *saved = *draft;
+                }
+            }
+        }
+        Ok(AssetData::PostProcess { saved, draft }) => {
+            let lut_options = super::inspector::lut_options(state);
+            ui.add_enabled_ui(enabled, |ui| {
+                super::inspector::post_process_sections(ui, draft, &lut_options);
+            });
+            if let Some(save) = save_revert(ui, enabled, **draft != *saved) {
+                if !save {
+                    **draft = saved.clone();
+                } else if let Ok(virtual_path) = VirtualPath::parse(path)
+                    && state.save_post_process(&virtual_path, (**draft).clone())
+                {
+                    *saved = (**draft).clone();
+                }
+            }
+        }
+        Ok(AssetData::AcousticMaterial { saved, draft }) => {
+            ui.add_enabled_ui(enabled, |ui| acoustic_material_fields(ui, path, draft));
+            if let Some(save) = save_revert(ui, enabled, draft != saved) {
+                if !save {
+                    *draft = saved.clone();
+                } else if let (Some(project), Ok(virtual_path)) =
+                    (state.project.as_ref(), VirtualPath::parse(path))
+                    && let Ok(source) = acoustic_material_source(draft)
+                {
+                    match project.save_acoustic_material(&virtual_path, &source) {
+                        Ok(()) => {
+                            *saved = draft.clone();
+                            state.action(Action::AcousticMaterialSaved(path.to_owned()));
+                        }
+                        Err(error) => state.log.error(error),
+                    }
+                }
+            }
+        }
+    }
+    state.asset_edit = Some(edit);
+}
+
+fn show_acoustic_material_settings(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    if state
+        .asset_edit
+        .as_ref()
+        .is_none_or(|edit| edit.path != path)
+    {
+        state.asset_edit = state
+            .project
+            .as_ref()
+            .and_then(|project| AssetEdit::load(project, path));
+    }
+    show_settings(ui, state, path);
+}
+
+pub(super) fn acoustic_material_fields(
+    ui: &mut egui::Ui,
+    path: &str,
+    draft: &mut AcousticMaterialDraft,
+) {
+    let explicit = match draft {
+        AcousticMaterialDraft::Preset(preset) => preset.properties(),
+        AcousticMaterialDraft::Explicit(material) => *material,
+    };
+    egui::Grid::new(("acoustic_material_mode_grid", path))
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Material");
+            egui::ComboBox::from_id_salt(("acoustic_material_mode", path))
+                .selected_text(match draft {
+                    AcousticMaterialDraft::Preset(preset) => format!(
+                        "Preset: {}",
+                        crate::project::acoustic_material_preset_label(*preset)
+                    ),
+                    AcousticMaterialDraft::Explicit(_) => "Explicit values".to_owned(),
+                })
+                .show_ui(ui, |ui| {
+                    for preset in acoustic_material_presets() {
+                        ui.selectable_value(
+                            draft,
+                            AcousticMaterialDraft::Preset(preset),
+                            crate::project::acoustic_material_preset_label(preset),
+                        );
+                    }
+                    ui.selectable_value(
+                        draft,
+                        AcousticMaterialDraft::Explicit(explicit),
+                        "Explicit values",
+                    );
+                });
+            ui.end_row();
+        });
+    if let AcousticMaterialDraft::Explicit(material) = draft {
+        egui::Grid::new(("acoustic_material_coefficients", path))
+            .num_columns(2)
+            .show(ui, |ui| {
+                for (axis, label) in ["Low", "Mid", "High"].into_iter().enumerate() {
+                    field_drag(
+                        ui,
+                        &format!("Absorption {label}"),
+                        &mut material.absorption[axis],
+                        0.0..=1.0,
+                    );
+                }
+                field_drag(ui, "Scattering", &mut material.scattering, 0.0..=1.0);
+                for (axis, label) in ["Low", "Mid", "High"].into_iter().enumerate() {
+                    field_drag(
+                        ui,
+                        &format!("Transmission {label}"),
+                        &mut material.transmission[axis],
+                        0.0..=1.0,
+                    );
+                }
+            });
+    }
+}
+
+fn load_acoustic_material(
+    path: &str,
+    source: &str,
+) -> Result<AcousticMaterialDraft, engine_scene::AcousticMaterialError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PresetFile {
+        preset: AcousticMaterialPreset,
+    }
+    if let Ok(parsed) = toml::from_str::<PresetFile>(source) {
+        return Ok(AcousticMaterialDraft::Preset(parsed.preset));
+    }
+    AcousticMaterialAsset::parse(path, source).map(AcousticMaterialDraft::Explicit)
+}
+
+pub(super) fn acoustic_material_source(
+    draft: &AcousticMaterialDraft,
+) -> Result<String, engine_scene::AcousticMaterialError> {
+    match draft {
+        AcousticMaterialDraft::Preset(preset) => Ok(format!(
+            "preset = \"{}\"\n",
+            crate::project::acoustic_material_preset_name(*preset)
+        )),
+        AcousticMaterialDraft::Explicit(material) => material.to_toml(),
+    }
+}
+
+pub(crate) fn is_acoustic_material_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".rveacoustic")
+}
+
+fn acoustic_material_presets() -> [AcousticMaterialPreset; 11] {
+    use AcousticMaterialPreset as Preset;
+    [
+        Preset::Generic,
+        Preset::Brick,
+        Preset::Concrete,
+        Preset::Ceramic,
+        Preset::Gravel,
+        Preset::Carpet,
+        Preset::Glass,
+        Preset::Plaster,
+        Preset::Wood,
+        Preset::Metal,
+        Preset::Rock,
+    ]
+}
+
+/// Кнопки Save и Revert черновика; `Some(true)` — Save, `Some(false)` — Revert.
+fn save_revert(ui: &mut egui::Ui, enabled: bool, dirty: bool) -> Option<bool> {
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(enabled && dirty, egui::Button::new("Save"))
+            .clicked()
+        {
+            return Some(true);
+        }
+        ui.add_enabled(enabled && dirty, egui::Button::new("Revert"))
+            .clicked()
+            .then_some(false)
+    })
+    .inner
+}
+
+fn physics_material_fields(ui: &mut egui::Ui, settings: &mut PhysicsMaterialSettings) -> bool {
+    let mut changed = false;
+    egui::Grid::new("physics_material_fields")
+        .num_columns(2)
+        .show(ui, |ui| {
+            changed |= field_drag(
+                ui,
+                "Static Friction",
+                &mut settings.static_friction,
+                0.0..=f32::MAX,
+            );
+            changed |= field_drag(
+                ui,
+                "Dynamic Friction",
+                &mut settings.dynamic_friction,
+                0.0..=f32::MAX,
+            );
+            changed |= field_drag(ui, "Bounciness", &mut settings.bounciness, 0.0..=1.0);
+            changed |= combine_row(ui, "Friction Combine", &mut settings.friction_combine);
+            changed |= combine_row(ui, "Bounce Combine", &mut settings.bounce_combine);
+        });
+    changed
+}
+
+fn camera_settings_fields(ui: &mut egui::Ui, path: &str, settings: &mut CameraSettings) {
+    use super::inspector::{ANTI_ALIASING_OPTIONS, anti_aliasing_label};
+    egui::Grid::new(("camera_settings_fields", path))
+        .num_columns(2)
+        .show(ui, |ui| {
+            let projection = &mut settings.projection;
+            field_drag(ui, "Field of View", &mut projection.fov_deg, 1.0..=179.0);
+            // Диапазоны держат near < far, чтобы черновик всегда проходил проверку файла.
+            field_drag(
+                ui,
+                "Near",
+                &mut projection.near,
+                0.001..=projection.far - 0.001,
+            );
+            field_drag(
+                ui,
+                "Far",
+                &mut projection.far,
+                projection.near + 0.001..=f32::MAX,
+            );
+            let render = &mut settings.render;
+            field_drag(ui, "Render Scale", &mut render.render_scale, 0.1..=1.0);
+            ui.label("Clear Color");
+            ui.color_edit_button_rgb(&mut render.clear_color);
+            ui.end_row();
+            ui.label("Anti-Aliasing");
+            egui::ComboBox::from_id_salt(("camera_settings_aa", path))
+                .selected_text(anti_aliasing_label(render.anti_aliasing))
+                .show_ui(ui, |ui| {
+                    for (value, label) in ANTI_ALIASING_OPTIONS {
+                        ui.selectable_value(&mut render.anti_aliasing, value, label);
+                    }
+                });
+            ui.end_row();
+        });
+}
+
+fn field_drag(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    ui.label(label);
+    let changed = ui
+        .add(egui::DragValue::new(value).speed(0.01).range(range))
+        .changed();
+    ui.end_row();
+    changed
+}
+
+fn combine_row(ui: &mut egui::Ui, label: &str, mode: &mut CombineMode) -> bool {
+    ui.label(label);
+    let before = *mode;
+    egui::ComboBox::from_id_salt(label)
+        .selected_text(combine_label(*mode))
+        .show_ui(ui, |ui| {
+            for option in [
+                CombineMode::Average,
+                CombineMode::Minimum,
+                CombineMode::Multiply,
+                CombineMode::Maximum,
+            ] {
+                ui.selectable_value(mode, option, combine_label(option));
+            }
+        });
+    ui.end_row();
+    *mode != before
+}
+
+fn combine_label(mode: CombineMode) -> &'static str {
+    match mode {
+        CombineMode::Average => "Average",
+        CombineMode::Minimum => "Minimum",
+        CombineMode::Multiply => "Multiply",
+        CombineMode::Maximum => "Maximum",
+    }
+}
+
+pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
     ui.heading("Material");
     ui.label(path);
     if let Some(cached) = state.materials.material(path).cloned() {
@@ -39,67 +1037,82 @@ fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
             if ui.button("Preview").clicked() {
                 request_preview(state, path);
             }
-        });
-        ui.separator();
-        egui::Grid::new(("material-header", path))
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Shader");
-                let shader_paths = sorted_paths(state.materials.shader_paths().map(str::to_owned));
-                let mut shader = material.shader.clone();
-                egui::ComboBox::from_id_salt(("material-shader", path))
-                    .selected_text(
-                        shader
-                            .as_ref()
-                            .map_or("Lit (built-in)", |value| value.as_str()),
+            for (label, redo) in [("Undo material", false), ("Redo material", true)] {
+                if ui
+                    .add_enabled(
+                        cached.draft.is_none()
+                            && state.materials.history_value(path, redo).is_some(),
+                        egui::Button::new(label),
                     )
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut shader, None, "Lit (built-in)");
-                        for shader_path in shader_paths {
-                            if let Ok(shader_path) = VirtualPath::parse(&shader_path) {
-                                ui.selectable_value(
-                                    &mut shader,
-                                    Some(shader_path.clone()),
-                                    shader_path.as_str(),
-                                );
-                            }
-                        }
-                    });
-                if shader != material.shader {
-                    material.shader = shader;
-                    changed = true;
+                    .clicked()
+                {
+                    apply_material_history(state, path, redo);
                 }
-                ui.end_row();
-                ui.label("Alpha Mode");
-                let before = material.alpha_mode;
-                egui::ComboBox::from_id_salt(("material-alpha", path))
-                    .selected_text(alpha_label(&material.alpha_mode))
-                    .show_ui(ui, |ui| {
-                        for mode in [
-                            MaterialAlphaMode::Opaque,
-                            MaterialAlphaMode::Mask,
-                            MaterialAlphaMode::Blend,
-                        ] {
-                            ui.selectable_value(&mut material.alpha_mode, mode, alpha_label(&mode));
+            }
+        });
+        // A history command changes the asset immediately; use the current committed value.
+        if let Some(updated) = state
+            .materials
+            .material(path)
+            .and_then(|entry| entry.effective_asset())
+        {
+            material = updated.clone();
+        }
+        ui.separator();
+        let shader_paths = sorted_paths(state.materials.shader_paths().map(str::to_owned));
+        let mut shader = material.shader.clone();
+        dotted_row(ui, "Shader", |ui| {
+            egui::ComboBox::from_id_salt(("material-shader", path))
+                .selected_text(
+                    shader
+                        .as_ref()
+                        .map_or("Lit (built-in)", |value| value.as_str()),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut shader, None, "Lit (built-in)");
+                    for shader_path in shader_paths {
+                        if let Ok(shader_path) = VirtualPath::parse(&shader_path) {
+                            ui.selectable_value(
+                                &mut shader,
+                                Some(shader_path.clone()),
+                                shader_path.as_str(),
+                            );
                         }
-                    });
-                changed |= before != material.alpha_mode;
-                ui.end_row();
-                if material.alpha_mode == MaterialAlphaMode::Mask {
-                    ui.label("Alpha Cutoff");
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut material.alpha_cutoff)
-                                .range(0.0..=1.0)
-                                .speed(0.01),
-                        )
-                        .changed();
-                    ui.end_row();
-                }
-                ui.label("Double Sided");
-                changed |= ui.checkbox(&mut material.double_sided, "").changed();
-                ui.end_row();
+                    }
+                });
+        });
+        if shader != material.shader {
+            material.shader = shader;
+            changed = true;
+        }
+        let before = material.alpha_mode;
+        dotted_row(ui, "Alpha Mode", |ui| {
+            egui::ComboBox::from_id_salt(("material-alpha", path))
+                .selected_text(alpha_label(&material.alpha_mode))
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        MaterialAlphaMode::Opaque,
+                        MaterialAlphaMode::Mask,
+                        MaterialAlphaMode::Blend,
+                    ] {
+                        ui.selectable_value(&mut material.alpha_mode, mode, alpha_label(&mode));
+                    }
+                });
+        });
+        changed |= before != material.alpha_mode;
+        if material.alpha_mode == MaterialAlphaMode::Mask {
+            changed |= dotted_row(ui, "Alpha Cutoff", |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut material.alpha_cutoff)
+                        .range(0.0..=1.0)
+                        .speed(0.01),
+                )
+                .changed()
             });
+        }
+        changed |= dotted_row(ui, "Double Sided", |ui| {
+            ui.checkbox(&mut material.double_sided, "").changed()
+        });
 
         let selected_shader = material
             .shader
@@ -126,9 +1139,15 @@ fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
                     .unwrap_or(toml::Value::Float(0.0));
                 let mut value = current;
                 let mut reset = false;
-                ui.horizontal(|ui| {
-                    ui.label(&property.label);
-                    if property_widget(ui, property, &mut value, state) {
+                dotted_row(ui, &property.label, |ui| {
+                    if ui
+                        .small_button("↺")
+                        .on_hover_text("Reset to default")
+                        .clicked()
+                    {
+                        reset = true;
+                    }
+                    if property_widget(ui, property, &mut value, state, schema.builtin_lit) {
                         changed = true;
                         if property.kind == ShaderPropertyKind::Texture
                             && value.as_str().is_some_and(str::is_empty)
@@ -138,14 +1157,34 @@ fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
                             material.properties.insert(key.to_owned(), value.clone());
                         }
                     }
-                    if ui
-                        .small_button("↺")
-                        .on_hover_text("Reset to default")
-                        .clicked()
-                    {
-                        reset = true;
-                    }
                 });
+                if property.kind == ShaderPropertyKind::Texture {
+                    let mut scale = material.texture_scales.get(key).copied().unwrap_or(1.0);
+                    dotted_row(ui, "Texture Scale", |ui| {
+                        let reset_scale = ui
+                            .small_button("↺")
+                            .on_hover_text("Reset texture scale to 1")
+                            .clicked();
+                        let response = ui
+                            .add(
+                                egui::DragValue::new(&mut scale)
+                                    .range(engine_scene::TEXTURE_SCALE_RANGE)
+                                    .speed(0.01)
+                                    .update_while_editing(false),
+                            )
+                            .on_hover_text(
+                                "Repeats per UV tile. 2: smaller repeats; 0.5: larger repeats.",
+                            );
+                        if reset_scale || response.changed() {
+                            if reset_scale || scale == 1.0 {
+                                material.texture_scales.remove(key);
+                            } else {
+                                material.texture_scales.insert(key.to_owned(), scale);
+                            }
+                            changed = true;
+                        }
+                    });
+                }
                 if reset {
                     match default {
                         Some(value) => {
@@ -205,25 +1244,251 @@ fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
     }
 }
 
+/// Строка Inspector: подпись слева, поля у правого края, между ними пунктир.
+/// `add` работает в раскладке справа налево: первый добавленный виджет стоит правее всех.
+fn dotted_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.horizontal(|ui| {
+        let label = ui.label(label);
+        let fields = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The floating scrollbar hit-tests its full width even when collapsed.
+            let scroll = ui.spacing().scroll;
+            if scroll.floating {
+                ui.add_space(scroll.bar_width + scroll.bar_outer_margin);
+            }
+            add(ui)
+        });
+        let gap = ui.spacing().item_spacing.x;
+        let left = label.rect.right() + gap;
+        let right = fields.response.rect.left() - gap;
+        if right > left {
+            let y = label.rect.center().y;
+            let color = ui.visuals().weak_text_color().gamma_multiply(0.5);
+            ui.painter().extend(egui::Shape::dashed_line(
+                &[egui::pos2(left, y), egui::pos2(right, y)],
+                egui::Stroke::new(1.0, color),
+                3.0,
+                3.0,
+            ));
+        }
+        fields.inner
+    })
+    .inner
+}
+
+const TEXTURE_TILE: f32 = 64.0;
+const TEXTURE_COLUMNS: usize = 4;
+
+fn texture_preview(state: &mut EditorState, path: &str) -> Option<egui::TextureId> {
+    let project = state.project.as_ref();
+    state
+        .previews
+        .get(path, || {
+            project.and_then(|project| project.assets_dir.resolve(path).ok())
+        })
+        .or_else(|| file_icon(AssetKind::Texture).and_then(|name| state.icons.get(name)))
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Плитка выбора текстуры: превью 64×64 и имя файла под ним.
+/// Превью запрашивается только для видимой плитки, чтобы длинный список
+/// не вытеснял LRU-кэш `PreviewCache` каждый кадр.
+fn texture_tile(
+    ui: &mut egui::Ui,
+    texture: impl FnOnce() -> Option<egui::TextureId>,
+    name: &str,
+    selected: bool,
+) -> egui::Response {
+    let size = egui::vec2(TEXTURE_TILE + 8.0, TEXTURE_TILE + 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let visuals = ui.style().interact_selectable(&response, selected);
+    if selected || response.hovered() {
+        ui.painter().rect_filled(rect, 3.0, visuals.weak_bg_fill);
+    }
+    let image = egui::Rect::from_min_size(
+        rect.min + egui::vec2(4.0, 4.0),
+        egui::vec2(TEXTURE_TILE, TEXTURE_TILE),
+    );
+    let texture = ui.is_rect_visible(rect).then(texture).flatten();
+    match texture {
+        Some(texture) => ui.painter().image(
+            texture,
+            image,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        ),
+        None => ui
+            .painter()
+            .rect_filled(image, 2.0, ui.visuals().extreme_bg_color),
+    };
+    let galley = egui::WidgetText::from(name).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        TEXTURE_TILE,
+        egui::TextStyle::Small,
+    );
+    let text = egui::pos2(
+        rect.center().x - galley.size().x / 2.0,
+        image.bottom() + 3.0,
+    );
+    ui.painter().galley(text, galley, visuals.text_color());
+    response
+}
+
+/// Поле текстуры: клик открывает сетку превью, текстуру можно перетащить из Project.
+fn texture_field(
+    ui: &mut egui::Ui,
+    property: &ShaderProperty,
+    current: &str,
+    state: &mut EditorState,
+) -> Option<String> {
+    let thumbnail = (!current.is_empty())
+        .then(|| texture_preview(state, current))
+        .flatten();
+    let name = if current.is_empty() {
+        "None"
+    } else {
+        file_name(current)
+    };
+    let button = match thumbnail {
+        Some(texture) => egui::Button::image_and_text(
+            egui::load::SizedTexture::new(texture, egui::vec2(16.0, 16.0)),
+            name,
+        ),
+        None => egui::Button::new(name),
+    };
+    let field = ui
+        .add_sized(
+            [
+                ui.available_width().min(180.0),
+                ui.spacing().interact_size.y,
+            ],
+            button.sense(egui::Sense::click_and_drag()),
+        )
+        .on_hover_text(if current.is_empty() { "None" } else { current });
+    let mut next = None;
+    if let Some(valid) = field
+        .dnd_hover_payload::<AssetDrag>()
+        .map(|payload| AssetKind::of(&payload.0) == AssetKind::Texture)
+    {
+        let color = if valid {
+            ui.visuals().selection.stroke.color
+        } else {
+            ui.visuals().error_fg_color
+        };
+        ui.painter().rect_stroke(
+            field.rect,
+            3.0,
+            egui::Stroke::new(1.5, color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(payload) = field.dnd_release_payload::<AssetDrag>()
+        && AssetKind::of(&payload.0) == AssetKind::Texture
+    {
+        next = Some(payload.0.clone());
+    }
+    egui::Popup::menu(&field)
+        .id(ui.make_persistent_id(("material-texture", &property.name)))
+        .show(|ui| {
+            let mut textures = sorted_paths(state.assets_of_kind(AssetKind::Texture).into_iter());
+            textures.dedup();
+            let folder = &state.current_folder;
+            let (nearby, others): (Vec<_>, Vec<_>) = textures
+                .into_iter()
+                .partition(|path| path.rsplit_once('/').map_or("", |(parent, _)| parent) == folder);
+            egui::ScrollArea::vertical()
+                .max_height(4.0 * (TEXTURE_TILE + 28.0))
+                .show(ui, |ui| {
+                    let sections = !nearby.is_empty();
+                    if sections {
+                        ui.strong("Current folder");
+                    }
+                    // None доступен один раз, даже когда в проекте нет ни одной текстуры.
+                    let mut first = vec![String::new()];
+                    first.extend(nearby);
+                    if !sections {
+                        first.extend(others);
+                        texture_grid(ui, "all-textures", first, state, current, &mut next);
+                    } else {
+                        texture_grid(ui, "folder-textures", first, state, current, &mut next);
+                        if !others.is_empty() {
+                            ui.separator();
+                            ui.strong("Other textures");
+                            texture_grid(ui, "other-textures", others, state, current, &mut next);
+                        }
+                    }
+                });
+        });
+    next
+}
+
+fn texture_grid(
+    ui: &mut egui::Ui,
+    id: &str,
+    paths: Vec<String>,
+    state: &mut EditorState,
+    current: &str,
+    next: &mut Option<String>,
+) {
+    egui::Grid::new(id).spacing([4.0, 4.0]).show(ui, |ui| {
+        for (index, path) in paths.into_iter().enumerate() {
+            let name = if path.is_empty() {
+                "None"
+            } else {
+                file_name(&path)
+            };
+            let texture = || {
+                (!path.is_empty())
+                    .then(|| texture_preview(state, &path))
+                    .flatten()
+            };
+            if texture_tile(ui, texture, name, path == current)
+                .on_hover_text(name_or_path(&path))
+                .clicked()
+            {
+                *next = Some(path);
+            }
+            if (index + 1) % TEXTURE_COLUMNS == 0 {
+                ui.end_row();
+            }
+        }
+    });
+}
+
+fn name_or_path(path: &str) -> &str {
+    if path.is_empty() { "None" } else { path }
+}
+
 fn property_widget(
     ui: &mut egui::Ui,
     property: &ShaderProperty,
     value: &mut toml::Value,
-    state: &EditorState,
+    state: &mut EditorState,
+    builtin_lit: bool,
 ) -> bool {
     match property.kind {
+        ShaderPropertyKind::Float
+            if builtin_lit && matches!(property.name.as_str(), "wetness" | "ripple_strength") =>
+        {
+            let mut strength = numeric_values(value, 1)
+                .and_then(|values| values.first().copied())
+                .filter(|number| number.is_finite())
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let changed = ui
+                .add(egui::Slider::new(&mut strength, 0.0..=1.0))
+                .changed();
+            if changed {
+                *value = toml::Value::Float(f64::from(strength));
+            }
+            changed
+        }
         ShaderPropertyKind::Texture => {
-            let textures = sorted_paths(state.assets_of_kind(AssetKind::Texture).into_iter());
             let current = value.as_str().unwrap_or_default().to_owned();
-            let mut next = current.clone();
-            egui::ComboBox::from_id_salt(("material-texture", &property.name))
-                .selected_text(if next.is_empty() { "None" } else { &next })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut next, String::new(), "None");
-                    for path in textures {
-                        ui.selectable_value(&mut next, path.clone(), path);
-                    }
-                });
+            let next = texture_field(ui, property, &current, state).unwrap_or(current.clone());
             if next == current {
                 false
             } else if next.is_empty() {
@@ -249,7 +1514,8 @@ fn property_widget(
                 egui::color_picker::color_edit_button_rgb(ui, &mut color);
                 values.copy_from_slice(&color);
             } else {
-                for value in &mut values {
+                // Раскладка строки идёт справа налево: компоненты добавляются с конца.
+                for value in values.iter_mut().rev() {
                     let mut drag = egui::DragValue::new(value).speed(0.01);
                     if count == 1 {
                         if let Some(min) = property.min {
@@ -383,7 +1649,7 @@ fn alpha_label(mode: &MaterialAlphaMode) -> &'static str {
     }
 }
 
-fn save_material(state: &mut EditorState, path: &str, material: MaterialAsset) {
+pub(super) fn save_material(state: &mut EditorState, path: &str, material: MaterialAsset) {
     let Some(project) = state.project.as_ref() else {
         return;
     };
@@ -401,6 +1667,22 @@ fn save_material(state: &mut EditorState, path: &str, material: MaterialAsset) {
     }
 }
 
+pub(super) fn apply_material_history(state: &mut EditorState, path: &str, redo: bool) {
+    let Some(project) = &state.project else {
+        return;
+    };
+    let Some(material) = state.materials.history_value(path, redo).cloned() else {
+        return;
+    };
+    let Ok(virtual_path) = VirtualPath::parse(path) else {
+        return;
+    };
+    match project.save_material(&virtual_path, &material) {
+        Ok(()) => state.materials.accept_history(path, material, redo),
+        Err(error) => state.log.error(error),
+    }
+}
+
 fn open_external(state: &mut EditorState, path: &str) {
     if let Some(project) = state.project.as_ref()
         && let Err(error) = state.external_editor.open(project, path)
@@ -412,4 +1694,47 @@ fn open_external(state: &mut EditorState, path: &str) {
 fn request_preview(state: &mut EditorState, path: &str) {
     state.material_preview_asset = Some(path.to_owned());
     state.preview_requested = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AcousticMaterialDraft, acoustic_material_source, load_acoustic_material};
+    use engine_scene::{AcousticMaterialAsset, AcousticMaterialPreset};
+
+    #[test]
+    fn acoustic_material_inspector_preserves_preset_and_explicit_forms() {
+        let preset =
+            load_acoustic_material("materials/wall.rveacoustic", "preset = \"brick\"\n").unwrap();
+        assert_eq!(
+            preset,
+            AcousticMaterialDraft::Preset(AcousticMaterialPreset::Brick)
+        );
+        assert_eq!(
+            load_acoustic_material(
+                "materials/wall.rveacoustic",
+                &acoustic_material_source(&preset).unwrap()
+            )
+            .unwrap(),
+            preset
+        );
+
+        let explicit = AcousticMaterialAsset {
+            absorption: [0.2, 0.3, 0.4],
+            scattering: 0.15,
+            transmission: [0.01, 0.02, 0.03],
+        };
+        let draft = AcousticMaterialDraft::Explicit(explicit);
+        let source = acoustic_material_source(&draft).unwrap();
+        assert_eq!(
+            load_acoustic_material("materials/wall.rveacoustic", &source).unwrap(),
+            draft
+        );
+        assert!(
+            load_acoustic_material(
+                "materials/wall.rveacoustic",
+                "preset = \"brick\"\nunknown = true\n"
+            )
+            .is_err()
+        );
+    }
 }

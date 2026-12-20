@@ -2,7 +2,7 @@
 
 `tools/rve-build` собирает игровой релиз из каталога проекта или запускает его в
 dev-режиме. Инструмент является внешним crate workspace и зависит от
-`engine-project`, `engine-scene`, `engine-assets`, `engine-render`, `engine-resources`,
+`engine-project`, `engine-scene`, `engine-terrain`, `engine-assets`, `engine-audio` (без `device`), `engine-render`, `engine-resources`,
 `engine-pak`, `engine-files`, `engine-gui`, `engine-script`, `blake3` и `rve-sdk`. Форматы настроек проекта описаны в [[Engine/EngineProject]].
 Подробности runtime layout проекта и релиза находятся в
 [[Engine/EngineRuntime]], формат сцены — в [[Engine/EngineScene]], а формат архива и
@@ -10,20 +10,26 @@ dev-режиме. Инструмент является внешним crate wor
 
 ## Конвейер
 
-Автоматическая публикация Windows x64 SDK — job `release` в
-`.github/workflows/ci.yml`. Он стартует после общей проверки `CI` при push в `mommy`
-или ручном запуске из `mommy`. Отбор `.github/scripts/select_sdk_release.py` по графу
-зависимостей Cargo из `affected_packages.py` решает, нужна ли сборка: выпуск нужен при
-изменении `rve-editor`, `rve-build`, `rve-player`, `rve-sdk` или их зависимостей, общих
+Автоматическая публикация Windows x64 и macOS Apple Silicon SDK — матрица job
+`release` и общий job `publish` в `.github/workflows/ci.yml` после успешного `CI`
+при push или ручном запуске из `mommy`. Отбор
+`.github/scripts/select_sdk_release.py` по графу зависимостей Cargo из
+`affected_packages.py` решает, нужна ли сборка: выпуск нужен при изменении
+`rve-editor`, `rve-build`, `rve-player`, `rve-sdk` или их зависимостей, общих
 настроек сборки и файлов CI и скриптов выпуска. Документация, примеры и независимые
-инструменты пропускаются. SDK собирается MSVC с bundled GNU toolchain, затем
-`package_sdk_release.py` создаёт `sdk-verified.zip` с корнем `sdk-verified/`,
-распаковывает его во временный каталог и проверяет `scripts` и `build` на шаблоне
-New Project при PATH только с системными каталогами Windows. Успешный архив
-публикуется как обычный GitHub Release `sdk-<полный SHA>` с отметкой latest; повторный
-запуск заменяет asset того же релиза. Проверка не запускает GUI или GPU.
+инструменты пропускаются. Windows SDK собирается MSVC с bundled GNU toolchain;
+macOS SDK — с host stable toolchain и Vulkan runtime из Homebrew.
+`package_sdk_release.py` создаёт `rve-windows.zip` с корнем `sdk-verified/`
+или `rve-macos.zip` с корнем `RVE Editor.app/`. На macOS упаковка и распаковка
+через `ditto` сохраняют права исполняемых файлов и симлинки toolchain.
+Скрипт распаковывает архив во временный каталог и проверяет `scripts` и `build`
+на шаблоне New Project при PATH только с системными каталогами платформы.
+После успеха обеих платформ `publish` скачивает проверенные архивы и публикует
+оба в одном обычном GitHub Release `sdk-<полный SHA>` с отметкой latest;
+повторный запуск заменяет assets того же релиза. При падении одной платформы
+публикация не выполняется. Проверка не запускает GUI или GPU.
 
-`rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server] [--compression none|lz4|zstd]` читает
+`rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server | --server-only] [--compression none|lz4|zstd]` читает
 `project.rveproject` и `bootstrap.rves`, открывает `<project>/Assets` через
 `ResourceSystem` в `SourceMode::Loose`, затем проверяет каждую включённую сцену с
 помощью `SceneDocument`. Выключенные сцены не открываются. В сборку попадают файлы
@@ -33,6 +39,10 @@ asset `.camerasettings` проверяется как UTF-8/TOML с диапаз
 Иконка должна
 иметь расширение `.png` и успешно загружаться через `Assets::load_texture`.
 Неиспользуемые файлы каталога Assets не копируются.
+
+Объявленный в сцене `.rveterrain` проверяется через `TerrainDesc::from_toml`: builder читает все `.rvetchunk`, декодирует их и собирает `Terrain::from_parts`, чтобы проверить полный набор и швы. PNG albedo/normal/height загружаются через `Assets::load_texture`. Наличие `<stem>.chunks/.save-journal` отклоняет проект до упаковки. Чанки и карты слоёв добавляются в граф как зависимости манифеста и получают архив владельца; `.rvetchunk` пакуется с `Codec::None`, потому что его payload уже сжат zstd. `explain` показывает цепочки сцена → манифест → чанк/PNG.
+
+Акустические материалы `.rveacoustic` входят в граф зависимостей сцен и раскрытых префабов. Для сцены с `acoustic_probes` builder добавляет её `<scene>.rveacoustics` как неявную зависимость до назначения архивов; `explain` показывает ребро от сцены к sidecar и рёбра от `acoustic_shape.material` к материалам. Если в сцене есть зонды, `check` и `build` требуют настроенную библиотеку Steam Audio 4.8.1 и проверяют её SHA-256; `check` не запекает. При `build` отсутствующий или устаревший sidecar запекается через общий API `engine-audio`; библиотека берётся из `[audio]` проекта для платформы машины сборки. `.rve/acoustics-cache/<2 hex>/<64 hex>.rveacoustics` хранит результат по хешу снимка входов, поэтому неизменённая сцена повторно не запекается. Отсутствующая или неверная библиотека при наличии зондов — ошибка проекта с кодом 2. Формы без зондов и библиотеки игнорируются с предупреждением. Библиотека включается в player release по общему layout: `Engine/phonon.dll` на Windows и `Contents/Resources/Engine/libphonon.dylib` в macOS app. `--server-only` собирает только сервер и пропускает акустические материалы, sidecar, bake и библиотеку.
 
 Перед упаковкой `build` преобразует каждый включённый FBX в [[Glossary#Готовая модель|готовую модель]] и помещает её в архив под прежним виртуальным путём `.fbx`; назначение архива и внешние PNG-зависимости остаются прежними. FBX читается один раз, а этот снимок одновременно хешируется и преобразуется. Предел 256 МиБ применяется к готовому артефакту при кодировании и декодировании; размер исходного FBX в `Assets::new` этим лимитом не ограничен.
 
@@ -133,7 +143,7 @@ Dev-player использует библиотеку из проекта. При
 ## Проверка без сборки
 
 `rve-build check <project-dir>` выполняет тот же разбор проекта, что и `build`
-(`prepare_project_for_check`): включённые FBX преобразуются либо проверяются как готовые модели через кеш в режиме чтения. Внешние зависимости получают из результата `Assets::model_dependencies_from_bytes`. Затем проверяются назначения и реестр архивов (`validate_project_archives`):
+(`prepare_project_for_check`): включённые FBX преобразуются либо проверяются как готовые модели через кеш в режиме чтения; WAV/Ogg проверяются кодировщиком RVEAUDIO с read-only-кешем. Внешние зависимости получают из результата `Assets::model_dependencies_from_bytes`. Затем проверяются назначения и реестр архивов (`validate_project_archives`):
 зарезервированные пути `/rve/project.toml`, `/rve/assets.toml` и `/rve/prefabs.toml`,
 имя исполняемого файла. Проверяются сцены, префабы и их ресурсы, lite-скрипты с их схемой
 и `params`, ссылки объектов и ресурсов, а также наличие `heavy_scripts` при heavy-ссылках.
@@ -155,7 +165,7 @@ Dev-player использует библиотеку из проекта. При
 Корни: включённые сцены, записи `prefabs.rveprefabs`, AppIcon из `bootstrap.rves`, Lua-мигратор
 сохранений `[save] migration` (цепочка `project.rveproject → <путь> ([save] migration)`) и таблицы строк `[localization]` (`project.rveproject → /путь ([localization] язык)`). Путь
 разбирается как виртуальный, с ведущим `/` или без; ошибка разбора — код 2 на этапе CLI.
-Ресурс, которого нет в сборке, — ошибка проекта с кодом 2. Команда не пишет файлы и не меняет кеш готовых моделей.
+Ресурс, которого нет в сборке, — ошибка проекта с кодом 2. Команда не пишет файлы и не меняет кеши готовых моделей и звука.
 
 Ссылки трёх видов: объявлен в `[[assets]]` документа, экземпляр префаба и зависимость
 ресурса (текстура FBX, shader или текстура материала, текстура шейдера по умолчанию, LUT
@@ -175,6 +185,14 @@ AppIcon, мигратор сохранений и таблица строк — 
 ## Материалы и Surface shaders
 
 tools/rve-build/src/project.rs валидирует каждый используемый .rvemat, затем рекурсивно включает его .rveshader и текстуры из properties в ресурсный набор сцены. Эти dependencies получают archive owner по тем же правилам, что и остальные использованные файлы. .rveshader разбирается и проверяется как формат engine-scene; GLSL body Surface shader в builder не компилируется (компилируются только экранные шейдеры `.glsl`). Ошибки TOML, schema material или отсутствующие dependencies — ошибка проекта с кодом 2. Ошибка GLSL появляется в editor/runtime и использует magenta Lit fallback; формат и ограничение compile-time см. [[Engine/EngineMaterials]].
+
+## Звуковые события
+
+`rve-build` разбирает каждый объявленный `.rvesound` и рекурсивно включает WAV/Ogg-клипы графа и необязательный путь `mix` из `SoundEvent::dependencies()`. `audio_zone.loop` и `audio_zone.rules[].event` должны быть объявлены в `[[assets]]`; обычная обработка этих assets включает loop-клипы и графы событий в release, вместе с их зависимостями. `explain` показывает рёбра от `audio_source` и зоны, включая применённые overrides экземпляров и раскрытые объекты тяжёлых префабов, к событию или клипу, затем — от события к клипу или `.rvemix` snapshot.
+
+В distribution-сборке включённые `.wav` и `.ogg` по возможности конвертируются через `engine-audio::prepared` в RVEAUDIO, но остаются в архиве по исходному виртуальному пути. Формат RVEAUDIO ограничивает источник 256 МиБ и клип 64 млн сэмплов; превышающие предел WAV/Ogg упаковываются без преобразования. Для чтения таких длинных клипов задайте `stream = true`: player распознаёт RVEAUDIO по magic, а исходные WAV/Ogg открывает потоковым декодером по расширению. Источники больше 256 МиБ проверяются через metadata до чтения содержимого.
+
+Подготовка использует `.rve/audio-cache/<2 hex>/<64 hex>.rveaudio`: BLAKE3-ключ включает схему и версию кодировщика, версии `engine-audio`, `lewton` и `ogg`, виртуальный путь и байты исходника. Совпавшая запись проходит проверку заголовка и индекса; повреждённая запись отклоняется и создаётся заново. В режиме `check` кеш читается без создания и исправления записей. После успешной упаковки временные файлы кеша старше часа удаляются, а самые старые записи удаляются при превышении 1 ГиБ. Для Ogg сборка отклоняет цепочечные/несколько логических потоков и число каналов, отличное от mono/stereo. Ошибка TOML, неподдерживаемый клип или отсутствующая зависимость дают код 2; ошибка зависимости содержит путь события и проблемного ресурса. Содержимое `.rvemix` сборщик не валидирует.
 
 ## Назначение архивов
 
@@ -210,7 +228,8 @@ Cargo `compiler-artifact`; вывод сообщает `rebuilt` или `up to d
 Выделенный checkout-сервер `rve-server` собирается командой `cargo build --release --locked -p rve-server -p rve-crash-monitor --no-default-features --features rve-server/crash-dumps,rve-crash-monitor/server` в `build/server`, без dev-console, DLSS и FBX. SDK-сборка сервера дополнительно включает `rve-server/fbx`, чтобы `rve-server --project` в SDK мог читать FBX. В SDK сервер копируется как соседний executable `rve-server` (`rve-server.exe` на Windows), монитор — рядом с ним.
 
 С маркером используется SDK-режим: `rve-sdk.toml` разбирается как TOML и содержит
-`engine_version`, `abi_version`, `target`, `dlss_enabled` и `prebuilt_model_version`. `dlss_enabled` по
+`engine_version`, `abi_version`, `target`, `dlss_enabled`, `prebuilt_model_version` и
+`prepared_audio_version`. `dlss_enabled` по
 умолчанию false для старых SDK и отражает DLSS feature prebuilt player. Маркер
 распространяемого SDK должен
 указывать текущий `RVE_SCRIPT_ABI_VERSION`; player принимает heavy-script ABI версии
@@ -218,7 +237,7 @@ Cargo `compiler-artifact`; вывод сообщает `rebuilt` или `up to d
 таблицей скриптов предыдущей версии. `target` должен совпадать с парой `ARCH-OS`, например
 `x86_64-windows` или `aarch64-macos`. Команды `run` и `build` выбирают соответственно
 соседний `rve-player-dev[.exe]` и `rve-player[.exe]`. Отсутствующий player,
-ошибка TOML, несовпадение ABI, платформы или версии готовой модели завершают команду операционной ошибкой. `sdk` записывает текущую версию формата; SDK player без поля версии или с другой версией нельзя использовать для `build`. Сообщение называет версию формата, которую читает SDK player, и версию, требуемую `rve-build`. `run` не проверяет эту версию, потому что dev-player читает FBX.
+ошибка TOML, несовпадение ABI, платформы, версии готовой модели или RVEAUDIO завершают команду операционной ошибкой. `sdk` записывает текущие версии форматов; SDK player без поля версии или с другой версией нельзя использовать для `build`. Сообщение называет версию формата, которую читает SDK player, и версию, требуемую `rve-build`. `run` не проверяет версии готовых ресурсов, потому что dev-player читает FBX и исходные WAV/Ogg.
 SDK-режим не обращается к `CARGO_MANIFEST_DIR` и исходникам checkout.
 
 `rve-build sdk --output <dir> (--rust-toolchain <dir> | --no-rust-toolchain)
@@ -334,7 +353,7 @@ MoltenVK (Apache-2.0).
 сцена, поэтому она лежит в `shared`. F6 (`SceneCycle`) переключает `physics` и `second`; корневой `scene-tour-guide` с `keep_on_load` переносит Lua и Rust ScriptRef демонстрацию между ними, а `second` раскрывает экземпляр `satellite.rveprefab`. CI собирает проект без графического запуска; фактический Vulkan runtime
 требует совместимое устройство.
 
-Исходники: `tools/rve-build/src/main.rs`, `cli.rs`, `error.rs`, `project.rs`, `models.rs`,
+Исходники: `tools/rve-build/src/main.rs`, `cli.rs`, `error.rs`, `project.rs`, `models.rs`, `audio.rs`,
 `archives.rs`, `check.rs`, `explain.rs`, `trace.rs`, `player.rs`, `sdk.rs`, `ico.rs`,
 `platform.rs`, `temporary.rs`.
 

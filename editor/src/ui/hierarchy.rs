@@ -2,10 +2,72 @@
 
 use crate::icons::{IconCache, object_icon};
 use crate::scene_edit::{EditorScene, NewObject};
-use crate::state::{Action, AssetDrag, EditorState, ObjectDrag};
+use crate::state::{Action, AssetDrag, EditorState, ObjectDrag, RenameFocus};
 use crate::ui::scene_view;
 use engine_scene::SceneObject;
 use std::collections::{HashMap, HashSet};
+
+/// Опорная строка диапазона и неизменное исходное выделение жеста рамкой.
+#[derive(Default)]
+pub struct HierarchySelection {
+    anchor: Option<String>,
+    // Начало в координатах содержимого ScrollArea, а не окна.
+    marquee: Option<(egui::Vec2, Vec<String>)>,
+}
+
+type Rows = Vec<(String, egui::Rect)>;
+
+impl HierarchySelection {
+    fn click(
+        &mut self,
+        scene: &mut EditorScene,
+        id: &str,
+        modifiers: egui::Modifiers,
+        rows: &Rows,
+    ) {
+        let toggle = modifiers.command || modifiers.ctrl;
+        if id.is_empty() {
+            if !toggle && !modifiers.shift {
+                scene.select(None);
+                self.anchor = None;
+            }
+            return;
+        }
+        if modifiers.shift
+            && let Some(from) = self
+                .anchor
+                .as_deref()
+                .or(scene.selection())
+                .and_then(|a| rows.iter().position(|(row, _)| row == a))
+            && let Some(to) = rows.iter().position(|(row, _)| row == id)
+        {
+            let mut next = if toggle {
+                scene.selected_ids().to_vec()
+            } else {
+                Vec::new()
+            };
+            let mut included: HashSet<String> = next.iter().cloned().collect();
+            for (row, _) in &rows[from.min(to)..=from.max(to)] {
+                if row != id && included.insert(row.clone()) {
+                    next.push(row.clone());
+                }
+            }
+            next.retain(|row| row != id);
+            next.push(id.to_owned()); // Активна именно нажатая строка, даже при выборе вверх.
+            self.anchor.get_or_insert_with(|| rows[from].0.clone());
+            scene.select_many(next);
+        } else {
+            if toggle {
+                scene.toggle_selection(id);
+            } else if modifiers.shift {
+                scene.add_to_selection(id);
+            } else {
+                scene.select(Some(id));
+            }
+            self.anchor = Some(id.to_owned());
+        }
+    }
+}
 
 /// Цвет экземпляров префабов и их объектов.
 const PREFAB_COLOR: egui::Color32 = egui::Color32::from_rgb(110, 170, 255);
@@ -23,9 +85,10 @@ fn row_name(object: &SceneObject) -> &str {
 enum Command {
     /// Щелчок по строке с модификаторами; пустой id — щелчок мимо объектов.
     Select(String, egui::Modifiers),
+    BoxSelect(Vec<String>),
     SetParent(String, Option<String>),
     CreateFromAsset(String, Option<String>),
-    CreateChild(String),
+    CreateChild(NewObject, String),
     Delete(String),
     Duplicate(String),
     BeginRename(String, String),
@@ -95,13 +158,28 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     };
     let editable = !state.is_playing();
     let mut commands = Vec::new();
+    let mut rows = Rows::new();
     let rename = state.hierarchy_rename.clone();
     let rename_focus = state.hierarchy_rename_focus;
+    // Поле остаётся доступным даже при поиске и свёрнутом родителе.
+    let mut rename_path = HashSet::new();
+    let mut current = rename.as_ref().map(|(id, _)| id.as_str());
+    while let Some(id) = current {
+        rename_path.insert(id);
+        current = scene.object(id).and_then(|object| object.parent.as_deref());
+    }
     let query = state.hierarchy_filter.trim();
     let visible = (!query.is_empty()).then(|| filter_visible(&scene.view().objects, query));
     let inactive = scene.inactive_in_hierarchy();
     egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
         ui.add_enabled_ui(editable, |ui| {
+            // Регистрируем фон ДО строк: подпись/иконка по-прежнему начинает ObjectDrag,
+            // а пустое место справа или под деревом начинает выделение рамкой.
+            let background = ui.interact(
+                ui.clip_rect(),
+                ui.make_persistent_id("hierarchy_background"),
+                egui::Sense::click_and_drag(),
+            );
             let children = children_map(&scene.view().objects);
             let tree = TreeContext {
                 scene,
@@ -109,18 +187,19 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 children: &children,
                 rename: rename.as_ref(),
                 rename_focus,
+                rename_path: &rename_path,
                 visible: visible.as_ref(),
                 inactive: &inactive,
             };
             if let Some(roots) = children.get(&None) {
                 for object in roots.iter().filter(|object| tree.is_visible(object)) {
-                    tree.row(ui, object, &mut commands);
+                    tree.row(ui, object, &mut commands, &mut rows);
                 }
             }
             // Оставшаяся область принимает объекты, делая их корневыми, и ресурсы.
             let rest = ui.allocate_response(
                 egui::vec2(ui.available_width(), ui.available_height().max(24.0)),
-                egui::Sense::click(),
+                egui::Sense::hover(),
             );
             if let Some(dragged) = rest.dnd_release_payload::<ObjectDrag>() {
                 commands.push(Command::SetParent(dragged.0.clone(), None));
@@ -128,21 +207,102 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             if let Some(asset) = rest.dnd_release_payload::<AssetDrag>() {
                 commands.push(Command::CreateFromAsset(asset.0.clone(), None));
             }
-            if rest.clicked() {
+            if background.clicked() {
                 commands.push(Command::Select(
                     String::new(),
                     ui.input(|input| input.modifiers),
                 ));
             }
-            rest.context_menu(|ui| {
-                if ui.button("Create Empty").clicked() {
-                    commands.push(Command::CreateChild(String::new()));
+            if background.drag_started_by(egui::PointerButton::Primary)
+                && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+            {
+                let additive =
+                    ui.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift);
+                state.hierarchy_selection.marquee = Some((
+                    origin - ui.min_rect().min,
+                    if additive {
+                        scene.selected_ids().to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                ));
+                state.hierarchy_selection.anchor = None;
+            }
+            if let Some((offset, base)) = &state.hierarchy_selection.marquee
+                && let Some(pointer) = ui.input(|i| i.pointer.interact_pos())
+            {
+                let rect = egui::Rect::from_two_pos(ui.min_rect().min + *offset, pointer);
+                super::paint_marquee(ui, rect);
+                let mut next = base.clone();
+                let mut included: HashSet<&str> = base.iter().map(String::as_str).collect();
+                for (id, row_rect) in &rows {
+                    if row_rect.intersects(rect) && included.insert(id) {
+                        next.push(id.clone());
+                    }
                 }
+                if next != scene.selected_ids() {
+                    commands.push(Command::BoxSelect(next));
+                }
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                state.hierarchy_selection.marquee = None;
+            }
+            background.context_menu(|ui| {
+                create_menu(
+                    ui,
+                    "",
+                    scene.view().objects.iter().any(|o| o.environment.is_some()),
+                    &mut commands,
+                );
             });
         });
     });
     for command in commands {
-        apply(state, command);
+        apply(state, command, &rows);
+    }
+}
+
+fn create_menu(
+    ui: &mut egui::Ui,
+    parent: &str,
+    has_environment: bool,
+    commands: &mut Vec<Command>,
+) {
+    use crate::primitive_assets::Primitive;
+    let mut make = |ui: &mut egui::Ui, label: &str, kind: NewObject| {
+        if ui.button(label).clicked() {
+            commands.push(Command::CreateChild(kind, parent.to_owned()));
+            ui.close();
+        }
+    };
+    make(
+        ui,
+        if parent.is_empty() {
+            "Create Empty"
+        } else {
+            "Create Child"
+        },
+        NewObject::Empty,
+    );
+    make(ui, "Camera", NewObject::Camera);
+    ui.menu_button("Lights", |ui| {
+        make(ui, "Directional Light", NewObject::DirectionalLight);
+        make(ui, "Point Light", NewObject::PointLight);
+        make(ui, "Spot Light", NewObject::SpotLight);
+    });
+    ui.menu_button("3D", |ui| {
+        if parent.is_empty() {
+            make(ui, "Terrain", NewObject::Terrain);
+        } else {
+            ui.add_enabled(false, egui::Button::new("Terrain"))
+                .on_disabled_hover_text("Terrain must be a root object");
+        }
+        for primitive in Primitive::ALL {
+            make(ui, primitive.name(), NewObject::Primitive(primitive));
+        }
+    });
+    if parent.is_empty() && !has_environment {
+        make(ui, "Environment", NewObject::Environment);
     }
 }
 
@@ -152,7 +312,8 @@ struct TreeContext<'a> {
     children: &'a HashMap<Option<&'a str>, Vec<&'a SceneObject>>,
     rename: Option<&'a (String, String)>,
     /// Полю переименования нужно передать фокус в этом кадре.
-    rename_focus: bool,
+    rename_focus: Option<RenameFocus>,
+    rename_path: &'a HashSet<&'a str>,
     /// Видимые при фильтре объекты; `None` — фильтра нет.
     visible: Option<&'a HashSet<String>>,
     /// Объекты, которые неактивны сами или через предка; их подписи приглушены.
@@ -163,9 +324,16 @@ impl TreeContext<'_> {
     fn is_visible(&self, object: &SceneObject) -> bool {
         self.visible
             .is_none_or(|visible| visible.contains(&object.id))
+            || self.rename_path.contains(object.id.as_str())
     }
 
-    fn row(&self, ui: &mut egui::Ui, object: &SceneObject, commands: &mut Vec<Command>) {
+    fn row(
+        &self,
+        ui: &mut egui::Ui,
+        object: &SceneObject,
+        commands: &mut Vec<Command>,
+        rows: &mut Rows,
+    ) {
         let children = self
             .children
             .get(&Some(object.id.as_str()))
@@ -184,46 +352,63 @@ impl TreeContext<'_> {
                     "hierarchy"
                 };
                 let id = ui.make_persistent_id((salt, &object.id));
-                egui::collapsing_header::CollapsingState::load_with_default_open(
+                let mut node = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     id,
                     true,
-                )
-                .show_header(ui, |ui| self.label(ui, object, commands))
-                .body(|ui| {
-                    for child in children {
-                        self.row(ui, child, commands);
-                    }
-                });
+                );
+                if self.rename_focus.is_some() && self.rename_path.contains(object.id.as_str()) {
+                    node.set_open(true);
+                }
+                node.show_header(ui, |ui| self.label(ui, object, commands, rows))
+                    .body(|ui| {
+                        for child in children {
+                            self.row(ui, child, commands, rows);
+                        }
+                    });
             }
             _ => {
                 ui.horizontal(|ui| {
                     // Отступ совпадает с шириной стрелки сворачивания.
                     ui.add_space(ui.spacing().indent);
-                    self.label(ui, object, commands);
+                    self.label(ui, object, commands, rows);
                 });
             }
         }
     }
 
-    fn label(&self, ui: &mut egui::Ui, object: &SceneObject, commands: &mut Vec<Command>) {
+    fn label(
+        &self,
+        ui: &mut egui::Ui,
+        object: &SceneObject,
+        commands: &mut Vec<Command>,
+        rows: &mut Rows,
+    ) {
         if let Some((renaming, text)) = self.rename
             && renaming == &object.id
         {
             let mut text = text.clone();
             // Явный id: поле должно оставаться тем же виджетом между кадрами.
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut text)
-                    .id(egui::Id::new(("hierarchy_rename", &object.id))),
-            );
-            if self.rename_focus {
-                response.request_focus();
+            let mut output = egui::TextEdit::singleline(&mut text)
+                .id(egui::Id::new(("hierarchy_rename", &object.id)))
+                .show(ui);
+            if let Some(focus) = self.rename_focus {
+                match focus {
+                    RenameFocus::Edit => output.response.request_focus(),
+                    RenameFocus::SelectAll => super::select_name(&mut output),
+                }
+                output.response.scroll_to_me(None);
                 commands.push(Command::RenameFocused);
             }
+            let response = output.response;
             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                 commands.push(Command::CancelRename);
             } else if response.lost_focus() {
-                commands.push(Command::CommitRename(object.id.clone(), text));
+                if text == object.display_name() {
+                    commands.push(Command::CancelRename);
+                } else {
+                    commands.push(Command::CommitRename(object.id.clone(), text));
+                }
             } else if response.changed() {
                 commands.push(Command::EditRename(object.id.clone(), text));
             }
@@ -243,16 +428,25 @@ impl TreeContext<'_> {
         if self.inactive.contains(&object.id) {
             text = text.weak();
         }
-        // Иконка по компонентам объекта; без текстуры строка остаётся одной подписью.
-        if let Some(texture) = object_icon(object).and_then(|name| self.icons.get(name)) {
-            let size = ui.spacing().interact_size.y;
-            ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                texture,
-                egui::vec2(size, size),
-            )));
-        }
-        let response =
-            ui.add(egui::Button::selectable(selected, text).sense(egui::Sense::click_and_drag()));
+        let image = object_icon(object)
+            .and_then(|name| self.icons.get(name))
+            .map(|texture| {
+                let size = ui.spacing().interact_size.y;
+                egui::Image::new(egui::load::SizedTexture::new(
+                    texture,
+                    egui::vec2(size, size),
+                ))
+            });
+        let button = egui::Button::opt_image_and_text(image, Some(text.into()))
+            .selected(selected)
+            .frame_when_inactive(selected)
+            .sense(egui::Sense::click_and_drag());
+        let response = ui.add(if selected {
+            button.fill(super::ITEM_SELECTION)
+        } else {
+            button
+        });
+        rows.push((object.id.clone(), response.rect));
         let response = match instance {
             Some(instance) => response.on_hover_text(format!("/{}", instance.prefab.as_str())),
             None => response,
@@ -261,7 +455,7 @@ impl TreeContext<'_> {
             let modifiers = ui.input(|input| input.modifiers);
             commands.push(Command::Select(object.id.clone(), modifiers));
         }
-        if response.double_clicked() {
+        if response.double_clicked() && !ui.input(|i| i.modifiers.any()) {
             commands.push(Command::Frame(object.id.clone()));
         }
         // Объекты внутри экземпляра не перетаскиваются: менять им родителя нельзя.
@@ -289,9 +483,16 @@ impl TreeContext<'_> {
                     object.display_name().to_owned(),
                 ));
             }
-            if ui.button("Create Child").clicked() {
-                commands.push(Command::CreateChild(object.id.clone()));
-            }
+            create_menu(
+                ui,
+                &object.id,
+                self.scene
+                    .view()
+                    .objects
+                    .iter()
+                    .any(|o| o.environment.is_some()),
+                commands,
+            );
             if !part {
                 if ui.button("Duplicate").clicked() {
                     commands.push(Command::Duplicate(object.id.clone()));
@@ -316,13 +517,18 @@ impl TreeContext<'_> {
     }
 }
 
-fn apply(state: &mut EditorState, command: Command) {
+fn apply(state: &mut EditorState, command: Command, rows: &Rows) {
     match command {
         Command::Select(id, modifiers) => {
             state.inspected_asset = None;
             if let Some(scene) = &mut state.scene {
-                let id = (!id.is_empty()).then_some(id.as_str());
-                scene_view::apply_click_selection(scene, id, modifiers);
+                state.hierarchy_selection.click(scene, &id, modifiers, rows);
+            }
+        }
+        Command::BoxSelect(ids) => {
+            state.inspected_asset = None;
+            if let Some(scene) = &mut state.scene {
+                scene.select_many(ids);
             }
         }
         Command::SetParent(id, parent) => {
@@ -336,9 +542,9 @@ fn apply(state: &mut EditorState, command: Command) {
             };
             state.create_from_asset(&path, parent.as_deref(), position);
         }
-        Command::CreateChild(parent) => {
+        Command::CreateChild(kind, parent) => {
             let parent = (!parent.is_empty()).then_some(parent.as_str());
-            state.create_object(&NewObject::Empty, parent);
+            state.create_object(&kind, parent);
         }
         Command::Delete(id) => {
             state.edit_scene(|scene| scene.delete_object(&id));
@@ -348,7 +554,7 @@ fn apply(state: &mut EditorState, command: Command) {
         }
         Command::BeginRename(id, text) => state.begin_hierarchy_rename(id, text),
         Command::EditRename(id, text) => state.hierarchy_rename = Some((id, text)),
-        Command::RenameFocused => state.hierarchy_rename_focus = false,
+        Command::RenameFocused => state.hierarchy_rename_focus = None,
         Command::Frame(id) => {
             state.inspected_asset = None;
             if let Some(scene) = &mut state.scene {

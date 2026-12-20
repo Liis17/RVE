@@ -64,6 +64,11 @@ impl LodSelector {
         level
     }
 
+    /// Last drawn LOD, including whether the object was culled.
+    pub fn previous_level(&self, handle: ObjectHandle) -> Option<Option<usize>> {
+        self.previous.get(&handle).copied()
+    }
+
     /// Завершает кадр: выборы кадра становятся историей для следующего.
     pub fn finish_frame(&mut self) {
         std::mem::swap(&mut self.previous, &mut self.current);

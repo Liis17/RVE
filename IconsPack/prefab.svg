@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Prefab">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#91E8FF"/>
+      <stop offset="1" stop-color="#55C3ED"/>
+    </linearGradient>
+  </defs>
+  <g color="#68CFF3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 10 52 21.5 32 33 12 21.5Z M12 21.5V43L32 54 52 43V21.5 M32 33V54" stroke="currentColor" stroke-width="3"/>
+    <path d="M32 10 52 21.5 32 33 12 21.5Z M12 21.5 32 33V54L12 43Z M52 21.5 32 33V54L52 43Z" fill="url(#tone)" fill-opacity=".20"/>
+    <path d="M23 16 43 27V36L37 39.5V30L17 19.5Z" fill="#A6EEFA"/>
+  </g>
+</svg>

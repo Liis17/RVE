@@ -11,8 +11,8 @@ use crate::module_host::ModuleHost;
 use crate::pipeline::ScriptControl;
 use crate::scene::{
     MaterialTextureSource, NormalChains, ObjectModel, ParticleSource, PreparedMaterialAssets,
-    ResolvedMaterial, load_prefab_template, model_geometry, normal_texture_role, prepare_template,
-    resolve_material, resolve_material_asset,
+    ResolvedMaterial, available_height, load_prefab_template, model_geometry, normal_texture_role,
+    prepare_template, resolve_material, resolve_material_asset,
 };
 use engine_assets::{Assets, Model, ModelMaterial, TextureData};
 use engine_files::VirtualPath;
@@ -23,7 +23,7 @@ use engine_render::{
 };
 use engine_resources::ResourceHandle;
 use engine_scene::ObjectHandle;
-use engine_scene::PrefabTemplate;
+use engine_scene::{MIX_SNAPSHOT_EXTENSION, PrefabTemplate, SoundEventCatalog};
 use flume::{Receiver, Sender};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
@@ -52,15 +52,29 @@ pub(crate) enum LoaderRequest {
 }
 
 /// CPU-часть готового префаба, которую получает scripts thread.
-#[derive(Debug)]
 pub(crate) struct PrefabCpu {
     pub template: Arc<PrefabTemplate>,
+    pub sound_events: SoundEventCatalog,
     pub sources: BTreeMap<String, String>,
     pub geometry: Vec<ModelGeometry>,
     /// CPU material sources by template object index, retained for runtime replacements.
     pub material_models: Vec<Option<ObjectModel>>,
     /// `.rveui` prefab document and its assets, registered with scripts and uploaded for the GPU.
     pub ui: PreparedUi,
+}
+
+impl Debug for PrefabCpu {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PrefabCpu")
+            .field("template", &self.template)
+            .field("sound_event_count", &self.sound_events.iter().count())
+            .field("sources", &self.sources)
+            .field("geometry", &self.geometry)
+            .field("material_models", &self.material_models)
+            .field("ui", &self.ui)
+            .finish()
+    }
 }
 
 /// Результат CPU-загрузки. Модели и текстуры нужны только render thread для GPU.
@@ -172,6 +186,9 @@ pub(crate) struct MaterialTextures<T> {
     pub normal: Option<T>,
     pub emissive: Option<T>,
     pub occlusion: Option<T>,
+    pub roughness: Option<T>,
+    pub metallic: Option<T>,
+    pub height: Option<T>,
 }
 
 /// GPU-операции, нужные загрузке префабов. В `Renderer` это прямые вызовы; тесты подставляют
@@ -260,6 +277,7 @@ impl GpuResources for Renderer {
             &engine_render::Material {
                 shader,
                 user_values: resolved.user_values,
+                texture_scales: resolved.texture_scales,
                 user_textures,
                 base_color: resolved.base_color,
                 metallic: resolved.metallic,
@@ -273,6 +291,12 @@ impl GpuResources for Renderer {
                 normal_texture: textures.normal,
                 emissive_texture: textures.emissive,
                 occlusion_texture: textures.occlusion,
+                roughness_texture: textures.roughness,
+                metallic_texture: textures.metallic,
+                height_texture: textures.height,
+                height_scale: resolved.height_scale,
+                wetness: resolved.wetness,
+                ripple_strength: resolved.ripple_strength,
                 normal_scale: resolved.normal_scale,
                 occlusion_strength: resolved.occlusion_strength,
             },
@@ -739,6 +763,32 @@ impl<G: GpuResources> PrefabGpu<G> {
                 TextureRole::Color,
                 keys,
             )?,
+            roughness: self.acquire_slot(
+                gpu,
+                sources,
+                resolved.roughness_texture.as_ref(),
+                TextureColorSpace::Linear,
+                TextureRole::Color,
+                keys,
+            )?,
+            metallic: self.acquire_slot(
+                gpu,
+                sources,
+                resolved.metallic_texture.as_ref(),
+                TextureColorSpace::Linear,
+                TextureRole::Color,
+                keys,
+            )?,
+            height: self.acquire_slot(
+                gpu,
+                sources,
+                available_height(resolved.height_texture.as_ref(), |path| {
+                    sources.scene.contains_key(path)
+                }),
+                TextureColorSpace::Linear,
+                TextureRole::Color,
+                keys,
+            )?,
         };
         let mut user_textures = [None; 8];
         for (slot, source) in resolved.user_texture_sources.iter().enumerate() {
@@ -827,6 +877,9 @@ impl<G: GpuResources> PrefabGpu<G> {
                 normal: None,
                 emissive: None,
                 occlusion: None,
+                roughness: None,
+                metallic: None,
+                height: None,
             },
             None,
             [None; 8],
@@ -1121,6 +1174,7 @@ pub(crate) fn load_prefab(
     template
         .check_spawnable()
         .map_err(|error| LoadError::Failed(error.to_string()))?;
+    let sound_events = load_prefab_sound_events(resources, &template, &interrupted)?;
     let assets = Assets::with_resources(resources.clone());
     let prepared = prepare_template(
         resources,
@@ -1140,6 +1194,7 @@ pub(crate) fn load_prefab(
         token,
         cpu: PrefabCpu {
             template: Arc::new(template),
+            sound_events,
             sources: prepared.sources,
             geometry,
             material_models: Vec::new(),
@@ -1155,6 +1210,96 @@ pub(crate) fn load_prefab(
         levels: prepared.levels,
         particles: prepared.particles,
     })
+}
+
+fn load_prefab_sound_events(
+    resources: &ResourceHandle,
+    template: &PrefabTemplate,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<SoundEventCatalog, LoadError> {
+    let mut event_paths = template
+        .assets()
+        .iter()
+        .map(|asset| asset.path.clone())
+        .filter(|path| has_extension(path.as_str(), "rvesound"))
+        .collect::<std::collections::BTreeSet<_>>();
+    for object in template.objects() {
+        if let Some(source) = &object.audio_source
+            && has_extension(source.clip.as_str(), "rvesound")
+        {
+            event_paths.insert(source.clip.clone());
+        }
+        if let Some(zone) = &object.audio_zone {
+            event_paths.extend(
+                zone.loop_clip
+                    .iter()
+                    .chain(zone.rules.iter().map(|rule| &rule.event))
+                    .filter(|path| has_extension(path.as_str(), "rvesound"))
+                    .cloned(),
+            );
+        }
+    }
+
+    let mut sound_events = SoundEventCatalog::default();
+    for path in event_paths {
+        if interrupted() {
+            return Err(LoadError::Interrupted);
+        }
+        let label = format!("/{}", path.as_str());
+        let source = crate::scene::read_utf8(resources, &label).map_err(|error| {
+            if interrupted() {
+                LoadError::Interrupted
+            } else {
+                LoadError::Failed(error)
+            }
+        })?;
+        sound_events
+            .parse_and_insert(path.as_str(), &source)
+            .map_err(LoadError::Failed)?;
+    }
+
+    let mut mix_paths = template
+        .assets()
+        .iter()
+        .map(|asset| asset.path.clone())
+        .filter(|path| has_extension(path.as_str(), MIX_SNAPSHOT_EXTENSION))
+        .collect::<std::collections::BTreeSet<_>>();
+    for (_, event) in sound_events.iter() {
+        mix_paths.extend(
+            event
+                .dependencies()
+                .into_iter()
+                .filter(|path| has_extension(path.as_str(), MIX_SNAPSHOT_EXTENSION))
+                .cloned(),
+        );
+    }
+    for path in mix_paths {
+        if interrupted() {
+            return Err(LoadError::Interrupted);
+        }
+        let label = format!("/{}", path.as_str());
+        let source = match crate::scene::read_utf8(resources, &label) {
+            Ok(source) => source,
+            Err(_) if interrupted() => return Err(LoadError::Interrupted),
+            Err(error) => {
+                log::warn!("{error}");
+                sound_events.insert_mix_failure(path.as_str(), error);
+                continue;
+            }
+        };
+        if let Err(error) = sound_events.parse_mix_and_insert(path.as_str(), &source) {
+            log::warn!("{error}");
+            sound_events.insert_mix_failure(path.as_str(), error);
+        }
+    }
+    Ok(sound_events)
+}
+
+fn has_extension(path: &str, extension: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(extension))
 }
 
 /// Запускает поток `rve-prefabs`. Возвращает канал заявок и канал сигнала о завершении потока.
@@ -1318,7 +1463,58 @@ impl PrefabLoads {
 mod tests {
     use super::*;
     use engine_assets::{ModelAlphaMode, ModelMaterial, ModelMesh, ModelVertex};
+    use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
     use std::collections::BTreeSet;
+    use std::fs;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_AUDIO_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn heavy_prefab_catalog_loads_events_and_event_mix_dependencies() {
+        let id = NEXT_AUDIO_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "rve-heavy-prefab-audio-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("audio")).unwrap();
+        fs::create_dir_all(root.join("mixes")).unwrap();
+        fs::write(
+            root.join("audio/birds.rvesound"),
+            "group = \"ambient\"\nmix = \"/mixes/birds.rvemix\"\nroot = { clip = { path = \"/audio/bird.wav\" } }",
+        )
+        .unwrap();
+        fs::write(root.join("mixes/birds.rvemix"), "fade_in = 0.25\n").unwrap();
+        fs::write(root.join("mixes/direct.rvemix"), "fade_out = 0.5\n").unwrap();
+        let mut system = ResourceSystem::start(ResourceConfig {
+            root: root.clone(),
+            source_mode: SourceMode::Loose,
+            worker_count: 1,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let path = VirtualPath::parse("/prefabs/audio.rveprefab").unwrap();
+        let source = "[[assets]]\npath = \"/audio/birds.rvesound\"\n[[assets]]\npath = \"/mixes/direct.rvemix\"\n[[assets]]\npath = \"/audio/wind.wav\"\n[[objects]]\nid = \"source\"\n[objects.audio_source]\nclip = \"/audio/birds.rvesound\"\n[[objects]]\nid = \"zone\"\nparent = \"source\"\n[objects.audio_zone]\nloop = \"/audio/wind.wav\"\nrules = [{ event = \"/audio/birds.rvesound\", per_minute = 2.0, burst = 1, height = 0.0 }]\n";
+        let template = PrefabTemplate::load(&path, &mut |_| Ok(source.to_owned())).unwrap();
+
+        let catalog = load_prefab_sound_events(&system.handle(), &template, &|| false).unwrap();
+
+        assert_eq!(
+            catalog
+                .get("audio/birds.rvesound")
+                .unwrap()
+                .clip_paths()
+                .into_iter()
+                .map(|path| path.as_str())
+                .collect::<Vec<_>>(),
+            ["audio/bird.wav"]
+        );
+        assert!(catalog.get_mix_shared("mixes/birds.rvemix").is_some());
+        assert!(catalog.get_mix_shared("mixes/direct.rvemix").is_some());
+
+        system.shutdown().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// Учёт GPU без Vulkan: id выдаются по порядку, неживые освобождения фиксируются.
     #[derive(Default)]
@@ -1330,6 +1526,10 @@ mod tests {
         materials_created: usize,
         texture_roles: Vec<TextureRole>,
         chains_created: usize,
+        /// Карты roughness и metallic каждого созданного материала.
+        lit_maps: Vec<(Option<u32>, Option<u32>)>,
+        height_maps: Vec<(Option<u32>, f32, f32)>,
+        color_spaces: Vec<TextureColorSpace>,
     }
 
     impl FakeGpu {
@@ -1354,11 +1554,12 @@ mod tests {
         fn create_texture(
             &mut self,
             _: &TextureData,
-            _: TextureColorSpace,
+            space: TextureColorSpace,
             role: TextureRole,
         ) -> Result<u32, RenderError> {
             self.created += 1;
             self.texture_roles.push(role);
+            self.color_spaces.push(space);
             Ok(self.id())
         }
 
@@ -1370,12 +1571,15 @@ mod tests {
 
         fn create_material(
             &mut self,
-            _: &ResolvedMaterial,
-            _: MaterialTextures<u32>,
+            resolved: &ResolvedMaterial,
+            textures: MaterialTextures<u32>,
             _: Option<u32>,
             _: [Option<u32>; 8],
         ) -> Result<u32, RenderError> {
             self.materials_created += 1;
+            self.lit_maps.push((textures.roughness, textures.metallic));
+            self.height_maps
+                .push((textures.height, resolved.height_scale, resolved.wetness));
             if self.fail_material_at == Some(self.materials_created) {
                 return Err(RenderError::InvalidState("сбой материала"));
             }
@@ -1490,6 +1694,7 @@ mod tests {
             cpu: PrefabCpu {
                 ui: Default::default(),
                 template: Arc::new(template),
+                sound_events: Default::default(),
                 sources: BTreeMap::new(),
                 geometry: Vec::new(),
                 material_models: Vec::new(),
@@ -1655,6 +1860,113 @@ mod tests {
         );
         state.release(&mut gpu, &load);
         assert!(gpu.live.is_empty(), "fallback и ресурсы модели освобождены");
+    }
+
+    #[test]
+    fn lit_material_slot_uploads_separate_roughness_and_metallic_maps() {
+        let mut gpu = FakeGpu::default();
+        let mut state = PrefabGpu::default();
+        let mut model = model(1);
+        model.meshes[0].material.base_color_texture = None;
+        let mut loaded = prefab(
+            token("prefabs/pbr.rveprefab", 1),
+            &[("m.fbx", model)],
+            false,
+        );
+        loaded.levels[0].as_mut().unwrap().material_slots =
+            vec![Some("materials/pbr.rvemat".to_owned())];
+        let assets = Arc::get_mut(&mut loaded.material_assets).unwrap();
+        assets.material_assets.insert(
+            "materials/pbr.rvemat".to_owned(),
+            engine_scene::MaterialAsset::parse(
+                "/materials/pbr.rvemat",
+                "[properties]\nroughness_texture = \"/textures/rough.png\"\nmetallic_texture = \"/textures/metal.png\"\n",
+            )
+            .map_err(|error| error.to_string()),
+        );
+        for path in ["textures/rough.png", "textures/metal.png"] {
+            assets.textures.insert(
+                path.to_owned(),
+                TextureData {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![128; 4],
+                },
+            );
+        }
+        state.submit(loaded);
+
+        run_to_completion(&mut state, &mut gpu);
+        let Some((Some(roughness), Some(metallic))) = gpu.lit_maps.last() else {
+            panic!(
+                "материал слота должен получить обе карты: {:?}",
+                gpu.lit_maps
+            );
+        };
+        assert_ne!(roughness, metallic);
+    }
+
+    #[test]
+    fn lit_height_map_is_uploaded_as_linear_data_and_released_with_the_prefab() {
+        let mut gpu = FakeGpu::default();
+        let mut state = PrefabGpu::default();
+        let mut model = model(1);
+        model.meshes[0].material.base_color_texture = None;
+        let load = token("prefabs/wall.rveprefab", 1);
+        let mut loaded = prefab(load.clone(), &[("wall.fbx", model)], false);
+        loaded.levels[0].as_mut().unwrap().material_slots = vec![Some("wall.rvemat".to_owned())];
+        let assets = Arc::get_mut(&mut loaded.material_assets).unwrap();
+        let path = "textures/wall_disp_4k.png";
+        assets.material_assets.insert(
+            "wall.rvemat".to_owned(),
+            engine_scene::MaterialAsset::parse(
+                "wall.rvemat",
+                &format!("[properties]\nheight_texture='/{path}'\nheight_scale=0.075\n"),
+            )
+            .map_err(|error| error.to_string()),
+        );
+        assets.textures.insert(
+            path.to_owned(),
+            TextureData {
+                width: 1,
+                height: 1,
+                rgba: vec![128; 4],
+            },
+        );
+        state.submit(loaded);
+        let replies = run_to_completion(&mut state, &mut gpu);
+        assert!(matches!(replies.as_slice(), [PrefabReplyOf::Ready(_)]));
+        assert!(matches!(gpu.height_maps.last(), Some((Some(_), scale, 0.0)) if *scale == 0.075));
+        assert_eq!(gpu.color_spaces, [TextureColorSpace::Linear]);
+        assert_eq!(gpu.texture_roles, [TextureRole::Color]);
+        state.release(&mut gpu, &load);
+        assert!(gpu.live.is_empty());
+    }
+
+    #[test]
+    fn unresolvable_optional_height_falls_back_to_uniform_wetness() {
+        let mut gpu = FakeGpu::default();
+        let mut state = PrefabGpu::default();
+        let mut model = model(1);
+        model.meshes[0].material.base_color_texture = None;
+        let load = token("prefabs/wet.rveprefab", 1);
+        let mut loaded = prefab(load.clone(), &[("tile.fbx", model)], false);
+        loaded.levels[0].as_mut().unwrap().material_slots = vec![Some("wet.rvemat".to_owned())];
+        let assets = Arc::get_mut(&mut loaded.material_assets).unwrap();
+        assets.material_assets.insert(
+            "wet.rvemat".to_owned(),
+            engine_scene::MaterialAsset::parse(
+                "wet.rvemat",
+                "[properties]\nheight_texture='/missing.png'\nwetness=0.5",
+            )
+            .map_err(|e| e.to_string()),
+        );
+        state.submit(loaded);
+        let replies = run_to_completion(&mut state, &mut gpu);
+        assert!(matches!(replies.as_slice(), [PrefabReplyOf::Ready(_)]));
+        assert!(matches!(gpu.height_maps.last(), Some((None, _, 0.5))));
+        state.release(&mut gpu, &load);
+        assert!(gpu.live.is_empty());
     }
 
     #[test]

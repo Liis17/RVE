@@ -2,6 +2,8 @@
 
 use crate::*;
 
+const USER_MATERIAL_WITH_UV_SIZE: usize = USER_MATERIAL_UNIFORMS_SIZE + 2 * size_of::<[f32; 4]>();
+
 impl Renderer {
     pub(crate) fn upload_material(&self, material: &Material) -> Result<GpuMaterial, RenderError> {
         let device = self.device()?;
@@ -33,7 +35,7 @@ impl Renderer {
                 .descriptor_count(2),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(13),
+                .descriptor_count(15),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1),
@@ -41,7 +43,7 @@ impl Renderer {
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
             .pool_sizes(&pool_sizes);
-        // SAFETY: the pool holds two material uniforms, thirteen images and one sampler.
+        // SAFETY: the pool holds two material uniforms, fifteen images and one sampler.
         let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }?;
         let result = (|| {
             let layouts = [self.material_set_layout()?];
@@ -69,9 +71,16 @@ impl Renderer {
                 texture_for(material.normal_texture, FLAT_NORMAL_TEXTURE)?,
                 texture_for(material.emissive_texture, WHITE_SRGB_TEXTURE)?,
                 texture_for(material.occlusion_texture, WHITE_LINEAR_TEXTURE)?,
+                texture_for(material.roughness_texture, WHITE_LINEAR_TEXTURE)?,
+                texture_for(material.metallic_texture, WHITE_LINEAR_TEXTURE)?,
             ];
             let user_texture_refs: [Arc<Texture>; 8] = (0..8)
                 .map(|slot| {
+                    // Binding 15 is shared, never aliased within a shader: Lit reads height,
+                    // custom surfaces keep their eighth texture. No new descriptor limit.
+                    if material.shader.is_none() && slot == 7 {
+                        return texture_for(material.height_texture, WHITE_LINEAR_TEXTURE);
+                    }
                     let property = shader_properties.iter().find(|property| {
                         property.kind == SurfacePropertyKind::Texture && property.slot == slot
                     });
@@ -97,7 +106,7 @@ impl Renderer {
                 .collect::<Result<Vec<_>, _>>()?
                 .try_into()
                 .map_err(|_| RenderError::InvalidState("неверное число user textures"))?;
-            let image_infos: [vk::DescriptorImageInfo; 5] = std::array::from_fn(|index| {
+            let image_infos: [vk::DescriptorImageInfo; 7] = std::array::from_fn(|index| {
                 vk::DescriptorImageInfo::default()
                     .image_view(texture_refs[index].image.view)
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -118,7 +127,7 @@ impl Renderer {
             let user_buffer_info = [vk::DescriptorBufferInfo::default()
                 .buffer(user_uniform_buffer.buffer)
                 .offset(0)
-                .range(USER_MATERIAL_UNIFORMS_SIZE as vk::DeviceSize)];
+                .range(USER_MATERIAL_WITH_UV_SIZE as vk::DeviceSize)];
             let mut writes = vec![
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
@@ -145,6 +154,15 @@ impl Renderer {
                         .image_info(&image_infos[index..index + 1]),
                 );
             }
+            for (index, binding) in [(5, 16), (6, 17)] {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&image_infos[index..index + 1]),
+                );
+            }
             for index in 0..8 {
                 writes.push(
                     vk::WriteDescriptorSet::default()
@@ -167,6 +185,8 @@ impl Renderer {
                 _user_textures: user_texture_refs,
                 alpha_mode: material.alpha_mode,
                 shader: material.shader,
+                wetness: material.wetness,
+                ripple_strength: material.ripple_strength,
             })
         })();
         if result.is_err() {
@@ -202,10 +222,12 @@ pub(crate) struct GpuMaterial {
     pub(crate) double_sided: bool,
     pub(crate) _uniform_buffer: HostBuffer,
     pub(crate) _user_uniform_buffer: Arc<HostBuffer>,
-    pub(crate) _textures: [Arc<Texture>; 5],
+    pub(crate) _textures: [Arc<Texture>; 7],
     pub(crate) _user_textures: [Arc<Texture>; 8],
     pub(crate) alpha_mode: AlphaMode,
     pub(crate) shader: Option<ShaderId>,
+    pub(crate) wetness: f32,
+    pub(crate) ripple_strength: f32,
 }
 
 impl Drop for GpuMaterial {
@@ -258,7 +280,12 @@ pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFO
         material.base_color[0],
         material.base_color[1],
         material.base_color[2],
-        1.0,
+        // Existing padding, shared by the regular and alpha-mask shadow passes.
+        if material.shader.is_none() {
+            material.texture_scales[0]
+        } else {
+            1.0
+        },
         material.metallic,
         material.roughness,
         material.normal_scale,
@@ -270,24 +297,52 @@ pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFO
         material.emissive[0],
         material.emissive[1],
         material.emissive[2],
-        0.0,
+        // Previously padding; preserve the existing uniform and shadow-pass layout.
+        if material.shader.is_none() && material.height_texture.is_some() {
+            material.height_scale
+        } else {
+            0.0
+        },
         material.opacity,
         alpha_cutoff,
         alpha_mode,
         material.occlusion_strength,
+        // A bound fallback is not an authored map. This is independent of optical POM scale.
+        if material.shader.is_none() {
+            material.wetness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        if material.shader.is_none() && material.height_texture.is_some() {
+            1.0
+        } else {
+            0.0
+        },
+        if material.shader.is_none() {
+            material.ripple_strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        0.0,
     ])
 }
 
-/// Материал без шейдера с нулевыми user-значениями читает общий нулевой буфер вместо собственного.
+/// Built-in materials with default user data can share the default GPU uniform buffer.
 pub(crate) fn uses_shared_user_uniform(material: &Material) -> bool {
-    material.shader.is_none() && material.user_values == [[0.0; 4]; 16]
+    material.shader.is_none()
+        && material.user_values == [[0.0; 4]; 16]
+        && material.texture_scales == [1.0; 8]
 }
 
-pub(crate) fn user_material_uniform_bytes(
-    material: &Material,
-) -> [u8; USER_MATERIAL_UNIFORMS_SIZE] {
-    let mut bytes = [0; USER_MATERIAL_UNIFORMS_SIZE];
-    for (index, value) in material.user_values.iter().flatten().enumerate() {
+pub(crate) fn user_material_uniform_bytes(material: &Material) -> [u8; USER_MATERIAL_WITH_UV_SIZE] {
+    let mut bytes = [0; USER_MATERIAL_WITH_UV_SIZE];
+    for (index, value) in material
+        .user_values
+        .iter()
+        .flatten()
+        .chain(&material.texture_scales)
+        .enumerate()
+    {
         bytes[index * size_of::<f32>()..(index + 1) * size_of::<f32>()]
             .copy_from_slice(&value.to_ne_bytes());
     }

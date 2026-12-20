@@ -5,7 +5,9 @@
 //! change, so the world keeps its previous value.
 
 use crate::abi;
-use crate::{AudioError, Context, Object, audio_status};
+use crate::{AcousticGroupMode, AudioError, Context, Object, audio_status};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
 
 /// Light kind for [`Object::light`] and [`Object::set_light`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +112,35 @@ impl Object {
             .ok_or(ComponentError::Unavailable)?;
         // SAFETY: the params point to a live value for this synchronous callback.
         component_status(unsafe { callback(ctx.host.call_ctx(), self.handle, params) })
+    }
+
+    /// Overrides Lit wetness on all parts; finite values are clamped to [0, 1]. No asset reload.
+    pub fn set_mesh_wetness(
+        &self,
+        ctx: &mut Context<'_>,
+        value: f32,
+    ) -> Result<(), ComponentError> {
+        let callback = ctx
+            .host
+            .mesh_set_wetness
+            .ok_or(ComponentError::Unavailable)?;
+        // SAFETY: the host callback is valid for this synchronous script call (ABI v31).
+        component_status(unsafe { callback(ctx.host.call_ctx(), self.handle, value) })
+    }
+
+    /// Overrides ripple strength on the Lit water film. Finite values clamp to [0, 1].
+    /// The value is streamed per object; this neither wets dry areas nor reloads a material.
+    pub fn set_mesh_ripple_strength(
+        &self,
+        ctx: &mut Context<'_>,
+        value: f32,
+    ) -> Result<(), ComponentError> {
+        let callback = ctx
+            .host
+            .mesh_set_ripple_strength
+            .ok_or(ComponentError::Unavailable)?;
+        // SAFETY: the host callback is valid for this synchronous script call (ABI v32).
+        component_status(unsafe { callback(ctx.host.call_ctx(), self.handle, value) })
     }
 
     /// Replaces the material of every mesh part with the scene's `.rvemat` at `path`. The path must
@@ -267,6 +298,128 @@ impl Object {
             .ok_or(ComponentError::Unavailable)?;
         // SAFETY: the settings point to a live value for this synchronous callback.
         component_status(unsafe { callback(ctx.host.call_ctx(), self.handle, settings) })
+    }
+
+    /// Reads the audio source's initial sound-event parameters; `None` without a source or on a
+    /// host before ABI v29.
+    pub fn audio_source_params(&self, ctx: &Context<'_>) -> Option<BTreeMap<String, f32>> {
+        let callback = ctx.host.audio_get_source_params?;
+        let mut collector = AudioParamCollector::default();
+        // SAFETY: collector remains alive until the host finishes visiting its borrowed values.
+        let found = unsafe {
+            callback(
+                ctx.host.call_ctx(),
+                self.handle,
+                Some(collect_audio_param),
+                (&mut collector as *mut AudioParamCollector).cast(),
+            )
+        };
+        (found && !collector.invalid).then_some(collector.params)
+    }
+
+    /// Replaces the audio source's initial sound-event parameters. Needs ABI v29.
+    pub fn set_audio_source_params(
+        &self,
+        ctx: &mut Context<'_>,
+        params: &BTreeMap<String, f32>,
+    ) -> Result<(), AudioError> {
+        if params.values().any(|value| !value.is_finite()) {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = ctx
+            .host
+            .audio_set_source_params
+            .ok_or(AudioError::Unavailable)?;
+        let params = params
+            .iter()
+            .map(|(name, value)| abi::RveAudioEventParam {
+                name: abi::RveStr::from_str_ref(name),
+                value: *value,
+            })
+            .collect::<Vec<_>>();
+        // SAFETY: the slice remains valid for the duration of this synchronous callback.
+        component_status(unsafe {
+            callback(
+                ctx.host.call_ctx(),
+                self.handle,
+                params.as_ptr(),
+                params.len(),
+            )
+        })
+        .map_err(|_| AudioError::Rejected)
+    }
+
+    /// Sets a live parameter on this source's current `.rvesound` voice. Unknown names and
+    /// out-of-range values are reported asynchronously by the audio core. Needs ABI v29.
+    pub fn set_sound_param(
+        &self,
+        ctx: &mut Context<'_>,
+        name: &str,
+        value: f32,
+    ) -> Result<(), AudioError> {
+        if !value.is_finite() {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = ctx
+            .host
+            .audio_set_source_param
+            .ok_or(AudioError::Unavailable)?;
+        // SAFETY: name remains valid during this synchronous callback.
+        audio_status(unsafe {
+            callback(
+                ctx.host.call_ctx(),
+                self.handle,
+                abi::RveStr::from_str_ref(name),
+                value,
+            )
+        })
+    }
+
+    /// Sets the mode of acoustic group `name` inside this object's top-level prefab instance.
+    /// The host rejects objects outside a prefab instance. Needs ABI v30.
+    pub fn set_acoustic_group(
+        &self,
+        ctx: &mut Context<'_>,
+        name: &str,
+        mode: AcousticGroupMode,
+    ) -> Result<(), AudioError> {
+        if name.is_empty() {
+            return Err(AudioError::InvalidInput);
+        }
+        let callback = ctx
+            .host
+            .object_set_acoustic_group
+            .ok_or(AudioError::Unavailable)?;
+        // SAFETY: name remains valid during this synchronous callback.
+        audio_status(unsafe {
+            callback(
+                ctx.host.call_ctx(),
+                self.handle,
+                abi::RveStr::from_str_ref(name),
+                mode.code(),
+            )
+        })
+    }
+}
+
+#[derive(Default)]
+struct AudioParamCollector {
+    params: BTreeMap<String, f32>,
+    invalid: bool,
+}
+
+unsafe extern "C" fn collect_audio_param(user_data: *mut c_void, param: abi::RveAudioEventParam) {
+    if user_data.is_null() {
+        return;
+    }
+    // SAFETY: `audio_source_params` passes a live pointer to its stack collector.
+    let collector = unsafe { &mut *user_data.cast::<AudioParamCollector>() };
+    // SAFETY: the host keeps the name bytes alive for this visitor call.
+    match unsafe { param.name.to_str() } {
+        Ok(name) if param.value.is_finite() => {
+            collector.params.insert(name.to_owned(), param.value);
+        }
+        _ => collector.invalid = true,
     }
 }
 

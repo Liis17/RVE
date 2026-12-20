@@ -14,6 +14,7 @@ pub(crate) fn record_depth_prepass(
     scene: &ScenePass<'_>,
     load_op: vk::AttachmentLoadOp,
     indirect: Option<vk::Buffer>,
+    terrain_pass: bool,
 ) {
     let depth_attachment = vk::RenderingAttachmentInfo::default()
         .image_view(depth_view)
@@ -42,6 +43,7 @@ pub(crate) fn record_depth_prepass(
         scene,
         DrawPass::Prepass,
         indirect,
+        terrain_pass,
     );
     // SAFETY: this matches the preceding cmd_begin_rendering call.
     unsafe { device.cmd_end_rendering(command_buffer) };
@@ -213,6 +215,7 @@ pub(crate) fn record_scene(
                 *matrix,
                 shadow.pipeline,
                 shadow,
+                false,
             );
             // SAFETY: this matches the preceding depth-only cmd_begin_rendering call.
             unsafe { device.cmd_end_rendering(command_buffer) };
@@ -309,6 +312,7 @@ pub(crate) fn record_scene(
             scene,
             vk::AttachmentLoadOp::CLEAR,
             visible_args,
+            true,
         );
         if let (Some(pipelines), Some(occlusion)) = (occlusion_pipelines, target.occlusion.as_mut())
         {
@@ -358,6 +362,7 @@ pub(crate) fn record_scene(
                 scene,
                 vk::AttachmentLoadOp::LOAD,
                 occlusion.late_buffer(),
+                false,
             );
         }
         mark_pass(
@@ -456,6 +461,7 @@ pub(crate) fn record_scene(
             DrawPass::OpaqueAndMask
         },
         visible_args,
+        true,
     );
     // SAFETY: this matches the preceding cmd_begin_rendering call.
     unsafe { device.cmd_end_rendering(command_buffer) };
@@ -617,6 +623,7 @@ pub(crate) fn record_scene(
             scene,
             DrawPass::Blend,
             visible_args,
+            false,
         );
         // SAFETY: this matches the preceding transparent cmd_begin_rendering call.
         unsafe { device.cmd_end_rendering(command_buffer) };
@@ -748,6 +755,7 @@ pub(crate) fn record_wireframe(
         scene,
         DrawPass::Wireframe,
         None,
+        true,
     );
     // SAFETY: this matches the preceding dynamic-rendering begin call.
     unsafe { device.cmd_end_rendering(command_buffer) };
@@ -821,6 +829,7 @@ pub(crate) fn record_local_shadow_layers(
                 *matrix,
                 shadow.local_pipeline,
                 shadow,
+                true,
             );
         }
         // SAFETY: this closes the depth-only rendering instance opened above.

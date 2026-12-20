@@ -343,6 +343,29 @@ fn particle_playing_flag_reaches_the_frame_and_commands_are_checked() {
     );
 }
 
+#[test]
+fn terrain_frame_contains_only_active_objects_and_uses_world_origins() {
+    let scene = SceneDocument::parse(
+        "terrain.rvescene",
+        "[[assets]]\npath = \"/terrain/island.rveterrain\"\n\
+         [[objects]]\nid = \"camera\"\n[objects.camera]\n\
+         [[objects]]\nid = \"visible\"\nstatic = true\n\
+         [objects.transform]\nposition = [4.0, 0.0, -2.0]\n\
+         [objects.terrain]\nterrain = \"/terrain/island.rveterrain\"\ncasts_shadow = false\n\
+         [[objects]]\nid = \"hidden\"\nactive = false\nstatic = true\n\
+         [objects.terrain]\nterrain = \"/terrain/island.rveterrain\"\n",
+    )
+    .unwrap();
+    let mut world = World::from_document(&scene).unwrap();
+
+    let frame = world.build_frame().0;
+    assert_eq!(frame.terrains.len(), 1);
+    assert_eq!(frame.terrains[0].object, handle(&world, "visible"));
+    assert_eq!(frame.terrains[0].path.as_str(), "terrain/island.rveterrain");
+    assert_eq!(frame.terrains[0].origin, [4.0, 0.0, -2.0]);
+    assert!(!frame.terrains[0].casts_shadow);
+}
+
 const MATERIAL_SCENE: &str = "[[assets]]\npath = \"/models/crate.fbx\"\n[[assets]]\npath = \"/materials/gold.rvemat\"\n[[assets]]\npath = \"/materials/gold.toml\"\n\
 [[objects]]\nid = \"camera\"\n[objects.camera]\n\
 [[objects]]\nid = \"crate\"\n[objects.mesh_renderer]\nmodel = \"/models/crate.fbx\"\n\

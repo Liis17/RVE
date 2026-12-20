@@ -65,7 +65,9 @@ pub(crate) fn scripts_thread(
         save_schema,
         enabled_scenes,
         sources,
+        sound_events,
         input_settings,
+        spatializer,
         scripts_library,
         #[cfg(test)]
         script_module,
@@ -130,6 +132,7 @@ pub(crate) fn scripts_thread(
             return;
         }
     };
+    scripts.set_audio_spatializer(spatializer);
     if let Some(path) = save_path
         && let Err(error) = scripts.load_save_file(&path, &save_schema)
     {
@@ -270,8 +273,8 @@ pub(crate) fn scripts_thread(
         elapsed: 0.0,
         frame: frame_number,
     };
-    if let Some(handle) = audio.as_ref() {
-        preload_prefab_sounds(handle, &prefabs.templates);
+    if let Some((handle, _)) = audio.as_ref() {
+        preload_prefab_sounds(handle, &prefabs.templates, &sound_events);
     }
     let mut published_cursor = None;
     set_initial_cursor(&mut scripts, &world, &cursor, &mut published_cursor);
@@ -279,11 +282,13 @@ pub(crate) fn scripts_thread(
     let mut particle_commands = scripts.drain_particle_commands();
     print_script_events(scripts.drain_events());
     publish_script_cursor(&scripts, &cursor, &mut published_cursor);
-    let mut audio = audio.map(engine_audio::AudioBridge::new);
+    let mut audio = audio.map(|(handle, resources)| {
+        engine_audio::AudioBridge::new(handle).with_resources(resources)
+    });
     if let Some(audio) = audio.as_mut() {
         // Матрицы до первого кадра не посчитаны; play_on_start берёт позиции из них.
         world.recalculate_world_matrices();
-        audio.start(&world);
+        audio.start(&world, &sound_events);
         audio.apply(scripts.drain_audio_requests(), &world);
     }
     let mut animation = build_animation(&world, &gpu_scene);
@@ -514,6 +519,7 @@ pub(crate) fn scripts_thread(
             &mut prefab_loads,
             &mut material_sync,
             &mut ui_registry,
+            audio.as_mut(),
             &mut scene_switch,
         );
         material_sync.apply_replies(&world, &mut gpu_scene, &material_resources, frame_number);
@@ -631,6 +637,7 @@ pub(crate) fn scripts_thread(
         }
         scripts.queue_animation_events(&world, finished);
         scripts.queue_animation_markers(&world, markers);
+        scripts.set_animation_matches(animation.matches());
         log_animation_warnings(&mut animation);
         let world_changes_started = Instant::now();
         net::apply(&mut network, &mut world, &mut scripts);
@@ -714,6 +721,15 @@ pub(crate) fn scripts_thread(
         }
 
         let build_started = Instant::now();
+        // Кадр показывает dynamic-тела между двумя последними подшагами физики; позы физики
+        // возвращаются в `World` сразу после снимка, до следующего чтения скриптами.
+        if let Some(sync) = physics_sync.as_mut()
+            && let Err(error) = sync.apply_render_poses(&mut world)
+        {
+            status.record_failure(format!("ошибка интерполяции поз физики: {error}"));
+            let _ = render_tx.send(RenderControl::Shutdown);
+            break;
+        }
         let (scene_frame, warnings) = world.build_frame();
         timings.record(
             script_phase::LOOP,
@@ -729,7 +745,7 @@ pub(crate) fn scripts_thread(
             );
         }
         if let Some(audio) = audio.as_mut() {
-            audio.sync_positions(&world);
+            audio.sync_positions_at(&world, Duration::from_secs_f64(frame_time.elapsed.max(0.0)));
         }
         let ui_started = Instant::now();
         let ui_paint = scripts.ui_mut().paint();
@@ -750,6 +766,9 @@ pub(crate) fn scripts_thread(
             snapshot
         });
         lod_selector.finish_frame();
+        if let Some(sync) = physics_sync.as_mut() {
+            sync.restore_physics_poses(&mut world);
+        }
         timings.record(
             script_phase::LOOP,
             script_phase::MAKE_SNAPSHOT,

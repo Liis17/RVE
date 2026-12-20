@@ -3,10 +3,10 @@ use std::fmt;
 
 use engine_scene::{
     CharacterControllerComponent, ColliderComponent, ColliderShape,
-    CombineMode as SceneCombineMode, ObjectHandle, PhysicsMaterialSettings, RigidBodyComponent,
-    RigidBodyKind, World, WorldObject,
+    CombineMode as SceneCombineMode, LocalTransform, ObjectHandle, PhysicsMaterialSettings,
+    RigidBodyComponent, RigidBodyKind, World, WorldObject,
 };
-use glam::{Mat3, Quat, Vec3};
+use glam::{EulerRot, Mat3, Quat, Vec3};
 
 use crate::character::{CharacterController, CharacterError};
 use crate::hull::Hull;
@@ -232,6 +232,9 @@ pub struct PhysicsSceneSync {
     bindings: Vec<PhysicsSceneBinding>,
     binding_indices: HashMap<BodyHandle, usize>,
     last_synced: Vec<Pose>,
+    // The public constructor permits multiple bodies to write one object; preserve
+    // per-body readback order in that case. insert_objects never creates aliases.
+    shared_objects: bool,
     /// Следующий клиентский хендл тела. Удалённые хендлы не переиспользуются.
     next_body: u64,
     /// Тела, удалённые после последнего применённого результата шага.
@@ -242,6 +245,12 @@ pub struct PhysicsSceneSync {
     controller_sources: HashMap<BodyHandle, CharacterControllerComponent>,
     /// Ошибки пересчёта привязок, которые ещё не забрал `take_warnings`.
     warnings: Vec<PhysicsSceneSyncError>,
+    /// Отрезки `(поза перед последним подшагом, поза физики)` dynamic-тел для изображения.
+    interpolation: HashMap<BodyHandle, (Pose, Pose)>,
+    /// Положение изображения на отрезках, `0..=1`.
+    interpolation_alpha: f32,
+    /// Локальные трансформации физики, временно заменённые `apply_render_poses`.
+    render_restore: Vec<(ObjectHandle, LocalTransform)>,
 }
 
 impl PhysicsSceneSync {
@@ -271,6 +280,7 @@ impl PhysicsSceneSync {
             })
             .collect();
         Ok(Self {
+            shared_objects: shared_objects(&bindings),
             bindings,
             binding_indices,
             last_synced,
@@ -279,6 +289,9 @@ impl PhysicsSceneSync {
             retired_bodies: HashMap::new(),
             controller_sources,
             warnings: Vec::new(),
+            interpolation: HashMap::new(),
+            interpolation_alpha: 1.0,
+            render_restore: Vec::new(),
         })
     }
 
@@ -388,6 +401,7 @@ impl PhysicsSceneSync {
         for (binding, pose) in bindings.into_iter().zip(last_synced) {
             if doomed.contains(&binding.object) {
                 self.controller_sources.remove(&binding.body);
+                self.interpolation.remove(&binding.body);
                 self.removed_bodies.insert(binding.body, binding.object);
                 changes.push(BodyChange::Remove {
                     handle: binding.body,
@@ -396,6 +410,9 @@ impl PhysicsSceneSync {
                 self.bindings.push(binding);
                 self.last_synced.push(pose);
             }
+        }
+        if self.shared_objects {
+            self.shared_objects = shared_objects(&self.bindings);
         }
         self.binding_indices = self
             .bindings
@@ -414,20 +431,117 @@ impl PhysicsSceneSync {
         poses: &[(BodyHandle, Pose)],
     ) -> Result<(), PhysicsSceneSyncError> {
         self.retired_bodies = std::mem::take(&mut self.removed_bodies);
-        for (body, pose) in poses {
-            let Some(&index) = self.binding_indices.get(body) else {
+        let updates = poses.iter().filter_map(|(body, pose)| {
+            let &index = self.binding_indices.get(body)?;
+            let binding = &self.bindings[index];
+            (binding.kind == BodyKind::Dynamic).then_some((index, binding.object, pose))
+        });
+        if self.shared_objects || poses.len() <= 1 {
+            for (index, object, pose) in updates {
+                world
+                    .set_root_pose(object, pose.position, pose.rotation)
+                    .map_err(|_| PhysicsSceneSyncError::MissingObject(object))?;
+                self.last_synced[index] = world_pose(world, object)?;
+            }
+            return Ok(());
+        }
+
+        // After conversion through LocalTransform, read *canonical* poses back from the
+        // world cache. With unique bindings, repeated writes to a body need only its final
+        // value. On error, only the successful prefix is visible, as on the scalar path.
+        let batch = world.set_root_poses(
+            updates
+                .clone()
+                .map(|(_, obj, p)| (obj, p.position, p.rotation)),
+        );
+        let failed = batch.err().map(|(i, _)| i);
+        for (i, (index, object, _)) in updates.enumerate() {
+            if Some(i) == failed {
+                return Err(PhysicsSceneSyncError::MissingObject(object));
+            }
+            self.last_synced[index] = world_pose(world, object)?;
+        }
+        Ok(())
+    }
+
+    /// Запоминает отрезки интерполяции изображения из результата шага (`StepResult::poses`,
+    /// `previous_poses`, `substeps`, `interpolation_alpha`). Шаг с подшагами заменяет все отрезки:
+    /// тело без отчёта не двигалось на последнем подшаге. Шаг без подшагов только сдвигает alpha,
+    /// а тела из его отчёта (телепорт, вставка) показываются без интерполяции.
+    pub fn record_interpolation(
+        &mut self,
+        poses: &[(BodyHandle, Pose)],
+        previous_poses: &[Pose],
+        substeps: usize,
+        alpha: f32,
+    ) {
+        self.interpolation_alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if substeps > 0 {
+            self.interpolation.clear();
+        }
+        for (index, &(body, current)) in poses.iter().enumerate() {
+            let previous = previous_poses.get(index).copied().unwrap_or(current);
+            let dynamic = self
+                .binding_indices
+                .get(&body)
+                .is_some_and(|&binding| self.bindings[binding].kind == BodyKind::Dynamic);
+            if substeps > 0 && dynamic && previous != current {
+                self.interpolation.insert(body, (previous, current));
+            } else {
+                self.interpolation.remove(&body);
+            }
+        }
+    }
+
+    /// Ставит dynamic-телам интерполированные позы для построения кадра. Позы физики возвращает
+    /// `restore_physics_poses`; между вызовами `World` не должен читать ни скрипт, ни синхронизация.
+    pub fn apply_render_poses(&mut self, world: &mut World) -> Result<(), PhysicsSceneSyncError> {
+        let alpha = self.interpolation_alpha;
+        for (&body, &(previous, current)) in &self.interpolation {
+            let Some(&index) = self.binding_indices.get(&body) else {
                 continue;
             };
             let binding = self.bindings[index];
             if binding.kind != BodyKind::Dynamic {
                 continue;
             }
+            let object = world
+                .object(binding.object)
+                .ok_or(PhysicsSceneSyncError::MissingObject(binding.object))?;
+            if object.parent.is_some() {
+                continue;
+            }
+            let physics = object.transform;
+            let pose = Pose {
+                position: previous.position.lerp(current.position, alpha),
+                rotation: previous.rotation.slerp(current.rotation, alpha).normalize(),
+            };
+            let (yaw, pitch, roll) = pose.rotation.to_euler(EulerRot::YXZ);
+            let render = LocalTransform {
+                position: pose.position,
+                rotation_deg: Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI),
+                scale: physics.scale,
+            };
             world
-                .set_root_pose(binding.object, pose.position, pose.rotation)
+                .set_local_transform(binding.object, render)
                 .map_err(|_| PhysicsSceneSyncError::MissingObject(binding.object))?;
-            self.last_synced[index] = world_pose(world, binding.object)?;
+            self.render_restore.push((binding.object, physics));
         }
         Ok(())
+    }
+
+    /// Возвращает локальные трансформации, заменённые `apply_render_poses`, и пересчитывает
+    /// мировые матрицы: `World` снова совпадает с физикой бит в бит.
+    pub fn restore_physics_poses(&mut self, world: &mut World) {
+        for (object, transform) in self.render_restore.drain(..).rev() {
+            // Объект жив: между заменой и возвратом мир не меняется.
+            let _ = world.set_local_transform(object, transform);
+        }
+        world.recalculate_world_matrices();
     }
 
     /// Converts changed scene transforms into teleport or kinematic-target commands.
@@ -463,10 +577,17 @@ impl PhysicsSceneSync {
                 },
             };
             commands.push(command);
+            // Поза, записанная в сцену, показывается сразу, без отрезка от прежней позы физики.
+            self.interpolation.remove(&binding.body);
             self.last_synced[index] = current;
         }
         Ok(commands)
     }
+}
+
+fn shared_objects(bindings: &[PhysicsSceneBinding]) -> bool {
+    let mut seen = HashSet::with_capacity(bindings.len());
+    bindings.iter().any(|binding| !seen.insert(binding.object))
 }
 
 /// Тип тела и контроллер привязки берутся из компонентов мира. Скрипты меняют их в World при коммите,
@@ -1868,4 +1989,112 @@ mod tests {
             "the same component change is not reported again"
         );
     }
+
+    /// Dynamic-короб с дочерним объектом; результат шага физики уже применён к сцене: короб
+    /// перешёл из начала координат в `(2, 0, 0)` с поворотом на 90° вокруг Y за последний подшаг.
+    fn interpolated_box_scene() -> (
+        World,
+        PhysicsSceneSync,
+        BodyHandle,
+        ObjectHandle,
+        Pose,
+        Pose,
+    ) {
+        let mut scene = world(&format!(
+            "{CAMERA}\n[[objects]]\nid='box'\n\
+             [objects.collider]\nshape='box'\n\
+             [objects.rigid_body]\nkind='dynamic'\n\
+             [[objects]]\nid='child'\nparent='box'\n\
+             [objects.transform]\nposition=[0,1,0]\n"
+        ));
+        let (_, bindings) = desc(&scene, &[]).build().unwrap();
+        let mut sync = PhysicsSceneSync::new(&scene, bindings).unwrap();
+        let body = sync.bindings()[0].body;
+        let object = sync.bindings()[0].object;
+        let previous = Pose::IDENTITY;
+        let current = Pose::new(
+            Vec3::new(2.0, 0.0, 0.0),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        )
+        .unwrap();
+        sync.apply_physics_poses(&mut scene, &[(body, current)])
+            .unwrap();
+        sync.record_interpolation(&[(body, current)], &[previous], 1, 0.5);
+        (scene, sync, body, object, previous, current)
+    }
+
+    fn position(scene: &World, object: ObjectHandle) -> Vec3 {
+        scene.world_matrix(object).unwrap().w_axis.truncate()
+    }
+
+    #[test]
+    fn render_poses_interpolate_root_and_children_then_restore_physics_exactly() {
+        let (mut scene, mut sync, _, object, _, _) = interpolated_box_scene();
+        let child = scene.handle("child").unwrap();
+        let physics_transform = scene.object(object).unwrap().transform;
+        let physics_matrix = scene.world_matrix(object).unwrap();
+        let physics_child = scene.world_matrix(child).unwrap();
+
+        sync.apply_render_poses(&mut scene).unwrap();
+        scene.recalculate_world_matrices();
+        assert!(position(&scene, object).abs_diff_eq(Vec3::new(1.0, 0.0, 0.0), 1e-5));
+        assert!(position(&scene, child).abs_diff_eq(Vec3::new(1.0, 1.0, 0.0), 1e-5));
+        let rotation = scene.world_rotation(object).unwrap();
+        let expected = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        assert!(rotation.dot(expected).abs() > 1.0 - 1e-5, "{rotation:?}");
+
+        sync.restore_physics_poses(&mut scene);
+        assert_eq!(scene.object(object).unwrap().transform, physics_transform);
+        assert_eq!(scene.world_matrix(object).unwrap(), physics_matrix);
+        assert_eq!(scene.world_matrix(child).unwrap(), physics_child);
+        assert!(sync.sync_world_commands(&mut scene).unwrap().is_empty());
+    }
+
+    #[test]
+    fn step_without_substeps_moves_render_pose_toward_physics_pose() {
+        let (mut scene, mut sync, _, object, _, _) = interpolated_box_scene();
+        sync.record_interpolation(&[], &[], 0, 0.75);
+        sync.apply_render_poses(&mut scene).unwrap();
+        scene.recalculate_world_matrices();
+        assert!(position(&scene, object).abs_diff_eq(Vec3::new(1.5, 0.0, 0.0), 1e-5));
+        sync.restore_physics_poses(&mut scene);
+        assert_eq!(position(&scene, object), Vec3::new(2.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn substep_without_report_and_snapping_report_show_physics_pose() {
+        for (poses_reported, substeps) in [(false, 1), (true, 0)] {
+            let (mut scene, mut sync, body, object, _, current) = interpolated_box_scene();
+            let poses = if poses_reported {
+                vec![(body, current)]
+            } else {
+                Vec::new()
+            };
+            sync.record_interpolation(&poses, &[current], substeps, 0.5);
+            sync.apply_render_poses(&mut scene).unwrap();
+            scene.recalculate_world_matrices();
+            assert_eq!(position(&scene, object), Vec3::new(2.0, 0.0, 0.0));
+            sync.restore_physics_poses(&mut scene);
+        }
+    }
+
+    #[test]
+    fn scene_pose_written_by_script_teleports_and_is_not_interpolated() {
+        let (mut scene, mut sync, body, object, _, _) = interpolated_box_scene();
+        scene
+            .set_root_pose(object, Vec3::new(5.0, 0.0, 0.0), Quat::IDENTITY)
+            .unwrap();
+        let commands = sync.sync_world_commands(&mut scene).unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [PhysicsCommand::Teleport { body: teleported, .. }] if *teleported == body
+        ));
+        sync.apply_render_poses(&mut scene).unwrap();
+        scene.recalculate_world_matrices();
+        assert_eq!(position(&scene, object), Vec3::new(5.0, 0.0, 0.0));
+        sync.restore_physics_poses(&mut scene);
+    }
 }
+
+#[cfg(test)]
+mod pose_batch_tests;

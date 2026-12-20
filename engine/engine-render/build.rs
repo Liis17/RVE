@@ -59,10 +59,34 @@ const SHADERS: &[ShaderBuild] = &[
     ),
     ("mesh.vert", naga::ShaderStage::Vertex, &[], "mesh.vert.spv"),
     (
+        "terrain.vert",
+        naga::ShaderStage::Vertex,
+        &[],
+        "terrain.vert.spv",
+    ),
+    (
+        "terrain.vert",
+        naga::ShaderStage::Vertex,
+        &[("TERRAIN_SHADOW", "1")],
+        "terrain.shadow.vert.spv",
+    ),
+    (
+        "terrain.vert",
+        naga::ShaderStage::Vertex,
+        &[("TERRAIN_SHADOW", "1"), ("LOCAL_SHADOW", "1")],
+        "terrain.shadow.local.vert.spv",
+    ),
+    (
         "mesh.frag",
         naga::ShaderStage::Fragment,
         &[],
         "mesh.frag.opaque.spv",
+    ),
+    (
+        "mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("TERRAIN", "1")],
+        "mesh.frag.terrain.spv",
     ),
     (
         "mesh.frag",
@@ -346,7 +370,9 @@ fn main() {
                 ),
             ]);
         }
-        if name == "shadow.vert" && shader_options.defines.contains_key("LOCAL_SHADOW") {
+        if (name == "shadow.vert" || name == "terrain.vert")
+            && shader_options.defines.contains_key("LOCAL_SHADOW")
+        {
             shader_options.defines.insert(
                 "MAX_LOCAL_SHADOW_LAYERS".to_owned(),
                 MAX_LOCAL_SHADOW_LAYERS.to_string(),

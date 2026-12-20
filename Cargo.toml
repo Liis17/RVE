@@ -36,15 +36,21 @@ mlua = { version = "=0.12.2", default-features = false, features = ["lua54", "ve
 # naga 30.0.1 не собирает glsl-in без wgsl-in или spv-in: модуль interpolator скрыт за ними.
 naga = { version = "=30.0.1", features = ["glsl-in", "spv-out", "wgsl-in"] }
 notify = { version = "=8.2.1", default-features = false, features = ["macos_fsevent"] }
+ogg = "=0.8.0"
 rtrb = "=0.4.0"
 objc2-app-kit = { version = "=0.2.2", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSResponder"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGSession"] }
 objc2-foundation = { version = "=0.2.2", default-features = false, features = ["std", "NSThread"] }
 png = "=0.18.1"
+# Конвертация JPG, EXR и других растровых форматов в PNG в редакторе.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "exr", "tga", "bmp", "tiff"] }
+# Чтение EXR с любым набором каналов: декодер image принимает только RGB(A).
+exr = "=1.74.3"
 raw-window-handle = "=0.6.2"
 rfd = "=0.17.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
+sha2 = "=0.10.9"
 sysinfo = { version = "=0.39.6", default-features = false, features = ["system"] }
 toml = "=0.8.23"
 toml_edit = "=0.22.27"

@@ -20,6 +20,35 @@ pub enum Scene {
     Particles,
     /// Сетка падающих кубов на полу: физика, замеры шага, draw calls и отсечение.
     Stress,
+    /// Процедурные чанки CDLOD, материалы terrain и источники теней.
+    Terrain,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerrainCameraMode {
+    #[default]
+    Flyover,
+    Flat,
+    Slope,
+}
+
+impl TerrainCameraMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "flyover" => Some(Self::Flyover),
+            "flat" => Some(Self::Flat),
+            "slope" => Some(Self::Slope),
+            _ => None,
+        }
+    }
+
+    pub fn is_fixed(self) -> bool {
+        self != Self::Flyover
+    }
+
+    pub fn scene_time(self, elapsed: f32) -> f32 {
+        if self.is_fixed() { 0.0 } else { elapsed }
+    }
 }
 
 /// Число кубов по стороне сетки `--scene stress`.
@@ -78,6 +107,7 @@ impl Scene {
             "clustered" => Some(Self::Clustered),
             "particles" => Some(Self::Particles),
             "stress" => Some(Self::Stress),
+            "terrain" => Some(Self::Terrain),
             _ => None,
         }
     }
@@ -85,9 +115,12 @@ impl Scene {
     pub fn mesh(self) -> (Vec<Vertex>, Vec<u32>) {
         match self {
             Self::Triangle => (TRIANGLE_VERTICES.to_vec(), TRIANGLE_INDICES.to_vec()),
-            Self::Cube | Self::Shadows | Self::Clustered | Self::Particles | Self::Stress => {
-                cube_mesh()
-            }
+            Self::Cube
+            | Self::Shadows
+            | Self::Clustered
+            | Self::Particles
+            | Self::Stress
+            | Self::Terrain => cube_mesh(),
             Self::Materials => uv_sphere_mesh(Vec3::ZERO, 1.0),
         }
     }
@@ -96,9 +129,12 @@ impl Scene {
     pub fn texture(self) -> Option<TextureData> {
         match self {
             Self::Triangle => None,
-            Self::Cube | Self::Shadows | Self::Clustered | Self::Particles | Self::Stress => {
-                Some(checker_texture())
-            }
+            Self::Cube
+            | Self::Shadows
+            | Self::Clustered
+            | Self::Particles
+            | Self::Stress
+            | Self::Terrain => Some(checker_texture()),
             Self::Materials => None,
         }
     }
@@ -113,15 +149,28 @@ impl Scene {
         match self {
             Self::Triangle => triangle_view_projection(width, height),
             Self::Cube => cube_view_projection(width, height),
-            Self::Shadows | Self::Materials | Self::Clustered | Self::Particles | Self::Stress => {
-                self.camera_at(elapsed, settings)
-                    .expect("lit sandbox scenes have a camera")
-                    .view_projection(width, height)
-            }
+            Self::Shadows
+            | Self::Materials
+            | Self::Clustered
+            | Self::Particles
+            | Self::Stress
+            | Self::Terrain => self
+                .camera_at(elapsed, settings)
+                .expect("lit sandbox scenes have a camera")
+                .view_projection(width, height),
         }
     }
 
     pub fn camera_at(self, elapsed: f32, settings: CameraSettings) -> Option<Camera> {
+        self.camera_at_with_terrain_mode(elapsed, settings, TerrainCameraMode::Flyover)
+    }
+
+    pub fn camera_at_with_terrain_mode(
+        self,
+        elapsed: f32,
+        settings: CameraSettings,
+        terrain_mode: TerrainCameraMode,
+    ) -> Option<Camera> {
         match self {
             Self::Triangle | Self::Cube => None,
             Self::Shadows | Self::Particles => Some(
@@ -135,6 +184,7 @@ impl Scene {
             ),
             Self::Materials | Self::Clustered => Some(MATERIALS_CAMERA.camera_at(elapsed)),
             Self::Stress => Some(STRESS_CAMERA.camera_at(elapsed)),
+            Self::Terrain => Some(terrain_camera_at(elapsed, settings, terrain_mode)),
         }
     }
 
@@ -148,12 +198,15 @@ impl Scene {
             Self::Triangle => Mat4::from_rotation_z(elapsed),
             Self::Cube => cube_model(elapsed),
             Self::Shadows | Self::Clustered | Self::Particles => Mat4::from_rotation_z(elapsed),
-            Self::Materials | Self::Stress => Mat4::IDENTITY,
+            Self::Materials | Self::Stress | Self::Terrain => Mat4::IDENTITY,
         }
     }
 
     /// Мировые трансформации копий объекта сцены; кроме `Stress` объект один.
     pub fn copies(self) -> Vec<Mat4> {
+        if self == Self::Terrain {
+            return crate::terrain_scene::occlusion_cubes();
+        }
         if self != Self::Stress {
             return vec![Mat4::IDENTITY];
         }
@@ -167,6 +220,45 @@ impl Scene {
                     * Mat4::from_scale(Vec3::splat(STRESS_CUBE_SIZE))
             })
             .collect()
+    }
+}
+
+fn terrain_camera_at(elapsed: f32, settings: CameraSettings, mode: TerrainCameraMode) -> Camera {
+    let fov_narrow = settings.projection.fov_deg.to_radians();
+    let near = settings.projection.near;
+    let far = settings.projection.far.max(900.0);
+    let focus = Vec3::new(-128.0, 0.0, -128.0);
+    let (position, target) = match mode {
+        TerrainCameraMode::Flyover => {
+            let angle = elapsed * std::f32::consts::TAU / 20.0;
+            let altitude = 64.0 + 6.0 * (elapsed * 0.23).sin();
+            (
+                focus + Vec3::new(210.0 * angle.sin(), altitude, -210.0 * angle.cos()),
+                focus,
+            )
+        }
+        TerrainCameraMode::Flat => {
+            let target = Vec3::new(-338.0, 9.0, -338.0);
+            (target + Vec3::new(0.0, 80.0, -62.0), target)
+        }
+        TerrainCameraMode::Slope => {
+            let global_x = 40.0_f64;
+            let global_z = 32.0_f64;
+            let target = Vec3::new(
+                global_x as f32 - 128.0,
+                crate::terrain_scene::height_meters(global_x, global_z, 0.0) as f32,
+                global_z as f32 - 128.0,
+            );
+            (target + Vec3::new(72.0, 80.0, -82.0), target)
+        }
+    };
+    Camera {
+        position,
+        target,
+        up: Vec3::Y,
+        fov_narrow,
+        near,
+        far,
     }
 }
 
@@ -442,9 +534,10 @@ fn aspect_ratio(width: u32, height: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CameraSettings, Scene, TRIANGLE_INDICES, TRIANGLE_VERTICES, checker_texture, cube_mesh,
-        cube_model, cube_view_projection, material_sphere_meshes, materials_plane_mesh, plane_mesh,
-        shadows_light_direction, sinusoidal_normal_texture, triangle_view_projection,
+        CameraSettings, Scene, TRIANGLE_INDICES, TRIANGLE_VERTICES, TerrainCameraMode,
+        checker_texture, cube_mesh, cube_model, cube_view_projection, material_sphere_meshes,
+        materials_plane_mesh, plane_mesh, shadows_light_direction, sinusoidal_normal_texture,
+        triangle_view_projection,
     };
     use glam::{Mat4, Vec3, Vec4};
 
@@ -504,6 +597,7 @@ mod tests {
         assert_eq!(Scene::parse("materials"), Some(Scene::Materials));
         assert_eq!(Scene::parse("clustered"), Some(Scene::Clustered));
         assert_eq!(Scene::parse("particles"), Some(Scene::Particles));
+        assert_eq!(Scene::parse("terrain"), Some(Scene::Terrain));
         assert_eq!(Scene::parse("Cube"), None);
         assert_eq!(Scene::parse(""), None);
         assert_eq!(Scene::default(), Scene::Shadows);
@@ -516,6 +610,30 @@ mod tests {
         assert!(Scene::Shadows.texture().is_some());
         assert!(Scene::Materials.texture().is_none());
         assert!(Scene::Clustered.texture().is_some());
+        assert_eq!(Scene::Terrain.copies().len(), 96);
+    }
+
+    #[test]
+    fn terrain_camera_presets_are_finite_and_fixed_presets_do_not_move() {
+        let settings = CameraSettings::default();
+        for mode in [
+            TerrainCameraMode::Flyover,
+            TerrainCameraMode::Flat,
+            TerrainCameraMode::Slope,
+        ] {
+            let first = Scene::Terrain
+                .camera_at_with_terrain_mode(0.0, settings, mode)
+                .unwrap();
+            let later = Scene::Terrain
+                .camera_at_with_terrain_mode(10.0, settings, mode)
+                .unwrap();
+            assert!(first.view_projection(1280, 720).is_finite());
+            if mode.is_fixed() {
+                assert_eq!(first, later);
+            } else {
+                assert_ne!(first.position, later.position);
+            }
+        }
     }
 
     #[test]

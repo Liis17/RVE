@@ -29,6 +29,7 @@ use engine_input::GilrsBackend;
 use engine_render::DebugView;
 use engine_scene::{AntiAliasing, CameraSettings, World};
 use engine_script::{ParamSchema, ScriptInterruptHandle, ScriptLibrary};
+use engine_terrain::{ChunkCoord, TerrainDesc};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,6 +56,10 @@ pub enum Action {
     },
     Save,
     SaveAs,
+    BakeAcoustics,
+    CancelAcousticBake,
+    /// Acoustic material was saved and may invalidate a scene bake.
+    AcousticMaterialSaved(String),
     /// Сохранить в явно заданный путь без системного диалога.
     SaveAsAt(String),
     Exit,
@@ -64,6 +69,7 @@ pub enum Action {
     ImportFiles(Vec<PathBuf>),
     /// Отразить собственную файловую операцию в дереве Project.
     RefreshTree,
+    AssetsRelocated,
     /// Выбрать каталог и собрать релиз проекта через `rve-build`; сцена сохраняется заранее.
     BuildPlayer {
         with_server: bool,
@@ -87,6 +93,12 @@ pub enum Action {
     DiscardAutosave,
     /// Закрыть окно восстановления, оставив копии на диске.
     KeepAutosave,
+    /// Восстановить проект из окна восстановления и открыть его.
+    RepairProject,
+    /// Открыть проект из окна восстановления, ничего не меняя.
+    OpenProjectUnrepaired,
+    /// Закрыть окно восстановления проекта.
+    CloseProjectRepair,
 }
 
 /// Найденное при открытии сцены автосохранение.
@@ -159,8 +171,15 @@ pub struct SceneViewInfo {
     pub rect: Option<egui::Rect>,
     /// Render diagnostic selected for this panel.
     pub debug_view: DebugView,
+    pub show_grid: bool,
+    /// Скрывает каркасы камер и света в Scene.
+    pub hide_component_wires: bool,
     /// Рисовать рёбра всех коллайдеров; выделенный объект рисуется всегда.
     pub show_colliders: bool,
+    /// Рисовать аудиозоны всех объектов; выделенная зона рисуется всегда.
+    pub show_audio_zones: bool,
+    /// Рисовать акустические формы и объёмы зондов всех объектов; выделенные — всегда.
+    pub show_acoustics: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -180,6 +199,7 @@ pub struct MaterialPreviewViewInfo {
 /// Раздельные заимствования состояния для подготовки кадра сцены.
 pub struct FrameParts<'a> {
     pub world: &'a mut World,
+    pub scene: &'a mut EditorScene,
     pub project: &'a OpenProject,
     pub materials: &'a MaterialLibrary,
     pub models: &'a mut HashMap<String, Arc<Model>>,
@@ -191,7 +211,20 @@ pub struct FrameParts<'a> {
     /// Сведения превью для инспектора, которые пересчитывает кадр.
     pub animation_status: &'a mut PreviewStatus,
     /// Id выбранного объекта: превью работает только с ним.
-    pub selected: Option<&'a str>,
+    pub selected: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub enum RenameFocus {
+    Edit,
+    SelectAll,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SceneMaterialDrag {
+    pub path: VirtualPath,
+    pub object: String,
+    pub part: usize,
 }
 
 pub struct EditorState {
@@ -249,6 +282,8 @@ pub struct EditorState {
     pub actions: Vec<Action>,
     pub unsaved_prompt: Option<UnsavedPrompt>,
     pub recovery_prompt: Option<RecoveryPrompt>,
+    /// Окно восстановления открываемого проекта.
+    pub project_repair: Option<crate::project_repair::ProjectRepairDialog>,
     /// Файл открытой сцены изменён вне редактора при несохранённых правках: текст файла,
     /// ожидающий решения пользователя.
     pub external_scene_prompt: Option<String>,
@@ -258,10 +293,15 @@ pub struct EditorState {
     pub current_folder: String,
     /// Ресурс, на который перешёл Inspector.
     pub project_selection: Option<String>,
+    pub project_files: crate::ui::project_panel::FileSelection,
     pub project_dialog: Option<crate::ui::project_panel::ProjectDialog>,
-    /// `.rvephysmat`, открытый панелью полей Project.
-    pub physics_material_edit: Option<crate::ui::project_panel::PhysicsMaterialEdit>,
-    /// `.rvemat`/`.rveshader` selected in Project for the asset inspector.
+    /// Значения `.rvephysmat`, `.rveacoustic`, `.camerasettings` или `.postprocess` в Inspector.
+    pub asset_edit: Option<crate::ui::asset_inspector::AssetEdit>,
+    /// Progress/status for the editor's background Steam Audio scene bake.
+    pub acoustic_bake_status: crate::acoustic_bake::AcousticBakeStatus,
+    /// Why the Bake Acoustics command is disabled, if the current project cannot bake.
+    pub acoustic_bake_unavailable: Option<String>,
+    /// Файл или папка из Project, свойства которых показывает Inspector.
     pub inspected_asset: Option<String>,
     pub materials: MaterialLibrary,
     pub external_editor: ExternalEditor,
@@ -276,7 +316,7 @@ pub struct EditorState {
     pub new_project_dialog: Option<crate::new_project::NewProjectDialog>,
     pub hierarchy_rename: Option<(String, String)>,
     /// Текстовому полю переименования ещё нужно передать фокус; снимается после первого запроса.
-    pub hierarchy_rename_focus: bool,
+    pub hierarchy_rename_focus: Option<RenameFocus>,
     /// В прошлом кадре фокус был в текстовом поле: Esc этого кадра закрывает поле,
     /// а не снимает выделение.
     pub text_focused_last_frame: bool,
@@ -284,6 +324,7 @@ pub struct EditorState {
     pub console_open: bool,
     /// Строки поиска панелей Hierarchy и Project.
     pub hierarchy_filter: String,
+    pub hierarchy_selection: crate::ui::hierarchy::HierarchySelection,
     pub project_filter: String,
     /// Компонент, скопированный в Inspector для вставки в объекты.
     pub component_clipboard: Option<Component>,
@@ -292,8 +333,16 @@ pub struct EditorState {
     pub icons: IconCache,
     pub viewport_texture: Option<egui::TextureId>,
     pub scene_view: SceneViewInfo,
+    pub(crate) scene_pick_lod: std::collections::HashMap<String, Option<usize>>,
+    pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
+    pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
+    pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
+    pub terrain_chunk_editing: bool,
+    pub terrain_chunk_coord: [i32; 2],
+    pub selected_terrain_chunk: Option<(String, ChunkCoord)>,
     pub game_viewport_texture: Option<egui::TextureId>,
     pub game_view: SceneViewInfo,
+    pub scene_camera_flying: bool,
     /// Захват курсора панелью Game во время Play.
     pub play_cursor: PlayCursor,
     /// Optional renderer features used to filter the debug-view controls.
@@ -374,13 +423,17 @@ impl EditorState {
             actions: Vec::new(),
             unsaved_prompt: None,
             recovery_prompt: None,
+            project_repair: None,
             external_scene_prompt: None,
             scene_file_check_pending: false,
             asset_tree: Vec::new(),
             current_folder: String::new(),
             project_selection: None,
+            project_files: Default::default(),
             project_dialog: None,
-            physics_material_edit: None,
+            asset_edit: None,
+            acoustic_bake_status: Default::default(),
+            acoustic_bake_unavailable: Some("Open a saved scene to bake acoustic data".to_owned()),
             inspected_asset: None,
             materials: MaterialLibrary::default(),
             external_editor: ExternalEditor::default(),
@@ -394,17 +447,29 @@ impl EditorState {
             material_preview_texture: None,
             new_project_dialog: None,
             hierarchy_rename: None,
-            hierarchy_rename_focus: false,
+            hierarchy_rename_focus: None,
             text_focused_last_frame: false,
             console_open: false,
             hierarchy_filter: String::new(),
+            hierarchy_selection: Default::default(),
             project_filter: String::new(),
             component_clipboard: None,
             previews: PreviewCache::default(),
             icons: IconCache::default(),
             viewport_texture: None,
-            scene_view: SceneViewInfo::default(),
+            placement_preview_bounds: None,
+            scene_pick_lod: Default::default(),
+            scene_material_drag: None,
+            placement_preview: None,
+            scene_view: SceneViewInfo {
+                show_grid: true,
+                ..Default::default()
+            },
+            terrain_chunk_editing: false,
+            terrain_chunk_coord: [0, 0],
+            selected_terrain_chunk: None,
             game_viewport_texture: None,
+            scene_camera_flying: false,
             game_view: SceneViewInfo::default(),
             play_cursor: PlayCursor::default(),
             wireframe_supported: false,
@@ -440,15 +505,23 @@ impl EditorState {
     /// Начинает переименование в Hierarchy; поле получит фокус один раз при отрисовке.
     pub fn begin_hierarchy_rename(&mut self, id: String, text: String) {
         self.hierarchy_rename = Some((id, text));
-        self.hierarchy_rename_focus = true;
+        self.hierarchy_rename_focus = Some(RenameFocus::Edit);
+    }
+
+    pub fn name_new_object(&mut self, id: String) {
+        if let Some(object) = self.scene.as_ref().and_then(|scene| scene.object(&id)) {
+            self.hierarchy_rename = Some((id, object.display_name().to_owned()));
+            self.hierarchy_rename_focus = Some(RenameFocus::SelectAll);
+        }
     }
 
     /// Переход в Play-режим: активное переименование в Hierarchy отменяется.
     pub fn enter_play(&mut self, session: PlaySession) {
         self.play = Some(session);
         self.gizmo_drag = None;
+        self.hierarchy_selection = Default::default();
         self.hierarchy_rename = None;
-        self.hierarchy_rename_focus = false;
+        self.hierarchy_rename_focus = None;
     }
 
     /// Конец Play-сессии для геймпадов: вибрация останавливается, пады читаются как отпущенные.
@@ -536,9 +609,11 @@ impl EditorState {
             .scene
             .as_ref()
             .and_then(|scene| scene.selected_object())
-            .map(|object| object.id.as_str());
+            .map(|object| object.id.clone());
+        let scene = self.scene.as_mut()?;
         Some(FrameParts {
             world,
+            scene,
             project: self.project.as_ref()?,
             materials: &self.materials,
             models: &mut self.models,
@@ -621,13 +696,21 @@ impl EditorState {
             return;
         };
         settings.render.anti_aliasing = anti_aliasing;
+        self.save_camera_settings(&path, settings);
+    }
+
+    /// Сохраняет `.camerasettings` и обновляет все камеры мира редактора, которые его используют.
+    pub fn save_camera_settings(&mut self, path: &VirtualPath, settings: CameraSettings) -> bool {
+        if self.is_playing() {
+            return false;
+        }
         let Some(project) = self.project.as_ref() else {
             self.log.error("проект не открыт");
-            return;
+            return false;
         };
-        if let Err(error) = project.save_camera_settings(&path, &settings) {
+        if let Err(error) = project.save_camera_settings(path, &settings) {
             self.log.error(error);
-            return;
+            return false;
         }
         let handles = self
             .world_mut()
@@ -640,7 +723,7 @@ impl EditorState {
                             .camera
                             .as_ref()
                             .and_then(|camera| camera.settings.as_ref())
-                            == Some(&path)
+                            == Some(path)
                     })
                     .map(|object| object.handle)
                     .collect::<Vec<_>>()
@@ -652,6 +735,7 @@ impl EditorState {
             }
         }
         self.log.info(format!("Сохранены настройки камеры {path}"));
+        true
     }
 
     /// Сбрасывает данные, связанные с прежней сценой.
@@ -659,6 +743,7 @@ impl EditorState {
         self.edit_world = None;
         self.camera_settings_error_revision = None;
         self.gizmo_drag = None;
+        self.hierarchy_selection = Default::default();
         self.hierarchy_rename = None;
         self.game_camera = None;
         self.pending_frame = None;
@@ -679,6 +764,7 @@ impl EditorState {
         let (Some(project), Some(scene)) = (self.project.as_ref(), self.scene.as_mut()) else {
             return;
         };
+        let assets_root = project.assets_dir.root().to_owned();
         let Some(path) = scene.path().cloned() else {
             return;
         };
@@ -696,11 +782,16 @@ impl EditorState {
             self.external_scene_prompt = Some(text);
             return;
         }
-        match scene.reload_from_disk(&text) {
-            Ok(()) => self.log.info(format!(
-                "/{}: перечитана после изменения на диске",
-                path.as_str()
-            )),
+        match scene.reload_from_disk(&text, &assets_root) {
+            Ok(warnings) => {
+                self.log.info(format!(
+                    "/{}: перечитана после изменения на диске",
+                    path.as_str()
+                ));
+                for warning in warnings {
+                    self.log.push(crate::console::LogLevel::Warn, warning);
+                }
+            }
             Err(error) => {
                 // Повреждённый файл не заменяет сцену; повтор того же текста не сообщается снова.
                 scene.acknowledge_disk_text(&text);
@@ -722,14 +813,28 @@ impl EditorState {
         let Some(scene) = self.scene.as_mut() else {
             return;
         };
+        let Some(assets_root) = self
+            .project
+            .as_ref()
+            .map(|project| project.assets_dir.root().to_owned())
+        else {
+            return;
+        };
         if !reload {
             scene.acknowledge_disk_text(&text);
             return;
         }
-        if let Err(error) = scene.reload_from_disk(&text) {
-            scene.acknowledge_disk_text(&text);
-            self.log
-                .error(format!("Сцена не перечитана, правки сохранены: {error}"));
+        match scene.reload_from_disk(&text, &assets_root) {
+            Ok(warnings) => {
+                for warning in warnings {
+                    self.log.push(crate::console::LogLevel::Warn, warning);
+                }
+            }
+            Err(error) => {
+                scene.acknowledge_disk_text(&text);
+                self.log
+                    .error(format!("Сцена не перечитана, правки сохранены: {error}"));
+            }
         }
         self.advance_mcp_generation();
     }
@@ -791,16 +896,83 @@ impl EditorState {
     }
 
     pub fn create_object(&mut self, kind: &NewObject, parent: Option<&str>) {
-        self.edit_scene(|scene| scene.create_object(kind, parent));
+        if let NewObject::Primitive(primitive) = kind {
+            if self.is_playing() || self.scene.is_none() {
+                return;
+            }
+            let Some(project) = self.project.as_ref() else {
+                self.log.error("Откройте проект, чтобы создать примитив");
+                return;
+            };
+            match crate::primitive_assets::ensure_asset(&project.assets_dir, *primitive) {
+                Ok(path) => {
+                    self.create_object(&NewObject::Mesh(path, [0.0; 3]), parent);
+                    self.action(Action::RefreshTree);
+                }
+                Err(error) => self.log.error(error),
+            }
+            return;
+        }
+        if matches!(kind, NewObject::Terrain) {
+            if self.project.is_some() && self.scene.is_some() && !self.is_playing() {
+                self.project_dialog = Some(crate::ui::project_panel::ProjectDialog::NewTerrain {
+                    folder: String::new(),
+                    name: "Terrain".to_owned(),
+                    with_object: true,
+                });
+            } else {
+                self.log
+                    .error("Тирейн можно создать только в проекте с открытой сценой");
+            }
+            return;
+        }
+        if let Some(id) = self.edit_scene(|scene| scene.create_object(kind, parent)) {
+            self.name_new_object(id);
+        }
     }
 
-    /// Создаёт объект из перетащенного ресурса: модель или экземпляр префаба;
+    /// Создаёт объект из перетащенного ресурса: модель, префаб или тирейн;
     /// `position` — локальная позиция.
     pub fn create_from_asset(&mut self, path: &str, parent: Option<&str>, position: [f32; 3]) {
         let asset_kind = AssetKind::of(path);
+        if asset_kind == AssetKind::Terrain {
+            let Ok(virtual_path) = VirtualPath::parse(path) else {
+                self.log.error(format!("{path}: некорректный путь ресурса"));
+                return;
+            };
+            let terrain = self
+                .scene
+                .as_ref()
+                .and_then(|scene| scene.terrains().by_path(virtual_path.as_str()))
+                .map(|terrain| terrain.terrain().clone())
+                .or_else(|| {
+                    let assets_root = self.project.as_ref()?.assets_dir.root().to_owned();
+                    let mut terrains = crate::terrain_edit::EditorTerrains::default();
+                    let slot = terrains
+                        .load_path(&assets_root, virtual_path.as_str())
+                        .ok()?;
+                    terrains
+                        .by_slot(slot)
+                        .map(|terrain| terrain.terrain().clone())
+                });
+            let Some(terrain) = terrain else {
+                self.log
+                    .error(format!("{path}: тирейн не удалось загрузить"));
+                return;
+            };
+            let object_name = TerrainDesc::manifest_stem(&virtual_path)
+                .ok()
+                .and_then(|stem| stem.rsplit('/').next())
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+                .to_owned();
+            self.pending_frame = self.edit_scene(|scene| {
+                scene.create_terrain_from_asset(virtual_path, terrain, position, &object_name)
+            });
+            return;
+        }
         if !matches!(asset_kind, AssetKind::Model | AssetKind::Prefab) {
             self.log.error(format!(
-                "{path}: на сцену можно перетащить только .fbx или .rveprefab"
+                "{path}: на сцену можно перетащить только .fbx, .rveprefab или .rveterrain"
             ));
             return;
         }
@@ -891,6 +1063,13 @@ impl EditorState {
     /// Схема Rust-скрипта из загруженной библиотеки.
     pub fn heavy_schema(&self, name: &str) -> Option<ParamSchema> {
         self.library.as_ref()?.schema(name).cloned()
+    }
+
+    /// Материал или шейдер, открытый в Inspector; остальные ресурсы в Material Preview не идут.
+    pub fn inspected_material(&self) -> Option<&str> {
+        self.inspected_asset
+            .as_deref()
+            .filter(|path| matches!(AssetKind::of(path), AssetKind::Material | AssetKind::Shader))
     }
 
     /// Пути ресурсов заданного вида для выпадающих списков Inspector.
@@ -1217,6 +1396,60 @@ settings = "/cameras/problem.camerasettings"
     }
 
     #[test]
+    fn dropping_a_terrain_asset_creates_a_static_root_object_with_one_undo() {
+        let temp = TempProject::new(None);
+        let mut state = state_with_scene();
+        state.project = Some(OpenProject::open(&temp.0).unwrap());
+        state
+            .project
+            .as_ref()
+            .unwrap()
+            .create_terrain_asset("", "Island")
+            .unwrap();
+
+        state.create_from_asset("Island.rveterrain", Some("ignored-parent"), [2.0, 0.0, 3.0]);
+
+        let scene = state.scene.as_mut().unwrap();
+        let id = state.pending_frame.as_deref().unwrap();
+        let object = scene.object(id).unwrap();
+        assert!(object.is_static);
+        assert_eq!(object.parent, None);
+        assert_eq!(object.name.as_deref(), Some("Island"));
+        assert_eq!(object.transform.position, [2.0, 0.0, 3.0]);
+        assert_eq!(
+            object.terrain.as_ref().unwrap().terrain.as_str(),
+            "Island.rveterrain"
+        );
+        assert!(scene.undo());
+        assert!(scene.object(id).is_none());
+        assert!(scene.redo());
+        assert!(scene.object(id).is_some());
+    }
+
+    #[test]
+    fn game_object_terrain_opens_a_named_creation_dialog() {
+        let temp = TempProject::new(None);
+        let mut state = state_with_scene();
+        state.project = Some(OpenProject::open(&temp.0).unwrap());
+        let object_count = state.scene.as_ref().unwrap().document().objects.len();
+
+        state.create_object(&NewObject::Terrain, Some("ignored-parent"));
+
+        assert!(matches!(
+            state.project_dialog,
+            Some(crate::ui::project_panel::ProjectDialog::NewTerrain {
+                folder,
+                name,
+                with_object: true,
+            }) if folder.is_empty() && name == "Terrain"
+        ));
+        assert_eq!(
+            state.scene.as_ref().unwrap().document().objects.len(),
+            object_count
+        );
+    }
+
+    #[test]
     fn assets_are_filtered_by_kind_through_nested_folders() {
         let mut state = EditorState::new(None);
         let file = |path: &str| AssetEntry {
@@ -1442,15 +1675,86 @@ settings = "/cameras/problem.camerasettings"
         state.check_scene_file();
         assert!(state.external_scene_prompt.is_none());
 
-        // Reload заменяет документ файлом, а Undo возвращает правки.
+        // Reload заменяет документ файлом и очищает историю.
         let third = format!("{outside}\n[[objects]]\nid = \"door\"\n");
         fs::write(&file, &third).unwrap();
         state.check_scene_file();
         state.resolve_external_scene(true);
         assert_eq!(scene_ids(&state), ["cam", "box", "door"]);
         assert!(!state.scene.as_ref().unwrap().is_dirty());
-        assert!(state.scene.as_mut().unwrap().undo());
-        assert_eq!(scene_ids(&state), edited);
+        assert!(!state.scene.as_mut().unwrap().undo());
+        assert!(!state.scene.as_mut().unwrap().redo());
+    }
+
+    #[test]
+    fn external_scene_reload_replaces_terrains_and_clears_history_only_on_success() {
+        let temp = TempProject::new(None);
+        let assets_root = temp.0.join("Assets");
+        let png = crate::terrain_edit::grey_albedo_png().unwrap();
+        let old_path = VirtualPath::parse("Terrains/Old.rveterrain").unwrap();
+        let old_albedo = VirtualPath::parse("Terrains/Old.layers/default.png").unwrap();
+        let mut old_source = EditorScene::new_untitled().unwrap();
+        old_source
+            .create_terrain(old_path.clone(), old_albedo, png.clone(), [0.0; 3])
+            .unwrap();
+        old_source.terrains_mut().save_dirty(&assets_root).unwrap();
+
+        let new_path = VirtualPath::parse("Terrains/New.rveterrain").unwrap();
+        let new_albedo = VirtualPath::parse("Terrains/New.layers/default.png").unwrap();
+        let mut new_source = EditorScene::new_untitled().unwrap();
+        new_source
+            .create_terrain(new_path.clone(), new_albedo, png, [0.0; 3])
+            .unwrap();
+        new_source.terrains_mut().save_dirty(&assets_root).unwrap();
+        let new_text = new_source.document().to_toml().unwrap();
+
+        let scene_path = VirtualPath::parse("main.rvescene").unwrap();
+        old_source
+            .save(&temp.0.join("Assets/main.rvescene"), scene_path.clone())
+            .unwrap();
+        let old_text = std::fs::read_to_string(temp.0.join("Assets/main.rvescene")).unwrap();
+        let mut state = EditorState::new(None);
+        state.project = Some(OpenProject::open(&temp.0).unwrap());
+        let mut scene = EditorScene::parse(scene_path, &old_text, no_prefabs()).unwrap();
+        scene.load_terrains(&assets_root).unwrap();
+        let terrain_object = scene
+            .document()
+            .objects
+            .iter()
+            .find(|object| object.terrain.is_some())
+            .unwrap()
+            .id
+            .clone();
+        scene
+            .add_terrain_chunk(&terrain_object, ChunkCoord::new(1, 0))
+            .unwrap();
+        state.scene = Some(scene);
+
+        let missing_terrain_text =
+            new_text.replace("/Terrains/New.rveterrain", "/Terrains/Missing.rveterrain");
+        let scene = state.scene.as_mut().unwrap();
+        let previous_document = scene.document().to_toml().unwrap();
+        assert!(
+            scene
+                .reload_from_disk(&missing_terrain_text, &assets_root)
+                .is_err()
+        );
+        assert_eq!(scene.document().to_toml().unwrap(), previous_document);
+        assert!(scene.can_undo());
+        let retained = scene.terrains().by_path(old_path.as_str()).unwrap();
+        assert!(retained.is_dirty());
+        assert!(retained.terrain().chunk(ChunkCoord::new(1, 0)).is_some());
+
+        std::fs::write(temp.0.join("Assets/main.rvescene"), &new_text).unwrap();
+        state.check_scene_file();
+        assert!(state.external_scene_prompt.is_some());
+        state.resolve_external_scene(true);
+
+        let scene = state.scene.as_mut().unwrap();
+        assert!(scene.terrains().by_path(old_path.as_str()).is_none());
+        assert!(scene.terrains().by_path(new_path.as_str()).is_some());
+        assert!(!scene.undo());
+        assert!(!scene.redo());
     }
 
     #[test]

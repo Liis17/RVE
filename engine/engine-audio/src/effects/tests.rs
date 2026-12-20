@@ -99,3 +99,151 @@ fn filter_recovers_from_non_finite_input() {
     bus.process(&mut after);
     assert!(after.iter().all(|value| value.is_finite()));
 }
+
+#[test]
+fn filter_enable_and_disable_ramp_without_sample_jumps() {
+    for effects in [
+        AudioGroupEffects {
+            lowpass_hz: 120.0,
+            ..AudioGroupEffects::default()
+        },
+        AudioGroupEffects {
+            highpass_hz: 1200.0,
+            ..AudioGroupEffects::default()
+        },
+    ] {
+        let mut bus = Bus::new(RATE);
+        let mut signal = sine(440.0, 2560);
+        bus.process(&mut signal[..512 * 2]);
+        bus.set_with_fade(effects, (RATE as f32 * 0.02) as u32);
+        bus.process(&mut signal[512 * 2..1536 * 2]);
+        bus.set_with_fade(AudioGroupEffects::default(), (RATE as f32 * 0.02) as u32);
+        bus.process(&mut signal[1536 * 2..]);
+        let (max_delta, frame) = max_adjacent_delta_with_frame(&signal);
+        assert!(
+            max_delta < 0.15,
+            "{effects:?}, frame {frame}, delta {max_delta}"
+        );
+        assert!(bus.is_bypassed());
+    }
+}
+
+#[test]
+fn highpass_disable_ramps_to_dry_signal() {
+    let mut bus = Bus::new(RATE);
+    bus.set(AudioGroupEffects {
+        highpass_hz: 1000.0,
+        ..AudioGroupEffects::default()
+    });
+    let mut settled = vec![1.0; RATE as usize / 10 * 2];
+    bus.process(&mut settled);
+
+    let input = vec![1.0; 242 * 2];
+    let mut output = input.clone();
+    bus.set_with_fade(AudioGroupEffects::default(), 240);
+    bus.process(&mut output);
+
+    let jump = (output[240 * 2] - output[239 * 2]).abs();
+    assert!(jump < 0.02, "high-pass disable sample jump: {jump}");
+}
+
+#[test]
+fn lowpass_disable_ramps_to_dry_signal() {
+    let settle_frames = RATE as usize / 10;
+    let fade_frames = 240;
+    let input = sine(18_000.0, settle_frames + fade_frames + 2);
+    let mut output = input.clone();
+    let mut bus = Bus::new(RATE);
+    bus.set(AudioGroupEffects {
+        lowpass_hz: 500.0,
+        ..AudioGroupEffects::default()
+    });
+    bus.process(&mut output[..settle_frames * 2]);
+    bus.set_with_fade(AudioGroupEffects::default(), fade_frames as u32);
+    bus.process(&mut output[settle_frames * 2..(settle_frames + fade_frames + 1) * 2]);
+
+    let before = settle_frames + fade_frames - 1;
+    let after = before + 1;
+    let output_delta = output[after * 2] - output[before * 2];
+    let input_delta = input[after * 2] - input[before * 2];
+    let jump = (output_delta - input_delta).abs();
+    assert!(jump < 0.02, "low-pass disable sample jump: {jump}");
+}
+
+#[test]
+fn non_finite_filter_cutoff_does_not_enter_a_ramp() {
+    for effects in [
+        AudioGroupEffects {
+            lowpass_hz: f32::INFINITY,
+            ..AudioGroupEffects::default()
+        },
+        AudioGroupEffects {
+            highpass_hz: f32::INFINITY,
+            ..AudioGroupEffects::default()
+        },
+    ] {
+        let mut bus = Bus::new(RATE);
+        bus.set_with_fade(effects, 240);
+        let mut output = sine(440.0, 16);
+        bus.process(&mut output);
+        assert!(bus.lowpass.target_hz.is_finite());
+        assert!(bus.highpass.target_hz.is_finite());
+        assert!(output.iter().all(|sample| sample.is_finite()));
+    }
+}
+
+#[test]
+fn reverb_wet_ramps_in_and_out_without_sample_jumps() {
+    let mut bus = Bus::new(RATE);
+    let mut signal = sine(440.0, 2560);
+    bus.process(&mut signal[..512 * 2]);
+    bus.set_with_fade(
+        AudioGroupEffects {
+            reverb: Some(AudioReverb {
+                room_size: 0.7,
+                damping: 0.4,
+                wet: 0.8,
+            }),
+            ..AudioGroupEffects::default()
+        },
+        (RATE as f32 * 0.02) as u32,
+    );
+    bus.process(&mut signal[512 * 2..1536 * 2]);
+
+    bus.set_with_fade(AudioGroupEffects::default(), (RATE as f32 * 0.02) as u32);
+    bus.process(&mut signal[1536 * 2..]);
+    assert!(max_adjacent_delta(&signal) < 0.15);
+    assert!(bus.is_bypassed());
+}
+
+fn max_adjacent_delta(stereo: &[f32]) -> f32 {
+    stereo
+        .as_chunks::<2>()
+        .0
+        .windows(2)
+        .flat_map(|frames| {
+            [
+                (frames[1][0] - frames[0][0]).abs(),
+                (frames[1][1] - frames[0][1]).abs(),
+            ]
+        })
+        .fold(0.0, f32::max)
+}
+
+fn max_adjacent_delta_with_frame(stereo: &[f32]) -> (f32, usize) {
+    stereo
+        .as_chunks::<2>()
+        .0
+        .windows(2)
+        .enumerate()
+        .map(|(frame, pair)| {
+            (
+                (pair[1][0] - pair[0][0])
+                    .abs()
+                    .max((pair[1][1] - pair[0][1]).abs()),
+                frame,
+            )
+        })
+        .max_by(|left, right| left.0.total_cmp(&right.0))
+        .unwrap_or((0.0, 0))
+}

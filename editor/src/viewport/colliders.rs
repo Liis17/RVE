@@ -1,5 +1,5 @@
-//! Рёбра коллайдеров для отрисовки в Scene. Формы и позы берутся из `engine-physics` теми же
-//! функциями, что и сцена физики, поэтому линии совпадают с тем, что считает симуляция.
+//! Рёбра коллайдеров для Scene повторяют формы и позы `engine-physics`. Каркас аудиозоны
+//! использует полную мировую матрицу, как и расчёт её положения в звуковом мосте.
 
 use std::collections::{BTreeSet, HashMap};
 use std::f32::consts::{PI, TAU};
@@ -10,8 +10,11 @@ use engine_physics::{
     Hull, ObjectWorldTransform, Pose, Shape, TriMesh, character_capsule_shape,
     primitive_collider_shape,
 };
-use engine_scene::{CharacterControllerComponent, ColliderComponent, ColliderShape};
-use glam::Vec3;
+use engine_scene::{
+    AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
+    AudioZoneShape, CharacterControllerComponent, ColliderComponent, ColliderShape,
+};
+use glam::{Mat4, Vec3};
 
 /// Отрезок в мировых координатах.
 pub type Segment = [Vec3; 2];
@@ -28,6 +31,10 @@ pub enum WireStyle {
     Body,
     Trigger,
     Character,
+    AudioZone,
+    AcousticDetail,
+    AcousticProxy,
+    AcousticProbes,
 }
 
 /// Рёбра одного коллайдера или капсулы контроллера.
@@ -45,6 +52,118 @@ pub struct WireSource {
     pub character: Option<CharacterControllerComponent>,
     /// Модель `mesh_renderer`: из неё строятся выпуклая оболочка и trimesh.
     pub model: Option<String>,
+}
+
+/// Локальный каркас аудиозоны, преобразованный полной мировой матрицей объекта.
+pub fn audio_zone_wire(transform: Mat4, shape: AudioZoneShape) -> ColliderWire {
+    let segments = match shape {
+        AudioZoneShape::Box { half_extents } => {
+            let half = Vec3::from_array(half_extents);
+            let points = corners(-half, half).map(|corner| transform.transform_point3(corner));
+            box_edge_pairs()
+                .into_iter()
+                .map(|(a, b)| [points[a], points[b]])
+                .collect()
+        }
+        AudioZoneShape::Sphere { radius } => {
+            let mut segments = Vec::new();
+            for (a, b) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
+                let points = (0..=CIRCLE_SEGMENTS).map(|step| {
+                    let angle = TAU * step as f32 / CIRCLE_SEGMENTS as f32;
+                    (a * angle.cos() + b * angle.sin()) * radius
+                });
+                chain_matrix(points, transform, &mut segments);
+            }
+            segments
+        }
+        AudioZoneShape::Line { start, end } => vec![[
+            transform.transform_point3(Vec3::from_array(start)),
+            transform.transform_point3(Vec3::from_array(end)),
+        ]],
+    };
+    ColliderWire {
+        style: WireStyle::AudioZone,
+        segments,
+    }
+}
+
+/// Local acoustic shape transformed by the full world matrix, including hierarchy shear.
+pub fn acoustic_shape_wire(transform: Mat4, shape: &AcousticShapeComponent) -> ColliderWire {
+    let offset = Vec3::from_array(shape.offset);
+    let segments = match shape.shape {
+        AcousticShapeKind::Box => {
+            let half = Vec3::from_array(shape.half_extents);
+            let points = corners(offset - half, offset + half)
+                .map(|corner| transform.transform_point3(corner));
+            box_edge_pairs()
+                .into_iter()
+                .map(|(a, b)| [points[a], points[b]])
+                .collect()
+        }
+        AcousticShapeKind::Sphere => {
+            let mut segments = Vec::new();
+            for (a, b) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
+                let points = (0..=CIRCLE_SEGMENTS).map(|step| {
+                    let angle = TAU * step as f32 / CIRCLE_SEGMENTS as f32;
+                    offset + (a * angle.cos() + b * angle.sin()) * shape.radius
+                });
+                chain_matrix(points, transform, &mut segments);
+            }
+            segments
+        }
+        AcousticShapeKind::Capsule => capsule_wire(transform, offset, shape.radius, shape.height),
+    };
+    ColliderWire {
+        style: if shape.role == Some(AcousticShapeRole::Proxy) {
+            WireStyle::AcousticProxy
+        } else {
+            WireStyle::AcousticDetail
+        },
+        segments,
+    }
+}
+
+/// Box volume in which acoustic probes are placed.
+pub fn acoustic_probes_wire(transform: Mat4, probes: AcousticProbesComponent) -> ColliderWire {
+    let half = Vec3::from_array(probes.half_extents);
+    let points = corners(-half, half).map(|corner| transform.transform_point3(corner));
+    ColliderWire {
+        style: WireStyle::AcousticProbes,
+        segments: box_edge_pairs()
+            .into_iter()
+            .map(|(a, b)| [points[a], points[b]])
+            .collect(),
+    }
+}
+
+fn capsule_wire(transform: Mat4, center: Vec3, radius: f32, cylinder_height: f32) -> Vec<Segment> {
+    let half_height = cylinder_height * 0.5;
+    let bottom = center - Vec3::Y * half_height;
+    let top = center + Vec3::Y * half_height;
+    let mut segments = Vec::new();
+    for y in [-half_height, half_height] {
+        let points = (0..=CIRCLE_SEGMENTS).map(|step| {
+            let angle = TAU * step as f32 / CIRCLE_SEGMENTS as f32;
+            center + Vec3::Y * y + Vec3::new(angle.cos(), 0.0, angle.sin()) * radius
+        });
+        chain_matrix(points, transform, &mut segments);
+    }
+    for radial in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
+        segments.push([
+            transform.transform_point3(bottom + radial * radius),
+            transform.transform_point3(top + radial * radius),
+        ]);
+    }
+    for radial in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
+        for (cap, sign) in [(top, 1.0), (bottom, -1.0)] {
+            let points = (0..=ARC_SEGMENTS).map(|step| {
+                let angle = std::f32::consts::FRAC_PI_2 * step as f32 / ARC_SEGMENTS as f32;
+                cap + radial * (radius * angle.sin()) + Vec3::Y * (sign * radius * angle.cos())
+            });
+            chain_matrix(points, transform, &mut segments);
+        }
+    }
+    segments
 }
 
 /// Поза тела и смещение коллайдера в системе тела; `origin` — `offset × scale`, как при
@@ -351,6 +470,17 @@ fn chain(points: impl Iterator<Item = Vec3>, placement: &Placement, out: &mut Ve
     }
 }
 
+fn chain_matrix(points: impl Iterator<Item = Vec3>, matrix: Mat4, out: &mut Vec<Segment>) {
+    let mut previous: Option<Vec3> = None;
+    for local in points {
+        let point = matrix.transform_point3(local);
+        if let Some(before) = previous {
+            out.push([before, point]);
+        }
+        previous = Some(point);
+    }
+}
+
 fn unique_edges(triangles: &[[u32; 3]]) -> BTreeSet<(u32, u32)> {
     let mut edges = BTreeSet::new();
     for [a, b, c] in triangles {
@@ -372,12 +502,191 @@ fn edge_segments(triangles: &[[u32; 3]], points: &[Vec3]) -> Vec<Segment> {
 mod tests {
     use super::*;
     use engine_assets::{ModelMaterial, ModelMesh, ModelVertex};
+    use engine_scene::{
+        AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
+        AudioZoneShape, SceneDocument, World,
+    };
     use glam::Quat;
 
     fn identity() -> Placement {
         Placement {
             pose: Pose::IDENTITY,
             origin: Vec3::ZERO,
+        }
+    }
+
+    #[test]
+    fn audio_zone_shapes_draw_transformed_box_sphere_and_line_wires() {
+        let transform = ObjectWorldTransform {
+            pose: Pose::new(
+                Vec3::new(4.0, 5.0, 6.0),
+                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            )
+            .unwrap(),
+            scale: Vec3::new(2.0, 3.0, 4.0),
+        };
+        let matrix = Mat4::from_scale_rotation_translation(
+            transform.scale,
+            transform.pose.rotation,
+            transform.pose.position,
+        );
+
+        let box_wire = audio_zone_wire(
+            matrix,
+            AudioZoneShape::Box {
+                half_extents: [1.0, 2.0, 3.0],
+            },
+        );
+        assert_eq!(box_wire.style, WireStyle::AudioZone);
+        assert_eq!(box_wire.segments.len(), 12);
+        for [a, b] in &box_wire.segments {
+            for point in [a, b] {
+                let local = matrix.inverse().transform_point3(*point);
+                assert!((local.abs() - Vec3::new(1.0, 2.0, 3.0)).abs().max_element() < 1e-5);
+            }
+        }
+
+        let sphere_wire = audio_zone_wire(matrix, AudioZoneShape::Sphere { radius: 2.0 });
+        assert_eq!(sphere_wire.segments.len(), 3 * CIRCLE_SEGMENTS);
+        for [a, b] in &sphere_wire.segments {
+            for point in [a, b] {
+                let local = matrix.inverse().transform_point3(*point);
+                assert!((local.length() - 2.0).abs() < 1e-5);
+            }
+        }
+
+        let start = Vec3::new(-1.0, 0.5, 2.0);
+        let end = Vec3::new(3.0, -0.5, -2.0);
+        let line_wire = audio_zone_wire(
+            matrix,
+            AudioZoneShape::Line {
+                start: start.to_array(),
+                end: end.to_array(),
+            },
+        );
+        assert_eq!(line_wire.segments.len(), 1);
+        assert_eq!(
+            line_wire.segments[0],
+            [matrix.transform_point3(start), matrix.transform_point3(end)]
+        );
+    }
+
+    #[test]
+    fn audio_zone_line_wire_matches_the_full_world_matrix_under_hierarchical_shear() {
+        let document = SceneDocument::parse(
+            "shear.rvescene",
+            r#"
+[[objects]]
+id = "camera"
+[objects.camera]
+active = true
+
+[[objects]]
+id = "parent"
+[objects.transform]
+scale = [2.0, 1.0, 1.0]
+
+[[objects]]
+id = "zone"
+parent = "parent"
+[objects.transform]
+rotation = [0.0, 0.0, 45.0]
+[objects.audio_zone]
+shape = { kind = "line", start = [0.0, 0.0, 0.0], end = [0.0, 1.0, 0.0] }
+"#,
+        )
+        .unwrap();
+        let world = World::from_document(&document).unwrap();
+        let handle = world.handle("zone").unwrap();
+        let matrix = world.world_matrix(handle).unwrap();
+        let shape = world
+            .object(handle)
+            .unwrap()
+            .audio_zone
+            .as_ref()
+            .unwrap()
+            .shape;
+
+        let wire = audio_zone_wire(matrix, shape);
+        let expected_end = matrix.transform_point3(Vec3::Y);
+        assert!(wire.segments[0][1].distance(expected_end) < 1e-5);
+    }
+
+    #[test]
+    fn acoustic_shapes_and_probe_volume_follow_the_full_transform() {
+        let matrix = Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, 3.0, 4.0),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(4.0, 5.0, 6.0),
+        );
+        let center = Vec3::new(1.0, -2.0, 0.5);
+        let box_shape = AcousticShapeComponent {
+            shape: AcousticShapeKind::Box,
+            half_extents: [1.0, 2.0, 3.0],
+            offset: center.to_array(),
+            ..AcousticShapeComponent::default()
+        };
+        let box_wire = acoustic_shape_wire(matrix, &box_shape);
+        assert_eq!(box_wire.style, WireStyle::AcousticDetail);
+        assert_eq!(box_wire.segments.len(), 12);
+        for [a, b] in &box_wire.segments {
+            for point in [a, b] {
+                let local = matrix.inverse().transform_point3(*point) - center;
+                assert!((local.abs() - Vec3::new(1.0, 2.0, 3.0)).abs().max_element() < 1e-5);
+            }
+        }
+
+        let sphere_shape = AcousticShapeComponent {
+            shape: AcousticShapeKind::Sphere,
+            radius: 2.0,
+            offset: center.to_array(),
+            ..AcousticShapeComponent::default()
+        };
+        let sphere_wire = acoustic_shape_wire(matrix, &sphere_shape);
+        assert_eq!(sphere_wire.segments.len(), 3 * CIRCLE_SEGMENTS);
+        for [a, b] in &sphere_wire.segments {
+            for point in [a, b] {
+                let local = matrix.inverse().transform_point3(*point) - center;
+                assert!((local.length() - 2.0).abs() < 1e-5);
+            }
+        }
+
+        let capsule_shape = AcousticShapeComponent {
+            shape: AcousticShapeKind::Capsule,
+            radius: 1.0,
+            height: 2.0,
+            offset: center.to_array(),
+            group: "room".to_owned(),
+            role: Some(AcousticShapeRole::Proxy),
+            ..AcousticShapeComponent::default()
+        };
+        let capsule_wire = acoustic_shape_wire(matrix, &capsule_shape);
+        assert_eq!(capsule_wire.style, WireStyle::AcousticProxy);
+        assert_eq!(
+            capsule_wire.segments.len(),
+            2 * CIRCLE_SEGMENTS + 4 + 8 * ARC_SEGMENTS
+        );
+        for [a, b] in &capsule_wire.segments {
+            for point in [a, b] {
+                let local = matrix.inverse().transform_point3(*point) - center;
+                let axis = Vec3::new(0.0, local.y.clamp(-1.0, 1.0), 0.0);
+                assert!((local.distance(axis) - 1.0).abs() < 1e-5);
+            }
+        }
+
+        let probes = AcousticProbesComponent {
+            half_extents: [3.0, 2.0, 1.0],
+            spacing: 1.0,
+            height: 0.5,
+        };
+        let probe_wire = acoustic_probes_wire(matrix, probes);
+        assert_eq!(probe_wire.style, WireStyle::AcousticProbes);
+        assert_eq!(probe_wire.segments.len(), 12);
+        for [a, b] in &probe_wire.segments {
+            for point in [a, b] {
+                let local = matrix.inverse().transform_point3(*point);
+                assert!((local.abs() - Vec3::new(3.0, 2.0, 1.0)).abs().max_element() < 1e-5);
+            }
         }
     }
 

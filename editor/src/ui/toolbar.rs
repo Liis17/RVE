@@ -274,7 +274,7 @@ fn show_menus(
         }
     });
     ui.menu_button("Edit", |ui| {
-        if ui.button("Preferences…").clicked() {
+        if ui.button("Editor Settings…").clicked() {
             preferences.open(mcp_settings);
         }
         ui.separator();
@@ -327,6 +327,7 @@ fn show_menus(
                 ("Directional Light", NewObject::DirectionalLight),
                 ("Point Light", NewObject::PointLight),
                 ("Spot Light", NewObject::SpotLight),
+                ("Terrain", NewObject::Terrain),
             ];
             for (label, kind) in items {
                 if ui.button(label).clicked() {
@@ -356,6 +357,9 @@ fn show_menus(
                     if ui.button(&model).clicked() {
                         let position = state.camera.target.to_array();
                         state.create_from_asset(&model, None, position);
+                        if let Some(id) = state.pending_frame.clone() {
+                            state.name_new_object(id);
+                        }
                     }
                 }
             });
@@ -470,27 +474,97 @@ fn show_play_network(ui: &mut egui::Ui, state: &mut EditorState, playing: bool) 
     });
 }
 
+/// Кнопка инструмента с иконкой из `IconsPack`; без загруженных иконок — только подпись.
+fn tool_button(
+    ui: &mut egui::Ui,
+    state: &EditorState,
+    icon: &str,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let image = state.icons.get(icon).map(|texture| {
+        let size = ui.spacing().interact_size.y - 4.0;
+        egui::Image::new(egui::load::SizedTexture::new(
+            texture,
+            egui::vec2(size, size),
+        ))
+    });
+    ui.add(egui::Button::opt_image_and_text(image, Some(label.into())).selected(selected))
+}
+
 fn show_tools(ui: &mut egui::Ui, state: &mut EditorState) {
-    for (tool, label, tip) in [
-        (GizmoTool::Move, "Move", "Перемещение (W)"),
-        (GizmoTool::Rotate, "Rotate", "Вращение (E)"),
-        (GizmoTool::Scale, "Scale", "Масштаб (R)"),
+    let [
+        move_icon,
+        rotate_icon,
+        scale_icon,
+        world_icon,
+        local_icon,
+        snap_icon,
+    ] = crate::icons::TOOL_ICONS;
+    for (tool, icon, label, tip) in [
+        (GizmoTool::Move, move_icon, "Move", "Перемещение (W)"),
+        (GizmoTool::Rotate, rotate_icon, "Rotate", "Вращение (E)"),
+        (GizmoTool::Scale, scale_icon, "Scale", "Масштаб (R)"),
     ] {
-        ui.selectable_value(&mut state.tool, tool, label)
-            .on_hover_text(tip);
+        if tool_button(ui, state, icon, label, state.tool == tool)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            state.tool = tool;
+        }
     }
     ui.separator();
-    ui.selectable_value(&mut state.space, GizmoSpace::Global, "Global");
-    ui.selectable_value(&mut state.space, GizmoSpace::Local, "Local");
+    for (space, icon, label) in [
+        (GizmoSpace::Global, world_icon, "Global"),
+        (GizmoSpace::Local, local_icon, "Local"),
+    ] {
+        if tool_button(ui, state, icon, label, state.space == space).clicked() {
+            state.space = space;
+        }
+    }
     ui.separator();
+    if tool_button(ui, state, snap_icon, "Snap", state.snap.enabled)
+        .on_hover_text("Привязка к шагу; без неё действует при удержании Ctrl")
+        .clicked()
+    {
+        state.snap.enabled = !state.snap.enabled;
+    }
     let snap = &mut state.snap;
-    ui.toggle_value(&mut snap.enabled, "Snap")
-        .on_hover_text("Привязка к шагу; без неё действует при удержании Ctrl");
     ui.add(snap_step(&mut snap.move_step, "Move ", ""));
     ui.add(snap_step(&mut snap.rotate_step_deg, "Rotate ", "°"));
     ui.add(snap_step(&mut snap.scale_step, "Scale ", ""));
     ui.separator();
     let playing = state.is_playing();
+    let bake_enabled = !playing && !state.pending_play && state.acoustic_bake_unavailable.is_none();
+    let bake_button = ui.add_enabled(bake_enabled, egui::Button::new("Bake acoustics"));
+    let bake_clicked = bake_button.clicked();
+    if let Some(reason) = &state.acoustic_bake_unavailable {
+        bake_button.on_hover_text(reason);
+    } else if bake_clicked {
+        state.action(Action::BakeAcoustics);
+    }
+    match &state.acoustic_bake_status {
+        crate::acoustic_bake::AcousticBakeStatus::Running(progress) => {
+            ui.add(egui::ProgressBar::new(*progress).desired_width(100.0));
+            if ui.button("Cancel bake").clicked() {
+                state.action(Action::CancelAcousticBake);
+            }
+        }
+        crate::acoustic_bake::AcousticBakeStatus::Cancelling => {
+            ui.label("Cancelling bake…");
+        }
+        crate::acoustic_bake::AcousticBakeStatus::UpToDate => {
+            ui.label("Acoustics up to date");
+        }
+        crate::acoustic_bake::AcousticBakeStatus::Succeeded => {
+            ui.label("Acoustics baked");
+        }
+        crate::acoustic_bake::AcousticBakeStatus::Failed(error) => {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        _ => {}
+    }
+    ui.separator();
     let play_pending = state.pending_play;
     let can_stop = playing || play_pending;
     if ui.selectable_label(can_stop, "Play").clicked() {

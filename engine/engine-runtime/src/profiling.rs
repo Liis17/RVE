@@ -543,6 +543,8 @@ mod tests {
                 scene_culled: 2,
                 shadow_draw_calls: 5,
                 shadow_culled: 1,
+                terrain_draw_calls: 0,
+                terrain_patches: 0,
             },
         };
 
@@ -588,6 +590,8 @@ mod tests {
                 scene_culled: 3,
                 shadow_draw_calls: 9,
                 shadow_culled: 0,
+                terrain_draw_calls: 0,
+                terrain_patches: 0,
             },
             ..FrameProfile::default()
         };
@@ -601,6 +605,8 @@ mod tests {
                 ("scene culled", ProfileValue::Count(3)),
                 ("shadow draw calls", ProfileValue::Count(9)),
                 ("shadow culled", ProfileValue::Count(0)),
+                ("terrain draw calls", ProfileValue::Count(0)),
+                ("terrain patches", ProfileValue::Count(0)),
             ])
         );
     }

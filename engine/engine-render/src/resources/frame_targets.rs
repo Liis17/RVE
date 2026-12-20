@@ -22,6 +22,8 @@ pub(crate) struct FrameResources {
     pub(crate) gpu_layout: GpuProfileLayout,
     /// Последняя успешная отправка этого слота; начальный signaled fence не имеет поколения.
     pub(crate) submission_generation: u64,
+    /// Последняя отправка слота, чей fence уже дождались.
+    pub(crate) completed_generation: u64,
     /// Палитры skinning этого слота; растут до следующей степени двойки.
     pub(crate) skin_palettes: GrowingBuffer,
     /// Данные экземпляров mesh draw'ов слота ([`pack_instances`]).
@@ -49,6 +51,7 @@ impl FrameResources {
             timestamps_pending: false,
             gpu_layout: GpuProfileLayout::default(),
             submission_generation: 0,
+            completed_generation: 0,
             skin_palettes: GrowingBuffer::default(),
             instances: GrowingBuffer::default(),
         };

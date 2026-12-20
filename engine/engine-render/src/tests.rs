@@ -1764,7 +1764,9 @@ fn triangle_clip_space_camera_without_local_lights_can_prepare_a_frame() {
         projection[0][0] = if aspect >= 1.0 { 1.0 / aspect } else { 1.0 };
         projection[1][1] = if aspect < 1.0 { aspect } else { 1.0 };
         let frame = Frame {
+            scene_time: 0.0,
             particles: &[],
+            terrains: &[],
             particle_step: 0.0,
             clear_color: [0.0; 4],
             camera: FrameCamera {
@@ -2256,6 +2258,8 @@ fn assert_close(actual: [f32; 3], expected: [f32; 3]) {
 #[test]
 fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
     let draw = |mesh, casts_shadow| DrawCommand {
+        wetness: None,
+        ripple_strength: None,
         mesh: MeshId(mesh),
         material: None,
         model: IDENTITY,
@@ -2281,6 +2285,8 @@ fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
 #[test]
 fn shadow_culling_uses_the_current_cascade_frustum() {
     let draw = DrawCommand {
+        wetness: None,
+        ripple_strength: None,
         mesh: MeshId(0),
         material: None,
         model: IDENTITY,
@@ -2326,6 +2332,8 @@ fn shadow_array_has_four_depth_layers_and_tracks_sample_layout_dependencies() {
 #[test]
 fn draw_validation_rejects_unknown_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        wetness: None,
+        ripple_strength: None,
         mesh: MeshId(mesh),
         material: material.map(MaterialId),
         model: IDENTITY,
@@ -2451,6 +2459,14 @@ fn material_validation_checks_factors_texture_ids_and_color_spaces() {
             occlusion_texture: Some(TextureId(5)),
             ..Material::default()
         },
+        Material {
+            roughness_texture: Some(TextureId(0)),
+            ..Material::default()
+        },
+        Material {
+            metallic_texture: Some(TextureId(0)),
+            ..Material::default()
+        },
     ] {
         assert!(matches!(
             validate_material(&material, &spaces),
@@ -2465,6 +2481,8 @@ fn material_validation_checks_factors_texture_ids_and_color_spaces() {
                 normal_texture: Some(TextureId(1)),
                 emissive_texture: Some(TextureId(3)),
                 occlusion_texture: Some(TextureId(4)),
+                roughness_texture: Some(TextureId(1)),
+                metallic_texture: Some(TextureId(1)),
                 ..Material::default()
             },
             &spaces
@@ -2518,7 +2536,7 @@ fn rasterization_state_uses_material_sidedness_and_model_determinant() {
 }
 
 #[test]
-fn material_uniforms_pack_four_std140_vec4s_with_declared_offsets() {
+fn material_uniforms_pack_five_std140_vec4s_with_declared_offsets() {
     let material = Material {
         base_color: [0.2, 0.4, 0.8],
         metallic: 0.3,
@@ -2531,11 +2549,12 @@ fn material_uniforms_pack_four_std140_vec4s_with_declared_offsets() {
         occlusion_strength: 0.7,
         ..Material::default()
     };
-    assert_eq!(MATERIAL_UNIFORMS_SIZE, 64);
+    assert_eq!(MATERIAL_UNIFORMS_SIZE, 80);
     assert_eq!(
         floats(&material_uniform_bytes(&material)),
         [
-            0.2, 0.4, 0.8, 1.0, 0.3, 0.7, 1.5, 1.0, 2.0, 3.0, 4.0, 0.0, 0.6, 0.25, 1.0, 0.7
+            0.2, 0.4, 0.8, 1.0, 0.3, 0.7, 1.5, 1.0, 2.0, 3.0, 4.0, 0.0, 0.6, 0.25, 1.0, 0.7, 0.0,
+            0.0, 0.0, 0.0
         ]
     );
     assert_eq!(
@@ -2549,16 +2568,168 @@ fn material_uniforms_pack_four_std140_vec4s_with_declared_offsets() {
 }
 
 #[test]
-fn user_material_uniforms_are_sixteen_vec4s_and_keep_zero_defaults() {
+fn wetness_distinguishes_a_real_height_map_from_fallback_and_runtime_override() {
+    let flags = |m: &Material| floats(&material_uniform_bytes(m))[16..18].to_vec();
+    let dry = Material::default();
+    assert_eq!(flags(&dry), [0.0, 0.0]);
+    let wet = Material {
+        wetness: 0.5,
+        ..dry
+    };
+    assert_eq!(flags(&wet), [0.5, 0.0]); // uniform, not a white high plateau
+    let mapped = Material {
+        height_texture: Some(TextureId(2)),
+        height_scale: 0.0,
+        ..wet
+    };
+    assert_eq!(flags(&mapped), [0.5, 1.0]); // no UV offset but real height for the film
+    assert_eq!(floats(&material_uniform_bytes(&mapped))[11], 0.0);
+    assert_eq!(
+        flags(&Material {
+            shader: Some(super::ShaderId(0)),
+            ..mapped
+        }),
+        [0.0, 0.0]
+    );
+    for (value, encoded) in [
+        (None, 0.0),
+        (Some(0.0), 1.0),
+        (Some(0.25), 1.25),
+        (Some(1.0), 2.0),
+    ] {
+        let draw = DrawCommand {
+            wetness: value,
+            ..instance_draw(IDENTITY, None)
+        };
+        let (bytes, _) = pack_instances([&[draw][..]]);
+        assert_eq!(floats(&bytes)[19], encoded);
+    }
+}
+
+#[test]
+fn water_ripple_uses_a_distinct_slot_without_changing_instance_stride_or_custom_materials() {
+    let mapped = Material {
+        wetness: 0.75,
+        ripple_strength: 1.5,
+        height_texture: Some(TextureId(2)),
+        ..Material::default()
+    };
+    let flags = |m: &Material| floats(&material_uniform_bytes(m))[16..20].to_vec();
+    assert_eq!(flags(&mapped), [0.75, 1.0, 1.0, 0.0]);
+    assert_eq!(
+        flags(&Material {
+            shader: Some(super::ShaderId(0)),
+            ..mapped
+        }),
+        [0.0; 4]
+    );
+    assert!(
+        validate_material(
+            &Material {
+                ripple_strength: f32::NAN,
+                ..Material::default()
+            },
+            &[]
+        )
+        .is_err()
+    );
+    let draws = [
+        instance_draw(IDENTITY, None),
+        DrawCommand {
+            wetness: Some(0.5),
+            ripple_strength: Some(0.0),
+            ..instance_draw(IDENTITY, None)
+        },
+        DrawCommand {
+            wetness: Some(0.5),
+            ripple_strength: Some(1.0),
+            ..instance_draw(IDENTITY, None)
+        },
+    ];
+    let (bytes, bases) = pack_instances([&draws[..2], &draws[2..]]);
+    assert_eq!(bytes.len(), 3 * INSTANCE_STRIDE);
+    assert_eq!(bases, [0, 2]);
+    let film = bytes
+        .as_chunks::<INSTANCE_STRIDE>()
+        .0
+        .iter()
+        .map(|data| {
+            let values = floats(data);
+            [values[19], values[23]]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(film, [[0.0, 0.0], [1.5, 1.0], [1.5, 2.0]]);
+}
+
+#[test]
+fn height_uses_linear_data_and_only_enables_parallax_for_active_lit_maps() {
+    let spaces = [
+        Some(TextureColorSpace::Srgb),
+        Some(TextureColorSpace::Linear),
+    ];
+    let height = Material {
+        height_texture: Some(TextureId(1)),
+        ..Material::default()
+    };
+    assert!(validate_material(&height, &spaces).is_ok());
+    let depth = |m: &Material| floats(&material_uniform_bytes(m))[11];
+    assert_eq!(depth(&height), 0.04);
+    assert_eq!(depth(&Material::default()), 0.0);
+    assert_eq!(
+        depth(&Material {
+            height_scale: 0.0,
+            ..height
+        }),
+        0.0
+    );
+    assert_eq!(
+        depth(&Material {
+            shader: Some(super::ShaderId(0)),
+            ..height
+        }),
+        0.0
+    );
+    for id in [0, 2] {
+        assert!(
+            validate_material(
+                &Material {
+                    height_texture: Some(TextureId(id)),
+                    ..height
+                },
+                &spaces
+            )
+            .is_err()
+        );
+    }
+    for value in [f32::NAN, -0.01, 1.0] {
+        assert!(
+            validate_material(
+                &Material {
+                    height_scale: value,
+                    ..height
+                },
+                &spaces
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn user_material_uniforms_keep_numeric_offsets_and_independent_uv_scales() {
     let mut material = Material::default();
     material.user_values[3] = [1.0, 2.0, 3.0, 4.0];
+    material.texture_scales = [0.5, 1.0, 2.0, 1.0, 8.0, 1.0, 1.0, 4.0];
     let bytes = super::user_material_uniform_bytes(&material);
-    assert_eq!(bytes.len(), 16 * 16);
+    assert_eq!(bytes.len(), 18 * 16);
     assert_eq!(floats(&bytes)[12..16], [1.0, 2.0, 3.0, 4.0]);
-    assert_eq!(
-        floats(&super::user_material_uniform_bytes(&Material::default())),
-        [0.0; 64]
-    );
+    assert_eq!(floats(&bytes)[64..], material.texture_scales);
+    assert_eq!(floats(&material_uniform_bytes(&material))[3], 0.5);
+    material.shader = Some(super::ShaderId(0));
+    assert_eq!(floats(&material_uniform_bytes(&material))[3], 1.0);
+    let defaults = floats(&super::user_material_uniform_bytes(&Material::default()));
+    assert_eq!(defaults[..64], [0.0; 64]);
+    assert_eq!(defaults[64..], [1.0; 8]);
 }
 
 #[test]
@@ -2568,6 +2739,9 @@ fn only_builtin_materials_with_zero_user_values_share_the_user_uniform() {
     let mut with_values = Material::default();
     with_values.user_values[0] = [0.5, 0.0, 0.0, 0.0];
     assert!(!super::uses_shared_user_uniform(&with_values));
+    let mut tiled = builtin;
+    tiled.texture_scales[3] = 2.0;
+    assert!(!super::uses_shared_user_uniform(&tiled));
     let custom = Material {
         shader: Some(super::ShaderId(0)),
         ..Material::default()
@@ -2644,6 +2818,8 @@ fn indirect_batches_address_per_draw_commands_within_the_draw_count_limit() {
 fn occlusion_culling_skips_empty_frames_and_overdraw_view() {
     use super::occlusion_culling_enabled;
     let draw = DrawCommand {
+        wetness: None,
+        ripple_strength: None,
         mesh: MeshId(0),
         material: None,
         model: IDENTITY,
@@ -2778,6 +2954,8 @@ fn derivative_tangent_basis_maps_v_down_texels_and_preserves_mirrored_orientatio
 #[test]
 fn draw_validation_rejects_destroyed_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        wetness: None,
+        ripple_strength: None,
         mesh: MeshId(mesh),
         material: material.map(MaterialId),
         model: IDENTITY,
@@ -2988,11 +3166,11 @@ fn skinned_tangent_keeps_source_without_weight_and_ignores_zero_weights() {
 }
 
 #[test]
-fn perturb_normal_takes_screen_derivatives_before_any_tangent_branch() {
+fn tangent_basis_takes_screen_derivatives_before_any_tangent_branch() {
     // dFdx/dFdy требуют uniform control flow, поэтому производные вычисляются до ветвления по tangent.
     let shader = include_str!("../shaders/mesh.frag");
-    let perturb = shader.find("vec3 rve_perturb_normal(").unwrap();
-    let body = &shader[perturb..];
+    let basis = shader.find("bool rve_tangent_basis(").unwrap();
+    let body = &shader[basis..];
     let derivative = body.find("dFdx(in_world_position)").unwrap();
     let vertex_branch = body.find("if (!any(isnan(in_tangent))").unwrap();
     assert!(derivative < vertex_branch);
@@ -3047,6 +3225,8 @@ fn push_constants_hold_lod_and_shadow_layer() {
 
 fn instance_draw(model: [[f32; 4]; 4], previous_model: Option<[[f32; 4]; 4]>) -> DrawCommand {
     DrawCommand {
+        wetness: None,
+        ripple_strength: None,
         mesh: MeshId(0),
         material: None,
         model,
@@ -3201,7 +3381,9 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     };
     let cascades = [matrix(17.0), matrix(33.0), matrix(49.0), matrix(65.0)];
     let frame = Frame {
+        scene_time: 0.0,
         particles: &[],
+        terrains: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {
@@ -3224,7 +3406,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
         joint_palettes: &[],
     };
     let values = floats(&frame_uniform_bytes(&frame).unwrap());
-    assert_eq!(FRAME_UNIFORMS_SIZE, 720);
+    assert_eq!(FRAME_UNIFORMS_SIZE, 736);
     let view_projection = perspective_projection();
     assert_eq!(&values[0..16], view_projection.as_flattened());
     assert_eq!(
@@ -3252,6 +3434,23 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     assert_eq!(&values[158..160], &[1.0, 1.0]);
     assert_eq!(&values[160..176], view_projection.as_flattened());
     assert_eq!(&values[176..180], &[0.0; 4]);
+
+    for (seconds, phase) in [
+        (0.0, 0.0),
+        (32.0, std::f32::consts::PI * 0.5),
+        (128.0, 0.0),
+        (128.0 * 10_000_000.0 + 32.0, std::f32::consts::PI * 0.5),
+        (f64::NAN, 0.0),
+    ] {
+        let phase_frame = Frame {
+            scene_time: seconds,
+            ..frame
+        };
+        let uploaded = floats(&frame_uniform_bytes(&phase_frame).unwrap());
+        assert_eq!(&uploaded[..180], &values[..180]);
+        assert!((uploaded[180] - phase).abs() < 1e-6);
+        assert_eq!(&uploaded[181..184], &[0.0; 3]);
+    }
 
     let normals = Frame {
         debug_view: DebugView::Normals,
@@ -3288,7 +3487,9 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
     state.submitted(first);
     let plan = state.plan(key, current, false);
     let frame = Frame {
+        scene_time: 0.0,
         particles: &[],
+        terrains: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {
@@ -3343,7 +3544,9 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
         assert!(
             matches!(
                 frame_uniform_bytes(&Frame {
+                    scene_time: 0.0,
                     particles: &[],
+                    terrains: &[],
                     particle_step: 0.0,
                     clear_color: [0.0; 4],
                     camera: FrameCamera {
@@ -3375,7 +3578,9 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
     invalid[2][1] = f32::NAN;
     let invalid_cascades = [invalid];
     let frame = Frame {
+        scene_time: 0.0,
         particles: &[],
+        terrains: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {
@@ -3407,7 +3612,9 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
 fn frame_uniforms_reject_more_than_four_shadow_cascades() {
     let too_many = [IDENTITY; 5];
     let frame = Frame {
+        scene_time: 0.0,
         particles: &[],
+        terrains: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {

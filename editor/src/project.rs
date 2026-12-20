@@ -9,7 +9,7 @@ use engine_resources::{ResourceConfig, ResourceHandle, ResourceStats, ResourceSy
 use engine_scene::world::ObjectHandle;
 use engine_scene::{
     CameraSettings, MaterialAsset, PhysicsMaterialSettings, PostProcessSettings, SceneDocument,
-    SceneError, ShaderAsset, World, resolve_post_process,
+    SceneError, ShaderAsset, SoundEvent, World, resolve_post_process,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,9 +25,16 @@ pub struct OpenProject {
     pub assets: Assets,
     prefabs: Rc<PrefabCache>,
     camera_settings: RefCell<HashMap<String, CameraSettings>>,
+    sound_events: RefCell<HashMap<String, Result<SoundEvent, String>>>,
     /// Последние валидные `.postprocess`: при ошибке превью сохраняется прежняя постобработка.
     post_process: RefCell<HashMap<String, PostProcessSettings>>,
     resources: ResourceSystem,
+}
+
+pub(crate) struct CreatedTerrainAsset {
+    pub(crate) path: String,
+    pub(crate) terrain: engine_terrain::Terrain,
+    pub(crate) expected_writes: HashMap<String, Option<Vec<u8>>>,
 }
 
 /// Разобранные префабы проекта по пути; изменённый документ заменяется после успешного разбора.
@@ -121,6 +128,7 @@ impl OpenProject {
             assets,
             prefabs,
             camera_settings: RefCell::default(),
+            sound_events: RefCell::default(),
             post_process: RefCell::default(),
             resources,
         })
@@ -139,6 +147,32 @@ impl OpenProject {
     /// Читает текстовый ресурс, например исходник Lua или файл сцены.
     pub fn read_text(&self, path: &str) -> Result<String, String> {
         read_resource_text(&self.resources.handle(), path)
+    }
+
+    /// Разбирает и кэширует звуковое событие для полей Inspector.
+    pub fn sound_event(&self, path: &str) -> Result<Option<SoundEvent>, String> {
+        if !Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("rvesound"))
+        {
+            return Ok(None);
+        }
+        if let Some(cached) = self.sound_events.borrow().get(path) {
+            return cached.clone().map(Some);
+        }
+        let parsed = self.read_text(path).and_then(|source| {
+            toml::from_str::<SoundEvent>(&source)
+                .map_err(|error| format!("{path}: некорректное звуковое событие: {error}"))
+        });
+        self.sound_events
+            .borrow_mut()
+            .insert(path.to_owned(), parsed.clone());
+        parsed.map(Some)
+    }
+
+    /// Сбрасывает разборы событий после изменений в Assets.
+    pub fn clear_sound_event_cache(&self) {
+        self.sound_events.borrow_mut().clear();
     }
 
     /// Writes an edited `.camerasettings` asset without creating an unassigned file.
@@ -234,6 +268,144 @@ impl OpenProject {
         self.assets_dir
             .create_file(folder, &name, &source)
             .map_err(|error| format!("{name}: {error}"))
+    }
+
+    /// Saves a validated `.rveacoustic` asset without creating a missing file.
+    pub fn save_acoustic_material(&self, path: &VirtualPath, source: &str) -> Result<(), String> {
+        if !path.as_str().to_ascii_lowercase().ends_with(".rveacoustic") {
+            return Err(format!("{path}: expected a .rveacoustic asset"));
+        }
+        engine_scene::AcousticMaterialAsset::parse(path.as_str(), source)
+            .map_err(|error| error.to_string())?;
+        let file = self
+            .assets_dir
+            .resolve(path.as_str())
+            .map_err(|error| format!("{path}: {error}"))?;
+        if !file.is_file() {
+            return Err(format!("{path}: acoustic material was not found"));
+        }
+        std::fs::write(file, source).map_err(|error| format!("{path}: {error}"))
+    }
+
+    /// Creates a validated `.rveacoustic` asset from a preset or explicit coefficients.
+    pub fn create_acoustic_material(
+        &self,
+        folder: &str,
+        name: &str,
+        source: &str,
+    ) -> Result<String, String> {
+        let name = with_extension(name, ".rveacoustic");
+        engine_scene::AcousticMaterialAsset::parse(&name, source)
+            .map_err(|error| error.to_string())?;
+        self.assets_dir
+            .create_file(folder, &name, source)
+            .map_err(|error| format!("{name}: {error}"))
+    }
+
+    /// Создаёт настройки камеры со значениями по умолчанию.
+    pub fn create_camera_settings(&self, folder: &str, name: &str) -> Result<String, String> {
+        let name = with_extension(name, ".camerasettings");
+        let source = CameraSettings::default()
+            .to_toml()
+            .map_err(|error| error.to_string())?;
+        self.assets_dir
+            .create_file(folder, &name, &source)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn create_post_process(&self, folder: &str, name: &str) -> Result<String, String> {
+        let name = with_extension(name, ".postprocess");
+        let source = PostProcessSettings::default()
+            .to_toml()
+            .map_err(|error| error.to_string())?;
+        self.assets_dir
+            .create_file(folder, &name, &source)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn create_scene(&self, folder: &str, name: &str) -> Result<String, String> {
+        let name = with_extension(name, ".rvescene");
+        let scene = crate::scene_edit::EditorScene::new_untitled()?;
+        let source = scene
+            .document()
+            .to_toml()
+            .map_err(|error| error.to_string())?;
+        self.assets_dir
+            .create_file(folder, &name, &source)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Creates a `.rveterrain` asset, its initial chunk, and the default layer texture.
+    #[allow(dead_code)]
+    pub fn create_terrain_asset(
+        &self,
+        folder: &str,
+        name: &str,
+    ) -> Result<(String, engine_terrain::Terrain), String> {
+        let asset = self.create_terrain_asset_with_writes(folder, name)?;
+        Ok((asset.path, asset.terrain))
+    }
+
+    pub(crate) fn create_terrain_asset_with_writes(
+        &self,
+        folder: &str,
+        name: &str,
+    ) -> Result<CreatedTerrainAsset, String> {
+        let manifest_name = with_extension(name, ".rveterrain");
+        let virtual_path = VirtualPath::parse(&manifest_name).map_err(|error| error.to_string())?;
+        let stem = engine_terrain::TerrainDesc::manifest_stem(&virtual_path)
+            .map_err(|error| error.to_string())?;
+        let join = |parent: &str, child: &str| {
+            if parent.is_empty() {
+                child.to_owned()
+            } else {
+                format!("{parent}/{child}")
+            }
+        };
+        if !self
+            .assets_dir
+            .resolve(folder)
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            return Err(format!("папка Assets/{folder} не найдена"));
+        }
+        let manifest_path = join(folder, &manifest_name);
+        let chunks_path = join(folder, &format!("{stem}.chunks"));
+        let layers_path = join(folder, &format!("{stem}.layers"));
+        for path in [&manifest_path, &chunks_path, &layers_path] {
+            if self
+                .assets_dir
+                .resolve(path)
+                .map_err(|error| error.to_string())?
+                .exists()
+            {
+                return Err(format!("{path} уже существует"));
+            }
+        }
+
+        let path = VirtualPath::parse(&manifest_path).map_err(|error| error.to_string())?;
+        let albedo_path = VirtualPath::parse(&join(folder, &format!("{stem}.layers/default.png")))
+            .map_err(|error| error.to_string())?;
+        let mut scene = crate::scene_edit::EditorScene::new_untitled()?;
+        let id = scene.create_terrain(
+            path,
+            albedo_path,
+            crate::terrain_edit::grey_albedo_png()?,
+            [0.0; 3],
+        )?;
+        let terrain = scene
+            .terrain_for_object(&id)
+            .ok_or_else(|| "new terrain was not registered".to_owned())?
+            .terrain()
+            .clone();
+        scene.terrains_mut().save_dirty(self.assets_dir.root())?;
+        let expected_writes = scene.terrains_mut().take_expected_writes();
+        Ok(CreatedTerrainAsset {
+            path: manifest_path,
+            terrain,
+            expected_writes,
+        })
     }
 
     /// Creates a default `.rvemat` without replacing an existing asset.
@@ -448,6 +620,44 @@ impl OpenProject {
         } else {
             Ok(BootstrapConfig::default())
         }
+    }
+}
+
+pub(crate) fn acoustic_material_preset_name(
+    preset: engine_scene::AcousticMaterialPreset,
+) -> &'static str {
+    use engine_scene::AcousticMaterialPreset as Preset;
+    match preset {
+        Preset::Generic => "generic",
+        Preset::Brick => "brick",
+        Preset::Concrete => "concrete",
+        Preset::Ceramic => "ceramic",
+        Preset::Gravel => "gravel",
+        Preset::Carpet => "carpet",
+        Preset::Glass => "glass",
+        Preset::Plaster => "plaster",
+        Preset::Wood => "wood",
+        Preset::Metal => "metal",
+        Preset::Rock => "rock",
+    }
+}
+
+pub(crate) fn acoustic_material_preset_label(
+    preset: engine_scene::AcousticMaterialPreset,
+) -> &'static str {
+    use engine_scene::AcousticMaterialPreset as Preset;
+    match preset {
+        Preset::Generic => "Generic",
+        Preset::Brick => "Brick",
+        Preset::Concrete => "Concrete",
+        Preset::Ceramic => "Ceramic",
+        Preset::Gravel => "Gravel",
+        Preset::Carpet => "Carpet",
+        Preset::Glass => "Glass",
+        Preset::Plaster => "Plaster",
+        Preset::Wood => "Wood",
+        Preset::Metal => "Metal",
+        Preset::Rock => "Rock",
     }
 }
 
@@ -830,6 +1040,34 @@ mod tests {
     }
 
     #[test]
+    fn edited_height_map_survives_saving_and_reopening_a_project() {
+        let temp = TempProject::new(Some(SETTINGS), true);
+        let project = OpenProject::open(&temp.0).unwrap();
+        let name = project.create_material("", "wall").unwrap();
+        let path = VirtualPath::parse(&name).unwrap();
+        let mut draft = MaterialAsset::parse(&name, &project.read_text(&name).unwrap()).unwrap();
+        draft.properties.insert(
+            "height_texture".to_owned(),
+            toml::Value::String("/textures/wall_disp_4k.png".to_owned()),
+        );
+        draft
+            .properties
+            .insert("height_scale".to_owned(), toml::Value::Float(0.075));
+        project.save_material(&path, &draft).unwrap();
+        drop(project);
+
+        let reopened = OpenProject::open(&temp.0).unwrap();
+        let saved = MaterialAsset::parse(&name, &reopened.read_text(&name).unwrap()).unwrap();
+        assert_eq!(saved, draft);
+        let resolved = saved.resolve(&engine_scene::ShaderSchema::lit());
+        assert_eq!(
+            resolved.textures[7].as_ref().unwrap().0.as_str(),
+            "textures/wall_disp_4k.png"
+        );
+        assert_eq!(resolved.lit.unwrap().height_scale, 0.075);
+    }
+
+    #[test]
     fn material_and_shader_assets_are_created_without_overwriting() {
         let temp = TempProject::new(Some(SETTINGS), true);
         fs::create_dir_all(temp.0.join("Assets/materials")).unwrap();
@@ -846,6 +1084,99 @@ mod tests {
         assert!(project.create_shader("materials", "stone").is_err());
         let shader_source = fs::read_to_string(temp.0.join("Assets").join(&shader_path)).unwrap();
         ShaderAsset::parse(&shader_path, &shader_source).unwrap();
+    }
+
+    #[test]
+    fn terrain_asset_creation_writes_manifest_chunk_and_grey_grid_without_overwriting() {
+        let temp = TempProject::new(Some(SETTINGS), true);
+        fs::create_dir_all(temp.0.join("Assets/Terrains")).unwrap();
+        let project = OpenProject::open(&temp.0).unwrap();
+        let (path, terrain) = project.create_terrain_asset("Terrains", "Island").unwrap();
+        assert_eq!(path, "Terrains/Island.rveterrain");
+        assert_eq!(
+            terrain.desc().chunks,
+            [engine_terrain::ChunkCoord::new(0, 0)]
+        );
+        let manifest = fs::read_to_string(temp.0.join("Assets").join(&path)).unwrap();
+        let desc = engine_terrain::TerrainDesc::from_toml(&manifest).unwrap();
+        assert_eq!(desc.layers[0].albedo, "/Terrains/Island.layers/default.png");
+        let chunk_path = temp.0.join("Assets/Terrains/Island.chunks/c_0_0.rvetchunk");
+        let chunk = engine_terrain::TerrainChunk::decode(
+            &fs::read(chunk_path).unwrap(),
+            engine_terrain::ChunkCoord::new(0, 0),
+        )
+        .unwrap();
+        assert_eq!(chunk.coord(), engine_terrain::ChunkCoord::new(0, 0));
+        let image = engine_assets::decode_png(
+            &fs::read(temp.0.join("Assets/Terrains/Island.layers/default.png")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((image.width, image.height), (256, 256));
+        let pixel = |x: usize, y: usize| &image.rgba[(y * image.width as usize + x) * 4..][..4];
+        assert_eq!(pixel(0, 1), &[96, 96, 96, 255]);
+        assert_eq!(pixel(1, 1), &[128, 128, 128, 255]);
+        assert_eq!(pixel(32, 1), &[96, 96, 96, 255]);
+
+        let (uppercase_path, _) = project
+            .create_terrain_asset("Terrains", "Upper-Island.RVETERRAIN")
+            .unwrap();
+        assert_eq!(uppercase_path, "Terrains/Upper-Island.RVETERRAIN");
+        assert!(
+            temp.0
+                .join("Assets/Terrains/Upper-Island.chunks/c_0_0.rvetchunk")
+                .is_file()
+        );
+
+        assert!(project.create_terrain_asset("Terrains", "Island").is_err());
+        assert_eq!(
+            fs::read_to_string(temp.0.join("Assets").join(&path)).unwrap(),
+            manifest
+        );
+    }
+
+    #[test]
+    fn camera_post_process_and_scene_assets_use_valid_defaults_without_overwrite() {
+        let temp = TempProject::new(Some(SETTINGS), true);
+        fs::create_dir_all(temp.0.join("Assets/settings")).unwrap();
+        let project = OpenProject::open(&temp.0).unwrap();
+        let camera = project
+            .create_camera_settings("settings", "Camera")
+            .unwrap();
+        let post = project
+            .create_post_process("settings", "Look.POSTPROCESS")
+            .unwrap();
+        let scene = project.create_scene("settings", "Level").unwrap();
+        assert_eq!(camera, "settings/Camera.camerasettings");
+        assert_eq!(post, "settings/Look.POSTPROCESS");
+        assert_eq!(scene, "settings/Level.rvescene");
+        let read = |path: &str| fs::read_to_string(temp.0.join("Assets").join(path)).unwrap();
+        assert_eq!(
+            CameraSettings::parse(&camera, &read(&camera)).unwrap(),
+            CameraSettings::default()
+        );
+        assert_eq!(
+            PostProcessSettings::parse(&post, &read(&post)).unwrap(),
+            PostProcessSettings::default()
+        );
+        let document = SceneDocument::parse(&scene, &read(&scene)).unwrap();
+        assert!(
+            document
+                .objects
+                .iter()
+                .any(|object| object.camera.is_some())
+        );
+        assert!(
+            project
+                .create_camera_settings("settings", "Camera")
+                .is_err()
+        );
+        assert!(
+            project
+                .create_post_process("settings", "Look.POSTPROCESS")
+                .is_err()
+        );
+        assert!(project.create_scene("settings", "Level").is_err());
+        assert!(project.create_scene("missing", "Level").is_err());
     }
 
     #[test]
@@ -895,5 +1226,43 @@ mod tests {
 
         let missing = VirtualPath::parse("cameras/missing.camerasettings").unwrap();
         assert!(project.save_camera_settings(&missing, &settings).is_err());
+    }
+
+    #[test]
+    fn acoustic_material_assets_create_from_presets_and_save_only_valid_values() {
+        let temp = TempProject::new(Some(SETTINGS), true);
+        fs::create_dir_all(temp.0.join("Assets/materials")).unwrap();
+        let project = OpenProject::open(&temp.0).unwrap();
+        let created = project
+            .create_acoustic_material("materials", "Brick", "preset = \"brick\"\n")
+            .unwrap();
+        assert_eq!(created, "materials/Brick.rveacoustic");
+        let path = VirtualPath::parse(&created).unwrap();
+        let preset_source = project.read_text(&created).unwrap();
+        assert_eq!(
+            engine_scene::AcousticMaterialAsset::parse(&created, &preset_source).unwrap(),
+            engine_scene::AcousticMaterialPreset::Brick.properties()
+        );
+
+        let explicit =
+            "absorption = [0.2, 0.3, 0.4]\nscattering = 0.1\ntransmission = [0.01, 0.02, 0.03]\n";
+        project.save_acoustic_material(&path, explicit).unwrap();
+        assert_eq!(project.read_text(&created).unwrap(), explicit);
+        assert!(
+            project
+                .save_acoustic_material(&path, "absorption = [-1.0, 0.0, 0.0]")
+                .is_err()
+        );
+        assert_eq!(project.read_text(&created).unwrap(), explicit);
+        assert!(
+            project
+                .create_acoustic_material("materials", "Brick", "preset = \"brick\"\n")
+                .is_err()
+        );
+        let explicit_path = project
+            .create_acoustic_material("materials", "Custom", explicit)
+            .unwrap();
+        assert_eq!(explicit_path, "materials/Custom.rveacoustic");
+        assert_eq!(project.read_text(&explicit_path).unwrap(), explicit);
     }
 }

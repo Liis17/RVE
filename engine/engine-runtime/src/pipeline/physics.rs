@@ -16,6 +16,12 @@ pub(crate) fn apply_physics_step(
     }
     sync.apply_physics_poses(world, &result.poses)
         .map_err(|error| error.to_string())?;
+    sync.record_interpolation(
+        &result.poses,
+        &result.previous_poses,
+        result.substeps,
+        result.interpolation_alpha,
+    );
     scripts.set_physics_snapshot(result.snapshot, sync.bindings());
     scripts.queue_physics_events(result.events);
     Ok(())

@@ -388,3 +388,119 @@ fn animation_marker_without_lua_hook_is_silent() {
 
     assert!(host.drain_events().is_empty());
 }
+
+#[test]
+fn animation_goal_is_staged_with_velocity_and_optional_tag() {
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+function Script:on_update()
+  rve.find("hero"):set_animation_goal({x = 1, y = 0.5, z = -2}, "air")
+  rve.find("hero").set_animation_goal({x = 0, y = 0, z = 0})
+end
+return Script
+"#,
+    );
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    let hero = world.handle("hero").unwrap();
+    assert_eq!(
+        host.drain_animation_requests(),
+        [
+            AnimationRequest::MatchGoal {
+                object: hero,
+                velocity: [1.0, 0.5, -2.0],
+                tag: "air".to_owned(),
+            },
+            AnimationRequest::MatchGoal {
+                object: hero,
+                velocity: [0.0; 3],
+                tag: String::new(),
+            },
+        ]
+    );
+    assert!(host.drain_events().is_empty());
+}
+
+#[test]
+fn invalid_animation_goals_are_rejected_without_queueing() {
+    let (mut world, mut host) = load_both(
+        r#"
+local Script = {}
+function Script:on_update()
+  local hero = rve.find("hero")
+  local cases = {
+    function() hero:set_animation_goal() end,
+    function() hero:set_animation_goal("walk") end,
+    function() hero:set_animation_goal({x = 0 / 0, y = 0, z = 0}) end,
+    function() hero:set_animation_goal({x = 0, y = 0}) end,
+    function() hero:set_animation_goal({x = 0, y = 0, z = 0}, 7) end,
+    function() hero:set_animation_goal({x = 0, y = 0, z = 0}, "air", 1) end,
+    function() hero:get_animation_match("loco") end,
+    function() rve.find("silent"):set_animation_goal({x = 0, y = 0, z = 0}) end,
+    function() rve.find("silent"):get_animation_match() end,
+  }
+  for index, case in ipairs(cases) do
+    assert(not pcall(case), "case " .. index .. " must fail")
+  end
+end
+return Script
+"#,
+        "return {}",
+    );
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert!(host.drain_animation_requests().is_empty());
+    assert!(host.drain_events().is_empty(), "{:?}", host.drain_events());
+}
+
+#[test]
+fn animation_match_reads_the_latest_snapshot() {
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+function Script:on_update()
+  local frame = rve.find("hero"):get_animation_match()
+  if frame then
+    rve.find("hero"):set_animation_parameter(frame.motion .. "_" .. frame.clip, frame.time)
+  else
+    rve.find("hero"):set_animation_parameter("none", 0)
+  end
+end
+return Script
+"#,
+    );
+    let hero = world.handle("hero").unwrap();
+    let parameters = |host: &mut ScriptHost| -> Vec<(String, f32)> {
+        host.drain_animation_requests()
+            .into_iter()
+            .map(|request| match request {
+                AnimationRequest::SetParameter { name, value, .. } => (name, value),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(parameters(&mut host), [("none".to_owned(), 0.0)]);
+
+    host.set_animation_matches([(
+        hero,
+        engine_scene::AnimationMatch {
+            motion: "loco".to_owned(),
+            clip: "walk".to_owned(),
+            time: 0.25,
+        },
+    )]);
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(
+        parameters(&mut host),
+        [
+            ("loco_walk".to_owned(), 0.25),
+            ("loco_walk".to_owned(), 0.25)
+        ],
+        "снимок живёт до следующей замены"
+    );
+
+    host.set_animation_matches([]);
+    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
+    assert_eq!(parameters(&mut host), [("none".to_owned(), 0.0)]);
+}

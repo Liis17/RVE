@@ -1,4 +1,6 @@
+mod acoustics;
 mod archives;
+mod audio;
 mod check;
 mod cli;
 mod error;
@@ -66,12 +68,14 @@ fn main() {
             output,
             vulkan_sdk,
             with_server,
+            server_only,
             compression,
         }) => match player::build_distribution(
             &project_dir,
             &output,
             vulkan_sdk.as_deref(),
             with_server,
+            server_only,
             compression,
         ) {
             Ok(()) => 0,

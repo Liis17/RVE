@@ -1,4 +1,5 @@
-//! Non-blocking launch of the platform's default text editor for source assets.
+//! Non-blocking launch of the chosen code editor ([`crate::ide`]) or the platform's default
+//! text editor for source assets.
 
 use crate::project::OpenProject;
 use std::ffi::OsString;
@@ -36,19 +37,48 @@ pub fn command_spec(path: &Path, platform: EditorPlatform) -> CommandSpec {
     }
 }
 
-/// Builds the command requested by the editor's host platform without invoking a shell.
-pub fn text_editor_command(path: &Path) -> Command {
-    let platform = if cfg!(target_os = "macos") {
+/// Команда, открывающая каталог в файловом менеджере ОС: Explorer или Finder.
+pub fn file_manager_spec(dir: &Path, platform: EditorPlatform) -> CommandSpec {
+    let program = match platform {
+        EditorPlatform::Macos => "open",
+        EditorPlatform::Windows => "explorer.exe",
+        EditorPlatform::Other => "xdg-open",
+    };
+    CommandSpec {
+        program,
+        args: vec![dir.as_os_str().to_owned()],
+    }
+}
+
+pub(crate) fn host_platform() -> EditorPlatform {
+    if cfg!(target_os = "macos") {
         EditorPlatform::Macos
     } else if cfg!(target_os = "windows") {
         EditorPlatform::Windows
     } else {
         EditorPlatform::Other
-    };
-    let spec = command_spec(path, platform);
+    }
+}
+
+fn spec_command(spec: CommandSpec) -> Command {
     let mut command = Command::new(spec.program);
     command.args(spec.args);
     command
+}
+
+/// Builds the command requested by the editor's host platform without invoking a shell.
+pub fn text_editor_command(path: &Path) -> Command {
+    spec_command(command_spec(path, host_platform()))
+}
+
+/// Открывает каталог в файловом менеджере ОС, не дожидаясь его. Код завершения не
+/// проверяется: `explorer.exe` возвращает 1 и при успешном открытии.
+pub fn open_in_file_manager(dir: &Path) -> Result<(), String> {
+    let mut child = spec_command(file_manager_spec(dir, host_platform()))
+        .spawn()
+        .map_err(|error| format!("{}: {error}", dir.display()))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Сообщение для журнала, если редактор завершился с ошибкой или ожидание его процесса не удалось.
@@ -67,6 +97,8 @@ fn exit_message(path: &Path, result: std::io::Result<ExitStatus>) -> Option<Stri
 pub struct ExternalEditor {
     sender: Option<Sender<String>>,
     receiver: Option<Receiver<String>>,
+    /// Редактор кода из Preferences; `None` — системный текстовый редактор.
+    pub ide: Option<crate::ide::Ide>,
 }
 
 impl ExternalEditor {
@@ -75,7 +107,17 @@ impl ExternalEditor {
             .assets_dir
             .resolve(asset_path)
             .map_err(|error| format!("{asset_path}: {error}"))?;
-        let child = text_editor_command(&path)
+        let mut command = match &self.ide {
+            Some(ide) => {
+                let (program, args) =
+                    crate::ide::ide_command(ide, host_platform(), &project.root, &path);
+                let mut command = Command::new(program);
+                command.args(args);
+                command
+            }
+            None => text_editor_command(&path),
+        };
+        let child = command
             .spawn()
             .map_err(|error| format!("{}: {error}", path.display()))?;
         self.wait_for(child, path);
@@ -112,6 +154,24 @@ impl ExternalEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_manager_opens_the_folder_with_the_platform_browser() {
+        let dir = Path::new("C:/Game Project/Assets/scenes");
+        for (platform, program) in [
+            (EditorPlatform::Windows, "explorer.exe"),
+            (EditorPlatform::Macos, "open"),
+            (EditorPlatform::Other, "xdg-open"),
+        ] {
+            assert_eq!(
+                file_manager_spec(dir, platform),
+                CommandSpec {
+                    program,
+                    args: vec![dir.as_os_str().to_owned()],
+                }
+            );
+        }
+    }
 
     #[test]
     fn command_is_platform_specific_and_preserves_path_as_one_argument() {

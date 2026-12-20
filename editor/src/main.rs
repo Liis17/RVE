@@ -2,6 +2,7 @@
 // Release-сборка на Windows запускается без отдельного окна консоли.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod acoustic_bake;
 mod app;
 mod asset_refs;
 mod asset_watch;
@@ -10,9 +11,13 @@ mod autosave;
 mod build;
 mod cli;
 mod console;
+mod editor_session;
 mod external_editor;
+mod file_drag;
 mod gestures;
 mod icons;
+mod ide;
+mod image_convert;
 mod input;
 mod layout;
 mod materials;
@@ -23,13 +28,17 @@ mod play_cursor;
 mod play_network;
 mod play_process;
 mod previews;
+mod primitive_assets;
 mod profile;
 mod project;
+mod project_cache;
 mod project_prefabs;
+mod project_repair;
 mod project_tags;
 mod scene_edit;
 mod settings;
 mod state;
+mod terrain_edit;
 mod toml_preserve;
 mod ui;
 mod ui_editor;
@@ -97,6 +106,9 @@ fn main() -> ExitCode {
     let mut editor = app::EditorApp::new(args.project, args.scripts, reflex, args.mcp);
     let run_result = engine_window::run(config, &mut editor);
     editor.save_pipeline_cache();
+    if run_result.is_ok() {
+        editor.save_settings();
+    }
     if let Err(error) = run_result {
         eprintln!("{error}");
         return ExitCode::from(1);

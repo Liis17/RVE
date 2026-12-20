@@ -48,15 +48,15 @@ Vault: `Obsidian/RVEVault` — актуальное описание устро�
 
 ### Ветки и коммиты
 
-Основная защищённая ветка — `mommy`. PR в неё создаёт и сливает пользователь. Агент работает в отдельной ветке от актуальной `origin/son-croissant`, например `feat/scene-loader`. В начале работы выполни `git fetch origin`, проверь текущую ветку и `git merge-base --is-ancestor origin/son-croissant HEAD`. Если база другая или открыта сама базовая ветка, создай рабочую ветку от `origin/son-croissant`. Если мешают локальные изменения, не удаляй и не прячь их в stash: оставь на месте, сообщи об этом и продолжи в текущей ветке. Сообщи имя проверенной ветки. Коммиты напрямую в базовые ветки запрещены. Не создавай рабочие ветки от `mommy` и не обновляй их из `mommy`.
+Основная защищённая ветка — `mommy`. PR в неё создаёт и сливает пользователь. Агент работает в отдельной ветке от актуальной `origin/dev`, например `feat/scene-loader`. В начале работы выполни `git fetch origin`, проверь текущую ветку и `git merge-base --is-ancestor origin/dev HEAD`. Если база другая или открыта сама базовая ветка, создай рабочую ветку от `origin/dev`. Если мешают локальные изменения, не удаляй и не прячь их в stash: оставь на месте, сообщи об этом и продолжи в текущей ветке. Сообщи имя проверенной ветки. Коммиты напрямую в базовые ветки запрещены. Не создавай рабочие ветки от `mommy` и не обновляй их из `mommy`.
 
 После каждого завершённого этапа большой задачи делай отдельный логический коммит. Перед ним проверь diff и обязательные проверки. Пиши краткие английские сообщения до 200 символов целиком, без обязательного scope. Если сообщение не помещается, сократи его, а самостоятельные изменения раздели на отдельные коммиты. Для названий PR используй тот же стиль. Подписи AI и Co-Authored-By добавляй только по запросу. Не перезаписывай чужие изменения. Для git reset --hard, git clean -fd или force push требуется явное разрешение.
 
 ### Интеграция и PR
 
-После коммита выполни `git fetch origin` и `git merge origin/son-croissant` без rebase и force push. При пересечении изменений адаптируй результат и повтори обязательные проверки. Если обе ветки изменили один компонент, повысь его версию.
+После коммита выполни `git fetch origin` и `git merge origin/dev` без rebase и force push. При пересечении изменений адаптируй результат и повтори обязательные проверки. Если обе ветки изменили один компонент, повысь его версию.
 
-Если задача изменила репозиторий, отправь ветку в origin и открой один PR в son-croissant либо обнови существующий PR этой задачи. Один PR решает одну логически связанную задачу: не объединяй несвязанные исправления, рефакторинг и новые функции. Просьба только подготовить изменения исключает push и создание PR. Проверь полный diff относительно целевой ветки, включая совместимость, актуальность памяти и отсутствие посторонних файлов или секретов.
+Если задача изменила репозиторий, отправь ветку в origin и открой один PR в dev либо обнови существующий PR этой задачи. Один PR решает одну логически связанную задачу: не объединяй несвязанные исправления, рефакторинг и новые функции. Просьба только подготовить изменения исключает push и создание PR. Проверь полный diff относительно целевой ветки, включая совместимость, актуальность памяти и отсутствие посторонних файлов или секретов.
 
 Описание PR:
 
@@ -68,6 +68,8 @@ Vault: `Obsidian/RVEVault` — актуальное описание устро�
 - Visual Changes — для изменений изображения или поведения окна приложи доступные скриншоты, для существенного изменения движения — короткую видеодемонстрацию, если возможно.
 
 После push проверь базу PR, дождись результата Rust CI и проверь комментарии к последней версии. Исправляй ошибки отдельными коммитами и повторяй проверки. Для замечаний автоматического ревью проверь исходники и поясняй ложные срабатывания. Не обходи проверки и не утверждай, что CI прошёл, пока это не подтверждено GitHub. Слияние PR выполняет пользователь.
+
+Squash merge в этом репозитории не используется: PR сливается merge-коммитом (`gh pr merge --merge`), в том числе при слиянии по `/merge`.
 <!-- git-rules:end -->
 
 <!-- verification:start -->
@@ -96,24 +98,25 @@ Vault: `Obsidian/RVEVault` — актуальное описание устро�
 
 Перед завершением задачи определяй компоненты, которые могут зависеть от изменений.
 
-- В engine-core, engine-window и engine-render проверяй публичный API и его использование в engine/sandbox. Sandbox также использует engine-assets, engine-files, engine-physics, engine-platform, engine-project, engine-resources и engine-scene.
-- Изменения engine-window, engine-render, engine-platform, engine-scene, engine-audio, engine-script, engine-resources, engine-project, engine-physics, engine-input, engine-network и engine-animation проверяй также на потребителях engine-runtime/rve-player и rve-build, если они используют изменённый крейт. Прямые workspace-зависимости:
-  - engine-runtime: engine-core, engine-animation, engine-assets, engine-files, engine-audio, engine-network, engine-input, engine-gui, engine-physics, engine-platform, engine-project, engine-render, engine-resources, engine-scene, engine-scene-render, engine-script, engine-window, engine-console, engine-ui, rve-crash-monitor, rve-play-ipc; за feature `crash-dumps` на Windows x86_64 и macOS также crash-handler и minidumper, а getrandom нужен для имени IPC-каталога.
-  - rve-build: engine-render, engine-assets, engine-files, engine-pak, engine-project, engine-resources, engine-scene, engine-script, engine-gui, rve-sdk. Собирает и кладёт рядом с игроком и сервером `rve-crash-monitor`.
+- В engine-core, engine-window и engine-render проверяй публичный API и его использование в engine/sandbox. Sandbox также использует engine-assets, engine-files, engine-physics, engine-platform, engine-project, engine-resources, engine-scene, engine-scene-render, engine-terrain и png.
+- Изменения engine-window, engine-render, engine-platform, engine-scene, engine-scene-render, engine-terrain, engine-audio, engine-script, engine-resources, engine-project, engine-physics, engine-input, engine-network и engine-animation проверяй также на потребителях engine-runtime/rve-player и rve-build, если они используют изменённый крейт. Прямые workspace-зависимости:
+  - engine-runtime: engine-core, engine-animation, engine-assets, engine-files, engine-audio, engine-network, engine-input, engine-gui, engine-physics, engine-platform, engine-project, engine-render, engine-resources, engine-scene, engine-scene-render, engine-terrain, engine-script, engine-window, engine-console, engine-ui, rve-crash-monitor, rve-play-ipc; за feature `crash-dumps` на Windows x86_64 и macOS также crash-handler и minidumper, а getrandom нужен для имени IPC-каталога.
+  - rve-build: engine-render, engine-assets, engine-audio, engine-files, engine-pak, engine-project, engine-resources, engine-scene, engine-terrain, engine-script, engine-gui, rve-sdk. Собирает и кладёт рядом с игроком и сервером `rve-crash-monitor`.
   - engine-script (потребители engine-runtime, rve-editor и rve-build): engine-console, engine-files, engine-platform, engine-project, engine-gui, engine-physics, engine-scene, rve-sdk.
   - engine-gui (потребители engine-script, engine-ui, engine-runtime, rve-editor и rve-build): engine-files, epaint, serde, toml, skrifa.
   - engine-ui (потребители engine-runtime и rve-editor): engine-gui, engine-render, engine-core, engine-console; egui-мост включается feature `egui`.
-  - engine-audio (потребители engine-runtime и rve-editor): engine-resources, engine-scene, cpal, lewton, flume, rtrb, log.
+  - engine-audio (потребители engine-runtime, rve-editor и rve-build): engine-resources, engine-scene, blake3, cpal (опционально, feature `device`), lewton, ogg, flume, rtrb, log, libloading, sha2.
   - engine-animation (потребители engine-runtime и rve-editor): engine-assets, engine-files, engine-scene, glam.
   - engine-network (потребители engine-runtime и rve-editor): engine-scene, blake3, chacha20poly1305, ed25519-dalek, x25519-dalek, getrandom, zeroize, engine-files, flume, glam, log. От скриптов, runtime, renderer и окна не зависит.
   - engine-input (потребители engine-runtime и rve-editor): gilrs, log, rve-sdk.
   - engine-mcp (потребитель rve-editor): tiny_http, base64, getrandom, flume, serde_json.
-  - engine-scene-render (потребители engine-runtime и rve-editor): engine-scene, engine-render.
+  - engine-scene-render (потребители engine-runtime, rve-editor и sandbox): engine-scene, engine-render, engine-terrain.
   - engine-pak (потребители engine-resources, rve-build и утилита rvepak): engine-files.
+  - engine-terrain (потребители sandbox, engine-scene-render, engine-runtime и rve-build): glam, zstd, serde, toml, engine-files.
   - rve-player: engine-runtime (feature `crash-dumps` включена по умолчанию).
   - rve-crash-monitor (потребители: engine-runtime как библиотека без зависимостей с именами и хранением файлов `crash-*`, rve-build как сборка бинарника): бинарник за feature `server`, зависит от minidumper, на Windows — от windows-sys, на macOS — от libc; только на Windows x86_64 и macOS.
   - rve-server: engine-runtime (headless-путь без окна и renderer; feature `crash-dumps` включена по умолчанию).
-  - rve-editor: engine-core, engine-platform, engine-animation, engine-assets, engine-files, engine-gui, engine-input, engine-network, engine-physics, engine-project, engine-render, engine-audio, engine-resources, engine-scene, engine-scene-render, engine-script, engine-window, engine-console, engine-ui, engine-mcp, rve-play-ipc.
+  - rve-editor: engine-core, engine-platform, engine-animation, engine-assets, engine-files, engine-gui, engine-input, engine-network, engine-physics, engine-project, engine-render, engine-audio, engine-resources, engine-scene, engine-scene-render, engine-terrain, engine-script, engine-window, engine-console, engine-ui, engine-mcp, rve-play-ipc.
   - rve-play-ipc (потребители engine-runtime и rve-editor): без зависимостей; протокол Play в отдельном процессе (`rve-player --editor-ipc`).
 - При изменении engine-platform проверяй общий интерфейс, адаптеры engine-platform-windows и engine-platform-macos и вызовы из renderer.
 - Контракты: учитывай WindowHandler, WindowConfig, RendererConfig, FrameStatus, ошибки библиотек, CLI sandbox и коды завершения. При их изменении проверяй производителей и потребителей.
@@ -128,7 +131,7 @@ Vault: `Obsidian/RVEVault` — актуальное описание устро�
 - Во время работы проверяй изменённый компонент, затронутые тесты и зависимые контракты; обязательные проверки перед коммитом выполняй полностью.
 - Обязательные проверки перед коммитом: форматирование, линтер, сборка и все тесты из таблицы команд, с `--locked`.
 - Для изменений только в Obsidian и правилах агентов сверяй утверждения с исходниками и манифестами, проверяй пути, ссылки, заголовки и diff. Сборка и тесты движка для таких правок не требуются.
-- `.github/workflows/ci.yml` запускается на pull request в son-croissant и mommy, на push в mommy и вручную (push в feature-ветки без PR не запускает CI). Проверка на Windows и macOS изменённые крейты и все транзитивно зависящие от них крейты через `-p`. Граф берётся из Cargo metadata. Общие настройки, lockfile, CI, неизвестные пути, ручной запуск и push без доступной базы запускают полную проверку. Изменения только документации вне крейтов пропускают проверки Rust; точные правила описаны в `Obsidian/RVEVault/Architecture.md`. CI запускает тесты выбора крейтов на Ubuntu перед выбором крейтов.
+- `.github/workflows/ci.yml` запускается на pull request в dev и mommy, на push в mommy и вручную (push в feature-ветки без PR не запускает CI). Проверка на Windows и macOS изменённые крейты и все транзитивно зависящие от них крейты через `-p`. Граф берётся из Cargo metadata. Общие настройки, lockfile, CI, неизвестные пути, ручной запуск и push без доступной базы запускают полную проверку. Изменения только документации вне крейтов пропускают проверки Rust; точные правила описаны в `Obsidian/RVEVault/Architecture.md`. CI запускает тесты выбора крейтов на Ubuntu перед выбором крейтов.
 - Не добавляй тесты, лишь повторяющие реализацию или очевидную передачу параметров. Для событийного кода проверяй наблюдаемое событие или состояние вместо произвольных задержек.
 - Не сообщай об успешных проверках, которые не запускались. Если проверка недоступна, укажи конкретную причину; cross-check без линковки не заменяет сборку и runtime на целевой ОС.
 

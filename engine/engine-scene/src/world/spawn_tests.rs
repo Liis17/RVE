@@ -884,3 +884,56 @@ fn static_prefab_spawns_only_under_a_static_parent_or_as_a_root() {
     let root = spawn(&mut world, &rock, SpawnOptions::default()).unwrap();
     assert_eq!(world.is_static(root[0]), Some(true));
 }
+
+#[test]
+fn spawned_objects_belong_to_their_own_instance_until_despawned() {
+    let mut world = world(CAMERA_SCENE);
+    let bullet = template(BULLET);
+    let first = spawn(&mut world, &bullet, SpawnOptions::default()).unwrap();
+    let second = spawn(&mut world, &bullet, SpawnOptions::default()).unwrap();
+    for handle in &first {
+        assert_eq!(world.nearest_prefab_instance(*handle), Some(first[0]));
+    }
+    for handle in &second {
+        assert_eq!(world.nearest_prefab_instance(*handle), Some(second[0]));
+    }
+    assert_eq!(
+        world.nearest_prefab_instance(world.handle("camera").unwrap()),
+        None
+    );
+
+    world.despawn_many(&[first[0]]).unwrap();
+    for handle in &first {
+        assert_eq!(world.nearest_prefab_instance(*handle), None);
+    }
+    assert_eq!(world.nearest_prefab_instance(second[2]), Some(second[0]));
+}
+
+#[test]
+fn spawned_nested_prefabs_belong_to_their_nearest_instance() {
+    let house = "[[objects]]\nid = \"house\"\n[[objects]]\nid = \"wall\"\nparent = \"house\"\n";
+    let street = "[[assets]]\npath = \"/prefabs/house.rveprefab\"\n[[objects]]\nid = \"street\"\n[[instances]]\nid = \"north\"\nparent = \"street\"\nprefab = \"/prefabs/house.rveprefab\"\n[[instances]]\nid = \"south\"\nparent = \"street\"\nprefab = \"/prefabs/house.rveprefab\"\n";
+    let street = template_from(
+        &[
+            ("prefabs/house.rveprefab", house),
+            ("prefabs/street.rveprefab", street),
+        ],
+        "/prefabs/street.rveprefab",
+    );
+    let mut world = world(CAMERA_SCENE);
+    let spawned = spawn(&mut world, &street, SpawnOptions::default()).unwrap();
+    let id_of = |handle: ObjectHandle| world.object(handle).unwrap().id.clone();
+    let root = spawned[street.root];
+    let nearest = |suffix: &str| {
+        let handle = *spawned
+            .iter()
+            .find(|handle| id_of(**handle).ends_with(suffix))
+            .unwrap();
+        world.nearest_prefab_instance(handle).map(id_of)
+    };
+    assert_eq!(world.nearest_prefab_instance(root), Some(root));
+    assert_eq!(nearest(".north.wall"), nearest(".north"));
+    assert_eq!(nearest(".south.wall"), nearest(".south"));
+    assert_ne!(nearest(".north.wall"), nearest(".south.wall"));
+    assert_ne!(nearest(".north.wall"), Some(id_of(root)));
+}

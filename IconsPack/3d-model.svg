@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="3D Model file">
+  <defs>
+    <linearGradient id="filePaper" x1="11" y1="7" x2="53" y2="58" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFE7AA"/>
+      <stop offset="1" stop-color="#FFD17A"/>
+    </linearGradient>
+    <linearGradient id="fileHalf" x1="28" y1="7" x2="57" y2="59" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFE3A0"/>
+      <stop offset="1" stop-color="#FFBF69"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="39.5" y1="5" x2="54" y2="20" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFB630"/>
+      <stop offset="1" stop-color="#FB9000"/>
+    </linearGradient>
+    <linearGradient id="topFacet" x1="24" y1="21" x2="39" y2="34" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E8FAFF"/>
+      <stop offset="1" stop-color="#9DDFFB"/>
+    </linearGradient>
+    <linearGradient id="leftFacet" x1="20" y1="29" x2="34" y2="49" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#68DFFA"/>
+      <stop offset="1" stop-color="#24C1EC"/>
+    </linearGradient>
+    <linearGradient id="rightFacet" x1="34" y1="28" x2="45" y2="49" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#49B9EE"/>
+      <stop offset="1" stop-color="#248FE0"/>
+    </linearGradient>
+    <clipPath id="paperClip">
+      <path d="M13 5H40L54 19V54C54 57.4 51.4 60 48 60H13C9.6 60 7 57.4 7 54V11C7 7.6 9.6 5 13 5Z"/>
+    </clipPath>
+  </defs>
+  <!-- Rounded document silhouette, matching RVE's warm file assets. -->
+  <path d="M13 5H40L54 19V54C54 57.4 51.4 60 48 60H13C9.6 60 7 57.4 7 54V11C7 7.6 9.6 5 13 5Z" fill="url(#filePaper)"/>
+  <g clip-path="url(#paperClip)">
+    <path d="M30 5H57V61H30Z" fill="url(#fileHalf)" opacity="0.38"/>
+  </g>
+  <path d="M40 5V14.3C40 17.4 41.6 19 44.7 19H54L40 5Z" fill="url(#fold)"/>
+  <!-- Center the model symbol relative to the document body. -->
+  <g transform="translate(-2 -3.2)">
+  <!-- A low-poly 3D solid: a distinct asset/model rather than a wireframe Mesh component. -->
+  <path d="M32 22L43.7 28.7L32 35.4L20.3 28.7L32 22Z" fill="url(#topFacet)"/>
+  <path d="M20.3 28.7L32 35.4V48.5L22 42.7C20.9 42.1 20.3 41.2 20.3 39.8V28.7Z" fill="url(#leftFacet)"/>
+  <path d="M43.7 28.7L32 35.4V48.5L42 42.7C43.1 42.1 43.7 41.2 43.7 39.8V28.7Z" fill="url(#rightFacet)"/>
+  <!-- Very light facets to suggest editable 3D polygon geometry at 32–64 px. -->
+  <path d="M32 22L32 35.4L20.3 28.7L32 22Z" fill="#F2FDFF" opacity="0.12"/>
+  <path d="M20.3 28.7L32 35.4L25.8 44.9L22 42.7C20.9 42.1 20.3 41.2 20.3 39.8V28.7Z" fill="#89EBFF" opacity="0.22"/>
+  <path d="M43.7 28.7L32 35.4L38.2 44.9L42 42.7C43.1 42.1 43.7 41.2 43.7 39.8V28.7Z" fill="#158CDC" opacity="0.13"/>
+  </g>
+</svg>

@@ -12,8 +12,10 @@ const POST_PROCESS_TEMPLATE: &str =
     include_str!("../templates/new_project/Assets/cameras/default.postprocess");
 const SCENE_TEMPLATE: &str = include_str!("../templates/new_project/Assets/scenes/main.rvescene");
 const JUMP_TEMPLATE: &str = include_str!("../templates/new_project/Assets/scripts/jump.lua");
-const GUEST_CARGO_TEMPLATE: &str = include_str!("../templates/new_project/Scripts/Cargo.toml");
-const GUEST_SOURCE_TEMPLATE: &str = include_str!("../templates/new_project/Scripts/src/lib.rs");
+pub(crate) const GUEST_CARGO_TEMPLATE: &str =
+    include_str!("../templates/new_project/Scripts/Cargo.toml");
+pub(crate) const GUEST_SOURCE_TEMPLATE: &str =
+    include_str!("../templates/new_project/Scripts/src/lib.rs");
 const GITIGNORE_TEMPLATE: &str = include_str!("../templates/new_project/.gitignore");
 const CUBE_MODEL: &[u8] = include_bytes!("../templates/new_project/Assets/models/cube.fbx");
 
@@ -162,8 +164,7 @@ fn write_project_template(root: &Path, id: &str, name: &str) -> Result<(), Strin
     settings.id = id.to_owned();
     settings.name = name.to_owned();
     let settings = settings.to_toml()?;
-    let bootstrap =
-        BOOTSTRAP_TEMPLATE.replace("WindowTitle=New Project", &format!("WindowTitle={name}"));
+    let bootstrap = bootstrap_for(name);
     for (path, contents) in [
         ("project.rveproject", settings.as_bytes()),
         ("bootstrap.rves", bootstrap.as_bytes()),
@@ -185,6 +186,11 @@ fn write_project_template(root: &Path, id: &str, name: &str) -> Result<(), Strin
         write_file(&root.join(path), contents)?;
     }
     Ok(())
+}
+
+/// `bootstrap.rves` шаблона с заголовком окна `name`.
+pub(crate) fn bootstrap_for(name: &str) -> String {
+    BOOTSTRAP_TEMPLATE.replace("WindowTitle=New Project", &format!("WindowTitle={name}"))
 }
 
 fn write_file(path: &Path, contents: &[u8]) -> Result<(), String> {
@@ -278,8 +284,8 @@ mod tests {
         );
 
         let bootstrap = BootstrapConfig::load(project_dir.join("bootstrap.rves")).unwrap();
-        assert_eq!(bootstrap.window_size_x, Some(1280));
-        assert_eq!(bootstrap.window_size_y, Some(720));
+        assert_eq!(bootstrap.window_size_x, Some(1920));
+        assert_eq!(bootstrap.window_size_y, Some(1080));
         assert_eq!(bootstrap.window_title.as_deref(), Some("First Game"));
 
         let scene_source = project.read_text("/scenes/main.rvescene").unwrap();

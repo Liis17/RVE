@@ -3,16 +3,20 @@
 
 use super::*;
 use crate::actions::ActionFrame;
+use crate::host::ScriptHost;
 use crate::lifecycle::Lifecycle;
 use crate::physics::PhysicsScriptState;
 use crate::types::{ScriptCursor, ScriptInput};
-use engine_scene::{SceneDocument, World};
+use crate::{ScriptEventLevel, ScriptTime};
+use engine_scene::{MAX_SOUND_EVENT_PARAMETERS, SceneDocument, World};
 use rve_sdk::abi::{
     RVE_AUDIO_GROUP_EFFECTS, RVE_LIGHT_POINT, RVE_LIGHT_SPOT, RVE_MAX_PARTICLE_BURST,
-    RVE_PARTICLE_BURST, RVE_PARTICLE_RESTART, RveAudioPlayExParams, RveAudioSourceState,
-    RveEnvironmentState, RveLightState, RveMeshMaterialParams, RveProceduralSky, RveStatus, RveStr,
+    RVE_PARTICLE_BURST, RVE_PARTICLE_RESTART, RveAudioEventParam, RveAudioPlayExParams,
+    RveAudioPlayback, RveAudioSourceState, RveEnvironmentState, RveLightState,
+    RveMeshMaterialParams, RveProceduralSky, RveStatus, RveStr,
 };
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -306,6 +310,8 @@ fn mesh_visibility_material_and_particle_state_read_back_pending_writes() {
     let set_playing = host.particles_set_playing.unwrap();
     let command = host.particles_command.unwrap();
     let set_params = host.mesh_set_material_params.unwrap();
+    let wetness = host.mesh_set_wetness.unwrap();
+    let ripple = host.mesh_set_ripple_strength.unwrap();
     // SAFETY: output and input pointers are valid for each synchronous callback.
     unsafe {
         let mut visible = false;
@@ -345,6 +351,12 @@ fn mesh_visibility_material_and_particle_state_read_back_pending_writes() {
         };
         assert!(!set_params(host.ctx, crate_handle, &params));
         assert!(!set_params(host.ctx, crate_handle, std::ptr::null()));
+        assert!(wetness(host.ctx, crate_handle, 0.25));
+        assert!(!wetness(host.ctx, crate_handle, f32::NAN));
+        assert!(!wetness(host.ctx, camera, 1.0));
+        assert!(ripple(host.ctx, crate_handle, 0.75));
+        assert!(!ripple(host.ctx, crate_handle, f32::INFINITY));
+        assert!(!ripple(host.ctx, camera, 1.0));
     }
 }
 
@@ -466,6 +478,151 @@ fn audio_source_round_trips_and_refuses_invalid_settings_without_writing() {
         assert!(!get(host.ctx, speaker, std::ptr::null_mut()));
         assert!(!set(host.ctx, speaker, std::ptr::null()));
     }
+}
+
+#[test]
+fn abi29_audio_callbacks_reject_non_finite_values_and_bad_inputs() {
+    let world = world(COMPONENT_SCENE);
+    let speaker = abi_handle(&world, "speaker");
+    let events = EventQueue::default();
+    let mut transaction = writable_transaction(&world);
+    let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene/camera/Probe");
+    let host = context.host(ScriptTime::default());
+    let set_param = host.audio_set_param.unwrap();
+    let set_source_param = host.audio_set_source_param.unwrap();
+    let set_source_params = host.audio_set_source_params.unwrap();
+    let play = host.audio_play_clip_params.unwrap();
+    let get_source_params = host.audio_get_source_params.unwrap();
+    let push_mix = host.audio_push_mix.unwrap();
+    let pop_mix = host.audio_pop_mix.unwrap();
+    let path = RveStr::from_static("/audio/hum.wav");
+    let play_params = RveAudioPlayExParams::default();
+    let playback = RveAudioPlayback::default();
+    let too_many_params = (0..=MAX_SOUND_EVENT_PARAMETERS)
+        .map(|_| RveAudioEventParam {
+            name: RveStr::from_static("gain"),
+            value: 0.5,
+        })
+        .collect::<Vec<_>>();
+    // SAFETY: every pointer refers to a live local value for the synchronous callback.
+    unsafe {
+        assert!(!get_source_params(
+            host.ctx,
+            speaker,
+            None,
+            std::ptr::null_mut(),
+        ));
+        assert_eq!(
+            play(
+                host.ctx,
+                path,
+                &play_params,
+                &playback,
+                too_many_params.as_ptr(),
+                too_many_params.len(),
+                &mut 0,
+            ),
+            RveStatus::Error as u32
+        );
+        assert_eq!(
+            context.error.as_deref(),
+            Some("audio event params accepts up to 64 parameters")
+        );
+        assert!(!set_source_params(
+            host.ctx,
+            speaker,
+            too_many_params.as_ptr(),
+            too_many_params.len(),
+        ));
+        assert_eq!(
+            context.error.as_deref(),
+            Some("audio event params accepts up to 64 parameters")
+        );
+        let invalid_utf8 = [0xff_u8];
+        let invalid_name = RveStr {
+            ptr: invalid_utf8.as_ptr(),
+            len: invalid_utf8.len(),
+        };
+        assert_eq!(
+            set_param(host.ctx, 1, invalid_name, 0.5),
+            RveStatus::Error as u32
+        );
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                set_param(host.ctx, 1, RveStr::from_static("gain"), value),
+                RveStatus::Error as u32
+            );
+            assert_eq!(
+                set_source_param(host.ctx, speaker, RveStr::from_static("gain"), value),
+                RveStatus::Error as u32
+            );
+            let params = [RveAudioEventParam {
+                name: RveStr::from_static("gain"),
+                value,
+            }];
+            let mut voice = 0;
+            assert_eq!(
+                play(
+                    host.ctx,
+                    path,
+                    &play_params,
+                    &playback,
+                    params.as_ptr(),
+                    params.len(),
+                    &mut voice,
+                ),
+                RveStatus::Error as u32
+            );
+            assert!(!set_source_params(
+                host.ctx,
+                speaker,
+                params.as_ptr(),
+                params.len()
+            ));
+        }
+        let duplicate_params = [
+            RveAudioEventParam {
+                name: RveStr::from_static("gain"),
+                value: 0.25,
+            },
+            RveAudioEventParam {
+                name: RveStr::from_static("gain"),
+                value: 0.75,
+            },
+        ];
+        assert!(!set_source_params(
+            host.ctx,
+            speaker,
+            duplicate_params.as_ptr(),
+            duplicate_params.len()
+        ));
+        assert_eq!(
+            play(
+                host.ctx,
+                path,
+                &play_params,
+                &playback,
+                std::ptr::null(),
+                1,
+                &mut 0,
+            ),
+            RveStatus::Error as u32
+        );
+        assert_eq!(
+            push_mix(host.ctx, RveStr::from_static("../escape.rvemix"), &mut 0),
+            RveStatus::Error as u32
+        );
+        assert_eq!(
+            push_mix(
+                host.ctx,
+                RveStr::from_static("audio/theme.rvemix"),
+                std::ptr::null_mut()
+            ),
+            RveStatus::Error as u32
+        );
+        assert_eq!(pop_mix(host.ctx, 0), RveStatus::Error as u32);
+    }
+    assert!(context.error.is_some());
 }
 
 #[test]
@@ -631,4 +788,116 @@ fn ui_language_callbacks_read_switch_and_reject_unknown_languages() {
         );
     }
     assert_eq!(read_language(&mut context).as_deref(), Some("ru"));
+}
+
+#[test]
+fn acoustic_callbacks_reject_unknown_codes_and_null_output_without_staging() {
+    let world = world(SKY_SCENE);
+    let sky = world.handle("sky").unwrap().to_abi().unwrap();
+    let events = EventQueue::default();
+    let mut transaction = writable_transaction(&world);
+    let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene/camera/Probe");
+    let host = context.host(ScriptTime::default());
+    let set_spatializer = host.audio_set_spatializer.unwrap();
+    let get_spatializer = host.audio_get_spatializer.unwrap();
+    let set_group = host.audio_set_acoustic_group.unwrap();
+    let set_object_group = host.object_set_acoustic_group.unwrap();
+    let name = RveStr::from_str_ref("lobby");
+    // SAFETY: the name and output pointers are valid for each synchronous callback.
+    unsafe {
+        assert_eq!(set_spatializer(host.ctx, 7), RveStatus::Error as u32);
+        assert_eq!(set_group(host.ctx, name, 9), RveStatus::Error as u32);
+        assert_eq!(
+            set_object_group(host.ctx, sky, name, rve_sdk::abi::RVE_ACOUSTIC_GROUP_AUTO),
+            RveStatus::Error as u32,
+            "a scene object is outside any prefab instance"
+        );
+        assert!(!get_spatializer(host.ctx, std::ptr::null_mut()));
+        let mut code = u32::MAX;
+        assert!(get_spatializer(host.ctx, &mut code));
+        assert_eq!(code, rve_sdk::abi::RVE_SPATIALIZER_HRTF);
+        assert_eq!(
+            set_spatializer(host.ctx, rve_sdk::abi::RVE_SPATIALIZER_PANNING),
+            RveStatus::Ok as u32
+        );
+        assert!(get_spatializer(host.ctx, &mut code));
+        assert_eq!(code, rve_sdk::abi::RVE_SPATIALIZER_PANNING);
+    }
+    drop(context);
+    let messages: Vec<_> = events
+        .borrow()
+        .iter()
+        .map(|event| event.message.clone())
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("unknown spatializer code 7")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("unknown acoustic group mode code 9")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn lua_and_abi_report_the_same_error_for_an_overlong_acoustic_group_name() {
+    let name = "x".repeat(257);
+    let mut lua_world = world(
+        r#"
+[[assets]]
+path = "/long.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "script"
+[[objects.lite_scripts]]
+path = "/long.lua"
+"#,
+    );
+    let sources = BTreeMap::from([(
+        "long.lua".to_owned(),
+        format!(
+            "local Script = {{}}\nfunction Script:on_update()\n  rve.audio.set_acoustic_group(\"{name}\", \"off\")\nend\nreturn Script\n"
+        ),
+    )]);
+    let mut lua_host = ScriptHost::load(&lua_world, "scene", &sources, None).unwrap();
+    lua_host.update(&mut lua_world, 1.0 / 60.0, ScriptTime::default());
+    let lua_error = lua_host
+        .drain_events()
+        .into_iter()
+        .find(|event| event.level == ScriptEventLevel::Error)
+        .map(|event| event.message)
+        .expect("Lua should reject an overlong acoustic group name");
+
+    let abi_world = world(SKY_SCENE);
+    let events = EventQueue::default();
+    let mut transaction = writable_transaction(&abi_world);
+    let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene/camera/Probe");
+    let host = context.host(ScriptTime::default());
+    let set_group = host.audio_set_acoustic_group.unwrap();
+    // SAFETY: the name points to valid UTF-8 for the duration of the synchronous callback.
+    let status = unsafe {
+        set_group(
+            host.ctx,
+            RveStr::from_str_ref(&name),
+            rve_sdk::abi::RVE_ACOUSTIC_GROUP_OFF,
+        )
+    };
+    assert_eq!(status, RveStatus::Error as u32);
+    drop(context);
+    let abi_error = events
+        .borrow()
+        .iter()
+        .find(|event| event.message.contains("acoustic group name"))
+        .map(|event| event.message.clone())
+        .expect("ABI should reject an overlong acoustic group name");
+
+    let expected = "acoustic group name exceeds 256 UTF-8 bytes";
+    assert!(lua_error.contains(expected), "{lua_error}");
+    assert!(abi_error.contains(expected), "{abi_error}");
 }

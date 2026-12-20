@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Script">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#DCDDE0"/>
+      <stop offset="1" stop-color="#AEB0B5"/>
+    </linearGradient>
+  </defs>
+  <g color="#ADB6C1" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M18 8H37L49 20V53Q49 56 46 56H18Q15 56 15 53V11Q15 8 18 8Z M36 8V21H49" stroke="currentColor" stroke-width="3"/>
+    <path d="M27 29 22 35 27 41 M37 29 42 35 37 41" stroke="currentColor" stroke-width="3.4"/>
+  </g>
+</svg>

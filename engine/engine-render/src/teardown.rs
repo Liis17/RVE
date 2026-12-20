@@ -52,6 +52,7 @@ impl Drop for Renderer {
         }
         self.frames.clear();
         self.retired.clear();
+        self.terrains.resources.clear();
         self.environments.clear();
         self.viewports.clear();
         // Пайплайны экранных шейдеров и их layout освобождаем до device; retired уже очищен выше.
@@ -71,6 +72,7 @@ impl Drop for Renderer {
         // Эмиттеры частиц держат буферы, наборы и текстуры; освобождаем их до мешей и device.
         if let Some(device) = self.device.as_ref() {
             self.particles.destroy(device);
+            self.terrains.destroy(device);
         }
         self.meshes.clear();
         self.materials.clear();

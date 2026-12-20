@@ -60,6 +60,21 @@ pub(crate) fn validate_material(
             "факторы должны быть конечными; base_color/metallic/roughness/opacity/occlusion_strength — в [0, 1]".to_owned(),
         ));
     }
+    if !material.wetness.is_finite() {
+        return Err(RenderError::InvalidMaterial(
+            "wetness должен быть конечным числом".to_owned(),
+        ));
+    }
+    if !material.ripple_strength.is_finite() {
+        return Err(RenderError::InvalidMaterial(
+            "ripple_strength должен быть конечным числом".to_owned(),
+        ));
+    }
+    if !material.height_scale.is_finite() || !(0.0..=0.2).contains(&material.height_scale) {
+        return Err(RenderError::InvalidMaterial(
+            "height_scale должен быть в [0, 0.2]".to_owned(),
+        ));
+    }
     if !material
         .emissive
         .into_iter()
@@ -77,6 +92,15 @@ pub(crate) fn validate_material(
     {
         return Err(RenderError::InvalidMaterial(
             "пользовательские значения должны быть конечными".to_owned(),
+        ));
+    }
+    if material
+        .texture_scales
+        .iter()
+        .any(|scale| !(0.01..=100.0).contains(scale))
+    {
+        return Err(RenderError::InvalidMaterial(
+            "texture_scales must be finite and within [0.01, 100]".to_owned(),
         ));
     }
     if let AlphaMode::Mask { cutoff } = material.alpha_mode
@@ -111,6 +135,21 @@ pub(crate) fn validate_material(
         material.metallic_roughness_texture,
         TextureColorSpace::Linear,
         "metallic_roughness_texture",
+    )?;
+    check_texture(
+        material.roughness_texture,
+        TextureColorSpace::Linear,
+        "roughness_texture",
+    )?;
+    check_texture(
+        material.metallic_texture,
+        TextureColorSpace::Linear,
+        "metallic_texture",
+    )?;
+    check_texture(
+        material.height_texture,
+        TextureColorSpace::Linear,
+        "height_texture",
     )?;
     check_texture(
         material.normal_texture,
@@ -314,7 +353,6 @@ pub(crate) fn validate_overlay(vertices: &[OverlayVertex]) -> Result<(), RenderE
     Ok(())
 }
 
-/// Байты `FrameUniforms` в порядке std140: девять матриц и девять `vec4`.
 /// Viewport рисуется в кадре один раз: его цель и uniform-буфер принадлежат одной сцене.
 pub(crate) fn validate_scene_viewports(
     viewports: impl Iterator<Item = ViewportId>,

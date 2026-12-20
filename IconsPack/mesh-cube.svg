@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Mesh — isometric wireframe cube">
+  <!-- Nine visible edges of a 3D cube. Transparent faces, no vertices or triangulation. -->
+  <!-- Outer silhouette -->
+  <path d="M32 8.5 52 20V44L32 55.5 12 44V20Z"
+        stroke="#60C9F2" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/>
+  <!-- Upper face inner edges -->
+  <path d="M12 20 32 31.5 52 20"
+        stroke="#8AE2FC" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <!-- Front vertical edge -->
+  <path d="M32 31.5V55.5"
+        stroke="#40B8E9" stroke-width="3.2" stroke-linecap="round"/>
+</svg>

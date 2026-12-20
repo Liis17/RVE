@@ -14,7 +14,7 @@ const CACHE_MAGIC: &[u8; 8] = b"RVEMCACH";
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const CACHE_HEADER_BYTES: usize = 8 + 4 + 32 + 8 + 32;
 pub(crate) const MODEL_CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
-const STALE_MODEL_CACHE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
+const STALE_CACHE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 const UFBX_VERSION: &str = "0.11.5";
 const MIKKTSPACE_VERSION: &str = "1.0.0";
 const CACHE_KEY_CONTEXT: &str = "RVE rve-build prepared model cache key v1";
@@ -138,19 +138,33 @@ pub(crate) fn model_cache_dir(project_dir: &Path) -> PathBuf {
 
 /// Удаляет старые записи модели после успешной упаковки, не затрагивая временные и чужие файлы.
 pub(crate) fn prune_model_cache(project_dir: &Path, max_bytes: u64) -> io::Result<()> {
-    prune_cache_at(&model_cache_dir(project_dir), max_bytes, |path| {
-        fs::remove_file(path)
-    })
+    prune_cache_at(
+        &model_cache_dir(project_dir),
+        "rvemodel",
+        max_bytes,
+        |path| fs::remove_file(path),
+    )
+}
+
+pub(crate) fn prune_audio_cache(project_dir: &Path, max_bytes: u64) -> io::Result<()> {
+    prune_cache_at(
+        &project_dir.join(".rve").join("audio-cache"),
+        "rveaudio",
+        max_bytes,
+        |path| fs::remove_file(path),
+    )
 }
 
 fn prune_cache_at(
     root: &Path,
+    cache_extension: &str,
     max_bytes: u64,
     mut remove_file: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let Some(entries) = read_dir_if_exists(root)? else {
         return Ok(());
     };
+    let cache_suffix = format!(".{cache_extension}");
     let now = SystemTime::now();
     let mut records = Vec::new();
     let mut total = 0_u64;
@@ -191,13 +205,13 @@ fn prune_cache_at(
                 continue;
             }
             let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            if is_cache_filename(&name) {
+            if is_cache_filename(&name, &cache_suffix) {
                 total = total.saturating_add(metadata.len());
                 records.push((modified, metadata.len(), path));
             } else if is_cache_temp_filename(&name)
                 && now
                     .duration_since(modified)
-                    .is_ok_and(|age| age >= STALE_MODEL_CACHE_TEMP_AGE)
+                    .is_ok_and(|age| age >= STALE_CACHE_TEMP_AGE)
             {
                 let _ = remove_file(&path);
             }
@@ -451,8 +465,8 @@ fn decode_cache_record(mut record: Vec<u8>, key: &[u8; 32]) -> Option<Vec<u8>> {
     Some(record)
 }
 
-fn is_cache_filename(name: &str) -> bool {
-    name.strip_suffix(".rvemodel")
+fn is_cache_filename(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix)
         .is_some_and(|key| is_hex_name(key, 64))
 }
 
@@ -481,8 +495,8 @@ fn is_hex_name(name: &str, length: usize) -> bool {
 mod tests {
     use super::{
         CACHE_HEADER_BYTES, CACHE_MAGIC, CACHE_SCHEMA_VERSION, MIKKTSPACE_VERSION, ModelCache,
-        STALE_MODEL_CACHE_TEMP_AGE, UFBX_VERSION, cache_key, decode_cache_record,
-        is_cache_temp_filename, model_cache_dir, prune_cache_at, prune_model_cache,
+        STALE_CACHE_TEMP_AGE, UFBX_VERSION, cache_key, decode_cache_record, is_cache_temp_filename,
+        model_cache_dir, prune_audio_cache, prune_cache_at, prune_model_cache,
     };
     use engine_assets::{Assets, PREBUILT_MODEL_MAX_BYTES};
     use std::fs::{self, OpenOptions};
@@ -619,7 +633,7 @@ mod tests {
             .write(true)
             .open(&stale_temp)
             .unwrap()
-            .set_modified(SystemTime::now() - STALE_MODEL_CACHE_TEMP_AGE * 2)
+            .set_modified(SystemTime::now() - STALE_CACHE_TEMP_AGE * 2)
             .unwrap();
         let fresh_temp = shard.join(format!(".{}.tmp-123-2", "d".repeat(64)));
         fs::write(&fresh_temp, b"writer in progress").unwrap();
@@ -634,7 +648,7 @@ mod tests {
         assert!(!is_cache_temp_filename(
             foreign_temp.file_name().unwrap().to_str().unwrap()
         ));
-        prune_cache_at(&cache_root, 3, |path| fs::remove_file(path)).unwrap();
+        prune_cache_at(&cache_root, "rvemodel", 3, |path| fs::remove_file(path)).unwrap();
 
         assert!(!oldest.exists());
         assert!(newest.exists());
@@ -667,7 +681,7 @@ mod tests {
         );
 
         let mut removed_before_race = false;
-        prune_cache_at(&cache_root, 0, |path| {
+        prune_cache_at(&cache_root, "rvemodel", 0, |path| {
             if !removed_before_race {
                 removed_before_race = true;
                 fs::remove_file(path)?;
@@ -680,6 +694,32 @@ mod tests {
 
         prune_model_cache(root.path(), 0).unwrap();
         assert!(prune_model_cache(&root.path().join("missing-project"), 0).is_ok());
+    }
+
+    #[test]
+    fn audio_cache_prune_removes_entries_over_limit_and_stale_temps() {
+        let root = temp_dir("rve-audio-cache-prune");
+        let cache_root = root.path().join(".rve/audio-cache");
+        let shard = cache_root.join("aa");
+        fs::create_dir_all(&shard).unwrap();
+        let cached = shard.join(format!("{}.rveaudio", "a".repeat(64)));
+        let stale_temp = shard.join(format!(".{}.tmp-123-1", "b".repeat(64)));
+        let fresh_temp = shard.join(format!(".{}.tmp-123-2", "c".repeat(64)));
+        fs::write(&cached, b"prepared audio").unwrap();
+        fs::write(&stale_temp, b"partial audio").unwrap();
+        fs::write(&fresh_temp, b"writer in progress").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&stale_temp)
+            .unwrap()
+            .set_modified(SystemTime::now() - STALE_CACHE_TEMP_AGE * 2)
+            .unwrap();
+
+        prune_audio_cache(root.path(), 0).unwrap();
+
+        assert!(!cached.exists());
+        assert!(!stale_temp.exists());
+        assert!(fresh_temp.exists());
     }
 
     #[cfg(unix)]
@@ -696,7 +736,7 @@ mod tests {
         let link = shard.join(format!("{}.rvemodel", "a".repeat(64)));
         symlink(&target, &link).unwrap();
 
-        prune_cache_at(&cache_root, 0, |path| fs::remove_file(path)).unwrap();
+        prune_cache_at(&cache_root, "rvemodel", 0, |path| fs::remove_file(path)).unwrap();
 
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(fs::read(&target).unwrap(), b"target");

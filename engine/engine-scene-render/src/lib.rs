@@ -10,6 +10,13 @@ use engine_render::{
 };
 use engine_scene::{ParticleBlendMode, ParticleEmitterComponent, ParticleShapeComponent};
 
+mod terrain;
+
+pub use terrain::{
+    TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMap, TerrainLayerMaps,
+    terrain_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_render_desc,
+};
+
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

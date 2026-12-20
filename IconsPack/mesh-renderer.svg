@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Mesh Renderer">
+  <defs>
+    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#91E8FF"/>
+      <stop offset="1" stop-color="#55C3ED"/>
+    </linearGradient>
+  </defs>
+  <g color="#68CFF3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M14 33Q32 13 50 33Q32 53 14 33Z" fill="url(#tone)" fill-opacity=".16"/>
+    <path d="M14 33Q32 13 50 33Q32 53 14 33Z M10 24V15H20 M44 15H54V24 M54 42V51H44 M20 51H10V42" stroke="currentColor" stroke-width="3.1"/>
+    <circle cx="32" cy="33" r="6" fill="url(#tone)" stroke="none" stroke-width="3.2"/>
+  </g>
+</svg>

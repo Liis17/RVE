@@ -143,10 +143,22 @@ impl Renderer {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            // Отдельные карты roughness и metallic встроенного Lit.
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(16)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(17)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let material_layout_info =
             vk::DescriptorSetLayoutCreateInfo::default().bindings(&material_bindings);
-        // SAFETY: the bindings match the fragment material uniform, five maps and shared sampler.
+        // SAFETY: bindings match the fragment uniforms, Lit maps, user maps and sampler.
+        // Binding 15 serves either the Lit height map or custom texture slot 7.
         self.material_set_layout =
             Some(unsafe { device.create_descriptor_set_layout(&material_layout_info, None) }?);
 

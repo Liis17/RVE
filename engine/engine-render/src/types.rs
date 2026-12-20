@@ -133,6 +133,8 @@ pub struct Material {
     pub user_values: [[f32; 4]; 16],
     /// User texture properties indexed by shader texture slot.
     pub user_textures: [Option<TextureId>; 8],
+    /// UV repeat frequency in Lit schema order, or user texture slot order for custom shaders.
+    pub texture_scales: [f32; 8],
     pub base_color: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
@@ -145,6 +147,18 @@ pub struct Material {
     pub normal_texture: Option<TextureId>,
     pub emissive_texture: Option<TextureId>,
     pub occlusion_texture: Option<TextureId>,
+    /// Linear-карта roughness (канал R); умножается на G из `metallic_roughness_texture`.
+    pub roughness_texture: Option<TextureId>,
+    /// Linear-карта metallic (канал R); умножается на B из `metallic_roughness_texture`.
+    pub metallic_texture: Option<TextureId>,
+    /// Линейная карта высот Lit: белый R — верх поверхности, чёрный — дно.
+    pub height_texture: Option<TextureId>,
+    /// Глубина параллакса в долях UV (0..=0.2); 0 отключает эффект.
+    pub height_scale: f32,
+    /// Fraction of water coverage/fill on the built-in Lit surface (0 = dry).
+    pub wetness: f32,
+    /// Surface ripple strength [0, 1]. Only reflects light on wetted Lit pixels.
+    pub ripple_strength: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
 }
@@ -155,6 +169,7 @@ impl Default for Material {
             shader: None,
             user_values: [[0.0; 4]; 16],
             user_textures: [None; 8],
+            texture_scales: [1.0; 8],
             base_color: [1.0; 3],
             metallic: 0.0,
             roughness: 1.0,
@@ -167,6 +182,12 @@ impl Default for Material {
             normal_texture: None,
             emissive_texture: None,
             occlusion_texture: None,
+            roughness_texture: None,
+            metallic_texture: None,
+            height_texture: None,
+            height_scale: 0.04,
+            wetness: 0.0,
+            ripple_strength: 0.0,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
         }
@@ -179,6 +200,9 @@ impl Default for Material {
 /// `None` выбирает встроенный белый dielectric материал.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawCommand {
+    /// Per-instance Lit override: streamed each frame without rebuilding a GPU material.
+    pub wetness: Option<f32>,
+    pub ripple_strength: Option<f32>,
     pub mesh: MeshId,
     pub material: Option<MaterialId>,
     pub model: [[f32; 4]; 4],
@@ -302,6 +326,8 @@ pub struct FrameEnvironment {
 /// `view` задаёт render scale, экспозицию, tonemapper и сглаживание.
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
+    /// Elapsed scene time in seconds, used to animate surface effects. Use zero for stills.
+    pub scene_time: f64,
     pub clear_color: [f32; 4],
     pub camera: FrameCamera,
     pub environment: Option<FrameEnvironment>,
@@ -325,6 +351,8 @@ pub struct Frame<'a> {
     pub particles: &'a [ParticleEmitterFrame],
     /// Шаг симуляции частиц в секундах; 0 — только отрисовка. Значения больше `MAX_PARTICLE_STEP` обрезаются.
     pub particle_step: f32,
+    /// Terrain instances rendered by this view.
+    pub terrains: &'a [TerrainFrame],
 }
 
 /// Настройки масштабирования и обработки цвета одного вида.

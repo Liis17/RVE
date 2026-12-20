@@ -1,1 +1,2 @@
 *.sh text eol=lf
+engine/engine-terrain/tests/fixtures/** -text

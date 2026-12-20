@@ -10,8 +10,8 @@ use engine_mcp::Permissions;
 use engine_project::{BootstrapConfig, BootstrapPresentMode, BootstrapReflexMode};
 use engine_scene::ParamSchema;
 use engine_scene::{
-    AnimatorComponent, AudioSourceComponent, CharacterControllerComponent, ColliderComponent,
-    HeavyScript, LiteScript, LodGroup, MeshRenderer, NetworkIdentityComponent,
+    AnimatorComponent, AudioSourceComponent, AudioZoneComponent, CharacterControllerComponent,
+    ColliderComponent, HeavyScript, LiteScript, LodGroup, MeshRenderer, NetworkIdentityComponent,
     NetworkTransformComponent, ParticleEmitterComponent, PointLightComponent, RigidBodyComponent,
     SceneObject, SpotLightComponent,
 };
@@ -361,6 +361,9 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
                 "character_controller",
             ),
             (object.audio_source.is_some(), "audio_source"),
+            (object.audio_zone.is_some(), "audio_zone"),
+            (object.acoustic_shape.is_some(), "acoustic_shape"),
+            (object.acoustic_probes.is_some(), "acoustic_probes"),
             (object.animator.is_some(), "animator"),
             (object.particle_emitter.is_some(), "particle_emitter"),
             (object.network_identity.is_some(), "network_identity"),
@@ -397,6 +400,9 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "rigid_body": object.rigid_body,
         "character_controller": object.character_controller,
         "audio_source": object.audio_source,
+        "audio_zone": object.audio_zone,
+        "acoustic_shape": object.acoustic_shape,
+        "acoustic_probes": object.acoustic_probes,
         "animator": object.animator,
         "particle_emitter": object.particle_emitter,
         "network_identity": object.network_identity,
@@ -465,6 +471,13 @@ fn component_sample() -> SceneObject {
         audio_source: Some(AudioSourceComponent::with_clip(virtual_path(
             "audio/example.wav",
         ))),
+        audio_zone: Some(AudioZoneComponent::default()),
+        acoustic_shape: Some(engine_scene::AcousticShapeComponent::default()),
+        acoustic_probes: Some(engine_scene::AcousticProbesComponent {
+            half_extents: [5.0, 3.0, 5.0],
+            spacing: 1.0,
+            height: 1.0,
+        }),
         animator: Some(AnimatorComponent::new()),
         particle_emitter: Some(ParticleEmitterComponent::default()),
         network_identity: Some(NetworkIdentityComponent::default()),
@@ -485,9 +498,10 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 17] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 21] {
     [
         (ComponentKind::Transform, "transform"),
+        (ComponentKind::Terrain, "terrain"),
         (ComponentKind::Camera, "camera"),
         (ComponentKind::MeshRenderer, "mesh_renderer"),
         (ComponentKind::LodGroup, "lod_group"),
@@ -499,6 +513,9 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 17] {
         (ComponentKind::RigidBody, "rigid_body"),
         (ComponentKind::CharacterController, "character_controller"),
         (ComponentKind::AudioSource, "audio_source"),
+        (ComponentKind::AudioZone, "audio_zone"),
+        (ComponentKind::AcousticShape, "acoustic_shape"),
+        (ComponentKind::AcousticProbes, "acoustic_probes"),
         (ComponentKind::Animator, "animator"),
         (ComponentKind::ParticleEmitter, "particle_emitter"),
         (ComponentKind::NetworkIdentity, "network_identity"),
@@ -510,6 +527,7 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 17] {
 pub(super) fn component_value(component: Component) -> Result<Value, String> {
     match component {
         Component::Transform(value) => serde_json::to_value(value),
+        Component::Terrain(value) => serde_json::to_value(value),
         Component::Camera(value) => serde_json::to_value(value),
         Component::MeshRenderer(value) => serde_json::to_value(value),
         Component::LodGroup(value) => serde_json::to_value(value),
@@ -521,6 +539,9 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::RigidBody(value) => serde_json::to_value(value),
         Component::CharacterController(value) => serde_json::to_value(value),
         Component::AudioSource(value) => serde_json::to_value(value),
+        Component::AudioZone(value) => serde_json::to_value(value),
+        Component::AcousticShape(value) => serde_json::to_value(value),
+        Component::AcousticProbes(value) => serde_json::to_value(value),
         Component::Animator(value) => serde_json::to_value(value),
         Component::ParticleEmitter(value) => serde_json::to_value(value),
         Component::NetworkIdentity(value) => serde_json::to_value(value),
@@ -694,6 +715,7 @@ fn parse_asset_kind(input: &str) -> Result<AssetKind, String> {
     match input {
         "scene" => Ok(AssetKind::Scene),
         "prefab" => Ok(AssetKind::Prefab),
+        "terrain" => Ok(AssetKind::Terrain),
         "camera_settings" => Ok(AssetKind::CameraSettings),
         "post_process" => Ok(AssetKind::PostProcess),
         "screen_shader" => Ok(AssetKind::ScreenShader),
@@ -714,6 +736,7 @@ fn asset_kind_name(kind: AssetKind) -> &'static str {
     match kind {
         AssetKind::Scene => "scene",
         AssetKind::Prefab => "prefab",
+        AssetKind::Terrain => "terrain",
         AssetKind::CameraSettings => "camera_settings",
         AssetKind::PostProcess => "post_process",
         AssetKind::ScreenShader => "screen_shader",
@@ -931,7 +954,7 @@ mod tests {
         assert_eq!(project_settings["project"]["settings"]["name"], "Fixture");
         assert_eq!(
             project_settings["bootstrap"]["settings"]["window_size_x"],
-            1280
+            1920
         );
 
         let hierarchy = call("get_scene_hierarchy", &json!({}), &mut state, permissions).unwrap();
@@ -956,7 +979,15 @@ mod tests {
         assert_eq!(component["value"]["active"], false);
 
         let described = call("describe_components", &json!({}), &mut state, permissions).unwrap();
-        assert_eq!(described["components"].as_array().unwrap().len(), 17);
+        let described_components = described["components"].as_array().unwrap();
+        assert_eq!(described_components.len(), 21);
+        for kind in ["acoustic_shape", "acoustic_probes"] {
+            assert!(
+                described_components
+                    .iter()
+                    .any(|component| component["kind"] == kind)
+            );
+        }
 
         let settings = call(
             "get_asset_settings",
@@ -1048,5 +1079,58 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn play_hierarchy_names_audio_zones_and_get_object_returns_the_component() {
+        let (_fixture, mut state) = ProjectFixture::new();
+        state
+            .scene
+            .as_mut()
+            .unwrap()
+            .set_component(
+                "camera",
+                crate::scene_edit::Component::AudioZone(
+                    engine_scene::AudioZoneComponent::default(),
+                ),
+            )
+            .unwrap();
+        let mut document = state.scene.as_ref().unwrap().view().clone();
+        for object in &mut document.objects {
+            object.lite_scripts.clear();
+            object.heavy_scripts.clear();
+        }
+        state.play =
+            Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
+
+        let hierarchy = call(
+            "get_scene_hierarchy",
+            &json!({"source":"play"}),
+            &mut state,
+            Permissions::default(),
+        )
+        .unwrap();
+        let camera = hierarchy["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|object| object["id"] == "camera")
+            .unwrap();
+        assert!(
+            camera["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|component| component == "audio_zone")
+        );
+
+        let object = call(
+            "get_object",
+            &json!({"id":"camera","source":"play"}),
+            &mut state,
+            Permissions::default(),
+        )
+        .unwrap();
+        assert!(object["object"]["audio_zone"].is_object());
     }
 }

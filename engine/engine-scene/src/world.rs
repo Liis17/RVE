@@ -1,8 +1,10 @@
 //! Runtime-данные сцены и подготовка кадра без зависимости от renderer.
 
 use crate::CameraSettings;
+use crate::acoustics::{AcousticProbesComponent, AcousticShapeComponent};
 use crate::animation::AnimatorComponent;
 use crate::audio::AudioSourceComponent;
+use crate::audio_zone::AudioZoneComponent;
 use crate::camera::Camera;
 use crate::document::ColliderShape;
 use crate::document::{
@@ -18,6 +20,7 @@ use crate::particles::ParticleEmitterComponent;
 use crate::physics_material::resolve_collider_material;
 use crate::post_process::PostProcessSettings;
 use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate};
+use crate::terrain::{TerrainComponent, TerrainInstance};
 use crate::ui_canvas::UiCanvasComponent;
 use engine_files::VirtualPath;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
@@ -255,6 +258,7 @@ pub struct WorldObject {
     pub is_static: bool,
     pub transform: LocalTransform,
     pub mesh_renderer: Option<crate::document::MeshRenderer>,
+    pub terrain: Option<TerrainComponent>,
     pub lod_group: Option<LodGroup>,
     pub camera: Option<CameraComponent>,
     pub camera_settings: Option<CameraSettings>,
@@ -268,6 +272,9 @@ pub struct WorldObject {
     pub rigid_body: Option<RigidBodyComponent>,
     pub character_controller: Option<CharacterControllerComponent>,
     pub audio_source: Option<AudioSourceComponent>,
+    pub audio_zone: Option<AudioZoneComponent>,
+    pub acoustic_shape: Option<AcousticShapeComponent>,
+    pub acoustic_probes: Option<AcousticProbesComponent>,
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
     pub network_identity: Option<NetworkIdentityComponent>,
@@ -339,6 +346,10 @@ struct LastValidLocalLights {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshInstance {
     pub object: ObjectHandle,
+    /// Live Lit wetness override. None inherits each part's material asset.
+    pub wetness: Option<f32>,
+    /// Live Lit ripple override. None inherits each part's material asset.
+    pub ripple_strength: Option<f32>,
     pub model: Mat4,
 }
 
@@ -366,6 +377,8 @@ pub struct SceneFrame {
     pub meshes: Vec<MeshInstance>,
     /// Эмиттеры частиц в порядке объектов сцены.
     pub particle_emitters: Vec<ParticleEmitterInstance>,
+    /// Active terrain objects in scene order.
+    pub terrains: Vec<TerrainInstance>,
 }
 
 /// Текущий источник окружения, мировая ориентация владельца и направление солнечного света.
@@ -409,6 +422,9 @@ pub struct World {
     asset_paths: Vec<VirtualPath>,
     /// Material assets declared by each spawned prefab instance, shared by its objects.
     spawned_material_paths: HashMap<ObjectHandle, Arc<[VirtualPath]>>,
+    /// Object → root of its nearest enclosing prefab instance (document `[[instances]]`, a
+    /// nested instance inside a prefab, or a spawn).
+    prefab_instances: HashMap<ObjectHandle, ObjectHandle>,
     /// Слоты и поколения. Резервирование меняет их через `&self`.
     slots: RefCell<SlotTable>,
     objects: Vec<WorldObject>,
@@ -524,6 +540,13 @@ impl World {
                 .map(|asset| asset.path.clone())
                 .collect(),
             spawned_material_paths: HashMap::new(),
+            prefab_instances: document
+                .instance_roots
+                .iter()
+                .filter_map(|(object, root)| {
+                    Some((*indices_by_id.get(object)?, *indices_by_id.get(root)?))
+                })
+                .collect(),
             world_matrices,
             world_rotations,
             dirty: vec![false; object_count],
@@ -548,6 +571,18 @@ impl World {
 
     pub fn objects(&self) -> &[WorldObject] {
         &self.objects
+    }
+
+    /// Source label passed to the document loader, used to find scene-adjacent sidecars.
+    pub fn source_label(&self) -> &str {
+        &self.source_label
+    }
+
+    /// Root of the nearest prefab instance that encloses `object`: a document `[[instances]]`
+    /// entry, an instance nested inside a prefab, or a runtime spawn. The root of a nested
+    /// instance belongs to that instance; own scene objects return `None`.
+    pub fn nearest_prefab_instance(&self, object: ObjectHandle) -> Option<ObjectHandle> {
+        self.prefab_instances.get(&object).copied()
     }
 
     pub fn handle(&self, id: &str) -> Option<ObjectHandle> {
@@ -597,12 +632,13 @@ impl World {
         self.object(handle).map(|object| object.keep_on_load)
     }
 
-    /// Sets whether an object is marked as a persistent root for scene loads.
+    /// Sets whether an object is marked as a persistent root for scene loads; terrain objects
+    /// cannot be made persistent.
     pub fn set_keep_on_load(&mut self, handle: ObjectHandle, keep: bool) -> bool {
         let Some(index) = self.dense(handle) else {
             return false;
         };
-        if keep && self.objects[index].parent.is_some() {
+        if keep && (self.objects[index].parent.is_some() || self.objects[index].terrain.is_some()) {
             return false;
         }
         self.objects[index].keep_on_load = keep;
@@ -725,6 +761,9 @@ impl World {
             if let Some(paths) = previous.spawned_material_paths.get(&object.handle) {
                 self.spawned_material_paths
                     .insert(object.handle, Arc::clone(paths));
+            }
+            if let Some(&root) = previous.prefab_instances.get(&object.handle) {
+                self.prefab_instances.insert(object.handle, root);
             }
             self.objects.push(object.clone());
             appended.push(object.handle);
@@ -869,6 +908,13 @@ impl World {
                 .map(|parent| handles[parent]);
             self.indices_by_id
                 .insert(adopted.id.clone(), adopted.handle);
+            if let Some(root) = scene
+                .prefab_instances
+                .get(&object.handle)
+                .and_then(|root| scene.dense(*root))
+            {
+                self.prefab_instances.insert(adopted.handle, handles[root]);
+            }
             self.objects.push(adopted);
             self.world_matrices.push(scene.world_matrices[index]);
             self.world_rotations.push(scene.world_rotations[index]);
@@ -945,6 +991,39 @@ impl World {
         position: Vec3,
         rotation: Quat,
     ) -> Result<(), SceneError> {
+        self.write_root_pose(handle, position, rotation)?;
+        self.recalculate_world_matrices();
+        Ok(())
+    }
+
+    /// Sets root poses in input order, preserving scales. Updates world transforms once for
+    /// the entire successful prefix; an empty prefix leaves unrelated pending dirtiness alone.
+    /// On error, returns the zero-based index and error of the first rejected pose.
+    pub fn set_root_poses(
+        &mut self,
+        poses: impl IntoIterator<Item = (ObjectHandle, Vec3, Quat)>,
+    ) -> Result<(), (usize, SceneError)> {
+        let mut changed = false;
+        let result = poses
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(i, (handle, p, q))| {
+                self.write_root_pose(handle, p, q).map_err(|e| (i, e))?;
+                changed = true;
+                Ok(())
+            });
+        if changed {
+            self.recalculate_world_matrices();
+        }
+        result
+    }
+
+    fn write_root_pose(
+        &mut self,
+        handle: ObjectHandle,
+        position: Vec3,
+        rotation: Quat,
+    ) -> Result<(), SceneError> {
         let length_squared = rotation.length_squared();
         if !position.is_finite()
             || !rotation.is_finite()
@@ -974,7 +1053,6 @@ impl World {
         object.transform.rotation_deg =
             Vec3::new(pitch, yaw, roll) * (180.0 / std::f32::consts::PI);
         self.mark_dirty(index);
-        self.recalculate_world_matrices();
         Ok(())
     }
 
@@ -993,6 +1071,21 @@ impl World {
     /// Звуковой источник объекта, если у него есть `audio_source`.
     pub fn audio_source(&self, handle: ObjectHandle) -> Option<&AudioSourceComponent> {
         self.object(handle)?.audio_source.as_ref()
+    }
+
+    /// Звуковая зона объекта, если у него есть `audio_zone`.
+    pub fn audio_zone(&self, handle: ObjectHandle) -> Option<&AudioZoneComponent> {
+        self.object(handle)?.audio_zone.as_ref()
+    }
+
+    /// Acoustic shape of an object, if it has `acoustic_shape`.
+    pub fn acoustic_shape(&self, handle: ObjectHandle) -> Option<&AcousticShapeComponent> {
+        self.object(handle)?.acoustic_shape.as_ref()
+    }
+
+    /// Probe volume of an object, if it has `acoustic_probes`.
+    pub fn acoustic_probes(&self, handle: ObjectHandle) -> Option<&AcousticProbesComponent> {
+        self.object(handle)?.acoustic_probes.as_ref()
     }
 
     /// Аниматор объекта, если у него есть `animator`.
@@ -1351,6 +1444,8 @@ impl World {
         if !self.any_dirty {
             return;
         }
+        #[cfg(test)]
+        DIRTY_PASSES.with(|count| count.set(count.get() + 1));
         for position in 0..self.topological_order.len() {
             let index = self.topological_order[position];
             let parent = self.parent_index(index);
@@ -1501,9 +1596,17 @@ impl World {
             .filter(|(index, object)| {
                 active[*index] && object.mesh_renderer.is_some() && object.mesh_visible
             })
-            .map(|(index, object)| MeshInstance {
-                object: object.handle,
-                model: self.world_matrices[index],
+            .map(|(index, object)| {
+                let material = object
+                    .mesh_renderer
+                    .as_ref()
+                    .and_then(|mesh| mesh.material.as_ref());
+                MeshInstance {
+                    object: object.handle,
+                    wetness: material.and_then(|m| m.wetness),
+                    ripple_strength: material.and_then(|m| m.ripple_strength),
+                    model: self.world_matrices[index],
+                }
             })
             .collect();
         let particle_emitters = self
@@ -1515,6 +1618,20 @@ impl World {
                 object: object.handle,
                 emitting: object.particles_playing,
                 model: self.world_matrices[index],
+            })
+            .collect();
+        let terrains = self
+            .objects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, object)| {
+                let component = object.terrain.as_ref()?;
+                active[index].then(|| TerrainInstance {
+                    object: object.handle,
+                    path: component.terrain.clone(),
+                    origin: self.world_matrices[index].w_axis.truncate().to_array(),
+                    casts_shadow: component.casts_shadow,
+                })
             })
             .collect();
         let has_light = directional_active;
@@ -1561,6 +1678,7 @@ impl World {
                 environment,
                 meshes,
                 particle_emitters,
+                terrains,
             },
             warnings,
         )
@@ -1788,6 +1906,8 @@ impl World {
             let handle = reserved[local];
             self.spawned_material_paths
                 .insert(handle, Arc::clone(&material_paths));
+            self.prefab_instances
+                .insert(handle, reserved[template.instance_roots[local]]);
             let mut scene_object = object.clone();
             scene_object.id = ids[local].clone();
             remap_script_object_refs(&mut scene_object, &spawned_refs);
@@ -1897,6 +2017,7 @@ impl World {
             .collect::<Vec<_>>();
         for handle in &removed_handles {
             self.spawned_material_paths.remove(handle);
+            self.prefab_instances.remove(handle);
         }
         let mut new_index = vec![usize::MAX; removed.len()];
         let mut kept = 0;
@@ -2004,6 +2125,7 @@ fn spawned_ids(root_id: &str, template: &PrefabTemplate) -> Vec<String> {
 
 #[cfg(test)]
 thread_local! {
+    static DIRTY_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TRANSFORM_UPDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2049,6 +2171,7 @@ fn world_object(
         is_static: object.is_static,
         transform: object.transform.into(),
         mesh_renderer: object.mesh_renderer.clone(),
+        terrain: object.terrain.clone(),
         lod_group: object.lod_group.clone(),
         camera: object.camera.clone(),
         camera_settings: object.camera.as_ref().map(|_| CameraSettings::default()),
@@ -2064,6 +2187,9 @@ fn world_object(
         rigid_body: object.rigid_body,
         character_controller: object.character_controller,
         audio_source: object.audio_source.clone(),
+        audio_zone: object.audio_zone.clone(),
+        acoustic_shape: object.acoustic_shape.clone(),
+        acoustic_probes: object.acoustic_probes,
         animator: object.animator.clone(),
         particle_emitter: object.particle_emitter.clone(),
         network_identity: object.network_identity,

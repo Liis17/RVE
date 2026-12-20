@@ -478,27 +478,19 @@ impl QuerySnapshot {
         let end_pose = Pose::new(pose.position + displacement, pose.rotation)?;
         let end_bounds = shape.aabb(end_pose)?;
         let sweep_bounds = expand_aabb(start_bounds.union(end_bounds), skin)?;
-        let tolerance = cast_tolerance(pose.position, displacement);
         let mut closest = None;
 
         for index in self.candidates(sweep_bounds, filter, overrides)? {
             let collider = &self.colliders[index];
-            let cast = match &collider.shape {
-                Shape::TriMesh(mesh) => cast_against_mesh(
-                    shape,
-                    pose,
-                    displacement,
-                    skin,
-                    collider.pose,
-                    mesh,
-                    sweep_bounds,
-                )?,
-                other => conservative_advance(displacement, skin, tolerance, |offset| {
-                    let cast_pose = Pose::new(pose.position + offset, pose.rotation)?;
-                    crate::distance(shape, cast_pose, other, collider.pose).map_err(Into::into)
-                })?
-                .map(|(fraction, distance)| (fraction, distance, None)),
-            };
+            let cast = cast_against(
+                shape,
+                pose,
+                displacement,
+                skin,
+                &collider.shape,
+                collider.pose,
+                sweep_bounds,
+            )?;
             let Some((fraction, distance, triangle_index)) = cast else {
                 continue;
             };
@@ -730,6 +722,41 @@ impl ColliderTree {
     }
 }
 
+/// Сдвигает выпуклую `shape` из `pose` на `displacement` до первого сближения с препятствием
+/// `other` на `skin`: доля смещения, расстояние в точке попадания и треугольник mesh.
+/// `sweep_bounds` — мировые границы броска с запасом `skin`, по ним отбираются треугольники mesh.
+pub(crate) fn cast_against(
+    shape: &Shape,
+    pose: Pose,
+    displacement: Vec3,
+    skin: f32,
+    other: &Shape,
+    other_pose: Pose,
+    sweep_bounds: Aabb,
+) -> Result<Option<(f32, DistanceResult, Option<u32>)>, QueryError> {
+    match other {
+        Shape::TriMesh(mesh) => cast_against_mesh(
+            shape,
+            pose,
+            displacement,
+            skin,
+            other_pose,
+            mesh,
+            sweep_bounds,
+        ),
+        other => {
+            let tolerance = cast_tolerance(pose.position, displacement);
+            Ok(
+                conservative_advance(displacement, skin, tolerance, |offset| {
+                    let cast_pose = Pose::new(pose.position + offset, pose.rotation)?;
+                    crate::distance(shape, cast_pose, other, other_pose).map_err(Into::into)
+                })?
+                .map(|(fraction, distance)| (fraction, distance, None)),
+            )
+        }
+    }
+}
+
 fn cast_against_mesh(
     shape: &Shape,
     pose: Pose,
@@ -839,7 +866,7 @@ fn conservative_advance(
     Err(QueryError::ShapeCastIterationLimit)
 }
 
-fn expand_aabb(bounds: Aabb, amount: f32) -> Result<Aabb, GeometryError> {
+pub(crate) fn expand_aabb(bounds: Aabb, amount: f32) -> Result<Aabb, GeometryError> {
     let expansion = Vec3::splat(amount);
     Aabb::new(bounds.min - expansion, bounds.max + expansion)
 }

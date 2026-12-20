@@ -140,8 +140,8 @@ fn inject_surface_source(
                     });
                 }
                 helpers.push_str(&format!(
-                    "vec4 sample_{}(vec2 uv) {{ return texture(sampler2D(rve_user_texture{}, material_sampler), uv, frame.render_params.z); }}\n",
-                    property.name, property.slot
+                    "vec4 sample_{}(vec2 uv) {{ return texture(sampler2D(rve_user_texture{}, material_sampler), uv * rve_texture_scale({}), frame.render_params.z); }}\n",
+                    property.name, property.slot, property.slot
                 ));
             }
             kind => {
@@ -317,6 +317,22 @@ mod tests {
             },
         ];
         compile_surface_shader(&source).unwrap();
+    }
+
+    #[test]
+    fn custom_height_named_texture_retains_its_eighth_slot() {
+        let mut shader = source(
+            SurfaceLighting::Lit,
+            "void surface(inout Surface s) { s.albedo *= sample_height_texture(s.uv).rgb; }",
+        );
+        shader.properties = vec![SurfaceProperty {
+            name: "height_texture".to_owned(),
+            kind: SurfacePropertyKind::Texture,
+            slot: 7,
+            color_space: Some(TextureColorSpace::Linear),
+            fallback: SurfaceTextureFallback::White,
+        }];
+        compile_surface_shader(&shader).unwrap();
     }
 
     #[test]

@@ -3,7 +3,7 @@ use engine_pak::{BuildCompression, Codec};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage:\n  rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server] [--compression none|lz4|zstd]\n  rve-build run <project-dir> [-- <rve-player args...>]\n  rve-build sdk --output <dir> (--rust-toolchain <dir> | --no-rust-toolchain) [--vulkan-sdk <dir>]\n  rve-build scripts <project-dir>\n  rve-build check <project-dir>\n    проверяет проект без сборки архивов, player и скриптов; heavy-скрипты (cdylib), Vulkan и Windows-DLL не проверяются\n  rve-build explain <project-dir> <virtual-path>\n    показывает архив ресурса, причину выбора и кратчайшие цепочки ссылок от корней сборки\n  rve-build --help";
+pub(crate) const USAGE: &str = "Usage:\n  rve-build build <project-dir> --output <dir> [--vulkan-sdk <dir>] [--with-server | --server-only] [--compression none|lz4|zstd]\n  rve-build run <project-dir> [-- <rve-player args...>]\n  rve-build sdk --output <dir> (--rust-toolchain <dir> | --no-rust-toolchain) [--vulkan-sdk <dir>]\n  rve-build scripts <project-dir>\n  rve-build check <project-dir>\n    проверяет проект без сборки архивов, player и скриптов; heavy-скрипты (cdylib), Vulkan и Windows-DLL не проверяются\n  rve-build explain <project-dir> <virtual-path>\n    показывает архив ресурса, причину выбора и кратчайшие цепочки ссылок от корней сборки\n  rve-build --help";
 
 pub(crate) enum CommandLine {
     Help,
@@ -22,6 +22,7 @@ pub(crate) enum CommandLine {
         output: PathBuf,
         vulkan_sdk: Option<PathBuf>,
         with_server: bool,
+        server_only: bool,
         compression: BuildCompression,
     },
     Run {
@@ -169,6 +170,7 @@ fn parse_build(mut args: impl Iterator<Item = OsString>) -> Result<CommandLine, 
     let mut output = None;
     let mut vulkan_sdk = None;
     let mut with_server = false;
+    let mut server_only = false;
     let mut compression = None;
     while let Some(argument) = args.next() {
         if is_help(&argument) {
@@ -189,6 +191,12 @@ fn parse_build(mut args: impl Iterator<Item = OsString>) -> Result<CommandLine, 
                     return Err("параметр --with-server указан повторно".to_owned());
                 }
                 with_server = true;
+            }
+            Some("--server-only") => {
+                if server_only {
+                    return Err("параметр --server-only указан повторно".to_owned());
+                }
+                server_only = true;
             }
             Some("--vulkan-sdk") => {
                 if vulkan_sdk.is_some() {
@@ -212,12 +220,18 @@ fn parse_build(mut args: impl Iterator<Item = OsString>) -> Result<CommandLine, 
             None => return Err("аргумент build должен быть текстом UTF-8".to_owned()),
         }
     }
+    if with_server && server_only {
+        return Err(
+            "параметры --with-server и --server-only нельзя использовать вместе".to_owned(),
+        );
+    }
     let output = output.ok_or_else(|| "для build требуется --output <dir>".to_owned())?;
     Ok(CommandLine::Build {
         project_dir,
         output,
         vulkan_sdk,
         with_server,
+        server_only,
         compression: compression.unwrap_or_default(),
     })
 }
@@ -451,6 +465,7 @@ mod tests {
             parse(args(&["build", "game", "--with-server", "--output", "out"])).unwrap(),
             CommandLine::Build {
                 with_server: true,
+                server_only: false,
                 ..
             }
         ));
@@ -465,6 +480,26 @@ mod tests {
         .err()
         .unwrap();
         assert!(error.contains("--with-server"), "{error}");
+
+        assert!(matches!(
+            parse(args(&["build", "game", "--server-only", "--output", "out"])).unwrap(),
+            CommandLine::Build {
+                with_server: false,
+                server_only: true,
+                ..
+            }
+        ));
+        let error = parse(args(&[
+            "build",
+            "game",
+            "--output",
+            "out",
+            "--with-server",
+            "--server-only",
+        ]))
+        .err()
+        .unwrap();
+        assert!(error.contains("нельзя"), "{error}");
     }
 
     #[test]

@@ -23,8 +23,8 @@ use engine_resources::ResourceHandle;
 use engine_scene::document::mesh_collider_model;
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
-    AudioRequest, ObjectHandle, PrefabTemplate, SceneDocument, VoiceId, World,
-    activity_audio_requests,
+    AudioRequest, MIX_SNAPSHOT_EXTENSION, ObjectHandle, PrefabTemplate, SceneDocument,
+    SoundEventCatalog, VoiceId, World, activity_audio_requests,
 };
 use engine_script::{
     CommandError, PrefabCatalog, PrefabKind, PrefabRequest, PrefabSpec, PreparedUi, RumbleRequest,
@@ -147,6 +147,80 @@ pub struct PlayPrefabs {
 }
 
 impl PlayPrefabs {
+    fn load_sound_events(&self, world: &World) -> Result<SoundEventCatalog, String> {
+        let paths = world
+            .asset_paths()
+            .iter()
+            .chain(
+                self.templates
+                    .values()
+                    .flat_map(|template| template.assets().iter().map(|asset| &asset.path)),
+            )
+            .filter(|path| {
+                Path::new(path.as_str())
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("rvesound"))
+            })
+            .collect::<BTreeSet<_>>();
+        if paths.is_empty() {
+            return Ok(SoundEventCatalog::default());
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| "ресурсы проекта недоступны для звуковых событий".to_owned())?;
+        let mut catalog = SoundEventCatalog::default();
+        for path in paths {
+            let label = format!("/{}", path.as_str());
+            let source = read_resource_text(resources, &label)?;
+            catalog.parse_and_insert(path.as_str(), &source)?;
+        }
+        let mut mix_paths = world
+            .asset_paths()
+            .iter()
+            .chain(
+                self.templates
+                    .values()
+                    .flat_map(|template| template.assets().iter().map(|asset| &asset.path)),
+            )
+            .filter(|path| {
+                Path::new(path.as_str())
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case(MIX_SNAPSHOT_EXTENSION))
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        for (_, event) in catalog.iter() {
+            mix_paths.extend(
+                event
+                    .dependencies()
+                    .into_iter()
+                    .filter(|path| {
+                        Path::new(path.as_str())
+                            .extension()
+                            .is_some_and(|extension| {
+                                extension.eq_ignore_ascii_case(MIX_SNAPSHOT_EXTENSION)
+                            })
+                    })
+                    .cloned(),
+            );
+        }
+        for path in mix_paths {
+            let label = format!("/{}", path.as_str());
+            match read_resource_text(resources, &label) {
+                Ok(source) => {
+                    if let Err(error) = catalog.parse_mix_and_insert(path.as_str(), &source) {
+                        catalog.insert_mix_failure(path.as_str(), error);
+                    }
+                }
+                Err(error) => {
+                    catalog.insert_mix_failure(path.as_str(), error);
+                }
+            }
+        }
+        Ok(catalog)
+    }
+
     /// Загружает `.rveui` из компонентов мира и быстрых префабов до загрузки скриптов.
     pub fn prepare_ui(&mut self, world: &World, assets: &Assets) -> Result<(), String> {
         let paths = world
@@ -640,6 +714,7 @@ pub struct PlayScene {
     path: String,
     world: World,
     sources: BTreeMap<String, String>,
+    sound_events: SoundEventCatalog,
     prefabs: PlayPrefabs,
     model_geometry: Vec<ModelGeometry>,
     animation_models: std::collections::HashMap<String, Result<Arc<Model>, String>>,
@@ -655,6 +730,7 @@ impl PlayScene {
         mut read_source: impl FnMut(&str) -> Result<String, String>,
         assets: &Assets,
     ) -> Result<Self, String> {
+        let sound_events = prefabs.load_sound_events(&world)?;
         let mut sources = BTreeMap::new();
         for object in world.objects() {
             for script in &object.lite_scripts {
@@ -693,6 +769,7 @@ impl PlayScene {
             path: path.to_owned(),
             world,
             sources,
+            sound_events,
             prefabs,
             model_geometry,
             animation_models,
@@ -861,6 +938,7 @@ impl PlaySession {
         audio: AudioConfig,
         animation: AnimationBridge,
     ) -> Result<Self, String> {
+        let sound_events = prefabs.load_sound_events(&world)?;
         let PlayPrefabs {
             templates,
             catalog,
@@ -924,10 +1002,14 @@ impl PlaySession {
         let (physics, initial_snapshot) =
             PlayPhysics::start(&world, driver, bindings, model_geometry)?;
         host.set_physics_snapshot(initial_snapshot, physics.sync.bindings());
-        let mut audio = PlayAudio::start(audio)?;
+        host.set_audio_spatializer(match audio.spatializer {
+            engine_audio::Spatializer::Hrtf => engine_scene::AudioSpatializer::Hrtf,
+            engine_audio::Spatializer::Panning => engine_scene::AudioSpatializer::Panning,
+        });
+        let mut audio = PlayAudio::start(audio, resources.clone())?;
         // Матрицы до первого кадра не посчитаны; play_on_start берёт позиции из них.
         world.recalculate_world_matrices();
-        audio.bridge.start(&world);
+        audio.bridge.start(&world, &sound_events);
         Ok(Self {
             world,
             host,
@@ -1161,6 +1243,7 @@ impl PlaySession {
         }
         self.host.queue_animation_events(&self.world, finished);
         self.host.queue_animation_markers(&self.world, markers);
+        self.host.set_animation_matches(self.animation.matches());
         if let Some(network) = &mut self.network {
             network.apply(&mut self.world, &mut self.host);
         }
@@ -1213,7 +1296,9 @@ impl PlaySession {
                 .apply(self.host.drain_audio_requests(), &self.world);
             // Редактор не вызывает build_frame, поэтому матрицы пересчитываются здесь.
             self.world.recalculate_world_matrices();
-            audio.bridge.sync_positions(&self.world);
+            audio
+                .bridge
+                .sync_positions_at(&self.world, Duration::from_secs_f64(self.elapsed.max(0.0)));
         }
         Ok(())
     }
@@ -1414,6 +1499,7 @@ impl PlaySession {
             path,
             world,
             sources,
+            sound_events,
             prefabs,
             model_geometry,
             animation_models,
@@ -1476,7 +1562,7 @@ impl PlaySession {
             .push((format!("play:scene:{path}"), prefabs.ui_images().clone()));
         self.world.recalculate_world_matrices();
         if let Some(audio) = &mut self.audio {
-            audio.bridge.scene_replaced(&self.world);
+            audio.bridge.scene_replaced(&self.world, &sound_events);
         }
         Ok(())
     }
@@ -1586,6 +1672,11 @@ impl PlaySession {
         self.heavy.mark_loaded(&path, models);
     }
 
+    /// Scaled time of the local Play simulation (unchanged while paused).
+    pub fn scene_time(&self) -> f64 {
+        self.elapsed
+    }
+
     fn script_time(&self) -> ScriptTime {
         ScriptTime {
             elapsed: self.elapsed,
@@ -1689,14 +1780,18 @@ struct PlayAudio {
 }
 
 impl PlayAudio {
-    fn start(config: AudioConfig) -> Result<Self, String> {
+    fn start(config: AudioConfig, resources: Option<ResourceHandle>) -> Result<Self, String> {
         let (engine, handle) = AudioEngine::new(config);
         let thread = std::thread::Builder::new()
             .name("rve-audio".to_owned())
             .spawn(move || engine.run())
             .map_err(|error| format!("не удалось запустить поток звука: {error}"))?;
+        let bridge = match resources {
+            Some(resources) => AudioBridge::new(handle.clone()).with_resources(resources),
+            None => AudioBridge::new(handle.clone()),
+        };
         Ok(Self {
-            bridge: AudioBridge::new(handle.clone()),
+            bridge,
             handle,
             thread: Some(thread),
         })
@@ -1882,7 +1977,7 @@ fn physics_error_event(message: String) -> ScriptEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_project::{InputAction, PhysicsSettings, PrefabCatalogEntry};
+    use engine_project::{InputAction, PhysicsSettings, PrefabCatalogEntry, PrefabCatalogFile};
     use engine_resources::{ResourceConfig, ResourceSystem, SourceMode};
     use engine_script::PrefabStatus;
     use std::path::PathBuf;
@@ -1947,6 +2042,93 @@ return Rotate
 
     fn document(source: &str) -> SceneDocument {
         SceneDocument::parse("scene", source).unwrap()
+    }
+
+    #[test]
+    fn sound_event_catalog_includes_assets_from_fast_prefabs() {
+        const SCENE: &str = "[[assets]]\npath = \"/prefabs/speaker.rveprefab\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n";
+        const PREFAB: &str = "[[assets]]\npath = \"/audio/step.rvesound\"\n[[objects]]\nid = \"speaker\"\n[objects.audio_source]\nclip = \"/audio/step.rvesound\"\n";
+        const EVENT: &str = "root = { clip = { path = \"/audio/step.wav\" } }";
+
+        static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "rve-play-sound-event-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("audio")).unwrap();
+        std::fs::write(root.join("audio/step.rvesound"), EVENT).unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: root.clone(),
+            source_mode: SourceMode::Loose,
+            worker_count: 1,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let document = document(SCENE);
+        let world = World::from_document(&document).unwrap();
+        let (prefabs, warnings) = PlayPrefabs::load(
+            &document,
+            &mut |path| match path {
+                "/prefabs/speaker.rveprefab" => Ok(PREFAB.to_owned()),
+                _ => Err(format!("нет ресурса {path}")),
+            },
+            &[],
+            &PrefabCatalogFile::default(),
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let catalog = prefabs
+            .with_resources(resources.handle())
+            .load_sound_events(&world)
+            .unwrap();
+        assert!(catalog.get("audio/step.rvesound").is_some());
+
+        resources.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn play_loads_a_sound_event_referenced_only_by_an_audio_zone_rule() {
+        const SCENE: &str = r#"
+[[assets]]
+path = "/audio/birds.rvesound"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "zone"
+[objects.audio_zone]
+rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height = 1.0 }]
+"#;
+        const EVENT: &str = "root = { clip = { path = \"/audio/bird.wav\" } }";
+
+        static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "rve-play-audio-zone-event-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("audio")).unwrap();
+        std::fs::write(root.join("audio/birds.rvesound"), EVENT).unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: root.clone(),
+            source_mode: SourceMode::Loose,
+            worker_count: 1,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let document = document(SCENE);
+        let world = World::from_document(&document).unwrap();
+
+        let catalog = PlayPrefabs::default()
+            .with_resources(resources.handle())
+            .load_sound_events(&world)
+            .unwrap();
+        assert!(catalog.get("audio/birds.rvesound").is_some());
+
+        resources.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn start(script: &str) -> Result<PlaySession, String> {
@@ -2768,6 +2950,7 @@ spatial = true
             resources: Some(resources.handle()),
             output: false,
             mono_output: false,
+            ..AudioConfig::default()
         };
         let mut session = PlaySession::start_with_world_limit(
             &scene,

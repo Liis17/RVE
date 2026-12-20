@@ -1,9 +1,9 @@
 //! Содержимое кадра sandbox: демонстрационная сцена или модель из assets.
 
 use crate::scene::{
-    SHADOWS_AMBIENT, SHADOWS_LIGHT_COLOR, STRESS_FLOOR_HALF_EXTENT, Scene, material_sphere_meshes,
-    materials_plane_mesh, plane_mesh, shadows_light_direction, sinusoidal_normal_texture,
-    tiled_plane_mesh,
+    SHADOWS_AMBIENT, SHADOWS_LIGHT_COLOR, STRESS_FLOOR_HALF_EXTENT, Scene, TerrainCameraMode,
+    material_sphere_meshes, materials_plane_mesh, plane_mesh, shadows_light_direction,
+    sinusoidal_normal_texture, tiled_plane_mesh,
 };
 use engine_assets::{Model, ModelAlphaMode, ModelMaterial, TextureData};
 use engine_render::{
@@ -33,6 +33,8 @@ pub struct Content {
     pub textures: Vec<TextureData>,
     /// Камера и вращение берутся из этой сцены.
     pub motion: Scene,
+    /// Режим камеры terrain-сцены; фиксированные режимы применяются для повторяемых замеров.
+    pub terrain_camera: TerrainCameraMode,
     /// Переводит содержимое в куб со стороной 1 с центром в начале координат.
     pub fit: Mat4,
     /// Мировые трансформации копий подвижных мешей; окружение рисуется один раз.
@@ -71,6 +73,7 @@ impl Content {
             meshes,
             textures,
             motion: scene,
+            terrain_camera: TerrainCameraMode::Flyover,
             fit: Mat4::IDENTITY,
             copies: scene.copies(),
         }
@@ -129,6 +132,7 @@ impl Content {
             meshes,
             textures,
             motion: Scene::Materials,
+            terrain_camera: TerrainCameraMode::Flyover,
             fit: Mat4::IDENTITY,
             copies: Scene::Materials.copies(),
         }
@@ -177,6 +181,7 @@ impl Content {
             meshes,
             textures: model.textures,
             motion: scene,
+            terrain_camera: TerrainCameraMode::Flyover,
             fit,
             copies: scene.copies(),
         }
@@ -208,14 +213,21 @@ impl Content {
         height: u32,
         settings: CameraSettings,
     ) -> Mat4 {
+        if matches!(self.motion, Scene::Triangle | Scene::Cube) {
+            return self
+                .motion
+                .view_projection(elapsed, width, height, settings);
+        }
         self.motion
-            .view_projection(elapsed, width, height, settings)
+            .camera_at_with_terrain_mode(elapsed, settings, self.terrain_camera)
+            .expect("lit sandbox scenes have a camera")
+            .view_projection(width, height)
     }
 
     pub fn light(&self, elapsed: f32) -> DirectionalLight {
         if !matches!(
             self.motion,
-            Scene::Shadows | Scene::Materials | Scene::Stress
+            Scene::Shadows | Scene::Materials | Scene::Stress | Scene::Terrain
         ) {
             return DirectionalLight::default();
         }
@@ -249,6 +261,23 @@ impl Content {
             }));
             return lights;
         }
+        if self.motion == Scene::Terrain {
+            return vec![
+                LocalLight::Point {
+                    position: [-190.0, 78.0, -150.0],
+                    color_intensity: [5.0, 2.2, 0.8],
+                    range: 190.0,
+                },
+                LocalLight::Spot {
+                    position: [-128.0, 140.0, -340.0],
+                    direction: [0.0, -0.54, 0.84],
+                    color_intensity: [0.8, 2.0, 5.0],
+                    range: 320.0,
+                    cos_inner_angle: 20.0_f32.to_radians().cos(),
+                    cos_outer_angle: 35.0_f32.to_radians().cos(),
+                },
+            ];
+        }
         if !matches!(
             self.motion,
             Scene::Shadows | Scene::Materials | Scene::Stress
@@ -273,6 +302,31 @@ impl Content {
     }
 
     pub fn local_light_shadows(&self) -> Vec<LocalLightShadow> {
+        if self.motion == Scene::Terrain {
+            let point_position = Vec3::new(-190.0, 78.0, -150.0);
+            let spot_position = Vec3::new(-128.0, 140.0, -340.0);
+            let spot_direction = Vec3::new(0.0, -0.54, 0.84);
+            let mut shadows = Vec::with_capacity(2);
+            if let Some(matrices) = point_shadow_view_projections(point_position, 190.0) {
+                shadows.push(LocalLightShadow {
+                    light_index: 0,
+                    matrices: LocalLightShadowMatrices::Point {
+                        matrices: matrices.map(|matrix| matrix.to_cols_array_2d()),
+                    },
+                });
+            }
+            if let Some(matrix) =
+                spot_shadow_view_projection(spot_position, spot_direction, 20.0, 35.0, 320.0)
+            {
+                shadows.push(LocalLightShadow {
+                    light_index: 1,
+                    matrices: LocalLightShadowMatrices::Spot {
+                        matrix: matrix.to_cols_array_2d(),
+                    },
+                });
+            }
+            return shadows;
+        }
         if !matches!(self.motion, Scene::Shadows | Scene::Stress) {
             return Vec::new();
         }
@@ -309,11 +363,18 @@ impl Content {
         height: u32,
         settings: CameraSettings,
     ) -> Vec<[[f32; 4]; 4]> {
-        let Some(camera) = self.motion.camera_at(elapsed, settings) else {
+        let Some(camera) =
+            self.motion
+                .camera_at_with_terrain_mode(elapsed, settings, self.terrain_camera)
+        else {
             return Vec::new();
         };
         let shadow_settings = ShadowSettings {
-            distance: camera.far.min(100.0),
+            distance: camera.far.min(if self.motion == Scene::Terrain {
+                800.0
+            } else {
+                100.0
+            }),
             cascades: 4,
         };
         cascade_view_projections(
@@ -355,7 +416,7 @@ mod tests {
     use engine_assets::{
         Model, ModelAlphaMode, ModelMaterial, ModelMesh, ModelVertex, TextureData,
     };
-    use engine_render::LocalLight;
+    use engine_render::{LocalLight, LocalLightShadowMatrices};
     use glam::{Mat4, Vec3};
 
     fn texture(value: u8) -> TextureData {
@@ -623,6 +684,30 @@ mod tests {
             Content::from_scene(Scene::Triangle)
                 .shadow_cascades(0.0, 1280, 720, CameraSettings::default())
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn terrain_scene_has_cascades_shadowed_local_lights_and_occlusion_cubes() {
+        let content = Content::from_scene(Scene::Terrain);
+        assert_eq!(content.meshes.len(), 1);
+        assert_eq!(content.copies.len(), 96);
+        assert_eq!(content.local_lights().len(), 2);
+        let shadows = content.local_light_shadows();
+        assert_eq!(shadows.len(), 2);
+        assert!(matches!(
+            shadows[0].matrices,
+            LocalLightShadowMatrices::Point { .. }
+        ));
+        assert!(matches!(
+            shadows[1].matrices,
+            LocalLightShadowMatrices::Spot { .. }
+        ));
+        assert_eq!(
+            content
+                .shadow_cascades(0.0, 1280, 720, CameraSettings::default())
+                .len(),
+            4
         );
     }
 
