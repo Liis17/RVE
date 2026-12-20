@@ -1,5 +1,7 @@
+use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use engine_scene::{
     CharacterControllerComponent, ColliderComponent, ColliderShape,
@@ -15,6 +17,8 @@ use crate::world::{
     PhysicsWorld, PhysicsWorldError, StepDriver,
 };
 use crate::{CombineMode, GeometryError, PhysicsMaterial, Pose, Shape, TriMesh};
+
+pub const MAX_TERRAIN_BODIES: usize = 4096;
 
 const POSE_POSITION_EPSILON_SQUARED: f32 = 1.0e-8;
 const POSE_ROTATION_DOT_EPSILON: f32 = 1.0e-5;
@@ -70,6 +74,8 @@ pub enum PhysicsSceneError {
     InvalidModelGeometry(String),
     ModelPathRepeated(String),
     UnresolvedPhysicsMaterial(String),
+    MissingTerrain(String),
+    TerrainBodyLimit { requested: usize },
 }
 
 impl fmt::Display for PhysicsSceneError {
@@ -112,6 +118,13 @@ impl fmt::Display for PhysicsSceneError {
             Self::ModelPathRepeated(path) => {
                 write!(formatter, "CPU model geometry path {path:?} is repeated")
             }
+            Self::MissingTerrain(path) => {
+                write!(formatter, "missing CPU terrain geometry for {path:?}")
+            }
+            Self::TerrainBodyLimit { requested } => write!(
+                formatter,
+                "terrain requires {requested} chunk bodies; maximum is {MAX_TERRAIN_BODIES}"
+            ),
             Self::UnresolvedPhysicsMaterial(path) => {
                 write!(formatter, "physics material {path:?} is not loaded")
             }
@@ -167,6 +180,38 @@ impl PhysicsSceneDesc {
             bodies,
             collision_matrix: [u32::MAX; PHYSICS_LAYER_COUNT],
         })
+    }
+
+    /// Builds cached terrain chunks separately from pose-writing bindings.
+    /// Retain the cache for activation through `insert_objects`.
+    pub fn build_with_terrains(
+        self,
+        scene: &World,
+        cache: &mut ShapeCache,
+    ) -> Result<(StepDriver, PhysicsSceneSync), PhysicsSceneSyncError> {
+        let mut count = 0;
+        let mut handles = Vec::new();
+        for object in scene.objects() {
+            if object.terrain.is_none() || scene.active_in_hierarchy(object.handle) != Some(true) {
+                continue;
+            }
+            count += terrain_bodies(scene, object, cache)?.len();
+            if count > MAX_TERRAIN_BODIES {
+                return Err(PhysicsSceneError::TerrainBodyLimit { requested: count }.into());
+            }
+            handles.push(object.handle);
+        }
+        let (mut driver, bindings) = self.build()?;
+        let mut sync = PhysicsSceneSync::new(scene, bindings)?;
+        for change in sync.insert_objects(scene, &handles, &[], cache)? {
+            if let BodyChange::Insert { handle, desc } = change {
+                driver
+                    .world_mut()
+                    .insert_body_with_handle(handle, desc)
+                    .map_err(PhysicsSceneError::from)?;
+            }
+        }
+        Ok((driver, sync))
     }
 
     pub fn build(self) -> Result<(StepDriver, Vec<PhysicsSceneBinding>), PhysicsSceneError> {
@@ -231,6 +276,8 @@ impl From<PhysicsSceneError> for PhysicsSceneSyncError {
 pub struct PhysicsSceneSync {
     bindings: Vec<PhysicsSceneBinding>,
     binding_indices: HashMap<BodyHandle, usize>,
+    terrain_bindings: HashMap<ObjectHandle, Vec<(ChunkCoord, BodyHandle)>>,
+    terrain_objects: HashMap<BodyHandle, ObjectHandle>,
     last_synced: Vec<Pose>,
     // The public constructor permits multiple bodies to write one object; preserve
     // per-body readback order in that case. insert_objects never creates aliases.
@@ -283,6 +330,8 @@ impl PhysicsSceneSync {
             shared_objects: shared_objects(&bindings),
             bindings,
             binding_indices,
+            terrain_bindings: HashMap::new(),
+            terrain_objects: HashMap::new(),
             last_synced,
             next_body,
             removed_bodies: HashMap::new(),
@@ -293,6 +342,11 @@ impl PhysicsSceneSync {
             interpolation_alpha: 1.0,
             render_restore: Vec::new(),
         })
+    }
+
+    /// Static chunk bodies indexed separately from ordinary pose bindings.
+    pub fn terrain_bindings(&self) -> &HashMap<ObjectHandle, Vec<(ChunkCoord, BodyHandle)>> {
+        &self.terrain_bindings
     }
 
     pub fn bindings(&self) -> &[PhysicsSceneBinding] {
@@ -313,7 +367,7 @@ impl PhysicsSceneSync {
         objects
             .iter()
             .copied()
-            .filter(|object| !bound.contains(object))
+            .filter(|object| !bound.contains(object) && !self.terrain_bindings.contains_key(object))
             .collect()
     }
 
@@ -323,15 +377,18 @@ impl PhysicsSceneSync {
         if let Some(&index) = self.binding_indices.get(&body) {
             return Some(self.bindings[index].object);
         }
-        self.removed_bodies
+        self.terrain_objects
             .get(&body)
+            .or_else(|| self.removed_bodies.get(&body))
             .or_else(|| self.retired_bodies.get(&body))
             .copied()
     }
 
     /// Создаёт тела для объектов мира по хендлам, например после `World::spawn`. Объекты без
-    /// коллайдера и character controller пропускаются, как и объекты, неактивные в иерархии. Все проверки выполняются до изменения
+    /// коллайдера, character controller и terrain пропускаются, как и объекты, неактивные в иерархии. Все проверки выполняются до изменения
     /// привязок: при ошибке состояние не меняется.
+    /// Terrain objects that exceed the chunk-body limit are skipped as a whole;
+    /// retrieve their errors through `take_warnings`. Other objects are inserted.
     pub fn insert_objects(
         &mut self,
         world: &World,
@@ -344,8 +401,13 @@ impl PhysicsSceneSync {
             self.bindings.iter().map(|binding| binding.object).collect();
         let mut requested = HashSet::with_capacity(handles.len());
         let mut staged = Vec::with_capacity(handles.len());
+        let mut terrain_count = self.terrain_objects.len();
+        let mut warnings = Vec::new();
         for &object in handles {
-            if bound.contains(&object) || !requested.insert(object) {
+            if bound.contains(&object)
+                || self.terrain_bindings.contains_key(&object)
+                || !requested.insert(object)
+            {
                 return Err(PhysicsSceneSyncError::ObjectAlreadyBound(object));
             }
             let scene_object = world
@@ -355,11 +417,33 @@ impl PhysicsSceneSync {
             if world.active_in_hierarchy(object) != Some(true) {
                 continue;
             }
+            if scene_object.terrain.is_some() {
+                let chunks = terrain_bodies(world, scene_object, cache)?;
+                let requested = terrain_count + chunks.len();
+                if requested > MAX_TERRAIN_BODIES {
+                    warnings.push(PhysicsSceneError::TerrainBodyLimit { requested }.into());
+                    continue;
+                }
+                terrain_count = requested;
+                for (coord, desc) in chunks {
+                    desc.validate().map_err(PhysicsSceneError::from)?;
+                    staged.push((
+                        PhysicsSceneBody {
+                            object,
+                            desc,
+                            character_controller: None,
+                        },
+                        Pose::IDENTITY,
+                        Some(coord),
+                    ));
+                }
+                continue;
+            }
             let Some(body) = scene_body(world, scene_object, &models, cache)? else {
                 continue;
             };
             body.desc.validate().map_err(PhysicsSceneError::from)?;
-            staged.push((body, world_pose(world, object)?));
+            staged.push((body, world_pose(world, object)?, None));
         }
 
         let first = self.next_body;
@@ -367,13 +451,22 @@ impl PhysicsSceneSync {
             .checked_add(staged.len() as u64)
             .ok_or(PhysicsSceneSyncError::BodyHandleOverflow)?;
         let mut changes = Vec::with_capacity(staged.len());
-        for (offset, (body, pose)) in staged.into_iter().enumerate() {
+        for (offset, (body, pose, chunk)) in staged.into_iter().enumerate() {
             let PhysicsSceneBody {
                 object,
                 desc,
                 character_controller,
             } = body;
             let handle = BodyHandle(first + offset as u64);
+            if let Some(coord) = chunk {
+                self.terrain_bindings
+                    .entry(object)
+                    .or_default()
+                    .push((coord, handle));
+                self.terrain_objects.insert(handle, object);
+                changes.push(BodyChange::Insert { handle, desc });
+                continue;
+            }
             if let Some(controller) = world.object(object).and_then(|o| o.character_controller) {
                 self.controller_sources.insert(handle, controller);
             }
@@ -388,6 +481,7 @@ impl PhysicsSceneSync {
             changes.push(BodyChange::Insert { handle, desc });
         }
         self.next_body = end;
+        self.warnings.extend(warnings);
         Ok(changes)
     }
 
@@ -396,6 +490,15 @@ impl PhysicsSceneSync {
     pub fn remove_objects(&mut self, handles: &[ObjectHandle]) -> Vec<BodyChange> {
         let doomed: HashSet<ObjectHandle> = handles.iter().copied().collect();
         let mut changes = Vec::new();
+        for object in handles {
+            if let Some(chunks) = self.terrain_bindings.remove(object) {
+                for (_, body) in chunks {
+                    self.terrain_objects.remove(&body);
+                    self.removed_bodies.insert(body, *object);
+                    changes.push(BodyChange::Remove { handle: body });
+                }
+            }
+        }
         let bindings = std::mem::take(&mut self.bindings);
         let last_synced = std::mem::take(&mut self.last_synced);
         for (binding, pose) in bindings.into_iter().zip(last_synced) {
@@ -765,6 +868,7 @@ pub fn character_capsule_shape(
 #[derive(Clone, Debug, Default)]
 pub struct ShapeCache {
     shapes: HashMap<ShapeKey, Shape>,
+    terrains: HashMap<String, Vec<CachedTerrainChunk>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -780,7 +884,41 @@ enum MeshShapeKind {
     Triangle,
 }
 
+#[derive(Clone, Debug)]
+struct CachedTerrainChunk {
+    coord: ChunkCoord,
+    offset: Vec3,
+    field: Arc<crate::HeightField>,
+}
+
 impl ShapeCache {
+    /// Caches immutable chunk geometry once per canonical virtual path.
+    pub fn insert_terrain(
+        &mut self,
+        path: &str,
+        terrain: &Terrain,
+    ) -> Result<(), PhysicsSceneError> {
+        if self.terrains.contains_key(path) {
+            return Ok(());
+        }
+        let desc = terrain.desc();
+        let mut chunks = Vec::with_capacity(terrain.chunks().len());
+        for (&coord, chunk) in terrain.chunks() {
+            let offset = Vec3::new(
+                (f64::from(coord.x) * (CHUNK_CELLS as f64) * desc.cell_size) as f32,
+                (f64::from(chunk.base()) * desc.height_step) as f32,
+                (f64::from(coord.z) * (CHUNK_CELLS as f64) * desc.cell_size) as f32,
+            );
+            chunks.push(CachedTerrainChunk {
+                coord,
+                offset,
+                field: Arc::new(crate::HeightField::from_chunk(chunk, desc)?),
+            });
+        }
+        self.terrains.insert(path.to_owned(), chunks);
+        Ok(())
+    }
+
     /// Удаляет все формы, построенные по модели `model`.
     pub fn remove_model(&mut self, model: &str) {
         self.shapes.retain(|key, _| key.model != model);
@@ -821,6 +959,10 @@ fn scene_body(
     models: &HashMap<&str, &ModelGeometry>,
     cache: &mut ShapeCache,
 ) -> Result<Option<PhysicsSceneBody>, PhysicsSceneError> {
+    if object.terrain.is_some() {
+        check_terrain_components(object)?;
+        return Ok(None);
+    }
     let Some(collider) = object.collider.clone() else {
         if object.character_controller.is_none() {
             return Ok(None);
@@ -881,6 +1023,61 @@ fn scene_body(
         desc,
         character_controller: None,
     }))
+}
+
+fn check_terrain_components(object: &WorldObject) -> Result<(), PhysicsSceneError> {
+    if object.collider.is_some()
+        || object.rigid_body.is_some()
+        || object.character_controller.is_some()
+    {
+        return Err(PhysicsSceneError::ConflictingComponents(object.handle));
+    }
+    Ok(())
+}
+
+fn terrain_bodies(
+    world: &World,
+    object: &WorldObject,
+    cache: &ShapeCache,
+) -> Result<Vec<(ChunkCoord, BodyDesc)>, PhysicsSceneError> {
+    check_terrain_components(object)?;
+    let terrain = object.terrain.as_ref().expect("terrain object");
+    if !terrain.collides {
+        return Ok(Vec::new());
+    }
+    let material = match (&terrain.physics_material, terrain.resolved_material) {
+        (Some(_), Some(settings)) => Some(physics_material(settings)),
+        (Some(path), None) => {
+            return Err(PhysicsSceneError::UnresolvedPhysicsMaterial(
+                path.as_str().to_owned(),
+            ));
+        }
+        (None, _) => None,
+    };
+    let chunks = cache
+        .terrains
+        .get(terrain.terrain.as_str())
+        .ok_or_else(|| PhysicsSceneError::MissingTerrain(terrain.terrain.as_str().to_owned()))?;
+    let origin = object_world_transform(world, object.handle)?.pose.position;
+    Ok(chunks
+        .iter()
+        .map(|chunk| {
+            let mut collider = ColliderDesc::new(Shape::HeightField(chunk.field.clone()));
+            if let Some(material) = material {
+                collider.material = material;
+            }
+            let mut desc = BodyDesc::new(
+                BodyKind::Static,
+                Pose {
+                    position: origin + chunk.offset,
+                    rotation: Quat::IDENTITY,
+                },
+                collider,
+            );
+            desc.layer = u32::from(object.layer);
+            (chunk.coord, desc)
+        })
+        .collect())
 }
 
 /// Материал коллайдера: разрешённый `.rvephysmat`, если он задан, иначе инлайн-поля. Загрузчик
@@ -1029,10 +1226,12 @@ fn triangle_geometry(
 
 #[cfg(test)]
 mod tests {
+    use super::terrain_bodies;
     use super::{
         ModelGeometry, ModelMesh, PhysicsSceneDesc, PhysicsSceneSync, PhysicsSceneSyncError,
         ShapeCache, character_capsule_shape, primitive_collider_shape,
     };
+    use crate::BodyDesc;
     use crate::world::{BodyChange, BodyHandle, BodyKind, PhysicsCommand, StepDriver};
     use crate::{
         CombineMode, GeometryError, PhysicsMaterial, PhysicsSceneError, Pose, Ray, Shape, raycast,
@@ -1042,6 +1241,7 @@ mod tests {
         ColliderComponent, ColliderShape, LocalTransform, ObjectHandle, PrefabTemplate,
         RigidBodyComponent, RigidBodyKind, SceneDocument, SpawnOptions, World,
     };
+    use engine_terrain::{ChunkCoord, Terrain};
     use glam::{Quat, Vec3};
     use std::sync::Arc;
 
@@ -2093,6 +2293,489 @@ mod tests {
         scene.recalculate_world_matrices();
         assert_eq!(position(&scene, object), Vec3::new(5.0, 0.0, 0.0));
         sync.restore_physics_poses(&mut scene);
+    }
+
+    fn terrain_fixture(slope: i64) -> Terrain {
+        use engine_terrain::{TerrainChunk, TerrainDesc, TerrainLayer};
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/ground.png")]);
+        desc.chunks = vec![ChunkCoord::new(1, 0), ChunkCoord::new(0, 0)];
+        desc.height_step = 0.25;
+        let chunks = desc
+            .chunks
+            .iter()
+            .map(|&coord| {
+                let mut chunk = TerrainChunk::new(coord, 0).unwrap();
+                let heights: Vec<_> = (0..=256)
+                    .flat_map(|_| {
+                        (0..=256).map(move |x| slope * (i64::from(coord.x) * 256 + x) - 100 * slope)
+                    })
+                    .collect();
+                chunk.replace_heights_q(&heights).unwrap();
+                chunk
+            })
+            .collect();
+        Terrain::from_parts(desc, chunks).unwrap()
+    }
+
+    fn terrain_scene(count: usize, active: bool) -> World {
+        terrain_scene_with(count, active, "")
+    }
+
+    fn terrain_scene_with(count: usize, active: bool, extra: &str) -> World {
+        let mut text = format!("{CAMERA}\n[[assets]]\npath='/ground.rveterrain'\n");
+        for index in 0..count {
+            text.push_str(&format!("[[objects]]\nid='terrain{index}'\nstatic=true\nactive={active}\n[objects.terrain]\nterrain='/ground.rveterrain'\n"));
+        }
+        text.push_str(extra);
+        world(&text)
+    }
+
+    fn terrain_cache(slope: i64) -> ShapeCache {
+        let mut cache = ShapeCache::default();
+        cache
+            .insert_terrain("ground.rveterrain", &terrain_fixture(slope))
+            .unwrap();
+        cache
+    }
+
+    #[test]
+    fn terrain_chunk_poses_material_layer_and_cached_allocations() {
+        let mut scene = world(&format!(
+            "{CAMERA}\n[[assets]]\npath='/ground.rveterrain'\n[[assets]]\npath='/ground.rvephysmat'\n[[objects]]\nid='ground'\nstatic=true\nlayer=3\n[objects.transform]\nposition=[10,5,20]\n[objects.terrain]\nterrain='/ground.rveterrain'\nphysics_material='/ground.rvephysmat'\n"
+        ));
+        let ground = scene.handle("ground").unwrap();
+        let mut cache = terrain_cache(1);
+        let mut sync = PhysicsSceneSync::new(&scene, vec![]).unwrap();
+        assert!(matches!(
+            sync.insert_objects(&scene, &[ground], &[], &mut cache),
+            Err(PhysicsSceneSyncError::Scene(
+                PhysicsSceneError::UnresolvedPhysicsMaterial(_)
+            ))
+        ));
+        scene
+            .resolve_physics_materials(&mut |_| {
+                Ok("static_friction=0.2\ndynamic_friction=0.1\nbounciness=0.3".into())
+            })
+            .unwrap();
+        let changes = sync
+            .insert_objects(&scene, &[ground], &[], &mut cache)
+            .unwrap();
+        assert_eq!(changes.len(), 2);
+        for (index, change) in changes.iter().enumerate() {
+            let (_, body) = insert_body(change);
+            assert_eq!(body.kind, BodyKind::Static);
+            assert_eq!(body.layer, 3);
+            assert_eq!(body.collider.material.static_friction, 0.2);
+            assert_eq!(body.collider.material.bounciness, 0.3);
+            assert_eq!(
+                body.pose.position,
+                if index == 0 {
+                    Vec3::new(10., -20., 20.)
+                } else {
+                    Vec3::new(266., 44., 20.)
+                }
+            );
+        }
+        let saved = cache.terrains["ground.rveterrain"][0].field.clone();
+        cache
+            .insert_terrain("ground.rveterrain", &terrain_fixture(0))
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &saved,
+            &cache.terrains["ground.rveterrain"][0].field
+        ));
+        let scene = terrain_scene(2, true);
+        let a = terrain_bodies(
+            &scene,
+            scene.object(scene.handle("terrain0").unwrap()).unwrap(),
+            &cache,
+        )
+        .unwrap();
+        let b = terrain_bodies(
+            &scene,
+            scene.object(scene.handle("terrain1").unwrap()).unwrap(),
+            &cache,
+        )
+        .unwrap();
+        let (Shape::HeightField(a), Shape::HeightField(b)) =
+            (&a[0].1.collider.shape, &b[0].1.collider.shape)
+        else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(a, b));
+    }
+
+    #[test]
+    fn terrain_activation_ownership_and_pose_batch_remain_separate() {
+        let mut scene = terrain_scene(1, false);
+        let object = scene.handle("terrain0").unwrap();
+        let mut cache = terrain_cache(0);
+        let (mut driver, mut sync) = desc(&scene, &[])
+            .build_with_terrains(&scene, &mut cache)
+            .unwrap();
+        assert!(sync.terrain_bindings().is_empty());
+        scene.set_active(object, true).unwrap();
+        let changes = sync
+            .insert_objects(&scene, &[object], &[], &mut cache)
+            .unwrap();
+        let chunks = sync.terrain_bindings()[&object].clone();
+        assert_eq!(
+            chunks.iter().map(|v| v.0).collect::<Vec<_>>(),
+            [ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)]
+        );
+        assert_eq!(sync.object_for_body(chunks[0].1), Some(object));
+        assert!(sync.unbound_objects(&[object]).is_empty());
+        assert!(sync.bindings().is_empty());
+        assert!(!sync.shared_objects);
+        assert!(sync.sync_world_commands(&mut scene).unwrap().is_empty());
+        driver.advance_step_with_changes(0., changes, []).unwrap();
+        scene.set_active(object, false).unwrap();
+        let removals = sync.remove_objects(&[object, object]);
+        assert_eq!(removals.len(), 2);
+        driver.advance_step_with_changes(0., removals, []).unwrap();
+        assert_eq!(sync.object_for_body(chunks[0].1), Some(object));
+        sync.apply_physics_poses(&mut scene, &[]).unwrap();
+        sync.apply_physics_poses(&mut scene, &[]).unwrap();
+        assert_eq!(sync.object_for_body(chunks[0].1), None);
+        assert_eq!(sync.unbound_objects(&[object]), [object]);
+        scene.set_active(object, true).unwrap();
+        let changes = sync
+            .insert_objects(&scene, &[object], &[], &mut cache)
+            .unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(sync.terrain_bindings()[&object][0].1.0 > chunks[1].1.0);
+        assert!(!sync.shared_objects);
+    }
+
+    #[test]
+    fn terrain_disabled_collision_needs_no_geometry_and_components_conflict() {
+        let text = format!(
+            "{CAMERA}\n[[assets]]\npath='/ground.rveterrain'\n[[objects]]\nid='ground'\nstatic=true\n[objects.terrain]\nterrain='/ground.rveterrain'\ncollides=false\n"
+        );
+        let scene = world(&text);
+        let (_, sync) = desc(&scene, &[])
+            .build_with_terrains(&scene, &mut ShapeCache::default())
+            .unwrap();
+        assert!(sync.terrain_bindings().is_empty());
+        let source = scene.object(scene.handle("ground").unwrap()).unwrap();
+        for index in 0..3 {
+            let mut object = source.clone();
+            match index {
+                0 => object.collider = Some(ColliderComponent::default()),
+                1 => object.rigid_body = Some(RigidBodyComponent::default()),
+                _ => {
+                    object.character_controller =
+                        Some(engine_scene::CharacterControllerComponent::default())
+                }
+            }
+            assert!(matches!(
+                super::scene_body(
+                    &scene,
+                    &object,
+                    &std::collections::HashMap::new(),
+                    &mut ShapeCache::default()
+                ),
+                Err(PhysicsSceneError::ConflictingComponents(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn terrain_limit_at_build_and_batch_activation_is_atomic_per_object() {
+        let mut cache = terrain_cache(0);
+        let scene = terrain_scene(2049, true);
+        assert!(matches!(
+            desc(&scene, &[]).build_with_terrains(&scene, &mut cache),
+            Err(PhysicsSceneSyncError::Scene(
+                PhysicsSceneError::TerrainBodyLimit { .. }
+            ))
+        ));
+        let mut sync = PhysicsSceneSync::new(&scene, vec![]).unwrap();
+        let objects: Vec<_> = scene
+            .objects()
+            .iter()
+            .filter(|o| o.terrain.is_some())
+            .map(|o| o.handle)
+            .collect();
+        let changes = sync
+            .insert_objects(&scene, &objects[..2047], &[], &mut cache)
+            .unwrap();
+        assert_eq!(changes.len(), 4094);
+        let changes = sync
+            .insert_objects(&scene, &objects[2047..], &[], &mut cache)
+            .unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(sync.terrain_objects.len(), 4096);
+        assert!(!sync.terrain_bindings().contains_key(&objects[2048]));
+        assert!(matches!(
+            sync.take_warnings().as_slice(),
+            [PhysicsSceneSyncError::Scene(
+                PhysicsSceneError::TerrainBodyLimit { requested: 4098 }
+            )]
+        ));
+        sync.remove_objects(&[objects[0]]);
+        assert_eq!(
+            sync.insert_objects(&scene, &[objects[2048]], &[], &mut cache)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn terrain_box_and_rolling_ball_cross_chunk_seam_without_bounce() {
+        let scene = terrain_scene(1, true);
+        let mut cache = terrain_cache(0);
+        let mut description = desc(&scene, &[]);
+        description.gravity = Vec3::new(0., -9.81, 0.);
+        let (mut driver, _) = description.build_with_terrains(&scene, &mut cache).unwrap();
+        for shape in [
+            Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+            Shape::sphere(0.5).unwrap(),
+        ] {
+            let rolling = matches!(&shape, Shape::Sphere { .. });
+            let mut body = BodyDesc::dynamic(
+                shape,
+                Pose::new(Vec3::new(254., 0.5, 10.), Quat::IDENTITY).unwrap(),
+                1.,
+            );
+            body.collider.material = PhysicsMaterial::from_friction_restitution(0., 0.);
+            let handle = driver.world_mut().insert_body(body).unwrap();
+            driver
+                .advance_step(
+                    0.,
+                    [PhysicsCommand::SetVelocity {
+                        body: handle,
+                        velocity: Vec3::X * 10.,
+                    }],
+                )
+                .unwrap();
+            for _ in 0..60 {
+                let result = driver.advance_step(1. / 60., []).unwrap();
+                for event in result.events {
+                    if let crate::PhysicsEvent::CollisionEnter { normal, .. } = event {
+                        assert!(normal.y.abs() > 0.99, "seam normal {normal:?}");
+                    }
+                }
+                let y = driver.world().body_pose(handle).unwrap().position.y;
+                assert!((y - 0.5).abs() < 0.06, "seam height {y}");
+            }
+            assert!(driver.world().body_pose(handle).unwrap().position.x > 257.);
+            if rolling {
+                assert!(
+                    driver
+                        .world()
+                        .body_angular_velocity(handle)
+                        .unwrap()
+                        .length()
+                        > 0.1
+                );
+            }
+            driver.world_mut().remove_body(handle).unwrap();
+        }
+    }
+
+    fn ramp_cache(slope_q: i64) -> ShapeCache {
+        use engine_terrain::{TerrainChunk, TerrainDesc, TerrainLayer};
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/ground.png")]);
+        desc.height_step = 0.25;
+        desc.chunks = vec![ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+        let chunks = desc
+            .chunks
+            .iter()
+            .map(|&coord| {
+                let mut chunk = TerrainChunk::new(coord, 0).unwrap();
+                let heights: Vec<_> = (0..=256)
+                    .flat_map(|_| {
+                        (0..=256)
+                            .map(move |x| (i64::from(coord.x) * 256 + x - 256).max(0) * slope_q)
+                    })
+                    .collect();
+                chunk.replace_heights_q(&heights).unwrap();
+                chunk
+            })
+            .collect();
+        let terrain = Terrain::from_parts(desc, chunks).unwrap();
+        let mut cache = ShapeCache::default();
+        cache.insert_terrain("ground.rveterrain", &terrain).unwrap();
+        cache
+    }
+
+    #[test]
+    fn terrain_preserves_batched_dynamic_pose_application() {
+        let mut scene = terrain_scene_with(
+            1,
+            true,
+            "[[objects]]\nid='a'\n[objects.collider]\n[objects.rigid_body]\n[[objects]]\nid='b'\n[objects.collider]\n[objects.rigid_body]\n",
+        );
+        let (_, mut sync) = desc(&scene, &[])
+            .build_with_terrains(&scene, &mut terrain_cache(0))
+            .unwrap();
+        assert!(!sync.shared_objects);
+        assert_eq!(sync.bindings().len(), 2);
+        let bindings = sync.bindings().to_vec();
+        let mut poses: Vec<_> = bindings
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                (
+                    b.body,
+                    Pose::new(Vec3::X * (i + 1) as f32, Quat::IDENTITY).unwrap(),
+                )
+            })
+            .collect();
+        poses.push((
+            sync.terrain_bindings()[&scene.handle("terrain0").unwrap()][0].1,
+            Pose::new(Vec3::Y * 50., Quat::IDENTITY).unwrap(),
+        ));
+        sync.apply_physics_poses(&mut scene, &poses).unwrap();
+        for (i, binding) in bindings.iter().enumerate() {
+            assert_eq!(
+                super::world_pose(&scene, binding.object).unwrap().position,
+                Vec3::X * (i + 1) as f32
+            );
+        }
+        assert_eq!(
+            super::world_pose(&scene, scene.handle("terrain0").unwrap())
+                .unwrap()
+                .position,
+            Vec3::ZERO
+        );
+    }
+
+    #[test]
+    fn terrain_character_crosses_seam_and_respects_slope_limit() {
+        let controller = crate::CharacterController::new(0.3, 1., 0.2, 45., 0.2, 0.01, 0.).unwrap();
+        for slope in [0, 1, 8] {
+            let scene = terrain_scene(1, true);
+            let (driver, _) = desc(&scene, &[])
+                .build_with_terrains(&scene, &mut ramp_cache(slope))
+                .unwrap();
+            let snapshot = driver.world().query_snapshot().unwrap();
+            let mut pose = Pose::new(Vec3::new(254.5, 0.81, 10.3), Quat::IDENTITY).unwrap();
+            for _ in 0..40 {
+                let result = controller
+                    .move_capsule(
+                        &snapshot,
+                        BodyHandle(u64::MAX),
+                        pose,
+                        Vec3::new(0.15, -0.1, 0.),
+                    )
+                    .unwrap();
+                assert!(!result.degraded);
+                pose.position += result.translation;
+            }
+            if slope < 8 {
+                assert!(pose.position.x > 258., "slope={slope}, pose={pose:?}");
+                let surface = (pose.position.x - 256.).max(0.) * slope as f32 * 0.25;
+                assert!((pose.position.y - surface - 0.81).abs() < 0.15, "{pose:?}");
+            } else {
+                assert!(pose.position.x < 257., "steep slope passed: {pose:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn terrain_static_mesh_trigger_and_neighbor_chunk_ccd_are_safe() {
+        let scene = terrain_scene(1, true);
+        let mut description = desc(&scene, &[]);
+        description.gravity = Vec3::new(0., -9.81, 0.);
+        let (mut driver, _) = description
+            .build_with_terrains(&scene, &mut ramp_cache(16))
+            .unwrap();
+        let mut trigger = BodyDesc::static_collider(
+            Shape::TriMesh(Arc::new(
+                crate::TriMesh::new(
+                    vec![
+                        Vec3::new(255., 0., 9.),
+                        Vec3::new(257., 0., 9.),
+                        Vec3::new(255., 0., 11.),
+                    ],
+                    vec![[0, 1, 2]],
+                )
+                .unwrap(),
+            )),
+            Pose::IDENTITY,
+        );
+        trigger.collider.trigger = true;
+        driver.world_mut().insert_body(trigger).unwrap();
+        let sphere = driver
+            .world_mut()
+            .insert_body(BodyDesc::dynamic(
+                Shape::sphere(0.1).unwrap(),
+                Pose::new(Vec3::new(255., 0.1, 10.), Quat::IDENTITY).unwrap(),
+                1.,
+            ))
+            .unwrap();
+        driver.advance_step(1. / 60., []).unwrap();
+        // An active contact with the first chunk must not disable CCD against its neighbor.
+        driver
+            .advance_step(
+                1. / 60.,
+                [PhysicsCommand::SetVelocity {
+                    body: sphere,
+                    velocity: Vec3::X * 300.,
+                }],
+            )
+            .unwrap();
+        let pose = driver.world().body_pose(sphere).unwrap();
+        assert!(
+            pose.position.x < 257.,
+            "CCD missed neighboring ramp: {pose:?}"
+        );
+    }
+
+    #[test]
+    fn terrain_limit_accepts_exact_build_and_skips_two_chunks_with_one_slot_left() {
+        let mut cache = terrain_cache(0);
+        let scene = terrain_scene(2048, true);
+        let (_, sync) = desc(&scene, &[])
+            .build_with_terrains(&scene, &mut cache)
+            .unwrap();
+        assert_eq!(sync.terrain_objects.len(), 4096);
+        drop(sync);
+        let terrain = terrain_fixture(0);
+        let mut descriptor = terrain.desc().clone();
+        descriptor.chunks = vec![ChunkCoord::new(0, 0)];
+        let single = Terrain::from_parts(
+            descriptor,
+            vec![terrain.chunk(ChunkCoord::new(0, 0)).unwrap().clone()],
+        )
+        .unwrap();
+        cache.insert_terrain("single.rveterrain", &single).unwrap();
+        let scene = terrain_scene_with(
+            2048,
+            true,
+            "[[assets]]\npath='/single.rveterrain'\n[[objects]]\nid='single'\nstatic=true\n[objects.terrain]\nterrain='/single.rveterrain'\n[[objects]]\nid='ordinary'\n[objects.collider]\n",
+        );
+        let mut sync = PhysicsSceneSync::new(&scene, vec![]).unwrap();
+        let objects: Vec<_> = (0..2047)
+            .map(|i| scene.handle(&format!("terrain{i}")).unwrap())
+            .collect();
+        sync.insert_objects(&scene, &objects, &[], &mut cache)
+            .unwrap();
+        let single = scene.handle("single").unwrap();
+        sync.insert_objects(&scene, &[single], &[], &mut cache)
+            .unwrap();
+        assert_eq!(sync.terrain_objects.len(), 4095);
+        let rejected = scene.handle("terrain2047").unwrap();
+        let ordinary = scene.handle("ordinary").unwrap();
+        let changes = sync
+            .insert_objects(&scene, &[rejected, ordinary], &[], &mut cache)
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            sync.object_for_body(insert_body(&changes[0]).0),
+            Some(ordinary)
+        );
+        assert!(!sync.terrain_bindings.contains_key(&rejected));
+        assert_eq!(sync.terrain_objects.len(), 4095);
+        assert!(matches!(
+            sync.take_warnings().as_slice(),
+            [PhysicsSceneSyncError::Scene(
+                PhysicsSceneError::TerrainBodyLimit { requested: 4097 }
+            )]
+        ));
     }
 }
 
