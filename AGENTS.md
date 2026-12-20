@@ -104,8 +104,8 @@ Squash merge в этом репозитории не используется: P
   - rve-build: engine-render, engine-assets, engine-audio, engine-files, engine-pak, engine-project, engine-resources, engine-scene, engine-terrain, engine-script, engine-gui, rve-sdk. Собирает и кладёт рядом с игроком и сервером `rve-crash-monitor`.
   - engine-script (потребители engine-runtime, rve-editor и rve-build): engine-console, engine-files, engine-platform, engine-project, engine-gui, engine-physics, engine-scene, rve-sdk.
   - engine-gui (потребители engine-script, engine-ui, engine-runtime, rve-editor и rve-build): engine-files, epaint, serde, toml, skrifa.
-  - engine-ui (потребители engine-runtime и rve-editor): engine-gui, engine-render, engine-core, engine-console; egui-мост включается feature `egui`.
-  - engine-audio (потребители engine-runtime, rve-editor и rve-build): engine-resources, engine-scene, blake3, cpal (опционально, feature `device`), lewton, ogg, flume, rtrb, log, libloading, sha2.
+  - engine-ui (потребители engine-runtime и rve-editor): engine-gui, engine-render, engine-core, engine-console, engine-assets (без default features), engine-audio, engine-platform, engine-project, flume, log; egui-мост включается feature `egui`. Модуль `splash` воспроизводит сплешскрины.
+  - engine-audio (потребители engine-runtime, engine-ui, rve-editor и rve-build): engine-resources, engine-scene, blake3, cpal (опционально, feature `device`), lewton, ogg, flume, rtrb, log, libloading, sha2.
   - engine-animation (потребители engine-runtime и rve-editor): engine-assets, engine-files, engine-scene, glam.
   - engine-network (потребители engine-runtime и rve-editor): engine-scene, blake3, chacha20poly1305, ed25519-dalek, x25519-dalek, getrandom, zeroize, engine-files, flume, glam, log. От скриптов, runtime, renderer и окна не зависит.
   - engine-input (потребители engine-runtime и rve-editor): gilrs, log, rve-sdk.
@@ -118,7 +118,7 @@ Squash merge в этом репозитории не используется: P
   - rve-server: engine-runtime (headless-путь без окна и renderer; feature `crash-dumps` включена по умолчанию).
   - rve-editor: engine-core, engine-platform, engine-animation, engine-assets, engine-files, engine-gui, engine-input, engine-network, engine-physics, engine-project, engine-render, engine-audio, engine-resources, engine-scene, engine-scene-render, engine-terrain, engine-script, engine-window, engine-console, engine-ui, engine-mcp, rve-play-ipc.
   - rve-play-ipc (потребители engine-runtime и rve-editor): без зависимостей; протокол Play в отдельном процессе (`rve-player --editor-ipc`).
-- При изменении engine-platform проверяй общий интерфейс, адаптеры engine-platform-windows и engine-platform-macos и вызовы из renderer.
+- При изменении engine-platform проверяй общий интерфейс, адаптеры engine-platform-windows и engine-platform-macos, вызовы из renderer и декодирование видео в engine-ui. Декодеры видео используют крейт `windows` (Media Foundation) на Windows и `objc2` (AVFoundation) на macOS.
 - Контракты: учитывай WindowHandler, WindowConfig, RendererConfig, FrameStatus, ошибки библиотек, CLI sandbox и коды завершения. При их изменении проверяй производителей и потребителей.
 - Платформы: учитывай Windows с Vulkan-драйвером и macOS с Vulkan loader и MoltenVK. Меняй только затронутые платформы и явно указывай непроверенные.
 - Совместимость: не ломай существующие публичные контракты без явной необходимости. При добавлении создания или подключения ресурса проверяй освобождение, отключение и восстановление после ошибки.
