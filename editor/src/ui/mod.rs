@@ -6,6 +6,7 @@ mod debug_view;
 pub mod game_view;
 pub mod hierarchy;
 pub mod inspector;
+mod material_form;
 pub mod material_preview;
 pub mod pad_presets;
 mod player_build;

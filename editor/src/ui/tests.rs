@@ -3,6 +3,7 @@
 mod transform_controls;
 
 mod dock_pins;
+mod material_form;
 
 use super::*;
 use crate::layout::default_layout;
