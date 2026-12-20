@@ -1467,6 +1467,11 @@ fn follow_rename(
     {
         document.path = mapped;
     }
+    if let Some(document) = &mut state.pad_preset
+        && let Some(mapped) = remap.map_asset_path(&document.path)
+    {
+        document.path = mapped;
+    }
     if let Some(project) = &state.project
         && let Some(last) = crate::editor_session::last_scene(&project.root)
         && let Some(new) = remap.map_asset_path(last.trim_start_matches('/'))

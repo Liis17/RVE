@@ -44,6 +44,9 @@ pub struct GamepadBackend {
     plays: [Option<PresetPlay>; SLOT_COUNT],
     /// Custom device mappings already given to SDL.
     mappings: Vec<String>,
+    /// Output last written to each slot's pad; `None` forces a full write. Only changed fields
+    /// are sent again: a repeated DualSense effect packet can restart a trigger effect.
+    written: [Option<PadOutput>; SLOT_COUNT],
 }
 
 /// One play of a pad preset on one slot.
@@ -116,6 +119,7 @@ impl GamepadBackend {
             output_active: true,
             plays: [const { None }; SLOT_COUNT],
             mappings: Vec::new(),
+            written: [None; SLOT_COUNT],
         }
     }
 
@@ -127,6 +131,7 @@ impl GamepadBackend {
         self.mapper = GamepadMapper::new(tuning);
         self.outputs = [PadOutput::default(); SLOT_COUNT];
         self.plays = [const { None }; SLOT_COUNT];
+        self.written = [None; SLOT_COUNT];
         self.output_active = true;
         let ids: Vec<usize> = self
             .sdl
@@ -158,6 +163,7 @@ impl GamepadBackend {
             self.write_outputs(slot);
         }
         self.mapper.reset();
+        self.written = [None; SLOT_COUNT];
     }
 
     /// Drains pending SDL events without blocking and advances preset plays.
@@ -496,6 +502,7 @@ impl GamepadBackend {
     /// Prepares a pad that just took `slot`: SDL shows the slot number on its lights, then the
     /// cached outputs of the slot are written.
     fn attach(&mut self, slot: usize) {
+        self.written[slot] = None;
         if let Some(pad) = self.pad_in_slot(slot) {
             // SAFETY: the pointer belongs to a pad that SDL opened and has not closed yet.
             unsafe { SDL_SetGamepadPlayerIndex(pad.gamepad.as_ptr(), slot as i32) };
@@ -517,50 +524,83 @@ impl GamepadBackend {
         }
     }
 
-    fn write_outputs(&self, slot: usize) {
+    fn write_outputs(&mut self, slot: usize) {
         self.write(slot, self.effective_output(slot));
     }
 
-    fn write_defaults(&self, slot: usize) {
+    fn write_defaults(&mut self, slot: usize) {
         self.write(slot, PadOutput::default());
     }
 
-    /// Writes `output` to the pad in `slot`, skipping what the pad cannot do.
-    fn write(&self, slot: usize, output: PadOutput) {
+    /// Writes the fields of `output` that differ from the last write to the pad in `slot`,
+    /// skipping what the pad cannot do.
+    fn write(&mut self, slot: usize, output: PadOutput) {
         let Some(pad) = self.pad_in_slot(slot) else {
             return;
         };
+        let changes = OutputChanges::between(self.written[slot], output);
         let (default_color, default_lights) = default_slot_lights(slot);
         let gamepad = pad.gamepad.as_ptr();
+        let (kind, caps) = (pad.info.kind, pad.info.caps);
         // SAFETY: the pointer belongs to a pad that SDL opened and has not closed yet; effect
         // packets are plain byte arrays of the size SDL's PS5 driver expects.
         unsafe {
-            if pad.info.caps & RVE_PAD_CAP_LIGHT != 0 {
+            if changes.light && caps & RVE_PAD_CAP_LIGHT != 0 {
                 let [red, green, blue] = output.light.unwrap_or(default_color);
                 SDL_SetGamepadLED(gamepad, red, green, blue);
             }
-            if pad.info.kind != GamepadKind::DualSense {
-                return;
-            }
-            let send = |packet: [u8; DUALSENSE_EFFECT_SIZE]| {
-                if !SDL_SendGamepadEffect(gamepad, packet.as_ptr().cast(), packet.len() as i32) {
-                    log::debug!("gamepad effect failed: {}", sdl_error());
+            if kind == GamepadKind::DualSense {
+                let send = |packet: [u8; DUALSENSE_EFFECT_SIZE]| {
+                    if !SDL_SendGamepadEffect(gamepad, packet.as_ptr().cast(), packet.len() as i32)
+                    {
+                        log::debug!("gamepad effect failed: {}", sdl_error());
+                    }
+                };
+                if changes.player_lights && caps & RVE_PAD_CAP_PLAYER_LIGHTS != 0 {
+                    let mask = output.player_lights.unwrap_or(default_lights);
+                    send(dualsense_player_lights_packet(mask));
                 }
-            };
-            if pad.info.caps & RVE_PAD_CAP_PLAYER_LIGHTS != 0 {
-                let mask = output.player_lights.unwrap_or(default_lights);
-                send(dualsense_player_lights_packet(mask));
+                if caps & RVE_PAD_CAP_ADAPTIVE_TRIGGERS != 0 {
+                    for (index, trigger) in [GamepadTrigger::Left, GamepadTrigger::Right]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if changes.triggers[index] {
+                            send(dualsense_trigger_packet(trigger, output.triggers[index]));
+                        }
+                    }
+                }
             }
-            if pad.info.caps & RVE_PAD_CAP_ADAPTIVE_TRIGGERS != 0 {
-                send(dualsense_trigger_packet(
-                    GamepadTrigger::Left,
-                    output.triggers[0],
-                ));
-                send(dualsense_trigger_packet(
-                    GamepadTrigger::Right,
-                    output.triggers[1],
-                ));
-            }
+        }
+        self.written[slot] = Some(output);
+    }
+}
+
+/// Fields of a slot output that must be sent again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OutputChanges {
+    light: bool,
+    player_lights: bool,
+    triggers: [bool; 2],
+}
+
+impl OutputChanges {
+    /// Everything changes after `None` (nothing written yet).
+    fn between(previous: Option<PadOutput>, next: PadOutput) -> Self {
+        match previous {
+            None => Self {
+                light: true,
+                player_lights: true,
+                triggers: [true; 2],
+            },
+            Some(previous) => Self {
+                light: previous.light != next.light,
+                player_lights: previous.player_lights != next.player_lights,
+                triggers: [
+                    previous.triggers[0] != next.triggers[0],
+                    previous.triggers[1] != next.triggers[1],
+                ],
+            },
         }
     }
 }
@@ -929,6 +969,37 @@ mod tests {
         assert!(backend.preset_playing(1));
         backend.begin_session(GamepadTuning::default());
         assert!(!backend.preset_playing(1));
+    }
+
+    #[test]
+    fn only_changed_output_fields_are_sent_again() {
+        let light = PadOutput {
+            light: Some([1, 2, 3]),
+            ..PadOutput::default()
+        };
+        let all = OutputChanges::between(None, light);
+        assert!(all.light && all.player_lights && all.triggers == [true; 2]);
+        assert_eq!(
+            OutputChanges::between(Some(light), light),
+            OutputChanges {
+                light: false,
+                player_lights: false,
+                triggers: [false; 2],
+            }
+        );
+        let mut trigger = light;
+        trigger.triggers[1] = GamepadTriggerEffect::Feedback {
+            start: 2,
+            strength: 8,
+        };
+        assert_eq!(
+            OutputChanges::between(Some(light), trigger),
+            OutputChanges {
+                light: false,
+                player_lights: false,
+                triggers: [false, true],
+            }
+        );
     }
 
     #[test]

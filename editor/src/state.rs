@@ -646,16 +646,20 @@ impl EditorState {
         }
     }
 
-    /// Запускает пресет на паде из настроек теста. Вне in-process Play начинается сессия
-    /// бэкенда, которую `tick_pad_preset_test` закрывает, когда пресет доиграл.
+    /// Запускает пресет на паде из настроек теста в отдельной сессии бэкенда, которую
+    /// `tick_pad_preset_test` закрывает, когда пресет доиграл. Во время in-process Play тест не
+    /// запускается: сессией и выходами падов владеет игра.
     pub fn test_pad_preset(&mut self, preset: std::sync::Arc<engine_input::PadPreset>) {
+        if self.play.is_some() {
+            return;
+        }
         let tuning = self
             .project
             .as_ref()
             .map(|project| crate::play::gamepad_tuning(&project.settings.input.gamepad))
             .unwrap_or_default();
         let gamepads = crate::play::editor_gamepads(&mut self.gamepads, tuning);
-        if self.play.is_none() && !self.pad_test_session {
+        if !self.pad_test_session {
             gamepads.begin_session(tuning);
             self.pad_test_session = true;
         }
@@ -675,8 +679,6 @@ impl EditorState {
         if self.pad_test_session {
             gamepads.end_session();
             self.pad_test_session = false;
-        } else {
-            gamepads.stop_preset(0);
         }
     }
 

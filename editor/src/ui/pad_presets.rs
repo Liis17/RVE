@@ -58,7 +58,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 ui.add_space(6.0);
                 trigger_effects(ui, &mut document.preset);
             }
-            pad_preset_edit::sort_keys(&mut document.preset);
+            // Пока кнопка мыши зажата, строки не переставляются: иначе перетаскивание времени
+            // ключа за соседний перешло бы на другую строку.
+            if !ui.input(|input| input.pointer.any_down()) {
+                pad_preset_edit::sort_keys(&mut document.preset);
+            }
             ui.add_space(6.0);
             test(ui, state, &document.preset, validation.is_ok());
         });
@@ -527,9 +531,15 @@ fn test(ui: &mut egui::Ui, state: &mut EditorState, preset: &PadPreset, valid: b
         );
     });
     ui.horizontal(|ui| {
+        let playing = state.play.is_some();
+        let hint = if playing {
+            "Остановите Play: в Play выходы падов принадлежат игре и держатся без фокуса Game"
+        } else {
+            "Исправьте ошибку пресета"
+        };
         if ui
-            .add_enabled(valid, egui::Button::new("▶ Test"))
-            .on_disabled_hover_text("Исправьте ошибку пресета")
+            .add_enabled(valid && !playing, egui::Button::new("▶ Test"))
+            .on_disabled_hover_text(hint)
             .clicked()
         {
             state.test_pad_preset(Arc::new(preset.clone()));
