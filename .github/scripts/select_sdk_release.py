@@ -15,6 +15,7 @@ RELEASE_INPUTS = {
     ".github/scripts/select_sdk_release.py",
     ".github/scripts/affected_packages.py",
     ".github/scripts/package_sdk_release.py",
+    ".github/scripts/sdk_release_notes.py",
 }
 
 
