@@ -1,0 +1,87 @@
+# Replication
+
+Use network identity for shared object lifetime and addressing. Add network transform for motion. Send other gameplay state explicitly with [script messages](scripting-network.md).
+
+## Concepts
+
+Each machine loads its own scene and prefab assets. Scene objects with identity have stable network numbers derived from object IDs. A collision fails scene validation. Rename one object consistently across builds. Server-spawned objects use a separate range of numbers.
+
+When a peer joins, the server sends a snapshot including visible spawns, ownership, poses and scene deletions. Subsequent spawn, despawn and ownership changes travel reliably. A client can receive state while a heavy prefab loads. It keeps the latest state and cancels pending creation if the object disappears. Messages sent earlier in the game are not replayed to late joiners. Send current scores or inventory explicitly when a peer joins.
+
+## Reference
+
+Add these optional tables after the corresponding `[[objects]]` entry in a scene or prefab. Unknown fields and invalid values fail loading. A transform requires identity.
+
+| Table and field | Default | Contract |
+|---|---|---|
+| `network_identity.authority` | `"server"` | `"server"` accepts server motion only. `"owner"` also accepts transform updates from the peer assigned by the server. |
+| `network_identity.always_relevant` | `false` | Boolean. Keep this spawn root visible regardless of observer distance. |
+| `network_transform.sync_position` | `true` | Boolean. Include position. |
+| `network_transform.sync_rotation` | `true` | Boolean. Include rotation. |
+| `network_transform.sync_scale` | `false` | Boolean. Include scale. |
+| `network_transform.send_rate_hz` | `20` | Integer 1–60, requested update frequency, subject to network ticks and traffic limits |
+| `network_transform.interpolate` | `true` | Boolean. Smooth remote samples or use the latest pose directly. |
+| `network_transform.interpolation_delay_ms` | `100` | Integer 0–1000, extra playback delay on top of average network delay |
+| `network_transform.snap_distance` | `5.0` | Positive finite world distance. A larger position jump clears interpolation history. |
+
+The server retains authority even when an owner is assigned. An owner can also be assigned under `"server"` for visibility or gameplay purposes. Ownership alone grants no permission to execute a gameplay request. Gate local movement with `has_authority` and check the sender of every request.
+
+Positions normally round to the project step with at most half a step of error per axis. Out-of-range positions use raw coordinates. Rotation interpolation takes the short path. The client keeps up to 32 samples per object. Periodic keyframes refresh state approximately once per second.
+
+### Spawns and interest
+
+Spawn a prefab on the server with identity on its root. Its parent, if present, must already be replicated. Include identity on children requiring individual network addresses. Keep prefab paths within 512 bytes, spawn IDs within 64 bytes and network children within 1024 per root. An invalid parent or overlong prefab path prevents replication. Larger child lists can be truncated.
+
+A positive `interest_radius` filters spawned subtrees per peer. Scene objects remain visible. Objects owned by the peer act as observers. A root enters within radius R of any observer and leaves beyond 1.1 R from all observers. Without observers, distance alone reveals nothing. Owned and always-relevant roots stay visible along with required ancestors. Nested roots need a visible parent.
+
+Leaving removes the local copy. Returning creates a new appearance with a new epoch, so delayed packets from previous appearances are discarded. Object messages follow visibility. Global messages do not. Interest controls traffic and does not authorize actions.
+
+## Examples
+
+Append either example to your existing startup `.rvescene`, preserving its camera. Run the same scene on host and client.
+
+### Server-controlled platform
+
+```toml
+[[objects]]
+id = "platform"
+[objects.network_identity]
+[objects.network_transform]
+```
+
+Move the platform on the server. Clients smooth its position and rotation and retain local scale.
+
+### Single pilot
+
+```toml
+[[objects]]
+id = "pilot"
+[objects.network_identity]
+authority = "owner"
+[objects.network_transform]
+sync_position = true
+sync_rotation = true
+sync_scale = true
+send_rate_hz = 30
+interpolate = true
+interpolation_delay_ms = 75
+snap_distance = 3.0
+```
+
+Use the [pilot example](scripting-network.md#single-pilot-and-room-chat) on this object. For a shared beacon prefab, put the following tables under its existing root object before spawning it on the server.
+
+```toml
+[objects.network_identity]
+always_relevant = true
+[objects.network_transform]
+sync_rotation = false
+interpolate = false
+```
+
+## Pitfalls
+
+Owner-driven movement allows an untrusted client to influence the shared pose. Keep competitive movement server-controlled and send input requests. Replication does not automatically synchronize arbitrary script fields, physics simulation or game rules.
+
+## See also
+
+[Project setup](dedicated-server.md) · [Transport limits](troubleshooting.md)

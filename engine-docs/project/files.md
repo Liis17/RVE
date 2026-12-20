@@ -1,0 +1,43 @@
+# Files and virtual paths
+
+The project directory contains `project.rveproject`, `bootstrap.rves`, `Assets/` and any Rust script crate.
+
+## Concepts
+
+A virtual path selects the same resource in loose development files and packed games. The optional initial slash denotes the asset root. Match case exactly, including extensions. UTF-8 names are allowed. Empty paths, empty components, `.`, `..`, backslashes, colons and NUL are invalid.
+
+## Reference
+
+New Project supplies `Assets/scenes/main.rvescene`, `Assets/models/cube.fbx`, `Assets/cameras/default.camerasettings`, `Assets/cameras/default.postprocess` and `Assets/scripts/jump.lua`. The Rust crate has `Scripts/Cargo.toml` and `Scripts/src/lib.rs`. A project using `HeavyScripts/` instead sets `heavy_scripts = "HeavyScripts"`. This is a disk directory relative to the project. Generated files include `.rve/sdk/rve-sdk/`, `.rve/target/`, `.rve/cargo-home/` and model and acoustics caches.
+
+Optional `prefabs.rveprefabs` beside the manifest is a TOML list of heavy prefabs. Missing means empty. Each `[[prefabs]]` requires a unique virtual `path` ending in `.rveprefab`. Optional `archive` uses 1–64 ASCII letters, digits, underscores or hyphens excluding `base` and `shared` regardless of case. Optional `max_instances` is a positive u32 instance limit. Omit it for no explicit cap. Invalid entries fail loading. The builder checks referenced prefabs and packages the list as `/rve/prefabs.toml`.
+
+## Examples
+
+Place a prefab at `Assets/prefabs/rock.rveprefab` and save this as `prefabs.rveprefabs`.
+
+```toml
+[[prefabs]]
+path = "/prefabs/rock.rveprefab"
+```
+
+For a town, add `Assets/prefabs/house.rveprefab` and replace the list with
+
+```toml
+[[prefabs]]
+path = "/prefabs/house.rveprefab"
+archive = "buildings"
+max_instances = 4
+
+[[prefabs]]
+path = "prefabs/rock.rveprefab"
+archive = "props"
+```
+
+## Pitfalls
+
+`/Assets/models/cube.fbx` looks for a second Assets folder. Use `/models/cube.fbx`. A script that constructs a path dynamically cannot ensure its inclusion in a release. Declare dependencies in the scene or register heavy prefabs above.
+
+## See also
+
+[Project settings](settings.md) · [Scenes](../scenes/README.md) · [Scripting](../scripting/README.md)

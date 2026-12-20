@@ -1,0 +1,818 @@
+# World and objects
+
+Use local coordinates for relative motion. Resolve object IDs in the current scene and check handles again after destruction.
+
+## Reference
+
+### Transform
+
+Local transform exposed to a guest script. Rotation is in degrees.
+
+```rust
+pub struct Transform {
+    /// Local position.
+    pub position: [f32; 3],
+    /// Local Euler rotation in degrees.
+    pub rotation_deg: [f32; 3],
+    /// Local scale.
+    pub scale: [f32; 3],
+}
+```
+
+### Context
+
+Call-scoped access to the host and this script's object.  The host pointer is valid only while a guest callback is running. `Context` is deliberately neither `Send` nor `Sync`.
+
+```rust
+pub struct Context<'a> {
+    /// Mutable local transform of this script's object.
+    pub transform: Transform,
+    /// Console logging and command registration for this script instance.
+    pub console: Console<'a>,
+}
+```
+
+### ConsoleLevel
+
+```rust
+pub enum ConsoleLevel {
+    Log,
+    Warning,
+    Error,
+}
+```
+
+### Console
+
+Call-scoped console API exposed to a script.
+
+```rust
+pub struct Console<'a> {
+    // opaque
+}
+```
+
+### SpawnOptions
+
+Optional settings for `Context::spawn`. Unset fields keep the prefab's own values.
+
+```rust
+pub struct SpawnOptions {
+    // opaque
+}
+```
+
+### SpawnOptions::new
+
+Creates options with every field unset.
+
+```rust
+pub fn new() -> Self;
+```
+
+### SpawnOptions::position
+
+Sets the new root's local position.
+
+```rust
+pub fn position(mut self, value: [f32; 3]) -> Self;
+```
+
+### SpawnOptions::rotation_deg
+
+Sets the new root's local Euler rotation in degrees.
+
+```rust
+pub fn rotation_deg(mut self, value: [f32; 3]) -> Self;
+```
+
+### SpawnOptions::scale
+
+Sets the new root's local scale.
+
+```rust
+pub fn scale(mut self, value: [f32; 3]) -> Self;
+```
+
+### SpawnOptions::velocity
+
+Sets the initial velocity. The host applies it only to a dynamic root.
+
+```rust
+pub fn velocity(mut self, value: [f32; 3]) -> Self;
+```
+
+### SpawnOptions::parent
+
+Makes the new root a child of `parent`, which must be a live object.
+
+```rust
+pub fn parent(mut self, parent: Object) -> Self;
+```
+
+### SpawnOptions::name
+
+Sets the new root's display name.
+
+```rust
+pub fn name(mut self, name: &str) -> Self;
+```
+
+### SpawnOptions::id
+
+Sets the new root's scene id, `[A-Za-z0-9_-]{1,64}`. The host refuses an id in use.
+
+```rust
+pub fn id(mut self, id: &str) -> Self;
+```
+
+### PrefabState
+
+Heavy-prefab state reported by `Prefabs::state`.
+
+```rust
+pub enum PrefabState {
+    /// The path is not in the project's prefab list.
+    Unknown,
+    /// A fast prefab of the scene; it is always in memory.
+    Resident,
+    /// A heavy prefab that is not in memory.
+    Unloaded,
+    /// A heavy prefab whose load is in progress.
+    Loading,
+    /// A heavy prefab in memory.
+    Loaded,
+    /// A heavy prefab whose unload is in progress.
+    Unloading,
+    /// A heavy prefab whose load failed.
+    Failed,
+    /// The host predates ABI v9 and provides no prefab callbacks.
+    Unavailable,
+}
+```
+
+### Prefabs
+
+Heavy-prefab loading and state, from `Context::prefabs`. Load and unload requests take effect when the current phase ends; `Prefabs::state` reports what the host knows now.
+
+```rust
+pub struct Prefabs<'a> {
+    // opaque
+}
+```
+
+### Prefabs::load
+
+Requests a heavy prefab load. Returns `false` for an unknown path, a refused request, or a host without ABI v9.
+
+```rust
+pub fn load(&self, path: &str) -> bool;
+```
+
+### Prefabs::unload
+
+Requests a heavy prefab unload once its last instance and pending spawns are gone. Returns `false` for an unknown path, a refused request, or a host without ABI v9.
+
+```rust
+pub fn unload(&self, path: &str) -> bool;
+```
+
+### Prefabs::state
+
+Returns the prefab's state.
+
+```rust
+pub fn state(&self, path: &str) -> PrefabState;
+```
+
+### Context::spawn
+
+Spawns a prefab by its project path without a leading slash, for example `prefabs/bullet.rveprefab`, and returns its pending object.  The object enters the world when the current phase ends. Its `on_start` runs at the next update, before messages. `None` means the host refused the request (the reason is in the script events), an option is not finite, or the host predates ABI v9.
+
+```rust
+pub fn spawn(&mut self, prefab: &str, options: &SpawnOptions) -> Option<Object>;
+```
+
+### Context::prefabs
+
+Returns the heavy-prefab API for this call.
+
+```rust
+pub fn prefabs(&self) -> Prefabs<'_>;
+```
+
+### Object
+
+Copyable handle to a scene object. It remains stable while its scene is loaded and may be stored in a script struct. Every operation on it requires the current callback's `Context`.
+
+```rust
+pub struct Object {
+    // opaque
+}
+```
+
+### ScriptRef
+
+Handle to another script instance, from `Object::script`. It becomes stale when that instance is removed (its object was destroyed or its scene was replaced). Stale handles never reach a different instance. Refused calls (stale handle, undeclared name, out-of-range value, or a call outside update callbacks) return `None` or `false` and do not fail the calling callback; a malformed value does fail it.
+
+```rust
+pub struct ScriptRef {
+    // opaque
+}
+```
+
+### ScriptRef::get
+
+Reads a declared property. Returns `None` for a stale handle or an undeclared name.
+
+```rust
+pub fn get(&self, ctx: &Context<'_>, name: &str) -> Option<Value>;
+```
+
+### ScriptRef::set
+
+Stages a declared property write. The value is validated and coerced by the host when the call is made; the write commits with the calling callback.
+
+```rust
+pub fn set(&self, ctx: &mut Context<'_>, name: &str, value: &Value) -> bool;
+```
+
+### ScriptRef::send
+
+Sends a message to this instance only, not to other scripts on its object.
+
+```rust
+pub fn send(&self, ctx: &mut Context<'_>, name: &str, value: &Value) -> bool;
+```
+
+### ScriptRef::enabled
+
+Reads the enabled flag. Returns `None` for a stale handle.
+
+```rust
+pub fn enabled(&self, ctx: &Context<'_>) -> Option<bool>;
+```
+
+### ScriptRef::set_enabled
+
+Stages the enabled flag; it takes effect at the end of the current phase.
+
+```rust
+pub fn set_enabled(&self, ctx: &mut Context<'_>, enabled: bool) -> bool;
+```
+
+### Object::destroy
+
+Queues this object's subtree for removal, including a pending object from `Context::spawn`.  A zero delay removes it at the end of the current phase. A positive delay is measured on the script clock; when several destroys target the same object, the earliest due time wins. Returns `false` for a dead object, a refused request, a negative or non-finite delay, or a host without ABI v9.
+
+```rust
+pub fn destroy(&self, ctx: &mut Context<'_>, delay: f32) -> bool;
+```
+
+### Object::is_alive
+
+Returns `true` while the object is in the world.
+
+```rust
+pub fn is_alive(&self, ctx: &Context<'_>) -> bool;
+```
+
+### Object::is_pending
+
+Returns `true` from `Context::spawn` until the phase that applies the spawn ends.
+
+```rust
+pub fn is_pending(&self, ctx: &Context<'_>) -> bool;
+```
+
+### Context::object
+
+Returns the object this script instance is attached to.
+
+```rust
+pub fn object(&self) -> Object;
+```
+
+### Context::save
+
+Returns call-scoped access to project save data.
+
+```rust
+pub fn save(&self) -> Save<'_>;
+```
+
+### Context::is_interrupted
+
+Whether the host asked this callback to stop, for example after the editor watchdog fired. Every engine call made afterwards panics and the instance is disabled; a long computation that does not call the engine should check this and return.
+
+```rust
+pub fn is_interrupted(&self) -> bool;
+```
+
+### Context::time
+
+Returns the host's time snapshot for this lifecycle call.
+
+```rust
+pub fn time(&self) -> RveTime;
+```
+
+### Context::script_time
+
+Returns the full scaled and unscaled time snapshot for this callback.
+
+```rust
+pub fn script_time(&self) -> RveScriptTime;
+```
+
+### Context::set_time_scale
+
+Stages a finite nonnegative time scale for the next frame.
+
+```rust
+pub fn set_time_scale(&self, scale: f32) -> Result<(), String>;
+```
+
+### Context::schedule
+
+Schedules a timer owned by this script. Repeating timers require a positive interval.
+
+```rust
+pub fn schedule(&self, delay: f64, repeat: Option<f64>, tag: impl AsRef<str>) -> Result<TimerId, String>;
+```
+
+### Context::cancel_timer
+
+Cancels a timer previously scheduled by this script instance.
+
+```rust
+pub fn cancel_timer(&self, id: TimerId) -> Result<bool, String>;
+```
+
+### Context::input
+
+Returns the input snapshot available during this callback.
+
+```rust
+pub fn input(&self) -> Input<'_>;
+```
+
+### Context::net
+
+Network state and messaging. Methods return `NetError::Unavailable` without host callbacks.
+
+```rust
+pub fn net(&self) -> Net<'_>;
+```
+
+### Context::ui
+
+Game UI: canvases of preloaded `.rveui` documents and their elements.
+
+```rust
+pub fn ui(&self) -> Ui<'_>;
+```
+
+### Context::physics
+
+Returns physics queries available during this callback.
+
+```rust
+pub fn physics(&self) -> Physics<'_>;
+```
+
+### Context::object_id
+
+Returns this script object's stable runtime handle.
+
+```rust
+pub fn object_id(&self) -> Option<String>;
+```
+
+### Context::object_name
+
+Returns this script object's display name.
+
+```rust
+pub fn object_name(&self) -> Option<String>;
+```
+
+### Context::find
+
+Finds a scene object by its stable scene id.
+
+```rust
+pub fn find(&self, id: &str) -> Option<Object>;
+```
+
+### Context::active_camera
+
+Returns the currently active scene camera, or `None` if this host lacks ABI v2 camera callbacks.
+
+```rust
+pub fn active_camera(&self) -> Option<Object>;
+```
+
+### Context::send
+
+Stages a message for the object with `target_id`. Returns false for an unknown target or when the current phase does not allow mutations.
+
+```rust
+pub fn send(&mut self, target_id: &str, name: &str, value: &Value) -> bool;
+```
+
+### Context::load_scene
+
+Requests loading a project scene. The request is checked against the project's enabled scenes now and runs after this frame; the current scene changes only if that load succeeds. Returns `false` for an undeclared path or a call outside update callbacks, without failing the calling callback.
+
+```rust
+pub fn load_scene(&mut self, path: &str) -> bool;
+```
+
+### Context::quit
+
+Requests graceful application shutdown after the current successful callback. Returns `false` when this host lacks the callback or disallows writes in this phase.
+
+```rust
+pub fn quit(&mut self) -> bool;
+```
+
+### Context::current_scene
+
+Returns the name of the current scene, or `None` if the host does not report one.
+
+```rust
+pub fn current_scene(&self) -> Option<String>;
+```
+
+### Context::broadcast
+
+Stages a message for every enabled script instance.
+
+```rust
+pub fn broadcast(&mut self, name: &str, value: &Value) -> bool;
+```
+
+### Context::log_info
+
+Appends an informational event to the host's script event queue.
+
+```rust
+pub fn log_info(&self, message: impl AsRef<str>);
+```
+
+### Context::log_warn
+
+Appends a warning event to the host's script event queue.
+
+```rust
+pub fn log_warn(&self, message: impl AsRef<str>);
+```
+
+### Context::log_error
+
+Appends an error event to the host's script event queue.
+
+```rust
+pub fn log_error(&self, message: impl AsRef<str>);
+```
+
+### Context::set_input_context
+
+Stages an input context change. Returns false when unavailable or invalid.
+
+```rust
+pub fn set_input_context(&mut self, name: &str) -> bool;
+```
+
+### Context::set_cursor_visible
+
+Stages cursor visibility for this callback. Returns false when the host lacks ABI v8 support.
+
+```rust
+pub fn set_cursor_visible(&mut self, visible: bool) -> bool;
+```
+
+### Context::set_cursor_locked
+
+Stages cursor locking for this callback. Returns false when the host lacks ABI v8 support.
+
+```rust
+pub fn set_cursor_locked(&mut self, locked: bool) -> bool;
+```
+
+### Context::rebind
+
+Replaces one action binding slot. Returns false when unavailable or invalid.
+
+```rust
+pub fn rebind(&mut self, context: &str, action: &str, slot: &str, inputs: &[PhysicalInput]) -> bool;
+```
+
+### Context::reset_bindings
+
+Stages restoration of all input bindings to their project defaults.
+
+```rust
+pub fn reset_bindings(&mut self) -> bool;
+```
+
+### TimerId
+
+Opaque identifier returned by `Context::schedule`.
+
+```rust
+pub struct TimerId; // opaque
+```
+
+### Console::write
+
+Log a message at the selected level for this instance.
+
+```rust
+pub fn write(&self, message: impl AsRef<str>, level: ConsoleLevel);
+```
+
+### Console::register
+
+Register a command for on_command. None supplies an empty description. Returns an error if the host lacks command support or rejects the name.
+
+```rust
+pub fn register(&self, name: &str, description: Option<&str>) -> Result<(), String>;
+```
+
+### Console::unregister
+
+Remove a registered command by name. Unsupported or rejected removals return an error. Disabling or destroying the owner also removes its commands.
+
+```rust
+pub fn unregister(&self, name: &str) -> Result<(), String>;
+```
+
+### Object::transform
+
+Returns this object's local transform, including earlier writes in the current callback.
+
+```rust
+pub fn transform(&self, ctx: &mut Context<'_>) -> Option<Transform>;
+```
+
+### Object::set_transform
+
+Stages this object's local transform.
+
+```rust
+pub fn set_transform(&self, ctx: &mut Context<'_>, transform: Transform) -> bool;
+```
+
+### Object::world_matrix
+
+Returns this object's column-major world matrix snapshot.
+
+```rust
+pub fn world_matrix(&self, ctx: &mut Context<'_>) -> Option<[f32; 16]>;
+```
+
+### Object::id
+
+Returns this object's stable scene id.
+
+```rust
+pub fn id(&self, ctx: &mut Context<'_>) -> Option<String>;
+```
+
+### Object::name
+
+Returns this object's display name.
+
+```rust
+pub fn name(&self, ctx: &mut Context<'_>) -> Option<String>;
+```
+
+### Object::parent
+
+Returns the parent object, or `None` for a root object or an unavailable one.
+
+```rust
+pub fn parent(&self, ctx: &mut Context<'_>) -> Option<Object>;
+```
+
+### Object::children
+
+Returns direct children in document and spawn order; empty for an unavailable object.
+
+```rust
+pub fn children(&self, ctx: &mut Context<'_>) -> Vec<Object>;
+```
+
+### Object::set_parent
+
+Sets the parent (`None` makes a root). `keep_world` keeps the world pose.
+
+```rust
+pub fn set_parent(&self, ctx: &mut Context<'_>, parent: Option<Object>, keep_world: bool) -> bool;
+```
+
+### Object::is_active
+
+Returns this object's own active flag; `None` if the object is unavailable.
+
+```rust
+pub fn is_active(&self, ctx: &mut Context<'_>) -> Option<bool>;
+```
+
+### Object::active_in_hierarchy
+
+Returns whether this object and all its ancestors are active.
+
+```rust
+pub fn active_in_hierarchy(&self, ctx: &mut Context<'_>) -> Option<bool>;
+```
+
+### Object::set_active
+
+Sets this object's own active flag. Returns false if the write is refused.
+
+```rust
+pub fn set_active(&self, ctx: &mut Context<'_>, active: bool) -> bool;
+```
+
+### Object::keep_on_load
+
+Returns whether this root object persists when a scene is loaded.
+
+```rust
+pub fn keep_on_load(&self, ctx: &Context<'_>) -> Option<bool>;
+```
+
+### Object::set_keep_on_load
+
+Stages whether this root object persists when a scene is loaded.
+
+```rust
+pub fn set_keep_on_load(&self, ctx: &mut Context<'_>, keep: bool) -> bool;
+```
+
+### Object::script
+
+Finds another script instance on this object: a lite script is found by its virtual path and a heavy script by its registered name. Returns `None` if no such instance exists.
+
+```rust
+pub fn script(&self, ctx: &Context<'_>, key: &str) -> Option<ScriptRef>;
+```
+
+### Object::world_position
+
+Returns the world position.
+
+```rust
+pub fn world_position(&self, ctx: &mut Context<'_>) -> Option<[f32; 3]>;
+```
+
+### Object::set_world_position
+
+Sets the world position, keeping the parent space in mind.
+
+```rust
+pub fn set_world_position(&self, ctx: &mut Context<'_>, position: [f32; 3]) -> bool;
+```
+
+### Object::world_rotation
+
+Returns the world rotation as Euler angles in degrees.
+
+```rust
+pub fn world_rotation(&self, ctx: &mut Context<'_>) -> Option<[f32; 3]>;
+```
+
+### Object::set_world_rotation
+
+Sets the world rotation from Euler angles in degrees.
+
+```rust
+pub fn set_world_rotation(&self, ctx: &mut Context<'_>, rotation_deg: [f32; 3]) -> bool;
+```
+
+### Object::tag
+
+Returns the tag; an empty string means no tag.
+
+```rust
+pub fn tag(&self, ctx: &mut Context<'_>) -> Option<String>;
+```
+
+### Object::set_tag
+
+Sets the tag `[A-Za-z0-9_-]{1,64}`, or an empty string to clear it.
+
+```rust
+pub fn set_tag(&self, ctx: &mut Context<'_>, tag: &str) -> bool;
+```
+
+### Object::layer
+
+Returns the layer index `0..32`.
+
+```rust
+pub fn layer(&self, ctx: &mut Context<'_>) -> Option<u32>;
+```
+
+### Object::set_layer
+
+Sets the layer index `0..32`.
+
+```rust
+pub fn set_layer(&self, ctx: &mut Context<'_>, layer: u32) -> bool;
+```
+
+### Object::has_component
+
+Returns whether the object has the named component (see `rve_sdk::abi::RVE_COMPONENT_NAMES`), or `script:<path>` for an attached Lua script.
+
+```rust
+pub fn has_component(&self, ctx: &mut Context<'_>, name: &str) -> bool;
+```
+
+### Object::components
+
+Returns the names of the built-in components this object has.
+
+```rust
+pub fn components(&self, ctx: &mut Context<'_>) -> Vec<&'static str>;
+```
+
+### Context::find_by_name
+
+Finds the first live object with this display name, including inactive ones.
+
+```rust
+pub fn find_by_name(&self, name: &str) -> Option<Object>;
+```
+
+### Context::find_all_by_name
+
+Finds every live object with this display name.
+
+```rust
+pub fn find_all_by_name(&self, name: &str) -> Vec<Object>;
+```
+
+### Context::find_with_tag
+
+Finds the first live object with this tag.
+
+```rust
+pub fn find_with_tag(&self, tag: &str) -> Option<Object>;
+```
+
+### Context::find_all_with_tag
+
+Finds every live object with this tag.
+
+```rust
+pub fn find_all_with_tag(&self, tag: &str) -> Vec<Object>;
+```
+
+### Context::set_enabled
+
+Sets this script instance's enabled flag. Applied after this callback commits.
+
+```rust
+pub fn set_enabled(&self, enabled: bool) -> bool;
+```
+
+### Context::enabled
+
+Returns this script instance's enabled flag; `false` if the host lacks the callback.
+
+```rust
+pub fn enabled(&self) -> bool;
+```
+
+## Examples
+
+Use the [Probe crate](getting-started.md) and replace its entire `impl Script for Probe` in `Scripts/src/lib.rs` with either implementation. Keep the factory, imports and export.
+
+```rust
+impl Script for Probe {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        ctx.transform.position[1] += 1.0;
+    }
+}
+```
+
+```rust
+impl Script for Probe {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        if let Some(player) = ctx.find("player") {
+            if let Some(p) = player.world_position(ctx) {
+                ctx.transform.position = p;
+            }
+        }
+    }
+}
+```
+
+## See also
+
+[SDK index](README.md) · [Execution model](../lifecycle.md)
