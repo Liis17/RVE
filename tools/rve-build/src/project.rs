@@ -11,7 +11,7 @@ use engine_files::{VirtualPath, strip_windows_verbatim_prefix};
 use engine_gui::document::UiDocument;
 use engine_gui::strings::StringTable;
 use engine_project::{
-    BootstrapConfig, PREFAB_CATALOG_FILE_NAME, PrefabCatalogFile, ProjectSettings,
+    BootstrapConfig, PREFAB_CATALOG_FILE_NAME, PrefabCatalogFile, ProjectSettings, SplashMedia,
 };
 use engine_render::{ScreenShaderStage, compile_screen_shader};
 use engine_resources::{
@@ -553,7 +553,31 @@ fn prepare_with_resources(
     if let Some(trace) = trace.as_deref_mut() {
         trace.save_migration = save_migration.clone();
     }
+    // Сплешскрины показываются до первой сцены, поэтому их файлы лежат в базовом архиве.
+    let mut splash = Vec::new();
+    if settings.splash.is_active() {
+        for item in &settings.splash.items {
+            let path = VirtualPath::parse(&item.path).map_err(|error| {
+                BuildError::input(format!("некорректный путь сплешскрина: {error}"))
+            })?;
+            if item.media() == Some(SplashMedia::Image) {
+                assets
+                    .load_texture(&format!("/{path}"))
+                    .map_err(|error| asset_error(&format!("сплешскрин /{path}"), error))?;
+            }
+            require_asset_file(&assets_dir, &path)?;
+            if base_paths.insert(path.clone()) {
+                splash.push(path);
+            }
+        }
+    }
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.splash = splash.clone();
+    }
     let mut base_reasons = BTreeMap::new();
+    for path in splash {
+        base_reasons.insert(path, ArchiveReason::Splash);
+    }
     if let Some(migration) = &save_migration {
         base_reasons.insert(migration.clone(), ArchiveReason::SaveMigration);
     }
@@ -1525,6 +1549,7 @@ fn assign_archives(
                     ArchiveReason::SaveMigration => {
                         "мигратор сохранений всегда должен находиться в base"
                     }
+                    ArchiveReason::Splash => "сплешскрин всегда должен находиться в base",
                     ArchiveReason::StringTable { .. } => {
                         "таблица строк всегда должна находиться в base"
                     }
@@ -2117,6 +2142,56 @@ mod lite_params_tests {
         let migration = VirtualPath::parse("/scripts/save_migration.lua").unwrap();
         assert!(build.files.contains_key(&migration));
         assert_eq!(build.assignments[&migration], "base");
+    }
+
+    #[test]
+    fn splash_files_are_packed_into_base_only_while_splash_screens_are_active() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-splash").unwrap();
+        project(root.path(), "{ speed = 90 }");
+        let settings = root.path().join("project.rveproject");
+        let mut contents = fs::read_to_string(&settings).unwrap();
+        contents.push_str(
+            "[splash]\nenabled = false\n\n[[splash.items]]\npath = \"/splash/logo.png\"\n\n[[splash.items]]\npath = \"/splash/intro.mp4\"\n",
+        );
+        fs::write(&settings, &contents).unwrap();
+        let logo = VirtualPath::parse("/splash/logo.png").unwrap();
+        let intro = VirtualPath::parse("/splash/intro.mp4").unwrap();
+
+        let build = prepare_project(root.path()).unwrap();
+        assert!(!build.files.contains_key(&logo));
+
+        fs::write(
+            &settings,
+            contents.replace("enabled = false", "enabled = true"),
+        )
+        .unwrap();
+        let error = prepare_project(root.path()).unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(error.to_string().contains("/splash/logo.png"), "{error}");
+
+        let splash = root.path().join("Assets/splash");
+        fs::create_dir_all(&splash).unwrap();
+        fs::write(splash.join("logo.png"), b"not a png").unwrap();
+        fs::write(splash.join("intro.mp4"), b"video").unwrap();
+        let error = prepare_project(root.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("сплешскрин /splash/logo.png"),
+            "{error}"
+        );
+
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255; 4]).unwrap();
+        writer.finish().unwrap();
+        fs::write(splash.join("logo.png"), png).unwrap();
+        let build = prepare_project(root.path()).unwrap();
+        for path in [&logo, &intro] {
+            assert!(build.files.contains_key(path), "{path}");
+            assert_eq!(build.assignments[path], "base");
+        }
     }
 
     #[test]
