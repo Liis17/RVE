@@ -10,26 +10,51 @@ The editor needs the library for Play when a scene or prefab uses heavy scripts.
 
 ## Reference
 
-- `export_scripts! { "Name" => factory, "Other" => other_factory { speed: f32 = 1.0 } }` defines the library's `rve_script_module` entry point. Invoke once. Each factory has signature `fn(&Params) -> Result<Box<dyn Script>, String>`. Return an error with the reason if construction fails.
-- `script_module! { "Name" => factory } -> &'static abi::RveModule` accepts the same list and returns a process-lifetime table without exporting a symbol. Use it to inspect registration independently of loading a library.
-- `export_save_migration!(migrate)` defines `rve_save_migrate` once. See [migrations](../saves-and-migrations.md) for the function contract.
-- `VERSION` identifies the SDK package. The current loader accepts module ABI versions 3 through 33 inclusive and checks layout compatibility. Migration ABI version is 1. Rebuild with the matching SDK if loading fails. A missing callback on an older host can disable individual operations.
+
+### export_scripts!
+
+`export_scripts! { "Name" => factory, "Other" => other_factory { speed: f32 = 1.0 } }` defines the library's `rve_script_module` entry point. Invoke once. Each factory has signature `fn(&Params) -> Result<Box<dyn Script>, String>`. Return an error with the reason if construction fails.
+
+### script_module!
+
+`script_module! { "Name" => factory } -> &'static abi::RveModule` accepts the same list and returns a process-lifetime table without exporting a symbol. Use it to inspect registration independently of loading a library.
+
+### export_save_migration!
+
+`export_save_migration!(migrate)` defines `rve_save_migrate` once. See [migrations](../saves-and-migrations.md) for the function contract.
+
+### VERSION
+
+`VERSION` identifies the SDK package. The current loader accepts module ABI versions 3 through 33 inclusive and checks layout compatibility. Migration ABI version is 1. Rebuild with the matching SDK if loading fails. A missing callback on an older host can disable individual operations.
 
 Omit the entire parameter block for unchecked parameters. With a schema the host fills defaults and rejects unknown keys, wrong types and out-of-range numbers before construction. A numeric declaration accepts an inclusive range after the default. Append a quoted editor label after the range or default. Use these declaration forms inside a block.
 
 ```rust
-enabled: bool = true,
-count: i64 = 2,
-speed: f32 = 1.0 (0.0..=5.0) "Speed",
-weight: f64 = 0.5,
-title: &str = "Pilot",
-axis: [f32; 3] = [0.0, 1.0, 0.0],
-target: Option<Object> = None,
-body: component(rigid_body) = None,
-texture: Asset = "/textures/icon.png",
-mode: enum("idle", "run"),
-tint: Color = [0.1, 0.2, 0.3],
-weights: Vec<f32> = [],
+use rve_sdk::{Params, Script, export_scripts};
+
+struct Pilot;
+impl Script for Pilot {}
+
+fn create(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(Pilot))
+}
+
+export_scripts! {
+    "Pilot" => create {
+        enabled: bool = true,
+        count: i64 = 2,
+        speed: f32 = 1.0 (0.0..=5.0) "Speed",
+        weight: f64 = 0.5,
+        title: &str = "Pilot",
+        axis: [f32; 3] = [0.0, 1.0, 0.0],
+        target: Option<Object> = None,
+        body: component(rigid_body) = None,
+        texture: Asset = "/textures/icon.png",
+        mode: enum("idle", "run"),
+        tint: Color = [0.1, 0.2, 0.3],
+        weights: Vec<f32> = [],
+    }
+}
 ```
 
 The enum defaults to its first entry. Arrays start empty. Object and component references start unset. Float parameters arrive as `Value::Float(f64)`. Use [Value and Params](script-trait.md) to inspect the owned data.

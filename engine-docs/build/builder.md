@@ -8,25 +8,319 @@ Check the saved project first. Run it against loose files to test scripts. Expor
 
 ## Reference
 
+The shell examples show successful exit status after each command. Use independent fresh destinations. The SDK assembly examples require the distributor environment. For example, help starts with `Usage:` and the first line of a successful scene explanation is
+
+
 ```text
-rve-build -h | --help
-rve-build check PROJECT
-rve-build explain PROJECT VIRTUAL_PATH
-rve-build scripts PROJECT
-rve-build run PROJECT [-- PLAYER_ARGS...]
-rve-build build PROJECT --output DIR [--debug] [--vulkan-sdk DIR] [--with-server | --server-only] [--compression none|lz4|zstd]
-rve-build sdk --output DIR (--rust-toolchain DIR | --no-rust-toolchain) [--vulkan-sdk DIR]
+/scenes/main.rvescene → архив base
 ```
 
-| Command | Result |
-|---|---|
-| `-h`, `--help` | Print usage and exit successfully. |
-| `check` | Validate project and reachable assets, print project, scene, asset and per-archive counts. No export, Rust compilation, player build or Vulkan test. Does not generally verify Windows DLLs. Acoustic probes require a valid Steam Audio library even for this check. |
-| `explain` | Print archive, assignment reason and shortest reference chains to the supplied virtual path from build roots. An excluded path is an input error. |
-| `scripts` | Build the project's Rust dynamic library in debug mode and check script uses. Prints the resulting path or a blank line without a Rust crate. |
-| `run` | Prepare the project, build Rust scripts and launch the development player with `--project` and the resulting `--scripts` path when applicable. Pass extra player arguments after a separate `--`. Returns the player's exit status. |
-| `build` | Package runtime files, compiled scripts and archives. Defaults to release player only. |
-| `sdk` | SDK assembly for engine distributors. Requires an engine checkout with build tools. An installed SDK cannot rebuild itself. |
+### `rve-build --help`
+
+`rve-build -h | --help`
+
+Print usage and exit successfully.
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `-h, --help` | switch | off | Print usage alone |
+
+Exit 0 on success, 1 on operational failure, 2 on invalid input.
+
+```sh
+rve-build --help
+printf "status=%s\n" "$?"
+# status=0
+rve-build -h
+printf "status=%s\n" "$?"
+# status=0
+```
+
+### `rve-build check`
+
+`rve-build check PROJECT`
+
+Validate project and reachable assets, print project, scene, asset and per-archive counts. No export, Rust compilation, player build or Vulkan test. Does not generally verify Windows DLLs. Acoustic probes require a valid Steam Audio library even for this check.
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `PROJECT` | directory | required | Saved project root |
+
+Exit 0 on success, 1 on operational failure, 2 on invalid input.
+
+```sh
+rve-build check Orbit
+printf "status=%s\n" "$?"
+# status=0
+rve-build check Arena
+printf "status=%s\n" "$?"
+# status=0
+```
+
+### `rve-build explain`
+
+`rve-build explain PROJECT VIRTUAL_PATH`
+
+Print archive, assignment reason and shortest reference chains to the supplied virtual path from build roots. An excluded path is an input error.
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `PROJECT` | directory | required | Saved project root |
+| `VIRTUAL_PATH` | string | required | Included asset path |
+
+Exit 0 on success, 1 on operational failure, 2 on invalid input.
+
+```sh
+rve-build explain Orbit /scenes/main.rvescene
+printf "status=%s\n" "$?"
+# status=0
+rve-build explain Arena /models/cube.fbx
+printf "status=%s\n" "$?"
+# status=0
+```
+
+### `rve-build scripts`
+
+`rve-build scripts PROJECT`
+
+Build the project's Rust dynamic library in debug mode and check script uses. Prints the resulting path or a blank line without a Rust crate.
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `PROJECT` | directory | required | Saved project root |
+
+Exit 0 on success, 1 on operational failure, 2 on invalid input.
+
+```sh
+rve-build scripts Orbit
+printf "status=%s\n" "$?"
+# status=0
+rve-build scripts Arena
+printf "status=%s\n" "$?"
+# status=0
+```
+
+### `rve-build run`
+
+`rve-build run PROJECT [-- PLAYER_ARGS...]`
+
+Prepare the project, build Rust scripts and launch the development player with `--project` and the resulting `--scripts` path when applicable. Pass extra player arguments after a separate `--`. Returns the player's exit status.
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `PROJECT` | directory | required | Saved project root |
+| `--` | separator | absent | Remaining arguments go to player |
+
+Exit 0 on success, 1 on operational failure, 2 on invalid input. Player status propagates.
+
+```sh
+rve-build run Orbit -- --frames 60
+printf "status=%s\n" "$?"
+# status=0
+rve-build run Arena -- --frames 120 --debug-view normals
+printf "status=%s\n" "$?"
+# status=0
+```
+
+### `rve-build build`
+
+`rve-build build PROJECT --output DIR [--debug] [--vulkan-sdk DIR] [--with-server | --server-only] [--compression none|lz4|zstd]`
+
+Package runtime files, compiled scripts and archives. Defaults to release player only.
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `PROJECT` | directory | required | Saved project root |
+| `--output` | directory | required | New destination |
+| `--debug` | switch | off | Debug profile |
+| `--compression` | enum | zstd | none, lz4 or zstd |
+| `--with-server, --server-only` | switches | off | Mutually exclusive |
+| `--vulkan-sdk` | directory | automatic | macOS Vulkan SDK |
+
+Exit 0 on success, 1 on operational failure, 2 on invalid input.
+
+```sh
+rve-build build Orbit --output Release
+printf "status=%s\n" "$?"
+# status=0
+rve-build build Arena --output Combined --with-server --compression lz4
+printf "status=%s\n" "$?"
+# status=0
+```
+
+### `rve-build sdk`
+
+`rve-build sdk --output DIR (--rust-toolchain DIR | --no-rust-toolchain) [--vulkan-sdk DIR]`
+
+SDK assembly for engine distributors. Requires an engine checkout with build tools. An installed SDK cannot rebuild itself.
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `--output` | directory | required | New destination |
+| `--rust-toolchain` | directory | exclusive choice | Rust installation |
+| `--no-rust-toolchain` | switch | exclusive choice | Omit Rust |
+| `--vulkan-sdk` | directory | automatic | macOS Vulkan SDK |
+
+Exit 0 on success, 1 on operational failure, 2 on invalid input.
+
+```sh
+rve-build sdk --output SDK --no-rust-toolchain
+printf "status=%s\n" "$?"
+# status=0
+rve-build sdk --output Full --rust-toolchain ../rust
+printf "status=%s\n" "$?"
+# status=0
+```
+
+### `--output DIR`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `--output DIR` | argument | required | New export directory |
+
+Returns the command status (0 success, 1 operational error, 2 invalid usage).
+
+```sh
+rve-build build Orbit --output OrbitExport0
+echo "$?"  # 0
+rve-build build Arena --output ArenaExport0
+echo "$?"  # 0
+```
+
+### `--debug`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `--debug` | switch | off | Debug binaries |
+
+Returns the command status (0 success, 1 operational error, 2 invalid usage).
+
+```sh
+rve-build build Orbit --output OrbitExport1 --debug
+echo "$?"  # 0
+rve-build build Arena --output ArenaExport1 --debug
+echo "$?"  # 0
+```
+
+### `--with-server`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `--with-server` | switch | off | Include server |
+
+Returns the command status (0 success, 1 operational error, 2 invalid usage).
+
+```sh
+rve-build build Orbit --output OrbitExport2 --with-server
+echo "$?"  # 0
+rve-build build Arena --output ArenaExport2 --with-server
+echo "$?"  # 0
+```
+
+### `--server-only`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `--server-only` | switch | off | Only server |
+
+Returns the command status (0 success, 1 operational error, 2 invalid usage).
+
+```sh
+rve-build build Orbit --output OrbitExport3 --server-only
+echo "$?"  # 0
+rve-build build Arena --output ArenaExport3 --server-only
+echo "$?"  # 0
+```
+
+### `--compression CODEC`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `--compression CODEC` | argument | zstd | none, lz4, zstd |
+
+Returns the command status (0 success, 1 operational error, 2 invalid usage).
+
+```sh
+rve-build build Orbit --output OrbitExport4 --compression none
+echo "$?"  # 0
+rve-build build Arena --output ArenaExport4 --compression lz4
+echo "$?"  # 0
+```
+
+### `--vulkan-sdk DIR`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `--vulkan-sdk DIR` | argument | automatic | macOS SDK directory |
+
+Returns the command status (0 success, 1 operational error, 2 invalid usage).
+
+```sh
+rve-build build Orbit --output OrbitExport5 --vulkan-sdk ../VulkanSDK
+echo "$?"  # 0
+rve-build build Arena --output ArenaExport5 --vulkan-sdk ../VulkanSDK
+echo "$?"  # 0
+```
+
+### `--rust-toolchain DIR`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `--rust-toolchain DIR` | argument | exclusive choice | Rust installation |
+
+Returns the command status (0 success, 1 operational error, 2 invalid usage).
+
+```sh
+rve-build sdk --output OrbitSDK --rust-toolchain ../rust
+echo "$?"  # 0
+rve-build sdk --output ArenaSDK --rust-toolchain ../rust
+echo "$?"  # 0
+```
+
+### `--no-rust-toolchain`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `--no-rust-toolchain` | switch | exclusive choice | Omit toolchain |
+
+Returns the command status (0 success, 1 operational error, 2 invalid usage).
+
+```sh
+rve-build sdk --output OrbitSDK --no-rust-toolchain
+echo "$?"  # 0
+rve-build sdk --output ArenaSDK --no-rust-toolchain
+echo "$?"  # 0
+```
+
+### `--`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `--` | switch | absent | Forward player arguments |
+
+Returns the command status (0 success, 1 operational error, 2 invalid usage).
+
+```sh
+rve-build run Orbit -- --frames 60
+echo "$?"  # 0
+rve-build run Arena -- --frames 120
+echo "$?"  # 0
+```
+
+### `-h`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `-h` | switch | off | Show usage |
+
+Returns the command status (0 success, 1 operational error, 2 invalid usage).
+
+```sh
+rve-build -h
+echo "$?"  # 0
+rve-build --help
+echo "$?"  # 0
+```
 
 ### Export options
 

@@ -8,13 +8,46 @@ A mesh renderer draws FBX parts with their imported materials. Use a base-color 
 
 ## Reference
 
-| Input | Import behavior |
-|---|---|
-| `.fbx` | Supply geometry and material assignments. The importer converts source axes to Y-up. For skinned vertices it keeps the four largest influences and normalizes weights. Animation stacks provide named clips. |
-| Embedded or external PNG | Embedded PNG data can travel with the FBX. Keep external files beside the model or preserve relative directories from the exporter. Missing texture errors identify the paths searched. A shared metallic/roughness map uses green for roughness and blue for metallic. |
-| `.png` | RGB, RGBA, grayscale and grayscale with alpha are converted to RGBA. Indexed images expand through their palette. The PNG decoder has a 512 MiB budget. |
-| `.hdr` | Radiance panorama with `#?RADIANCE` or `#?RGBE`, `FORMAT=32-bit_rle_rgbe`, blank line and resolution such as `-Y 1024 +X 2048`. Decodes to linear RGB with a 512 MiB limit. |
-| Prebuilt model | Prepared data uses the same model reference. The loader detects it from the file contents. Version 1 has a 256 MiB limit, which does not apply to source FBX. External textures still resolve when loaded. |
+### FBX geometry and materials
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `model` | path | required | FBX mesh with imported material assignments |
+| `texture` | path | imported | Base-color PNG override |
+| `materials` | paths | [] | Material slots in FBX part order, empty string preserves imported material |
+| `material` | table | inherited | [Individual property overrides](components.md) |
+
+The importer converts source axes to Y-up. Skinned vertices keep the four largest influences with normalized weights. Animation stacks supply named clips. Prebuilt version 1 models use the same reference and are detected by content. Their 256 MiB limit does not apply to source FBX.
+
+### PNG textures
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `image` | PNG | required | RGB, RGBA, grayscale, grayscale with alpha or indexed palette |
+| `metallic_roughness_texture` | path | inherited | Green stores roughness and blue stores metallic |
+| `normal_texture` | path | inherited | Surface normals |
+| `emissive_texture` | path | inherited | Emission map |
+| `occlusion_texture` | path | inherited | Ambient occlusion map |
+
+The decoder expands indexed images and converts pixels to RGBA with a 512 MiB budget. Embed PNG data in the FBX or keep external files beside it or in the relative directories used by the exporter. On failure check the paths reported by the loader.
+
+### Radiance HDR environments
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `hdr` | path | required | .hdr panorama for an image-based environment |
+| `intensity` | number | 1 | Nonnegative lighting multiplier |
+| `skybox` | bool | true | Draw the panorama as background |
+
+### Radiance header
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `signature` | text | required | #?RADIANCE or #?RGBE |
+| `FORMAT` | text | required | 32-bit_rle_rgbe followed by a blank line |
+| `resolution` | text | required | Axis order and dimensions such as -Y 1024 +X 2048 |
+
+HDR data decodes to linear RGB within a 512 MiB limit. Invalid headers and unsupported encodings fail import.
 
 ## Examples
 
@@ -34,6 +67,33 @@ id = "box"
 position = [0.0, 0.0, -4.0]
 [objects.mesh_renderer]
 model = "/models/cube.fbx"
+```
+
+### Minimal panorama and texture override
+
+With the same additional assets as the studio example, use this scene to check the sky and base color before changing material settings.
+
+```toml
+[[assets]]
+path = "/models/cube.fbx"
+[[assets]]
+path = "/textures/paint.png"
+[[assets]]
+path = "/skies/studio.hdr"
+[[objects]]
+id = "view"
+[objects.camera]
+[[objects]]
+id = "sky"
+[objects.environment]
+hdr = "/skies/studio.hdr"
+[[objects]]
+id = "cube"
+[objects.transform]
+position = [0.0,0.0,-4.0]
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+texture = "/textures/paint.png"
 ```
 
 ### Preview a textured cube under an HDR sky

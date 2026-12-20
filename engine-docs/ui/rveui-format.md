@@ -2,22 +2,57 @@
 
 Save each canvas as a UTF-8 `.rveui` TOML document under `Assets`. Declare the document in the scene asset list so scripts can open it.
 
-## Reference
+## Concepts
 
 All three top-level sections are optional. The asset and element lists start empty. Unknown fields, invalid values, duplicate IDs or assets, missing references and parent cycles reject the document.
 
+## Reference
+
 ### Canvas
 
-| `[canvas]` field | Default | Meaning |
-|---|---|---|
-| `layer` | 0 | Signed 32-bit drawing order, higher in front |
-| `scale_mode` | `"constant"` | `constant` uses `scale` pixels per unit. `screen` blends screen/reference ratios |
-| `scale` | 1 | Positive finite factor |
-| `reference_resolution` | [1920,1080] | Two positive finite dimensions |
-| `match` | 0.5 | 0–1. Width ratio raised to 1−match times height ratio raised to match. 0 matches width, 1 height |
-| `default_focus` | absent | Existing element ID to focus initially |
+| `[canvas]` field | Type | Default | Meaning |
+|---|---|---|---|
+| `layer` | i32 | 0 | Signed 32-bit drawing order, higher in front |
+| `scale_mode` | string | `"constant"` | `constant` uses `scale` pixels per unit. `screen` blends screen/reference ratios |
+| `scale` | number | 1 | Positive finite factor |
+| `reference_resolution` | number[2] | [1920,1080] | Two positive finite dimensions |
+| `match` | number | 0.5 | 0–1. Width ratio raised to 1−match times height ratio raised to match. 0 matches width, 1 height |
+| `default_focus` | string | absent | Existing element ID to focus initially |
 
-### Assets and elements
+
+### `[[assets]]`
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| path | string | required | Unique virtual PNG, TTF or OTF path |
+
+### `[[elements]]`
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| id | string | required | Unique 1–64 character ID |
+| parent | string | absent | Existing parent ID or root if absent |
+| visible | bool | true | Show subtree |
+| interactable | bool | true | Enable interaction |
+| rect | table | stretch | Placement |
+| nav | table | empty | Explicit focus links |
+| kind table | table | required | Exactly one named widget or group from [Widgets](widgets.md) |
+
+### `[elements.nav]`
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| up, down, left, right | string | absent | Existing target ID other than self |
+
+### `[elements.rect]`
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| anchor_min | number[2] | [0,0] | Lower fractions 0–1 |
+| anchor_max | number[2] | [1,1] | Upper fractions 0–1 |
+| pivot | number[2] | [0.5,0.5] | Position reference 0–1 |
+| offset_min, offset_max | number[2] | [0,0] | Finite canvas offsets |
+
 
 Each `[[assets]]` has one required `path`. Declare every referenced PNG image and TTF or OTF font here using virtual paths such as `"/ui/title.ttf"`. Refer to the same path in the widget. Asset type must match its use. Omit `font` for the built-in font.
 
@@ -69,3 +104,11 @@ id = "label"
 parent = "confirm"
 text = { string = "Continue", h_align = "center", v_align = "middle" }
 ```
+
+## Pitfalls
+
+Place canvas settings under `[canvas]`. A table following `[[elements]]` needs the `elements.` prefix to belong to that element. Avoid opening the same document twice unless you want separate instances.
+
+## See also
+
+[Widget and group tables](widgets.md) · [Canvas scripts](scripting-ui.md)

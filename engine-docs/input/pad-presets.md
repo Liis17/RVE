@@ -2,7 +2,7 @@
 
 Store a reusable timeline in a project `.rvepadpreset` TOML file.
 
-## Reference
+## Concepts
 
 Require `guid` (32 lowercase hexadecimal characters), nonblank `name`, `device` and `length` in seconds (greater than zero, at most 60). `keep_active` defaults to false. True holds the last frame until stopped or replaced. Collections default to empty. Unknown fields invalidate the file.
 
@@ -11,6 +11,67 @@ Require `guid` (32 lowercase hexadecimal characters), nonblank `name`, `device` 
 - `[[player_lights]]` needs `time` and `mask` (0–31).
 - `[[trigger_effects]]` needs `time`, `trigger` (`Left` or `Right`) and `mode`. Use [trigger fields](gamepads.md) for that mode. Unused `start`, `end`, `strength`, `frequency` and ten `zones` default to zero. Optional `last_zone` limits Feedback or Vibration to an inclusive end from `start` through 9.
 - Each list uses nondecreasing times in seconds from 0 through `length`. Invalid times or values reject the preset.
+
+## Reference
+
+### Document root
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| guid | string | required | 32 lowercase hex digits identifying the preset |
+| name | string | required | Nonblank display name |
+| device | string | required | Built-in or custom name |
+| length | number | required | Over 0 through 60 seconds |
+| keep_active | bool | false | Hold final frame |
+| custom | table | absent | Required only for custom devices |
+| tracks | table[] | [] | Continuous channels |
+| player_lights | table[] | [] | Light changes |
+| trigger_effects | table[] | [] | Trigger changes |
+
+### `[custom]`
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| name | string | required | Same as device |
+| icon | string | required | Nonblank icon |
+| capabilities | string[] | required | One or more known capabilities |
+| mapping | string | required | SDL GUID,name,bindings with three nonempty parts |
+
+### `[[tracks]]`
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| channel | string | required | One of the seven channels above, once per file |
+| keys | table[] | required | At least one key |
+
+### `[[tracks.keys]]`
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| time | number | required | 0 through length in seconds |
+| value | number | required | Normalized 0–1 output |
+| curve | string | Linear | Linear, Step or Smooth interpolation |
+
+### `[[player_lights]]`
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| time | number | required | 0 through length in seconds |
+| mask | integer | required | 0–31, bit zero at left |
+
+### `[[trigger_effects]]`
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| time | number | required | 0 through length in seconds |
+| trigger | string | required | Left or Right |
+| mode | string | required | Off, Feedback, Weapon, Vibration or Zones |
+| start | integer | 0 | 0–9, Weapon 2–7 |
+| end | integer | 0 | Weapon only, start + 1 through 8 |
+| last_zone | integer | absent | Feedback or Vibration, start through 9 |
+| strength | integer | 0 | 1–8 for Feedback, Weapon or Vibration |
+| frequency | integer | 0 | Vibration 1–255 Hz |
+| zones | integer[10] | all zero | Zones forces 0–8 |
 
 ## Examples
 
@@ -51,7 +112,7 @@ trigger = "Right"
 mode = "Off"
 ```
 
-Save the Lua version as `Assets/Impact.lua` and attach it as a lite script to one active scene object. Alternatively use the generated Rust project’s `Scripts/src/lib.rs`, build scripts and attach the heavy script `Impact`. See [Scripting](../scripting/README.md).
+Save the Lua version as `Assets/Impact.lua` and attach it as a lite script to one active scene object. Alternatively use the generated Rust project's `Scripts/src/lib.rs`, build scripts and attach the heavy script `Impact`. See [Scripting](../scripting/README.md).
 
 ```lua
 local Impact = {}
@@ -79,3 +140,11 @@ fn create(_: &Params) -> Result<Box<dyn Script>, String> {
 }
 rve_sdk::export_scripts! { "Impact" => create }
 ```
+
+## Pitfalls
+
+Keep times sorted within each list, including when alternating triggers. Omit custom fields for built-in devices.
+
+## See also
+
+[Output and capabilities](gamepads.md)

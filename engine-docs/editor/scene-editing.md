@@ -8,10 +8,18 @@ Use **GameObject** to create an empty object, Camera, Directional Light, Point L
 
 ## Reference
 
-1. Select objects in Hierarchy or Scene. Drag a Hierarchy entry onto a parent to organize the subtree. Copy and duplicate include descendants. Deleting a parent also deletes its descendants.
-2. Use Inspector for name, ID, active state, tag, layer and local Transform. Distinguish a display name from the ID used for references. Mark stationary objects Static. **Apply to children** extends the setting down the subtree. Clearing Static clears descendants. Change prefab static flags in the prefab.
-3. Choose **Move**, **Rotate** or **Scale**. Drag a handle along its axis. **Global** uses world axes and **Local** follows object orientation. **Snap** defaults to steps of 0.5 units, 15 degrees and 0.1 scale. Edit each step in the toolbar (minimum 0.001). Translation and rotation count steps from the grab point. Axis scaling rounds to multiples with a minimum of one step.
-4. Use **Add Component** for supported components. Existing sections expose fields, asset pickers and removal where permitted. Transform is required. Undo and redo scene edits through Edit. Save after checking Game.
+### Hierarchy
+
+Select objects in Hierarchy or Scene. Drag a Hierarchy entry onto a parent to organize the subtree. Copy and duplicate include descendants. Deleting a parent also deletes its descendants.
+### Inspector
+
+Use Inspector for name, ID, active state, tag, layer and local Transform. Distinguish a display name from the ID used for references. Mark stationary objects Static. **Apply to children** extends the setting down the subtree. Clearing Static clears descendants. Change prefab static flags in the prefab.
+### Transform tools
+
+Choose **Move**, **Rotate** or **Scale**. Drag a handle along its axis. **Global** uses world axes and **Local** follows object orientation. **Snap** defaults to steps of 0.5 units, 15 degrees and 0.1 scale. Edit each step in the toolbar (minimum 0.001). Translation and rotation count steps from the grab point. Axis scaling rounds to multiples with a minimum of one step.
+### Add Component
+
+Use **Add Component** for supported components. Existing sections expose fields, asset pickers and removal where permitted. Transform is required. Undo and redo scene edits through Edit. Save after checking Game.
 
 | Inspector area | What to check |
 |---|---|
@@ -26,6 +34,27 @@ Use **GameObject** to create an empty object, Camera, Directional Light, Point L
 | Lua Script / Rust Script | Select a Lua asset or enter the registered Rust script name and click Add. Set declared parameters on the object. Numeric sliders require two distinct finite bounds |
 
 ## Examples
+
+### Move the starter cube
+
+1. Select Cube in **Hierarchy**. In **Inspector**, change the Y position in **Transform** to 3.
+2. Choose **File → Save**. Check the transform under cube in main.rvescene.
+
+```toml
+[objects.transform]
+position = [0.0, 3.0, 0.0]
+```
+
+### Restore the jump binding
+
+1. In a copy of main.rvescene remove the existing Lua binding from Cube.
+2. Choose **Add Component → Lua Script**, select jump.lua, set height and duration and save. These values belong under the cube object.
+
+```toml
+[[objects.lite_scripts]]
+path = "/scripts/jump.lua"
+params = { height = 2.0, duration = 0.8 }
+```
 
 **Light a prop.** Open the starter scene, create a point light, set position to `(0, 3, 0)` and compare Game with the light enabled and disabled. Undo the last change and save.
 

@@ -2,6 +2,14 @@
 
 Start with the workspace tour or jump to a task.
 
+## Concepts
+
+Project files are shared. Layout and editor preferences belong to the current user.
+
+## Reference
+
+### Workflow guides
+
 - [Editor workspace](overview.md) — Launch options, exit codes and workspace tour.
 - [Projects and assets](projects.md) — Create, repair and reopen games, import assets and recover scenes.
 - [Scene editing and Inspector](scene-editing.md) — Hierarchy, Inspector, transforms, script bindings and undo.
@@ -15,3 +23,32 @@ Start with the workspace tour or jump to a task.
 - [Editor Settings](preferences.md) — Appearance, external tools, project cache and versions.
 - [Connect an agent to the editor](mcp-server.md) — Connect and authorize an agent.
 - [MCP tool reference](mcp-tools.md) — All 50 calls, arguments, results and examples.
+
+## Examples
+
+### Open a game
+
+1. Choose **File → Open Project…** and select Orbit.
+2. Double-click main.rvescene in **Project** and check **Hierarchy**.
+
+```text
+Orbit/Assets/scenes/main.rvescene
+```
+
+### Keep a practice copy
+
+1. Choose **File → Save As…** and save practice.rvescene beside main.rvescene.
+2. Move Cube in **Inspector** and choose **File → Save**. Both scenes remain on disk.
+
+```text
+Orbit/Assets/scenes/main.rvescene
+Orbit/Assets/scenes/practice.rvescene
+```
+
+## Pitfalls
+
+Play can show changes that have yet to reach disk. Save before exporting.
+
+## See also
+
+[SDK documentation](../README.md)

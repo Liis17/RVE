@@ -2,7 +2,13 @@
 
 Use Ctrl on Windows and Command on macOS for **Mod**. Numpad view reversal uses physical Ctrl on both platforms.
 
+## Concepts
+
+Focus determines the shortcut target. View changes move the editor camera. Object edits enter scene history and require a save.
+
 ## Reference
+
+### Keyboard and pointer controls
 
 | Input | Action |
 |---|---|
@@ -11,6 +17,8 @@ Use Ctrl on Windows and Command on macOS for **Mod**. Numpad view reversal uses 
 | Mod+C / Mod+V | Copy selected object subtrees / paste editor object data |
 | Mod+D / Delete / F2 | Duplicate / delete / rename |
 | Enter / Escape | Confirm a text edit where supported / clear scene selection in edit mode or cancel an active interaction |
+| Mod+C / Mod+X in Console | Copy selected log text |
+| Enter in the embedded Play command field | Submit the command |
 | Backquote | Toggle console |
 | Escape during captured Play | Release the cursor |
 | F / numpad decimal | Frame selection |
@@ -30,9 +38,25 @@ Use Ctrl on Windows and Command on macOS for **Mod**. Numpad view reversal uses 
 
 ## Examples
 
-**Inspect a prop.** Click the prop, press F, orbit with Alt+left drag and press numpad 7 to inspect from above.
+### Inspect without editing
 
-**Align a copy.** Select an object, press Mod+D, then W. Hold Mod and drag one axis two default steps for a one-unit offset. Undo with Mod+Z or save with Mod+S.
+1. Open the starter main.rvescene and select Cube in **Hierarchy**.
+2. Press F, then numpad 7. Orbit in **Scene** with Alt+left drag. The saved cube transform remains unchanged.
+
+```toml
+[objects.transform]
+position = [0.0, 1.0, 0.0]
+```
+
+### Move by two snap steps
+
+1. Select Cube, choose **Global**, turn **Snap** off and press W.
+2. Hold Mod while dragging the positive X handle two default steps. Use Mod+Z to check the original, Mod+Y to restore the move and Mod+S to save main.rvescene.
+
+```toml
+[objects.transform]
+position = [1.0, 1.0, 0.0]
+```
 
 ## Pitfalls
 

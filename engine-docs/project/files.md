@@ -8,7 +8,31 @@ A virtual path selects the same resource in loose development files and packed g
 
 ## Reference
 
+### Project root
+
+| Key | Type | Default | Meaning and validation (invalid values reject the file) |
+|---|---|---|---|
+| `project.rveproject` | TOML | required | Game settings |
+| `bootstrap.rves` | text | window defaults | Keep for export |
+| `Assets/` | directory | asset root | Use virtual names inside it |
+| `Scripts/` | directory | optional | Match heavy_scripts |
+
+### Virtual paths
+
+```text
+/models/cube.fbx
+scripts/jump.lua
+```
+
 New Project supplies `Assets/scenes/main.rvescene`, `Assets/models/cube.fbx`, `Assets/cameras/default.camerasettings`, `Assets/cameras/default.postprocess` and `Assets/scripts/jump.lua`. The Rust crate has `Scripts/Cargo.toml` and `Scripts/src/lib.rs`. A project using `HeavyScripts/` instead sets `heavy_scripts = "HeavyScripts"`. This is a disk directory relative to the project. Generated files include `.rve/sdk/rve-sdk/`, `.rve/target/`, `.rve/cargo-home/` and model and acoustics caches.
+
+### `[[prefabs]]`
+
+| Key | Type | Default | Meaning and validation (invalid values reject the file) |
+|---|---|---|---|
+| `path` | string | required | Unique virtual .rveprefab path |
+| `archive` | string | automatic | 1–64 ASCII letters, digits, _ or -, excluding base and shared |
+| `max_instances` | u32 | uncapped | Positive instance limit |
 
 Optional `prefabs.rveprefabs` beside the manifest is a TOML list of heavy prefabs. Missing means empty. Each `[[prefabs]]` requires a unique virtual `path` ending in `.rveprefab`. Optional `archive` uses 1–64 ASCII letters, digits, underscores or hyphens excluding `base` and `shared` regardless of case. Optional `max_instances` is a positive u32 instance limit. Omit it for no explicit cap. Invalid entries fail loading. The builder checks referenced prefabs and packages the list as `/rve/prefabs.toml`.
 

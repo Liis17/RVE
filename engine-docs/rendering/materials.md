@@ -8,6 +8,8 @@ Lit combines base color, metalness, roughness, surface detail and emission. Diel
 
 ## Reference
 
+### `.rvemat` root
+
 Declare each material path in the scene’s `[[assets]]`. Set `materials = ["/materials/stone.rvemat", ""]` under an existing object's `[objects.mesh_renderer]`. Entries follow model slot order. Empty strings leave slots without an override.
 
 | Material key | Type and default | Behavior |
@@ -18,6 +20,18 @@ Declare each material path in the scene’s `[[assets]]`. Set `materials = ["/ma
 | `double_sided` | Boolean false | Draw back faces too, useful for leaves at extra raster cost. |
 | `[properties]` | Empty table | Property names map to numbers, arrays or virtual texture paths. Omitted entries use shader defaults. |
 | `[texture_scales]` | Empty table | Texture property name to finite UV multiplier 0.01…100, default 1. Larger values repeat detail more often. |
+
+### `[properties]`
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| Shader property name | number, vector or path | shader default | Match the declared type and bounds. Texture values are virtual paths |
+
+### `[texture_scales]`
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| Texture property name | number | 1 | 0.01…100 multiplier on texture coordinates |
 
 ### Built-in Lit properties
 
@@ -49,12 +63,43 @@ All eight texture overrides are optional. Color images use sRGB decoding. Data m
 
 ### Surface shader format
 
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| [shader].lighting | string | lit | lit evaluates lighting, unlit skips light response |
+
+### `[[properties]]`
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| name | string | required | Unique GLSL identifier |
+| label | string | derived | Display name |
+| type | string | required | float, vec2, vec3, vec4, color or texture |
+| default | number, array or path | required for numbers | Finite matching value or optional texture path |
+| min | number | absent | Finite float lower bound |
+| max | number | absent | Finite float upper bound at least min |
+| color_space | string | srgb | Texture decoding, srgb or linear |
+| fallback | string | white | Texture substitute, white, black or normal |
+
 Start with TOML `[shader]`, optional `lighting="lit"` (default) or `"unlit"` for a light-independent surface. Add zero or more `[[properties]]` tables. A line containing only `---` separates the header from GLSL.
 
 * Required `name` is a unique GLSL identifier. Avoid reserved words, engine symbols and collisions with generated samplers. Optional `label` defaults to the name with underscores converted to spaces.
 * Required `type` accepts `"float"`, `"vec2"`, `"vec3"`, `"vec4"`, `"color"` (vec3) or `"texture"`. Up to 16 numeric and 8 texture properties. Numeric `default` is required, a finite scalar or an array of the declared length. Only float supports optional finite `min` and `max` bounds.
 * Texture `default` is an optional virtual path. Texture-only `color_space` is `"srgb"` (default) or `"linear"`. Texture-only `fallback` is `"white"` (default), `"black"` or `"normal"`. Call `sample_NAME(vec2 uv)` for a vec4 sample, replacing NAME with the property name.
-* Implement `void surface(inout Surface s)`. Read `vec2 uv`, `vec3 position` and `vec3 geometric_normal`. Set `vec3 albedo`, `normal`, `emissive` and float `opacity`, `metallic`, `roughness`, `occlusion` as needed. Numeric properties are available by name. Extra samples and per-fragment calculations affect every covered pixel.
+### `surface`
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| s | inout Surface | provided | Read geometry and write shading properties for this fragment |
+
+Returns no value. Invalid GLSL fails compilation. Implement `void surface(inout Surface s)`. Read `vec2 uv`, `vec3 position` and `vec3 geometric_normal`. Set `vec3 albedo`, `normal`, `emissive` and float `opacity`, `metallic`, `roughness`, `occlusion` as needed. Numeric properties are available by name. Extra samples and per-fragment calculations affect every covered pixel.
+
+### `sample_NAME`
+
+`vec4 sample_NAME(vec2 uv)` returns RGBA for the named texture or its fallback. An undeclared helper fails compilation.
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| uv | vec2 | required | Mesh texture coordinates, scaled by the material |
 
 ## Examples
 

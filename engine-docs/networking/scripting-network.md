@@ -17,22 +17,117 @@ Use the exact mode for logic that requires a live server. Offline mode has local
 
 ## Reference
 
-`Context::net(&self) -> Net<'_>` gives call-scoped access. In the tables, `net` means `ctx.net()`, `obj` is an `Object` such as `ctx.object()`, and `ctx` is the current script context. Every Rust method in the tables returns `Result<T, NetError>` with the success type T shown. Lua reads return the equivalent value, with `nil` for missing optional numbers and a 1-based table for a list. Lua writes return no values.
+### Context::net
 
-| Lua | Rust call | T and meaning |
-|---|---|---|
-| `rve.net.mode()` | `net.mode()` | `NetMode`, current role above |
-| `rve.net.is_server()` | `net.is_server()` | `bool`, local server authority |
-| `rve.net.is_client()` | `net.is_client()` | `bool`, player role above |
-| `rve.net.local_peer()` | `net.local_peer()` | `u32`, local number. Also returns 0 while the client number is unknown. |
-| `rve.net.peers()` | `net.peers()` | `Vec<u32>`, remote numbers only. Clients see the server, servers see connected clients. |
-| `rve.net.send(target, name, value [, options])` | `net.send(target, name, value, reliable)` | `()`, stage a global message |
-| `obj:net_id()` | `obj.net_id(ctx)` | `Option<u32>`, network number when registered |
-| `obj:net_owner()` | `obj.net_owner(ctx)` | `Option<u32>`, assigned peer if any |
-| `obj:is_owner()` | `obj.is_owner(ctx)` | `bool`, true only for a known matching local peer |
-| `obj:has_authority()` | `obj.has_authority(ctx)` | `bool`, true for live local-only objects, server roles, offline, or the assigned client under owner authority |
-| `obj:set_net_owner(peer)` | `obj.set_net_owner(ctx, peer)` | `()`, stage assignment of a `u32` peer to an object with identity. Server or host only, ignored offline after identity validation. |
-| `obj:net_send(name, value, target [, options])` | `obj.net_send(ctx, name, value, target, reliable)` | `()`, stage a message for scripts on the corresponding replicated object |
+`Context::net(&self) -> Net<'_>` gives call-scoped access. Below, `net` means `ctx.net()`, `obj` is an `Object` such as `ctx.object()`, and `ctx` is the current script context. Every Rust method below returns `Result<T, NetError>` with the success type T shown. Lua reads return the equivalent value, with `nil` for missing optional numbers and a 1-based table for a list. Lua writes return no values.
+
+### mode
+
+`rve.net.mode()` · `net.mode()`
+
+Success returns `NetMode`, current role above.
+
+### is_server
+
+`rve.net.is_server()` · `net.is_server()`
+
+Success returns `bool`, local server authority.
+
+### is_client
+
+`rve.net.is_client()` · `net.is_client()`
+
+Success returns `bool`, player role above.
+
+### local_peer
+
+`rve.net.local_peer()` · `net.local_peer()`
+
+Success returns `u32`, local number. Also returns 0 while the client number is unknown.
+
+### peers
+
+`rve.net.peers()` · `net.peers()`
+
+Success returns `Vec<u32>`, remote numbers only. Clients see the server, servers see connected clients.
+
+### send
+
+`rve.net.send(target, name, value [, options])` · `net.send(target, name, value, reliable)`
+
+| Parameter | Type and limits |
+|---|---|
+| `name` | UTF-8 string, at most 64 wire bytes |
+| `value` | Message value within the limits below |
+| `target` | Server, all or a peer number |
+| `options` | Lua table, reliable by default. Rust requires a boolean |
+
+Success returns `()`, stage a global message.
+
+### net_id
+
+`obj:net_id()` · `obj.net_id(ctx)`
+
+| Parameter | Type and limits |
+|---|---|
+| `ctx` | Current Rust callback context |
+
+Success returns `Option<u32>`, network number when registered.
+
+### net_owner
+
+`obj:net_owner()` · `obj.net_owner(ctx)`
+
+| Parameter | Type and limits |
+|---|---|
+| `ctx` | Current Rust callback context |
+
+Success returns `Option<u32>`, assigned peer if any.
+
+### is_owner
+
+`obj:is_owner()` · `obj.is_owner(ctx)`
+
+| Parameter | Type and limits |
+|---|---|
+| `ctx` | Current Rust callback context |
+
+Success returns `bool`, true only for a known matching local peer.
+
+### has_authority
+
+`obj:has_authority()` · `obj.has_authority(ctx)`
+
+| Parameter | Type and limits |
+|---|---|
+| `ctx` | Current Rust callback context |
+
+Success returns `bool`, true for live local-only objects, server roles, offline, or the assigned client under owner authority.
+
+### set_net_owner
+
+`obj:set_net_owner(peer)` · `obj.set_net_owner(ctx, peer)`
+
+| Parameter | Type and limits |
+|---|---|
+| `peer` | Peer number, `u32` |
+| `ctx` | Current Rust callback context |
+
+Success returns `()`, stage assignment of a `u32` peer to an object with identity. Server or host only, ignored offline after identity validation.
+
+### net_send
+
+`obj:net_send(name, value, target [, options])` · `obj.net_send(ctx, name, value, target, reliable)`
+
+| Parameter | Type and limits |
+|---|---|
+| `name` | UTF-8 string, at most 64 wire bytes |
+| `value` | Message value within the limits below |
+| `target` | Server, all or a peer number |
+| `options` | Lua table, reliable by default. Rust requires a boolean |
+| `ctx` | Current Rust callback context |
+
+Success returns `()`, stage a message for scripts on the corresponding replicated object.
 
 Rust object reads take `&Context<'_>`, writes take `&mut Context<'_>`. Lua reads on dead objects return `nil` or `false` and writes do nothing. Use a connected peer for assignment. Assigning 0 gives ownership to the server.
 
@@ -49,11 +144,35 @@ Rust object reads take `&Context<'_>`, writes take `&mut Context<'_>`. Lua reads
 
 Define any subset on the returned Lua table or implement the corresponding `Script` methods. They return no value. The sender or remote participant is `peer`. The disconnect reason is descriptive text.
 
-| Lua | Rust |
+### on_peer_connected
+
+`function Script:on_peer_connected(peer)` · `fn on_peer_connected(&mut self, ctx: &mut Context<'_>, peer: u32)`
+
+| Argument | Supplied by the host |
 |---|---|
-| `function Script:on_peer_connected(peer)` | `fn on_peer_connected(&mut self, ctx: &mut Context<'_>, peer: u32)` |
-| `function Script:on_peer_disconnected(peer, reason)` | `fn on_peer_disconnected(&mut self, ctx: &mut Context<'_>, peer: u32, reason: &str)` |
-| `function Script:on_net_message(peer, name, value)` | `fn on_net_message(&mut self, ctx: &mut Context<'_>, peer: u32, name: &str, value: &Value)` |
+| `peer` | Remote peer number, `u32` |
+| `ctx` | Current Rust callback context |
+
+### on_peer_disconnected
+
+`function Script:on_peer_disconnected(peer, reason)` · `fn on_peer_disconnected(&mut self, ctx: &mut Context<'_>, peer: u32, reason: &str)`
+
+| Argument | Supplied by the host |
+|---|---|
+| `peer` | Remote peer number, `u32` |
+| `ctx` | Current Rust callback context |
+| `reason` | String describing the disconnect |
+
+### on_net_message
+
+`function Script:on_net_message(peer, name, value)` · `fn on_net_message(&mut self, ctx: &mut Context<'_>, peer: u32, name: &str, value: &Value)`
+
+| Argument | Supplied by the host |
+|---|---|
+| `peer` | Remote peer number, `u32` |
+| `ctx` | Current Rust callback context |
+| `name` | Message name string |
+| `value` | Received payload, borrowed in Rust |
 
 Global messages reach every instance implementing the callback. Object messages reach only the addressed object's instances. A callback failure counts against the sending peer and leaves the instance available. Per update, each peer gets 256 inbound messages and 512 KiB of estimated data. Excess messages are dropped. Repeated errors are rate-limited to eight log entries per source per second with summaries.
 
@@ -88,6 +207,9 @@ Log the mode and remote peer count. Send a disposable object ping when the clien
 local Script = {}
 function Script:on_peer_connected(peer)
   rve.log_info(rve.net.mode() .. " peers=" .. #rve.net.peers())
+  rve.log_info("local=" .. rve.net.local_peer() .. " client=" .. tostring(rve.net.is_client()))
+  rve.log_info("id=" .. tostring(self.object:net_id()) .. " owner=" .. tostring(self.object:is_owner())
+    .. " authority=" .. tostring(self.object:has_authority()))
   if rve.net.mode() == "client" then
     self.object:net_send("ping", true, "server", {reliable = false})
   end
@@ -108,6 +230,10 @@ impl Script for Room {
     fn on_peer_connected(&mut self, ctx: &mut Context<'_>, _: u32) {
         if let (Ok(mode), Ok(peers)) = (ctx.net().mode(), ctx.net().peers()) {
             ctx.log_info(format!("{mode:?} peers={}", peers.len()));
+            let obj = ctx.object();
+            ctx.log_info(format!("local={:?} client={:?} id={:?} owner={:?} authority={:?}",
+                ctx.net().local_peer(), ctx.net().is_client(), obj.net_id(ctx),
+                obj.is_owner(ctx), obj.has_authority(ctx)));
             if mode == NetMode::Client {
                 if let Err(e) = ctx.object().net_send(
                     ctx, "ping", &Value::Bool(true), NetTarget::Server, false
@@ -143,8 +269,8 @@ function Script:on_peer_connected(peer)
   end
 end
 function Script:on_net_message(peer, name, value)
-  if type(value) `= "string" then return end
-  if name == "say" and rve.net.is_server() and peer `= 0
+  if type(value) ~= "string" then return end
+  if name == "say" and rve.net.is_server() and peer ~= 0
       and #value > 0 and #value <= 120 then
     rve.net.send("all", "line", peer .. "> " .. value)
   elseif name == "line" and peer == 0 then
@@ -202,6 +328,50 @@ fn create_room(_: &Params) -> Result<Box<dyn Script>, String> {
     Ok(Box::new(Room))
 }
 rve_sdk::export_scripts! { "Room" => create_room }
+```
+
+### One server-controlled avatar per connection
+
+Use a single Room instance. Register a ready `prefabs/player.rveprefab` on both machines with network identity and network transform on its root. Leave `interest_radius` at zero. Reserve IDs starting with `player-` for this script. The server creates one avatar per remote client and removes it on departure. The peer number in the ID does not grant ownership.
+
+Replace the Lua module or the `Room` implementation from the connection probe. For Rust keep the same factory and export.
+
+```lua
+local Room = {}
+function Room:on_peer_connected(peer)
+    if rve.net.is_server() then
+        rve.spawn("prefabs/player.rveprefab", { id = "player-" .. peer })
+    end
+end
+function Room:on_peer_disconnected(peer, reason)
+    if rve.net.is_server() then
+        local avatar = rve.find("player-" .. peer)
+        if avatar then rve.destroy(avatar) end
+    end
+end
+return Room
+```
+
+```rust
+use rve_sdk::{Context, Script};
+
+struct Room;
+
+impl Script for Room {
+    fn on_peer_connected(&mut self, ctx: &mut Context<'_>, peer: u32) {
+        if !ctx.net().is_server().unwrap_or(false) { return; }
+        let options = rve_sdk::SpawnOptions::new().id(&format!("player-{peer}"));
+        if ctx.spawn("prefabs/player.rveprefab", &options).is_none() {
+            ctx.log_warn(format!("Could not spawn player {peer}"));
+        }
+    }
+    fn on_peer_disconnected(&mut self, ctx: &mut Context<'_>, peer: u32, _: &str) {
+        if !ctx.net().is_server().unwrap_or(false) { return; }
+        if let Some(avatar) = ctx.find(&format!("player-{peer}")) {
+            if !avatar.destroy(ctx, 0.0) { ctx.log_warn("Avatar removal refused"); }
+        }
+    }
+}
 ```
 
 ## Pitfalls

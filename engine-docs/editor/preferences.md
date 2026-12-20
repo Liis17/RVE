@@ -2,7 +2,13 @@
 
 Open **Edit → Editor Settings…** for personal preferences and diagnostics. Game settings live in [Project Settings](project-settings.md).
 
+## Concepts
+
+Appearance settings persist in the personal settings.json file. Cache operations act on generated data for the current project.
+
 ## Reference
+
+### Settings tabs
 
 | Tab | Controls |
 |---|---|
@@ -16,6 +22,24 @@ Open **Edit → Editor Settings…** for personal preferences and diagnostics. G
 Window size, recent projects, dock layout, pinned tabs, the toolbar Process toggle and **Edit → Scene Navigation** are also remembered. Use **Window → Reset Layout** to restore the panel arrangement.
 
 ## Examples
+
+### Highlight focus
+
+1. Open **Edit → Editor Settings… → Appearance**. Set **Active panel border** to 4 px.
+2. Click **Scene**, then **Inspector**. Check that the border follows focus. The saved field is shown below.
+
+```json
+{"focus_border":4.0}
+```
+
+### Restore the standard width
+
+1. Set **Active panel border** to 2 px in **Appearance**.
+2. Click **Reset** beside **Active panel border color**. Check the corresponding settings.json fields.
+
+```json
+{"focus_border":2.0,"focus_border_color":null}
+```
 
 **Open a script externally.** Choose System default under External Tools. In the starter project select `Assets/scripts/jump.lua` and use Open in Editor. To target a particular detected application, select it and reopen the file.
 

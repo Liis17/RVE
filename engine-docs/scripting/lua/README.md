@@ -12,7 +12,8 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [Time, timers and console](time-and-console.md) — Schedule work and report diagnostics.
 - [World and objects](world-and-objects.md) — Find objects, edit hierarchy and transforms, and request scene transitions.
 - [Vector and quaternion math](math.md) — Compute directions and rotations with immutable userdata.
-- [Rendering components](components.md) — Control meshes, particles, lights, environments and cameras through object methods.
+- [Mesh visibility](components.md) — Inspect or toggle a mesh renderer.
+- [Rendering](rendering.md) — Control lights, cameras, environment, post-processing, screen shaders, LOD, particles and materials.
 - [Physics](physics.md) — Move bodies and character controllers, inspect overlaps and cast shapes.
 - [UI canvases and elements](ui.md) — Find controls, change their state and receive UI events.
 - [Input and gamepads](input.md) — Read one input snapshot and request bindings, cursor changes or device feedback.
@@ -24,10 +25,12 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 
 ### Functions A–Z
 
+Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox and errors](lifecycle.md#sandbox-and-errors).
+
 - [`rve.input.action_down`](input.md)
 - [`rve.input.action_pressed`](input.md)
 - [`rve.input.action_released`](input.md)
-- [`object:activate_camera`](components.md)
+- [`object:activate_camera`](rendering.md)
 - [`rve.active_camera`](world-and-objects.md)
 - [`object:active_in_hierarchy`](world-and-objects.md)
 - [`object:add_force`](physics.md)
@@ -94,16 +97,16 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [`rve.save.get`](saves.md)
 - [`object:get_animation_match`](animation.md)
 - [`object:get_audio_source`](audio.md)
-- [`object:get_camera_settings`](components.md)
+- [`object:get_camera_settings`](rendering.md)
 - [`object:get_collider`](physics.md)
 - [`element:get_color`](ui.md)
 - [`object:get_controller`](physics.md)
-- [`object:get_environment`](components.md)
+- [`object:get_environment`](rendering.md)
 - [`element:get_interactable`](ui.md)
-- [`object:get_light`](components.md)
-- [`object:get_lod`](components.md)
+- [`object:get_light`](rendering.md)
+- [`object:get_lod`](rendering.md)
 - [`object:get_overlaps`](physics.md)
-- [`object:get_post_process`](components.md)
+- [`object:get_post_process`](rendering.md)
 - [`element:get_rect`](ui.md)
 - [`object:get_rigid_body`](physics.md)
 - [`rve.audio.get_spatializer`](audio.md)
@@ -185,11 +188,11 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [`rve.physics.overlap_capsule`](physics.md)
 - [`rve.physics.overlap_sphere`](physics.md)
 - [`object:parent`](world-and-objects.md)
-- [`object:particles_emit`](components.md)
-- [`object:particles_is_playing`](components.md)
-- [`object:particles_play`](components.md)
-- [`object:particles_restart`](components.md)
-- [`object:particles_stop`](components.md)
+- [`object:particles_emit`](rendering.md)
+- [`object:particles_is_playing`](rendering.md)
+- [`object:particles_play`](rendering.md)
+- [`object:particles_restart`](rendering.md)
+- [`object:particles_stop`](rendering.md)
 - [`rve.net.peers`](network.md)
 - [`rve.dialog.pick_folder`](platform.md)
 - [`rve.audio.play`](audio.md)
@@ -211,8 +214,8 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [`rve.console.register`](time-and-console.md)
 - [`rve.input.reset_bindings`](input.md)
 - [`rve.dialog.save_file`](platform.md)
-- [`object:screen_shader`](components.md)
-- [`object:screen_shader_count`](components.md)
+- [`object:screen_shader`](rendering.md)
+- [`object:screen_shader_count`](rendering.md)
 - [`rve.window.screenshot`](platform.md)
 - [`object:script`](lifecycle.md)
 - [`ref:send`](lifecycle.md)
@@ -229,7 +232,7 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [`object:set_animation_weight`](animation.md)
 - [`object:set_audio_source`](audio.md)
 - [`object:set_bone_offset`](animation.md)
-- [`object:set_camera_settings`](components.md)
+- [`object:set_camera_settings`](rendering.md)
 - [`object:set_collider`](physics.md)
 - [`object:set_collider_enabled`](physics.md)
 - [`element:set_color`](ui.md)
@@ -239,7 +242,7 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [`rve.input.set_cursor_visible`](input.md)
 - [`self.script:set_enabled`](lifecycle.md)
 - [`ref:set_enabled`](lifecycle.md)
-- [`object:set_environment`](components.md)
+- [`object:set_environment`](rendering.md)
 - [`object:set_foot_ik`](animation.md)
 - [`rve.window.set_fullscreen`](platform.md)
 - [`rve.audio.set_group_effects`](audio.md)
@@ -250,18 +253,18 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [`rve.ui.set_language`](ui.md)
 - [`object:set_layer`](world-and-objects.md)
 - [`canvas:set_layer`](ui.md)
-- [`object:set_light`](components.md)
-- [`object:set_lod_distances`](components.md)
-- [`object:set_material`](components.md)
-- [`object:set_material_params`](components.md)
+- [`object:set_light`](rendering.md)
+- [`object:set_lod_distances`](rendering.md)
+- [`object:set_material`](rendering.md)
+- [`object:set_material_params`](rendering.md)
 - [`object:set_net_owner`](network.md)
 - [`element:set_options`](ui.md)
 - [`rve.audio.set_param`](audio.md)
 - [`object:set_parent`](world-and-objects.md)
-- [`object:set_post_process`](components.md)
+- [`object:set_post_process`](rendering.md)
 - [`element:set_rect`](ui.md)
 - [`object:set_rigid_body`](physics.md)
-- [`object:set_screen_shader`](components.md)
+- [`object:set_screen_shader`](rendering.md)
 - [`object:set_sound_param`](audio.md)
 - [`object:set_sound_volume`](audio.md)
 - [`rve.audio.set_spatializer`](audio.md)
@@ -299,3 +302,41 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [`object:world_matrix`](world-and-objects.md)
 - [`rve.console.write`](time-and-console.md)
 - [`rve.fs.write`](platform.md)
+
+## Examples
+
+Save either class in `Assets/scripts/probe.lua` and [attach it](lifecycle.md) as `/scripts/probe.lua`. First confirm startup, then inspect the owner.
+
+```lua
+return {on_start=function(self) print("Ready") end}
+```
+
+```lua
+local S = {}
+function S:on_start()
+  for _,key in ipairs(self.object:components()) do print(self.object.name,key) end
+end
+return S
+```
+
+For the same startup check in the [Rust SDK](../rust/README.md), replace the Probe implementation in `Scripts/src/lib.rs`.
+
+```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        ctx.log_info("Ready");
+    }
+}
+```
+
+## Pitfalls
+
+Run scene operations inside callbacks. A missing result can be nil, while a disabled flag is false. Test explicitly when the distinction matters.
+
+## See also
+
+[Script concepts](../README.md) · [Rust reference](../rust/README.md)

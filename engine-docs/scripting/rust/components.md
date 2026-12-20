@@ -4,6 +4,10 @@ Read before editing to preserve unrelated fields. Attach a mesh for the visibili
 
 `CameraSettings::default()` uses a 60 degree field of view, near and far planes of 0.1 and 1000, render scale 1, clear RGB [0.1, 0.1, 0.12], exposure 0 EV, FXAA and ACES. Conversion from `abi::RveCameraSettings` is fallible. Unknown enum codes return `Err(())`.
 
+## Concepts
+
+Use the object handle to address a component on a specific scene instance. Read its current value before staging a change.
+
 ## Reference
 
 ### AntiAliasing
@@ -11,6 +15,16 @@ Read before editing to preserve unrelated fields. Attach a mesh for the visibili
 Camera anti-aliasing mode supported by the renderer.
 
 ```rust
+use rve_sdk::abi::{
+    RVE_ANTI_ALIASING_DLSS,
+    RVE_ANTI_ALIASING_FSR,
+    RVE_ANTI_ALIASING_FXAA,
+    RVE_ANTI_ALIASING_NONE,
+    RVE_ANTI_ALIASING_TAA,
+};
+
+#[derive(Default)]
+#[repr(u32)]
 pub enum AntiAliasing {
     /// FXAA 3.11 quality output pass.
     #[default]
@@ -34,6 +48,10 @@ Converts a stable ABI code into a supported anti-aliasing mode.
 pub const fn from_code(code: u32) -> Option<Self>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `code` | `u32` | Required |
+
 ### AntiAliasing::code
 
 Returns the stable ABI code for this mode.
@@ -47,6 +65,14 @@ pub const fn code(self) -> u32;
 HDR-to-display tone mapping operator.
 
 ```rust
+use rve_sdk::abi::{
+    RVE_TONEMAPPER_ACES,
+    RVE_TONEMAPPER_NEUTRAL,
+    RVE_TONEMAPPER_NONE,
+};
+
+#[derive(Default)]
+#[repr(u32)]
 pub enum Tonemapper {
     /// ACES fitted curve.
     #[default]
@@ -66,6 +92,10 @@ Converts a stable ABI code into a supported tonemapper.
 pub const fn from_code(code: u32) -> Option<Self>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `code` | `u32` | Required |
+
 ### Tonemapper::code
 
 Returns the stable ABI code for this tonemapper.
@@ -79,6 +109,8 @@ pub const fn code(self) -> u32;
 Flattened projection, render, and color settings for one scene camera.
 
 ```rust
+use rve_sdk::{AntiAliasing, Tonemapper};
+
 pub struct CameraSettings {
     /// Perspective field of view in degrees, measured on the narrow window side.
     pub fov_deg: f32,
@@ -152,6 +184,12 @@ Starts `motion` on this object's `animator` with a crossfade and optional loop a
 pub fn play_animation(&self, ctx: &mut Context<'_>, motion: &str, options: PlayAnimationOptions<'_>) -> Result<(), AnimationError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `motion` | `&str` | Required |
+| `options` | `PlayAnimationOptions<'_>` | Required |
+
 ### Object::set_animation_weight
 
 Sets the manual weight of one motion; the other motions keep their weights.
@@ -159,6 +197,13 @@ Sets the manual weight of one motion; the other motions keep their weights.
 ```rust
 pub fn set_animation_weight(&self, ctx: &mut Context<'_>, motion: &str, weight: f32, fade: f32) -> Result<(), AnimationError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `motion` | `&str` | Required |
+| `weight` | `f32` | Required |
+| `fade` | `f32` | Required |
 
 ### Object::set_animation_parameter
 
@@ -168,6 +213,12 @@ Sets one blend tree parameter on this object's animator.
 pub fn set_animation_parameter(&self, ctx: &mut Context<'_>, name: &str, value: f32) -> Result<(), AnimationError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `name` | `&str` | Required |
+| `value` | `f32` | Required |
+
 ### Object::set_animation_speed
 
 Sets the speed of this object's animator; zero freezes all motions.
@@ -175,6 +226,11 @@ Sets the speed of this object's animator; zero freezes all motions.
 ```rust
 pub fn set_animation_speed(&self, ctx: &mut Context<'_>, speed: f32) -> Result<(), AnimationError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `speed` | `f32` | Required |
 
 ### Object::stop_animation
 
@@ -184,6 +240,10 @@ Stops every motion of this object's animator at once.
 pub fn stop_animation(&self, ctx: &mut Context<'_>) -> Result<(), AnimationError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+
 ### Object::camera_settings
 
 Returns this object's camera settings, or `None` if it is not a camera or the host does not provide ABI v2 camera callbacks.
@@ -191,6 +251,10 @@ Returns this object's camera settings, or `None` if it is not a camera or the ho
 ```rust
 pub fn camera_settings(&self, ctx: &Context<'_>) -> Option<CameraSettings>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Object::set_camera_settings
 
@@ -200,6 +264,11 @@ Stages this object's camera settings. Returns false when the host lacks ABI v2 c
 pub fn set_camera_settings(&self, ctx: &mut Context<'_>, settings: CameraSettings) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `settings` | `CameraSettings` | Required |
+
 ### Object::post_process
 
 Returns this camera's post-process settings in the flat ABI v12 layout. `None` when the object is not a camera or the host does not provide ABI v12 post-process callbacks.
@@ -207,6 +276,10 @@ Returns this camera's post-process settings in the flat ABI v12 layout. `None` w
 ```rust
 pub fn post_process(&self, ctx: &Context<'_>) -> Option<RvePostProcessSettings>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Object::set_post_process
 
@@ -216,6 +289,11 @@ Stages this camera's post-process settings. Returns false when the host lacks AB
 pub fn set_post_process(&self, ctx: &mut Context<'_>, settings: &RvePostProcessSettings) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `settings` | `&RvePostProcessSettings` | Required |
+
 ### Object::screen_shader_count
 
 Number of screen shader slots of this camera; `None` when the object is not a camera or the host does not provide ABI v14 callbacks.
@@ -223,6 +301,10 @@ Number of screen shader slots of this camera; `None` when the object is not a ca
 ```rust
 pub fn screen_shader_count(&self, ctx: &Context<'_>) -> Option<u32>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Object::screen_shader
 
@@ -232,6 +314,11 @@ Returns one screen shader slot (zero-based). `None` when the slot does not exist
 pub fn screen_shader(&self, ctx: &Context<'_>, slot: u32) -> Option<RveScreenShaderState>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+| `slot` | `u32` | Required |
+
 ### Object::set_screen_shader
 
 Stages enabled flag and parameters of one screen shader slot (zero-based). Returns false when the host lacks ABI v14 callbacks, the object is not a camera or the slot does not exist.
@@ -240,6 +327,12 @@ Stages enabled flag and parameters of one screen shader slot (zero-based). Retur
 pub fn set_screen_shader(&self, ctx: &mut Context<'_>, slot: u32, state: &RveScreenShaderState) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `slot` | `u32` | Required |
+| `state` | `&RveScreenShaderState` | Required |
+
 ### Object::activate_camera
 
 Stages this object as the active scene camera.
@@ -247,6 +340,10 @@ Stages this object as the active scene camera.
 ```rust
 pub fn activate_camera(&self, ctx: &mut Context<'_>) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### LightKind
 
@@ -289,6 +386,11 @@ Reads one light of the given kind, or `None` when the object has no such light.
 pub fn light(&self, ctx: &Context<'_>, kind: LightKind) -> Option<abi::RveLightState>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+| `kind` | `LightKind` | Required |
+
 ### Object::set_light
 
 Writes one light of the given kind, including the object's enabled flag.
@@ -296,6 +398,12 @@ Writes one light of the given kind, including the object's enabled flag.
 ```rust
 pub fn set_light(&self, ctx: &mut Context<'_>, kind: LightKind, light: &abi::RveLightState) -> Result<(), ComponentError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `kind` | `LightKind` | Required |
+| `light` | `&abi::RveLightState` | Required |
 
 ### Object::mesh_visible
 
@@ -305,6 +413,10 @@ Whether the mesh renderer is drawn; `None` without a mesh renderer.
 pub fn mesh_visible(&self, ctx: &Context<'_>) -> Option<bool>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::set_mesh_visible
 
 Shows or hides the mesh renderer. Hidden meshes leave the frame.
@@ -312,6 +424,11 @@ Shows or hides the mesh renderer. Hidden meshes leave the frame.
 ```rust
 pub fn set_mesh_visible(&self, ctx: &mut Context<'_>, visible: bool) -> Result<(), ComponentError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `visible` | `bool` | Required |
 
 ### Object::set_mesh_material_params
 
@@ -321,6 +438,11 @@ Replaces the material factors that have their `has_*` flag set.
 pub fn set_mesh_material_params(&self, ctx: &mut Context<'_>, params: &abi::RveMeshMaterialParams) -> Result<(), ComponentError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `params` | `&abi::RveMeshMaterialParams` | Required |
+
 ### Object::set_mesh_wetness
 
 Overrides Lit wetness on all parts; finite values are clamped to [0, 1]. No asset reload.
@@ -328,6 +450,11 @@ Overrides Lit wetness on all parts; finite values are clamped to [0, 1]. No asse
 ```rust
 pub fn set_mesh_wetness(&self, ctx: &mut Context<'_>, value: f32) -> Result<(), ComponentError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `value` | `f32` | Required |
 
 ### Object::set_mesh_ripple_strength
 
@@ -337,6 +464,11 @@ Overrides ripple strength on the Lit water film. Finite values clamp to [0, 1]. 
 pub fn set_mesh_ripple_strength(&self, ctx: &mut Context<'_>, value: f32) -> Result<(), ComponentError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `value` | `f32` | Required |
+
 ### Object::set_material_path
 
 Replaces the material of every mesh part with the scene's `.rvemat` at `path`. The path must be declared in `[[assets]]`; otherwise the host refuses the call.
@@ -344,6 +476,11 @@ Replaces the material of every mesh part with the scene's `.rvemat` at `path`. T
 ```rust
 pub fn set_material_path(&self, ctx: &mut Context<'_>, path: &str) -> Result<(), ComponentError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `path` | `&str` | Required |
 
 ### Object::particles_playing
 
@@ -353,6 +490,10 @@ Whether the emitter is spawning particles; `None` without a particle emitter.
 pub fn particles_playing(&self, ctx: &Context<'_>) -> Option<bool>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::set_particles_playing
 
 Starts or stops particle spawning; live particles keep simulating.
@@ -360,6 +501,11 @@ Starts or stops particle spawning; live particles keep simulating.
 ```rust
 pub fn set_particles_playing(&self, ctx: &mut Context<'_>, playing: bool) -> Result<(), ComponentError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `playing` | `bool` | Required |
 
 ### Object::restart_particles
 
@@ -369,6 +515,10 @@ Restarts the emitter cycle at the end of the current frame.
 pub fn restart_particles(&self, ctx: &mut Context<'_>) -> Result<(), ComponentError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+
 ### Object::emit_particles
 
 Emits `count` particles at once (`1..=RVE_MAX_PARTICLE_BURST`).
@@ -376,6 +526,11 @@ Emits `count` particles at once (`1..=RVE_MAX_PARTICLE_BURST`).
 ```rust
 pub fn emit_particles(&self, ctx: &mut Context<'_>, count: u32) -> Result<(), ComponentError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `count` | `u32` | Required |
 
 ### Object::environment
 
@@ -385,6 +540,10 @@ Reads the environment intensity and sky; `None` without an environment component
 pub fn environment(&self, ctx: &Context<'_>) -> Option<abi::RveEnvironmentState>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::set_environment
 
 Writes the environment intensity and, when `has_sky` is set, the procedural sky.
@@ -392,6 +551,11 @@ Writes the environment intensity and, when `has_sky` is set, the procedural sky.
 ```rust
 pub fn set_environment(&self, ctx: &mut Context<'_>, state: &abi::RveEnvironmentState) -> Result<(), ComponentError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `state` | `&abi::RveEnvironmentState` | Required |
 
 ### Object::lod
 
@@ -401,6 +565,10 @@ Reads LOD distances (at most `MAX_LOD_READ` levels) and the cull distance.
 pub fn lod(&self, ctx: &Context<'_>) -> Option<(Vec<f32>, Option<f32>)>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::set_lod
 
 Replaces the LOD distances (one per level) and the optional cull distance.
@@ -409,11 +577,21 @@ Replaces the LOD distances (one per level) and the optional cull distance.
 pub fn set_lod(&self, ctx: &mut Context<'_>, distances: &[f32], cull_distance: Option<f32>) -> Result<(), ComponentError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `distances` | `&[f32]` | Required |
+| `cull_distance` | `Option<f32>` | Pass `None` to omit |
+
 ## Examples
 
 Use the [Probe crate](getting-started.md) and replace its entire `impl Script for Probe` in `Scripts/src/lib.rs` with either implementation. Keep the factory, imports and export.
 
 ```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
 impl Script for Probe {
     fn on_start(&mut self, ctx: &mut Context<'_>) {
         let _ = ctx.object().set_mesh_visible(ctx, false);
@@ -422,6 +600,10 @@ impl Script for Probe {
 ```
 
 ```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
 impl Script for Probe {
     fn on_start(&mut self, ctx: &mut Context<'_>) {
         let obj = ctx.object();
@@ -433,6 +615,31 @@ impl Script for Probe {
     }
 }
 ```
+
+Attach to a particle system. Space stops an active effect or restarts a stopped one.
+
+```rust
+use rve_sdk::{Context, Key, Script};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_update(&mut self, ctx: &mut Context<'_>, _: f32) {
+        if !ctx.input().key_pressed(Key::Space) { return; }
+        let obj = ctx.object();
+        let change = match obj.particles_playing(ctx) {
+            Some(true) => obj.set_particles_playing(ctx, false),
+            Some(false) => obj.restart_particles(ctx),
+            None => return,
+        };
+        if let Err(e) = change { ctx.log_warn(e.to_string()); }
+    }
+}
+```
+
+## Pitfalls
+
+Handle a missing component separately from a false flag. A successful write can still be discarded if the callback fails.
 
 ## See also
 

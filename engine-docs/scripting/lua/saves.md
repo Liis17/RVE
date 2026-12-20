@@ -2,13 +2,93 @@
 
 Read and stage persistent game data and migrate older versions.
 
+## Concepts
+
+Writes are staged. Reads see earlier changes in the same callback. The serialized save holds up to 4096 keys and 1 MiB. See [script concepts](../README.md) for migration configuration.
+
 ## Reference
 
-`rve.save.set(key,value)` assigns a [message value](lifecycle.md). `rve.save.get(key) → value?` returns nil for missing data. `rve.save.has(key) → boolean`, `rve.save.keys() → string[]`, `rve.save.delete(key) → boolean` test, enumerate and remove entries. `rve.save.flush()` requests persistence. Use keys of 1–128 UTF-8 bytes without control characters. The serialized save is limited to 4096 keys and 1 MiB. Reads in the same callback see staged changes. Deletion returns whether the key existed. Invalid writes raise errors.
+### `rve.save.set`
 
-`rve.asset(path) → userdata` validates a virtual path and preserves asset type. A top-level saved asset reads back as opaque userdata. Ordinary script parameters expose asset paths as strings. Object values need IDs and resolve to objects or nil.
+`rve.save.set(key, value)`
 
-For a [configured migration](../README.md), return a table with `migrate(from_version,values) → values` (dot syntax). The host calls once per version step in a separate environment without `rve`. Preserve opaque object and asset values. A failed migration leaves the original file untouched.
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| `key` | string | required | 1–128 UTF-8 bytes without controls |
+| `value` | message | required | see lifecycle |
+
+Stages a replacement or insertion. Returns nothing. Invalid keys or attempts outside a callback raise errors. Invalid payloads or excess size raise errors.
+
+### `rve.save.get`
+
+`rve.save.get(key)`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| `key` | string | required | UTF-8 |
+
+Returns the value or nil for a missing key or unresolved object. Lookup accepts any UTF-8 string, including an empty string. Invalid UTF-8 or calls outside a callback raise errors.
+
+### `rve.save.has`
+
+`rve.save.has(key)`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| `key` | string | required | 1–128 UTF-8 bytes without controls |
+
+Returns whether a key exists, even if its saved object cannot resolve. Invalid keys or attempts outside a callback raise errors.
+
+### `rve.save.keys`
+
+`rve.save.keys()`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| None | — | — | — |
+
+Returns a sorted string array including staged additions and excluding deletions. Requires an active callback.
+
+### `rve.save.delete`
+
+`rve.save.delete(key)`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| `key` | string | required | 1–128 UTF-8 bytes without controls |
+
+Stages removal and returns true if the key existed. Missing keys give false. Invalid keys or attempts outside a callback raise errors.
+
+### `rve.save.flush`
+
+`rve.save.flush()`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| None | — | — | — |
+
+Requests persistence and returns nothing. A read-only call raises an error. Success does not confirm disk I/O.
+
+### `rve.asset`
+
+`rve.asset(path)`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| `path` | string | required | virtual asset path |
+
+Returns opaque userdata preserving the asset type across a save. Invalid paths raise errors.
+
+### `migrate`
+
+`migrate(from_version, values)`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| `from_version` | integer | required | current schema version |
+| `values` | table | required | save entries |
+
+Return the complete replacement table for the next version. The host calls the function with dot syntax once per version step, in a separate environment without `rve`. Migration failure leaves the original file untouched.
 
 ## Examples
 
@@ -52,6 +132,39 @@ return {
   end
 }
 ```
+
+Save as `Assets/scripts/saves3.lua` and attach it to a scene object using the [lite script setup](lifecycle.md). Upgrade a legacy icon key and inspect the resulting keys. Supply `/icons/star.png` in Assets.
+
+```lua
+local S = {}
+function S:on_start()
+  local save = rve.save
+  if not save.has("icon") then
+    save.set("icon",rve.asset("/icons/star.png"))
+  end
+  if save.delete("old_icon") then save.flush() end
+  for _,key in ipairs(save.keys()) do print(key) end
+end
+return S
+```
+
+In the [Rust SDK](../rust/README.md) Probe example, replace the Script implementation in `Scripts/src/lib.rs` with this one.
+
+```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        if let Ok(true) = ctx.save().has("icon") { ctx.log_info("Icon saved"); }
+    }
+}
+```
+
+## Pitfalls
+
+Use [message values](lifecycle.md). Object references need IDs. Preserve opaque assets and objects during migration. Ordinary asset parameters are strings, whereas a saved top-level asset reads back as userdata.
 
 ## See also
 

@@ -2,19 +2,116 @@
 
 Use a directional light for sunlight, point lights for bulbs and spots for focused beams. An environment supplies image-based lighting and an optional visible sky.
 
-## Reference
+## Concepts
 
 A scene allows at most one directional light and one environment. Declare any HDR path in `[[assets]]`. Add the following tables under scene objects. Use finite nonnegative linear RGB triples and finite numbers. Invalid ranges fail validation.
 
-| Component | Fields and defaults | Visual effect and cost |
-|---|---|---|
-| `[objects.directional_light]` | `color=[1,1,1]`, `ambient=[0.15,0.15,0.15]`, `shadows=false`, positive `shadow_distance=100`, integer `shadow_cascades=4` in 1…4 | Rotation aims parallel light. Ambient fills dark areas. More cascades render more shadow views. Increasing distance spreads detail over more ground. |
-| `[objects.point_light]` | `color=[1,1,1]`, nonnegative `intensity=1`, positive `range=10`, `shadows=false` | Radiates from world position. Larger ranges affect more pixels. Shadows need six faces. |
-| `[objects.spot_light]` | Same local fields plus 0 < `inner_angle_deg=20` ≤ `outer_angle_deg=30` ≤ 90 | Cone along transformed −Z. Intensity fades between angles. One shadow view. |
-| `[objects.environment]` | Nonnegative `intensity=1`, Boolean `skybox=true`. Specify exactly one of `hdr` (virtual Radiance HDR panorama path) or `procedural` (table below). | Intensity scales illumination. Disable skybox to hide the background while retaining lighting. Environment preparation and reflection sampling cost GPU work. |
-| `[objects.environment.procedural]` | All required. RGB `zenith_color`, `horizon_color`, `ground_color`, `sun_size_deg` in (0,180], nonnegative `sun_intensity` | Sky gradient from overhead to below the horizon and a sun disc. |
-
 Up to 1024 local lights are selected for rendering. Local shadows share 32 layers. Requests that cannot fit can leave a light unshadowed. A range below 0.001 scene units also disables local shadows.
+
+## Reference
+
+### `[objects.directional_light]`
+
+Rotation aims parallel rays. More cascades require more shadow views.
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| color | RGB | [1,1,1] | Nonnegative direct light |
+| ambient | RGB | [0.15,0.15,0.15] | Nonnegative fill |
+| shadows | bool | false | Render cascades |
+| shadow_distance | number | 100 | Positive coverage distance. Larger values spread detail over more ground |
+| shadow_cascades | integer | 4 | 1…4 shadow views |
+
+### `[objects.point_light]`
+
+Radiates from the world position. Shadows consume six layers.
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| color | RGB | [1,1,1] | Nonnegative linear light color |
+| intensity | number | 1 | Nonnegative brightness |
+| range | number | 10 | Positive radius. Larger radii affect more pixels |
+| shadows | bool | false | Request shadow rendering |
+
+### `[objects.spot_light]`
+
+Aims along transformed −Z. Shadows consume one layer.
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| color | RGB | [1,1,1] | Nonnegative linear light color |
+| intensity | number | 1 | Nonnegative brightness |
+| range | number | 10 | Positive radius. Larger radii affect more pixels |
+| shadows | bool | false | Request shadow rendering |
+| inner_angle_deg | number | 20 | Positive full-strength cone angle up to outer_angle_deg |
+| outer_angle_deg | number | 30 | At least inner_angle_deg and at most 90. Falloff ends here |
+
+### `[objects.environment]`
+
+Choose exactly one source. Preparing the environment and sampling reflections add GPU work.
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| hdr | string | absent | Declared virtual Radiance HDR panorama path |
+| procedural | table | absent | Generated gradient and sun |
+| intensity | number | 1 | Nonnegative illumination multiplier |
+| skybox | bool | true | Show the background. False retains lighting |
+
+### `[objects.environment.procedural]`
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| zenith_color | RGB | required | Nonnegative overhead color |
+| horizon_color | RGB | required | Nonnegative horizon color |
+| ground_color | RGB | required | Nonnegative lower hemisphere |
+| sun_size_deg | number | required | (0,180] disc size |
+| sun_intensity | number | required | Nonnegative disc brightness |
+
+Lua uses `inner_angle` and `outer_angle` in degrees. Rust uses degree suffixes. Pass the current script context by shared reference for reads and mutable reference for writes.
+
+### get_light / light
+
+`object:get_light()` · `object.light(ctx, kind)`
+
+| Input | Type, default and limits |
+|---|---|
+| Receiver | Live object with the relevant component. Required. |
+| Result or action | Light table / RveLightState. Lua searches directional, point, then spot. Rust selects LightKind::Directional, Point or Spot. |
+
+Returns the indicated value or `nil` / `None` when unavailable.
+
+### set_light / set_light
+
+`object:set_light(table)` · `object.set_light(ctx, kind, &state)`
+
+| Input | Type, default and limits |
+|---|---|
+| Receiver | Live object with the relevant component. Required. |
+| `table` | Update an existing light of the same kind. Use a Lua patch or a complete RveLightState and matching LightKind. The enabled flag controls the object. |
+
+Lua returns true on success, false for a stale object and can raise on invalid input or missing components. Rust returns `Result<(), ComponentError>` with `Unavailable` or `Rejected` on failure.
+
+### get_environment / environment
+
+`object:get_environment()` · `object.environment(ctx)`
+
+| Input | Type, default and limits |
+|---|---|
+| Receiver | Live object with the relevant component. Required. |
+| Result or action | Environment table / RveEnvironmentState with intensity and optional procedural sky. |
+
+Returns the indicated value or `nil` / `None` when unavailable.
+
+### set_environment / set_environment
+
+`object:set_environment(table)` · `object.set_environment(ctx, &state)`
+
+| Input | Type, default and limits |
+|---|---|
+| Receiver | Live object with the relevant component. Required. |
+| `table` | Patch nonnegative intensity or procedural sky. Rust takes RveEnvironmentState with has_sky and RveProceduralSky. |
+
+Lua returns true on success, false for a stale object and can raise on invalid input or missing components. Rust returns `Result<(), ComponentError>` with `Unavailable` or `Rejected` on failure.
 
 ## Examples
 
@@ -79,6 +176,43 @@ To light the same scene from a captured panorama put it in `Assets/skies/courtya
 hdr = "/skies/courtyard.hdr"
 skybox = false
 ```
+
+For a dusk transition attach `Assets/scripts/dusk.lua` as a Lite script after declaring `/scripts/dusk.lua` in scene assets. Use the outdoor rig above.
+
+```lua
+local Script = {}
+function Script:on_start()
+    local lamp = rve.find("lamp")
+    local sky = rve.find("sky")
+    if lamp and lamp:get_light() then lamp:set_light({intensity = 50}) end
+    if sky and sky:get_environment() then sky:set_environment({intensity = 0.3}) end
+end
+return Script
+```
+
+Or call `dusk(ctx)` from the Rust start callback.
+
+```rust
+fn dusk(ctx: &mut rve_sdk::Context<'_>) {
+    use rve_sdk::LightKind;
+    if let Some(lamp) = ctx.find("lamp") {
+        if let Some(mut state) = lamp.light(ctx, LightKind::Point) {
+            state.intensity = 50.0;
+            let _ = lamp.set_light(ctx, LightKind::Point, &state);
+        }
+    }
+    if let Some(sky) = ctx.find("sky") {
+        if let Some(mut state) = sky.environment(ctx) {
+            state.intensity = 0.3;
+            let _ = sky.set_environment(ctx, &state);
+        }
+    }
+}
+```
+
+## Pitfalls
+
+Five shadowed point lights consume 30 layers, leaving room for two spots. If a light illuminates objects but casts no shadow, check its range and the shared layer budget. When switching to HDR, remove the procedural table.
 
 ## See also
 

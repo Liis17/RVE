@@ -8,6 +8,8 @@ A listen server runs the game and accepts remote clients. A dedicated server run
 
 ## Reference
 
+### [network]
+
 All keys in the optional `[network]` table of `project.rveproject` are optional. Invalid ranges fail project validation even when networking is disabled.
 
 | Key | Default | Accepted value and effect |
@@ -30,17 +32,77 @@ rve-player --connect IP:PORT (--server-fingerprint HEX | --insecure-no-pin) [--p
 
 The player also accepts the common project, scripts and frame options. Supply each option once. Unknown options, missing values and incompatible combinations fail argument parsing.
 
-| Option | Meaning |
+### --project
+
+| Syntax | Value, default and restrictions |
 |---|---|
 | `--project DIR` | Use a development project directory. Omit for the packaged layout. |
+
+### --scripts
+
+| Syntax | Value, default and restrictions |
+|---|---|
 | `--scripts PATH` | Override the game’s heavy script dynamic library path. Otherwise use the project or package layout. |
+
+### --frames
+
+| Syntax | Value, default and restrictions |
+|---|---|
 | `--frames N` | Positive unsigned 64-bit count. Stop after N script ticks on the server or frames on the player. Default unlimited. |
-| `--bind IP:PORT`, `--host-addr IP:PORT` | Override `0.0.0.0` and the project port on the dedicated server or listen server respectively. Use numeric addresses such as `127.0.0.1:7777` or `[::1]:7777`. |
-| `--host`, `--connect IP:PORT` | Mutually exclusive player roles. Connect requires a destination with port and exactly one trust option. |
+
+### --bind
+
+| Syntax | Value, default and restrictions |
+|---|---|
+| `--bind IP:PORT` | Override `0.0.0.0` and the project port on the dedicated server or listen server respectively. Use numeric addresses such as `127.0.0.1:7777` or `[::1]:7777`. |
+
+### --host-addr
+
+| Syntax | Value, default and restrictions |
+|---|---|
+| `--host-addr IP:PORT` | Override `0.0.0.0` and the project port on the dedicated server or listen server respectively. Use numeric addresses such as `127.0.0.1:7777` or `[::1]:7777`. |
+
+### --host
+
+| Syntax | Value, default and restrictions |
+|---|---|
+| `--host` | Mutually exclusive player roles. Connect requires a destination with port and exactly one trust option. |
+
+### --connect
+
+| Syntax | Value, default and restrictions |
+|---|---|
+| `--connect IP:PORT` | Mutually exclusive player roles. Connect requires a destination with port and exactly one trust option. |
+
+### --server-key
+
+| Syntax | Value, default and restrictions |
+|---|---|
 | `--server-key FILE` | Server only. Read a 32-byte private key or create the file if absent. Without it a fresh identity is generated each run. |
+
+### --server-fingerprint
+
+| Syntax | Value, default and restrictions |
+|---|---|
 | `--server-fingerprint HEX` | Client only. Pin the 64 hexadecimal digits logged by the server. Obtain them through a trusted channel. |
+
+### --insecure-no-pin
+
+| Syntax | Value, default and restrictions |
+|---|---|
 | `--insecure-no-pin` | Client only. Skip identity pinning for isolated tests. |
+
+### --password-file
+
+| Syntax | Value, default and restrictions |
+|---|---|
 | `--password-file FILE` | Network runs only. Read room password bytes, stripping trailing CR/LF. Overrides `RVE_NET_PASSWORD`. Empty supplied passwords fail. Omit both sources for no password. |
+
+### quit
+
+```text
+quit
+```
 
 Type `quit` on its own line on server stdin for orderly shutdown. Surrounding whitespace is allowed. Ctrl+C can interrupt the process. Normal completion returns 0, runtime failures such as UDP bind or thread startup errors return 1, and invalid arguments, project or script loading errors and disabled networking return 2.
 

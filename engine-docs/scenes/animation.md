@@ -10,15 +10,66 @@ Use a clip for a single action, a blend tree for a continuous control such as sp
 
 All fields below belong to `[objects.animator]`. Lists default to empty. Use finite numbers. Identifiers start with an ASCII letter or underscore and continue with ASCII letters, digits or underscores.
 
-| Field | Meaning |
-|---|---|
-| `clips` | Declared additional FBX paths. The filename without extension becomes the clip name. Stems must be unique ignoring ASCII case. |
-| `default_motion` | Optional nonempty motion name for startup. `play_on_start=true` permits automatic playback. |
-| `looping=true`, `speed=1` | Default repeat mode and nonnegative playback multiplier. |
-| `blend_trees` | Each table requires identifier `name`, identifier `parameter` and 1–16 `points`. Each point requires nonempty `clip` and finite `threshold` in strictly increasing order. Intermediate values mix neighboring clips. |
-| `matching` | Each table requires identifier `name` and 1–256 `clips`. `bones=[]` accepts up to 16 nonempty skeleton node names. Positive `search_interval=0.1` and nonnegative `blend_time=0.1` are seconds. Nonnegative `pose_weight`, `velocity_weight` and `trajectory_weight` each default to 1. |
-| `matching.clips` | Each entry requires nonempty `clip`. Model-space `velocity=[0,0,0]` in m/s, `looping=true` and empty `tag` by default. A nonempty tag must be an identifier. Tagged goals filter candidates by tag. |
-| `markers` | Each entry requires nonempty `clip`, identifier `name` and nonnegative `time` in seconds. Duplicate triples fail validation. `marker_min_weight=0.5` (0–1) filters events from low-weight clips. |
+### `[objects.animator]`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `clips` | paths | [] | Additional FBX motions with distinct stems |
+| `default_motion` | string | absent | Nonempty startup motion |
+| `play_on_start` | bool | true | Start automatically |
+| `looping` | bool | true | Repeat playback |
+| `speed` | number | 1 | Nonnegative playback rate |
+| `blend_trees` | tables | [] | Named parameter blends |
+| `matching` | tables | [] | Motion matching definitions |
+| `markers` | tables | [] | Timed clip events |
+| `marker_min_weight` | number | 0.5 | 0–1 minimum event weight |
+
+The filename stem of each additional FBX becomes its clip name. Stems must be unique ignoring ASCII case.
+
+### `[[objects.animator.blend_trees]]`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `name` | string | required | Unique motion identifier |
+| `parameter` | string | required | Identifier of the numeric blend control |
+| `points` | tables | required | 1–16 samples interpolated between adjacent thresholds |
+
+### `blend_trees.points`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `clip` | string | required | Nonempty clip name |
+| `threshold` | number | required | Strictly increasing parameter value |
+
+### `[[objects.animator.matching]]`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `name` | string | required | Unique motion identifier |
+| `bones` | strings | [] | Up to 16 nonempty skeleton node names |
+| `search_interval` | number | 0.1 | Positive seconds between searches |
+| `blend_time` | number | 0.1 | Nonnegative transition seconds |
+| `pose_weight` | number | 1 | Nonnegative pose cost multiplier |
+| `velocity_weight` | number | 1 | Nonnegative velocity cost multiplier |
+| `trajectory_weight` | number | 1 | Nonnegative trajectory cost multiplier |
+| `clips` | tables | required | 1–256 candidates |
+
+### `matching.clips`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `clip` | string | required | Nonempty clip name |
+| `velocity` | vec3 | [0,0,0] | Model-space velocity in m/s |
+| `looping` | bool | true | Repeat candidate |
+| `tag` | string | empty | Identifier for filtering tagged goals |
+
+### `[[objects.animator.markers]]`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `clip` | string | required | Nonempty source clip |
+| `name` | string | required | Marker identifier |
+| `time` | number | required | Nonnegative seconds from clip start, duplicate triples rejected |
 
 Use distinct motion names across trees and matching entries. Avoid collisions with external clip stems. Structural errors reject the scene. Verify clip names against the exported animation stacks as well.
 
@@ -26,9 +77,12 @@ Use distinct motion names across trees and matching entries. Avoid collisions wi
 
 ### Play an embedded clip
 
-Use `Assets/models/hero.fbx` containing a skinned model and an `Idle` stack. Append to the [minimal scene](scene-files.md).
+Use `Assets/models/hero.fbx` containing a skinned model and an `Idle` stack. Save either scene as `Assets/scenes/main.rvescene`.
 
 ```toml
+[[objects]]
+id = "view"
+[objects.camera]
 [[assets]]
 path = "/models/hero.fbx"
 [[objects]]
@@ -46,6 +100,9 @@ default_motion = "Idle"
 Use this block instead, with matching FBX exports under `Assets/anims/`. The two motion definitions let you choose either speed control or a movement goal.
 
 ```toml
+[[objects]]
+id = "view"
+[objects.camera]
 [[assets]]
 path = "/models/hero.fbx"
 [[assets]]
@@ -85,10 +142,31 @@ function Intro:on_start()
   hero:set_animation_parameter("speed", 2.5)
   hero:play_animation("walk", {fade=0.2, loop=false, ["then"]="Travel"})
 end
+function Intro:on_message(sender, name, value)
+  if name == "animation_finished" and value == "walk" then
+    rve.log_info("Walk finished")
+  end
+end
 return Intro
 ```
 
-To switch to matching, call `hero:play_animation("Stride")` and `hero:set_animation_goal({x=0,y=0,z=-3})` in the same callback. Read the selected clip with `hero:get_animation_match()`. Listen for `animation_finished` in `on_message` and markers in `on_animation_marker`.
+For motion matching replace the Lua file with this version. The latest selection is available after the animator updates.
+
+```lua
+local Intro = {}
+function Intro:on_start()
+  local hero = rve.find("hero")
+  hero:play_animation("Stride")
+  hero:set_animation_goal({x=0,y=0,z=-3})
+end
+function Intro:on_update(dt)
+  self.selection = rve.find("hero"):get_animation_match()
+end
+function Intro:on_animation_marker(marker, motion, clip)
+  rve.log_info(marker)
+end
+return Intro
+```
 
 For Rust, use this standalone `HeavyScripts/src/lib.rs` and attach `[[objects.heavy_scripts]]` with `name = "Intro"` instead of the Lua script.
 
@@ -99,6 +177,10 @@ struct Intro;
 impl Script for Intro {
     fn on_start(&mut self, ctx: &mut Context<'_>) {
         let hero = ctx.object();
+        if hero.set_animation_parameter(ctx, "speed", 2.5).is_err() {
+            ctx.log_warn("Cannot set speed");
+            return;
+        }
         let options = PlayAnimationOptions {
             fade: 0.2, looping: Some(false), then: Some("Travel"),
         };
@@ -112,6 +194,10 @@ fn create(_: &Params) -> Result<Box<dyn Script>, String> {
 }
 rve_sdk::export_scripts! { "Intro" => create, }
 ```
+
+## Pitfalls
+
+A valid motion identifier does not guarantee that the model exports that clip. Check the stack names, skeleton and marker weights when playback or events are missing. Rust playback and parameter writes return an error on refusal. Lua raises a script error for an invalid target or malformed options.
 
 ## See also
 

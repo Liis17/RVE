@@ -8,9 +8,54 @@ A prefab follows the [scene grammar](scene-files.md) with exactly one root objec
 
 ## Reference
 
+### `.rveprefab` document
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `assets` | tables | [] | Declare each referenced file once |
+| `objects` | tables | [] | Same fields as [scene objects](scene-files.md), exactly one root across objects and instances |
+| `instances` | tables | [] | Nested prefab placements |
+
 ### Placement and overrides
 
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `id` | string | required | Unique instance ID following object ID rules |
+| `prefab` | path | required | Declared .rveprefab |
+| `parent` | string | absent | Expanded parent ID |
+| `name` | string | inherited | Replacement root label |
+| `transform` | table | inherited | Whole root transform using [scene defaults](scene-files.md) |
+| `overrides` | tables | [] | One entry per target |
+
 Declare the file in `[[assets]]`, then add `[[instances]]` with required unique `id` and `prefab` path. The instance ID replaces the root ID. Other IDs become `instance.child`, including nested paths such as `gate.lock.bolt` (255 bytes maximum). Optional `parent` names an expanded object. Optional `name` replaces the root name, with an empty string clearing it. `[instances.transform]` replaces the entire root transform, so missing fields take identity defaults.
+
+### `[[instances.overrides]]`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `target` | string | required | Existing local object ID or nested path |
+| `name` | string | inherited | Empty clears label |
+| `transform` | table | inherited | Replace selected position, rotation or scale vectors |
+| `mesh_renderer` | table | inherited | Replace model, texture, materials or individual material properties |
+| `lite_params` | tables | [] | Merge by Lua path |
+| `heavy_params` | tables | [] | Merge by factory name |
+
+### `[instances.overrides.transform]`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `position` | vec3 | inherited | Finite local XYZ coordinates |
+| `rotation` | vec3 | inherited | Finite Euler degrees |
+| `scale` | vec3 | inherited | Finite local XYZ factors |
+
+### `[instances.overrides.mesh_renderer]`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `model` | path | inherited | Declared FBX model |
+| `texture` | path | inherited | Declared PNG image |
+| `material` | table | inherited | Merge [material fields](components.md) individually |
+| `materials` | paths | inherited | Replace all part assignments |
 
 Each `[[instances.overrides]]` needs a distinct `target` in prefab coordinates. Use the original root ID for the root. Missing targets or components fail expansion. Declare newly referenced assets in the containing document.
 
@@ -19,13 +64,77 @@ Each `[[instances.overrides]]` needs a distinct `target` in prefab coordinates. 
 - `camera`, `directional_light`, `point_light`, `spot_light`, `environment`, `collider`, `rigid_body`, `character_controller`, `audio_source`, `audio_zone`, `acoustic_shape`, `acoustic_probes`, `animator`, `particle_emitter`, `network_identity`, `network_transform` and `ui_canvas` replace whole [components](components.md).
 - `lite_params` entries identify a script by `path` and `heavy_params` entries by `name`. Each merges its `params` keys. References authored inside a prefab must stay local and are remapped for each copy. Overrides can refer to the containing scene.
 
+### `lite_params` and `heavy_params`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `path` | path | required | Existing Lite script for lite_params |
+| `name` | string | required | Existing factory for heavy_params |
+| `params` | table | {} | Merge keys with existing script values |
+
+### `prefabs.rveprefabs` and `[[prefabs]]`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `prefabs` | tables | [] | Project heavy prefab registry |
+| `path` | path | required | Unique .rveprefab file |
+| `archive` | string | absent | Same packaging group rules as scene assets |
+| `max_instances` | u32 | uncapped | Positive instance limit |
+
 ### Loading
 
 A **fast prefab** declared in scene assets loads with the scene and stays resident. A **heavy prefab** goes in `prefabs.rveprefabs` beside `project.rveproject`. Each `[[prefabs]]` needs a unique `path` ending in `.rveprefab`. Both lists allow optional `archive` and positive `max_instances`. Omit the limit for an uncapped entry.
 
-Use `rve.prefabs.state(path)` or `ctx.prefabs().state(path)` to distinguish unknown, resident, unloaded, loading, loaded, unloading and failed entries. Request a heavy load before spawning. A successful load request does not imply readiness. Unloading waits for live instances and pending spawns to clear. Rust `load` and `unload` return false on refusal or unavailable support.
+### Readiness — `rve.prefabs.state(path)` and `ctx.prefabs().state(path)`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `path` | string | required | Registered .rveprefab virtual path |
+
+Lua returns a lowercase status string or `nil` for an unknown path. Rust returns `PrefabState`, including `Unknown` for missing entries. Resident prefabs are ready immediately. Heavy prefabs progress through unloaded, loading, loaded and unloading states. Check for failed loads.
+
+### Request loading — `rve.prefabs.load(path)` and `ctx.prefabs().load(path)`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `path` | string | required | Registered .rveprefab virtual path |
+
+Request a heavy load before spawning. Acceptance does not imply readiness. Lua returns no values and raises on refusal. Rust returns false on refusal or unavailable support.
+
+### Spawn — `rve.spawn(path, options)` and `ctx.spawn(path, &options)`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `path` | string | required | Registered .rveprefab virtual path |
+| `options.position` | vec3 | prefab | Root position, named x/y/z in Lua or an XYZ array in Rust |
+
+Use a resident or loaded prefab. Lua returns the new object or raises on failure. Rust returns an optional object. See the [Lua](../scripting/lua/README.md) and [Rust](../scripting/rust/README.md) references for additional options.
+
+### Request unloading — `rve.prefabs.unload(path)` and `ctx.prefabs().unload(path)`
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `path` | string | required | Registered .rveprefab virtual path |
+
+Unloading waits for live instances and pending spawns to clear. Lua returns no values and raises on refusal. Rust returns false for refused requests or unavailable support.
 
 ## Examples
+
+### Minimal reusable root
+
+Save as `Assets/prefabs/base.rveprefab`.
+
+```toml
+[[objects]]
+id = "base"
+```
+
+For on-demand loading save this minimal registry beside `project.rveproject`.
+
+```toml
+[[prefabs]]
+path = "/prefabs/base.rveprefab"
+```
 
 ### Place a marker
 
@@ -41,7 +150,20 @@ parent = "base"
 range = 3.0
 ```
 
-In `Assets/scenes/main.rvescene` use the following scene.
+For a minimal placement save this as `Assets/scenes/main.rvescene`.
+
+```toml
+[[assets]]
+path = "/prefabs/marker.rveprefab"
+[[objects]]
+id = "view"
+[objects.camera]
+[[instances]]
+id = "marker"
+prefab = "/prefabs/marker.rveprefab"
+```
+
+To customize the lamp in `Assets/scenes/main.rvescene` use the following scene.
 
 ```toml
 [[assets]]
@@ -112,6 +234,44 @@ fn create(_: &Params) -> Result<Box<dyn Script>, String> {
 }
 rve_sdk::export_scripts! { "Marker" => create, }
 ```
+
+### Release a preloaded marker
+
+If another script has already loaded the heavy marker, replace the camera script above with either of these versions to request release at startup. Use the same filenames and attachments.
+
+```lua
+local Marker = {}
+function Marker:on_start()
+  local path = "/prefabs/marker.rveprefab"
+  if rve.prefabs.state(path) == "loaded" then
+    rve.prefabs.unload(path)
+  end
+end
+return Marker
+```
+
+```rust
+use rve_sdk::{Context, Params, PrefabState, Script};
+struct Marker;
+impl Script for Marker {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        let path = "/prefabs/marker.rveprefab";
+        if matches!(ctx.prefabs().state(path), PrefabState::Loaded) {
+            if !ctx.prefabs().unload(path) {
+                ctx.log_warn("Marker unload refused");
+            }
+        }
+    }
+}
+fn create(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(Marker))
+}
+rve_sdk::export_scripts! { "Marker" => create, }
+```
+
+## Pitfalls
+
+Use separate placements for the resident and on-demand examples. A failed load never reaches the loaded state. Check the state before spawning and handle a rejected spawn. Rust returns `None` on failure.
 
 ## See also
 

@@ -2,7 +2,13 @@
 
 A project directory contains the project settings, bootstrap settings and an `Assets` tree. The Project tab browses that tree.
 
+## Concepts
+
+The project root holds configuration. Project paths in the asset browser begin in Assets. Saving a scene copy leaves the configured start scene unchanged.
+
 ## Reference
+
+### File and Project actions
 
 - **File → New Project…** takes Project name and Parent folder. Choose a fresh destination. Names are trimmed and must be nonempty. Avoid control characters, `< > : " / \ | ? *`, trailing dots and reserved device names (CON, PRN, AUX, NUL, COM1–9, LPT1–9 including extensions).
 - **Open Project…** takes the project directory. **Open Recent** retains up to ten projects. **New Scene**, **Open Scene…**, **Save** and **Save As…** operate on scene documents.
@@ -18,9 +24,27 @@ Project search matches nested files and folders without regard to case. **Create
 
 ## Examples
 
-**Explore a starter.** Create `OrbitLab` in an existing folder. Open `Assets/scenes/main.rvescene`. Locate `Assets/models/cube.fbx`, `Assets/scripts/jump.lua` and the camera and post-process settings under `Assets/cameras`. Choose Save As and save `Assets/scenes/practice.rvescene` to experiment separately.
+### Make a practice scene
 
-**Import a prop.** Open the models folder, choose Import and select a local `crate.fbx`. Once it appears, open GameObject → Mesh, choose that model, frame the new object and save. Reopen the scene and verify that the mesh is visible.
+1. Choose **File → New Project…**, enter OrbitLab, choose a **Parent folder** and click **Create**.
+2. Open main.rvescene in **Project** and use **File → Save As…** to save practice.rvescene beside it.
+
+```text
+OrbitLab/project.rveproject
+OrbitLab/bootstrap.rves
+OrbitLab/Assets/scenes/main.rvescene
+OrbitLab/Assets/scenes/practice.rvescene
+```
+
+### Import a model
+
+1. In **Project**, open models and choose **Import…**. Select crate.fbx.
+2. Choose **GameObject → Mesh**, select crate.fbx and save the scene. Check the new object in practice.rvescene.
+
+```toml
+[objects.mesh_renderer]
+model = "/models/crate.fbx"
+```
 
 ## Pitfalls
 

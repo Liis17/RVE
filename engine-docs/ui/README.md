@@ -2,6 +2,10 @@
 
 A canvas displays a tree of elements from a TOML document. Attach a canvas to an object or open a preloaded document from a script.
 
+## Concepts
+
+Use a scene canvas for persistent controls and a script-owned instance for temporary menus.
+
 - [Documents and layout](rveui-format.md) covers scene wiring, assets, scaling, navigation and layout groups.
 - [Widgets and styles](widgets.md) gives the visual and interactive properties, defaults and limits.
 - [Scripting UI](scripting-ui.md) covers Lua and Rust handles, mutations and events.
@@ -34,3 +38,11 @@ path = "/intro.mp4"
 path = "/logo.png"
 duration_seconds = 2.0
 ```
+
+## Pitfalls
+
+Declare each image in the UI document before referencing it.
+
+## See also
+
+[Layout](rveui-format.md)

@@ -8,6 +8,8 @@ Open **Edit → Editor Settings… → MCP**. Enable **Enable local MCP server**
 
 ## Reference
 
+### Permissions
+
 All authenticated clients share the current permissions. Tools remain listed when disabled.
 
 | Setting | Permission | Scope |
@@ -20,11 +22,64 @@ All authenticated clients share the current permissions. Tools remain listed whe
 
 The four optional permissions start off. Grant only those the agent needs. Check the open project before enabling writes.
 
+### Session lifecycle
+
 1. POST JSON-RPC to `http://127.0.0.1:47615/mcp` with `Authorization: Bearer TOKEN`, `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Use your configured port. If sent, Origin must match the HTTP loopback origin (127.0.0.1 or localhost with that port).
 2. Send `initialize` without a session ID. Use protocol `2025-11-25`. Retain the response's `Mcp-Session-Id`. Send it and `MCP-Protocol-Version: 2025-11-25` on subsequent requests, including DELETE.
 3. Send `notifications/initialized`, then `tools/list` or `tools/call`. Accept streamed replies. DELETE the endpoint to close the session. GET is unsupported.
 
 ## Examples
+
+### Claude Code project configuration
+
+Set `RVE_MCP_TOKEN` to the copied token in the environment of the client. For Claude Code, put this in the game directory as `.mcp.json`. If a configuration already exists, add only the server entry.
+
+```json
+{
+  "mcpServers": {
+    "rve-editor": {
+      "type": "http",
+      "url": "http://127.0.0.1:47615/mcp",
+      "headers": {"Authorization": "Bearer ${RVE_MCP_TOKEN}"}
+    }
+  }
+}
+```
+
+### Codex user configuration
+
+Add this table to `~/.codex/config.toml` and start Codex from the environment containing the token. Supply the variable name alone. The client adds the Bearer prefix.
+
+```toml
+[mcp_servers.rve-editor]
+url = "http://127.0.0.1:47615/mcp"
+bearer_token_env_var = "RVE_MCP_TOKEN"
+```
+
+### Complete curl session
+
+Use a shell with curl and awk. The first request extracts the session header. Each subsequent POST reuses it, including the notification that finishes initialization. Inspect the returned project before issuing any edits. The last request closes the session.
+
+```sh
+set -eu
+url=http://127.0.0.1:47615/mcp
+request() {
+  curl -fsSN -H "Authorization: Bearer ${RVE_MCP_TOKEN:?}" \
+    -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' "$@" "$url"
+}
+sid=$(request -D - -o /dev/null --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"review","version":"1"},"capabilities":{}}}' |
+  awk 'tolower($1) == "mcp-session-id:" {sub(/\r$/, "", $2); print $2}')
+test -n "$sid"
+session() {
+  request -H "Mcp-Session-Id: $sid" -H 'MCP-Protocol-Version: 2025-11-25' "$@"
+}
+session --data '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+session --data '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+session --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"editor_status","arguments":{}}}'
+session -X DELETE
+```
+
+### PowerShell alternatives
 
 **Claude Code.** Use **Copy connection command** and run it in the game directory. In PowerShell the equivalent with the token already stored in your private session variable `RVE_MCP_TOKEN` is
 

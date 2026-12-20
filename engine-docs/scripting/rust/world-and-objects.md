@@ -2,6 +2,10 @@
 
 Use local coordinates for relative motion. Resolve object IDs in the current scene and check handles again after destruction.
 
+## Concepts
+
+Object IDs locate scene objects. Handles refer to particular instances. The local transform is relative to the parent, while world queries use the phase snapshot.
+
 ## Reference
 
 ### Transform
@@ -24,6 +28,8 @@ pub struct Transform {
 Call-scoped access to the host and this script's object.  The host pointer is valid only while a guest callback is running. `Context` is deliberately neither `Send` nor `Sync`.
 
 ```rust
+use rve_sdk::{Console, Transform};
+
 pub struct Context<'a> {
     /// Mutable local transform of this script's object.
     pub transform: Transform,
@@ -78,6 +84,10 @@ Sets the new root's local position.
 pub fn position(mut self, value: [f32; 3]) -> Self;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `value` | `[f32; 3]` | Required |
+
 ### SpawnOptions::rotation_deg
 
 Sets the new root's local Euler rotation in degrees.
@@ -85,6 +95,10 @@ Sets the new root's local Euler rotation in degrees.
 ```rust
 pub fn rotation_deg(mut self, value: [f32; 3]) -> Self;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `value` | `[f32; 3]` | Required |
 
 ### SpawnOptions::scale
 
@@ -94,6 +108,10 @@ Sets the new root's local scale.
 pub fn scale(mut self, value: [f32; 3]) -> Self;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `value` | `[f32; 3]` | Required |
+
 ### SpawnOptions::velocity
 
 Sets the initial velocity. The host applies it only to a dynamic root.
@@ -101,6 +119,10 @@ Sets the initial velocity. The host applies it only to a dynamic root.
 ```rust
 pub fn velocity(mut self, value: [f32; 3]) -> Self;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `value` | `[f32; 3]` | Required |
 
 ### SpawnOptions::parent
 
@@ -110,6 +132,10 @@ Makes the new root a child of `parent`, which must be a live object.
 pub fn parent(mut self, parent: Object) -> Self;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `parent` | `Object` | Required |
+
 ### SpawnOptions::name
 
 Sets the new root's display name.
@@ -118,6 +144,10 @@ Sets the new root's display name.
 pub fn name(mut self, name: &str) -> Self;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `name` | `&str` | Required |
+
 ### SpawnOptions::id
 
 Sets the new root's scene id, `[A-Za-z0-9_-]{1,64}`. The host refuses an id in use.
@@ -125,6 +155,10 @@ Sets the new root's scene id, `[A-Za-z0-9_-]{1,64}`. The host refuses an id in u
 ```rust
 pub fn id(mut self, id: &str) -> Self;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `id` | `&str` | Required |
 
 ### PrefabState
 
@@ -169,6 +203,10 @@ Requests a heavy prefab load. Returns `false` for an unknown path, a refused req
 pub fn load(&self, path: &str) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `path` | `&str` | Required |
+
 ### Prefabs::unload
 
 Requests a heavy prefab unload once its last instance and pending spawns are gone. Returns `false` for an unknown path, a refused request, or a host without ABI v9.
@@ -176,6 +214,10 @@ Requests a heavy prefab unload once its last instance and pending spawns are gon
 ```rust
 pub fn unload(&self, path: &str) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `path` | `&str` | Required |
 
 ### Prefabs::state
 
@@ -185,13 +227,22 @@ Returns the prefab's state.
 pub fn state(&self, path: &str) -> PrefabState;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `path` | `&str` | Required |
+
 ### Context::spawn
 
-Spawns a prefab by its project path without a leading slash, for example `prefabs/bullet.rveprefab`, and returns its pending object.  The object enters the world when the current phase ends. Its `on_start` runs at the next update, before messages. `None` means the host refused the request (the reason is in the script events), an option is not finite, or the host predates ABI v9.
+Spawns a prefab by its project path with or without a leading slash, for example `prefabs/bullet.rveprefab`, and returns its pending object.  The object enters the world when the current phase ends. Its `on_start` runs at the next update, before messages. `None` means the host refused the request (the reason is in the script events), an option is not finite, or the host predates ABI v9.
 
 ```rust
 pub fn spawn(&mut self, prefab: &str, options: &SpawnOptions) -> Option<Object>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `prefab` | `&str` | Project-relative path with or without a leading slash |
+| `options` | `&SpawnOptions` | Required |
 
 ### Context::prefabs
 
@@ -229,6 +280,11 @@ Reads a declared property. Returns `None` for a stale handle or an undeclared na
 pub fn get(&self, ctx: &Context<'_>, name: &str) -> Option<Value>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+| `name` | `&str` | Required |
+
 ### ScriptRef::set
 
 Stages a declared property write. The value is validated and coerced by the host when the call is made; the write commits with the calling callback.
@@ -236,6 +292,12 @@ Stages a declared property write. The value is validated and coerced by the host
 ```rust
 pub fn set(&self, ctx: &mut Context<'_>, name: &str, value: &Value) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `name` | `&str` | Required |
+| `value` | `&Value` | Required |
 
 ### ScriptRef::send
 
@@ -245,6 +307,12 @@ Sends a message to this instance only, not to other scripts on its object.
 pub fn send(&self, ctx: &mut Context<'_>, name: &str, value: &Value) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `name` | `&str` | Required |
+| `value` | `&Value` | Required |
+
 ### ScriptRef::enabled
 
 Reads the enabled flag. Returns `None` for a stale handle.
@@ -252,6 +320,10 @@ Reads the enabled flag. Returns `None` for a stale handle.
 ```rust
 pub fn enabled(&self, ctx: &Context<'_>) -> Option<bool>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### ScriptRef::set_enabled
 
@@ -261,6 +333,11 @@ Stages the enabled flag; it takes effect at the end of the current phase.
 pub fn set_enabled(&self, ctx: &mut Context<'_>, enabled: bool) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `enabled` | `bool` | Required |
+
 ### Object::destroy
 
 Queues this object's subtree for removal, including a pending object from `Context::spawn`.  A zero delay removes it at the end of the current phase. A positive delay is measured on the script clock; when several destroys target the same object, the earliest due time wins. Returns `false` for a dead object, a refused request, a negative or non-finite delay, or a host without ABI v9.
@@ -268,6 +345,11 @@ Queues this object's subtree for removal, including a pending object from `Conte
 ```rust
 pub fn destroy(&self, ctx: &mut Context<'_>, delay: f32) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `delay` | `f32` | Finite, nonnegative seconds |
 
 ### Object::is_alive
 
@@ -277,6 +359,10 @@ Returns `true` while the object is in the world.
 pub fn is_alive(&self, ctx: &Context<'_>) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::is_pending
 
 Returns `true` from `Context::spawn` until the phase that applies the spawn ends.
@@ -284,6 +370,10 @@ Returns `true` from `Context::spawn` until the phase that applies the spawn ends
 ```rust
 pub fn is_pending(&self, ctx: &Context<'_>) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Context::object
 
@@ -333,6 +423,10 @@ Stages a finite nonnegative time scale for the next frame.
 pub fn set_time_scale(&self, scale: f32) -> Result<(), String>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `scale` | `f32` | Required |
+
 ### Context::schedule
 
 Schedules a timer owned by this script. Repeating timers require a positive interval.
@@ -341,6 +435,12 @@ Schedules a timer owned by this script. Repeating timers require a positive inte
 pub fn schedule(&self, delay: f64, repeat: Option<f64>, tag: impl AsRef<str>) -> Result<TimerId, String>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `delay` | `f64` | Finite, nonnegative seconds |
+| `repeat` | `Option<f64>` | None or a finite positive interval in seconds |
+| `tag` | `impl AsRef<str>` | Required |
+
 ### Context::cancel_timer
 
 Cancels a timer previously scheduled by this script instance.
@@ -348,6 +448,10 @@ Cancels a timer previously scheduled by this script instance.
 ```rust
 pub fn cancel_timer(&self, id: TimerId) -> Result<bool, String>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `id` | `TimerId` | Required |
 
 ### Context::input
 
@@ -405,6 +509,10 @@ Finds a scene object by its stable scene id.
 pub fn find(&self, id: &str) -> Option<Object>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `id` | `&str` | Required |
+
 ### Context::active_camera
 
 Returns the currently active scene camera, or `None` if this host lacks ABI v2 camera callbacks.
@@ -421,6 +529,12 @@ Stages a message for the object with `target_id`. Returns false for an unknown t
 pub fn send(&mut self, target_id: &str, name: &str, value: &Value) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `target_id` | `&str` | Required |
+| `name` | `&str` | Required |
+| `value` | `&Value` | Required |
+
 ### Context::load_scene
 
 Requests loading a project scene. The request is checked against the project's enabled scenes now and runs after this frame; the current scene changes only if that load succeeds. Returns `false` for an undeclared path or a call outside update callbacks, without failing the calling callback.
@@ -428,6 +542,10 @@ Requests loading a project scene. The request is checked against the project's e
 ```rust
 pub fn load_scene(&mut self, path: &str) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `path` | `&str` | Required |
 
 ### Context::quit
 
@@ -453,6 +571,11 @@ Stages a message for every enabled script instance.
 pub fn broadcast(&mut self, name: &str, value: &Value) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `name` | `&str` | Required |
+| `value` | `&Value` | Required |
+
 ### Context::log_info
 
 Appends an informational event to the host's script event queue.
@@ -460,6 +583,10 @@ Appends an informational event to the host's script event queue.
 ```rust
 pub fn log_info(&self, message: impl AsRef<str>);
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `message` | `impl AsRef<str>` | Required |
 
 ### Context::log_warn
 
@@ -469,6 +596,10 @@ Appends a warning event to the host's script event queue.
 pub fn log_warn(&self, message: impl AsRef<str>);
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `message` | `impl AsRef<str>` | Required |
+
 ### Context::log_error
 
 Appends an error event to the host's script event queue.
@@ -476,6 +607,10 @@ Appends an error event to the host's script event queue.
 ```rust
 pub fn log_error(&self, message: impl AsRef<str>);
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `message` | `impl AsRef<str>` | Required |
 
 ### Context::set_input_context
 
@@ -485,6 +620,10 @@ Stages an input context change. Returns false when unavailable or invalid.
 pub fn set_input_context(&mut self, name: &str) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `name` | `&str` | Required |
+
 ### Context::set_cursor_visible
 
 Stages cursor visibility for this callback. Returns false when the host lacks ABI v8 support.
@@ -492,6 +631,10 @@ Stages cursor visibility for this callback. Returns false when the host lacks AB
 ```rust
 pub fn set_cursor_visible(&mut self, visible: bool) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `visible` | `bool` | Required |
 
 ### Context::set_cursor_locked
 
@@ -501,6 +644,10 @@ Stages cursor locking for this callback. Returns false when the host lacks ABI v
 pub fn set_cursor_locked(&mut self, locked: bool) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `locked` | `bool` | Required |
+
 ### Context::rebind
 
 Replaces one action binding slot. Returns false when unavailable or invalid.
@@ -508,6 +655,13 @@ Replaces one action binding slot. Returns false when unavailable or invalid.
 ```rust
 pub fn rebind(&mut self, context: &str, action: &str, slot: &str, inputs: &[PhysicalInput]) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `context` | `&str` | Required |
+| `action` | `&str` | Required |
+| `slot` | `&str` | Required |
+| `inputs` | `&[PhysicalInput]` | Required |
 
 ### Context::reset_bindings
 
@@ -533,6 +687,11 @@ Log a message at the selected level for this instance.
 pub fn write(&self, message: impl AsRef<str>, level: ConsoleLevel);
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `message` | `impl AsRef<str>` | Required |
+| `level` | `ConsoleLevel` | Required |
+
 ### Console::register
 
 Register a command for on_command. None supplies an empty description. Returns an error if the host lacks command support or rejects the name.
@@ -540,6 +699,11 @@ Register a command for on_command. None supplies an empty description. Returns a
 ```rust
 pub fn register(&self, name: &str, description: Option<&str>) -> Result<(), String>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `name` | `&str` | Required |
+| `description` | `Option<&str>` | Pass `None` to omit |
 
 ### Console::unregister
 
@@ -549,6 +713,10 @@ Remove a registered command by name. Unsupported or rejected removals return an 
 pub fn unregister(&self, name: &str) -> Result<(), String>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `name` | `&str` | Required |
+
 ### Object::transform
 
 Returns this object's local transform, including earlier writes in the current callback.
@@ -556,6 +724,10 @@ Returns this object's local transform, including earlier writes in the current c
 ```rust
 pub fn transform(&self, ctx: &mut Context<'_>) -> Option<Transform>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### Object::set_transform
 
@@ -565,6 +737,11 @@ Stages this object's local transform.
 pub fn set_transform(&self, ctx: &mut Context<'_>, transform: Transform) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `transform` | `Transform` | Required |
+
 ### Object::world_matrix
 
 Returns this object's column-major world matrix snapshot.
@@ -572,6 +749,10 @@ Returns this object's column-major world matrix snapshot.
 ```rust
 pub fn world_matrix(&self, ctx: &mut Context<'_>) -> Option<[f32; 16]>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### Object::id
 
@@ -581,6 +762,10 @@ Returns this object's stable scene id.
 pub fn id(&self, ctx: &mut Context<'_>) -> Option<String>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+
 ### Object::name
 
 Returns this object's display name.
@@ -588,6 +773,10 @@ Returns this object's display name.
 ```rust
 pub fn name(&self, ctx: &mut Context<'_>) -> Option<String>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### Object::parent
 
@@ -597,6 +786,10 @@ Returns the parent object, or `None` for a root object or an unavailable one.
 pub fn parent(&self, ctx: &mut Context<'_>) -> Option<Object>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+
 ### Object::children
 
 Returns direct children in document and spawn order; empty for an unavailable object.
@@ -604,6 +797,10 @@ Returns direct children in document and spawn order; empty for an unavailable ob
 ```rust
 pub fn children(&self, ctx: &mut Context<'_>) -> Vec<Object>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### Object::set_parent
 
@@ -613,6 +810,12 @@ Sets the parent (`None` makes a root). `keep_world` keeps the world pose.
 pub fn set_parent(&self, ctx: &mut Context<'_>, parent: Option<Object>, keep_world: bool) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `parent` | `Option<Object>` | Pass `None` to omit |
+| `keep_world` | `bool` | Required |
+
 ### Object::is_active
 
 Returns this object's own active flag; `None` if the object is unavailable.
@@ -620,6 +823,10 @@ Returns this object's own active flag; `None` if the object is unavailable.
 ```rust
 pub fn is_active(&self, ctx: &mut Context<'_>) -> Option<bool>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### Object::active_in_hierarchy
 
@@ -629,6 +836,10 @@ Returns whether this object and all its ancestors are active.
 pub fn active_in_hierarchy(&self, ctx: &mut Context<'_>) -> Option<bool>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+
 ### Object::set_active
 
 Sets this object's own active flag. Returns false if the write is refused.
@@ -636,6 +847,11 @@ Sets this object's own active flag. Returns false if the write is refused.
 ```rust
 pub fn set_active(&self, ctx: &mut Context<'_>, active: bool) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `active` | `bool` | Required |
 
 ### Object::keep_on_load
 
@@ -645,6 +861,10 @@ Returns whether this root object persists when a scene is loaded.
 pub fn keep_on_load(&self, ctx: &Context<'_>) -> Option<bool>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::set_keep_on_load
 
 Stages whether this root object persists when a scene is loaded.
@@ -652,6 +872,11 @@ Stages whether this root object persists when a scene is loaded.
 ```rust
 pub fn set_keep_on_load(&self, ctx: &mut Context<'_>, keep: bool) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `keep` | `bool` | Required |
 
 ### Object::script
 
@@ -661,6 +886,11 @@ Finds another script instance on this object: a lite script is found by its virt
 pub fn script(&self, ctx: &Context<'_>, key: &str) -> Option<ScriptRef>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+| `key` | `&str` | Required |
+
 ### Object::world_position
 
 Returns the world position.
@@ -668,6 +898,10 @@ Returns the world position.
 ```rust
 pub fn world_position(&self, ctx: &mut Context<'_>) -> Option<[f32; 3]>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### Object::set_world_position
 
@@ -677,6 +911,11 @@ Sets the world position, keeping the parent space in mind.
 pub fn set_world_position(&self, ctx: &mut Context<'_>, position: [f32; 3]) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `position` | `[f32; 3]` | Required |
+
 ### Object::world_rotation
 
 Returns the world rotation as Euler angles in degrees.
@@ -684,6 +923,10 @@ Returns the world rotation as Euler angles in degrees.
 ```rust
 pub fn world_rotation(&self, ctx: &mut Context<'_>) -> Option<[f32; 3]>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### Object::set_world_rotation
 
@@ -693,6 +936,11 @@ Sets the world rotation from Euler angles in degrees.
 pub fn set_world_rotation(&self, ctx: &mut Context<'_>, rotation_deg: [f32; 3]) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `rotation_deg` | `[f32; 3]` | Required |
+
 ### Object::tag
 
 Returns the tag; an empty string means no tag.
@@ -700,6 +948,10 @@ Returns the tag; an empty string means no tag.
 ```rust
 pub fn tag(&self, ctx: &mut Context<'_>) -> Option<String>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### Object::set_tag
 
@@ -709,6 +961,11 @@ Sets the tag `[A-Za-z0-9_-]{1,64}`, or an empty string to clear it.
 pub fn set_tag(&self, ctx: &mut Context<'_>, tag: &str) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `tag` | `&str` | Required |
+
 ### Object::layer
 
 Returns the layer index `0..32`.
@@ -716,6 +973,10 @@ Returns the layer index `0..32`.
 ```rust
 pub fn layer(&self, ctx: &mut Context<'_>) -> Option<u32>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
 
 ### Object::set_layer
 
@@ -725,6 +986,11 @@ Sets the layer index `0..32`.
 pub fn set_layer(&self, ctx: &mut Context<'_>, layer: u32) -> bool;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `layer` | `u32` | Required |
+
 ### Object::has_component
 
 Returns whether the object has the named component (see `rve_sdk::abi::RVE_COMPONENT_NAMES`), or `script:<path>` for an attached Lua script.
@@ -732,6 +998,11 @@ Returns whether the object has the named component (see `rve_sdk::abi::RVE_COMPO
 ```rust
 pub fn has_component(&self, ctx: &mut Context<'_>, name: &str) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `name` | `&str` | Required |
 
 ### Object::components
 
@@ -741,6 +1012,10 @@ Returns the names of the built-in components this object has.
 pub fn components(&self, ctx: &mut Context<'_>) -> Vec<&'static str>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+
 ### Context::find_by_name
 
 Finds the first live object with this display name, including inactive ones.
@@ -748,6 +1023,10 @@ Finds the first live object with this display name, including inactive ones.
 ```rust
 pub fn find_by_name(&self, name: &str) -> Option<Object>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `name` | `&str` | Required |
 
 ### Context::find_all_by_name
 
@@ -757,6 +1036,10 @@ Finds every live object with this display name.
 pub fn find_all_by_name(&self, name: &str) -> Vec<Object>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `name` | `&str` | Required |
+
 ### Context::find_with_tag
 
 Finds the first live object with this tag.
@@ -764,6 +1047,10 @@ Finds the first live object with this tag.
 ```rust
 pub fn find_with_tag(&self, tag: &str) -> Option<Object>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `tag` | `&str` | Required |
 
 ### Context::find_all_with_tag
 
@@ -773,6 +1060,10 @@ Finds every live object with this tag.
 pub fn find_all_with_tag(&self, tag: &str) -> Vec<Object>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `tag` | `&str` | Required |
+
 ### Context::set_enabled
 
 Sets this script instance's enabled flag. Applied after this callback commits.
@@ -780,6 +1071,10 @@ Sets this script instance's enabled flag. Applied after this callback commits.
 ```rust
 pub fn set_enabled(&self, enabled: bool) -> bool;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `enabled` | `bool` | Required |
 
 ### Context::enabled
 
@@ -794,6 +1089,10 @@ pub fn enabled(&self) -> bool;
 Use the [Probe crate](getting-started.md) and replace its entire `impl Script for Probe` in `Scripts/src/lib.rs` with either implementation. Keep the factory, imports and export.
 
 ```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
 impl Script for Probe {
     fn on_start(&mut self, ctx: &mut Context<'_>) {
         ctx.transform.position[1] += 1.0;
@@ -802,6 +1101,10 @@ impl Script for Probe {
 ```
 
 ```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
 impl Script for Probe {
     fn on_start(&mut self, ctx: &mut Context<'_>) {
         if let Some(player) = ctx.find("player") {
@@ -812,6 +1115,29 @@ impl Script for Probe {
     }
 }
 ```
+
+Follow an active player even when the player and follower have different parents.
+
+```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_late_update(&mut self, ctx: &mut Context<'_>, _: f32) {
+        let Some(player) = ctx.find("player") else { return };
+        if player.active_in_hierarchy(ctx) != Some(true) { return; }
+        if let Some(mut p) = player.world_position(ctx) {
+            p[1] += 2.0;
+            if !ctx.object().set_world_position(ctx, p) { ctx.log_warn("Move refused"); }
+        }
+    }
+}
+```
+
+## Pitfalls
+
+After destruction, reacquire the object by ID. Copying a world position into a local transform requires an untransformed parent or conversion to parent space.
 
 ## See also
 

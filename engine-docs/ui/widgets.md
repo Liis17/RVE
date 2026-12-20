@@ -1,8 +1,10 @@
 # Widgets and styles
 
-Choose one kind per element. Style properties live inside that kind’s table. Colors are four integer RGBA channels from 0 to 255. White means [255,255,255,255]. Measurements use canvas units unless specified.
+Choose one kind per element. Style properties live inside that kind's table. Colors are four integer RGBA channels from 0 to 255. White means [255,255,255,255]. Measurements use canvas units unless specified.
 
-## Reference
+## Concepts
+
+Use each example as `Assets/ui/menu.rveui`. Supply `Assets/ui/card.png` for image examples. Invalid properties reject the document.
 
 ### Visual elements
 
@@ -21,6 +23,376 @@ Choose one kind per element. Style properties live inside that kind’s table. C
 - `dropdown` uses `options` (array of strings, empty), or `option_keys` (array of string keys, empty). Optional `selected` is a zero-based index within the list. Positive `popup_height` defaults to 200 and `background_color` to [40,40,40,255].
 
 String keys must be nonblank. Use a key or the corresponding literal, never both nonempty. Lookup tries the current language, the default language and then the key itself. Configure string tables in [Project settings](../project/README.md).
+
+## Reference
+
+### panel
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| color | RGBA | white | Background |
+| corner_radius | number | 0 | Nonnegative rounding |
+| border_width | number | 0 | Nonnegative stroke |
+| border_color | RGBA | [0,0,0,255] | Outline |
+
+
+```toml
+[[elements]]
+id = "control"
+panel = {  }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+panel = { corner_radius = 8, border_width = 2 }
+```
+
+### image
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| path | string | required | Declared PNG |
+| tint | RGBA | white | Image multiplier |
+| slice | number[4] | absent | Nonnegative left/top/right/bottom pixels |
+| preserve_aspect | bool | false | Keep proportions |
+
+
+```toml
+[[assets]]
+path = "/ui/card.png"
+
+[[elements]]
+id = "control"
+image = { path = "/ui/card.png" }
+```
+
+
+```toml
+[[assets]]
+path = "/ui/card.png"
+
+[[elements]]
+id = "control"
+image = { path = "/ui/card.png", preserve_aspect = true }
+```
+
+### text
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| font | string | built-in | Declared font |
+| size | number | 16 | Positive font size |
+| color | RGBA | white | Text |
+| string | string | empty | Caption |
+| key | string | absent | Nonblank localization key |
+| h_align | string | left | left, center or right |
+| v_align | string | top | top, middle or bottom |
+| wrap | bool | false | Wrap lines |
+
+
+```toml
+[[elements]]
+id = "control"
+text = {  }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+text = { string = "Paused", size = 32 }
+```
+
+### button
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| tint.normal | RGBA | white | State tint |
+| image.normal | string | absent | Declared PNG |
+| tint.hover | RGBA | normal | State tint |
+| image.hover | string | normal | Declared PNG |
+| tint.pressed | RGBA | normal | State tint |
+| image.pressed | string | normal | Declared PNG |
+| tint.disabled | RGBA | normal | State tint |
+| image.disabled | string | normal | Declared PNG |
+| tint.focused | RGBA | normal | State tint |
+| image.focused | string | normal | Declared PNG |
+
+
+```toml
+[[elements]]
+id = "control"
+button = {  }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+button = { tint = { normal = [32,80,128,255], pressed = [12,40,64,255] } }
+```
+
+### toggle
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| is_on | bool | false | Initially checked |
+| checkmark_color | RGBA | white | Mark tint |
+| checkmark_image | string | absent | Declared PNG |
+
+
+```toml
+[[elements]]
+id = "control"
+toggle = {  }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+toggle = { is_on = true }
+```
+
+### slider
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| direction | string | horizontal | horizontal or vertical |
+| fill_color | RGBA | [80,160,255,255] | Filled portion |
+| min | number | 0 | Below max |
+| max | number | 1 | Above min |
+| value | number | 0 | min through max |
+| whole_numbers | bool | false | Round to integers |
+| handle_size | number | 12 | Positive extent |
+| track_color | RGBA | [64,64,64,255] | Track |
+| handle_color | RGBA | white | Handle |
+
+
+```toml
+[[elements]]
+id = "control"
+slider = {  }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+slider = { max = 10, whole_numbers = true, value = 7 }
+```
+
+### progress_bar
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| direction | string | horizontal | horizontal or vertical |
+| fill_color | RGBA | [80,160,255,255] | Filled portion |
+| value | number | 0 | 0–1 fraction |
+| background_color | RGBA | [64,64,64,255] | Track |
+
+
+```toml
+[[elements]]
+id = "control"
+progress_bar = {  }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+progress_bar = { value = 0.6, direction = "vertical" }
+```
+
+### input_field
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| font | string | built-in | Declared font |
+| size | number | 16 | Positive font size |
+| color | RGBA | white | Text |
+| text | string | empty | Must fit content and length |
+| placeholder | string | empty | Hint |
+| placeholder_key | string | absent | Nonblank hint key |
+| max_length | integer | absent | Positive grapheme count |
+| content | string | standard | standard, password, decimal or integer |
+| placeholder_color | RGBA | [160,160,160,255] | Hint |
+
+
+```toml
+[[elements]]
+id = "control"
+input_field = {  }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+input_field = { placeholder = "PIN", content = "password", max_length = 6 }
+```
+
+### scroll_view
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| horizontal | bool | false | Scroll horizontally |
+| vertical | bool | true | Scroll vertically |
+| sensitivity | number | 40 | Positive wheel step |
+
+
+```toml
+[[elements]]
+id = "control"
+scroll_view = {  }
+[[elements]]
+id = "content"
+parent = "control"
+rect = { offset_max = [0,120] }
+text = { string = "Inventory" }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+scroll_view = { sensitivity = 64 }
+[[elements]]
+id = "content"
+parent = "control"
+rect = { offset_max = [0,120] }
+text = { string = "Inventory" }
+```
+
+### dropdown
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| font | string | built-in | Declared font |
+| size | number | 16 | Positive font size |
+| color | RGBA | white | Text |
+| options | string[] | [] | Labels |
+| option_keys | string[] | [] | Nonblank keys |
+| selected | integer | absent | Zero-based option index |
+| popup_height | number | 200 | Positive height |
+| background_color | RGBA | [40,40,40,255] | List background |
+
+
+```toml
+[[elements]]
+id = "control"
+dropdown = {  }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+dropdown = { options = ["Low","High"], selected = 1 }
+```
+
+### grid
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| cell_size | number[2] | [100,100] | Positive dimensions |
+| spacing | number[2] | [0,0] | Nonnegative gaps |
+| padding | number | 0 | Nonnegative inset |
+| columns | integer | 1 | Positive u32 |
+| start_corner | string | top_left | top_left, top_right, bottom_left or bottom_right |
+
+
+```toml
+[[elements]]
+id = "control"
+grid = {  }
+[[elements]]
+id = "content"
+parent = "control"
+rect = { offset_max = [0,120] }
+text = { string = "Inventory" }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+grid = { columns = 2, spacing = [4,4] }
+[[elements]]
+id = "content"
+parent = "control"
+rect = { offset_max = [0,120] }
+text = { string = "Inventory" }
+```
+
+### horizontal
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| spacing | number | 0 | Nonnegative gap |
+| padding | number | 0 | Nonnegative inset |
+| child_align | string | start | start, center, end or stretch |
+| expand | bool | false | Share available space |
+
+
+```toml
+[[elements]]
+id = "control"
+horizontal = {  }
+[[elements]]
+id = "content"
+parent = "control"
+rect = { offset_max = [0,120] }
+text = { string = "Inventory" }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+horizontal = { spacing = 8, child_align = "center" }
+[[elements]]
+id = "content"
+parent = "control"
+rect = { offset_max = [0,120] }
+text = { string = "Inventory" }
+```
+
+### vertical
+
+| Name | Type | Default | Limits and meaning |
+|---|---|---|---|
+| spacing | number | 0 | Nonnegative gap |
+| padding | number | 0 | Nonnegative inset |
+| child_align | string | start | start, center, end or stretch |
+| expand | bool | false | Share available space |
+
+
+```toml
+[[elements]]
+id = "control"
+vertical = {  }
+[[elements]]
+id = "content"
+parent = "control"
+rect = { offset_max = [0,120] }
+text = { string = "Inventory" }
+```
+
+
+```toml
+[[elements]]
+id = "control"
+vertical = { padding = 12, expand = true }
+[[elements]]
+id = "content"
+parent = "control"
+rect = { offset_max = [0,120] }
+text = { string = "Inventory" }
+```
 
 ## Examples
 
@@ -65,6 +437,10 @@ parent = "rows"
 dropdown = { options = ["Low","High"], selected = 1 }
 ```
 
+## Pitfalls
+
+Use one content root per scroll view. Password masking leaves the stored text readable.
+
 ## See also
 
-[UI events and scripting](scripting-ui.md)
+[UI scripting](scripting-ui.md)

@@ -2,7 +2,13 @@
 
 Open **Window → Project Settings** to edit game-wide settings. Save the relevant draft or use Revert to abandon pending changes.
 
+## Concepts
+
+Game identity and the start scene belong to project.rveproject. The game window title lives in bootstrap.rves. Controller presets are independent assets.
+
 ## Reference
+
+### Project tabs
 
 | Tab | Fields and effects |
 |---|---|
@@ -23,6 +29,25 @@ Create a Pad Preset in Project or double-click a `.rvepadpreset`. Set Name, Devi
 For a new device choose **Add device…**, connect the joystick and Refresh. Choose Joystick and Control, release controls, press Record and operate the control. Move right for X and down for Y. Clear incorrect bindings. Review the name, icon, capabilities and SDL mapping.
 
 ## Examples
+
+### Set the game identity
+
+1. Open **Window → Project Settings → General**. Enter Orbit Lab in **Game name**.
+2. Select the starter main.rvescene as **Start scene** and click **Save**. Check these top-level project.rveproject fields.
+
+```toml
+name = "Orbit Lab"
+start_scene = "/scenes/main.rvescene"
+```
+
+### Check the exported title
+
+1. In **General**, change **Game name** to Orbit Lab Demo and click **Save**.
+2. Inspect bootstrap.rves in the project root. Build a fresh player with **File → Build Player…** and check its window title.
+
+```text
+WindowTitle=Orbit Lab Demo
+```
 
 **Set a startup logo.** Import `logo.png` into Assets. In General select the main scene and Save. In Splash enable the sequence, drop the logo, center it and set Duration to 2 seconds. Enable editor playback, Save, open the start scene and press Play.
 

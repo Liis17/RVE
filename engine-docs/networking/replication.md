@@ -12,10 +12,17 @@ When a peer joins, the server sends a snapshot including visible spawns, ownersh
 
 Add these optional tables after the corresponding `[[objects]]` entry in a scene or prefab. Unknown fields and invalid values fail loading. A transform requires identity.
 
+### [objects.network_identity]
+
 | Table and field | Default | Contract |
 |---|---|---|
 | `network_identity.authority` | `"server"` | `"server"` accepts server motion only. `"owner"` also accepts transform updates from the peer assigned by the server. |
 | `network_identity.always_relevant` | `false` | Boolean. Keep this spawn root visible regardless of observer distance. |
+
+### [objects.network_transform]
+
+| Table and field | Default | Contract |
+|---|---|---|
 | `network_transform.sync_position` | `true` | Boolean. Include position. |
 | `network_transform.sync_rotation` | `true` | Boolean. Include rotation. |
 | `network_transform.sync_scale` | `false` | Boolean. Include scale. |
@@ -76,6 +83,33 @@ always_relevant = true
 [objects.network_transform]
 sync_rotation = false
 interpolate = false
+```
+
+### Move only on the authority
+
+Attach either script to the platform using the [network scripting setup](scripting-network.md#examples). Replace the Lua module or the Rust `Room` implementation. This moves along the local X axis at one unit per second.
+
+```lua
+return { on_update = function(self, dt)
+    if self.object:has_authority() then
+        local p = self.transform.position
+        p.x = p.x + dt
+    end
+end }
+```
+
+```rust
+use rve_sdk::{Context, Script};
+
+struct Room;
+
+impl Script for Room {
+    fn on_update(&mut self, ctx: &mut Context<'_>, dt: f32) {
+        if ctx.object().has_authority(ctx).unwrap_or(false) {
+            ctx.transform.position[0] += dt;
+        }
+    }
+}
 ```
 
 ## Pitfalls

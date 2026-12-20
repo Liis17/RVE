@@ -2,6 +2,10 @@
 
 Check session availability before sending. Peer identity and object ownership are separate. Handle errors when running offline.
 
+## Concepts
+
+The server has peer number zero. Ownership identifies a peer, while authority determines who may change replicated state.
+
 ## Reference
 
 ### NetMode
@@ -63,7 +67,7 @@ pub struct Net<'a> {
 
 ### Net::mode
 
-Returns the network mode; without host callbacks it is `NetMode::Offline`.
+Returns the network mode; a missing mode callback returns `Err(NetError::Unavailable)`.
 
 ```rust
 pub fn mode(&self) -> Result<NetMode, NetError>;
@@ -109,6 +113,13 @@ Stages a message for `target`. `reliable` selects ordered delivery.
 pub fn send(&self, target: NetTarget, name: &str, value: &Value, reliable: bool) -> Result<(), NetError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `target` | `NetTarget` | Clients must address the server |
+| `name` | `&str` | Message name, at most 64 UTF-8 bytes on the wire |
+| `value` | `&Value` | Required |
+| `reliable` | `bool` | true for ordered delivery, false for best effort |
+
 ### Object::net_id
 
 Network number of this object, or `None` without a network identity.
@@ -116,6 +127,10 @@ Network number of this object, or `None` without a network identity.
 ```rust
 pub fn net_id(&self, ctx: &Context<'_>) -> Result<Option<u32>, NetError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Object::net_owner
 
@@ -125,6 +140,10 @@ Owner peer of this object, or `None` when no owner is assigned.
 pub fn net_owner(&self, ctx: &Context<'_>) -> Result<Option<u32>, NetError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::is_owner
 
 True when the local peer owns this object.
@@ -132,6 +151,10 @@ True when the local peer owns this object.
 ```rust
 pub fn is_owner(&self, ctx: &Context<'_>) -> Result<bool, NetError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Object::has_authority
 
@@ -141,13 +164,22 @@ True when this process may change the state of this object.
 pub fn has_authority(&self, ctx: &Context<'_>) -> Result<bool, NetError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::set_net_owner
 
-Assigns the owner peer; only the server, a listen server or offline mode may do it.
+Stages ownership on a dedicated or listen server. Offline mode checks identity but does not assign a remote peer.
 
 ```rust
 pub fn set_net_owner(&self, ctx: &mut Context<'_>, peer: u32) -> Result<(), NetError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `peer` | `u32` | Peer number, 0 for server |
 
 ### Object::net_send
 
@@ -157,11 +189,23 @@ Stages a message for the same object on `target`'s side.
 pub fn net_send(&self, ctx: &mut Context<'_>, name: &str, value: &Value, target: NetTarget, reliable: bool) -> Result<(), NetError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `name` | `&str` | Message name, at most 64 UTF-8 bytes on the wire |
+| `value` | `&Value` | Required |
+| `target` | `NetTarget` | Clients must address the server |
+| `reliable` | `bool` | true for ordered delivery, false for best effort |
+
 ## Examples
 
 Use the [Probe crate](getting-started.md) and replace its entire `impl Script for Probe` in `Scripts/src/lib.rs` with either implementation. Keep the factory, imports and export.
 
 ```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
 impl Script for Probe {
     fn on_start(&mut self, ctx: &mut Context<'_>) {
         let _ = ctx.net().mode();
@@ -170,6 +214,10 @@ impl Script for Probe {
 ```
 
 ```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
 impl Script for Probe {
     fn on_start(&mut self, ctx: &mut Context<'_>) {
         match ctx.net().local_peer() {
@@ -179,6 +227,42 @@ impl Script for Probe {
     }
 }
 ```
+
+Attach to a replicated object to inspect authority and send an object ping when a client joins.
+
+```rust
+use rve_sdk::{Context, NetMode, NetTarget, Script, Value};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_peer_connected(&mut self, ctx: &mut Context<'_>, _: u32) {
+        if let (Ok(mode), Ok(peers)) = (ctx.net().mode(), ctx.net().peers()) {
+            ctx.log_info(format!("{mode:?} peers={}", peers.len()));
+            let obj = ctx.object();
+            ctx.log_info(format!("local={:?} client={:?} id={:?} owner={:?} authority={:?}",
+                ctx.net().local_peer(), ctx.net().is_client(), obj.net_id(ctx),
+                obj.is_owner(ctx), obj.has_authority(ctx)));
+            if mode == NetMode::Client {
+                if let Err(e) = ctx.object().net_send(
+                    ctx, "ping", &Value::Bool(true), NetTarget::Server, false
+                ) {
+                    ctx.log_info(e.to_string());
+                }
+            }
+        }
+    }
+    fn on_net_message(&mut self, ctx: &mut Context<'_>, peer: u32, name: &str, value: &Value) {
+        if name == "ping" && matches!(value, Value::Bool(true)) {
+            ctx.log_info(format!("ping from {peer}"));
+        }
+    }
+}
+```
+
+## Pitfalls
+
+Offline mode also reports server authority. Check the exact mode before sending. A successful send stages a request and cannot guarantee delivery.
 
 ## See also
 

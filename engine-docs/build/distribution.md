@@ -2,7 +2,47 @@
 
 Ship the complete output directory. Runtime lookup is relative to the executable or the application bundle.
 
+## Concepts
+
+Preserve the executable, its resource root and every archive together. The following selected files illustrate a Rust game with one main scene and a bundled monitor.
+
 ## Reference
+
+### Windows player
+
+```text
+OrbitTest/
+  Orbit.exe
+  rve-crash-monitor.exe
+  Assets/
+    base.rvepak
+    scene-main.rvepak
+  Engine/
+    bootstrap.rves
+    game_scripts.dll
+```
+
+### macOS player
+
+```text
+OrbitTest/
+  Orbit.app/Contents/
+    MacOS/
+      Orbit
+      rve-crash-monitor
+    Resources/
+      Assets/
+        base.rvepak
+        scene-main.rvepak
+      Engine/
+        bootstrap.rves
+        libgame_scripts.dylib
+        libvulkan.1.dylib
+        libMoltenVK.dylib
+        MoltenVK_icd.json
+```
+
+### Component locations
 
 | Component | Windows x64 | macOS Apple Silicon |
 |---|---|---|
@@ -15,7 +55,7 @@ Ship the complete output directory. Runtime lookup is relative to the executable
 | Crash monitor beside executable | `rve-crash-monitor.exe` | `rve-crash-monitor` |
 | Optional dedicated server at output root | `rve-server.exe` | `rve-server` |
 
-Windows players need a Vulkan driver. On macOS keep `Engine/libvulkan.1.dylib`, `Engine/libMoltenVK.dylib` and `Engine/MoltenVK_icd.json` together. With `--with-server` on macOS, the server searches its own directory first for Engine, then uses a single adjacent app containing the resources. With `--server-only`, Engine and Assets sit directly beside the server on both platforms.
+Windows players need a Vulkan driver. On macOS keep `Engine/libvulkan.1.dylib`, `Engine/libMoltenVK.dylib` and `Engine/MoltenVK_icd.json` together. With `--with-server` the macOS export can include a second crash monitor beside the server. With `--with-server` on macOS, the server searches its own directory first for Engine, then uses a single adjacent app containing the resources. With `--server-only`, Engine and Assets sit directly beside the server on both platforms.
 
 ### Optional libraries
 

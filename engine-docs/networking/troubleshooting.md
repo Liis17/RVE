@@ -10,6 +10,8 @@ A room password controls admission. Treat connected peers as untrusted. Validate
 
 ## Reference
 
+### Delivery channels
+
 | Traffic | Delivery |
 |---|---|
 | Object lifecycle and snapshots | Reliable, ordered, with retransmission and fragmentation |
@@ -18,6 +20,8 @@ A room password controls admission. Treat connected peers as untrusted. Validate
 | Unreliable script messages | Best effort, no ordering guarantee or fragmentation |
 
 UDP datagrams are capped at 1200 bytes. Keep unreliable encoded messages within 1000 bytes and reliable ones within 65536 bytes including metadata. Snapshots split into chunks up to 60 KiB. A successful send call only stages work. Disconnection, serialization limits and congestion can still prevent delivery.
+
+### Failure symptoms
 
 | Symptom | Check |
 |---|---|
@@ -33,11 +37,44 @@ UDP datagrams are capped at 1200 bytes. Keep unreliable encoded messages within 
 
 ### Check startup in isolation
 
-With networking enabled, run `rve-server --project game --bind 127.0.0.1:7777 --frames 30`. Expect a normal exit after 30 script ticks. Resolve project or bind errors before testing a remote client.
+If startup exits with code 2 and mentions `[network].enabled = true`, the project has networking disabled. Edit the existing section in `game/project.rveproject` or add it once.
+
+```toml
+[network]
+enabled = true
+port = 7777
+```
+
+```sh
+rve-server --project game --bind 127.0.0.1:7777 --frames 30
+```
+
+Expect a normal exit after 30 script ticks. Resolve project or bind errors before testing a remote client.
 
 ### Diagnose a changed fingerprint
 
-Restart the trusted server with `rve-server --project game --server-key room.key` from the original key directory. Compare the logged fingerprint with the expected one. If the key was deliberately rotated, verify the replacement through a trusted channel and follow the [pinned client example](dedicated-server.md#persistent-room). Do not disable pinning to suppress a mismatch.
+If a pinned client stops connecting after a restart, a server launched without a persistent key may have generated a new identity. From the original key directory, confirm that the original file still exists and restart the trusted server.
+
+```sh
+rve-server --project game --server-key room.key
+```
+Compare the logged fingerprint with the expected one. If the key was deliberately rotated, verify the replacement through a trusted channel and follow the [pinned client example](dedicated-server.md#persistent-room). Do not disable pinning to suppress a mismatch.
+
+### Isolate a port conflict
+
+If the server exits with code 1 and reports a bind failure, another listener may hold the port. Try an unused loopback port and point a second terminal at the same port. Use this unpinned client only for the isolated local test.
+
+```sh
+rve-server --project game --bind 127.0.0.1:7788
+```
+
+```sh
+rve-player --project game --connect 127.0.0.1:7788 --insecure-no-pin
+```
+
+## Pitfalls
+
+A bounded smoke test exits by design. Keep the listener running while testing admission. A missing key path can create a different identity. Verify the file before restarting.
 
 ## See also
 

@@ -4,6 +4,10 @@ A ray uses a world origin, a nonzero direction and a distance. A successful miss
 
 `QueryOptions::default()` includes every layer (`u32::MAX`), excludes triggers and ignores no objects.
 
+## Concepts
+
+Query the physics world from a callback. Use a ray for a line of sight and a shape query for an area.
+
 ## Reference
 
 ### Physics
@@ -21,6 +25,8 @@ pub struct Physics<'a> {
 Result of a physics raycast.
 
 ```rust
+use rve_sdk::Object;
+
 pub struct PhysicsRaycastHit {
     pub object: Object,
     pub point: [f32; 3],
@@ -60,6 +66,8 @@ pub enum ColliderShape {
 Collider component read or written by scripts. `size` is the full box extent; `radius` and `height` apply to spheres and capsules. Appended in ABI v18.
 
 ```rust
+use rve_sdk::ColliderShape;
+
 pub struct Collider {
     pub shape: ColliderShape,
     pub size: [f32; 3],
@@ -87,6 +95,8 @@ pub enum BodyKind {
 Rigid body component values. Appended in ABI v18.
 
 ```rust
+use rve_sdk::BodyKind;
+
 pub struct RigidBody {
     pub kind: BodyKind,
     pub mass: f32,
@@ -133,6 +143,8 @@ pub enum QueryShape {
 Options of overlap, raycast-all and shape-cast queries. Appended in ABI v18.
 
 ```rust
+use rve_sdk::Object;
+
 pub struct QueryOptions<'a> {
     /// Bit `n` enables collider layer `n`.
     pub layer_mask: u32,
@@ -172,6 +184,10 @@ Reads a dynamic body's latest linear velocity.
 pub fn get_velocity(&self, ctx: &Context<'_>) -> Result<[f32; 3], PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::set_velocity
 
 Stages a dynamic body's linear velocity.
@@ -179,6 +195,11 @@ Stages a dynamic body's linear velocity.
 ```rust
 pub fn set_velocity(&self, ctx: &mut Context<'_>, velocity: [f32; 3]) -> Result<(), PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `velocity` | `[f32; 3]` | Required |
 
 ### Object::add_impulse
 
@@ -188,6 +209,11 @@ Stages an impulse on a dynamic body.
 pub fn add_impulse(&self, ctx: &mut Context<'_>, impulse: [f32; 3]) -> Result<(), PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `impulse` | `[f32; 3]` | Required |
+
 ### Object::add_force
 
 Stages a force on a dynamic body for the next physics substeps.
@@ -195,6 +221,11 @@ Stages a force on a dynamic body for the next physics substeps.
 ```rust
 pub fn add_force(&self, ctx: &mut Context<'_>, force: [f32; 3]) -> Result<(), PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `force` | `[f32; 3]` | Required |
 
 ### Object::move_character
 
@@ -204,6 +235,11 @@ Moves a character-controller capsule and returns its blocked translation and gro
 pub fn move_character(&self, ctx: &mut Context<'_>, displacement: [f32; 3]) -> Result<CharacterMove, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `displacement` | `[f32; 3]` | Required |
+
 ### Object::is_grounded
 
 Reads whether this object's character controller is grounded.
@@ -211,6 +247,10 @@ Reads whether this object's character controller is grounded.
 ```rust
 pub fn is_grounded(&self, ctx: &Context<'_>) -> Result<bool, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Object::set_collider_enabled
 
@@ -220,6 +260,11 @@ Stages whether this object's collider participates in queries and contacts.
 pub fn set_collider_enabled(&self, ctx: &mut Context<'_>, enabled: bool) -> Result<(), PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `enabled` | `bool` | Required |
+
 ### Object::is_collider_enabled
 
 Reads the collider's latest enabled state, including writes earlier in this callback.
@@ -227,6 +272,10 @@ Reads the collider's latest enabled state, including writes earlier in this call
 ```rust
 pub fn is_collider_enabled(&self, ctx: &Context<'_>) -> Result<bool, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Physics::raycast
 
@@ -236,6 +285,12 @@ Casts a ray without including triggers or ignoring an object.
 pub fn raycast(&self, origin: [f32; 3], direction: [f32; 3], max_distance: f32) -> Result<Option<PhysicsRaycastHit>, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `origin` | `[f32; 3]` | Required |
+| `direction` | `[f32; 3]` | Nonzero direction |
+| `max_distance` | `f32` | Finite positive distance |
+
 ### Physics::raycast_with_options
 
 Casts a ray with trigger and self-exclusion options.
@@ -243,6 +298,14 @@ Casts a ray with trigger and self-exclusion options.
 ```rust
 pub fn raycast_with_options(&self, origin: [f32; 3], direction: [f32; 3], max_distance: f32, include_triggers: bool, ignore: Option<Object>) -> Result<Option<PhysicsRaycastHit>, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `origin` | `[f32; 3]` | Required |
+| `direction` | `[f32; 3]` | Nonzero direction |
+| `max_distance` | `f32` | Finite positive distance |
+| `include_triggers` | `bool` | Required |
+| `ignore` | `Option<Object>` | Pass `None` to omit |
 
 ### Object::collider
 
@@ -252,6 +315,10 @@ Reads the collider component, including writes earlier in this callback.
 pub fn collider(&self, ctx: &Context<'_>) -> Result<Collider, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::get_collider
 
 Reads the collider component. This name mirrors Lua's `get_collider` method.
@@ -259,6 +326,10 @@ Reads the collider component. This name mirrors Lua's `get_collider` method.
 ```rust
 pub fn get_collider(&self, ctx: &Context<'_>) -> Result<Collider, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Object::set_collider
 
@@ -268,6 +339,11 @@ Stages a replacement collider component; applied when the callback commits.
 pub fn set_collider(&self, ctx: &mut Context<'_>, collider: Collider) -> Result<(), PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `collider` | `Collider` | Required |
+
 ### Object::rigid_body
 
 Reads the rigid body component, including writes earlier in this callback.
@@ -275,6 +351,10 @@ Reads the rigid body component, including writes earlier in this callback.
 ```rust
 pub fn rigid_body(&self, ctx: &Context<'_>) -> Result<RigidBody, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Object::get_rigid_body
 
@@ -284,6 +364,10 @@ Reads the rigid body component. This name mirrors Lua's `get_rigid_body` method.
 pub fn get_rigid_body(&self, ctx: &Context<'_>) -> Result<RigidBody, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::set_rigid_body
 
 Stages a replacement rigid body component.
@@ -291,6 +375,11 @@ Stages a replacement rigid body component.
 ```rust
 pub fn set_rigid_body(&self, ctx: &mut Context<'_>, body: RigidBody) -> Result<(), PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `body` | `RigidBody` | Required |
 
 ### Object::controller
 
@@ -300,6 +389,10 @@ Reads the character controller component, including writes earlier in this callb
 pub fn controller(&self, ctx: &Context<'_>) -> Result<CharacterController, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::get_controller
 
 Reads the character controller component. This name mirrors Lua's `get_controller` method.
@@ -307,6 +400,10 @@ Reads the character controller component. This name mirrors Lua's `get_controlle
 ```rust
 pub fn get_controller(&self, ctx: &Context<'_>) -> Result<CharacterController, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Object::set_controller
 
@@ -316,6 +413,11 @@ Stages a replacement character controller component.
 pub fn set_controller(&self, ctx: &mut Context<'_>, controller: CharacterController) -> Result<(), PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `controller` | `CharacterController` | Required |
+
 ### Object::simple_move
 
 Moves a character horizontally by `velocity.x/z` per second plus gravity. `velocity.y` is ignored. Only valid during update.
@@ -323,6 +425,11 @@ Moves a character horizontally by `velocity.x/z` per second plus gravity. `veloc
 ```rust
 pub fn simple_move(&self, ctx: &mut Context<'_>, velocity: [f32; 3]) -> Result<CharacterMove, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `velocity` | `[f32; 3]` | Required |
 
 ### Object::jump
 
@@ -332,6 +439,10 @@ Starts a jump when the character is grounded; `Ok(false)` if it is airborne.
 pub fn jump(&self, ctx: &mut Context<'_>) -> Result<bool, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+
 ### Object::vertical_velocity
 
 Reads the character's vertical velocity, including writes earlier in this callback.
@@ -339,6 +450,10 @@ Reads the character's vertical velocity, including writes earlier in this callba
 ```rust
 pub fn vertical_velocity(&self, ctx: &Context<'_>) -> Result<f32, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Object::overlaps
 
@@ -348,6 +463,10 @@ Objects whose colliders overlap this object's body through an active trigger pai
 pub fn overlaps(&self, ctx: &Context<'_>) -> Result<Vec<Object>, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
 ### Object::get_overlaps
 
 Lists the objects in active trigger pairs with this object. Mirrors Lua's `get_overlaps`.
@@ -355,6 +474,10 @@ Lists the objects in active trigger pairs with this object. Mirrors Lua's `get_o
 ```rust
 pub fn get_overlaps(&self, ctx: &Context<'_>) -> Result<Vec<Object>, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
 
 ### Physics::overlap
 
@@ -364,6 +487,12 @@ Objects whose colliders intersect a convex shape at `center`.
 pub fn overlap(&self, shape: QueryShape, center: [f32; 3], options: QueryOptions<'_>) -> Result<Vec<Object>, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `shape` | `QueryShape` | Required |
+| `center` | `[f32; 3]` | Required |
+| `options` | `QueryOptions<'_>` | Required |
+
 ### Physics::overlap_sphere
 
 Objects intersecting a sphere centered at `center`.
@@ -371,6 +500,12 @@ Objects intersecting a sphere centered at `center`.
 ```rust
 pub fn overlap_sphere(&self, center: [f32; 3], radius: f32, options: QueryOptions<'_>) -> Result<Vec<Object>, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `center` | `[f32; 3]` | Required |
+| `radius` | `f32` | Required |
+| `options` | `QueryOptions<'_>` | Required |
 
 ### Physics::overlap_box
 
@@ -380,6 +515,12 @@ Objects intersecting an axis-aligned box with full extents `size`.
 pub fn overlap_box(&self, center: [f32; 3], size: [f32; 3], options: QueryOptions<'_>) -> Result<Vec<Object>, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `center` | `[f32; 3]` | Required |
+| `size` | `[f32; 3]` | Required |
+| `options` | `QueryOptions<'_>` | Required |
+
 ### Physics::overlap_capsule
 
 Objects intersecting an upright capsule centered at `center`.
@@ -387,6 +528,13 @@ Objects intersecting an upright capsule centered at `center`.
 ```rust
 pub fn overlap_capsule(&self, center: [f32; 3], radius: f32, height: f32, options: QueryOptions<'_>) -> Result<Vec<Object>, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `center` | `[f32; 3]` | Required |
+| `radius` | `f32` | Required |
+| `height` | `f32` | Required |
+| `options` | `QueryOptions<'_>` | Required |
 
 ### Physics::raycast_all
 
@@ -396,6 +544,13 @@ Every ray hit, nearest first. Triggers and layers follow `options`.
 pub fn raycast_all(&self, origin: [f32; 3], direction: [f32; 3], max_distance: f32, options: QueryOptions<'_>) -> Result<Vec<PhysicsRaycastHit>, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `origin` | `[f32; 3]` | Required |
+| `direction` | `[f32; 3]` | Nonzero direction |
+| `max_distance` | `f32` | Finite positive distance |
+| `options` | `QueryOptions<'_>` | Required |
+
 ### Physics::shape_cast
 
 Sweeps a convex shape from `center` along `displacement` and returns the first hit.
@@ -403,6 +558,14 @@ Sweeps a convex shape from `center` along `displacement` and returns the first h
 ```rust
 pub fn shape_cast(&self, shape: QueryShape, center: [f32; 3], displacement: [f32; 3], skin: f32, options: QueryOptions<'_>) -> Result<Option<PhysicsRaycastHit>, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `shape` | `QueryShape` | Required |
+| `center` | `[f32; 3]` | Required |
+| `displacement` | `[f32; 3]` | Required |
+| `skin` | `f32` | Required |
+| `options` | `QueryOptions<'_>` | Required |
 
 ### Physics::sphere_cast
 
@@ -412,6 +575,14 @@ Sweeps a sphere from `center` along `displacement` and returns the first hit.
 pub fn sphere_cast(&self, center: [f32; 3], radius: f32, displacement: [f32; 3], skin: f32, options: QueryOptions<'_>) -> Result<Option<PhysicsRaycastHit>, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `center` | `[f32; 3]` | Required |
+| `radius` | `f32` | Required |
+| `displacement` | `[f32; 3]` | Required |
+| `skin` | `f32` | Required |
+| `options` | `QueryOptions<'_>` | Required |
+
 ### Physics::box_cast
 
 Sweeps an axis-aligned box with full extents `size` and returns the first hit.
@@ -419,6 +590,14 @@ Sweeps an axis-aligned box with full extents `size` and returns the first hit.
 ```rust
 pub fn box_cast(&self, center: [f32; 3], size: [f32; 3], displacement: [f32; 3], skin: f32, options: QueryOptions<'_>) -> Result<Option<PhysicsRaycastHit>, PhysicsError>;
 ```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `center` | `[f32; 3]` | Required |
+| `size` | `[f32; 3]` | Required |
+| `displacement` | `[f32; 3]` | Required |
+| `skin` | `f32` | Required |
+| `options` | `QueryOptions<'_>` | Required |
 
 ### Physics::capsule_cast
 
@@ -428,11 +607,24 @@ Sweeps an upright capsule from `center` and returns the first hit.
 pub fn capsule_cast(&self, center: [f32; 3], radius: f32, height: f32, displacement: [f32; 3], skin: f32, options: QueryOptions<'_>) -> Result<Option<PhysicsRaycastHit>, PhysicsError>;
 ```
 
+| Parameter | Type | Requirement |
+|---|---|---|
+| `center` | `[f32; 3]` | Required |
+| `radius` | `f32` | Required |
+| `height` | `f32` | Required |
+| `displacement` | `[f32; 3]` | Required |
+| `skin` | `f32` | Required |
+| `options` | `QueryOptions<'_>` | Required |
+
 ## Examples
 
 Use the [Probe crate](getting-started.md) and replace its entire `impl Script for Probe` in `Scripts/src/lib.rs` with either implementation. Keep the factory, imports and export.
 
 ```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
 impl Script for Probe {
     fn on_start(&mut self, ctx: &mut Context<'_>) {
         let _ = ctx.physics().raycast([0.0; 3], [0.0, -1.0, 0.0], 2.0);
@@ -441,6 +633,10 @@ impl Script for Probe {
 ```
 
 ```rust
+use rve_sdk::{Context, Script};
+
+struct Probe;
+
 impl Script for Probe {
     fn on_start(&mut self, ctx: &mut Context<'_>) {
         if let Some(p) = ctx.object().world_position(ctx) {
@@ -453,6 +649,32 @@ impl Script for Probe {
     }
 }
 ```
+
+Attach to a character controller. Request a jump only on a grounded press.
+
+```rust
+use rve_sdk::{Context, Key, Script};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_update(&mut self, ctx: &mut Context<'_>, _: f32) {
+        if !ctx.input().key_pressed(Key::Space) { return; }
+        let actor = ctx.object();
+        match actor.is_grounded(ctx) {
+            Ok(true) => {
+                if let Err(e) = actor.jump(ctx) { ctx.log_warn(e.to_string()); }
+            }
+            Ok(false) => {}
+            Err(e) => ctx.log_warn(e.to_string()),
+        }
+    }
+}
+```
+
+## Pitfalls
+
+Distinguish an empty hit from a failed query. A staged transform edit does not guarantee a new physics pose in the same callback.
 
 ## See also
 

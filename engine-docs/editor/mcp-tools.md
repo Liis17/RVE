@@ -1,10 +1,12 @@
 # MCP tool reference
 
-Use these names in `tools/call`. Each signature describes the complete arguments object. The result column lists fields in structured content.
+Use these names in `tools/call`. Each signature describes the complete arguments object. Read successful JSON values from `result.structuredContent`. The text item repeats that JSON. A tool failure sets `result.isError`. A protocol error has a top-level `error` instead.
 
 ## Concepts
 
 A question mark marks an optional key. Omit it to use the default. Empty parentheses mean `{}`. Arrays use brackets, alternatives use a slash, and quoted values are exact strings. Objects reject additional keys in the advertised schema. Component data and script parameters depend on the project. Read their schema before writing.
+
+Examples are independent. Assume an open starter scene unless the example specifies another state. Empty lists illustrate empty folders, logs or scenes. File operations assume the named inputs exist and destinations are free. For the prefab examples use an owned object named lamp with ID lamp, then an instance with pending overrides. Generated IDs depend on existing objects. Each pair shows a POST body and the decoded reply, without HTTP or event framing.
 
 ## Reference
 
@@ -12,93 +14,1079 @@ A question mark marks an optional key. Omit it to use the default. Empty parenth
 
 Folders default to the corresponding root. Asset paths start below Assets. Project file paths include Assets when applicable. Listing is nonrecursive unless requested. Omit kind or level for all. File access can fail on hidden or restricted paths, invalid UTF-8 or oversize files. The project and scene in status can be null. Hierarchy rows include id, name, parent, children, component kinds and prefab origin. Source defaults to edit. Play inspection requires an embedded session. Missing IDs, components and invalid settings produce tool errors. Console reads start at zero-based sequence 0 by default, include that sequence and return up to 100 entries by default. Each entry has sequence, level and message. Script entries can have a null schema when declarations are unavailable. Feed next_since back as since to continue.
 
-| Call | Effect | Result |
+### editor_status
+
+`editor_status()`
+
+Current editor, project, scene, selection, and permissions. Requires `read`.
+
+| Field | JSON type and limits | Default |
 |---|---|---|
-| `editor_status()` | Current editor, project, scene, selection, and permissions. | `versions,project,scene,dirty,playing,permissions,selection,panel_sizes` |
-| `list_assets(folder?: string, recursive?: boolean, kind?: "scene"/"prefab"/"camera_settings"/"post_process"/"screen_shader"/"physics_material"/"material"/"shader"/"model"/"texture"/"hdr"/"audio"/"script"/"other")` | List files and folders below the project Assets directory. | `assets` |
-| `list_project_files(dir?: string)` | List immediate project files without the hidden .rve directory. | `entries` |
-| `read_text_file(path: string)` | Read a UTF-8 text file inside the project, up to 1 MiB. | `path,content` |
-| `get_project_settings()` | Read project.rveproject and bootstrap.rves settings. | `project,bootstrap` |
-| `get_scene_hierarchy(source?: "edit"/"play")` | Get the expanded scene hierarchy and component kinds. | `objects,source` |
-| `get_object(id: string, source?: "edit"/"play")` | Get an expanded scene object and prefab origin. | `object,origin,source` |
-| `get_component(id: string, kind: "transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform")` | Get one component from an expanded scene object. | `id,kind,value` |
-| `describe_components()` | Describe default fields for each scene component kind. | `components` |
-| `get_asset_settings(path: string)` | Read a camera, post-process, or physics-material settings asset. | `path,settings` |
-| `get_script_params_schema(id: string)` | Get declared parameters for scripts attached to an object. | `id,lite,heavy` |
-| `get_console_log(since?: integer 0.., level?: "info"/"warn"/"error", limit?: integer 1..1000)` | Read recent editor console entries. | `entries,next_since` |
+| No fields | empty object | `{}` |
+
+Returns `versions,project,scene,dirty,playing,permissions,selection,panel_sizes`. **Possible failure** — Session expired.
+
+With no project open.
+
+```json
+{"id":2,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"editor_status"}}
+```
+
+```json
+{"id":2,"jsonrpc":"2.0","result":{"content":[{"text":"{\"dirty\":false,\"panel_sizes\":{\"game\":[0,0],\"scene\":[0,0]},\"permissions\":{\"assets\":false,\"build\":false,\"edit_scene\":false,\"play\":false,\"read\":true},\"playing\":false,\"project\":null,\"scene\":null,\"selection\":null,\"versions\":{\"editor\":\"0.81.0\",\"engine_mcp\":\"0.2.0\",\"engine_project\":\"0.17.0\"}}","type":"text"}],"structuredContent":{"dirty":false,"panel_sizes":{"game":[0,0],"scene":[0,0]},"permissions":{"assets":false,"build":false,"edit_scene":false,"play":false,"read":true},"playing":false,"project":null,"scene":null,"selection":null,"versions":{"editor":"0.81.0","engine_mcp":"0.2.0","engine_project":"0.17.0"}}}}
+```
+
+### list_assets
+
+`list_assets(folder?: string, recursive?: boolean, kind?: "scene"/"prefab"/"camera_settings"/"post_process"/"screen_shader"/"physics_material"/"material"/"shader"/"model"/"texture"/"hdr"/"audio"/"script"/"other")`
+
+List files and folders below the project Assets directory. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `folder` | `string` | Assets root |
+| `recursive` | `boolean` | false |
+| `kind` | `"scene"/"prefab"/"camera_settings"/"post_process"/"screen_shader"/"physics_material"/"material"/"shader"/"model"/"texture"/"hdr"/"audio"/"script"/"other"` | all |
+
+Returns `assets`. **Possible failure** — Missing folder.
+
+```json
+{"id":3,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"folder":"empty"},"name":"list_assets"}}
+```
+
+```json
+{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"{\"assets\":[]}","type":"text"}],"structuredContent":{"assets":[]}}}
+```
+
+### list_project_files
+
+`list_project_files(dir?: string)`
+
+List immediate project files without the hidden .rve directory. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `dir` | `string` | project root |
+
+Returns `entries`. **Possible failure** — Invalid project path.
+
+```json
+{"id":4,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"dir":"Assets/empty"},"name":"list_project_files"}}
+```
+
+```json
+{"id":4,"jsonrpc":"2.0","result":{"content":[{"text":"{\"entries\":[]}","type":"text"}],"structuredContent":{"entries":[]}}}
+```
+
+### read_text_file
+
+`read_text_file(path: string)`
+
+Read a UTF-8 text file inside the project, up to 1 MiB. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `path` | `string` | required |
+
+Returns `path,content`. **Possible failure** — File exceeds 1 MiB or is not UTF-8.
+
+```json
+{"id":5,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"path":"Assets/note.txt"},"name":"read_text_file"}}
+```
+
+```json
+{"id":5,"jsonrpc":"2.0","result":{"content":[{"text":"{\"content\":\"Ready\",\"path\":\"Assets/note.txt\"}","type":"text"}],"structuredContent":{"content":"Ready","path":"Assets/note.txt"}}}
+```
+
+### get_project_settings
+
+`get_project_settings()`
+
+Read project.rveproject and bootstrap.rves settings. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `project,bootstrap` from disk. Missing bootstrap.rves yields null for bootstrap. **Possible failure** — Project closed.
+
+With no project open.
+
+```json
+{"id":6,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"get_project_settings"}}
+```
+
+```json
+{"id":6,"jsonrpc":"2.0","result":{"content":[{"text":"project is not open","type":"text"}],"isError":true}}
+```
+
+### get_scene_hierarchy
+
+`get_scene_hierarchy(source?: "edit"/"play")`
+
+Get the expanded scene hierarchy and component kinds. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `source` | `"edit"/"play"` | edit |
+
+Returns `objects,source`. **Possible failure** — Requested world unavailable.
+
+```json
+{"id":7,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"get_scene_hierarchy"}}
+```
+
+```json
+{"id":7,"jsonrpc":"2.0","result":{"content":[{"text":"{\"objects\":[],\"source\":\"edit\"}","type":"text"}],"structuredContent":{"objects":[],"source":"edit"}}}
+```
+
+### get_object
+
+`get_object(id: string, source?: "edit"/"play")`
+
+Get an expanded scene object and prefab origin. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `source` | `"edit"/"play"` | edit |
+
+Returns `object,origin,source`. **Possible failure** — Unknown ID.
+
+```json
+{"id":8,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"missing"},"name":"get_object"}}
+```
+
+```json
+{"id":8,"jsonrpc":"2.0","result":{"content":[{"text":"object \"missing\" was not found","type":"text"}],"isError":true}}
+```
+
+### get_component
+
+`get_component(id: string, kind: "transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform")`
+
+Get one component from an expanded scene object. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `kind` | `"transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"` | required |
+
+Returns `id,kind,value`. **Possible failure** — Component absent.
+
+```json
+{"id":9,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"cube","kind":"camera"},"name":"get_component"}}
+```
+
+```json
+{"id":9,"jsonrpc":"2.0","result":{"content":[{"text":"object \"cube\" has no camera component","type":"text"}],"isError":true}}
+```
+
+### describe_components
+
+`describe_components()`
+
+Describe default fields for each scene component kind. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `components`, an array of objects with `kind` and `default`. **Possible failure** — Request cancelled.
+
+Here the client cancels the pending request before the reply arrives.
+
+```json
+{"id":10,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"describe_components"}}
+```
+
+```json
+{"error":{"code":-32800,"message":"Request cancelled"},"id":10,"jsonrpc":"2.0"}
+```
+
+### get_asset_settings
+
+`get_asset_settings(path: string)`
+
+Read a camera, post-process, or physics-material settings asset. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `path` | `string` | required |
+
+Returns `path,settings`. **Possible failure** — Unsupported extension or invalid asset.
+
+```json
+{"id":11,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"path":"note.txt"},"name":"get_asset_settings"}}
+```
+
+```json
+{"id":11,"jsonrpc":"2.0","result":{"content":[{"text":"path must be .camerasettings, .postprocess, or .rvephysmat","type":"text"}],"isError":true}}
+```
+
+### get_script_params_schema
+
+`get_script_params_schema(id: string)`
+
+Get declared parameters for scripts attached to an object. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+
+Returns `id,lite,heavy`. **Possible failure** — Unknown object.
+
+```json
+{"id":12,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"sun"},"name":"get_script_params_schema"}}
+```
+
+```json
+{"id":12,"jsonrpc":"2.0","result":{"content":[{"text":"{\"heavy\":[],\"id\":\"sun\",\"lite\":[]}","type":"text"}],"structuredContent":{"heavy":[],"id":"sun","lite":[]}}}
+```
+
+### get_console_log
+
+`get_console_log(since?: integer 0.., level?: "info"/"warn"/"error", limit?: integer 1..1000)`
+
+Read recent editor console entries. Requires `read`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `since` | `integer 0..` | 0 |
+| `level` | `"info"/"warn"/"error"` | all |
+| `limit` | `integer 1..1000` | 100 |
+
+Returns `entries,next_since`. **Possible failure** — Invalid level or negative cursor.
+
+```json
+{"id":13,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"get_console_log"}}
+```
+
+```json
+{"id":13,"jsonrpc":"2.0","result":{"content":[{"text":"{\"entries\":[],\"next_since\":0}","type":"text"}],"structuredContent":{"entries":[],"next_since":0}}}
+```
+
 
 ### Read images
 
 With only view, capture the panel if visible or render offscreen if hidden. The PNG is base64 image content accompanied by view, source, camera, width, height and, for offscreen renders, warmup_frames. A camera ID or either dimension requests an offscreen render. Omitted dimensions use the last valid view size or 1280 × 720. The renderer may impose a smaller maximum. Offscreen warmup defaults to 8 frames. A missing camera, unavailable renderer, concurrent capture or scene switch can fail the request.
 
-| Call | Effect | Result |
+### capture_view
+
+`capture_view(view: "scene"/"game", camera_id?: string, width?: integer 1..4096, height?: integer 1..4096, warmup_frames?: integer 1..64)`
+
+Capture the Scene or Game panel as PNG, or render an offscreen view from the editor camera, the game camera, or a camera object. Requires `read`.
+
+| Field | JSON type and limits | Default |
 |---|---|---|
-| `capture_view(view: "scene"/"game", camera_id?: string, width?: integer 1..4096, height?: integer 1..4096, warmup_frames?: integer 1..64)` | Capture the Scene or Game panel as PNG, or render an offscreen view from the editor camera, the game camera, or a camera object. | `PNG+metadata` |
+| `view` | `"scene"/"game"` | required |
+| `camera_id` | `string` | view camera |
+| `width` | `integer 1..4096` | view or 1280 |
+| `height` | `integer 1..4096` | view or 720 |
+| `warmup_frames` | `integer 1..64` | 8 |
+
+Returns an image item with base64 PNG data and MIME type `image/png`, plus text and structured metadata. **Possible failure** — Camera unavailable or capture busy.
+
+```json
+{"id":14,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"camera_id":"cube","view":"game"},"name":"capture_view"}}
+```
+
+```json
+{"id":14,"jsonrpc":"2.0","result":{"content":[{"text":"camera 'cube' was not found or has no camera component","type":"text"}],"isError":true}}
+```
+
 
 ### Edit scene
 
-Requires an editable scene outside Play. Use existing IDs. An empty selection array clears selection. Creation defaults to the root at [0,0,0]. Duplicate defaults to selection. Use null to detach a child. Cycles, conflicting IDs and restricted prefab edits can fail. Both rename operations change IDs. Transform fields include position, rotation in degrees and scale (three numbers each). Component merge defaults to true. For replacement supply the entire value. Transform cannot be removed. Match script and parameter names and types to get_script_params_schema. Children are excluded by default when enabling static. Undo and redo report whether anything changed.
+Requires an editable scene outside Play. Use existing IDs. An empty selection array clears selection. Creation defaults to the root at [0,0,0]. Duplicate defaults to selection. Use null to detach a child. Cycles, conflicting IDs and restricted prefab edits can fail. Both rename operations change IDs. Transform fields include position, rotation in degrees and scale (three numbers each). Component merge defaults to true. For replacement supply the entire value. Transform cannot be removed. Use the exact lite script path returned by get_script_params_schema (no leading slash). Match script and parameter names and types to get_script_params_schema. Children are excluded by default when enabling static. Undo and redo report whether anything changed.
 
-| Call | Effect | Result |
+### select_objects
+
+`select_objects(ids: [string])`
+
+Replace the current selection with the listed scene object ids. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
 |---|---|---|
-| `select_objects(ids: [string])` | Replace the current selection with the listed scene object ids. | `selection` |
-| `create_object(kind: "empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"environment"/"mesh"/"prefab", parent?: string/null, position?: [number] ×3, model?: string, prefab?: string)` | Create one scene object. Mesh and prefab kinds require their respective asset path. | `id` |
-| `delete_objects(ids: [string] nonempty)` | Delete the listed objects and their descendants in one undoable scene edit. | `deleted` |
-| `duplicate_objects(ids?: [string])` | Duplicate the listed objects, or the current selection when ids is omitted. | `ids` |
-| `set_parent(id: string, parent: string/null)` | Set an object's parent; pass null to make it a root object. | `id,parent` |
-| `rename_object(id: string, new_id: string)` | Change an object's id and update references. | `id` |
-| `change_id(id: string, new_id: string)` | Change an object's id and update references. | `id` |
-| `set_transform(id: string, transform: object)` | Replace an object's transform. | `id` |
-| `set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas", value: object, merge?: boolean)` | Merge component JSON over its current value by default, validate, and store one undoable edit. | `id,kind` |
-| `remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas")` | Remove a component using its scene command and validation rules. | `id,removed` |
-| `set_script_param(id: string, kind: "lite"/"heavy", script: string, param: string, value: any)` | Set a JSON scalar or array parameter on a lite or heavy script attached to an object. | `id,script,param` |
-| `set_camera_active(id: string, active: boolean)` | Set the active camera through the editor's camera command. | `id,active` |
-| `set_static(id: string, static: boolean, children?: boolean)` | Set an own scene object's static flag. Turning it off also clears descendants; children=true marks descendants static too. | `id,static` |
-| `undo()` | Undo or redo one scene edit. | `changed` |
-| `redo()` | Undo or redo one scene edit. | `changed` |
+| `ids` | `[string]` | required |
+
+Returns `selection`. **Possible failure** — Unknown ID.
+
+```json
+{"id":15,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"ids":[]},"name":"select_objects"}}
+```
+
+```json
+{"id":15,"jsonrpc":"2.0","result":{"content":[{"text":"{\"selection\":[]}","type":"text"}],"structuredContent":{"selection":[]}}}
+```
+
+### create_object
+
+`create_object(kind: "empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"environment"/"mesh"/"prefab", parent?: string/null, position?: [number] ×3, model?: string, prefab?: string)`
+
+Create one scene object. Mesh and prefab kinds require their respective asset path. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `kind` | `"empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"environment"/"mesh"/"prefab"` | required |
+| `parent` | `string/null` | root |
+| `position` | `[number] ×3` | [0,0,0] |
+| `model` | `string` | required for mesh |
+| `prefab` | `string` | required for prefab |
+
+Returns `id`. **Possible failure** — Missing model or prefab asset.
+
+```json
+{"id":16,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"kind":"empty"},"name":"create_object"}}
+```
+
+```json
+{"id":16,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"object\"}","type":"text"}],"structuredContent":{"id":"object"}}}
+```
+
+### delete_objects
+
+`delete_objects(ids: [string] nonempty)`
+
+Delete the listed objects and their descendants in one undoable scene edit. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `ids` | `[string] nonempty` | required |
+
+Returns `deleted`. **Possible failure** — Invalid target.
+
+```json
+{"id":17,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"ids":["cube"]},"name":"delete_objects"}}
+```
+
+```json
+{"id":17,"jsonrpc":"2.0","result":{"content":[{"text":"{\"deleted\":[\"cube\"]}","type":"text"}],"structuredContent":{"deleted":["cube"]}}}
+```
+
+### duplicate_objects
+
+`duplicate_objects(ids?: [string])`
+
+Duplicate the listed objects, or the current selection when ids is omitted. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `ids` | `[string]` | selection |
+
+Returns `ids`. **Possible failure** — No valid selection.
+
+```json
+{"id":18,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"ids":["cube"]},"name":"duplicate_objects"}}
+```
+
+```json
+{"id":18,"jsonrpc":"2.0","result":{"content":[{"text":"{\"ids\":[\"cube-1\"]}","type":"text"}],"structuredContent":{"ids":["cube-1"]}}}
+```
+
+### set_parent
+
+`set_parent(id: string, parent: string/null)`
+
+Set an object's parent; pass null to make it a root object. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `parent` | `string/null` | required |
+
+Returns `id,parent`. **Possible failure** — Parent cycle.
+
+```json
+{"id":19,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"cube","parent":null},"name":"set_parent"}}
+```
+
+```json
+{"id":19,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"cube\",\"parent\":null}","type":"text"}],"structuredContent":{"id":"cube","parent":null}}}
+```
+
+### rename_object
+
+`rename_object(id: string, new_id: string)`
+
+Change an object's id and update references. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `new_id` | `string` | required |
+
+Returns `id`. **Possible failure** — ID collision.
+
+```json
+{"id":20,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"cube","new_id":"box"},"name":"rename_object"}}
+```
+
+```json
+{"id":20,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"box\"}","type":"text"}],"structuredContent":{"id":"box"}}}
+```
+
+### change_id
+
+`change_id(id: string, new_id: string)`
+
+Change an object's id and update references. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `new_id` | `string` | required |
+
+Returns `id`. **Possible failure** — ID collision.
+
+```json
+{"id":21,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"cube","new_id":"box"},"name":"change_id"}}
+```
+
+```json
+{"id":21,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"box\"}","type":"text"}],"structuredContent":{"id":"box"}}}
+```
+
+### set_transform
+
+`set_transform(id: string, transform: object)`
+
+Replace an object's transform. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `transform` | `object` | required |
+
+Returns `id`. **Possible failure** — Malformed vector.
+
+```json
+{"id":22,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"cube","transform":{"position":[1,2,3],"rotation":[0,0,0],"scale":[1,1,1]}},"name":"set_transform"}}
+```
+
+```json
+{"id":22,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"cube\"}","type":"text"}],"structuredContent":{"id":"cube"}}}
+```
+
+### set_component
+
+`set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas", value: object, merge?: boolean)`
+
+Merge component JSON over its current value by default, validate, and store one undoable edit. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `kind` | `"transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas"` | required |
+| `value` | `object` | required |
+| `merge` | `boolean` | true |
+
+Returns `id,kind`. **Possible failure** — Invalid component fields.
+
+```json
+{"id":23,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"cube","kind":"transform","value":{"position":[0,2,0]}},"name":"set_component"}}
+```
+
+```json
+{"id":23,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"cube\",\"kind\":\"transform\"}","type":"text"}],"structuredContent":{"id":"cube","kind":"transform"}}}
+```
+
+### remove_component
+
+`remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas")`
+
+Remove a component using its scene command and validation rules. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `kind` | `"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas"` | required |
+
+Returns `id,removed`. **Possible failure** — Protected component.
+
+```json
+{"id":24,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"sun","kind":"directional_light"},"name":"remove_component"}}
+```
+
+```json
+{"id":24,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"sun\",\"removed\":\"directional_light\"}","type":"text"}],"structuredContent":{"id":"sun","removed":"directional_light"}}}
+```
+
+### set_script_param
+
+`set_script_param(id: string, kind: "lite"/"heavy", script: string, param: string, value: any)`
+
+Set a JSON scalar or array parameter on a lite or heavy script attached to an object. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `kind` | `"lite"/"heavy"` | required |
+| `script` | `string` | required |
+| `param` | `string` | required |
+| `value` | `any` | required |
+
+Returns `id,script,param`. **Possible failure** — Empty parameter name or missing script.
+
+```json
+{"id":25,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"cube","kind":"lite","param":"height","script":"scripts/jump.lua","value":3.0},"name":"set_script_param"}}
+```
+
+```json
+{"id":25,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"cube\",\"param\":\"height\",\"script\":\"scripts/jump.lua\"}","type":"text"}],"structuredContent":{"id":"cube","param":"height","script":"scripts/jump.lua"}}}
+```
+
+### set_camera_active
+
+`set_camera_active(id: string, active: boolean)`
+
+Set the active camera through the editor's camera command. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `active` | `boolean` | required |
+
+Returns `id,active`. **Possible failure** — Missing camera.
+
+```json
+{"id":26,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"active":true,"id":"camera"},"name":"set_camera_active"}}
+```
+
+```json
+{"id":26,"jsonrpc":"2.0","result":{"content":[{"text":"{\"active\":true,\"id\":\"camera\"}","type":"text"}],"structuredContent":{"active":true,"id":"camera"}}}
+```
+
+### set_static
+
+`set_static(id: string, static: boolean, children?: boolean)`
+
+Set an own scene object's static flag. Turning it off also clears descendants; children=true marks descendants static too. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+| `static` | `boolean` | required |
+| `children` | `boolean` | false |
+
+Returns `id,static`. **Possible failure** — Inherited prefab object.
+
+```json
+{"id":27,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"sun","static":false},"name":"set_static"}}
+```
+
+```json
+{"id":27,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"sun\",\"static\":false}","type":"text"}],"structuredContent":{"id":"sun","static":false}}}
+```
+
+### undo
+
+`undo()`
+
+Undo one scene edit. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `changed`. **Possible failure** — Scene unavailable.
+
+```json
+{"id":28,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"undo"}}
+```
+
+```json
+{"id":28,"jsonrpc":"2.0","result":{"content":[{"text":"{\"changed\":true}","type":"text"}],"structuredContent":{"changed":true}}}
+```
+
+### redo
+
+`redo()`
+
+Redo one scene edit. Requires `edit_scene`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `changed`. **Possible failure** — Scene unavailable.
+
+```json
+{"id":29,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"redo"}}
+```
+
+```json
+{"id":29,"jsonrpc":"2.0","result":{"content":[{"text":"{\"changed\":true}","type":"text"}],"structuredContent":{"changed":true}}}
+```
+
 
 ### Assets
 
 Save untitled scenes with an explicit .rvescene path. Discard defaults to false. Save first to avoid losing work. Use a project directory for open_project and Assets-relative destinations for asset operations. Import defaults to the Assets root and rejects directories or unsupported files. Invalid paths, destination conflicts, missing settings assets, invalid prefab targets and filesystem errors can fail writes. File changes can outlive scene undo. Text writes overwrite existing contents. Rename refuses an existing destination. Import adds a numeric suffix to resolve collisions. Prefab creation writes prefabs/{id}.rveprefab and rejects path separators or an existing file. Settings writes replace the settings of an existing .camerasettings, .postprocess or .rvephysmat file.
 
-| Call | Effect | Result |
+### save_scene
+
+`save_scene(path?: string)`
+
+Save the current scene to its existing path or an explicit Assets path. Requires `assets`.
+
+| Field | JSON type and limits | Default |
 |---|---|---|
-| `save_scene(path?: string)` | Save the current scene to its existing path or an explicit Assets path. | `path` |
-| `open_scene(path: string, discard_changes?: boolean)` | Open a scene from Assets; discard_changes must be true to discard a dirty scene. | `path` |
-| `new_scene(discard_changes?: boolean)` | Replace the current scene with a new untitled scene; dirty scenes require discard_changes. | `created` |
-| `open_project(dir: string, discard_changes?: boolean)` | Open a directory containing project.rveproject; dirty state requires discard_changes. | `project[,scripts_build]` |
-| `write_asset_settings(path: string, value: object)` | Validate and save an existing camera, post-process, or physics-material settings asset. | `path` |
-| `create_folder(path: string)` | Create a folder below Assets. | `path` |
-| `write_text_file(path: string, content: string)` | Write UTF-8 text to a file below Assets. | `path` |
-| `rename_asset(path: string, new_path: string)` | Rename a file or folder within Assets. | `path` |
-| `delete_asset(path: string)` | Delete a file or folder below Assets. | `deleted` |
-| `import_files(files: [string] nonempty, folder?: string)` | Copy external files into Assets and refresh the Project tree. | `imported` |
-| `create_prefab(id: string)` | Save an object subtree as a prefab asset and replace it with an instance. | `path` |
-| `apply_to_prefab(id: string)` | Write an instance's overrides to its prefab asset and clear those overrides. | `path` |
+| `path` | `string` | current scene |
+
+Returns `path`. **Possible failure** — Untitled scene without path.
+
+```json
+{"id":30,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"path":"scenes/review.rvescene"},"name":"save_scene"}}
+```
+
+```json
+{"id":30,"jsonrpc":"2.0","result":{"content":[{"text":"{\"path\":\"scenes/review.rvescene\"}","type":"text"}],"structuredContent":{"path":"scenes/review.rvescene"}}}
+```
+
+### open_scene
+
+`open_scene(path: string, discard_changes?: boolean)`
+
+Open a scene from Assets; discard_changes must be true to discard a dirty scene. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `path` | `string` | required |
+| `discard_changes` | `boolean` | false |
+
+Returns `path`. **Possible failure** — Unsaved changes.
+
+```json
+{"id":31,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"path":"scenes/main.rvescene"},"name":"open_scene"}}
+```
+
+```json
+{"id":31,"jsonrpc":"2.0","result":{"content":[{"text":"{\"path\":\"scenes/main.rvescene\"}","type":"text"}],"structuredContent":{"path":"scenes/main.rvescene"}}}
+```
+
+### new_scene
+
+`new_scene(discard_changes?: boolean)`
+
+Replace the current scene with a new untitled scene; dirty scenes require discard_changes. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `discard_changes` | `boolean` | false |
+
+Returns `created`. **Possible failure** — Unsaved changes.
+
+```json
+{"id":32,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"new_scene"}}
+```
+
+```json
+{"id":32,"jsonrpc":"2.0","result":{"content":[{"text":"{\"created\":true}","type":"text"}],"structuredContent":{"created":true}}}
+```
+
+### open_project
+
+`open_project(dir: string, discard_changes?: boolean)`
+
+Open a directory containing project.rveproject; dirty state requires discard_changes. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `dir` | `string` | required |
+| `discard_changes` | `boolean` | false |
+
+Returns `project[,scripts_build]`. **Possible failure** — Unsaved changes or invalid project.
+
+Here the permission is off, so the editor does not perform the operation.
+
+```json
+{"id":33,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"dir":"Orbit"},"name":"open_project"}}
+```
+
+```json
+{"id":33,"jsonrpc":"2.0","result":{"content":[{"text":"Permission `assets` is disabled","type":"text"}],"isError":true}}
+```
+
+### write_asset_settings
+
+`write_asset_settings(path: string, value: object)`
+
+Validate and save an existing camera, post-process, or physics-material settings asset. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `path` | `string` | required |
+| `value` | `object` | required |
+
+Returns `path`. **Possible failure** — Missing file or invalid settings.
+
+Here the permission is off, so the editor does not perform the operation.
+
+```json
+{"id":34,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"path":"cameras/default.camerasettings","value":{}},"name":"write_asset_settings"}}
+```
+
+```json
+{"id":34,"jsonrpc":"2.0","result":{"content":[{"text":"Permission `assets` is disabled","type":"text"}],"isError":true}}
+```
+
+### create_folder
+
+`create_folder(path: string)`
+
+Create a folder below Assets. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `path` | `string` | required |
+
+Returns `path`. **Possible failure** — Invalid destination.
+
+```json
+{"id":35,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"path":"empty"},"name":"create_folder"}}
+```
+
+```json
+{"id":35,"jsonrpc":"2.0","result":{"content":[{"text":"{\"path\":\"empty\"}","type":"text"}],"structuredContent":{"path":"empty"}}}
+```
+
+### write_text_file
+
+`write_text_file(path: string, content: string)`
+
+Write UTF-8 text to a file below Assets. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `path` | `string` | required |
+| `content` | `string` | required |
+
+Returns `path`. **Possible failure** — Path outside Assets.
+
+```json
+{"id":36,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"content":"Ready","path":"note.txt"},"name":"write_text_file"}}
+```
+
+```json
+{"id":36,"jsonrpc":"2.0","result":{"content":[{"text":"{\"path\":\"note.txt\"}","type":"text"}],"structuredContent":{"path":"note.txt"}}}
+```
+
+### rename_asset
+
+`rename_asset(path: string, new_path: string)`
+
+Rename a file or folder within Assets. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `path` | `string` | required |
+| `new_path` | `string` | required |
+
+Returns `path`. **Possible failure** — Destination exists.
+
+```json
+{"id":37,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"new_path":"done.txt","path":"note.txt"},"name":"rename_asset"}}
+```
+
+```json
+{"id":37,"jsonrpc":"2.0","result":{"content":[{"text":"{\"path\":\"done.txt\"}","type":"text"}],"structuredContent":{"path":"done.txt"}}}
+```
+
+### delete_asset
+
+`delete_asset(path: string)`
+
+Delete a file or folder below Assets. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `path` | `string` | required |
+
+Returns `deleted`. **Possible failure** — Protected path.
+
+```json
+{"id":38,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"path":"done.txt"},"name":"delete_asset"}}
+```
+
+```json
+{"id":38,"jsonrpc":"2.0","result":{"content":[{"text":"{\"deleted\":\"done.txt\"}","type":"text"}],"structuredContent":{"deleted":"done.txt"}}}
+```
+
+### import_files
+
+`import_files(files: [string] nonempty, folder?: string)`
+
+Copy external files into Assets and refresh the Project tree. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `files` | `[string] nonempty` | required |
+| `folder` | `string` | Assets root |
+
+Returns `imported`. **Possible failure** — Unsupported file or directory.
+
+```json
+{"id":39,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"files":["/tmp/texture.png"]},"name":"import_files"}}
+```
+
+```json
+{"id":39,"jsonrpc":"2.0","result":{"content":[{"text":"{\"imported\":[\"texture.png\"]}","type":"text"}],"structuredContent":{"imported":["texture.png"]}}}
+```
+
+### create_prefab
+
+`create_prefab(id: string)`
+
+Save an object subtree as a prefab asset and replace it with an instance. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+
+Returns `path`. **Possible failure** — Existing prefab file.
+
+```json
+{"id":40,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"lamp"},"name":"create_prefab"}}
+```
+
+```json
+{"id":40,"jsonrpc":"2.0","result":{"content":[{"text":"{\"path\":\"prefabs/lamp.rveprefab\"}","type":"text"}],"structuredContent":{"path":"prefabs/lamp.rveprefab"}}}
+```
+
+### apply_to_prefab
+
+`apply_to_prefab(id: string)`
+
+Write an instance's overrides to its prefab asset and clear those overrides. Requires `assets`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `id` | `string` | required |
+
+Returns `path`. **Possible failure** — No applicable overrides.
+
+```json
+{"id":41,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"id":"lamp"},"name":"apply_to_prefab"}}
+```
+
+```json
+{"id":41,"jsonrpc":"2.0","result":{"content":[{"text":"{\"path\":\"prefabs/lamp.rveprefab\"}","type":"text"}],"structuredContent":{"path":"prefabs/lamp.rveprefab"}}}
+```
+
 
 ### Play
 
 Omit network to use the editor selection. Check editor_status after asynchronous transitions. Pause, resume and commands require embedded Play. An inactive session, conflicting launch or unavailable scripts can prevent a transition. Script compilation also requires build permission. Read command output with get_console_log.
 
-| Call | Effect | Result |
+### play_start
+
+`play_start(network?: boolean)`
+
+Start Play. Optional network=true selects the project's Host mode; false selects Offline. Requires `play`.
+
+| Field | JSON type and limits | Default |
 |---|---|---|
-| `play_start(network?: boolean)` | Start Play. Optional network=true selects the project's Host mode; false selects Offline. | `status` |
-| `play_stop()` | Stop the active Play session. | `status` |
-| `play_pause()` | Pause the active Play session. | `paused` |
-| `play_resume()` | Resume the active Play session. | `paused` |
-| `console_command(command: string)` | Submit a command to the editor console during Play. | `submitted` |
+| `network` | `boolean` | editor selection |
+
+Returns `status`. **Possible failure** — Launch or scripts failure.
+
+```json
+{"id":42,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"play_start"}}
+```
+
+```json
+{"id":42,"jsonrpc":"2.0","result":{"content":[{"text":"{\"status\":\"running\"}","type":"text"}],"structuredContent":{"status":"running"}}}
+```
+
+### play_stop
+
+`play_stop()`
+
+Stop the active Play session. Requires `play`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `status`. **Possible failure** — Play permission disabled.
+
+```json
+{"id":43,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"play_stop"}}
+```
+
+```json
+{"id":43,"jsonrpc":"2.0","result":{"content":[{"text":"{\"status\":\"stopping\"}","type":"text"}],"structuredContent":{"status":"stopping"}}}
+```
+
+### play_pause
+
+`play_pause()`
+
+Pause the active Play session. Requires `play`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `paused`. **Possible failure** — Separate player.
+
+```json
+{"id":44,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"play_pause"}}
+```
+
+```json
+{"id":44,"jsonrpc":"2.0","result":{"content":[{"text":"{\"paused\":true}","type":"text"}],"structuredContent":{"paused":true}}}
+```
+
+### play_resume
+
+`play_resume()`
+
+Resume the active Play session. Requires `play`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `paused`. **Possible failure** — Separate player.
+
+```json
+{"id":45,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"play_resume"}}
+```
+
+```json
+{"id":45,"jsonrpc":"2.0","result":{"content":[{"text":"{\"paused\":false}","type":"text"}],"structuredContent":{"paused":false}}}
+```
+
+### console_command
+
+`console_command(command: string)`
+
+Submit a command to the editor console during Play. Requires `play`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `command` | `string` | required |
+
+Returns `submitted`. **Possible failure** — No embedded session.
+
+```json
+{"id":46,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"command":"help"},"name":"console_command"}}
+```
+
+```json
+{"id":46,"jsonrpc":"2.0","result":{"content":[{"text":"{\"submitted\":true}","type":"text"}],"structuredContent":{"submitted":true}}}
+```
+
 
 ### Build
 
 Server export defaults to false. Use a fresh destination. Busy jobs, missing project or script configuration and invalid destinations can prevent startup. Poll build_status for idle, running, succeeded or failed. Acoustic status also supports cancelling, cancelled, unavailable and up_to_date. Inspect progress, error or reason when present.
 
-| Call | Effect | Result |
+### build_scripts
+
+`build_scripts()`
+
+Start the configured heavy-scripts build in the background and return immediately. Requires `build`.
+
+| Field | JSON type and limits | Default |
 |---|---|---|
-| `build_scripts()` | Start the configured heavy-scripts build in the background and return immediately. | `status` |
-| `build_player(output_dir: string, with_server?: boolean)` | Start a player build in the requested output directory and return immediately. Set with_server to also ship the dedicated rve-server executable. | `status,output_dir` |
-| `build_status()` | Return the current or last scripts/player build state and the last 100 output lines. | `status,output_tail` |
-| `bake_acoustics()` | Start a Steam Audio bake for the open scene in the background. | `status` |
-| `acoustic_bake_status()` | Return the current Steam Audio bake status and progress. | `status[,progress,error,reason]` |
+| No fields | empty object | `{}` |
+
+Returns `status`. **Possible failure** — Manual scripts library.
+
+```json
+{"id":47,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"build_scripts"}}
+```
+
+```json
+{"id":47,"jsonrpc":"2.0","result":{"content":[{"text":"{\"status\":\"running\"}","type":"text"}],"structuredContent":{"status":"running"}}}
+```
+
+### build_player
+
+`build_player(output_dir: string, with_server?: boolean)`
+
+Start a player build in the requested output directory and return immediately. Set with_server to also ship the dedicated rve-server executable. Requires `build`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `output_dir` | `string` | required |
+| `with_server` | `boolean` | false |
+
+Returns `status,output_dir`. **Possible failure** — Invalid destination.
+
+Here the permission is off, so the editor does not perform the operation.
+
+```json
+{"id":48,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"output_dir":"out"},"name":"build_player"}}
+```
+
+```json
+{"id":48,"jsonrpc":"2.0","result":{"content":[{"text":"Permission `build` is disabled","type":"text"}],"isError":true}}
+```
+
+### build_status
+
+`build_status()`
+
+Return the current or last scripts/player build state and the last 100 output lines. Requires `build`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `status,output_tail`. **Possible failure** — Build permission disabled.
+
+```json
+{"id":49,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"build_status"}}
+```
+
+```json
+{"id":49,"jsonrpc":"2.0","result":{"content":[{"text":"{\"output_tail\":[],\"status\":\"idle\"}","type":"text"}],"structuredContent":{"output_tail":[],"status":"idle"}}}
+```
+
+### bake_acoustics
+
+`bake_acoustics()`
+
+Start a Steam Audio bake for the open scene in the background. Requires `build`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `status`. **Possible failure** — Bake unavailable.
+
+```json
+{"id":50,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"bake_acoustics"}}
+```
+
+```json
+{"id":50,"jsonrpc":"2.0","result":{"content":[{"text":"{\"status\":\"running\"}","type":"text"}],"structuredContent":{"status":"running"}}}
+```
+
+### acoustic_bake_status
+
+`acoustic_bake_status()`
+
+Return the current Steam Audio bake status and progress. Requires `build`.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| No fields | empty object | `{}` |
+
+Returns `status[,progress,error,reason]`. **Possible failure** — Build permission disabled.
+
+```json
+{"id":51,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"acoustic_bake_status"}}
+```
+
+```json
+{"id":51,"jsonrpc":"2.0","result":{"content":[{"text":"{\"status\":\"idle\"}","type":"text"}],"structuredContent":{"status":"idle"}}}
+```
+
 
 ## Examples
 
@@ -139,7 +1127,7 @@ Use these as the arguments object in the call envelope above. Try edits independ
 | duplicate_objects | `{}` with selection | `{"ids":["cube","sun"]}` |
 | set_parent | `{"id":"cube","parent":null}` | `{"id":"cube","parent":"sun"}` |
 | set_component | `{"id":"cube","kind":"transform","value":{"position":[0,2,0]}}` | `{"id":"cube","kind":"transform","value":{"scale":[2,1,2]},"merge":true}` |
-| set_script_param | `{"id":"cube","kind":"lite","script":"/scripts/jump.lua","param":"height","value":3.0}` | `{"id":"camera","kind":"heavy","script":"Orbit","param":"radius","value":8.0}` |
+| set_script_param | `{"id":"cube","kind":"lite","script":"scripts/jump.lua","param":"height","value":3.0}` | `{"id":"camera","kind":"heavy","script":"Orbit","param":"radius","value":8.0}` |
 | set_static | `{"id":"sun","static":false}` | `{"id":"sun","static":true,"children":true}` |
 | save_scene | `{}` on a named scene | `{"path":"scenes/review.rvescene"}` |
 | play_start | `{}` | `{"network":false}` |

@@ -15,6 +15,28 @@ The builder follows enabled scenes, declared assets, prefab references and depen
 3. A heavy prefab's explicit archive applies to its file and dependencies. Conflicting choices exclusively from heavy prefabs resolve to `shared`.
 4. Otherwise one owning scene gives `scene-STEM` from its filename without extension. Multiple scenes or only heavy prefab references give `shared`. Choose scene filenames that yield valid archive names.
 
+For example, declare this file in main.rvescene. With no other owner it goes to `scene-main.rvepak`. Add the same declaration in second.rvescene and it moves to `shared.rvepak`.
+
+```toml
+[[assets]]
+path = "/textures/checker.png"
+```
+
+To keep the texture in a specific pack, replace the first declaration with this one. A different explicit scene assignment would fail.
+
+```toml
+[[assets]]
+path = "/textures/checker.png"
+archive = "terrain"
+```
+
+Check both decisions after saving.
+
+```sh
+rve-build explain Orbit /textures/checker.png
+rve-build explain Orbit /scenes/main.rvescene
+```
+
 ### Standalone tool
 
 ```text
@@ -26,14 +48,104 @@ rvepak verify DIRECTORY
 
 `build` prints archive and compression statistics. Deduplication defaults on. Identical content can share a blob within an archive or refer to an earlier archive in manifest order. `--no-dedup` disables that reuse. `list` prints catalog entries including codec and size. `verify` reads and checks data and reports verified blobs, decoded bytes, paths and archives. Pass the containing directory to both. Exit 0 means success, 2 means input or usage error, 1 means operational failure. Diagnostics start with `rvepak:` on stderr. Code 2 also prints usage.
 
-| Manifest key | Meaning |
-|---|---|
-| `root`, `output` | Required source and new destination directories. Relative paths resolve from the manifest's parent. |
-| `[defaults] codec` | `"zstd"` (default), `"lz4"` or `"none"`. |
-| `chunk_size` | Bytes per decoded chunk, 1–16777216, default 262144. |
-| `zstd_level` | Integer within the linked Zstandard library's supported range, default 3. Applies to Zstandard. |
-| `[[archives]] name` | At least one archive. Unique ignoring ASCII case, lowercase `.rvepak` suffix. ASCII letters, digits, dot, underscore and hyphen only. No leading dot or reserved Windows device names. |
-| `[[archives.inputs]] path` | Select a regular file or recursive directory under root. `"."` selects all. Each archive must yield files. Paths stay relative to root. Optional `codec`, `chunk_size`, `zstd_level` override defaults independently. |
+### `rvepak build`
+
+| Argument | Type | Default | Result |
+|---|---|---|---|
+| `MANIFEST` | TOML file | required | Write archives to new output directory |
+| `--no-dedup` | switch | off | Store duplicates independently |
+
+Returns 0 on success, 2 on invalid input and 1 on operational failure.
+
+```sh
+rvepak build all.toml
+rvepak build split.toml
+```
+
+### `rvepak list`
+
+| Argument | Type | Default | Result |
+|---|---|---|---|
+| `DIRECTORY` | path | required | Show catalog sizes and codecs |
+
+Returns 0 on success, 2 on invalid input and 1 on operational failure.
+
+```sh
+rvepak list AllData
+rvepak list SplitData
+```
+
+### `rvepak verify`
+
+| Argument | Type | Default | Result |
+|---|---|---|---|
+| `DIRECTORY` | path | required | Read blobs and check integrity |
+
+Returns 0 on success, 2 on invalid input and 1 on operational failure.
+
+```sh
+rvepak verify AllData
+rvepak verify SplitData
+```
+
+### `rvepak --help`
+
+| Argument | Type | Default | Result |
+|---|---|---|---|
+| `--help, -h` | switch | off | Print usage |
+
+Returns 0 on success, 2 on invalid input and 1 on operational failure.
+
+```sh
+rvepak --help
+rvepak -h
+```
+
+### `rvepak build --no-dedup`
+
+| Argument | Type | Default | Result |
+|---|---|---|---|
+| `--no-dedup` | switch | off | Place after manifest to disable blob reuse |
+
+Returns 0 on success, 2 on invalid input and 1 on operational failure.
+
+```sh
+rvepak build split.toml --no-dedup
+rvepak build all.toml --no-dedup
+```
+
+### Manifest root
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `root` | directory | required | Source relative to manifest or absolute |
+| `output` | directory | required | New destination relative to manifest or absolute |
+
+### `[defaults]`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `codec` | string | zstd | none, lz4 or zstd |
+| `chunk_size` | integer | 262144 | 1–16777216 decoded bytes |
+| `zstd_level` | integer | 3 | Supported Zstandard compression level |
+
+### `[[archives]]`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `name` | string | required | Unique .rvepak filename, restrictions below |
+| `inputs` | table array | required | Must select files |
+
+### `[[archives.inputs]]`
+
+| Key | Type | Default | Meaning and constraints |
+|---|---|---|---|
+| `path` | string | required | File or recursive directory under root |
+| `codec` | string | inherited | none, lz4 or zstd |
+| `chunk_size` | integer | inherited | 1–16777216 decoded bytes |
+| `zstd_level` | integer | inherited | Supported Zstandard level |
+
+Archive names are unique ignoring ASCII case. Use ASCII letters, digits, dots, underscores and hyphens, a lowercase `.rvepak` suffix, no leading dot and no reserved Windows device names. Each input overrides compression fields independently. Select `.` for the entire root.
 
 Writers produce v2. A path maps to a local blob or an external archive/blob pair. Chunks carry decoded-content hashes. Empty files have zero chunks. Default read limits include 256 MiB for a result, 256 MiB aggregate serialized indexes and 512 MiB read working memory.
 
@@ -69,6 +181,8 @@ zstd_level = 3
 name = "levels.rvepak"
 [[archives.inputs]]
 path = "scenes"
+codec = "zstd"
+zstd_level = 5
 [[archives]]
 name = "geometry.rvepak"
 [[archives.inputs]]

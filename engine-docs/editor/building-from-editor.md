@@ -2,7 +2,13 @@
 
 Export a standalone game with optional dedicated server from the File menu.
 
+## Concepts
+
+Build Settings chooses a parent folder. The command line takes the final output folder including the project ID. Assume a game named Orbit in Orbit/ with ID orbit. Run the commands from its parent instead of repeating an export into an occupied destination.
+
 ## Reference
+
+### Build Settings
 
 1. Stop Play. Save the scene, UI documents and project settings. Check the Start scene.
 2. Choose **File → Build Player…** or **Build Player with Server…**. The second includes the dedicated server executable. Configure networking in the game before using the server.
@@ -12,9 +18,34 @@ Export a standalone game with optional dedicated server from the File menu.
 
 ## Examples
 
-**Standalone release.** Open the starter project, save its main scene and choose Build Player. Select Release and browse to a fresh exports parent. Check the displayed child path, build and launch the resulting game. Verify the start scene and camera.
+### Export a release
 
-**Debug a multiplayer package.** Open a network-enabled project. Choose Build Player with Server and Debug. Select a different parent from the release build. Build, check that the player and server are both present and run the server before connecting a client.
+1. Save main.rvescene and choose **File → Build Player…**. Select **Release** and browse to exports as **Parent folder**.
+2. Check that exports/orbit is free. Click **Build** and inspect **Console**. The equivalent command follows.
+
+```sh
+rve-build build Orbit --output exports/orbit
+```
+
+### Include a debug server
+
+1. Choose **File → Build Player with Server…** and select **Debug**. Choose debug as **Parent folder**.
+2. Click **Build**. Check for the dedicated server alongside the game. The equivalent command follows.
+
+```sh
+rve-build build Orbit --output debug/orbit --debug --with-server
+```
+
+### Check the exported files
+
+For the Windows debug example, look for these files among the package contents. Keep the other generated files alongside them.
+
+```text
+debug/orbit/Orbit.exe
+debug/orbit/rve-server.exe
+debug/orbit/Engine/bootstrap.rves
+debug/orbit/Assets/base.rvepak
+```
 
 ## Pitfalls
 

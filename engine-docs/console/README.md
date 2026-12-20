@@ -2,6 +2,10 @@
 
 Use the overlay to inspect logs and run commands while playing.
 
+## Concepts
+
+The overlay accepts commands in Play. The docked log view displays output.
+
 - [Commands and logging](commands.md) covers the built-ins, script registration and log levels.
 
 ## Reference
@@ -25,3 +29,7 @@ rve-build build game --output release-game
 ## Pitfalls
 
 There is no runtime switch to restore a compiled-out overlay. Editor script commands require Play. The headless server has no graphical overlay.
+
+## See also
+
+[Commands](commands.md)

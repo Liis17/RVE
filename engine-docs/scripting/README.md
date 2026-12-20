@@ -8,6 +8,8 @@ Choose a lite script for quick changes to gameplay or for Lua coroutines. Choose
 
 ## Reference
 
+### Script guides
+
 - [Lifecycle and world changes](lifecycle.md) covers activation, fixed steps, transactions, spawning, cancellation and errors.
 - [Actions, timers and script references](coordination.md) covers control mapping, scheduling and communication.
 - [Saves and migrations](saves-and-migrations.md) covers key storage, versioning and upgrades.
@@ -61,3 +63,7 @@ For two native equivalents using the same attachment model see [Probe and Spin](
 ## Pitfalls
 
 A lite attachment uses a virtual asset path. A heavy attachment uses the name exported by its factory. A Rust source file is never a lite script asset.
+
+## See also
+
+[Lua API](lua/README.md) · [Rust SDK](rust/README.md) · [Networking](../networking/README.md)

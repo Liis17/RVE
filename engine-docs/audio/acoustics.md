@@ -2,18 +2,25 @@
 
 The active camera supplies the listener's position and orientation. Positional clips pan without an external library. To use binaural output or acoustic simulation, configure Steam Audio.
 
+## Concepts
+
+The listener hears direct sound from emitters. Acoustic shapes describe intervening surfaces. Probe volumes define where to sample baked reflections.
+
 ## Reference
 
 ### Project settings
 
 All keys in `[audio]` in `project.rveproject` are optional.
 
-| Key | Meaning |
-|---|---|
-| `mono_output` | Fold the final output to mono in Play and the player, default false |
-| `spatializer` | `"hrtf"` (default) for headphone rendering or `"panning"` for speakers. Without Steam Audio the player uses built-in panning |
-| `steam_audio_windows`, `steam_audio_macos` | Platform-specific paths relative to the project directory, unset by default. Absolute paths, parent traversal and links escaping the project are rejected |
-| `acoustic_group_margin` | Expand group bounds by 0–1000 metres, default 2 |
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `mono_output` | boolean | false | Fold Play and player output to mono |
+| `spatializer` | string | hrtf | hrtf for headphones or panning for speakers |
+| `steam_audio_windows` | path | unset | Project-relative Windows library |
+| `steam_audio_macos` | path | unset | Project-relative macOS library |
+| `acoustic_group_margin` | number | 2 | Group bounds expansion, 0–1000 metres |
+
+Absolute paths, parent traversal and links escaping the project are rejected. Without Steam Audio the player uses built-in panning.
 
 Use the matching **Steam Audio 4.8.1** binary. The loader verifies SHA-256. Player builds copy the configured library for the build platform.
 
@@ -26,13 +33,39 @@ Use the matching **Steam Audio 4.8.1** binary. The loader verifies SHA-256. Play
 
 Add `[objects.acoustic_shape]` for sound propagation. It is independent of contact physics. All measurements are local metres.
 
-- `shape` defaults to `"box"` with `half_extents = [0.5,0.5,0.5]`. A `"sphere"` uses `radius` (0.5). A `"capsule"` also uses `height` (1). Active dimensions must be positive and at most 10000. Each `offset` coordinate defaults to 0 and ranges from −10000 to 10000.
-- Optional `material` refers to a declared `.rveacoustic` TOML file of at most 64 KiB. Choose exactly one preset or supply all three coefficient fields. `preset` accepts `generic`, `brick`, `concrete`, `ceramic`, `gravel`, `carpet`, `glass`, `plaster`, `wood`, `metal`, `rock`. `absorption` and `transmission` each contain low, mid and high band values. `scattering` is a single number. All coefficients must be finite in [0,1].
-- `group` defaults to an empty string, keeping the shape active. Only a named group accepts `role`, either `"detail"` (default) or `"proxy"`. Automatic selection uses detail inside the expanded bounds and proxy outside, with an extra 0.5 m before switching back on exit. Provide both representations for continuous coverage. [Scripts](scripting.md) can force either role, disable the group or restore automatic selection.
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `shape` | string | box | box, sphere or capsule |
+| `half_extents` | number[3] | [0.5,0.5,0.5] | Box half sizes in (0,10000] |
+| `radius` | number | 0.5 | Sphere or capsule radius in (0,10000] |
+| `height` | number | 1 | Capsule height in (0,10000] |
+| `offset` | number[3] | [0,0,0] | Local centre coordinates within ±10000 |
+| `material` | path | generic | Declared .rveacoustic |
+| `group` | string | empty | Empty keeps geometry active |
+| `role` | string | detail | detail or proxy for a named group |
+
+`group` defaults to an empty string, keeping the shape active. Only a named group accepts `role`, either `"detail"` (default) or `"proxy"`. Automatic selection uses detail inside the expanded bounds and proxy outside, with an extra 0.5 m before switching back on exit. Provide both representations for continuous coverage. [Scripts](scripting.md) can force either role, disable the group or restore automatic selection.
+
+### Acoustic material (.rveacoustic)
+
+Use at most 64 KiB of TOML. Supply either a preset or all three coefficient fields. Mixed or incomplete definitions and nonfinite coefficients fail validation.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `preset` | string | absent | generic, brick, concrete, ceramic, gravel, carpet, glass, plaster, wood, metal or rock |
+| `absorption` | number[3] | custom required | Low, mid and high absorption, each 0–1 |
+| `transmission` | number[3] | custom required | Low, mid and high transmission, each 0–1 |
+| `scattering` | number | custom required | Diffuse fraction, 0–1 |
 
 ### Probe volumes and baked acoustics
 
 An omitted shape material uses generic coefficients. The generated companion to `room.rvescene` is `room.rveacoustics`.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `half_extents` | number[3] | required | Volume half sizes in metres, each (0,10000] |
+| `spacing` | number | required | Sample interval in metres, (0,10000] |
+| `height` | number | required | Metres above floor, 0–10000 |
 
 In `[objects.acoustic_probes]` supply all three fields. Box `half_extents` (three numbers) and `spacing` must be in (0,10000] metres. `height` above the floor must be in [0,10000]. The limit is 65536 probes per volume and eight geometry states per volume. Split a volume or reduce nearby groups if baking exceeds the state limit.
 
@@ -71,9 +104,33 @@ scattering = 0.3
 transmission = [0.1, 0.05, 0.01]
 ```
 
-Append to a scene containing the camera and a positional source. For a minimal bake use the floor and the first probe volume. The panel and second volume extend coverage.
+Save this minimal bake scene as `Assets/scenes/room.rvescene`.
 
 ```toml
+[[objects]]
+id = "camera"
+[objects.camera]
+active = true
+[[objects]]
+id = "floor"
+[objects.acoustic_shape]
+half_extents = [3.0, 0.1, 3.0]
+[[objects]]
+id = "room"
+[objects.acoustic_probes]
+half_extents = [2.0, 2.0, 2.0]
+spacing = 1.0
+height = 1.0
+```
+
+For two listening areas replace the scene with this version. Add a [positional source](sources.md#examples) to audition the bake.
+
+```toml
+[[objects]]
+id = "camera"
+[objects.camera]
+active = true
+
 [[assets]]
 path = "/materials/floor.rveacoustic"
 [[assets]]
@@ -115,6 +172,34 @@ Run these commands from the parent of a project called `Room`.
 rve-build check Room
 rve-build build Room --output RoomRelease
 ```
+
+### Script control
+
+Force the detailed divider to remain active even when the listener leaves the group bounds. Attach one of these scripts to `panel` using the [script setup](scripting.md#examples).
+
+```lua
+local Divider = {}
+function Divider:on_start()
+  rve.audio.set_acoustic_group("divider", "detail")
+end
+return Divider
+```
+
+```rust
+use rve_sdk::{Context, Params, Script};
+struct Divider;
+impl Script for Divider {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        let _ = ctx.set_acoustic_group("divider", rve_sdk::AcousticGroupMode::Detail);
+    }
+}
+fn create(_: &Params) -> Result<Box<dyn Script>, String> { Ok(Box::new(Divider)) }
+rve_sdk::export_scripts! { "Divider" => create, }
+```
+
+## Pitfalls
+
+A detail-only group loses its geometry outside the selection bounds. Supply a proxy for distant listeners or leave the group name empty for permanent geometry.
 
 ## See also
 
