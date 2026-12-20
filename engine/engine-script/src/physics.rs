@@ -11,6 +11,7 @@ pub(crate) struct PhysicsScriptState {
     snapshot: Option<Arc<QuerySnapshot>>,
     bindings: HashMap<ObjectHandle, PhysicsSceneBinding>,
     objects: HashMap<BodyHandle, ObjectHandle>,
+    terrain_bodies: HashMap<ObjectHandle, Vec<BodyHandle>>,
     grounded: HashMap<ObjectHandle, bool>,
     /// Вертикальная скорость контроллера, которую ведут `simple_move` и `jump`.
     vertical: HashMap<ObjectHandle, f32>,
@@ -49,6 +50,7 @@ impl PhysicsScriptState {
         });
         self.bindings.clear();
         self.objects.clear();
+        self.terrain_bodies.clear();
         for binding in bindings {
             self.bindings.insert(binding.object, *binding);
             self.objects.insert(binding.body, binding.object);
@@ -58,6 +60,31 @@ impl PhysicsScriptState {
         self.vertical
             .retain(|object, _| self.bindings.contains_key(object));
         self.snapshot = Some(snapshot);
+    }
+
+    pub(crate) fn set_terrain_bindings(&mut self, sync: &engine_physics::PhysicsSceneSync) {
+        for (&object, chunks) in sync.terrain_bindings() {
+            let bodies = chunks.iter().map(|(_, body)| *body).collect::<Vec<_>>();
+            self.objects
+                .extend(bodies.iter().map(|body| (*body, object)));
+            self.terrain_bodies.insert(object, bodies);
+        }
+    }
+
+    pub(crate) fn bodies_for_object(
+        &self,
+        object: ObjectHandle,
+    ) -> impl Iterator<Item = BodyHandle> + '_ {
+        self.optional_binding(object)
+            .map(|binding| binding.body)
+            .into_iter()
+            .chain(
+                self.terrain_bodies
+                    .get(&object)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
     }
 
     /// Вертикальная скорость контроллера; `0`, пока `simple_move` и `jump` её не задавали.

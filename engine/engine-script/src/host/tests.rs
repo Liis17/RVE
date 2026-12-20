@@ -28,6 +28,7 @@ mod time;
 #[path = "tests/activity.rs"]
 mod activity;
 mod script_physics;
+mod terrain_physics;
 
 fn world(source: &str) -> World {
     let source = if source.contains("[objects.camera]") {

@@ -908,6 +908,17 @@ impl ScriptHost {
         self.lifecycle.borrow_mut().advance_physics_snapshot();
     }
 
+    /// Attaches a snapshot with ordinary and terrain chunk ownership. Chunk bodies
+    /// participate in queries without exposing collider or rigid-body commands.
+    pub fn set_physics_snapshot_with_sync(
+        &mut self,
+        snapshot: Arc<QuerySnapshot>,
+        sync: &engine_physics::PhysicsSceneSync,
+    ) {
+        self.set_physics_snapshot(snapshot, sync.bindings());
+        self.physics.borrow_mut().set_terrain_bindings(sync);
+    }
+
     /// Queues physics events for delivery after messages at the beginning of the next update.
     pub fn queue_physics_events(&mut self, events: impl IntoIterator<Item = PhysicsEvent>) {
         self.physics.borrow_mut().queue_events(events);
