@@ -249,6 +249,8 @@ pub struct EditorState {
     pub project_general: Option<crate::project_general::ProjectGeneralDraft>,
     /// Несохранённые теги и слои проекта (вкладка Project Settings).
     pub tags_layers: Option<crate::project_tags::TagsLayersDraft>,
+    /// Несохранённые сплешскрины проекта (вкладка Project Settings).
+    pub project_splash: Option<crate::project_splash::ProjectSplashDraft>,
     pub scene: Option<EditorScene>,
     pub log: ConsoleLog,
     pub profile: EditorProfile,
@@ -263,6 +265,8 @@ pub struct EditorState {
     pub smart_zoom: bool,
     pub gizmo_drag: Option<GizmoDrag>,
     pub play: Option<PlaySession>,
+    /// Сплешскрины перед сценой in-process Play; пока показ идёт, сессия не тикает.
+    pub play_splash: Option<crate::play_splash::PlaySplash>,
     /// Play в отдельном процессе `rve-player`: процесс и журнал его сессии.
     pub play_process: Option<PlayProcess>,
     /// Следующий Play запускается отдельным процессом; копия настройки `play_in_process`.
@@ -391,6 +395,7 @@ pub enum ProjectSettingsSubtab {
     General,
     TagsLayers,
     Physics,
+    Splash,
 }
 
 impl EditorState {
@@ -409,6 +414,7 @@ impl EditorState {
             project_prefabs: None,
             project_settings_subtab: ProjectSettingsSubtab::General,
             project_general: None,
+            project_splash: None,
             tags_layers: None,
             scene: None,
             log: ConsoleLog::default(),
@@ -423,6 +429,7 @@ impl EditorState {
             smart_zoom: false,
             gizmo_drag: None,
             play: None,
+            play_splash: None,
             play_process: None,
             play_in_process: false,
             play_deferred: None,
@@ -858,6 +865,7 @@ impl EditorState {
     pub fn project_replaced(&mut self) {
         self.project_prefabs = None;
         self.tags_layers = None;
+        self.project_splash = None;
         self.ui_document = None;
         self.ui_pending_path = None;
         self.materials = MaterialLibrary::default();

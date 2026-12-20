@@ -142,7 +142,7 @@ impl TagsLayersDraft {
 
 /// Пишет `text` во временный файл рядом с `path` и переименовывает его поверх `path`: при сбое
 /// записи исходный файл остаётся целым.
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
     let temp = PathBuf::from(temp);

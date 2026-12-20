@@ -2019,6 +2019,12 @@ impl EditorApp {
         let mut ui_images = None;
         let player_save_path = player_save_path(&project.root);
         let mut save_warning = None;
+        let splash = play_shows_splash(&project.settings, self.state.scene.as_ref()).then(|| {
+            crate::play_splash::PlaySplash::new(
+                &project.settings.splash,
+                &project.resource_handle(),
+            )
+        });
         let result: Result<PlaySession, String> = (|| {
             let mut world =
                 World::from_document(&play_document).map_err(|error| error.to_string())?;
@@ -2086,6 +2092,7 @@ impl EditorApp {
                     return;
                 }
                 self.state.enter_play(session);
+                self.state.play_splash = splash;
                 self.state.play_cursor.reset();
                 play_cursor::focus_game_tab(&mut self.dock);
                 self.state.log.info("Play");
@@ -2661,13 +2668,31 @@ impl EditorApp {
         let pads_accepted = ui_accepting;
         apply_play_scene_request(&mut self.state);
         apply_play_platform_requests(&mut self.state, run_play_file_dialog);
-        let play_error = self.state.play.as_mut().and_then(|play| {
-            if let Some(gamepads) = self.state.gamepads.as_mut() {
-                play.poll_gamepads(gamepads, pads_accepted);
-            }
-            play.update_ui_input(ui_tick);
-            play.tick().err()
-        });
+        if self.state.play.is_none()
+            || self
+                .state
+                .play_splash
+                .as_ref()
+                .is_some_and(crate::play_splash::PlaySplash::is_finished)
+        {
+            self.state.play_splash = None;
+        }
+        if let Some(splash) = self.state.play_splash.as_mut() {
+            splash.update(Instant::now());
+        }
+        let splash_shown = self.state.play_splash.is_some();
+        let play_error = self
+            .state
+            .play
+            .as_mut()
+            .filter(|_| !splash_shown)
+            .and_then(|play| {
+                if let Some(gamepads) = self.state.gamepads.as_mut() {
+                    play.poll_gamepads(gamepads, pads_accepted);
+                }
+                play.update_ui_input(ui_tick);
+                play.tick().err()
+            });
         if play_error.is_none() {
             Self::stop_play_if_requested(&mut self.state, Some(gpu));
         }

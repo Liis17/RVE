@@ -1,4 +1,4 @@
-//! Project Settings: general, tags and layers, and physics.
+//! Project Settings: general, tags and layers, physics and splash screens.
 
 use crate::assets_fs::AssetKind;
 use crate::project_general::ProjectGeneralDraft;
@@ -30,6 +30,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             (ProjectSettingsSubtab::General, "General"),
             (ProjectSettingsSubtab::TagsLayers, "Tags & Layers"),
             (ProjectSettingsSubtab::Physics, "Physics"),
+            (ProjectSettingsSubtab::Splash, "Splash"),
         ] {
             if ui
                 .selectable_label(state.project_settings_subtab == tab, label)
@@ -45,6 +46,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         ProjectSettingsSubtab::General => show_general(ui, state),
         ProjectSettingsSubtab::TagsLayers => show_tags_layers(ui, state),
         ProjectSettingsSubtab::Physics => show_physics(ui, state),
+        ProjectSettingsSubtab::Splash => super::project_splash::show(ui, state),
     }
 }
 
