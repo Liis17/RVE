@@ -708,6 +708,7 @@ fn run_from_args(
                         project.runtime.background_tick_hz
                     },
                     gamepad_devices: !headless,
+                    steam_app_id: project.steam.map(|s| s.app_id),
                     pad_presets: (!headless).then(|| resource_handle.clone()),
                     control_tx: script_tx.clone(),
                     control_rx: script_rx,
