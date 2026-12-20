@@ -24,7 +24,8 @@ def steam_library(platform):
 
 def stage_steam(sdk, platform):
     # Pin the complete crates.io package and extract only the native redistributable.
-    name = "steamworks-sys-0.13.0"
+    version = Path(__file__).resolve().parents[2] / "engine/engine-input/steamworks-sys.version"
+    name = "steamworks-sys-" + version.read_text(encoding="utf-8").strip()
     url = f"https://static.crates.io/crates/steamworks-sys/{name}.crate"
     with urllib.request.urlopen(url, timeout=60) as response:
         data = response.read()

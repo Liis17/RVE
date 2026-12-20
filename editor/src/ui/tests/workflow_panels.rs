@@ -50,9 +50,22 @@ fn settings_tabs_switch_at_narrow_width_without_resize_and_copy_real_versions() 
         }
         let first = draw(&mut h, vec![]);
         visible(&first, "Accent color");
-        let at = visible(&first, "About");
         let window = egui::Id::new("editor_preferences");
         let before = h.ctx.memory(|m| m.area_rect(window).unwrap()).size();
+        let libraries = visible(&first, "Libraries");
+        draw(&mut h, vec![Event::PointerMoved(libraries)]);
+        draw(
+            &mut h,
+            vec![button(libraries, PointerButton::Primary, true)],
+        );
+        draw(
+            &mut h,
+            vec![button(libraries, PointerButton::Primary, false)],
+        );
+        let list = draw(&mut h, vec![]);
+        visible(&list, "ISteamInput006");
+        visible(&list, "steamworks-sys (SDK package)");
+        let at = visible(&list, "About");
         let hover = draw(&mut h, vec![Event::PointerMoved(at)]);
         assert_eq!(visible(&hover, "About"), at);
         draw(&mut h, vec![button(at, PointerButton::Primary, true)]);
