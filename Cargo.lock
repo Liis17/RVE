@@ -1192,9 +1192,10 @@ dependencies = [
 
 [[package]]
 name = "engine-input"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "getrandom 0.4.3",
+ "libloading 0.9.0",
  "log",
  "rve-sdk",
  "sdl3-sys",
@@ -1298,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "engine-project"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "engine-files",
  "rve-sdk",
@@ -1330,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -3956,7 +3957,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "blake3",
  "engine-assets",
@@ -3991,7 +3992,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "base64",
  "blake3",

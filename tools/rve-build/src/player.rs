@@ -245,6 +245,9 @@ pub(crate) fn build_distribution(
 
     let output_binary = binary_dir.join(&executable_name);
     copy_file(&executable, &output_binary)?;
+    if !server_only && project.settings.steam.is_some() {
+        stage_steam(&executable_directory(&executable)?, &binary_dir)?;
+    }
     stage_crash_monitor(player_monitor.as_deref(), &binary_dir)?;
     stage_server(server_executable.as_deref(), staging.path())?;
     stage_crash_monitor(server_monitor.as_deref(), staging.path())?;
@@ -276,6 +279,22 @@ pub(crate) fn build_distribution(
 }
 
 /// Сервер лежит рядом с Engine (Windows) или рядом с `.app` (macOS), а не внутри бандла: без окна.
+fn stage_steam(source: &Path, destination: &Path) -> Result<(), BuildError> {
+    let name = if cfg!(windows) {
+        "steam_api64.dll"
+    } else {
+        "libsteam_api.dylib"
+    };
+    let library = source.join(name);
+    if !library.is_file() {
+        return Err(BuildError::operational(format!(
+            "Steam project requires {} beside the player template",
+            library.display()
+        )));
+    }
+    copy_file(&library, &destination.join(name))
+}
+
 fn stage_server(server_executable: Option<&Path>, release_root: &Path) -> Result<(), BuildError> {
     match server_executable {
         Some(server) => copy_file(
@@ -1392,6 +1411,24 @@ mod tests {
                 .unwrap(),
             toolchain.join("bin")
         );
+    }
+
+    #[test]
+    fn steam_export_requires_the_native_library_and_excludes_app_id_file() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-steam-stage").unwrap();
+        let dest = root.path().join("export");
+        fs::create_dir(&dest).unwrap();
+        assert!(super::stage_steam(root.path(), &dest).is_err());
+        let name = if cfg!(windows) {
+            "steam_api64.dll"
+        } else {
+            "libsteam_api.dylib"
+        };
+        fs::write(root.path().join(name), b"library").unwrap();
+        fs::write(root.path().join("steam_appid.txt"), b"480").unwrap();
+        super::stage_steam(root.path(), &dest).unwrap();
+        assert_eq!(fs::read(dest.join(name)).unwrap(), b"library");
+        assert!(!dest.join("steam_appid.txt").exists());
     }
 
     #[cfg(windows)]

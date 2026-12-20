@@ -8,6 +8,32 @@ use engine_input::{
 };
 use rve_sdk::GamepadKind;
 
+#[derive(Default)]
+pub struct Wizard {
+    pub devices: Vec<engine_input::JoystickInfo>,
+    pub selected: usize,
+    pub target: usize,
+    pub listening: bool,
+    pub bindings: std::collections::BTreeMap<&'static str, String>,
+    pub error: Option<String>,
+}
+impl Wizard {
+    pub fn mapping(&self, name: &str) -> Result<String, String> {
+        let device = self.devices.get(self.selected).ok_or("Select a joystick")?;
+        if name.trim().is_empty() || name.contains([',', '\r', '\n']) {
+            return Err("Enter a name without commas or line breaks".into());
+        }
+        if self.bindings.is_empty() {
+            return Err("Record at least one control".into());
+        }
+        let mut result = format!("{},{name},", device.guid);
+        for (target, binding) in &self.bindings {
+            result.push_str(&format!("{target}:{binding},"));
+        }
+        Ok(result)
+    }
+}
+
 /// Открытый в окне пресет и его сохранённое состояние.
 pub struct PadPresetDocument {
     /// Путь от корня Assets.
@@ -270,6 +296,25 @@ mod tests {
         set_length(&mut preset, 0.6);
         assert!(preset.validate().is_ok());
         assert_eq!(preset.tracks[0].keys[2].time, 0.6);
+    }
+
+    #[test]
+    fn wizard_requires_device_name_and_bindings() {
+        let mut w = Wizard::default();
+        assert!(w.mapping("Pad").is_err());
+        w.devices.push(engine_input::JoystickInfo {
+            id: 1,
+            name: "Pad".into(),
+            guid: "ab".repeat(16),
+        });
+        assert!(w.mapping("Pad").is_err());
+        w.bindings.insert("a", "b2".into());
+        w.bindings.insert("leftx", "a0~".into());
+        assert!(w.mapping("Bad,name").is_err());
+        assert_eq!(
+            w.mapping("Pad").unwrap(),
+            format!("{},Pad,a:b2,leftx:a0~,", "ab".repeat(16))
+        );
     }
 
     #[test]

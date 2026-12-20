@@ -276,6 +276,7 @@ pub struct EditorState {
     pub project_prefabs: Option<ProjectPrefabs>,
     /// Вкладка Project Settings, выбранная в текущем открытом проекте.
     pub project_settings_subtab: ProjectSettingsSubtab,
+    pub steam_draft: Option<String>,
     /// Несохранённые общие параметры проекта и bootstrap.
     pub project_general: Option<crate::project_general::ProjectGeneralDraft>,
     /// Несохранённые теги и слои проекта (вкладка Project Settings).
@@ -312,6 +313,7 @@ pub struct EditorState {
     /// Показать окно Pad Presets на следующем кадре.
     pub pad_preset_requested: bool,
     pub pad_test: PadTestSettings,
+    pub pad_wizard: Option<crate::pad_preset_edit::Wizard>,
     /// Тест пресета вне in-process Play держит сессию бэкенда: пады зарегистрированы, опрос идёт
     /// каждый кадр, пока пресет играет.
     pub pad_test_session: bool,
@@ -438,6 +440,7 @@ pub enum ProjectSettingsSubtab {
     General,
     TagsLayers,
     Physics,
+    Steam,
     Splash,
 }
 
@@ -457,6 +460,7 @@ impl EditorState {
             project: None,
             project_prefabs: None,
             project_settings_subtab: ProjectSettingsSubtab::General,
+            steam_draft: None,
             project_general: None,
             project_splash: None,
             tags_layers: None,
@@ -481,6 +485,7 @@ impl EditorState {
             pad_preset: None,
             pad_preset_requested: false,
             pad_test: PadTestSettings::default(),
+            pad_wizard: None,
             pad_test_session: false,
             scripts_path,
             recent_projects: Vec::new(),
@@ -678,6 +683,12 @@ impl EditorState {
             .unwrap_or_default();
         let gamepads = crate::play::editor_gamepads(&mut self.gamepads, tuning);
         gamepads.begin_session(tuning);
+        gamepads.start_steam(
+            self.project
+                .as_ref()
+                .and_then(|p| p.settings.steam)
+                .map(|s| s.app_id),
+        );
         self.pad_test_session = true;
     }
 
@@ -698,6 +709,7 @@ impl EditorState {
 
     /// Останавливает тест пресета; сессия теста закрывается и возвращает пады к умолчанию.
     pub fn stop_pad_preset_test(&mut self) {
+        self.pad_wizard = None;
         self.pad_test.live_lights = false;
         self.pad_test.live_triggers = false;
         let Some(gamepads) = self.gamepads.as_mut() else {
@@ -1047,6 +1059,7 @@ impl EditorState {
         self.ui_document = None;
         self.ui_pending_path = None;
         self.stop_pad_preset_test();
+        self.steam_draft = None;
         self.pad_preset = None;
         self.materials = MaterialLibrary::default();
         self.inspected_asset = None;

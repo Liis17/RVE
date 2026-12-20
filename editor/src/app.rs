@@ -2056,7 +2056,9 @@ impl EditorApp {
         };
         let network_summary = network.as_ref().map(|plan| plan.summary.clone());
         let tuning = gamepad_tuning(&project.settings.input.gamepad);
-        editor_gamepads(&mut self.state.gamepads, tuning).begin_session(tuning);
+        let pads = editor_gamepads(&mut self.state.gamepads, tuning);
+        pads.begin_session(tuning);
+        pads.start_steam(project.settings.steam.map(|s| s.app_id));
         // Play забирает сессию бэкенда у теста пресета.
         self.state.pad_test_session = false;
         let mut ui_images = None;

@@ -6,6 +6,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteamSettings {
+    pub app_id: u32,
+}
+
 /// Validated contents of a `project.rveproject` file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +44,8 @@ pub struct ProjectSettings {
     pub network: NetworkSettings,
     #[serde(default)]
     pub input: InputSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam: Option<SteamSettings>,
     /// Теги объектов: `[tags] names = [...]`. Пустой список не сериализуется.
     #[serde(default, skip_serializing_if = "TagSettings::is_default")]
     pub tags: TagSettings,
@@ -586,6 +594,9 @@ impl ProjectSettings {
         if self.version.trim().is_empty() {
             return Err("version не должен быть пустым".to_owned());
         }
+        if self.steam.is_some_and(|s| s.app_id == 0) {
+            return Err("steam.app_id must be positive".into());
+        }
         self.input.validate()?;
         self.tags.validate()?;
         self.layers.validate()?;
@@ -1072,6 +1083,18 @@ mod tests {
             ));
             assert!(settings.is_ok(), "{developer}");
         }
+    }
+
+    #[test]
+    fn steam_is_opt_in_and_requires_positive_app_id() {
+        let mut settings =
+            ProjectSettings::parse(&project("[[scenes]]\npath = \"scenes/start.rvescene\"\n"))
+                .unwrap();
+        assert!(!settings.to_toml().unwrap().contains("[steam]"));
+        settings.steam = Some(super::SteamSettings { app_id: 480 });
+        let text = settings.to_toml().unwrap();
+        assert_eq!(ProjectSettings::parse(&text).unwrap().steam, settings.steam);
+        assert!(ProjectSettings::parse(&text.replace("app_id = 480", "app_id = 0")).is_err());
     }
 
     #[test]

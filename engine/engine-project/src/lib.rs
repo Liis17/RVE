@@ -15,7 +15,7 @@ pub use prefab_catalog::{
 pub use project_settings::{
     AudioSettings, AudioSpatializer, LayerSettings, LocalizationSettings, MAX_LAYERS,
     NetworkSettings, PhysicsSettings, ProjectRequirements, ProjectScene, ProjectSettings,
-    RuntimeSettings, SaveSettings, TagSettings, WindowSettings,
+    RuntimeSettings, SaveSettings, SteamSettings, TagSettings, WindowSettings,
 };
 pub use release_layout::{
     STEAM_AUDIO_MACOS_LIBRARY_FILE_NAME, STEAM_AUDIO_WINDOWS_LIBRARY_FILE_NAME,
