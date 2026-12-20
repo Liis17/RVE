@@ -1704,6 +1704,29 @@ impl EditorScene {
         })
     }
 
+    /// Updates terrain collision settings as a single undoable component edit.
+    pub fn set_terrain_physics(
+        &mut self,
+        id: &str,
+        collides: bool,
+        material: Option<VirtualPath>,
+    ) -> Result<(), String> {
+        if material
+            .as_ref()
+            .is_some_and(|path| !path.as_str().to_ascii_lowercase().ends_with(".rvephysmat"))
+        {
+            return Err("expected a .rvephysmat asset".to_owned());
+        }
+        let mut terrain = self
+            .object(id)
+            .and_then(|object| object.terrain.clone())
+            .ok_or_else(|| format!("object {id:?} has no terrain"))?;
+        terrain.collides = collides;
+        terrain.physics_material = material;
+        terrain.resolved_material = None;
+        self.set_component(id, Component::Terrain(terrain))
+    }
+
     /// Назначает коллайдеру `.rvephysmat` и добавляет его в ресурсы сцены; `None` возвращает
     /// инлайн-поля трения и отскока.
     pub fn set_collider_material(
@@ -2606,6 +2629,9 @@ fn register_object_assets(
 ) -> Result<(), String> {
     if let Some(terrain) = &object.terrain {
         ensure_asset(document, &terrain.terrain);
+        if let Some(material) = &terrain.physics_material {
+            ensure_asset(document, material);
+        }
     }
     if let Some(mesh) = &object.mesh_renderer {
         ensure_asset(document, &mesh.model);
@@ -4508,6 +4534,55 @@ mod tests {
         let mut publisher = FakeTerrainPublisher::default();
         publisher.frame(&mut scene);
         (scene, id, publisher)
+    }
+
+    #[test]
+    fn terrain_physics_settings_undo_and_register_material() {
+        let (mut scene, id, _) = terrain_scene();
+        scene.set_terrain_physics(&id, false, None).unwrap();
+        scene
+            .set_terrain_physics(&id, false, Some(path("ground.rvephysmat")))
+            .unwrap();
+        assert!(
+            scene
+                .view()
+                .assets
+                .iter()
+                .any(|asset| asset.path == path("ground.rvephysmat"))
+        );
+        let terrain = scene.object(&id).unwrap().terrain.as_ref().unwrap();
+        assert!(!terrain.collides);
+        assert_eq!(terrain.physics_material, Some(path("ground.rvephysmat")));
+        assert!(scene.undo());
+        let terrain = scene.object(&id).unwrap().terrain.as_ref().unwrap();
+        assert!(!terrain.collides);
+        assert!(terrain.physics_material.is_none());
+        assert!(scene.undo());
+        assert!(
+            scene
+                .object(&id)
+                .unwrap()
+                .terrain
+                .as_ref()
+                .unwrap()
+                .collides
+        );
+        assert!(scene.redo());
+        assert!(scene.redo());
+        assert!(
+            scene
+                .set_terrain_physics(&id, true, Some(path("wrong.png")))
+                .is_err()
+        );
+        assert!(
+            !scene
+                .object(&id)
+                .unwrap()
+                .terrain
+                .as_ref()
+                .unwrap()
+                .collides
+        );
     }
 
     #[test]

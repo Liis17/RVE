@@ -161,11 +161,13 @@ fn prepare_play_scene(
 ) -> Result<(PlayScene, Vec<String>), String> {
     let text = project.read_text(path)?;
     let virtual_path = VirtualPath::parse(path).map_err(|error| error.to_string())?;
-    let editor_scene = EditorScene::parse(virtual_path, &text, project.prefab_loader())?;
-    let (mut prefabs, warnings) = load_play_prefabs(project, edited_prefabs, &editor_scene)?;
+    let mut editor_scene = EditorScene::parse(virtual_path, &text, project.prefab_loader())?;
+    let (mut prefabs, mut warnings) = load_play_prefabs(project, edited_prefabs, &editor_scene)?;
     let mut world = World::from_document(editor_scene.view()).map_err(|error| error.to_string())?;
     project.apply_camera_settings(&mut world)?;
     project.apply_physics_materials(&mut world)?;
+    warnings.extend(editor_scene.load_terrains(project.assets_dir.root())?);
+    prefabs.prepare_terrain_physics(&world, editor_scene.terrains())?;
     prefabs.prepare_ui(&world, &project.assets)?;
     let scene = PlayScene::prepare(
         path,
@@ -2028,6 +2030,17 @@ impl EditorApp {
             };
         let play_document = editor_scene.view().clone();
         let mut prefabs = prefabs.with_enabled_scenes(enabled_scene_paths(project));
+        let mut world = match World::from_document(&play_document) {
+            Ok(world) => world,
+            Err(error) => {
+                self.state.log.error(error.to_string());
+                return;
+            }
+        };
+        if let Err(error) = prefabs.prepare_terrain_physics(&world, editor_scene.terrains()) {
+            self.state.log.error(error);
+            return;
+        }
         let needs_library = prefabs.has_heavy_scripts()
             || play_document
                 .objects
@@ -2079,8 +2092,6 @@ impl EditorApp {
             )
         });
         let result: Result<PlaySession, String> = (|| {
-            let mut world =
-                World::from_document(&play_document).map_err(|error| error.to_string())?;
             project.apply_camera_settings(&mut world)?;
             project.apply_physics_materials(&mut world)?;
             prefabs.prepare_ui(&world, &project.assets)?;

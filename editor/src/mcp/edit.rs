@@ -606,13 +606,24 @@ mod tests {
         .unwrap();
         call(
             "set_component",
-            &json!({"id":"camera","kind":"terrain","value":{"terrain":"/terrain.rveterrain"}}),
+            &json!({"id":"camera","kind":"terrain","value":{"terrain":"/terrain.rveterrain", "collides":false, "physics_material":"/ground.rvephysmat"}}),
             &mut fixture.state,
         )
         .unwrap();
         let scene = fixture.state.scene.as_ref().unwrap();
         let terrain = scene.object("camera").unwrap().terrain.as_ref().unwrap();
         assert_eq!(terrain.terrain.as_str(), "terrain.rveterrain");
+        assert!(!terrain.collides);
+        assert_eq!(
+            terrain.physics_material.as_ref().unwrap().as_str(),
+            "ground.rvephysmat"
+        );
+        let value = component_value(
+            Component::read(scene.object("camera").unwrap(), ComponentKind::Terrain).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["collides"], false);
+        assert_eq!(value["physics_material"], "/ground.rvephysmat");
         assert_eq!(
             component_value(
                 Component::read(scene.object("camera").unwrap(), ComponentKind::Terrain).unwrap()

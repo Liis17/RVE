@@ -604,6 +604,44 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn terrain_physics_material_is_a_reference_and_follows_rename() {
+        let project = TempProject::new();
+        project.write("Assets/ground.rvephysmat", "friction = 0.5\n");
+        project.write("Assets/main.rvescene", "[[assets]]\npath = \"/ground.rvephysmat\"\n[[assets]]\npath = \"/ground.rveterrain\"\n[[objects]]\nid = \"ground\"\nstatic = true\n[objects.terrain]\nterrain = \"/ground.rveterrain\"\nphysics_material = \"/ground.rvephysmat\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n");
+        let assets = project.assets();
+        let remap = PathRemap::new("ground.rvephysmat", "renamed.rvephysmat");
+        // Delete uses the same scan to warn about references before removing an asset.
+        let found = scan(&project.0, &assets, &remap);
+        assert!(found.errors.is_empty(), "{:?}", found.errors);
+        assert_eq!(found.references.len(), 1);
+        assert_eq!(found.references[0].count, 2);
+        rename_with_references(
+            &project.0,
+            &assets,
+            "ground.rvephysmat",
+            "renamed.rvephysmat",
+            &found.references,
+            true,
+        )
+        .unwrap();
+        let text = project.read("Assets/main.rvescene");
+        let scene = SceneDocument::parse("main.rvescene", &text).unwrap();
+        assert_eq!(
+            scene.objects[0]
+                .terrain
+                .as_ref()
+                .unwrap()
+                .physics_material
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "renamed.rvephysmat"
+        );
+        assert!(project.0.join("Assets/renamed.rvephysmat").is_file());
+        assert!(!project.0.join("Assets/ground.rvephysmat").exists());
+    }
+
+    #[test]
     fn remap_matches_the_file_and_paths_inside_a_folder_only() {
         let file = PathRemap::new("models/a.fbx", "models/b.fbx");
         assert_eq!(file.map("/models/a.fbx").as_deref(), Some("/models/b.fbx"));

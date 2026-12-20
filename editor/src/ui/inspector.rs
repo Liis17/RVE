@@ -221,7 +221,8 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     if object.mesh_renderer.is_some() {
         show_mesh(ui, state, object);
     }
-    if object.terrain.is_some() {
+    if let Some(terrain) = &object.terrain {
+        show_terrain_physics(ui, state, id, terrain);
         show_terrain_chunks(ui, state, id);
         if let Some(path) = state
             .scene
@@ -293,6 +294,51 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     if !part {
         show_add_component(ui, state, object);
     }
+}
+
+fn show_terrain_physics(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    terrain: &engine_scene::TerrainComponent,
+) {
+    ui.add_enabled_ui(!state.is_playing(), |ui| {
+        egui::Grid::new("terrain_physics")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Collides");
+                let mut collides = terrain.collides;
+                if ui.checkbox(&mut collides, "").changed() {
+                    state.edit_scene(|scene| {
+                        scene.set_terrain_physics(id, collides, terrain.physics_material.clone())
+                    });
+                }
+                ui.end_row();
+                ui.label("Physics Material");
+                let mut options = vec!["Default".to_owned()];
+                options.extend(state.assets_of_kind(AssetKind::PhysicsMaterial));
+                let current = terrain
+                    .physics_material
+                    .as_ref()
+                    .map(|path| path.as_str())
+                    .unwrap_or("Default");
+                if let Some(chosen) =
+                    asset_picker(ui, "terrain_physics_material", current, &options)
+                {
+                    let material = if chosen == "Default" {
+                        Some(None)
+                    } else {
+                        parse_path(state, &chosen).map(Some)
+                    };
+                    if let Some(material) = material {
+                        state.edit_scene(|scene| {
+                            scene.set_terrain_physics(id, terrain.collides, material)
+                        });
+                    }
+                }
+                ui.end_row();
+            });
+    });
 }
 
 fn show_terrain_chunks(ui: &mut egui::Ui, state: &mut EditorState, object_id: &str) {
