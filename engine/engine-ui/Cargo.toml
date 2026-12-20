@@ -1,6 +1,6 @@
 [package]
 name = "engine-ui"
-version = "0.9.1"
+version = "0.10.0"
 edition.workspace = true
 license.workspace = true
 
@@ -11,8 +11,16 @@ egui = ["dep:egui"]
 
 [dependencies]
 egui = { workspace = true, features = ["bytemuck"], optional = true }
+engine-assets = { path = "../engine-assets", default-features = false }
+engine-audio = { path = "../engine-audio" }
 engine-core = { path = "../engine-core" }
 engine-console = { path = "../engine-console" }
 engine-gui = { path = "../engine-gui" }
+engine-platform = { path = "../engine-platform" }
+engine-project = { path = "../engine-project" }
 engine-render = { path = "../engine-render" }
+flume.workspace = true
 log.workspace = true
+
+[dev-dependencies]
+png.workspace = true
