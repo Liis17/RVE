@@ -119,9 +119,20 @@ pub(crate) fn resolve_collider_material(
     read: &mut dyn FnMut(&VirtualPath) -> Result<String, String>,
     cache: &mut BTreeMap<String, PhysicsMaterialSettings>,
 ) -> Result<(), SceneError> {
-    let Some(path) = &collider.material else {
-        collider.resolved_material = None;
-        return Ok(());
+    collider.resolved_material =
+        resolve_material(collider.material.as_ref(), source, object_id, read, cache)?;
+    Ok(())
+}
+
+pub(crate) fn resolve_material(
+    path: Option<&VirtualPath>,
+    source: &str,
+    object_id: &str,
+    read: &mut dyn FnMut(&VirtualPath) -> Result<String, String>,
+    cache: &mut BTreeMap<String, PhysicsMaterialSettings>,
+) -> Result<Option<PhysicsMaterialSettings>, SceneError> {
+    let Some(path) = path else {
+        return Ok(None);
     };
     let key = path.as_str().to_owned();
     if !cache.contains_key(&key) {
@@ -136,8 +147,7 @@ pub(crate) fn resolve_collider_material(
             .map_err(|error| SceneError::new(source, Some(object_id), error.to_string()))?;
         cache.insert(key.clone(), settings);
     }
-    collider.resolved_material = Some(cache[&key]);
-    Ok(())
+    Ok(Some(cache[&key]))
 }
 
 #[cfg(test)]
@@ -245,6 +255,79 @@ mod tests {
             .resolve_physics_materials(&mut |_| Err("файл не найден".to_owned()))
             .unwrap_err();
         assert!(error.to_string().contains("файл не найден"), "{error}");
+    }
+
+    #[test]
+    fn terrain_and_collider_share_material_cache_and_report_load_errors() {
+        let input = r#"[[assets]]
+path = "/materials/ground.rvephysmat"
+[[assets]]
+path = "/terrain/ground.rveterrain"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "terrain"
+static = true
+[objects.terrain]
+terrain = "/terrain/ground.rveterrain"
+physics_material = "/materials/ground.rvephysmat"
+[[objects]]
+id = "box"
+[objects.collider]
+material = "/materials/ground.rvephysmat"
+"#;
+        let document = SceneDocument::parse("test.rvescene", input).unwrap();
+        let mut world = World::from_document(&document).unwrap();
+        let mut reads = 0;
+        world
+            .resolve_physics_materials(&mut |_| {
+                reads += 1;
+                Ok("static_friction = 0.25".to_owned())
+            })
+            .unwrap();
+        assert_eq!(reads, 1);
+        let terrain = world
+            .objects()
+            .iter()
+            .find_map(|o| o.terrain.as_ref())
+            .unwrap();
+        let collider = world
+            .objects()
+            .iter()
+            .find_map(|o| o.collider.as_ref())
+            .unwrap();
+        assert_eq!(terrain.resolved_material, collider.resolved_material);
+        assert_eq!(terrain.resolved_material.unwrap().static_friction, 0.25);
+        let mut world = World::from_document(&document).unwrap();
+        let error = world
+            .resolve_physics_materials(&mut |_| Err("missing terrain material".into()))
+            .unwrap_err();
+        assert!(error.to_string().contains("missing terrain material"));
+        let mut world = World::from_document(&document).unwrap();
+        assert!(
+            world
+                .resolve_physics_materials(&mut |_| Ok("static_friction = -1".into()))
+                .is_err()
+        );
+        assert!(
+            SceneDocument::parse(
+                "test.rvescene",
+                &input.replacen(
+                    "[[assets]]\npath = \"/materials/ground.rvephysmat\"\n",
+                    "",
+                    1
+                )
+            )
+            .is_err()
+        );
+        assert!(
+            SceneDocument::parse(
+                "test.rvescene",
+                &input.replace("ground.rvephysmat", "ground.toml")
+            )
+            .is_err()
+        );
     }
 
     #[test]

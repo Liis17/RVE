@@ -17,7 +17,7 @@ use crate::document::{
 use crate::light::ShadowSettings;
 use crate::network::{NetworkIdentityComponent, NetworkTransformComponent};
 use crate::particles::ParticleEmitterComponent;
-use crate::physics_material::resolve_collider_material;
+use crate::physics_material::{resolve_collider_material, resolve_material};
 use crate::post_process::PostProcessSettings;
 use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate};
 use crate::terrain::{TerrainComponent, TerrainInstance};
@@ -1389,13 +1389,22 @@ impl World {
         Ok(())
     }
 
-    /// Читает `.rvephysmat` всех коллайдеров мира и заполняет их разрешённые материалы.
+    /// Читает `.rvephysmat` коллайдеров и тирейна через общий кеш и заполняет разрешённые материалы.
     pub fn resolve_physics_materials(
         &mut self,
         read: &mut dyn FnMut(&VirtualPath) -> Result<String, String>,
     ) -> Result<(), SceneError> {
         let mut cache = BTreeMap::new();
         for object in &mut self.objects {
+            if let Some(terrain) = object.terrain.as_mut() {
+                terrain.resolved_material = resolve_material(
+                    terrain.physics_material.as_ref(),
+                    &self.source_label,
+                    &object.id,
+                    read,
+                    &mut cache,
+                )?;
+            }
             if let Some(collider) = object.collider.as_mut() {
                 resolve_collider_material(
                     collider,

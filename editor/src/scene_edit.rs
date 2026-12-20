@@ -1052,6 +1052,9 @@ impl EditorScene {
         object.terrain = Some(TerrainComponent {
             terrain: path.clone(),
             casts_shadow: true,
+            collides: true,
+            physics_material: None,
+            resolved_material: None,
         });
 
         let mut next = self.document.clone();
