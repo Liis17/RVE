@@ -140,11 +140,12 @@ pub fn run_player() -> ExitCode {
             }
         };
         ipc.send_hello();
-        let Some(password) = ipc.wait_for_start() else {
+        let Some((password, scene)) = ipc.wait_for_start() else {
             ipc.send_exit(0);
             return ExitCode::SUCCESS;
         };
         args.network.editor_password = password.filter(|password| !password.is_empty());
+        args.editor_scene = scene;
         ipc.send_status(PlayerStatus::Loading);
         Some(ipc)
     } else {
@@ -366,7 +367,12 @@ fn run_from_args(
         engine_project::AudioSpatializer::Panning => engine_audio::Spatializer::Panning,
     };
     let role = if headless { Role::Server } else { Role::Player };
-    let report_dir = crash::set_target(role, report_dir, &project.name);
+    let report_dir = crash::set_target(
+        role,
+        report_dir,
+        project.developer.as_deref(),
+        &project.name,
+    );
     let prefab_list = match load_prefab_catalog(&prefab_catalog_location, &resource_handle) {
         Ok(list) => list,
         Err(error) => return fail(2, format!("ошибка списка префабов: {error}")),
@@ -462,9 +468,17 @@ fn run_from_args(
     };
     startup.record("window icon", phase_started.elapsed());
     phase_started = Instant::now();
-    let scene_path = match project.starting_scene() {
-        Some(path) => path.to_owned(),
+    let requested_scene = match args
+        .editor_scene
+        .as_deref()
+        .or_else(|| project.starting_scene())
+    {
+        Some(path) => path,
         None => return fail(2, "в проекте не указана стартовая сцена"),
+    };
+    let scene_path = match VirtualPath::parse(requested_scene) {
+        Ok(path) if path.as_str().ends_with(".rvescene") => path.as_str().to_owned(),
+        _ => return fail(2, format!("некорректный путь сцены {requested_scene:?}")),
     };
     let mut prepared = match load_scene(&resource_handle, &assets, &scene_path, !headless) {
         Ok(prepared) => prepared,
@@ -615,7 +629,7 @@ fn run_from_args(
     } else {
         let (player, script) = platform::PlayerPlatform::new(
             project.window.clone(),
-            engine_platform::screenshots_dir(&project.name),
+            engine_platform::screenshots_dir(project.developer.as_deref(), &project.name),
         );
         (Some(player), script)
     };
@@ -631,8 +645,9 @@ fn run_from_args(
             )),
             gpu_render: !headless,
             scene_name: name,
-            save_path: save_path_override
-                .or_else(|| engine_platform::save_data_path(&project.name)),
+            save_path: save_path_override.or_else(|| {
+                engine_platform::save_data_path(project.developer.as_deref(), &project.name)
+            }),
             save_schema,
             enabled_scenes: project
                 .scenes
@@ -749,7 +764,8 @@ fn run_from_args(
             script_thread.stopped,
         )
     } else {
-        let pipeline_cache_path = engine_platform::pipeline_cache_path(&project.name);
+        let pipeline_cache_path =
+            engine_platform::pipeline_cache_path(project.developer.as_deref(), &project.name);
         let pipeline_cache = engine_platform::load_pipeline_cache(pipeline_cache_path.as_deref());
         let title = bootstrap.window_title.unwrap_or(project.name);
         let default_window = WindowConfig::default();

@@ -32,6 +32,7 @@ mod primitive_assets;
 mod profile;
 mod project;
 mod project_cache;
+mod project_general;
 mod project_prefabs;
 mod project_repair;
 mod project_tags;

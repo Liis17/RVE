@@ -279,9 +279,14 @@ mod tests {
         assert_eq!(project.settings.name, "First Game");
         assert_eq!(project.settings.heavy_scripts.as_deref(), Some("Scripts"));
         assert_eq!(
+            project.settings.start_scene.as_deref(),
+            Some("/scenes/main.rvescene")
+        );
+        assert_eq!(
             project.settings.starting_scene(),
             Some("/scenes/main.rvescene")
         );
+        assert_eq!(project.settings.layers.names, ["Default", "UI"]);
 
         let bootstrap = BootstrapConfig::load(project_dir.join("bootstrap.rves")).unwrap();
         assert_eq!(bootstrap.window_size_x, Some(1920));

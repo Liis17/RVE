@@ -5,31 +5,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Returns the platform cache file path for a named application.
-pub fn pipeline_cache_path(application: &str) -> Option<PathBuf> {
+/// Returns the platform cache file path for a developer and application name.
+pub fn pipeline_cache_path(developer: Option<&str>, application: &str) -> Option<PathBuf> {
     super::user_cache_dir().map(|root| {
-        root.join("RVE")
-            .join(safe_cache_app_name(application))
+        root.join(application_user_dir(developer, application))
             .join("pipeline.cache")
     })
 }
 
-/// Returns the per-user save file path for a named application.
-pub fn save_data_path(application: &str) -> Option<PathBuf> {
+/// Returns the per-user save file path for a developer and application name.
+pub fn save_data_path(developer: Option<&str>, application: &str) -> Option<PathBuf> {
     super::user_data_dir().map(|root| {
-        root.join("RVE")
-            .join(safe_cache_app_name(application))
+        root.join(application_user_dir(developer, application))
             .join("save.toml")
     })
 }
 
-/// Returns the per-user screenshot directory for a named application, next to its save file.
-pub fn screenshots_dir(application: &str) -> Option<PathBuf> {
+/// Returns the per-user screenshot directory next to saves for the same developer and application.
+pub fn screenshots_dir(developer: Option<&str>, application: &str) -> Option<PathBuf> {
     super::user_data_dir().map(|root| {
-        root.join("RVE")
-            .join(safe_cache_app_name(application))
+        root.join(application_user_dir(developer, application))
             .join("Screenshots")
     })
+}
+
+fn application_user_dir(developer: Option<&str>, application: &str) -> PathBuf {
+    let developer = developer
+        .filter(|name| !name.is_empty())
+        .map(safe_cache_app_name)
+        .unwrap_or_else(|| "RVE".to_owned());
+    PathBuf::from(developer).join(safe_cache_app_name(application))
 }
 
 /// Atomically replaces a user-data file after writing and syncing a sibling temporary file.
@@ -207,6 +212,22 @@ mod tests {
     }
 
     #[test]
+    fn application_user_directory_uses_developer_and_keeps_the_legacy_fallback() {
+        assert_eq!(
+            application_user_dir(Some("My Studio"), "My Game/Title"),
+            PathBuf::from("My_Studio").join("My_Game_Title")
+        );
+        assert_eq!(
+            application_user_dir(None, "My Game/Title"),
+            PathBuf::from("RVE").join("My_Game_Title")
+        );
+        assert_eq!(
+            application_user_dir(Some(""), "CON"),
+            PathBuf::from("RVE").join("_CON")
+        );
+    }
+
+    #[test]
     fn cache_file_read_defaults_to_empty_and_atomic_write_replaces_existing_data() {
         let directory = temporary_directory();
         let path = directory.join("RVE").join("sandbox").join("pipeline.cache");
@@ -235,12 +256,15 @@ mod tests {
         assert!(write_user_data_atomically(&blocked_parent.join("save.toml"), b"new").is_err());
         assert_eq!(fs::read(&blocked_parent).unwrap(), b"keep");
         assert_eq!(
-            save_data_path("A game/Title").unwrap().file_name().unwrap(),
+            save_data_path(None, "A game/Title")
+                .unwrap()
+                .file_name()
+                .unwrap(),
             "save.toml"
         );
         assert_eq!(
-            screenshots_dir("A game/Title").unwrap().parent(),
-            save_data_path("A game/Title").unwrap().parent()
+            screenshots_dir(None, "A game/Title").unwrap().parent(),
+            save_data_path(None, "A game/Title").unwrap().parent()
         );
         fs::remove_dir_all(directory).unwrap();
     }

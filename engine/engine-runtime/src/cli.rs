@@ -73,6 +73,8 @@ pub(crate) struct PlayerArgs {
     pub frames: Option<u64>,
     pub debug_view: Option<DebugView>,
     pub editor_ipc: bool,
+    /// Virtual path sent by the editor for this Process Play session.
+    pub editor_scene: Option<String>,
     pub save_path: Option<PathBuf>,
     pub prefab_catalog: Option<PathBuf>,
     pub network: NetworkArgs,

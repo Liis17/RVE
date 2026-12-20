@@ -427,8 +427,10 @@ fn layer_combo(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     egui::ComboBox::from_id_salt(("object_layer", id))
         .selected_text(layer_label(before, &names))
         .show_ui(ui, |ui| {
-            for index in 0..LAYER_COUNT {
-                ui.selectable_value(&mut layer, index, layer_label(index, &names));
+            for (index, name) in names.iter().enumerate().take(usize::from(LAYER_COUNT)) {
+                if !name.is_empty() {
+                    ui.selectable_value(&mut layer, index as u8, name);
+                }
             }
         });
     if layer != before {
@@ -443,7 +445,7 @@ fn layer_combo(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
 
 fn layer_label(layer: u8, names: &[String]) -> String {
     match names.get(usize::from(layer)) {
-        Some(name) if !name.is_empty() => format!("{layer}: {name}"),
+        Some(name) if !name.is_empty() => name.clone(),
         _ => layer.to_string(),
     }
 }
@@ -5302,6 +5304,15 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
 mod tests {
     use super::*;
     use crate::scene_edit::{EditorScene, NewObject};
+
+    #[test]
+    fn object_layer_labels_use_names_and_numeric_fallbacks() {
+        let names = ["Default".to_owned(), String::new(), "Gameplay".to_owned()];
+        assert_eq!(layer_label(0, &names), "Default");
+        assert_eq!(layer_label(1, &names), "1");
+        assert_eq!(layer_label(2, &names), "Gameplay");
+        assert_eq!(layer_label(3, &names), "3");
+    }
 
     fn state() -> EditorState {
         let mut state = EditorState::new(None);

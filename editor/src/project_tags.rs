@@ -76,7 +76,9 @@ impl TagsLayersDraft {
 
     /// Очищает имя слоя и не трогает остальные слоты: их индексы остаются прежними.
     pub fn clear_layer(&mut self, index: usize) {
-        if let Some(name) = self.layers.get_mut(index) {
+        if index >= 2
+            && let Some(name) = self.layers.get_mut(index)
+        {
             name.clear();
         }
     }
@@ -184,7 +186,7 @@ mod tests {
         std::fs::write(temp.0.join("project.rveproject"), PROJECT).unwrap();
         let mut draft = TagsLayersDraft::open(&temp.0, &settings());
         draft.tags_mut().push("Player".to_owned());
-        draft.layers_mut().push("UI".to_owned());
+        draft.layers_mut().push("Gameplay".to_owned());
         assert!(draft.is_dirty());
 
         let saved = draft.save(&settings()).unwrap();
@@ -192,7 +194,7 @@ mod tests {
         assert_eq!(saved.tags.names, ["Player"]);
         let reloaded = ProjectSettings::load(temp.0.join("project.rveproject")).unwrap();
         assert_eq!(reloaded.tags.names, ["Player"]);
-        assert_eq!(reloaded.layers.names, ["UI"]);
+        assert_eq!(reloaded.layers.names, ["Default", "UI", "Gameplay"]);
     }
 
     #[test]
@@ -213,14 +215,14 @@ mod tests {
     #[test]
     fn layers_stop_growing_at_the_project_limit_and_revert_restores_saved_lists() {
         let mut draft = TagsLayersDraft::open(Path::new("."), &settings());
-        for index in 0..MAX_LAYERS {
+        for index in draft.layers().len()..MAX_LAYERS {
             assert!(draft.can_add_layer(), "{index}");
             draft.layers_mut().push(format!("layer{index}"));
         }
         assert!(!draft.can_add_layer());
 
         draft.revert();
-        assert!(draft.layers_mut().is_empty());
+        assert_eq!(draft.layers(), ["Default", "UI"]);
         assert!(!draft.is_dirty());
     }
 
@@ -278,15 +280,14 @@ mod tests {
         let path = temp.0.join(PROJECT_FILE);
         std::fs::write(&path, PROJECT).unwrap();
         let mut draft = TagsLayersDraft::open(&temp.0, &settings());
-        draft
-            .layers_mut()
-            .extend(["Default", "UI", "FX"].map(str::to_owned));
-
+        draft.layers_mut().push("FX".to_owned());
+        draft.clear_layer(0);
         draft.clear_layer(1);
-        assert_eq!(draft.layers_mut().clone(), ["Default", "", "FX"]);
+        assert_eq!(draft.layers(), ["Default", "UI", "FX"]);
+        draft.clear_layer(2);
         draft.save(&settings()).unwrap();
         let reloaded = ProjectSettings::load(&path).unwrap();
-        assert_eq!(reloaded.layers.names, ["Default", "", "FX"]);
+        assert_eq!(reloaded.layers.names, ["Default", "UI", ""]);
     }
 
     #[test]

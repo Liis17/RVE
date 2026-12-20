@@ -92,6 +92,36 @@ fn load_project_starting_scene(project: &OpenProject) -> Result<EditorScene, Str
     })
 }
 
+fn open_scene_for_play(scene: Option<&EditorScene>) -> Option<&EditorScene> {
+    scene.filter(|scene| !scene.document().is_prefab())
+}
+
+enum PlaySceneSource<'a> {
+    Open(&'a EditorScene),
+    ProjectStart(Box<EditorScene>),
+}
+
+impl PlaySceneSource<'_> {
+    fn scene(&self) -> &EditorScene {
+        match self {
+            Self::Open(scene) => scene,
+            Self::ProjectStart(scene) => scene,
+        }
+    }
+}
+
+fn select_play_scene<'a>(
+    project: &OpenProject,
+    scene: Option<&'a EditorScene>,
+) -> Result<PlaySceneSource<'a>, String> {
+    match open_scene_for_play(scene) {
+        Some(scene) => Ok(PlaySceneSource::Open(scene)),
+        None => load_project_starting_scene(project)
+            .map(Box::new)
+            .map(PlaySceneSource::ProjectStart),
+    }
+}
+
 /// Включённые сцены проекта: только они принимаются `rve.scene.load` в Play.
 fn enabled_scene_paths(project: &OpenProject) -> Vec<String> {
     project
@@ -112,16 +142,9 @@ fn prepare_play_scene(
 ) -> Result<(PlayScene, Vec<String>), String> {
     let text = project.read_text(path)?;
     let virtual_path = VirtualPath::parse(path).map_err(|error| error.to_string())?;
-    let scene = EditorScene::parse(virtual_path, &text, project.prefab_loader())?;
-    let heavy = play_catalog(&project.root, edited_prefabs)?;
-    let (prefabs, warnings) = PlayPrefabs::load(
-        scene.view(),
-        &mut |label| project.read_text(label),
-        scene.instanced_prefabs(),
-        &heavy,
-    );
-    let mut prefabs = prefabs.with_resources(project.resource_handle());
-    let mut world = World::from_document(scene.view()).map_err(|error| error.to_string())?;
+    let editor_scene = EditorScene::parse(virtual_path, &text, project.prefab_loader())?;
+    let (mut prefabs, warnings) = load_play_prefabs(project, edited_prefabs, &editor_scene)?;
+    let mut world = World::from_document(editor_scene.view()).map_err(|error| error.to_string())?;
     project.apply_camera_settings(&mut world)?;
     project.apply_physics_materials(&mut world)?;
     prefabs.prepare_ui(&world, &project.assets)?;
@@ -133,6 +156,21 @@ fn prepare_play_scene(
         &project.assets,
     )?;
     Ok((scene, warnings))
+}
+
+fn load_play_prefabs(
+    project: &OpenProject,
+    edited_prefabs: Option<&ProjectPrefabs>,
+    editor_scene: &EditorScene,
+) -> Result<(PlayPrefabs, Vec<String>), String> {
+    let heavy = play_catalog(&project.root, edited_prefabs)?;
+    let (prefabs, warnings) = PlayPrefabs::load(
+        editor_scene.view(),
+        &mut |label| project.read_text(label),
+        editor_scene.instanced_prefabs(),
+        &heavy,
+    );
+    Ok((prefabs.with_resources(project.resource_handle()), warnings))
 }
 
 /// Выполняет запросы окна и диалогов скриптов Play. Диалог открывается синхронно, как другие
@@ -318,7 +356,7 @@ impl EditorApp {
     ) -> Self {
         let engine_log = editor_log_buffer();
         let mut state = EditorState::new(scripts);
-        let pipeline_cache_path = engine_platform::pipeline_cache_path("rve-editor");
+        let pipeline_cache_path = engine_platform::pipeline_cache_path(None, "rve-editor");
         let pipeline_cache = engine_platform::load_pipeline_cache(pipeline_cache_path.as_deref());
         let settings = SettingsStore::default_location();
         let (mut user, problem) = settings
@@ -1866,15 +1904,6 @@ impl EditorApp {
             self.state.log.error(message);
             return;
         }
-        let Some(scene) = &self.state.scene else {
-            return;
-        };
-        if scene.document().is_prefab() {
-            self.state
-                .log
-                .error("Play недоступен для префаба: откройте сцену");
-            return;
-        }
         if !self.state.request_play() {
             if self.state.scripts_job.is_none() && !self.start_scripts_build() {
                 self.state.pending_play = false;
@@ -1893,25 +1922,25 @@ impl EditorApp {
             return;
         }
         self.write_autosave();
+        if let (Some(project), Some(scene)) =
+            (self.state.project.as_ref(), self.state.scene.as_mut())
+            && let Err(error) = scene
+                .terrains_mut()
+                .save_dirty(&project.root.join("Assets"))
+        {
+            self.state
+                .log
+                .error(format!("Не удалось сохранить тирейны перед Play: {error}"));
+            return;
+        }
         if self.state.play_in_process {
-            if let (Some(project), Some(scene)) =
-                (self.state.project.as_ref(), self.state.scene.as_mut())
-                && let Err(error) = scene
-                    .terrains_mut()
-                    .save_dirty(&project.root.join("Assets"))
-            {
-                self.state.log.error(format!(
-                    "Не удалось сохранить тирейны перед Process Play: {error}"
-                ));
-                return;
-            }
             self.start_player_process();
             return;
         }
         let Some(project) = &self.state.project else {
             return;
         };
-        let play_scene = match load_project_starting_scene(project) {
+        let play_scene = match select_play_scene(project, self.state.scene.as_ref()) {
             Ok(scene) => scene,
             Err(error) => {
                 self.state
@@ -1920,25 +1949,21 @@ impl EditorApp {
                 return;
             }
         };
-        let heavy = match play_catalog(&project.root, self.state.project_prefabs.as_ref()) {
-            Ok(heavy) => heavy,
-            Err(error) => {
-                self.state.log.error(error);
-                return;
-            }
-        };
-        let (prefabs, warnings) = PlayPrefabs::load(
-            play_scene.view(),
-            &mut |path| project.read_text(path),
-            play_scene.instanced_prefabs(),
-            &heavy,
-        );
-        let mut prefabs = prefabs
-            .with_resources(project.resource_handle())
-            .with_enabled_scenes(enabled_scene_paths(project));
+        let editor_scene = play_scene.scene();
+        let (prefabs, warnings) =
+            match load_play_prefabs(project, self.state.project_prefabs.as_ref(), editor_scene) {
+                Ok(scene) => scene,
+                Err(error) => {
+                    self.state
+                        .log
+                        .error(format!("Не удалось подготовить сцену для Play: {error}"));
+                    return;
+                }
+            };
+        let play_document = editor_scene.view().clone();
+        let mut prefabs = prefabs.with_enabled_scenes(enabled_scene_paths(project));
         let needs_library = prefabs.has_heavy_scripts()
-            || play_scene
-                .view()
+            || play_document
                 .objects
                 .iter()
                 .any(|object| !object.heavy_scripts.is_empty());
@@ -1963,7 +1988,7 @@ impl EditorApp {
         let network = match self.state.play_network.plan(
             &project.settings.network,
             protocol,
-            engine_network::replication::scene_hash(play_scene.view()),
+            engine_network::replication::scene_hash(&play_document),
         ) {
             Ok(network) => network,
             Err(error) => {
@@ -1979,7 +2004,7 @@ impl EditorApp {
         let mut save_warning = None;
         let result: Result<PlaySession, String> = (|| {
             let mut world =
-                World::from_document(play_scene.view()).map_err(|error| error.to_string())?;
+                World::from_document(&play_document).map_err(|error| error.to_string())?;
             project.apply_camera_settings(&mut world)?;
             project.apply_physics_materials(&mut world)?;
             prefabs.prepare_ui(&world, &project.assets)?;
@@ -1998,7 +2023,7 @@ impl EditorApp {
                 engine_project::AudioSpatializer::Panning => engine_audio::Spatializer::Panning,
             };
             let mut session = PlaySession::start_with_world_and_physics(
-                play_scene.view(),
+                &play_document,
                 world,
                 self.state.library.as_ref(),
                 &project.settings.input,
@@ -2063,6 +2088,7 @@ impl EditorApp {
             return;
         };
         let root = project.root.clone();
+        let editor_scene = open_scene_for_play(self.state.scene.as_ref());
         let network = match self
             .state
             .play_network
@@ -2110,6 +2136,7 @@ impl EditorApp {
             &root,
             scripts.as_deref(),
             snapshot,
+            editor_scene,
             program,
             &network_args,
             password,
@@ -2845,29 +2872,53 @@ fn submit_console_command(state: &mut EditorState, text: &str) {
 /// Запуск `rve-player --editor-ipc`. `snapshot` — несохранённый список префабов: он пишется во
 /// временный файл `--prefab-catalog`, который удаляется после выхода процесса или при сбое запуска.
 /// Библиотека скриптов сюда только передаётся путём; редактор её не загружает.
+#[allow(clippy::too_many_arguments)]
 fn spawn_play_process(
     root: &Path,
     scripts: Option<&Path>,
     snapshot: Option<&ProjectPrefabs>,
+    editor_scene: Option<&EditorScene>,
     program: PathBuf,
     network_args: &[String],
     password: Option<String>,
     waker: Waker,
 ) -> Result<PlayProcess, String> {
     let mut temp_files = Vec::new();
-    if snapshot.is_some() {
-        temp_files.push(write_play_catalog(root, snapshot)?);
-    }
+    let prefab_catalog = if snapshot.is_some() {
+        let path = write_play_catalog(root, snapshot)?;
+        temp_files.push(path.clone());
+        Some(path)
+    } else {
+        None
+    };
+    let scene = match editor_scene
+        .map(|scene| write_play_scene_snapshot(root, scene))
+        .transpose()
+    {
+        Ok(scene) => {
+            if let Some((path, _)) = &scene {
+                temp_files.push(path.clone());
+            }
+            scene.map(|(_, virtual_path)| virtual_path)
+        }
+        Err(error) => {
+            for path in &temp_files {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error);
+        }
+    };
     let launch = PlayerLaunch {
         program,
         args: play_process::player_args(
             root,
             &player_save_path(root),
             scripts,
-            temp_files.first().map(PathBuf::as_path),
+            prefab_catalog.as_deref(),
             network_args,
         ),
         password,
+        scene,
         temp_files: temp_files.clone(),
         env: Vec::new(),
     };
@@ -2877,6 +2928,24 @@ fn spawn_play_process(
         }
         format!("не удалось запустить rve-player: {error}")
     })
+}
+
+fn write_play_scene_snapshot(
+    root: &Path,
+    scene: &EditorScene,
+) -> Result<(PathBuf, String), String> {
+    let text = scene
+        .document()
+        .to_toml()
+        .map_err(|error| error.to_string())?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let file_name = format!("rve-play-{}-{nanos}.rvescene", std::process::id());
+    let virtual_path = VirtualPath::parse(&file_name).map_err(|error| error.to_string())?;
+    let path = root.join("Assets").join(&file_name);
+    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok((path, virtual_path.as_str().to_owned()))
 }
 
 /// Снимок несохранённого списка тяжёлых префабов для `--prefab-catalog`. Файл живёт в каталоге
@@ -4159,7 +4228,7 @@ mod tests {
     }
 
     #[test]
-    fn play_loads_project_starting_scene_without_changing_open_document() {
+    fn play_uses_open_scene_document_and_falls_back_only_when_none_is_open() {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -4180,17 +4249,39 @@ mod tests {
         let mut app = EditorApp::new(None, None, None, false);
         app.state.scene = Some(
             EditorScene::parse(
-                VirtualPath::parse("prefabs/test.rveprefab").unwrap(),
-                "[[objects]]\nid = \"edit-root\"\n",
+                VirtualPath::parse("scenes/open.rvescene").unwrap(),
+                "[[objects]]\nid = \"edit-root\"\n[[objects]]\nid = \"edit-camera\"\n[objects.camera]\n",
                 crate::scene_edit::no_prefabs(),
             )
             .unwrap(),
         );
         app.state.project = Some(project);
 
-        let loaded = load_project_starting_scene(app.state.project.as_ref().unwrap()).unwrap();
+        let selected = select_play_scene(
+            app.state.project.as_ref().unwrap(),
+            app.state.scene.as_ref(),
+        )
+        .unwrap();
 
-        assert_eq!(loaded.view().objects[0].id, "project-camera");
+        assert_eq!(
+            selected.scene().path().unwrap().as_str(),
+            "scenes/open.rvescene"
+        );
+        assert_eq!(selected.scene().view().objects[0].id, "edit-root");
+        let fallback = select_play_scene(app.state.project.as_ref().unwrap(), None).unwrap();
+        assert_eq!(fallback.scene().view().objects[0].id, "project-camera");
+        assert!(matches!(&fallback, PlaySceneSource::ProjectStart(_)));
+
+        let prefab = EditorScene::parse(
+            VirtualPath::parse("prefabs/test.rveprefab").unwrap(),
+            "[[objects]]\nid = \"prefab-root\"\n",
+            crate::scene_edit::no_prefabs(),
+        )
+        .unwrap();
+        let fallback =
+            select_play_scene(app.state.project.as_ref().unwrap(), Some(&prefab)).unwrap();
+        assert_eq!(fallback.scene().view().objects[0].id, "project-camera");
+        assert!(matches!(&fallback, PlaySceneSource::ProjectStart(_)));
         assert_eq!(
             app.state.scene.as_ref().unwrap().view().objects[0].id,
             "edit-root"
@@ -4212,8 +4303,7 @@ mod tests {
             "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n",
         )
         .unwrap();
-        // Стартовой сцены на диске нет: Play остановится на её загрузке, уже после записи копии,
-        // и тест не запускает звук и физику.
+        // Play использует открытый документ и не требует, чтобы его файл уже был сохранён.
         let scene_path = VirtualPath::parse("scenes/start.rvescene").unwrap();
         let mut app = EditorApp::new(None, None, None, false);
         app.state.project = Some(OpenProject::open(&root).unwrap());
@@ -4234,7 +4324,7 @@ mod tests {
 
         app.start_play_now();
 
-        assert!(!app.state.is_playing());
+        assert!(app.state.is_playing());
         let copy = store
             .read(Some(&scene_path))
             .copies
@@ -4245,6 +4335,8 @@ mod tests {
         let objects = app.state.scene.as_ref().unwrap().view().objects.len();
         assert_eq!(copy.matches("[[objects]]").count(), objects);
         assert_eq!(objects, 2);
+        app.stop_play();
+        assert!(!app.state.is_playing());
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5004,6 +5096,32 @@ return S
     }
 
     #[test]
+    fn process_play_scene_snapshot_contains_the_open_document() {
+        let root =
+            std::env::temp_dir().join(format!("rve-play-scene-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Assets")).unwrap();
+        let scene = EditorScene::parse(
+            VirtualPath::parse("scenes/open.rvescene").unwrap(),
+            "[[objects]]\nid = \"unsaved-object\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+            crate::scene_edit::no_prefabs(),
+        )
+        .unwrap();
+
+        let (path, virtual_path) = write_play_scene_snapshot(&root, &scene).unwrap();
+
+        assert!(virtual_path.starts_with("rve-play-"));
+        assert!(virtual_path.ends_with(".rvescene"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("id = \"unsaved-object\"")
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unsaved_prefab_snapshot_lives_until_the_player_exits_and_is_removed_on_a_failed_start() {
         let root = std::env::temp_dir().join(format!("rve-play-snapshot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -5018,6 +5136,7 @@ return S
             &root,
             None,
             Some(&list),
+            None,
             root.join("no-such-player"),
             &[],
             None,
@@ -5032,6 +5151,7 @@ return S
             &root,
             Some(Path::new("/nonexistent/lib.dylib")),
             Some(&list),
+            None,
             std::env::current_exe().unwrap(),
             &[],
             None,
