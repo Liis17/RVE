@@ -74,8 +74,13 @@ pub(crate) fn install(role: Role, exe_dir: &Path) {
 
 /// Выбирает каталог отчётов после загрузки проекта и запоминает его для хука.
 /// Возвращает выбранный каталог, созданный на диске, или `None`, если его нет.
-pub(crate) fn set_target(role: Role, primary: PathBuf, project: &str) -> Option<PathBuf> {
-    let dir = choose_report_dir(&report_dir_candidates(primary, project));
+pub(crate) fn set_target(
+    role: Role,
+    primary: PathBuf,
+    developer: Option<&str>,
+    project: &str,
+) -> Option<PathBuf> {
+    let dir = choose_report_dir(&report_dir_candidates(primary, developer, project));
     if dir.is_none() {
         let _ = writeln!(
             io::stderr(),
@@ -119,10 +124,10 @@ fn app_bundle_parent(exe_dir: &Path) -> Option<&Path> {
     if is_bundle { bundle.parent() } else { None }
 }
 
-/// Основной каталог, затем `save_data_path(project).parent()/Logs`.
-fn report_dir_candidates(primary: PathBuf, project: &str) -> Vec<PathBuf> {
+/// Основной каталог, затем `<developer>/<project>/Logs` в пользовательских данных.
+fn report_dir_candidates(primary: PathBuf, developer: Option<&str>, project: &str) -> Vec<PathBuf> {
     let mut dirs = vec![primary];
-    if let Some(save) = engine_platform::save_data_path(project)
+    if let Some(save) = engine_platform::save_data_path(developer, project)
         && let Some(parent) = save.parent()
     {
         dirs.push(parent.join(LOGS_DIR_NAME));
@@ -558,7 +563,7 @@ mod tests {
         };
         panic::set_hook(Box::new(|_| eprintln!("previous-hook-marker")));
         install(Role::Player, Path::new("unused"));
-        let _ = set_target(Role::Player, PathBuf::from(dir), "crash-test-project");
+        let _ = set_target(Role::Player, PathBuf::from(dir), None, "crash-test-project");
         let worker = thread::Builder::new()
             .name("crash-test-worker".into())
             .spawn(|| panic!("worker boom"))

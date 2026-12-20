@@ -1630,15 +1630,18 @@ mod tests {
     }
 
     #[test]
-    fn network_settings_survive_the_project_toml_written_for_release() {
-        // Релиз пишет project.toml через to_toml: сетевые настройки должны вернуться без изменений.
+    fn project_settings_survive_the_project_toml_written_for_release() {
+        // Релиз пишет project.toml через to_toml: основные настройки должны вернуться без изменений.
         let settings = ProjectSettings::parse(
-            "id = \"net\"\nname = \"Net\"\nversion = \"1\"\n[[scenes]]\npath = \"scene.rvescene\"\n[network]\nenabled = true\nport = 9100\nmax_clients = 16\ntick_hz = 20\ntimeout_ms = 5000\n",
+            "id = \"net\"\nname = \"Net\"\ndeveloper = \"Studio\"\nversion = \"1\"\nstart_scene = \"scene.rvescene\"\n[[scenes]]\npath = \"scene.rvescene\"\n[network]\nenabled = true\nport = 9100\nmax_clients = 16\ntick_hz = 20\ntimeout_ms = 5000\n",
         )
         .unwrap();
         let written = settings.to_toml().unwrap();
         assert!(written.contains("[network]"), "{written}");
         let reread = ProjectSettings::parse(&written).unwrap();
+        assert_eq!(reread.developer.as_deref(), Some("Studio"));
+        assert_eq!(reread.start_scene.as_deref(), Some("scene.rvescene"));
+        assert_eq!(reread.layers.names, ["Default", "UI"]);
         assert_eq!(reread.network, settings.network);
         assert!(reread.network.enabled);
         assert_eq!(reread.network.port, 9100);

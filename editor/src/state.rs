@@ -243,6 +243,10 @@ pub struct EditorState {
     pub project: Option<OpenProject>,
     /// Открытый в подокне «Project Prefabs» список тяжёлых префабов; хранится с несохранёнными правками.
     pub project_prefabs: Option<ProjectPrefabs>,
+    /// Вкладка Project Settings, выбранная в текущем открытом проекте.
+    pub project_settings_subtab: ProjectSettingsSubtab,
+    /// Несохранённые общие параметры проекта и bootstrap.
+    pub project_general: Option<crate::project_general::ProjectGeneralDraft>,
     /// Несохранённые теги и слои проекта (вкладка Project Settings).
     pub tags_layers: Option<crate::project_tags::TagsLayersDraft>,
     pub scene: Option<EditorScene>,
@@ -381,6 +385,14 @@ pub struct EditorState {
     camera_settings_error_revision: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProjectSettingsSubtab {
+    #[default]
+    General,
+    TagsLayers,
+    Physics,
+}
+
 impl EditorState {
     pub fn new(scripts_path: Option<PathBuf>) -> Self {
         Self {
@@ -395,6 +407,8 @@ impl EditorState {
             png_encoder: crate::mcp::capture::PngEncoder::new(),
             project: None,
             project_prefabs: None,
+            project_settings_subtab: ProjectSettingsSubtab::General,
+            project_general: None,
             tags_layers: None,
             scene: None,
             log: ConsoleLog::default(),
