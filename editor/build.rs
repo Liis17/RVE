@@ -1,4 +1,4 @@
-//! Растеризует SVG из `IconsPack` в предумноженные RGBA-буферы для иконок панели Project.
+//! Готовит список версий библиотек и растеризует SVG из `IconsPack` для панели Project.
 //!
 //! Каждый файл `IconsPack/**/*.svg` превращается в `icon_<n>.rgba` в `OUT_DIR` размером
 //! 128×128. Список `icons_generated.rs` подключает `editor/src/icons.rs`. Отсутствующий
@@ -11,9 +11,44 @@ use std::path::{Path, PathBuf};
 const ICON_SIZE: u32 = 128;
 
 fn main() {
+    library_versions();
     if let Err(error) = run() {
         panic!("не удалось подготовить иконки из IconsPack: {error}");
     }
+}
+
+fn library_versions() {
+    println!("cargo:rerun-if-changed=../Cargo.lock");
+    let lock: toml::Table = include_str!("../Cargo.lock").parse().expect("Cargo.lock");
+    let packages = lock["package"].as_array().unwrap();
+    let mut local = Vec::new();
+    let mut external = Vec::new();
+    let mut direct = std::collections::BTreeSet::new();
+    for package in packages.iter().filter(|p| p.get("source").is_none()) {
+        local.push((
+            package["name"].as_str().unwrap(),
+            package["version"].as_str().unwrap(),
+        ));
+        if let Some(deps) = package.get("dependencies") {
+            direct.extend(deps.as_array().unwrap().iter().map(|d| d.as_str().unwrap()));
+        }
+    }
+    // Cargo qualifies dependency names with a version when several releases coexist.
+    for package in packages.iter().filter(|p| p.get("source").is_some()) {
+        let name = package["name"].as_str().unwrap();
+        let version = package["version"].as_str().unwrap();
+        if name == "sdl3-src" {
+            external.push(("SDL3", version));
+        } else if direct.contains(name) || direct.contains(format!("{name} {version}").as_str()) {
+            external.push((name, version));
+        }
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(
+        out.join("library_versions.rs"),
+        format!("(&{local:?}, &{external:?})"),
+    )
+    .expect("write library versions");
 }
 
 fn run() -> Result<(), String> {

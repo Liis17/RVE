@@ -1,4 +1,4 @@
-//! Editor Settings: MCP, External Tools, Appearance, Cache and About.
+//! Editor Settings: MCP, External Tools, Appearance, Cache, Libraries and About.
 
 use super::workspace_chrome as chrome;
 use crate::ide::{Ide, IdeSetting};
@@ -15,6 +15,7 @@ pub enum PreferencesTab {
     ExternalTools,
     Appearance,
     Cache,
+    Libraries,
     About,
 }
 
@@ -128,6 +129,7 @@ pub fn show(
                         (PreferencesTab::ExternalTools, "External Tools"),
                         (PreferencesTab::Appearance, "Appearance"),
                         (PreferencesTab::Cache, "Cache"),
+                        (PreferencesTab::Libraries, "Libraries"),
                         (PreferencesTab::About, "About"),
                     ] {
                         let response = ui.add(chrome::choice(label, preferences.tab == tab));
@@ -141,6 +143,8 @@ pub fn show(
             ui.add_space(5.0);
             if preferences.tab == PreferencesTab::About {
                 show_about(ui);
+            } else if preferences.tab == PreferencesTab::Libraries {
+                show_libraries(ui);
             } else {
                 egui::ScrollArea::both()
                     .id_salt(("settings_body", preferences.tab as u8))
@@ -150,7 +154,7 @@ pub fn show(
                         PreferencesTab::ExternalTools => show_external_tools(ui, preferences),
                         PreferencesTab::Appearance => show_appearance(ui, preferences),
                         PreferencesTab::Cache => show_cache(ui, preferences, context),
-                        PreferencesTab::About => unreachable!(),
+                        PreferencesTab::Libraries | PreferencesTab::About => unreachable!(),
                     });
             }
         });
@@ -552,47 +556,84 @@ fn show_about(ui: &mut egui::Ui) {
         }
     });
     chrome::section(ui, "Component versions");
-    about_versions(ui, versions);
+    version_list(ui, "preferences_versions_scroll", |ui| {
+        version_rows(ui, versions)
+    });
 }
 
-fn about_versions(
+type Versions = &'static [(&'static str, &'static str)];
+const LIBRARIES: (Versions, Versions) = include!(concat!(env!("OUT_DIR"), "/library_versions.rs"));
+
+fn show_libraries(ui: &mut egui::Ui) {
+    chrome::banner(
+        ui,
+        "Libraries",
+        "Workspace versions include build tools and dependencies for other platforms.",
+    );
+    version_list(ui, "preferences_libraries_scroll", |ui| {
+        chrome::section(ui, "Steam");
+        version_rows(
+            ui,
+            [
+                ("Steam Input interface", "ISteamInput006"),
+                (
+                    "steamworks-sys (SDK package)",
+                    include_str!("../../../engine/engine-input/steamworks-sys.version").trim(),
+                ),
+                ("Steam Audio SDK required", "4.8.1"),
+            ],
+        );
+        chrome::section(ui, "RVE workspace");
+        version_rows(ui, LIBRARIES.0.iter().copied());
+        chrome::section(ui, "SDL3 and direct dependencies");
+        version_rows(ui, LIBRARIES.1.iter().copied());
+    });
+}
+
+fn version_list(
     ui: &mut egui::Ui,
-    versions: Vec<(&'static str, String)>,
+    id: &'static str,
+    rows: impl FnOnce(&mut egui::Ui),
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
     // A non-floating scrollbar reserves its column; long ABI text cannot paint beneath it.
     ui.scope(|ui| {
         ui.spacing_mut().scroll.floating = false;
         ui.spacing_mut().interact_size.y = 0.0;
         egui::ScrollArea::vertical()
-            .id_salt("preferences_versions_scroll")
+            .id_salt(id)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let gap = ui.spacing().item_spacing.x;
-                let width = ui.available_width();
-                let first = (width * 0.45).clamp(48.0, 205.0);
-                let second = (width - first - gap).max(35.0);
-                let painter = ui.painter().clone();
-                let row_fill = chrome::Surfaces::new(ui).card;
-                for (index, (name, version)) in versions.into_iter().enumerate() {
-                    let backing = (index % 2 == 0).then(|| painter.add(egui::Shape::Noop));
-                    let row = ui.horizontal(|ui| {
-                        let label = egui::Label::new(name).wrap();
-                        ui.add_sized([first, 0.0], label);
-                        ui.add_sized(
-                            [second, 0.0],
-                            egui::Label::new(egui::RichText::new(version).monospace()).wrap(),
-                        );
-                    });
-                    if let Some(backing) = backing {
-                        painter.set(
-                            backing,
-                            egui::Shape::rect_filled(row.response.rect, 4, row_fill),
-                        );
-                    }
-                }
-            })
+            .show(ui, rows)
     })
     .inner
+}
+
+fn version_rows(
+    ui: &mut egui::Ui,
+    versions: impl IntoIterator<Item = (&'static str, impl Into<String>)>,
+) {
+    let gap = ui.spacing().item_spacing.x;
+    let width = ui.available_width();
+    let first = (width * 0.45).clamp(48.0, 205.0);
+    let second = (width - first - gap).max(35.0);
+    let painter = ui.painter().clone();
+    let row_fill = chrome::Surfaces::new(ui).card;
+    for (index, (name, version)) in versions.into_iter().enumerate() {
+        let backing = (index % 2 == 0).then(|| painter.add(egui::Shape::Noop));
+        let row = ui.horizontal(|ui| {
+            let label = egui::Label::new(name).wrap();
+            ui.add_sized([first, 0.0], label);
+            ui.add_sized(
+                [second, 0.0],
+                egui::Label::new(egui::RichText::new(version).monospace()).wrap(),
+            );
+        });
+        if let Some(backing) = backing {
+            painter.set(
+                backing,
+                egui::Shape::rect_filled(row.response.rect, 4, row_fill),
+            );
+        }
+    }
 }
 
 fn show_mcp(ui: &mut egui::Ui, preferences: &mut Preferences, status: &McpStatus) {
@@ -696,6 +737,24 @@ fn connection_command(settings: &McpSettings) -> String {
 #[cfg(test)]
 mod about_layout_tests {
     use super::*;
+
+    #[test]
+    fn libraries_include_workspace_and_resolved_external_versions() {
+        let (rve, external) = LIBRARIES;
+        for (name, version) in engine_versions() {
+            if name != "Script ABI" {
+                assert!(rve.contains(&(name, version.as_str())), "{name} {version}");
+            }
+        }
+        assert!(external.iter().any(|(name, _)| *name == "egui"));
+        let version = |name| external.iter().find(|row| row.0 == name).unwrap().1;
+        assert_eq!(
+            version("sdl3-sys").split_once("+SDL-").unwrap().1,
+            version("SDL3")
+        );
+        assert!(!external.iter().any(|(name, _)| name.starts_with("engine-")));
+    }
+
     #[test]
     fn switching_settings_tabs_keeps_window_size() {
         let ctx = egui::Context::default();
@@ -708,6 +767,7 @@ mod about_layout_tests {
         let mut sizes = Vec::new();
         for tab in [
             PreferencesTab::About,
+            PreferencesTab::Libraries,
             PreferencesTab::Appearance,
             PreferencesTab::Cache,
             PreferencesTab::Mcp,
@@ -756,7 +816,8 @@ mod about_layout_tests {
                     |ui| {
                         egui::CentralPanel::default().show(ui, |ui| {
                             let outer = ui.available_rect_before_wrap();
-                            let report = about_versions(ui, engine_versions());
+                            let report =
+                                version_list(ui, "about", |ui| version_rows(ui, engine_versions()));
                             measured.push((outer, report.inner_rect, report.content_size));
                         });
                     },

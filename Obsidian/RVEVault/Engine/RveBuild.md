@@ -199,7 +199,7 @@ tools/rve-build/src/project.rs валидирует каждый использ�
 
 ## Steam Input
 
-При публикации SDK `.github/scripts/package_sdk_release.py` получает пакет steamworks-sys 0.13.0 с crates.io, сверяет SHA-256 и включает только библиотеку текущей платформы рядом с редактором и player. Локальная команда `rve-build sdk` сама её не скачивает. При экспорте проекта с `[steam]` нужна библиотека рядом с шаблоном player. Сборщик копирует её рядом с игрой в Debug и Release. Для server-only и проектов без этой секции она не требуется. Файл `steam_appid.txt` не поставляется. Условия запуска описаны в [[Engine/EngineInput]].
+При публикации SDK `.github/scripts/package_sdk_release.py` получает с crates.io пакет steamworks-sys версии из `engine/engine-input/steamworks-sys.version` (общей с вкладкой Libraries редактора), сверяет SHA-256 и включает только библиотеку текущей платформы рядом с редактором и player. Локальная команда `rve-build sdk` сама её не скачивает. При экспорте проекта с `[steam]` нужна библиотека рядом с шаблоном player. Сборщик копирует её рядом с игрой в Debug и Release. Для server-only и проектов без этой секции она не требуется. Файл `steam_appid.txt` не поставляется. Условия запуска описаны в [[Engine/EngineInput]].
 
 ## Пресеты геймпада
 
