@@ -7,6 +7,7 @@ pub mod game_view;
 pub mod hierarchy;
 pub mod inspector;
 pub mod material_preview;
+pub mod pad_presets;
 pub mod preferences;
 pub mod profiler;
 pub mod project_panel;
@@ -172,6 +173,13 @@ pub fn show_with_mcp(
         toolbar::handle_shortcuts(ui.ctx(), state);
     }
     state.ui_editor_rect = None;
+    if std::mem::take(&mut state.pad_preset_requested) {
+        if let Some(path) = dock.find_tab(&Tab::PadPresets) {
+            let _ = dock.set_active_tab(path);
+        } else {
+            dock.push_to_first_leaf(Tab::PadPresets);
+        }
+    }
     if std::mem::take(&mut state.ui_editor_requested) {
         if !crate::layout::is_open(dock, Tab::UiEditor) {
             if let Some(scene) = dock

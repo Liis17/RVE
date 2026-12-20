@@ -11,7 +11,8 @@ use crate::transaction::{
 };
 use crate::types::ScriptFrameTime;
 use crate::types::{
-    RumbleRequest, ScriptEvent, ScriptEventLevel, ScriptInput, ScriptParams, ScriptTransform,
+    GamepadRequest, RumbleRequest, ScriptEvent, ScriptEventLevel, ScriptInput, ScriptParams,
+    ScriptTransform,
 };
 use crate::ui::UiDelivery;
 use crate::ui_lua;
@@ -4626,8 +4627,254 @@ fn input_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
         "gamepad_connected",
         gamepad_connected_function(lua, active_call.clone())?,
     )?;
-    input.set("gamepad_rumble", gamepad_rumble_function(lua, active_call)?)?;
+    input.set(
+        "gamepad_rumble",
+        gamepad_rumble_function(lua, active_call.clone())?,
+    )?;
+    register_gamepad_control(lua, &input, &active_call)?;
     Ok(input)
+}
+
+/// Registers pad kind, capability and touchpad queries and the light, trigger and preset
+/// commands of `rve.input`.
+fn register_gamepad_control(
+    lua: &Lua,
+    input: &Table,
+    active_call: &ActiveCall,
+) -> mlua::Result<()> {
+    let call = active_call.clone();
+    input.set(
+        "gamepad_kind",
+        lua.create_function(move |_, pad: Option<i64>| {
+            let pad = gamepad_device_pad(pad, "rve.input.gamepad_kind")?;
+            with_active_call(&call, |transaction| {
+                let kind = transaction
+                    .input()
+                    .gamepad_device(pad)
+                    .unwrap_or_default()
+                    .kind;
+                Ok(rve_sdk::GamepadKind::from_code(kind)
+                    .unwrap_or_default()
+                    .name())
+            })
+        })?,
+    )?;
+    let call = active_call.clone();
+    input.set(
+        "gamepad_has",
+        lua.create_function(move |_, (name, pad): (LuaString, Option<i64>)| {
+            let name = name.to_str()?;
+            let bit = rve_sdk::abi::RVE_PAD_CAP_NAMES
+                .iter()
+                .find_map(|(cap, bit)| (*cap == name.as_ref()).then_some(*bit))
+                .ok_or_else(|| LuaError::runtime(format!("unknown gamepad capability {name:?}")))?;
+            let pad = gamepad_device_pad(pad, "rve.input.gamepad_has")?;
+            with_active_call(&call, |transaction| {
+                let caps = transaction
+                    .input()
+                    .gamepad_device(pad)
+                    .unwrap_or_default()
+                    .caps;
+                Ok(caps & bit != 0)
+            })
+        })?,
+    )?;
+    let call = active_call.clone();
+    input.set(
+        "gamepad_touch",
+        lua.create_function(move |_, (finger, pad): (i64, Option<i64>)| {
+            let index = usize::try_from(finger - 1)
+                .ok()
+                .filter(|index| *index < rve_sdk::abi::RVE_PAD_TOUCH_FINGERS)
+                .ok_or_else(|| {
+                    LuaError::runtime("rve.input.gamepad_touch finger must be 1 or 2")
+                })?;
+            let pad = gamepad_device_pad(pad, "rve.input.gamepad_touch")?;
+            with_active_call(&call, |transaction| {
+                let device = transaction.input().gamepad_device(pad).unwrap_or_default();
+                let touch = device.touch[index];
+                Ok((touch.down != 0, touch.x, touch.y))
+            })
+        })?,
+    )?;
+    gamepad_command(
+        lua,
+        input,
+        active_call,
+        "gamepad_rumble_triggers",
+        |(left, right, seconds, pad): (f32, f32, f32, Option<i64>)| {
+            let pad = gamepad_pad_arg(pad, "rve.input.gamepad_rumble_triggers")?;
+            Ok(GamepadRequest::trigger_rumble(pad, left, right, seconds))
+        },
+    )?;
+    gamepad_command(
+        lua,
+        input,
+        active_call,
+        "gamepad_set_light",
+        |(red, green, blue, pad): (f32, f32, f32, Option<i64>)| {
+            let pad = gamepad_pad_arg(pad, "rve.input.gamepad_set_light")?;
+            Ok(GamepadRequest::light(pad, Some([red, green, blue])))
+        },
+    )?;
+    gamepad_command(
+        lua,
+        input,
+        active_call,
+        "gamepad_reset_light",
+        |pad: Option<i64>| {
+            let pad = gamepad_pad_arg(pad, "rve.input.gamepad_reset_light")?;
+            Ok(GamepadRequest::light(pad, None))
+        },
+    )?;
+    gamepad_command(
+        lua,
+        input,
+        active_call,
+        "gamepad_set_player_lights",
+        |(mask, pad): (u32, Option<i64>)| {
+            let pad = gamepad_pad_arg(pad, "rve.input.gamepad_set_player_lights")?;
+            Ok(GamepadRequest::player_lights(pad, Some(mask)))
+        },
+    )?;
+    gamepad_command(
+        lua,
+        input,
+        active_call,
+        "gamepad_reset_player_lights",
+        |pad: Option<i64>| {
+            let pad = gamepad_pad_arg(pad, "rve.input.gamepad_reset_player_lights")?;
+            Ok(GamepadRequest::player_lights(pad, None))
+        },
+    )?;
+    gamepad_command(
+        lua,
+        input,
+        active_call,
+        "gamepad_set_trigger",
+        |(trigger, effect, pad): (LuaString, Value, Option<i64>)| {
+            let trigger = trigger.to_str()?;
+            let trigger =
+                rve_sdk::GamepadTrigger::from_name(trigger.as_ref()).ok_or_else(|| {
+                    LuaError::runtime(format!(
+                        "unknown gamepad trigger {trigger:?}, expected \"Left\" or \"Right\""
+                    ))
+                })?;
+            let effect = lua_trigger_effect(effect)?;
+            let pad = gamepad_pad_arg(pad, "rve.input.gamepad_set_trigger")?;
+            Ok(GamepadRequest::trigger_effect(pad, trigger, effect))
+        },
+    )?;
+    gamepad_command(
+        lua,
+        input,
+        active_call,
+        "gamepad_play_preset",
+        |(path, pad): (LuaString, Option<i64>)| {
+            let path = path.to_str()?;
+            let pad = gamepad_pad_arg(pad, "rve.input.gamepad_play_preset")?;
+            Ok(GamepadRequest::play_preset(pad, path.as_ref()))
+        },
+    )?;
+    gamepad_command(
+        lua,
+        input,
+        active_call,
+        "gamepad_stop_preset",
+        |pad: Option<i64>| {
+            let pad = gamepad_pad_arg(pad, "rve.input.gamepad_stop_preset")?;
+            Ok(GamepadRequest::stop_preset(pad))
+        },
+    )?;
+    Ok(())
+}
+
+/// Registers one `rve.input` gamepad command: `build` turns Lua arguments into a request (or a
+/// refusal message), which is staged in the active transaction.
+fn gamepad_command<A: mlua::FromLuaMulti + 'static>(
+    lua: &Lua,
+    input: &Table,
+    active_call: &ActiveCall,
+    name: &'static str,
+    build: impl Fn(A) -> mlua::Result<Result<GamepadRequest, String>> + 'static,
+) -> mlua::Result<()> {
+    let call = active_call.clone();
+    let function = lua.create_function(move |_, args: A| {
+        let request = build(args)?
+            .map_err(|error| LuaError::runtime(format!("rve.input.{name}: {error}")))?;
+        with_active_call(&call, |transaction| {
+            transaction
+                .stage_gamepad(request)
+                .map_err(LuaError::runtime)
+        })
+    })?;
+    input.set(name, function)
+}
+
+/// Reads an optional Lua pad argument for a device query: nil is pad 1, 1..=4 is one slot.
+fn gamepad_device_pad(pad: Option<i64>, function: &str) -> mlua::Result<u32> {
+    match pad.unwrap_or(1) {
+        pad @ 1..=4 => Ok(pad as u32),
+        _ => Err(LuaError::runtime(format!(
+            "{function} pad must be an integer from 1 to 4"
+        ))),
+    }
+}
+
+/// Reads a trigger effect: the string `"Off"`, nil (off), or a table with `mode` and the fields
+/// the mode uses (`start`, `end`, `strength`, `frequency`, `zones` as a list of ten forces).
+fn lua_trigger_effect(value: Value) -> mlua::Result<rve_sdk::GamepadTriggerEffect> {
+    use rve_sdk::GamepadTriggerEffect as Effect;
+    let table = match value {
+        Value::Nil => return Ok(Effect::Off),
+        Value::String(mode) if mode.to_str()?.as_ref() == "Off" => return Ok(Effect::Off),
+        Value::Table(table) => table,
+        _ => {
+            return Err(LuaError::runtime(
+                "gamepad trigger effect must be \"Off\" or a table with a mode",
+            ));
+        }
+    };
+    let field = |name: &str| -> mlua::Result<u8> {
+        let value: Option<i64> = table.get(name)?;
+        Ok(value.unwrap_or(0).clamp(0, 255) as u8)
+    };
+    let mode: String = table.get("mode")?;
+    Ok(match mode.as_str() {
+        "Off" => Effect::Off,
+        "Feedback" => Effect::Feedback {
+            start: field("start")?,
+            strength: field("strength")?,
+        },
+        "Weapon" => Effect::Weapon {
+            start: field("start")?,
+            end: field("end")?,
+            strength: field("strength")?,
+        },
+        "Vibration" => Effect::Vibration {
+            start: field("start")?,
+            strength: field("strength")?,
+            frequency: field("frequency")?,
+        },
+        "Zones" => {
+            let list: Vec<i64> = table.get("zones")?;
+            if list.len() != rve_sdk::abi::RVE_TRIGGER_ZONES {
+                return Err(LuaError::runtime(
+                    "gamepad trigger zones must list ten forces",
+                ));
+            }
+            let mut zones = [0; rve_sdk::abi::RVE_TRIGGER_ZONES];
+            for (zone, force) in zones.iter_mut().zip(list) {
+                *zone = force.clamp(0, 255) as u8;
+            }
+            Effect::Zones { zones }
+        }
+        other => {
+            return Err(LuaError::runtime(format!(
+                "unknown gamepad trigger effect mode {other:?}"
+            )));
+        }
+    })
 }
 
 /// Reads an optional Lua pad argument: nil or 0 is every slot, 1..=4 is one slot.
@@ -4709,7 +4956,9 @@ fn gamepad_rumble_function(lua: &Lua, active_call: ActiveCall) -> mlua::Result<F
             let request = RumbleRequest::new(pad, strong, weak, seconds)
                 .ok_or_else(|| LuaError::runtime("rve.input.gamepad_rumble pad is invalid"))?;
             with_active_call(&active_call, |transaction| {
-                transaction.stage_rumble(request).map_err(LuaError::runtime)
+                transaction
+                    .stage_gamepad(GamepadRequest::Rumble(request))
+                    .map_err(LuaError::runtime)
             })
         },
     )

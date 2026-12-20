@@ -24,7 +24,6 @@ egui_dock = "=0.21.1"
 font8x8 = { version = "=0.3.1", default-features = false }
 flume = { version = "=0.11.1", default-features = false, features = ["async", "select"] }
 getrandom = "=0.4.3"
-gilrs = "=0.11.2"
 glam = "=0.34.1"
 lz4_flex = "=0.14.0"
 lewton = "=0.10.2"
@@ -38,6 +37,8 @@ naga = { version = "=30.0.1", features = ["glsl-in", "spv-out", "wgsl-in"] }
 notify = { version = "=8.2.1", default-features = false, features = ["macos_fsevent"] }
 ogg = "=0.8.0"
 rtrb = "=0.4.0"
+# Геймпады: SDL3 собирается из исходников и линкуется статически, системный SDL не нужен.
+sdl3-sys = { version = "=0.7.4", features = ["build-from-source-static", "no-sdl-audio", "no-sdl-camera", "no-sdl-gpu", "no-sdl-render", "no-sdl-dialog", "no-sdl-tray"] }
 objc2-app-kit = { version = "=0.2.2", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSResponder"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGSession"] }
 objc2 = { version = "=0.5.3", default-features = false, features = ["std"] }

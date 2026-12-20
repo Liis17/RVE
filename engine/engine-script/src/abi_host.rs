@@ -27,7 +27,9 @@ use crate::transaction::{
     AbiObject, MAX_MESSAGE_NAME_BYTES, MAX_MESSAGE_TARGET_ID_BYTES, MessageValueBudget,
     QueueMessageError, ScriptObjectRef, ScriptQueryFilter, ScriptTransaction,
 };
-use crate::types::{RumbleRequest, ScriptEvent, ScriptEventLevel, ScriptTime, ScriptTransform};
+use crate::types::{
+    GamepadRequest, RumbleRequest, ScriptEvent, ScriptEventLevel, ScriptTime, ScriptTransform,
+};
 use crate::ui::UiDelivery;
 use engine_console::CommandSpec;
 use engine_files::VirtualPath;
@@ -452,6 +454,13 @@ impl<'a> AbiCallContext<'a> {
             object_set_acoustic_group: Some(components::host_object_set_acoustic_group),
             mesh_set_wetness: Some(components::host_mesh_set_wetness),
             mesh_set_ripple_strength: Some(components::host_mesh_set_ripple_strength),
+            gamepad_device: Some(host_gamepad_device),
+            gamepad_rumble_triggers: Some(host_gamepad_rumble_triggers),
+            gamepad_set_light: Some(host_gamepad_set_light),
+            gamepad_set_player_lights: Some(host_gamepad_set_player_lights),
+            gamepad_set_trigger_effect: Some(host_gamepad_set_trigger_effect),
+            gamepad_play_preset: Some(host_gamepad_play_preset),
+            gamepad_stop_preset: Some(host_gamepad_stop_preset),
         }
     }
 
@@ -4827,9 +4836,107 @@ unsafe extern "C" fn host_gamepad_rumble(
     guarded(ctx, false, |context| {
         let result = RumbleRequest::new(pad, strong, weak, seconds)
             .ok_or_else(|| format!("gamepad slot must be 0 or from 1 to 4, got {pad}"))
-            .and_then(|request| context.transaction.stage_rumble(request));
+            .and_then(|request| {
+                context
+                    .transaction
+                    .stage_gamepad(GamepadRequest::Rumble(request))
+            });
         audio_result(context, result) == RveStatus::Ok as u32
     })
+}
+
+unsafe extern "C" fn host_gamepad_device(
+    ctx: *mut c_void,
+    pad: u32,
+    out: *mut rve_sdk::abi::RveGamepadDevice,
+) -> bool {
+    guarded(ctx, false, |context| {
+        if out.is_null() {
+            return false;
+        }
+        let device = context.transaction.input().gamepad_device(pad);
+        // SAFETY: output was checked and points to the guest's writable stack slot.
+        unsafe { *out = device.unwrap_or_default() };
+        device.is_some_and(|device| device.kind != rve_sdk::abi::RVE_PAD_KIND_NONE)
+    })
+}
+
+/// Stages one gamepad request built from guest arguments and reports a refusal as a script error.
+fn stage_gamepad_request(
+    ctx: *mut c_void,
+    request: impl FnOnce() -> Result<GamepadRequest, String>,
+) -> bool {
+    guarded(ctx, false, |context| {
+        let result = request().and_then(|request| context.transaction.stage_gamepad(request));
+        audio_result(context, result) == RveStatus::Ok as u32
+    })
+}
+
+unsafe extern "C" fn host_gamepad_rumble_triggers(
+    ctx: *mut c_void,
+    pad: u32,
+    left: f32,
+    right: f32,
+    seconds: f32,
+) -> bool {
+    stage_gamepad_request(ctx, || {
+        GamepadRequest::trigger_rumble(pad, left, right, seconds)
+    })
+}
+
+unsafe extern "C" fn host_gamepad_set_light(
+    ctx: *mut c_void,
+    pad: u32,
+    red: f32,
+    green: f32,
+    blue: f32,
+    restore: u32,
+) -> bool {
+    let color = (restore == 0).then_some([red, green, blue]);
+    stage_gamepad_request(ctx, || GamepadRequest::light(pad, color))
+}
+
+unsafe extern "C" fn host_gamepad_set_player_lights(
+    ctx: *mut c_void,
+    pad: u32,
+    mask: u32,
+    restore: u32,
+) -> bool {
+    let mask = (restore == 0).then_some(mask);
+    stage_gamepad_request(ctx, || GamepadRequest::player_lights(pad, mask))
+}
+
+unsafe extern "C" fn host_gamepad_set_trigger_effect(
+    ctx: *mut c_void,
+    pad: u32,
+    trigger: u32,
+    effect: *const rve_sdk::abi::RveTriggerEffect,
+) -> bool {
+    stage_gamepad_request(ctx, || {
+        let trigger = rve_sdk::GamepadTrigger::from_code(trigger)
+            .ok_or_else(|| format!("unknown gamepad trigger code {trigger}"))?;
+        if effect.is_null() {
+            return Err("gamepad trigger effect is null".to_owned());
+        }
+        // SAFETY: the pointer was checked and the guest keeps it valid during this callback.
+        let effect = unsafe { &*effect };
+        let effect = rve_sdk::GamepadTriggerEffect::from_abi(effect)
+            .ok_or_else(|| format!("unknown gamepad trigger effect mode {}", effect.mode))?;
+        GamepadRequest::trigger_effect(pad, trigger, effect)
+    })
+}
+
+unsafe extern "C" fn host_gamepad_play_preset(ctx: *mut c_void, pad: u32, path: RveStr) -> bool {
+    stage_gamepad_request(ctx, || {
+        // SAFETY: the guest keeps the string valid during this callback.
+        let path = unsafe { read_abi_str(path) }
+            .map_err(|error| format!("gamepad preset path is invalid: {error:?}"))?;
+        GamepadRequest::play_preset(pad, path)
+    })
+}
+
+unsafe extern "C" fn host_gamepad_stop_preset(ctx: *mut c_void, pad: u32) -> bool {
+    stage_gamepad_request(ctx, || GamepadRequest::stop_preset(pad))
 }
 
 fn host_input_vector(
@@ -5162,7 +5269,7 @@ mod tests {
         assert!(
             events[1]
                 .message
-                .contains("rumble is unavailable during script creation"),
+                .contains("gamepad requests are unavailable during script creation"),
             "{}",
             events[1].message
         );

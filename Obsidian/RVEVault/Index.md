@@ -32,7 +32,7 @@ RVE — игровой движок на Rust с рабочим оконным �
 | [[Engine/EngineScreenShaders]] | Пользовательские GLSL-шейдеры камеры: стадии `before_post`/`after_post`, prelude, проверка IR, гостевой API, Lua и редактор |
 | [[Engine/EngineScript]] | Lua host и ABI-загрузка Rust-скриптов, lifecycle, spawn/destroy и отмена Lua |
 | [[Engine/EngineAudio]] | Звук: WAV/Ogg, микшер на `cpal`, режим вывода через Steam Audio, акустическая симуляция и запекание |
-| [[Engine/EngineInput]] | Геймпады: `gilrs`-бэкенд, перевод событий, слоты 1–4, фокусный гейт снимка и вибрация |
+| [[Engine/EngineInput]] | Геймпады: SDL3-бэкенд, перевод событий, слоты 1–4, фокусный гейт снимка и вибрация |
 | [[Engine/EngineAnimation]] | Скелетная анимация: позы, клипы, blend tree, motion matching, one-shot с переходом, палитры skinning и мост аниматоров |
 | [[Engine/EngineNetwork]] | Сеть: UDP-протокол с шифрованием и рукопожатием, sans-IO Server/Client, репликация объектов, снимки и мост к миру |
 | [[Engine/EngineConsole]] | Ограниченный буфер лога, кольцо последних строк для отчётов о падении, упорядоченный каталог команд с поиском по ссылкам и общий egui developer console |

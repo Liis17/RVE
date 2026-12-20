@@ -23,6 +23,8 @@ impl PadGate {
             if !accepting {
                 return PadSnapshot {
                     connected: pad.connected,
+                    kind: pad.kind,
+                    caps: pad.caps,
                     ..PadSnapshot::default()
                 };
             }
@@ -47,6 +49,7 @@ mod tests {
             connected: true,
             buttons,
             axes: [0.5; 6],
+            ..PadSnapshot::default()
         };
         pads
     }

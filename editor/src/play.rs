@@ -9,7 +9,7 @@ use engine_audio::{AudioBridge, AudioConfig, AudioEngine, AudioHandle};
 use engine_console::{CommandCatalog, CommandLine};
 use engine_files::VirtualPath;
 use engine_gui::paint::{UiImageData, UiPaint};
-use engine_input::{GamepadSnapshot, GamepadTuning, GilrsBackend, PadGate};
+use engine_input::{GamepadBackend, GamepadSnapshot, GamepadTuning, PadGate, PresetCache};
 use engine_network::SpawnedRoot;
 use engine_physics::{
     BodyChange, BodyHandle, ModelGeometry, ModelMesh as PhysicsModelMesh, PhysicsClient,
@@ -27,7 +27,7 @@ use engine_scene::{
     SoundEventCatalog, VoiceId, World, activity_audio_requests,
 };
 use engine_script::{
-    CommandError, PrefabCatalog, PrefabKind, PrefabRequest, PrefabSpec, PreparedUi, RumbleRequest,
+    CommandError, GamepadRequest, PrefabCatalog, PrefabKind, PrefabRequest, PrefabSpec, PreparedUi,
     ScriptCursor, ScriptEvent, ScriptFrameTime, ScriptHost, ScriptInput, ScriptInterruptHandle,
     ScriptLibrary, ScriptLoadOptions, ScriptTime, SpawnedObject, UiInputBridge, UiRegistry, UiTick,
     WorldChanges,
@@ -690,9 +690,11 @@ pub struct PlaySession {
     last_tick: Instant,
     input: ScriptInput,
     pad_gate: PadGate,
-    /// Rumble requests of the last update. They play at the next `poll_gamepads` while pads are
-    /// accepted, so the editor delivers them the same way the runtime does.
-    rumble: Vec<RumbleRequest>,
+    /// Gamepad requests of the last update. They reach the pads at the next `poll_gamepads`, so
+    /// the editor delivers them the same way the runtime does.
+    gamepad_requests: Vec<GamepadRequest>,
+    /// Pad presets the scripts of this session started, by path.
+    pad_presets: PresetCache,
     /// Команды эмиттеров частиц, поставленные скриптами с прошлого забора; забирает viewport.
     particle_commands: Vec<engine_scene::world::ParticleCommand>,
     particle_dt: f32,
@@ -787,16 +789,16 @@ pub fn gamepad_tuning(settings: &GamepadSettings) -> GamepadTuning {
 }
 
 /// Returns the editor's single gamepad backend, creating it on first use and keeping it for later
-/// Play sessions. Tests run without devices so they never open `gilrs`.
+/// Play sessions. Tests run without devices so they never start SDL.
 pub fn editor_gamepads(
-    slot: &mut Option<GilrsBackend>,
+    slot: &mut Option<GamepadBackend>,
     tuning: GamepadTuning,
-) -> &mut GilrsBackend {
+) -> &mut GamepadBackend {
     slot.get_or_insert_with(|| {
         if cfg!(test) {
-            GilrsBackend::without_devices(tuning)
+            GamepadBackend::without_devices(tuning)
         } else {
-            GilrsBackend::new(tuning)
+            GamepadBackend::new(tuning)
         }
     })
 }
@@ -1035,7 +1037,8 @@ impl PlaySession {
             pending_ui_detach: Vec::new(),
             input: ScriptInput::default(),
             pad_gate: PadGate::default(),
-            rumble: Vec::new(),
+            gamepad_requests: Vec::new(),
+            pad_presets: PresetCache::default(),
             particle_commands: Vec::new(),
             particle_dt: 0.0,
             heavy: HeavyLoads::new(resources),
@@ -1123,30 +1126,60 @@ impl PlaySession {
         std::mem::take(&mut self.pending_ui_detach)
     }
 
-    /// Reads the gamepads for the next update and delivers the rumble of the last update. Pads
-    /// count only while `accepting` is true: the editor window has focus and the console is
-    /// closed. Otherwise they read as released, and rumble stops and is dropped.
-    pub fn poll_gamepads(&mut self, gamepads: &mut GilrsBackend, accepting: bool) {
+    /// Reads the gamepads for the next update and delivers the gamepad requests of the last
+    /// update. Pads count only while `accepting` is true: the editor window has focus and the
+    /// console is closed. Otherwise they read as released, rumble stops and is dropped, and the
+    /// lights and trigger effects wait in the backend until input is accepted again.
+    pub fn poll_gamepads(&mut self, gamepads: &mut GamepadBackend, accepting: bool) {
         gamepads.poll();
         let pads = gamepads.snapshot();
         self.apply_gamepads(&pads, accepting);
-        if accepting {
-            let requests = std::mem::take(&mut self.rumble);
-            gamepads.rumble_frame(
-                requests
-                    .iter()
-                    .map(|request| (request.pad, request.strong, request.weak, request.seconds)),
-            );
-        } else {
-            self.rumble.clear();
-            gamepads.stop_rumble();
+        gamepads.set_output_active(accepting);
+        let mut rumble = Vec::new();
+        for request in std::mem::take(&mut self.gamepad_requests) {
+            match request {
+                GamepadRequest::Rumble(request) => {
+                    rumble.push((request.pad, request.strong, request.weak, request.seconds));
+                }
+                GamepadRequest::TriggerRumble(request) => gamepads.rumble_triggers(
+                    request.pad,
+                    request.strong,
+                    request.weak,
+                    request.seconds,
+                ),
+                GamepadRequest::Light { pad, color } => gamepads.set_light(pad, color),
+                GamepadRequest::PlayerLights { pad, mask } => gamepads.set_player_lights(pad, mask),
+                GamepadRequest::TriggerEffect {
+                    pad,
+                    trigger,
+                    effect,
+                } => gamepads.set_trigger_effect(pad, trigger, effect),
+                GamepadRequest::PlayPreset { pad, path } => {
+                    let resources = self.heavy.resources.as_ref();
+                    let preset = self.pad_presets.load(path.as_str(), || {
+                        resources
+                            .ok_or_else(|| "project resources are unavailable".to_owned())?
+                            .read_all(format!("/{path}"))
+                            .map_err(|error| error.to_string())?
+                            .wait()
+                            .map_err(|error| error.to_string())
+                    });
+                    if let Some(preset) = preset {
+                        gamepads.play_preset(pad, preset, 0.0, 1);
+                    }
+                }
+                GamepadRequest::StopPreset { pad } => gamepads.stop_preset(pad),
+            }
         }
+        gamepads.rumble_frame(rumble);
     }
 
     fn apply_gamepads(&mut self, pads: &GamepadSnapshot, accepting: bool) {
         for (index, pad) in self.pad_gate.apply(accepting, pads).iter().enumerate() {
             self.input
                 .set_pad(index, pad.connected, pad.buttons, pad.axes);
+            self.input
+                .set_pad_device(index, pad.kind.code(), pad.caps, pad.abi_touch());
         }
     }
 
@@ -1224,7 +1257,7 @@ impl PlaySession {
             .set_deadline(Some(Instant::now() + self.time_limit));
         self.host.update_frame(&mut self.world, frame_time);
         self.watchdog.set_deadline(None);
-        self.rumble = self.host.take_rumble_requests();
+        self.gamepad_requests = self.host.take_gamepad_requests();
         // Порядок как в runtime: запросы скриптов, затем время; события уйдут в следующий update.
         self.animation.apply(self.host.drain_animation_requests());
         let events = self.animation.advance(frame_time.dt);
@@ -2307,18 +2340,18 @@ function Rumble:on_update(dt)
 end
 return Rumble
 "#;
-        let mut gamepads = GilrsBackend::without_devices(GamepadTuning::default());
+        let mut gamepads = GamepadBackend::without_devices(GamepadTuning::default());
         let mut session = start(RUMBLE).unwrap();
 
         session.step(0.1).unwrap();
-        assert_eq!(session.rumble.len(), 1);
+        assert_eq!(session.gamepad_requests.len(), 1);
         session.poll_gamepads(&mut gamepads, false);
-        assert!(session.rumble.is_empty());
+        assert!(session.gamepad_requests.is_empty());
 
         session.step(0.1).unwrap();
-        assert_eq!(session.rumble.len(), 1);
+        assert_eq!(session.gamepad_requests.len(), 1);
         session.poll_gamepads(&mut gamepads, true);
-        assert!(session.rumble.is_empty());
+        assert!(session.gamepad_requests.is_empty());
     }
 
     #[test]
@@ -2754,6 +2787,7 @@ return S
             connected: true,
             buttons: 1 << GamepadButton::South as u32,
             axes: [0.0; 6],
+            ..PadSnapshot::default()
         };
 
         let mut session = start(script).unwrap();
@@ -3364,6 +3398,34 @@ return Spawner
             let _ = self.resources.shutdown();
             let _ = std::fs::remove_dir_all(&self.parent);
         }
+    }
+
+    #[test]
+    fn script_pad_preset_is_loaded_from_project_files_and_played() {
+        let preset = engine_input::PadPreset::new(
+            "0123456789abcdef0123456789abcdef".to_owned(),
+            "Hit".to_owned(),
+            rve_sdk::GamepadKind::DualSense,
+        )
+        .to_toml()
+        .unwrap();
+        let assets = TempAssets::new(&[("pads/hit.rvepadpreset", preset.as_str())]);
+        const SCRIPT: &str = r#"
+local Pad = {}
+function Pad:on_update(dt)
+  rve.input.gamepad_play_preset("pads/hit.rvepadpreset", 2)
+  rve.input.gamepad_play_preset("pads/missing.rvepadpreset", 3)
+end
+return Pad
+"#;
+        let mut gamepads = GamepadBackend::without_devices(GamepadTuning::default());
+        let mut session = start(SCRIPT).unwrap();
+        session.heavy.resources = Some(assets.handle());
+
+        session.step(0.1).unwrap();
+        session.poll_gamepads(&mut gamepads, true);
+        assert!(gamepads.preset_playing(2));
+        assert!(!gamepads.preset_playing(3));
     }
 
     #[test]

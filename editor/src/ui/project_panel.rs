@@ -61,6 +61,10 @@ pub enum ProjectDialog {
         folder: String,
         name: String,
     },
+    NewPadPreset {
+        folder: String,
+        name: String,
+    },
     NewUi {
         folder: String,
         name: String,
@@ -758,6 +762,8 @@ fn tile(
     if response.double_clicked() {
         if AssetKind::of(&entry.path) == AssetKind::Ui && !entry.is_dir {
             crate::ui_editor::open(state, &entry.path);
+        } else if !entry.is_dir && is_pad_preset(&entry.path) {
+            state.open_pad_preset(&entry.path);
         } else if entry.is_dir {
             state.current_folder = entry.path.clone();
         } else if matches!(
@@ -845,6 +851,12 @@ fn request_delete(state: &mut EditorState, paths: Vec<String>) {
         }
     }
     state.project_dialog = Some(ProjectDialog::Delete { paths, references });
+}
+
+fn is_pad_preset(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case(engine_input::PAD_PRESET_EXTENSION)
+    })
 }
 
 /// Resolves where a Create action from Project should write its asset.
@@ -956,6 +968,13 @@ pub(super) fn create_menu(ui: &mut egui::Ui, state: &mut EditorState, folder: St
             });
             ui.close();
         }
+        if ui.button("Pad Preset").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewPadPreset {
+                folder: folder.clone(),
+                name: "New Pad Preset".into(),
+            });
+            ui.close();
+        }
         if ui.button("UI Canvas").clicked() {
             state.project_dialog = Some(ProjectDialog::NewUi {
                 folder,
@@ -986,6 +1005,10 @@ pub fn show_dialog(ctx: &egui::Context, state: &mut EditorState) {
             }
             ProjectDialog::NewFolder { name, .. } => {
                 ui.heading("New Folder");
+                super::new_name_field(ui, name);
+            }
+            ProjectDialog::NewPadPreset { name, .. } => {
+                ui.heading("New Pad Preset");
                 super::new_name_field(ui, name);
             }
             ProjectDialog::NewPhysicsMaterial { name, .. } => {
@@ -1150,6 +1173,17 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         }
         return;
     }
+    if let ProjectDialog::NewPadPreset { folder, name } = dialog {
+        match crate::pad_preset_edit::create(&project.assets_dir, folder, name) {
+            Ok(path) => {
+                state.log.info(format!("Создан пресет геймпада {path}"));
+                state.action(Action::RefreshTree);
+                state.open_pad_preset(&path);
+            }
+            Err(error) => state.log.error(error),
+        }
+        return;
+    }
     if let ProjectDialog::NewPhysicsMaterial { folder, name } = dialog {
         match project.create_physics_material(folder, name) {
             Ok(path) => {
@@ -1264,7 +1298,8 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         ProjectDialog::NewPhysicsMaterial { .. }
         | ProjectDialog::NewAcousticMaterial { .. }
         | ProjectDialog::NewTerrain { .. }
-        | ProjectDialog::NewUi { .. } => return,
+        | ProjectDialog::NewUi { .. }
+        | ProjectDialog::NewPadPreset { .. } => return,
         ProjectDialog::NewMaterial { .. } | ProjectDialog::NewShader { .. } => return,
         ProjectDialog::Delete { .. } => return,
     };
@@ -1428,6 +1463,11 @@ fn follow_rename(
         edit.path = mapped;
     }
     if let Some(document) = &mut state.ui_document
+        && let Some(mapped) = remap.map_asset_path(&document.path)
+    {
+        document.path = mapped;
+    }
+    if let Some(document) = &mut state.pad_preset
         && let Some(mapped) = remap.map_asset_path(&document.path)
     {
         document.path = mapped;

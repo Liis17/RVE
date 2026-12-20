@@ -3238,3 +3238,45 @@ mod material_asset_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod pad_preset_asset_tests {
+    use super::prepare_project;
+    use crate::temporary::TempDir;
+    use engine_files::VirtualPath;
+    use std::fs;
+
+    /// Пресет геймпада попадает в релиз как обычный ресурс, объявленный в `[[assets]]` сцены;
+    /// строковый путь в скрипте без такого объявления в архив не попадает.
+    #[test]
+    fn pad_preset_declared_in_scene_assets_is_packed_with_the_scene() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-pad-preset").unwrap();
+        fs::write(
+            root.path().join("project.rveproject"),
+            "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n[[scenes]]\npath = \"/scenes/main.rvescene\"\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("bootstrap.rves"), "").unwrap();
+        let assets = root.path().join("Assets");
+        fs::create_dir_all(assets.join("scenes")).unwrap();
+        fs::create_dir_all(assets.join("pads")).unwrap();
+        fs::write(
+            assets.join("scenes/main.rvescene"),
+            "[[assets]]\npath = \"/pads/hit.rvepadpreset\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+        )
+        .unwrap();
+        fs::write(assets.join("pads/hit.rvepadpreset"), "name = \"Hit\"\n").unwrap();
+        fs::write(
+            assets.join("pads/unused.rvepadpreset"),
+            "name = \"Unused\"\n",
+        )
+        .unwrap();
+
+        let build = prepare_project(root.path()).unwrap();
+        let hit = VirtualPath::parse("/pads/hit.rvepadpreset").unwrap();
+        assert!(build.files.contains_key(&hit));
+        assert_eq!(build.assignments[&hit], "scene-main");
+        let unused = VirtualPath::parse("/pads/unused.rvepadpreset").unwrap();
+        assert!(!build.files.contains_key(&unused));
+    }
+}
