@@ -249,6 +249,7 @@ impl Default for PadTestSettings {
 }
 
 pub struct EditorState {
+    pub dock_pins: crate::layout::DockPins,
     pub ui_document: Option<crate::ui_editor::CanvasEditor>,
     pub ui_pending_path: Option<String>,
     pub ui_editor_requested: bool,
@@ -329,6 +330,7 @@ pub struct EditorState {
     pub scene_file_check_pending: bool,
     pub asset_tree: Vec<AssetEntry>,
     pub current_folder: String,
+    pub folder_history: crate::ui::project_panel::FolderHistory,
     /// Ресурс, на который перешёл Inspector.
     pub project_selection: Option<String>,
     pub project_files: crate::ui::project_panel::FileSelection,
@@ -431,6 +433,7 @@ pub enum ProjectSettingsSubtab {
 impl EditorState {
     pub fn new(scripts_path: Option<PathBuf>) -> Self {
         Self {
+            dock_pins: Default::default(),
             ui_document: None,
             ui_pending_path: None,
             ui_editor_requested: false,
@@ -483,6 +486,7 @@ impl EditorState {
             scene_file_check_pending: false,
             asset_tree: Vec::new(),
             current_folder: String::new(),
+            folder_history: Default::default(),
             project_selection: None,
             project_files: Default::default(),
             project_dialog: None,
@@ -1011,6 +1015,9 @@ impl EditorState {
     /// Список тяжёлых префабов относится к проекту, который открыт сейчас: при открытии другого
     /// проекта несохранённые правки прошлого списка не переносятся.
     pub fn project_replaced(&mut self) {
+        self.current_folder.clear();
+        self.folder_history = Default::default();
+        self.project_filter.clear();
         self.project_prefabs = None;
         self.tags_layers = None;
         self.project_splash = None;

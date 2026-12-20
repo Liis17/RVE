@@ -390,6 +390,11 @@ impl EditorApp {
             user.mcp.enabled = true;
         }
         let dock = user.layout_or_default();
+        state.dock_pins.tabs = user.pinned_tabs.clone();
+        state
+            .dock_pins
+            .tabs
+            .retain(|tab| crate::layout::is_open(&dock, *tab));
         state.scroll_navigation = user.scroll_navigation;
         state.play_in_process = user.play_in_process;
         state.recent_projects = user.recent_projects.clone();
@@ -582,7 +587,6 @@ impl EditorApp {
         self.state.project = Some(project);
         self.state.project_replaced();
         self.save_settings();
-        self.state.current_folder.clear();
         self.reset_project_assets();
         self.watch_project_assets();
         self.refresh_tree_only();
@@ -1011,6 +1015,9 @@ impl EditorApp {
         };
         self.user_settings.recent_projects = self.state.recent_projects.clone();
         self.user_settings.layout = Some(self.dock.clone());
+        self.user_settings
+            .pinned_tabs
+            .clone_from(&self.state.dock_pins.tabs);
         self.user_settings.scroll_navigation = self.state.scroll_navigation;
         self.user_settings.play_in_process = self.state.play_in_process;
         let runtime_enabled = self.user_settings.mcp.enabled;
@@ -1904,7 +1911,7 @@ impl EditorApp {
     fn refresh_tree_only(&mut self) {
         if let Some(project) = &self.state.project {
             match project.assets_dir.list() {
-                Ok(tree) => self.state.asset_tree = tree,
+                Ok(tree) => ui::project_panel::replace_tree(&mut self.state, tree),
                 Err(error) => self.state.log.error(error.to_string()),
             }
         }

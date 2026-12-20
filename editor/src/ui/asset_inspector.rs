@@ -602,7 +602,7 @@ fn show_folder(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
         });
     ui.separator();
     if ui.button("Open Folder").clicked() {
-        state.current_folder = path.to_owned();
+        super::project_panel::navigate(state, path);
     }
 }
 

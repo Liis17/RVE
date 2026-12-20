@@ -2,6 +2,8 @@
 
 mod transform_controls;
 
+mod dock_pins;
+
 use super::*;
 use crate::layout::default_layout;
 use crate::project::OpenProject;
@@ -3208,7 +3210,7 @@ fn project_drags_move_the_selection_to_tree_and_grid_folders() {
 }
 
 #[test]
-fn project_toolbar_keeps_only_the_path_and_search() {
+fn project_toolbar_keeps_navigation_and_search_apart_from_file_actions() {
     let fixture = ProjectFixture::new("");
     let mut h = Harness::new();
     open_asset_fixture(&mut h, &fixture);
@@ -3225,8 +3227,74 @@ fn project_toolbar_keeps_only_the_path_and_search() {
     ] {
         assert!(!labels.iter().any(|(text, _)| text == gone), "{gone}");
     }
-    position_of(&labels, "Assets");
-    position_of(&labels, "Search");
+    let x = |label: &str| position_of(&labels, label).x;
+    assert!(x("↑") < x("←") && x("←") < x("→"));
+    assert!(x("→") < x("Assets") && x("Assets") < x("Search"));
+}
+
+#[test]
+fn project_parent_history_and_breadcrumb_update_the_grid_and_clear_search() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("Textures/Brick/wall.txt", "");
+    fixture.write_asset("Scenes/demo.txt", "");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let click = |h: &mut Harness, label| {
+        let labels = project_panel_frame(h, Vec::new());
+        project_click_with(h, position_of(&labels, label), Modifiers::NONE);
+    };
+    click(&mut h, "Brick"); // tree, outside the current directory
+    assert_eq!(h.state.current_folder, "Textures/Brick");
+    h.state.project_filter = "demo".into();
+    click(&mut h, "↑");
+    assert_eq!(h.state.current_folder, "Textures");
+    assert_eq!(h.state.inspected_asset.as_deref(), Some("Textures"));
+    assert!(h.state.project_filter.is_empty());
+    click(&mut h, "←");
+    assert_eq!(h.state.current_folder, "Textures/Brick");
+    position_of(&project_panel_frame(&mut h, Vec::new()), "wall.txt");
+    click(&mut h, "→");
+    assert_eq!(h.state.current_folder, "Textures");
+    click(&mut h, "←");
+    click(&mut h, "Assets"); // breadcrumb, not the identically named root tree row
+    assert!(h.state.current_folder.is_empty());
+    assert!(h.state.project_selection.is_none());
+    click(&mut h, "→"); // unavailable: the breadcrumb forked the old history
+    assert!(h.state.current_folder.is_empty());
+    click(&mut h, "←");
+    assert_eq!(h.state.current_folder, "Textures/Brick");
+    h.state.project_replaced();
+    assert!(h.state.current_folder.is_empty());
+    click(&mut h, "←");
+    assert!(h.state.current_folder.is_empty());
+}
+
+#[test]
+fn project_search_folder_opens_outside_the_query_and_refresh_recovers_to_parent() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("Long/Needle/Inside/contents.txt", "");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    h.state.project_filter = "Needle".into();
+    let at = last_position_of(&project_panel_frame(&mut h, Vec::new()), "Needle");
+    // A fast native-like double-click on the result tile, not its tree row.
+    for pressed in [true, false, true, false] {
+        project_panel_frame(
+            &mut h,
+            vec![
+                Event::PointerMoved(at),
+                button(at, PointerButton::Primary, pressed),
+            ],
+        );
+    }
+    assert_eq!(h.state.current_folder, "Long/Needle");
+    assert!(h.state.project_filter.is_empty());
+    assert_eq!(h.state.project_selection.as_deref(), Some("Long/Needle"));
+    std::fs::remove_dir_all(fixture.0.join("Assets/Long/Needle")).unwrap();
+    let tree = h.state.project.as_ref().unwrap().assets_dir.list().unwrap();
+    project_panel::replace_tree(&mut h.state, tree);
+    assert_eq!(h.state.current_folder, "Long");
+    assert_eq!(h.state.inspected_asset.as_deref(), Some("Long"));
 }
 
 #[test]

@@ -22,9 +22,11 @@ pub mod toolbar;
 mod tests;
 
 use crate::autosave::age_text;
-use crate::layout::{EditorTabs, Tab};
+#[cfg(test)]
+use crate::layout::EditorTabs;
+use crate::layout::Tab;
 use crate::state::{Action, AssetDrag, EditorState};
-use egui_dock::{DockArea, DockState, Style};
+use egui_dock::DockState;
 
 /// Единый цвет выделения элементов Project и Hierarchy, не меняет тему остальных панелей.
 const ITEM_SELECTION: egui::Color32 = egui::Color32::from_rgb(0x70, 0x4b, 0x34);
@@ -204,9 +206,7 @@ pub fn show_with_mcp(
     if state.project.is_none() {
         egui::CentralPanel::default().show(ui, |ui| show_welcome(ui, state));
     } else {
-        DockArea::new(dock)
-            .style(Style::from_egui(ui.style().as_ref()))
-            .show_inside(ui, &mut EditorTabs { state });
+        crate::layout::show_dock(ui, state, dock);
     }
 
     show_unsaved_prompt(ui.ctx(), state);

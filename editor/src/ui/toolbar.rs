@@ -378,6 +378,7 @@ fn show_menus(
         ui.separator();
         if ui.button("Reset Layout").clicked() {
             *dock = default_layout();
+            state.dock_pins = Default::default();
         }
     });
 }
