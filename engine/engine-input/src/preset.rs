@@ -50,6 +50,9 @@ pub struct PadPreset {
     pub device: String,
     /// Length of one play, in seconds.
     pub length: f32,
+    /// Hold the final frame until explicitly stopped or replaced.
+    #[serde(default)]
+    pub keep_active: bool,
     /// Required for a custom device and absent for a built-in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom: Option<CustomDevice>,
@@ -160,6 +163,9 @@ pub struct TriggerEffectKey {
     pub start: u8,
     #[serde(default)]
     pub end: u8,
+    /// Inclusive upper bound for Feedback and Vibration. Legacy keys used end only for Weapon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_zone: Option<u8>,
     #[serde(default)]
     pub strength: u8,
     #[serde(default)]
@@ -231,6 +237,7 @@ pub struct PresetFrame {
     pub player_lights: Option<u8>,
     /// Left and right trigger effects.
     pub triggers: [Option<GamepadTriggerEffect>; 2],
+    pub last_zones: [Option<u8>; 2],
 }
 
 impl PadPreset {
@@ -241,6 +248,7 @@ impl PadPreset {
             name,
             device: device.name().to_owned(),
             length: 1.0,
+            keep_active: false,
             custom: None,
             tracks: Vec::new(),
             player_lights: Vec::new(),
@@ -321,6 +329,14 @@ impl PadPreset {
                 "player lights mask {} uses more than five lights",
                 key.mask
             ));
+        }
+        for key in &self.trigger_effects {
+            if let Some(end) = key.last_zone
+                && (!matches!(key.mode, TriggerMode::Feedback | TriggerMode::Vibration)
+                    || !(key.start..=9).contains(&end))
+            {
+                return Err("invalid trigger zone range".into());
+            }
         }
         for trigger in [PresetTrigger::Left, PresetTrigger::Right] {
             self.check_times(
@@ -443,12 +459,11 @@ impl PadPreset {
             PresetChannel::LightBlue,
         ]
         .map(value);
-        let triggers = [PresetTrigger::Left, PresetTrigger::Right].map(|trigger| {
+        let keys = [PresetTrigger::Left, PresetTrigger::Right].map(|trigger| {
             self.trigger_effects
                 .iter()
                 .rev()
                 .find(|key| key.trigger == trigger && key.time <= time)
-                .map(TriggerEffectKey::effect)
         });
         PresetFrame {
             motors: pair(PresetChannel::StrongMotor, PresetChannel::WeakMotor),
@@ -465,7 +480,8 @@ impl PadPreset {
                 .rev()
                 .find(|key| key.time <= time)
                 .map(|key| key.mask),
-            triggers,
+            triggers: keys.map(|key| key.map(TriggerEffectKey::effect)),
+            last_zones: keys.map(|key| key.and_then(|key| key.last_zone)),
         }
     }
 }
@@ -657,6 +673,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_keys_ignore_weapon_end_and_new_ranges_round_trip() {
+        let legacy = r#"guid="0123456789abcdef0123456789abcdef"
+name="Red"
+length=1.0
+device="DualSense"
+[[trigger_effects]]
+time=0.0
+trigger="Left"
+mode="Vibration"
+start=3
+end=6
+strength=5
+frequency=50"#;
+        let mut p = PadPreset::parse(legacy).unwrap();
+        assert!(!p.keep_active);
+        assert_eq!(p.sample(0.5).last_zones, [None, None]);
+        p.keep_active = true;
+        p.trigger_effects[0].last_zone = Some(4);
+        let parsed = PadPreset::parse(&p.to_toml().unwrap()).unwrap();
+        assert!(parsed.keep_active);
+        assert_eq!(parsed.sample(0.5).last_zones, [Some(4), None]);
+        for invalid in [2, 10] {
+            p.trigger_effects[0].last_zone = Some(invalid);
+            assert!(p.validate().is_err());
+        }
+    }
+
+    #[test]
     fn built_in_preset_round_trips_through_toml() {
         let mut preset = preset();
         preset.tracks.push(PresetTrack {
@@ -671,6 +715,7 @@ mod tests {
             mask: 0b10101,
         });
         preset.trigger_effects.push(TriggerEffectKey {
+            last_zone: None,
             time: 0.0,
             trigger: PresetTrigger::Right,
             mode: TriggerMode::Weapon,
@@ -808,6 +853,7 @@ mod tests {
             keys: vec![key(0.0, 1.0, Interpolation::Linear)],
         });
         preset.trigger_effects.push(TriggerEffectKey {
+            last_zone: None,
             time: 1.0,
             trigger: PresetTrigger::Left,
             mode: TriggerMode::Feedback,

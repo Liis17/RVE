@@ -77,6 +77,7 @@ struct PadOutput {
     player_lights: Option<u8>,
     /// Left and right trigger effects.
     triggers: [GamepadTriggerEffect; 2],
+    last_zones: [Option<u8>; 2],
 }
 
 /// A device change or an input event read from SDL.
@@ -243,11 +244,29 @@ impl GamepadBackend {
         }
     }
 
+    /// Replace the steady lights and adaptive triggers without restarting effects or motors.
+    pub fn preview_outputs(&mut self, pad: u8, frame: PresetFrame) {
+        self.update_outputs(pad, |output| {
+            *output = PadOutput {
+                light: frame.light,
+                player_lights: frame.player_lights,
+                triggers: frame.triggers.map(Option::unwrap_or_default),
+                last_zones: frame.last_zones,
+            }
+        });
+    }
+
     /// Starts `preset` on slot `pad` (0 for every slot) after `delay` seconds, `repeats` times in
     /// a row (at least once). It replaces a preset already playing there. While it plays, every
-    /// output the preset has a track for overrides the script output; when it ends, the motors
+    /// output the preset has a track for overrides the script output; after any final-frame hold, the motors
     /// stop and the script outputs come back. A custom device's mapping is given to SDL first.
     pub fn play_preset(&mut self, pad: u8, preset: Arc<PadPreset>, delay: f32, repeats: u32) {
+        self.prepare_preset_mapping(&preset);
+        self.play_preset_at(pad, preset, delay, repeats, Instant::now());
+    }
+
+    /// Register a custom mapping once, including before a live preview without playback.
+    pub fn prepare_preset_mapping(&mut self, preset: &PadPreset) {
         if let Some(custom) = &preset.custom
             && !self.mappings.contains(&custom.mapping)
         {
@@ -256,7 +275,6 @@ impl GamepadBackend {
             }
             self.mappings.push(custom.mapping.clone());
         }
-        self.play_preset_at(pad, preset, delay, repeats, Instant::now());
     }
 
     /// Stops the preset playing on slot `pad` (0 for every slot), like a play that ended.
@@ -320,6 +338,7 @@ impl GamepadBackend {
             let elapsed = now.saturating_duration_since(play.started).as_secs_f32();
             let time = match play_state(elapsed, play.delay, play.preset.length, play.repeats) {
                 PlayState::Waiting => continue,
+                PlayState::Finished if play.preset.keep_active => play.preset.length,
                 PlayState::Finished => {
                     self.finish_preset(slot);
                     continue;
@@ -402,9 +421,10 @@ impl GamepadBackend {
             if frame.player_lights.is_some() {
                 output.player_lights = frame.player_lights;
             }
-            for (current, preset) in output.triggers.iter_mut().zip(frame.triggers) {
+            for (index, preset) in frame.triggers.into_iter().enumerate() {
                 if let Some(effect) = preset {
-                    *current = effect;
+                    output.triggers[index] = effect;
+                    output.last_zones[index] = frame.last_zones[index];
                 }
             }
         }
@@ -566,7 +586,11 @@ impl GamepadBackend {
                         .enumerate()
                     {
                         if changes.triggers[index] {
-                            send(dualsense_trigger_packet(trigger, output.triggers[index]));
+                            send(dualsense_trigger_packet(
+                                trigger,
+                                output.triggers[index],
+                                output.last_zones[index],
+                            ));
                         }
                     }
                 }
@@ -597,8 +621,10 @@ impl OutputChanges {
                 light: previous.light != next.light,
                 player_lights: previous.player_lights != next.player_lights,
                 triggers: [
-                    previous.triggers[0] != next.triggers[0],
-                    previous.triggers[1] != next.triggers[1],
+                    previous.triggers[0] != next.triggers[0]
+                        || previous.last_zones[0] != next.last_zones[0],
+                    previous.triggers[1] != next.triggers[1]
+                        || previous.last_zones[1] != next.last_zones[1],
                 ],
             },
         }
@@ -931,6 +957,59 @@ mod tests {
             }],
         });
         Arc::new(preset)
+    }
+
+    #[test]
+    fn held_frame_uses_exact_end_until_stop_and_restores_script_light() {
+        let mut backend = GamepadBackend::without_devices(GamepadTuning::default());
+        backend.set_light(1, Some([0, 0, 42]));
+        let mut preset = light_preset(1.0);
+        let p = Arc::make_mut(&mut preset);
+        p.keep_active = true;
+        p.tracks[0].keys[0].value = 0.0;
+        p.tracks[0].keys.push(crate::CurveKey {
+            time: 1.0,
+            value: 1.0,
+            curve: crate::Interpolation::Linear,
+        });
+        let start = Instant::now();
+        backend.play_preset_at(1, preset, 0.5, 2, start);
+        backend.advance_presets(start + Duration::from_millis(1500));
+        assert_eq!(backend.effective_output(0).light, Some([0, 0, 0]));
+        backend.advance_presets(start + Duration::from_secs(30));
+        assert!(backend.preset_playing(1));
+        assert_eq!(backend.effective_output(0).light, Some([255, 0, 0]));
+        backend.stop_preset(1);
+        assert_eq!(backend.effective_output(0).light, Some([0, 0, 42]));
+        assert!(!backend.preset_playing(1));
+    }
+
+    #[test]
+    fn preview_updates_only_changed_ranges_and_can_clear_all_outputs() {
+        let mut backend = GamepadBackend::without_devices(GamepadTuning::default());
+        let mut frame = PresetFrame {
+            light: Some([123, 0, 0]),
+            triggers: [
+                Some(GamepadTriggerEffect::Feedback {
+                    start: 2,
+                    strength: 4,
+                }),
+                None,
+            ],
+            last_zones: [Some(5), None],
+            ..Default::default()
+        };
+        backend.preview_outputs(2, frame);
+        let before = backend.effective_output(1);
+        assert_eq!(before.light, frame.light);
+        assert_eq!(backend.effective_output(0), PadOutput::default());
+        frame.last_zones[0] = Some(6);
+        backend.preview_outputs(2, frame);
+        let changes = OutputChanges::between(Some(before), backend.effective_output(1));
+        assert_eq!(changes.triggers, [true, false]);
+        assert!(!changes.light);
+        backend.preview_outputs(2, PresetFrame::default());
+        assert_eq!(backend.effective_output(1), PadOutput::default());
     }
 
     #[test]
