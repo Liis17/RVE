@@ -30,7 +30,8 @@ def needs_sdk_release(metadata, paths):
     ]
     relevant = []
     for path in paths:
-        if path in RELEASE_INPUTS or path.startswith(".cargo/"):
+        # User documentation ships inside the SDK as docs/.
+        if path in RELEASE_INPUTS or path.startswith((".cargo/", "engine-docs/")):
             return True
         if path.endswith(".md"):
             continue

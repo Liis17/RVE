@@ -18,6 +18,11 @@ def sdk_binary_dir(sdk, platform):
     return sdk / "RVE Editor.app/Contents/MacOS" if platform == "darwin" else sdk
 
 
+def sdk_docs_dir(sdk, platform):
+    # Documentation stays outside Contents/MacOS, which codesign treats as nested code.
+    return sdk / "RVE Editor.app/Contents/Resources/docs" if platform == "darwin" else sdk / "docs"
+
+
 def steam_library(platform):
     return "libsteam_api.dylib" if platform == "darwin" else "steam_api64.dll"
 
@@ -82,6 +87,8 @@ def package_sdk(sdk, archive, platform="win32"):
     for relative in required:
         if not (binary_dir / relative).is_file():
             raise RuntimeError(f"SDK file missing: {relative}")
+    if not (sdk_docs_dir(sdk, platform) / "README.md").is_file():
+        raise RuntimeError("SDK file missing: docs/README.md")
     if platform == "darwin":
         if archive.exists():
             raise FileExistsError(archive)

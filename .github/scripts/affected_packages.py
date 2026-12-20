@@ -54,7 +54,8 @@ def affected_packages(metadata, paths):
         owners = [directory for directory in directories if absolute.is_relative_to(directory)]
         if owners:
             changed.add(directories[max(owners, key=lambda directory: len(directory.parts))])
-        elif path.startswith("Obsidian/") or path.endswith(".md") or path == "LICENSE":
+        elif (path.startswith(("Obsidian/", "engine-docs/")) or path.endswith(".md")
+              or path == "LICENSE"):
             continue
         else:
             # Shared configuration, CI, lockfile, and unknown/deleted package paths.

@@ -36,6 +36,7 @@ class SDKReleaseSelectionTests(unittest.TestCase):
             "engine/core/src/lib.rs", "engine/render/Cargo.toml",
             "engine/rve-player/src/main.rs", "engine/rve-sdk/src/lib.rs",
             "tools/rve-build/src/sdk.rs",
+            "engine-docs/README.md", "engine-docs/scripting/lua/README.md",
         ]:
             with self.subTest(path=path):
                 self.assertTrue(needs_sdk_release(self.metadata, [path]))
@@ -76,7 +77,7 @@ class SDKArchiveTests(unittest.TestCase):
         self.archive = self.root / "sdk-verified.zip"
         for relative in [
             "rve-editor.exe", "rve-build.exe", "rve-player.exe", "rve-player-dev.exe", "rve-server.exe", "rve-player-debug.exe", "rve-server-debug.exe", "rve-crash-monitor.exe", "steam_api64.dll",
-            "rve-sdk.toml", "rve-sdk/Cargo.toml", "rve-sdk/src/lib.rs",
+            "rve-sdk.toml", "rve-sdk/Cargo.toml", "rve-sdk/src/lib.rs", "docs/README.md",
             "toolchain/bin/cargo.exe", "toolchain/bin/rustc.exe",
             "toolchain/lib/rustlib/x86_64-pc-windows-gnu/bin/rust-lld.exe",
             "toolchain/lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained/crt2.o",
@@ -110,6 +111,12 @@ class SDKArchiveTests(unittest.TestCase):
     def test_incomplete_sdk_is_not_archived(self):
         (self.sdk / "toolchain/bin/rustc.exe").unlink()
         with self.assertRaisesRegex(RuntimeError, "rustc.exe"):
+            package_sdk(self.sdk, self.archive)
+        self.assertFalse(self.archive.exists())
+
+    def test_missing_documentation_prevents_sdk_publication(self):
+        (self.sdk / "docs/README.md").unlink()
+        with self.assertRaisesRegex(RuntimeError, "docs/README.md"):
             package_sdk(self.sdk, self.archive)
         self.assertFalse(self.archive.exists())
 
@@ -212,6 +219,9 @@ int main(int argc, char **argv) {
         resources = self.sdk / "RVE Editor.app/Contents/Resources/Engine"
         resources.mkdir(parents=True)
         (resources / "libMoltenVK.dylib").write_bytes(b"vulkan")
+        docs = self.sdk / "RVE Editor.app/Contents/Resources/docs"
+        docs.mkdir(parents=True)
+        (docs / "README.md").write_text("# Docs")
 
     def test_app_archive_preserves_executables_symlinks_and_resources(self):
         package_sdk(self.sdk, self.archive, "darwin")
@@ -228,6 +238,7 @@ int main(int argc, char **argv) {
         self.assertTrue(link.is_symlink())
         self.assertEqual(link.read_text(), "toolchain/bin/rustc")
         self.assertEqual((app / "Resources/Engine/libMoltenVK.dylib").read_bytes(), b"vulkan")
+        self.assertEqual((app / "Resources/docs/README.md").read_text(), "# Docs")
 
     def test_modified_resource_blocks_smoke_test_before_launch(self):
         package_sdk(self.sdk, self.archive, "darwin")
