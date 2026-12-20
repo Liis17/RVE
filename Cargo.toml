@@ -40,7 +40,8 @@ ogg = "=0.8.0"
 rtrb = "=0.4.0"
 objc2-app-kit = { version = "=0.2.2", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSResponder"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGSession"] }
-objc2-foundation = { version = "=0.2.2", default-features = false, features = ["std", "NSThread"] }
+objc2 = { version = "=0.5.3", default-features = false, features = ["std"] }
+objc2-foundation = { version = "=0.2.2", default-features = false, features = ["std", "NSThread", "NSString", "NSURL", "NSError", "NSValue", "NSGeometry", "NSObjCRuntime"] }
 png = "=0.18.1"
 # Конвертация JPG, EXR и других растровых форматов в PNG в редакторе.
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "exr", "tga", "bmp", "tiff"] }
@@ -56,6 +57,7 @@ toml = "=0.8.23"
 toml_edit = "=0.22.27"
 tiny_http = "=0.12.0"
 ufbx = "=0.11.5"
+windows = { version = "=0.62.2", default-features = false, features = ["std", "Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 winit = "=0.30.13"
 x25519-dalek = { version = "=2.0.1", features = ["static_secrets", "zeroize"] }

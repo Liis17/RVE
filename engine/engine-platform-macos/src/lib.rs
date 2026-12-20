@@ -10,10 +10,13 @@ use std::{
 };
 
 mod instance;
+mod video;
 
 pub use instance::{
     Acquire, ActivationError, InstanceLock, PlatformError, activate_running_instance,
 };
+
+pub use video::{VideoAudio, VideoFrame, VideoReader, decode_video_audio};
 
 pub use ash_window::{create_surface, enumerate_required_extensions};
 

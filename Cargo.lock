@@ -1255,7 +1255,7 @@ dependencies = [
 
 [[package]]
 name = "engine-platform"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "engine-platform-macos",
  "engine-platform-windows",
@@ -1263,11 +1263,12 @@ dependencies = [
 
 [[package]]
 name = "engine-platform-macos"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ash",
  "ash-window",
  "libc",
+ "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
  "objc2-core-graphics",
  "objc2-foundation 0.2.2",
@@ -1275,10 +1276,11 @@ dependencies = [
 
 [[package]]
 name = "engine-platform-windows"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ash",
  "ash-window",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 

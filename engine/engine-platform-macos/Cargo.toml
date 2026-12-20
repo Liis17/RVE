@@ -1,6 +1,6 @@
 [package]
 name = "engine-platform-macos"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 
@@ -8,6 +8,7 @@ license.workspace = true
 ash.workspace = true
 ash-window.workspace = true
 libc.workspace = true
+objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
