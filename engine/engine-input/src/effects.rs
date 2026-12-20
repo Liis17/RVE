@@ -15,13 +15,18 @@ const MODE_VIBRATION: u8 = 0x26;
 /// Encodes an adaptive trigger effect as the 11 trigger bytes of the DualSense output report.
 /// Values out of range are clamped.
 pub fn encode_trigger_effect(effect: GamepadTriggerEffect) -> [u8; 11] {
+    encode_range(effect, None)
+}
+
+fn encode_range(effect: GamepadTriggerEffect, last_zone: Option<u8>) -> [u8; 11] {
+    let end = usize::from(last_zone.unwrap_or(9).min(9));
     let mut bytes = [0; 11];
     match effect {
         GamepadTriggerEffect::Off => bytes[0] = MODE_OFF,
         GamepadTriggerEffect::Feedback { start, strength } => {
             let mut zones = [0; RVE_TRIGGER_ZONES];
             let start = usize::from(start.min(9));
-            zones[start..].fill(strength.clamp(1, MAX_TRIGGER_STRENGTH));
+            zones[start..=end.max(start)].fill(strength.clamp(1, MAX_TRIGGER_STRENGTH));
             return encode_trigger_effect(GamepadTriggerEffect::Zones { zones });
         }
         GamepadTriggerEffect::Zones { zones } => {
@@ -51,7 +56,8 @@ pub fn encode_trigger_effect(effect: GamepadTriggerEffect) -> [u8; 11] {
             frequency,
         } => {
             let mut zones = [0; RVE_TRIGGER_ZONES];
-            zones[usize::from(start.min(9))..].fill(strength.clamp(1, MAX_TRIGGER_STRENGTH));
+            let start = usize::from(start.min(9));
+            zones[start..=end.max(start)].fill(strength.clamp(1, MAX_TRIGGER_STRENGTH));
             let (active, amplitudes) = zone_bits(zones);
             bytes[0] = MODE_VIBRATION;
             bytes[1..3].copy_from_slice(&active.to_le_bytes());
@@ -93,6 +99,7 @@ const PLAYER_LIGHTS_INSTANT: u8 = 0x20;
 pub fn dualsense_trigger_packet(
     trigger: GamepadTrigger,
     effect: GamepadTriggerEffect,
+    last_zone: Option<u8>,
 ) -> [u8; DUALSENSE_EFFECT_SIZE] {
     let mut packet = [0; DUALSENSE_EFFECT_SIZE];
     let (flag, offset) = match trigger {
@@ -100,7 +107,7 @@ pub fn dualsense_trigger_packet(
         GamepadTrigger::Left => (ENABLE1_LEFT_TRIGGER, LEFT_TRIGGER_OFFSET),
     };
     packet[0] = flag;
-    packet[offset..offset + 11].copy_from_slice(&encode_trigger_effect(effect));
+    packet[offset..offset + 11].copy_from_slice(&encode_range(effect, last_zone));
     packet
 }
 
@@ -192,6 +199,26 @@ mod tests {
     }
 
     #[test]
+    fn range_masks_are_inclusive_for_resistance_and_vibration() {
+        for effect in [
+            GamepadTriggerEffect::Feedback {
+                start: 3,
+                strength: 6,
+            },
+            GamepadTriggerEffect::Vibration {
+                start: 3,
+                strength: 6,
+                frequency: 120,
+            },
+        ] {
+            let bytes = encode_range(effect, Some(5));
+            assert_eq!(&bytes[1..3], &[0b111000, 0]);
+            assert_eq!(encode_range(effect, Some(3))[1], 8);
+            assert_eq!(encode_range(effect, Some(9)), encode_trigger_effect(effect));
+        }
+    }
+
+    #[test]
     fn vibration_keeps_frequency_in_byte_nine() {
         let bytes = encode_trigger_effect(GamepadTriggerEffect::Vibration {
             start: 9,
@@ -209,11 +236,12 @@ mod tests {
 
     #[test]
     fn trigger_packets_enable_only_their_trigger() {
-        let right = dualsense_trigger_packet(GamepadTrigger::Right, GamepadTriggerEffect::Off);
+        let right =
+            dualsense_trigger_packet(GamepadTrigger::Right, GamepadTriggerEffect::Off, None);
         assert_eq!((right[0], right[1]), (0x04, 0));
         assert_eq!(right[10], 0x05);
         assert_eq!(right[21], 0);
-        let left = dualsense_trigger_packet(GamepadTrigger::Left, GamepadTriggerEffect::Off);
+        let left = dualsense_trigger_packet(GamepadTrigger::Left, GamepadTriggerEffect::Off, None);
         assert_eq!((left[0], left[21], left[10]), (0x08, 0x05, 0));
     }
 

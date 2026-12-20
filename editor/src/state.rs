@@ -236,6 +236,10 @@ pub struct PadTestSettings {
     pub delay: f32,
     /// Сколько раз подряд проиграть пресет.
     pub repeats: u32,
+    pub cursor: f32,
+    pub live_lights: bool,
+    pub live_triggers: bool,
+    pub visible: bool,
 }
 
 impl Default for PadTestSettings {
@@ -244,6 +248,10 @@ impl Default for PadTestSettings {
             pad: 0,
             delay: 0.0,
             repeats: 1,
+            cursor: 0.0,
+            live_lights: false,
+            live_triggers: false,
+            visible: false,
         }
     }
 }
@@ -641,16 +649,17 @@ impl EditorState {
             return;
         };
         match crate::pad_preset_edit::PadPresetDocument::open(&project.assets_dir, path) {
-            Ok(document) => self.pad_preset = Some(document),
+            Ok(document) => {
+                self.stop_pad_preset_test();
+                self.pad_test.cursor = 0.0;
+                self.pad_preset = Some(document);
+            }
             Err(error) => self.log.error(error),
         }
     }
 
-    /// Запускает пресет на паде из настроек теста в отдельной сессии бэкенда, которую
-    /// `tick_pad_preset_test` закрывает, когда пресет доиграл. Во время in-process Play тест не
-    /// запускается: сессией и выходами падов владеет игра.
-    pub fn test_pad_preset(&mut self, preset: std::sync::Arc<engine_input::PadPreset>) {
-        if self.play.is_some() {
+    pub fn monitor_pad(&mut self) {
+        if self.is_playing() || self.pad_test_session {
             return;
         }
         let tuning = self
@@ -659,20 +668,29 @@ impl EditorState {
             .map(|project| crate::play::gamepad_tuning(&project.settings.input.gamepad))
             .unwrap_or_default();
         let gamepads = crate::play::editor_gamepads(&mut self.gamepads, tuning);
-        if !self.pad_test_session {
-            gamepads.begin_session(tuning);
-            self.pad_test_session = true;
+        gamepads.begin_session(tuning);
+        self.pad_test_session = true;
+    }
+
+    pub fn test_pad_preset(&mut self, preset: std::sync::Arc<engine_input::PadPreset>) {
+        if self.is_playing() {
+            return;
         }
-        let PadTestSettings {
-            pad,
-            delay,
-            repeats,
-        } = self.pad_test;
-        gamepads.play_preset(pad, preset, delay, repeats);
+        self.monitor_pad();
+        self.pad_test.live_lights = false;
+        self.pad_test.live_triggers = false;
+        let settings = self.pad_test;
+        if let Some(pads) = &mut self.gamepads {
+            pads.preview_outputs(0, engine_input::PresetFrame::default());
+            pads.stop_preset(0);
+            pads.play_preset(settings.pad, preset, settings.delay, settings.repeats);
+        }
     }
 
     /// Останавливает тест пресета; сессия теста закрывается и возвращает пады к умолчанию.
     pub fn stop_pad_preset_test(&mut self) {
+        self.pad_test.live_lights = false;
+        self.pad_test.live_triggers = false;
         let Some(gamepads) = self.gamepads.as_mut() else {
             return;
         };
@@ -682,7 +700,7 @@ impl EditorState {
         }
     }
 
-    /// Кадр теста вне Play: опрашивает пады и закрывает сессию, когда ни один пресет не играет.
+    /// Опрос вне Play продолжается, пока видна панель или идёт тест.
     /// Возвращает `true`, пока тест идёт.
     pub fn tick_pad_preset_test(&mut self) -> bool {
         if !self.pad_test_session {
@@ -693,7 +711,7 @@ impl EditorState {
             return false;
         };
         gamepads.poll();
-        if (1..=4).any(|pad| gamepads.preset_playing(pad)) {
+        if self.pad_test.visible || (1..=4).any(|pad| gamepads.preset_playing(pad)) {
             return true;
         }
         gamepads.end_session();
@@ -1016,6 +1034,7 @@ impl EditorState {
         self.project_splash = None;
         self.ui_document = None;
         self.ui_pending_path = None;
+        self.stop_pad_preset_test();
         self.pad_preset = None;
         self.materials = MaterialLibrary::default();
         self.inspected_asset = None;

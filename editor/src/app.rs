@@ -1933,6 +1933,7 @@ impl EditorApp {
     }
 
     fn start_play_now(&mut self) {
+        self.state.stop_pad_preset_test();
         if self.state.project.is_none() {
             return;
         }
@@ -2114,6 +2115,7 @@ impl EditorApp {
     /// передаётся путём к копии, несохранённый список тяжёлых префабов — временным файлом. Редактор
     /// библиотеку на этом пути не загружает: её грузит только Inspector.
     fn start_player_process(&mut self) {
+        self.state.stop_pad_preset_test();
         let Some(project) = &self.state.project else {
             return;
         };
@@ -2595,7 +2597,11 @@ impl EditorApp {
         let mut console_output = Default::default();
         let mut cursor_request = None;
         let mut output = self.egui_ctx.run_ui(raw_input, |ui| {
+            state.pad_test.visible = false;
             ui::show_with_mcp(ui, state, dock, preferences, mcp_settings, &mcp_status);
+            if state.pad_test_session && (!state.pad_test.visible || !window_focused) {
+                state.stop_pad_preset_test();
+            }
             cursor_request = play_cursor::sync(ui.ctx(), state, dock, window_focused);
             if console_open && let Some(rect) = state.game_view.rect {
                 console_output =
@@ -3937,6 +3943,7 @@ impl WindowHandler for EditorApp {
     }
 
     fn exiting(&mut self) {
+        self.state.stop_pad_preset_test();
         if let Some(mut process) = self.state.play_process.take() {
             process.shutdown(play_process::SHUTDOWN_GRACE);
         }
@@ -4027,6 +4034,9 @@ impl WindowHandler for EditorApp {
 
     fn focused(&mut self, focused: bool) {
         self.window_focused = focused;
+        if !focused {
+            self.state.stop_pad_preset_test();
+        }
         if !focused && let Some(play) = &mut self.state.play {
             play.clear_input();
         }

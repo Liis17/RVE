@@ -20,7 +20,8 @@ impl PadPresetDocument {
     pub fn open(assets: &AssetsDir, path: &str) -> Result<Self, String> {
         let file = assets.resolve(path).map_err(|error| error.to_string())?;
         let source = std::fs::read_to_string(&file).map_err(|error| format!("{path}: {error}"))?;
-        let preset = PadPreset::parse(&source).map_err(|error| format!("{path}: {error}"))?;
+        let mut preset = PadPreset::parse(&source).map_err(|error| format!("{path}: {error}"))?;
+        unique_trigger_keys(&mut preset);
         Ok(Self {
             path: path.to_owned(),
             saved: preset.clone(),
@@ -121,6 +122,18 @@ pub fn set_length(preset: &mut PadPreset, length: f32) {
     for key in &mut preset.trigger_effects {
         key.time = key.time.min(length);
     }
+    unique_trigger_keys(preset);
+}
+
+// When times coincide only the last key for each trigger affects playback.
+fn unique_trigger_keys(preset: &mut PadPreset) {
+    let mut last = [None; 2];
+    preset.trigger_effects.reverse();
+    preset.trigger_effects.retain(|key| {
+        let side = usize::from(key.trigger == engine_input::PresetTrigger::Right);
+        last[side].replace(key.time) != Some(key.time)
+    });
+    preset.trigger_effects.reverse();
 }
 
 /// Вставляет ключ с сохранением порядка по времени и возвращает его индекс.
@@ -263,6 +276,7 @@ mod tests {
     fn sorting_orders_light_and_trigger_keys_by_time() {
         let mut preset = PadPreset::new(new_guid(), "P".to_owned(), GamepadKind::DualSense);
         let trigger = |time| TriggerEffectKey {
+            last_zone: None,
             time,
             trigger: PresetTrigger::Left,
             mode: TriggerMode::Off,
@@ -281,5 +295,17 @@ mod tests {
         assert_eq!(preset.trigger_effects[0].time, 0.1);
         assert_eq!(preset.player_lights[0].mask, 2);
         assert!(preset.validate().is_ok());
+        preset.trigger_effects.insert(
+            1,
+            TriggerEffectKey {
+                trigger: PresetTrigger::Right,
+                ..trigger(0.2)
+            },
+        );
+        preset.trigger_effects[2].mode = TriggerMode::Feedback;
+        set_length(&mut preset, 0.1);
+        assert_eq!(preset.trigger_effects.len(), 2);
+        assert_eq!(preset.trigger_effects[0].trigger, PresetTrigger::Right);
+        assert_eq!(preset.trigger_effects[1].mode, TriggerMode::Feedback);
     }
 }
