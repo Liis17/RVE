@@ -96,6 +96,7 @@ pub struct DockPins {
 /// Closing, clicking, resizing, and drags that started on a different tab stay native.
 pub fn show_dock(ui: &mut egui::Ui, state: &mut EditorState, dock: &mut DockState<Tab>) {
     let mut style = Style::from_egui(ui.style().as_ref());
+    ui::workspace_chrome::dock(ui, &mut style);
     if state.backdrop_dock_gaps {
         // This changes only the main window's shell, not the colors or opacity of panel content.
         style.separator.width = 5.0;

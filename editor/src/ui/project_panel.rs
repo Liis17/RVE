@@ -1,5 +1,6 @@
 //! Панель Project: файловый менеджер каталога `Assets/`.
 
+use super::workspace_chrome as chrome;
 use crate::asset_refs::{self, PathRemap, Reference, ReferenceSource};
 use crate::assets_fs::{AssetEntry, AssetKind};
 use crate::icons::{folder_icon, project_file_icon};
@@ -171,89 +172,118 @@ pub(crate) fn replace_tree(state: &mut EditorState, tree: Vec<AssetEntry>) {
 }
 
 fn navigation_bar(ui: &mut egui::Ui, state: &mut EditorState) {
-    ui.horizontal(|ui| {
-        if state
-            .icons
-            .compact(
-                ui,
-                "nav-up",
-                "↑",
-                "Parent folder",
-                !state.current_folder.is_empty(),
-                None,
-            )
-            .clicked()
-        {
-            let folder = parent(&state.current_folder).to_owned();
-            navigate(state, &folder);
-            select_current_folder(state);
-        }
-        for (forward, icon, label, hint) in [
-            (false, "nav-back", "←", "Back"),
-            (true, "nav-forward", "→", "Forward"),
-        ] {
-            if state
-                .icons
-                .compact(
-                    ui,
-                    icon,
-                    label,
-                    hint,
-                    state.folder_history.can_step(forward),
-                    None,
-                )
-                .clicked()
-                && state
-                    .folder_history
-                    .step(&mut state.current_folder, forward)
-            {
-                state.project_filter.clear();
-                select_current_folder(state);
-            }
-        }
-        // Reserve Search before laying out the path: long paths scroll independently.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let search_width = (ui.available_width() * 0.3).min(180.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.project_filter)
-                    .hint_text("Search")
-                    .desired_width(search_width),
-            );
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let mut dest = None;
-                egui::ScrollArea::horizontal()
-                    .id_salt("project_breadcrumbs")
-                    .min_scrolled_width(0.0)
-                    .stick_to_right(true)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for (name, path) in breadcrumbs(&state.current_folder) {
-                                if !path.is_empty() {
-                                    ui.weak("/");
-                                }
-                                if ui.add(egui::Button::new(name).frame(false)).clicked() {
-                                    dest = Some(path.to_owned());
-                                }
-                            }
-                        });
-                    });
-                if let Some(folder) = dest {
+    egui::Frame::NONE
+        .fill(chrome::Surfaces::new(ui).shelf)
+        .inner_margin(egui::Margin::symmetric(4, 3))
+        .corner_radius(5)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let colors = chrome::Surfaces::new(ui);
+            // Quiet at rest, without disabling egui's mouse/keyboard interaction feedback.
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+            widgets.inactive.bg_stroke = egui::Stroke::NONE;
+            widgets.hovered.weak_bg_fill = colors.hover;
+            ui.horizontal(|ui| {
+                if state
+                    .icons
+                    .compact(
+                        ui,
+                        "nav-up",
+                        "↑",
+                        "Parent folder",
+                        !state.current_folder.is_empty(),
+                        None,
+                    )
+                    .clicked()
+                {
+                    let folder = parent(&state.current_folder).to_owned();
                     navigate(state, &folder);
                     select_current_folder(state);
                 }
+                for (forward, icon, label, hint) in [
+                    (false, "nav-back", "←", "Back"),
+                    (true, "nav-forward", "→", "Forward"),
+                ] {
+                    if state
+                        .icons
+                        .compact(
+                            ui,
+                            icon,
+                            label,
+                            hint,
+                            state.folder_history.can_step(forward),
+                            None,
+                        )
+                        .clicked()
+                        && state
+                            .folder_history
+                            .step(&mut state.current_folder, forward)
+                    {
+                        state.project_filter.clear();
+                        select_current_folder(state);
+                    }
+                }
+                // Reserve Search before laying out the path: long paths scroll independently.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let search_width = (ui.available_width() * 0.3).min(180.0);
+                    chrome::search(ui, &mut state.project_filter, search_width);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let mut dest = None;
+                        egui::ScrollArea::horizontal()
+                            .id_salt("project_breadcrumbs")
+                            .min_scrolled_width(0.0)
+                            .stick_to_right(true)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (name, path) in breadcrumbs(&state.current_folder) {
+                                        if !path.is_empty() {
+                                            ui.weak("/");
+                                        }
+                                        let title = egui::RichText::new(name);
+                                        let title = if path == state.current_folder {
+                                            title.strong()
+                                        } else {
+                                            title
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(title).frame_when_inactive(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            dest = Some(path.to_owned());
+                                        }
+                                    }
+                                });
+                            });
+                        if let Some(folder) = dest {
+                            navigate(state, &folder);
+                            select_current_folder(state);
+                        }
+                    });
+                });
             });
         });
-    });
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     navigation_bar(ui, state);
-    ui.separator();
+    let colors = chrome::Surfaces::new(ui);
+    let tree_max = (ui.available_width() - (TILE_SIZE + 28.0)).max(44.0);
     egui::Panel::left("project_tree")
         .default_size(180.0)
+        .size_range(44.0..=tree_max)
+        .frame(
+            egui::Frame::NONE
+                .fill(colors.shelf)
+                .inner_margin(egui::Margin::symmetric(5, 3)),
+        )
         .show(ui, |ui| {
+            chrome::section(ui, "Folders");
             egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                chrome::tree_spacing(ui);
                 let root_selected = state.current_folder.is_empty();
                 let root_response = folder_button(
                     ui,
@@ -298,80 +328,92 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 state.asset_tree = tree;
             });
         });
-    egui::CentralPanel::default().show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                let tree = std::mem::take(&mut state.asset_tree);
-                let query = state.project_filter.trim().to_owned();
-                // Поиск идёт по всему Assets, а не только по открытой папке.
-                let entries = if query.is_empty() {
-                    find_folder(&tree, &state.current_folder)
-                        .unwrap_or(&tree)
-                        .iter()
-                        .collect()
+    egui::CentralPanel::default()
+        .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 3)))
+        .show(ui, |ui| {
+            chrome::section(
+                ui,
+                if state.project_filter.trim().is_empty() {
+                    "Contents"
                 } else {
-                    search_entries(&tree, &query)
-                };
-                let background = ui.interact(
-                    ui.max_rect(),
-                    ui.make_persistent_id("project_background"),
-                    egui::Sense::click_and_drag(),
-                );
-                let ordered: Vec<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
-                let mut tiles = Vec::new();
-                ui.horizontal_wrapped(|ui| {
-                    for entry in &entries {
-                        let rect = tile(ui, state, entry, &ordered);
-                        tiles.push((entry.path.as_str(), rect));
-                    }
-                });
-                if background.clicked() {
-                    state.project_files.paths.clear();
-                    state.project_files.anchor = None;
-                    state.project_selection = None;
-                    state.inspected_asset = None;
-                }
-                if background.drag_started_by(egui::PointerButton::Primary)
-                    && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-                {
-                    let base = if ui
-                        .input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift)
-                    {
-                        state.project_files.paths.clone()
-                    } else {
-                        Default::default()
-                    };
-                    state.project_files.marquee =
-                        Some((origin - ui.min_rect().min.to_vec2(), base));
-                }
-                if let Some((origin, base)) = &state.project_files.marquee
-                    && let Some(pointer) = ui.input(|i| i.pointer.interact_pos())
-                {
-                    let rect =
-                        egui::Rect::from_two_pos(*origin + ui.min_rect().min.to_vec2(), pointer);
-                    state.project_files.paths = base.clone();
-                    state.project_files.paths.extend(
-                        tiles
+                    "Search results"
+                },
+            );
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    let tree = std::mem::take(&mut state.asset_tree);
+                    let query = state.project_filter.trim().to_owned();
+                    // Поиск идёт по всему Assets, а не только по открытой папке.
+                    let entries = if query.is_empty() {
+                        find_folder(&tree, &state.current_folder)
+                            .unwrap_or(&tree)
                             .iter()
-                            .filter(|(_, tile)| rect.intersects(*tile))
-                            .map(|(path, _)| (*path).to_owned()),
+                            .collect()
+                    } else {
+                        search_entries(&tree, &query)
+                    };
+                    let background = ui.interact(
+                        ui.max_rect(),
+                        ui.make_persistent_id("project_background"),
+                        egui::Sense::click_and_drag(),
                     );
-                    state.project_selection = state.project_files.paths.first().cloned();
-                    state.inspected_asset = None;
-                    super::paint_marquee(ui, rect);
-                }
-                if ui.input(|i| !i.pointer.primary_down()) {
-                    state.project_files.marquee = None;
-                }
-                folder_drop(ui, state, &background, &state.current_folder.clone());
-                background.context_menu(|ui| {
-                    create_menu(ui, state, state.current_folder.clone());
-                    folder_actions(ui, state, &state.current_folder.clone());
+                    let ordered: Vec<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
+                    let mut tiles = Vec::new();
+                    ui.horizontal_wrapped(|ui| {
+                        for entry in &entries {
+                            let rect = tile(ui, state, entry, &ordered, colors);
+                            tiles.push((entry.path.as_str(), rect));
+                        }
+                    });
+                    if background.clicked() {
+                        state.project_files.paths.clear();
+                        state.project_files.anchor = None;
+                        state.project_selection = None;
+                        state.inspected_asset = None;
+                    }
+                    if background.drag_started_by(egui::PointerButton::Primary)
+                        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+                    {
+                        let base = if ui
+                            .input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift)
+                        {
+                            state.project_files.paths.clone()
+                        } else {
+                            Default::default()
+                        };
+                        state.project_files.marquee =
+                            Some((origin - ui.min_rect().min.to_vec2(), base));
+                    }
+                    if let Some((origin, base)) = &state.project_files.marquee
+                        && let Some(pointer) = ui.input(|i| i.pointer.interact_pos())
+                    {
+                        let rect = egui::Rect::from_two_pos(
+                            *origin + ui.min_rect().min.to_vec2(),
+                            pointer,
+                        );
+                        state.project_files.paths = base.clone();
+                        state.project_files.paths.extend(
+                            tiles
+                                .iter()
+                                .filter(|(_, tile)| rect.intersects(*tile))
+                                .map(|(path, _)| (*path).to_owned()),
+                        );
+                        state.project_selection = state.project_files.paths.first().cloned();
+                        state.inspected_asset = None;
+                        super::paint_marquee(ui, rect);
+                    }
+                    if ui.input(|i| !i.pointer.primary_down()) {
+                        state.project_files.marquee = None;
+                    }
+                    folder_drop(ui, state, &background, &state.current_folder.clone());
+                    background.context_menu(|ui| {
+                        create_menu(ui, state, state.current_folder.clone());
+                        folder_actions(ui, state, &state.current_folder.clone());
+                    });
+                    state.asset_tree = tree;
                 });
-                state.asset_tree = tree;
-            });
-    });
+        });
     show_drag_preview(ui.ctx(), state);
     if !egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ui.ctx())
         || ui.input(|i| !i.pointer.primary_down())
@@ -533,29 +575,16 @@ fn folder_button(
     has_children: bool,
     selected: bool,
 ) -> egui::Response {
-    let image = state
-        .icons
-        .get(folder_icon(name, has_children))
-        .map(|texture| {
-            let size = ui.spacing().interact_size.y;
-            egui::Image::new(egui::load::SizedTexture::new(
-                texture,
-                egui::vec2(size, size),
-            ))
-        });
     let mut title = egui::RichText::new(name);
-    if selected && let Some(ink) = super::appearance::item_ink(ui.ctx()) {
-        title = title.color(ink);
+    if selected {
+        title = title.color(chrome::selected_ink(ui));
     }
-    let button = egui::Button::opt_image_and_text(image, Some(title.into()))
-        .selected(selected)
-        .frame_when_inactive(selected)
-        .sense(egui::Sense::click_and_drag());
-    ui.add(if selected {
-        button.fill(super::appearance::item_fill(ui.ctx()))
-    } else {
-        button
-    })
+    chrome::tree_row(
+        ui,
+        state.icons.get(folder_icon(name, has_children)),
+        title,
+        selected,
+    )
 }
 
 fn folder_tree<'a>(
@@ -780,6 +809,7 @@ fn tile(
     state: &mut EditorState,
     entry: &AssetEntry,
     ordered: &[&str],
+    colors: chrome::Surfaces,
 ) -> egui::Rect {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(TILE_SIZE, TILE_SIZE),
@@ -791,19 +821,41 @@ fn tile(
         let selected = state.project_files.paths.contains(&entry.path)
             || state.project_selection.as_deref() == Some(entry.path.as_str());
         let text_color = if selected {
-            super::appearance::item_ink(ui.ctx()).unwrap_or_else(|| visuals.text_color())
+            chrome::selected_ink(ui)
         } else {
-            visuals.text_color()
+            ui.visuals()
+                .text_color()
+                .lerp_to_gamma(ui.visuals().strong_text_color(), 0.16)
         };
-        if selected {
-            painter.rect_filled(rect, 4.0, super::appearance::item_fill(ui.ctx()));
+        let surface = if selected {
+            super::appearance::item_fill(ui.ctx())
         } else if response.hovered() {
-            painter.rect_filled(rect, 4.0, visuals.bg_fill);
+            colors.hover
+        } else {
+            colors.card
+        };
+        painter.rect_filled(rect, 6, surface);
+        if response.has_focus() {
+            let ink = if selected {
+                text_color
+            } else {
+                ui.visuals().selection.stroke.color
+            };
+            painter.rect_stroke(
+                rect,
+                6,
+                egui::Stroke::new(1.0, ink),
+                egui::StrokeKind::Inside,
+            );
         }
-        let image_rect = egui::Rect::from_min_size(
-            rect.min + egui::vec2(16.0, 4.0),
-            egui::vec2(TILE_SIZE - 32.0, TILE_SIZE - 32.0),
+        // The well stays neutral even on a bright custom selection; the original
+        // RVE pictograms and texture thumbnails keep their authored colors.
+        let well = egui::Rect::from_min_max(
+            rect.min + egui::vec2(4.0, 4.0),
+            egui::pos2(rect.right() - 4.0, rect.top() + 54.0),
         );
+        painter.rect_filled(well, 4, colors.shelf);
+        let image_rect = egui::Rect::from_center_size(well.center(), egui::Vec2::splat(46.0));
         let preview = (!entry.is_dir
             && matches!(
                 AssetKind::of(&entry.path),
@@ -832,7 +884,6 @@ fn tile(
                 );
             }
             None => {
-                painter.rect_filled(image_rect, 3.0, ui.visuals().extreme_bg_color);
                 painter.text(
                     image_rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -852,8 +903,8 @@ fn tile(
             );
         }
         let name_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + 2.0, image_rect.max.y + 2.0),
-            rect.max - egui::vec2(2.0, 0.0),
+            egui::pos2(rect.min.x + 3.0, well.max.y + 3.0),
+            rect.max - egui::vec2(3.0, 1.0),
         );
         let mut job = egui::text::LayoutJob::simple(
             entry.name.clone(),
@@ -862,10 +913,16 @@ fn tile(
             name_rect.width(),
         );
         job.halign = egui::Align::Center;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
         let galley = painter.layout_job(job);
+        let pos = egui::pos2(
+            name_rect.center().x,
+            name_rect.center().y - galley.size().y * 0.5,
+        );
         painter
             .with_clip_rect(name_rect)
-            .galley(name_rect.center_top(), galley, text_color);
+            .galley(pos, galley, text_color);
     }
     let response = if !entry.is_dir && crate::image_convert::is_convertible(&entry.path) {
         response.on_hover_text(format!(
