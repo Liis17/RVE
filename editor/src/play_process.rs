@@ -298,6 +298,8 @@ pub struct PlayerLaunch {
     pub password: Option<String>,
     /// Scene virtual path; sent with `start` so Process Play opens the editor's current document.
     pub scene: Option<String>,
+    /// Показать сплешскрины перед сценой; передаётся сообщением `start`.
+    pub splash: bool,
     /// Временные файлы сессии; удаляются после выхода процесса.
     pub temp_files: Vec<PathBuf>,
     /// Дополнительное окружение. В редакторе пусто; тесты передают им режим тестового стаба.
@@ -325,6 +327,7 @@ pub(crate) fn test_stub_launch(mode: &str, temp_files: Vec<PathBuf>) -> PlayerLa
         .to_vec(),
         password: Some("pa ss".to_owned()),
         scene: None,
+        splash: false,
         temp_files,
         env: vec![(STUB_ENV.into(), mode.into())],
     }
@@ -370,6 +373,7 @@ pub struct PlayProcess {
     stdin: Option<ChildStdin>,
     password: Option<String>,
     scene: Option<String>,
+    splash: bool,
     /// Держит канал открытым, чтобы ожидание событий не возвращало ошибку при закрытых читателях.
     _control_keepalive: Sender<Control>,
     control: Receiver<Control>,
@@ -398,6 +402,7 @@ impl PlayProcess {
             args,
             password,
             scene,
+            splash,
             temp_files,
             env,
         } = launch;
@@ -457,6 +462,7 @@ impl PlayProcess {
             stdin,
             password,
             scene,
+            splash,
             _control_keepalive: control_keepalive,
             control,
             pending: VecDeque::new(),
@@ -618,6 +624,7 @@ impl PlayProcess {
                     let message = EditorMessage::Start {
                         password: self.password.clone(),
                         scene: self.scene.clone(),
+                        splash: self.splash,
                     };
                     self.write_editor(&message, events);
                 }

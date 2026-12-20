@@ -77,6 +77,10 @@ Runtime запускает `ProjectSettings.start_scene`, если поле за
 
 Ограничения. Ожидание загрузки ресурсов до скриптов не прерывается `stop`; сторожевой поток выполняется только пока процесс жив. Редактор завершает дерево процессов по своему таймауту (см. [[Engine/RveEditor#Play в отдельном процессе]]); принудительный kill оставляет каталог `rve-crash-*` во временном каталоге, потому что монитор входит в то же дерево и не успевает удалить IPC-каталог. Не проверено на Windows и требует ручной проверки: синхронное чтение stdin-pipe в потоке `rve-editor-ipc` и вызов `GetFileType` при загрузке DLL.
 
+## Сплешскрины
+
+Оконный player показывает активные сплешскрины первой фазой окна, до запуска потоков рендера и скриптов; подготовка игры идёт в потоке `rve-prepare` во время показа или после него по `preload_scene`. В режиме редактора показ включает только поле `splash` сообщения `start`; `rve-server` его не показывает. Контракт описан в [[Engine/SplashScreens#Player]].
+
 ## Потоки и протокол запуска
 
 Первой runtime-операцией после получения пути executable вызывается `unsafe engine_platform::prepare_vulkan_environment(release_root)`. Она выполняется до создания потоков. Затем создаётся `PendingActivation`, которая сохраняет ранний сигнал singleton activation до `WindowProxy`.
@@ -249,7 +253,8 @@ Scripts thread регистрирует каждый быстрый шаблон
 | `engine/engine-runtime/src/pipeline.rs` | общие контракты потоков: `FrameSnapshot`, `GpuSceneTable`, `ScriptControl`, `RenderControl`, `RuntimeStatus`, `Clock`, `RenderBackend`, конфигурации потоков |
 | `engine/engine-runtime/src/pipeline/` | `scripts.rs` — поток скриптов; `render_thread.rs` — render loop и отложенное освобождение; `backend.rs` — `VulkanBackend`; `snapshot.rs` — сборка `FrameSnapshot`, свет, окружение и `render_post_process`; `changes.rs`, `physics.rs`, `materials.rs`, `prefab_sync.rs`, `particles.rs`, `script_events.rs` — синхронизация мира с физикой, звуком, материалами, префабами и консолью; тесты в `tests.rs` и `*_tests.rs` |
 | `engine/engine-runtime/src/input.rs` | `InputAccumulator`, переходы состояния и кадровые input snapshots |
-| `engine/engine-runtime/src/player.rs` | `WindowHandler`, F8 debug-view control, renderer handoff и shutdown окна |
+| `engine/engine-runtime/src/player.rs` | `WindowHandler`, фаза сплешскринов и поток `rve-prepare`, F8 debug-view control, renderer handoff и shutdown окна |
+| `engine/engine-runtime/src/splash_screen.rs` | Кадры сплешскринов UI-проходом renderer до запуска сцены |
 | `engine/engine-runtime/src/cursor.rs` | `CursorControl`: состояние курсора скриптов и консоли, отправка в окно и отложенная отправка при подключении |
 | `engine/engine-runtime/src/console.rs` | UI snapshots, latest-only slot и интеграция console-команд с scripts thread |
 | `engine/engine-runtime/src/crash.rs` | Хук panic, снимок каталога отчётов, текстовые отчёты и защита от рекурсии |

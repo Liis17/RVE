@@ -52,6 +52,9 @@ pub(crate) fn explain_asset(
     if trace.save_migration.as_ref() == Some(path) {
         chains.push(format!("project.rveproject → /{path} ([save] migration)"));
     }
+    if trace.splash.contains(path) {
+        chains.push(format!("project.rveproject → /{path} ([[splash.items]])"));
+    }
 
     Ok(Explanation {
         path: path.clone(),
@@ -149,6 +152,7 @@ fn reason_text(trace: &BuildTrace, path: &VirtualPath, reason: &ArchiveReason) -
             format!("таблица строк языка {language:?} из [localization] всегда лежит в base")
         }
         ArchiveReason::SaveMigration => "мигратор сохранений всегда лежит в base".to_owned(),
+        ArchiveReason::Splash => "сплешскрин всегда лежит в base".to_owned(),
         ArchiveReason::Explicit { owner, archive } => {
             match trace.archive_source(path, owner, archive) {
                 Some(ArchiveSource::Document(document))
@@ -317,6 +321,34 @@ mod tests {
             text.contains(
                 "  project.rveproject → /scripts/save_migration.lua ([save] migration)\n"
             ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn splash_video_is_explained_as_a_project_root_in_base() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-explain-splash").unwrap();
+        project(root.path(), &["/scenes/main.rvescene"], None);
+        let settings = root.path().join("project.rveproject");
+        let mut contents = fs::read_to_string(&settings).unwrap();
+        contents.push_str(
+            "[splash]\nenabled = true\n\n[[splash.items]]\npath = \"/splash/intro.mp4\"\n",
+        );
+        fs::write(&settings, contents).unwrap();
+        scene(root.path(), "main", "");
+        asset(root.path(), "splash/intro.mp4", "video");
+
+        let text = explain(root.path(), "/splash/intro.mp4");
+        assert!(
+            text.starts_with("/splash/intro.mp4 → архив base\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("причина: сплешскрин всегда лежит в base\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  project.rveproject → /splash/intro.mp4 ([[splash.items]])\n"),
             "{text}"
         );
     }

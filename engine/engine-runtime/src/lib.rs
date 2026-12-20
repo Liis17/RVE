@@ -31,6 +31,7 @@ mod prefabs;
 mod profiling;
 mod scene;
 mod scene_switch;
+mod splash_screen;
 
 use activation::{ActivationFailure, InstanceOutcome, PendingActivation, acquire_or_activate};
 use cli::{PlayerArgs, SERVER_USAGE, USAGE};
@@ -140,12 +141,13 @@ pub fn run_player() -> ExitCode {
             }
         };
         ipc.send_hello();
-        let Some((password, scene)) = ipc.wait_for_start() else {
+        let Some((password, scene, splash)) = ipc.wait_for_start() else {
             ipc.send_exit(0);
             return ExitCode::SUCCESS;
         };
         args.network.editor_password = password.filter(|password| !password.is_empty());
         args.editor_scene = scene;
+        args.skip_splash = !splash;
         ipc.send_status(PlayerStatus::Loading);
         Some(ipc)
     } else {
@@ -468,161 +470,15 @@ fn run_from_args(
     };
     startup.record("window icon", phase_started.elapsed());
     phase_started = Instant::now();
-    let requested_scene = match args
-        .editor_scene
-        .as_deref()
-        .or_else(|| project.starting_scene())
-    {
-        Some(path) => path,
-        None => return fail(2, "в проекте не указана стартовая сцена"),
-    };
-    let scene_path = match VirtualPath::parse(requested_scene) {
-        Ok(path) if path.as_str().ends_with(".rvescene") => path.as_str().to_owned(),
-        _ => return fail(2, format!("некорректный путь сцены {requested_scene:?}")),
-    };
-    let mut prepared = match load_scene(&resource_handle, &assets, &scene_path, !headless) {
-        Ok(prepared) => prepared,
-        Err(error) => return fail(2, format!("ошибка загрузки сцены: {error}")),
-    };
-    if let Some(settings) = &project.localization {
-        match game_ui::load_localization(&resource_handle, &assets, settings) {
-            Ok(localization) => prepared.ui.localization = Some(localization),
-            Err(error) => return fail(2, format!("ошибка таблиц строк: {error}")),
-        }
-    }
-    startup.record("scene load", phase_started.elapsed());
-    phase_started = Instant::now();
-    if let Err(error) = add_heavy_prefabs(&mut prepared.prefabs.catalog, &prefab_list) {
-        return fail(2, format!("ошибка списка префабов: {error}"));
-    }
-    let physics_geometry = prepared.physics_geometry();
-    let (physics_driver, physics_bindings) =
-        match prepared.build_physics(&physics_geometry, &project.physics) {
-            Ok(physics) => physics,
-            Err(error) => return fail(2, format!("ошибка построения физической сцены: {error}")),
-        };
-    let physics_initialization =
-        match PhysicsInitialization::from_prebuilt(&physics_driver, physics_bindings) {
-            Ok(initialization) => initialization,
-            Err(error) => {
-                return fail(2, format!("ошибка инициализации физической сцены: {error}"));
-            }
-        };
-
-    startup.record("physics build", phase_started.elapsed());
-    phase_started = Instant::now();
-    let network = if args.network.is_requested() {
-        let plan = match prepare(&args.network, &project, prepared.scene_hash, headless) {
-            Ok(plan) => plan,
-            Err(error) => {
-                if let Err(error) = resources.shutdown() {
-                    log::error!("Ошибка завершения ресурсного сервиса: {error}");
-                }
-                drop(instance_lock.take());
-                return fail(2, format!("ошибка сетевых настроек: {error}"));
-            }
-        };
-        match NetworkEngine::new(plan.config) {
-            Ok((engine, handle)) => Some((
-                engine,
-                NetworkSession {
-                    handle,
-                    bridge: plan.bridge,
-                },
-            )),
-            Err(error) => {
-                if let Err(error) = resources.shutdown() {
-                    log::error!("Ошибка завершения ресурсного сервиса: {error}");
-                }
-                drop(instance_lock.take());
-                return fail(1, format!("не удалось запустить сеть: {error}"));
-            }
-        }
-    } else {
-        None
-    };
-    let (network_engine, network_session) = match network {
-        Some((engine, session)) => (
-            Some((engine, NetworkHandle::clone(&session.handle))),
-            Some(session),
-        ),
-        None => (None, None),
-    };
-    let mut modules = ModuleHost::new();
     let status = Arc::new(RuntimeStatus::default());
-    let (physics_client, audio_handle) = match start_modules(
-        &mut modules,
-        physics_driver,
-        Arc::clone(&status),
-        engine_audio::AudioConfig {
-            resources: Some(resource_handle.clone()),
-            output: !headless,
-            mono_output: project.audio.mono_output,
-            steam_audio_library,
-            spatializer,
-            acoustic_group_margin: project.audio.acoustic_group_margin,
-        },
-        network_engine,
-    ) {
-        Ok(started) => started,
-        Err(error) => {
-            for error in modules.shutdown() {
-                log::error!("Ошибка остановки модуля: {error}");
-            }
-            return fail(1, format!("не удалось запустить модуль: {error}"));
-        }
-    };
-
-    startup.record("physics module", phase_started.elapsed());
-    phase_started = Instant::now();
-    let PreparedScene {
-        world,
-        name,
-        sources,
-        render_assets,
-        prefabs,
-        sound_events,
-        ui,
-        ..
-    } = prepared;
-    let mut render_assets = render_assets;
-    if !headless {
-        // Исходники экранных шейдеров читает только игровой клиент; headless их не открывает.
-        render_assets.screen_shaders = scene::load_screen_shader_sources(&resource_handle, &world);
-        render_assets.color_luts = scene::load_color_luts(&resource_handle, &world);
-    }
     let ui_text_focus = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (script_tx, script_rx) = flume::unbounded();
     let (frame_tx, frame_rx) = flume::bounded(1);
     let (render_tx, render_rx) = flume::unbounded();
     let (resource_tx, resource_rx) = flume::unbounded::<RenderResourceRequest>();
-    let (prefab_loader_tx, prefab_loader_stopped_rx) = match start_prefab_loader(
-        &mut modules,
-        resource_handle.clone(),
-        script_tx.clone(),
-        resource_tx.clone(),
-        !headless,
-    ) {
-        Ok(started) => started,
-        Err(error) => {
-            for error in modules.shutdown() {
-                log::error!("Ошибка остановки модуля: {error}");
-            }
-            return fail(
-                1,
-                format!("не удалось запустить загрузчик префабов: {error}"),
-            );
-        }
-    };
     let interrupt = ScriptInterruptHandle::new();
     let input = Arc::new(Mutex::new(input::InputAccumulator::default()));
     let cursor = CursorControl::default();
-    let clock: Arc<dyn Clock> = Arc::new(MonotonicClock::new());
-    if headless {
-        // Сервер без render thread работает фоновыми тиками с пустой GPU-таблицей.
-        let _ = script_tx.send(ScriptControl::Background(true));
-        let _ = script_tx.send(ScriptControl::Go(Box::default()));
-    }
     // Сервер без окна получает платформу без окна: диалоги отменяются, окно и скриншоты недоступны.
     let (player_platform, script_platform) = if headless {
         (None, platform::ScriptPlatform::default())
@@ -633,138 +489,342 @@ fn run_from_args(
         );
         (Some(player), script)
     };
-    let script_thread = match start_scripts(
-        &mut modules,
-        world,
-        ScriptThreadConfig {
-            scene_loader: Some(scene_switch::SceneLoader::new(
-                resource_handle.clone(),
-                project.physics.clone(),
-                !headless,
-                !headless,
-            )),
-            gpu_render: !headless,
-            scene_name: name,
-            save_path: save_path_override.or_else(|| {
-                engine_platform::save_data_path(project.developer.as_deref(), &project.name)
-            }),
-            save_schema,
-            enabled_scenes: project
-                .scenes
-                .iter()
-                .filter(|scene| scene.enabled)
-                .map(|scene| scene.path.clone())
-                .collect(),
-            sources,
-            sound_events,
-            input_settings: project.input.clone(),
-            spatializer: match project.audio.spatializer {
-                engine_project::AudioSpatializer::Hrtf => engine_scene::AudioSpatializer::Hrtf,
-                engine_project::AudioSpatializer::Panning => {
-                    engine_scene::AudioSpatializer::Panning
+    // Подготовка сцены, физики, сети и потока скриптов. Без сплешскринов она выполняется сразу,
+    // со сплешскринами окно открывается раньше, а подготовка идёт в отдельном потоке.
+    let prepare_game = {
+        let script_tx = script_tx.clone();
+        let render_tx = render_tx.clone();
+        let interrupt = interrupt.clone();
+        let status = Arc::clone(&status);
+        let input = Arc::clone(&input);
+        let cursor = cursor.clone();
+        let ui_text_focus = Arc::clone(&ui_text_focus);
+        let editor_ipc = editor_ipc.clone();
+        let project = project.clone();
+        let resource_handle = resource_handle.clone();
+        #[cfg(feature = "dev-console")]
+        let command_catalog = Arc::clone(&command_catalog);
+        move || -> Result<GameReady, (u8, String)> {
+            let mut startup = startup;
+            let mut phase_started = phase_started;
+            let requested_scene = match args
+                .editor_scene
+                .as_deref()
+                .or_else(|| project.starting_scene())
+            {
+                Some(path) => path,
+                None => return Err(game_error(2, "в проекте не указана стартовая сцена")),
+            };
+            let scene_path = match VirtualPath::parse(requested_scene) {
+                Ok(path) if path.as_str().ends_with(".rvescene") => path.as_str().to_owned(),
+                _ => {
+                    return Err(game_error(
+                        2,
+                        format!("некорректный путь сцены {requested_scene:?}"),
+                    ));
                 }
-            },
-            scripts_library,
-            #[cfg(test)]
-            script_module: None,
-            interrupt: interrupt.clone(),
-            clock,
-            background_tick_hz: if headless {
-                project.network.tick_hz
-            } else {
-                project.runtime.background_tick_hz
-            },
-            gamepad_devices: !headless,
-            pad_presets: (!headless).then(|| resource_handle.clone()),
-            control_tx: script_tx.clone(),
-            control_rx: script_rx,
-            frame_tx,
-            render_tx: render_tx.clone(),
-            status: Arc::clone(&status),
-            input: Arc::clone(&input),
-            cursor: cursor.clone(),
-            physics_client: Some(physics_client),
-            physics_initialization: Some(physics_initialization),
-            audio: Some((audio_handle, resource_handle.clone())),
-            prefabs,
-            physics_geometry,
-            ui,
-            ui_text_focus: Arc::clone(&ui_text_focus),
-            prefab_loader: prefab_loader_tx,
-            render_resources: resource_tx.clone(),
-            network: network_session,
-            frame_limit: if headless { args.frames } else { None },
-            #[cfg(feature = "dev-console")]
-            command_catalog: Arc::clone(&command_catalog),
-            platform: script_platform,
-        },
-    ) {
-        Ok(ready) => ready,
-        Err(error) => {
-            let shutdown_errors = modules.shutdown();
-            for error in shutdown_errors {
-                log::error!("Ошибка остановки модуля: {error}");
+            };
+            let mut prepared = match load_scene(&resource_handle, &assets, &scene_path, !headless) {
+                Ok(prepared) => prepared,
+                Err(error) => return Err(game_error(2, format!("ошибка загрузки сцены: {error}"))),
+            };
+            if let Some(settings) = &project.localization {
+                match game_ui::load_localization(&resource_handle, &assets, settings) {
+                    Ok(localization) => prepared.ui.localization = Some(localization),
+                    Err(error) => {
+                        return Err(game_error(2, format!("ошибка таблиц строк: {error}")));
+                    }
+                }
             }
-            return fail(1, format!("не удалось запустить поток скриптов: {error}"));
+            startup.record("scene load", phase_started.elapsed());
+            phase_started = Instant::now();
+            if let Err(error) = add_heavy_prefabs(&mut prepared.prefabs.catalog, &prefab_list) {
+                return Err(game_error(2, format!("ошибка списка префабов: {error}")));
+            }
+            let physics_geometry = prepared.physics_geometry();
+            let (physics_driver, physics_bindings) =
+                match prepared.build_physics(&physics_geometry, &project.physics) {
+                    Ok(physics) => physics,
+                    Err(error) => {
+                        return Err(game_error(
+                            2,
+                            format!("ошибка построения физической сцены: {error}"),
+                        ));
+                    }
+                };
+            let physics_initialization =
+                match PhysicsInitialization::from_prebuilt(&physics_driver, physics_bindings) {
+                    Ok(initialization) => initialization,
+                    Err(error) => {
+                        return Err(game_error(
+                            2,
+                            format!("ошибка инициализации физической сцены: {error}"),
+                        ));
+                    }
+                };
+
+            startup.record("physics build", phase_started.elapsed());
+            phase_started = Instant::now();
+            let network = if args.network.is_requested() {
+                let plan = match prepare(&args.network, &project, prepared.scene_hash, headless) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        return Err((2, format!("ошибка сетевых настроек: {error}")));
+                    }
+                };
+                match NetworkEngine::new(plan.config) {
+                    Ok((engine, handle)) => Some((
+                        engine,
+                        NetworkSession {
+                            handle,
+                            bridge: plan.bridge,
+                        },
+                    )),
+                    Err(error) => {
+                        return Err((1, format!("не удалось запустить сеть: {error}")));
+                    }
+                }
+            } else {
+                None
+            };
+            let (network_engine, network_session) = match network {
+                Some((engine, session)) => (
+                    Some((engine, NetworkHandle::clone(&session.handle))),
+                    Some(session),
+                ),
+                None => (None, None),
+            };
+            let mut modules = ModuleHost::new();
+            let (physics_client, audio_handle) = match start_modules(
+                &mut modules,
+                physics_driver,
+                Arc::clone(&status),
+                engine_audio::AudioConfig {
+                    resources: Some(resource_handle.clone()),
+                    output: !headless,
+                    mono_output: project.audio.mono_output,
+                    steam_audio_library,
+                    spatializer,
+                    acoustic_group_margin: project.audio.acoustic_group_margin,
+                },
+                network_engine,
+            ) {
+                Ok(started) => started,
+                Err(error) => {
+                    for error in modules.shutdown() {
+                        log::error!("Ошибка остановки модуля: {error}");
+                    }
+                    return Err(game_error(
+                        1,
+                        format!("не удалось запустить модуль: {error}"),
+                    ));
+                }
+            };
+
+            startup.record("physics module", phase_started.elapsed());
+            phase_started = Instant::now();
+            let PreparedScene {
+                world,
+                name,
+                sources,
+                render_assets,
+                prefabs,
+                sound_events,
+                ui,
+                ..
+            } = prepared;
+            let mut render_assets = render_assets;
+            if !headless {
+                // Исходники экранных шейдеров читает только игровой клиент; headless их не открывает.
+                render_assets.screen_shaders =
+                    scene::load_screen_shader_sources(&resource_handle, &world);
+                render_assets.color_luts = scene::load_color_luts(&resource_handle, &world);
+            }
+            let (prefab_loader_tx, prefab_loader_stopped_rx) = match start_prefab_loader(
+                &mut modules,
+                resource_handle.clone(),
+                script_tx.clone(),
+                resource_tx.clone(),
+                !headless,
+            ) {
+                Ok(started) => started,
+                Err(error) => {
+                    for error in modules.shutdown() {
+                        log::error!("Ошибка остановки модуля: {error}");
+                    }
+                    return Err(game_error(
+                        1,
+                        format!("не удалось запустить загрузчик префабов: {error}"),
+                    ));
+                }
+            };
+            let clock: Arc<dyn Clock> = Arc::new(MonotonicClock::new());
+            if headless {
+                // Сервер без render thread работает фоновыми тиками с пустой GPU-таблицей.
+                let _ = script_tx.send(ScriptControl::Background(true));
+                let _ = script_tx.send(ScriptControl::Go(Box::default()));
+            }
+            let script_thread = match start_scripts(
+                &mut modules,
+                world,
+                ScriptThreadConfig {
+                    scene_loader: Some(scene_switch::SceneLoader::new(
+                        resource_handle.clone(),
+                        project.physics.clone(),
+                        !headless,
+                        !headless,
+                    )),
+                    gpu_render: !headless,
+                    scene_name: name,
+                    save_path: save_path_override.or_else(|| {
+                        engine_platform::save_data_path(project.developer.as_deref(), &project.name)
+                    }),
+                    save_schema,
+                    enabled_scenes: project
+                        .scenes
+                        .iter()
+                        .filter(|scene| scene.enabled)
+                        .map(|scene| scene.path.clone())
+                        .collect(),
+                    sources,
+                    sound_events,
+                    input_settings: project.input.clone(),
+                    spatializer: match project.audio.spatializer {
+                        engine_project::AudioSpatializer::Hrtf => {
+                            engine_scene::AudioSpatializer::Hrtf
+                        }
+                        engine_project::AudioSpatializer::Panning => {
+                            engine_scene::AudioSpatializer::Panning
+                        }
+                    },
+                    scripts_library,
+                    #[cfg(test)]
+                    script_module: None,
+                    interrupt: interrupt.clone(),
+                    clock,
+                    background_tick_hz: if headless {
+                        project.network.tick_hz
+                    } else {
+                        project.runtime.background_tick_hz
+                    },
+                    gamepad_devices: !headless,
+                    pad_presets: (!headless).then(|| resource_handle.clone()),
+                    control_tx: script_tx.clone(),
+                    control_rx: script_rx,
+                    frame_tx,
+                    render_tx: render_tx.clone(),
+                    status: Arc::clone(&status),
+                    input: Arc::clone(&input),
+                    cursor: cursor.clone(),
+                    physics_client: Some(physics_client),
+                    physics_initialization: Some(physics_initialization),
+                    audio: Some((audio_handle, resource_handle.clone())),
+                    prefabs,
+                    physics_geometry,
+                    ui,
+                    ui_text_focus: Arc::clone(&ui_text_focus),
+                    prefab_loader: prefab_loader_tx,
+                    render_resources: resource_tx.clone(),
+                    network: network_session,
+                    frame_limit: if headless { args.frames } else { None },
+                    #[cfg(feature = "dev-console")]
+                    command_catalog: Arc::clone(&command_catalog),
+                    platform: script_platform,
+                },
+            ) {
+                Ok(ready) => ready,
+                Err(error) => {
+                    let shutdown_errors = modules.shutdown();
+                    for error in shutdown_errors {
+                        log::error!("Ошибка остановки модуля: {error}");
+                    }
+                    return Err(game_error(
+                        1,
+                        format!("не удалось запустить поток скриптов: {error}"),
+                    ));
+                }
+            };
+            startup.record("scripts start", phase_started.elapsed());
+            phase_started = Instant::now();
+            let mut scripts_ready_timed_out = false;
+            if let Err((code, message)) = wait_scripts_ready_with_editor(
+                &script_thread.ready,
+                &interrupt,
+                SCRIPTS_READY_TIMEOUT,
+                SCRIPTS_READY_GRACE,
+                &mut scripts_ready_timed_out,
+                editor_ipc
+                    .as_deref()
+                    .map(|ipc| move || ipc.stop_requested()),
+            ) {
+                if code == 0
+                    && let Some(ipc) = &editor_ipc
+                {
+                    ipc.send_status(PlayerStatus::Stopping);
+                }
+                if scripts_ready_timed_out {
+                    modules.detach(SCRIPTS_THREAD);
+                }
+                for error in modules.shutdown() {
+                    log::error!("Ошибка остановки модуля: {error}");
+                }
+                return Err((code, message));
+            }
+
+            if editor_ipc.as_ref().is_some_and(|ipc| ipc.stop_requested()) {
+                if let Some(ipc) = &editor_ipc {
+                    ipc.send_status(PlayerStatus::Stopping);
+                }
+                interrupt.interrupt();
+                let _ = script_tx.send(ScriptControl::Shutdown);
+                for error in modules.shutdown() {
+                    log::error!("Ошибка остановки модуля: {error}");
+                }
+                return Err((0, String::new()));
+            }
+
+            startup.record("scripts ready", phase_started.elapsed());
+            Ok(GameReady {
+                modules,
+                render_assets,
+                prefab_loader_stopped_rx,
+                script_stopped_rx: script_thread.stopped,
+                startup,
+            })
         }
     };
-    startup.record("scripts start", phase_started.elapsed());
-    phase_started = Instant::now();
-    let mut scripts_ready_timed_out = false;
-    if let Err((code, message)) = wait_scripts_ready_with_editor(
-        &script_thread.ready,
-        &interrupt,
-        SCRIPTS_READY_TIMEOUT,
-        SCRIPTS_READY_GRACE,
-        &mut scripts_ready_timed_out,
-        editor_ipc
-            .as_deref()
-            .map(|ipc| move || ipc.stop_requested()),
-    ) {
-        if code == 0
-            && let Some(ipc) = &editor_ipc
-        {
-            ipc.send_status(PlayerStatus::Stopping);
-        }
-        if scripts_ready_timed_out {
-            modules.detach(SCRIPTS_THREAD);
-        }
-        for error in modules.shutdown() {
-            log::error!("Ошибка остановки модуля: {error}");
-        }
-        if let Err(error) = resources.shutdown() {
-            log::error!("Ошибка завершения ресурсного сервиса: {error}");
-        }
-        drop(instance_lock.take());
-        return if code == 0 { 0 } else { fail(code, message) };
-    }
-
-    if editor_ipc.as_ref().is_some_and(|ipc| ipc.stop_requested()) {
-        if let Some(ipc) = &editor_ipc {
-            ipc.send_status(PlayerStatus::Stopping);
-        }
-        interrupt.interrupt();
-        let _ = script_tx.send(ScriptControl::Shutdown);
-        for error in modules.shutdown() {
-            log::error!("Ошибка остановки модуля: {error}");
-        }
-        if let Err(error) = resources.shutdown() {
-            log::error!("Ошибка завершения ресурсного сервиса: {error}");
-        }
-        drop(instance_lock.take());
-        return 0;
-    }
-
-    startup.record("scripts ready", phase_started.elapsed());
+    let show_splash = !headless && !args.skip_splash && project.splash.is_active();
+    let mut modules = ModuleHost::new();
     let code = if headless {
+        let mut ready = match prepare_game() {
+            Ok(ready) => ready,
+            Err((code, message)) => {
+                return finish_failed_start(&mut resources, &mut instance_lock, code, message);
+            }
+        };
+        modules.absorb(std::mem::take(&mut ready.modules));
         run_headless(
             &mut modules,
             &status,
             resource_rx,
             script_tx,
-            script_thread.stopped,
+            ready.script_stopped_rx,
         )
     } else {
+        let game = if show_splash {
+            player::GameStart::AfterSplash(player::SplashStart {
+                settings: project.splash.clone(),
+                resources: resource_handle.clone(),
+                prepare: Box::new(prepare_game),
+            })
+        } else {
+            match prepare_game() {
+                Ok(ready) => player::GameStart::Ready(Box::new(ready)),
+                Err((code, message)) => {
+                    return finish_failed_start(&mut resources, &mut instance_lock, code, message);
+                }
+            }
+        };
         let pipeline_cache_path =
             engine_platform::pipeline_cache_path(project.developer.as_deref(), &project.name);
         let pipeline_cache = engine_platform::load_pipeline_cache(pipeline_cache_path.as_deref());
@@ -791,7 +851,7 @@ fn run_from_args(
                 pipeline_cache,
                 frame_limit: args.frames,
                 debug_view,
-                render_assets,
+                game,
                 activation,
                 cursor,
                 script_tx,
@@ -799,13 +859,10 @@ fn run_from_args(
                 render_rx,
                 frame_rx,
                 resources: resource_rx,
-                prefab_loader_stopped_rx,
-                script_stopped_rx: script_thread.stopped,
                 interrupt,
                 status: Arc::clone(&status),
                 editor_ipc: editor_ipc.clone(),
                 resource_stats: resource_handle.clone(),
-                startup,
                 input,
                 text_focus: ui_text_focus,
                 platform: player_platform.expect("окно игрока создаёт платформу окна"),
@@ -1153,6 +1210,34 @@ fn run_headless(
         log::error!("{message}");
     }
     status.exit_code()
+}
+
+/// Подготовка игры не удалась: ресурсы останавливаются до освобождения блокировки экземпляра.
+/// Код 0 — остановка из редактора, она не считается ошибкой.
+fn finish_failed_start(
+    resources: &mut ResourceSystem,
+    instance_lock: &mut Option<InstanceLock>,
+    code: u8,
+    message: String,
+) -> u8 {
+    if let Err(error) = resources.shutdown() {
+        log::error!("Ошибка завершения ресурсного сервиса: {error}");
+    }
+    drop(instance_lock.take());
+    if code == 0 { 0 } else { fail(code, message) }
+}
+
+fn game_error(code: u8, message: impl Into<String>) -> (u8, String) {
+    (code, message.into())
+}
+
+/// Сцена, модули и поток скриптов, готовые к запуску игры.
+pub(crate) struct GameReady {
+    pub modules: ModuleHost,
+    pub render_assets: scene::PreparedRenderAssets,
+    pub prefab_loader_stopped_rx: std::sync::mpsc::Receiver<()>,
+    pub script_stopped_rx: std::sync::mpsc::Receiver<()>,
+    pub startup: StartupProfile,
 }
 
 fn fail(code: u8, message: impl AsRef<str>) -> u8 {

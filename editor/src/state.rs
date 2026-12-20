@@ -249,6 +249,8 @@ pub struct EditorState {
     pub project_general: Option<crate::project_general::ProjectGeneralDraft>,
     /// Несохранённые теги и слои проекта (вкладка Project Settings).
     pub tags_layers: Option<crate::project_tags::TagsLayersDraft>,
+    /// Несохранённые сплешскрины проекта (вкладка Project Settings).
+    pub project_splash: Option<crate::project_splash::ProjectSplashDraft>,
     pub scene: Option<EditorScene>,
     pub log: ConsoleLog,
     pub profile: EditorProfile,
@@ -263,6 +265,8 @@ pub struct EditorState {
     pub smart_zoom: bool,
     pub gizmo_drag: Option<GizmoDrag>,
     pub play: Option<PlaySession>,
+    /// Сплешскрины перед сценой in-process Play; пока показ идёт, сессия не тикает.
+    pub play_splash: Option<crate::play_splash::PlaySplash>,
     /// Play в отдельном процессе `rve-player`: процесс и журнал его сессии.
     pub play_process: Option<PlayProcess>,
     /// Следующий Play запускается отдельным процессом; копия настройки `play_in_process`.
@@ -391,6 +395,7 @@ pub enum ProjectSettingsSubtab {
     General,
     TagsLayers,
     Physics,
+    Splash,
 }
 
 impl EditorState {
@@ -409,6 +414,7 @@ impl EditorState {
             project_prefabs: None,
             project_settings_subtab: ProjectSettingsSubtab::General,
             project_general: None,
+            project_splash: None,
             tags_layers: None,
             scene: None,
             log: ConsoleLog::default(),
@@ -423,6 +429,7 @@ impl EditorState {
             smart_zoom: false,
             gizmo_drag: None,
             play: None,
+            play_splash: None,
             play_process: None,
             play_in_process: false,
             play_deferred: None,
@@ -536,6 +543,36 @@ impl EditorState {
         self.hierarchy_selection = Default::default();
         self.hierarchy_rename = None;
         self.hierarchy_rename_focus = None;
+    }
+
+    /// Начинает показ сплешскринов перед сценой Play. Сессия стоит на паузе до конца показа,
+    /// поэтому звук `play_on_start` и шаги скриптов не идут под сплешскринами.
+    pub fn begin_play_splash(&mut self, splash: crate::play_splash::PlaySplash) {
+        if let Some(play) = self.play.as_mut() {
+            play.set_paused(true);
+            self.play_splash = Some(splash);
+        }
+    }
+
+    /// Продвигает показ сплешскринов к `now`; по его окончании снимает паузу сессии.
+    /// Возвращает `true`, пока показ идёт.
+    pub fn advance_play_splash(&mut self, now: std::time::Instant) -> bool {
+        if self.play.is_none() {
+            self.play_splash = None;
+            return false;
+        }
+        let Some(splash) = self.play_splash.as_mut() else {
+            return false;
+        };
+        splash.update(now);
+        if !splash.is_finished() {
+            return true;
+        }
+        self.play_splash = None;
+        if let Some(play) = self.play.as_mut() {
+            play.set_paused(false);
+        }
+        false
     }
 
     /// Конец Play-сессии для геймпадов: вибрация останавливается, пады читаются как отпущенные.
@@ -858,6 +895,7 @@ impl EditorState {
     pub fn project_replaced(&mut self) {
         self.project_prefabs = None;
         self.tags_layers = None;
+        self.project_splash = None;
         self.ui_document = None;
         self.ui_pending_path = None;
         self.materials = MaterialLibrary::default();

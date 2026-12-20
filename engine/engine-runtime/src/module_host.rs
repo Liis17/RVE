@@ -34,6 +34,11 @@ impl ModuleHost {
         Ok(())
     }
 
+    /// Принимает потоки `other`: они останавливаются после уже принятых, в обратном порядке запуска.
+    pub fn absorb(&mut self, mut other: ModuleHost) {
+        self.threads.append(&mut other.threads);
+    }
+
     pub fn join_named(&mut self, name: &str) -> Result<(), String> {
         let Some(thread) = self.threads.iter_mut().find(|thread| thread.name == name) else {
             return Ok(());

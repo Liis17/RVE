@@ -2964,6 +2964,59 @@ fn project_settings_tab_shows_subtabs_and_starts_clean() {
     assert_eq!(draft.layers(), ["Default", "UI", "Gameplay"]);
 }
 
+fn splash_settings_frame(harness: &mut Harness, events: Vec<Event>) -> Vec<(String, Pos2)> {
+    let input = harness.input(events);
+    let state = &mut harness.state;
+    let mut output = harness.ctx.run_ui(input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| crate::ui::project_tags::show(ui, state));
+    });
+    output.textures_delta.clear();
+    texts(&output.shapes)
+}
+
+#[test]
+fn dropping_media_on_the_splash_tab_adds_items_with_their_own_fields() {
+    let fixture = ProjectFixture::new("");
+    std::fs::write(
+        fixture.0.join("project.rveproject"),
+        "id = \"fixture\"\nname = \"Fixture\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/main.rvescene\"\n\n[splash]\nenabled = true\n",
+    )
+    .unwrap();
+    let mut harness = Harness::new();
+    harness.state.project = Some(OpenProject::open(&fixture.0).unwrap());
+    harness.state.project_settings_subtab = crate::state::ProjectSettingsSubtab::Splash;
+    let texts = splash_settings_frame(&mut harness, Vec::new());
+    position_of(&texts, "Show splash screens");
+    position_of(&texts, "All at once");
+    position_of(&texts, "Preload the start scene during splash screens");
+    let zone = position_of(
+        &texts,
+        "Drag a PNG image or an MP4, M4V or MOV video here from Project",
+    );
+    splash_settings_frame(&mut harness, vec![Event::PointerMoved(zone)]);
+
+    egui::DragAndDrop::set_payload(&harness.ctx, AssetDrag("models/a.fbx".to_owned()));
+    splash_settings_frame(
+        &mut harness,
+        vec![button(zone, PointerButton::Primary, false)],
+    );
+    let draft = harness.state.project_splash.as_ref().unwrap();
+    assert!(!draft.is_dirty());
+    assert_eq!(harness.state.log.entries().count(), 1);
+
+    egui::DragAndDrop::set_payload(&harness.ctx, AssetDrag("splash/intro.mp4".to_owned()));
+    splash_settings_frame(
+        &mut harness,
+        vec![button(zone, PointerButton::Primary, false)],
+    );
+    assert!(harness.state.project_splash.as_ref().unwrap().is_dirty());
+    let texts = splash_settings_frame(&mut harness, Vec::new());
+    position_of(&texts, "/splash/intro.mp4");
+    position_of(&texts, "Mute");
+    position_of(&texts, "Center");
+    assert!(!texts.iter().any(|(text, _)| text == "Duration"));
+}
+
 fn project_panel_frame(harness: &mut Harness, events: Vec<Event>) -> Vec<(String, Pos2)> {
     let input = harness.input(events);
     let state = &mut harness.state;

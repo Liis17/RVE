@@ -1,3 +1,4 @@
+use crate::GameReady;
 use crate::activation::PendingActivation;
 #[cfg(feature = "dev-console")]
 use crate::console::{CommandCatalogSnapshot, ConsoleUiFrame, ConsoleUiSlot, snapshot_lines};
@@ -17,13 +18,14 @@ use crate::profiling::StartupProfile;
 #[cfg(feature = "dev-console")]
 use crate::profiling::profile_command_lines;
 use crate::scene::{MaterialUploadCaches, PreparedRenderAssets, SceneParticles, upload_scene};
+use crate::splash_screen::{SPLASH_FRAME, SplashScreen};
 #[cfg(feature = "dev-console")]
 use egui::{Context, Rect, ViewportId};
 #[cfg(feature = "dev-console")]
 use egui_winit::State as EguiWinitState;
 #[cfg(feature = "dev-console")]
 use engine_console::{CommandLine, ConsoleBuffer, ConsoleLevel, ConsoleLine, parse_command_line};
-use engine_project::{BootstrapPresentMode, BootstrapReflexMode};
+use engine_project::{BootstrapPresentMode, BootstrapReflexMode, SplashSettings};
 use engine_render::{
     DebugView, LowLatencyMode, PresentMode, Renderer, RendererConfig, UpscalerConfig,
 };
@@ -34,7 +36,7 @@ use engine_ui::console::ConsoleOverlay;
 use engine_window::{
     Key, MouseButton, TextInputEvent, Window, WindowConfig, WindowHandler, WindowProxy, run,
 };
-use flume::{Receiver, Sender};
+use flume::{Receiver, Sender, TryRecvError};
 use rve_play_ipc::PlayerStatus;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +58,27 @@ impl ExitRequester for WindowExit {
     }
 }
 
+/// Результат подготовки игры: готовая сцена или код выхода с сообщением (0 — остановка из редактора).
+pub(crate) type PreparedGame = Result<GameReady, (u8, String)>;
+
+/// Как окно получает подготовленную игру.
+pub(crate) enum GameStart {
+    /// Игра подготовлена до открытия окна.
+    Ready(Box<GameReady>),
+    /// Сначала сплешскрины; подготовка идёт в отдельном потоке во время показа
+    /// (`preload_scene`) или после него.
+    AfterSplash(SplashStart),
+}
+
+pub(crate) struct SplashStart {
+    pub settings: SplashSettings,
+    pub resources: ResourceHandle,
+    pub prepare: Box<dyn FnOnce() -> PreparedGame + Send>,
+}
+
+/// Сколько окно ждёт поток подготовки при закрытии во время сплешскринов.
+const PREPARE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) struct PlayerConfig {
     pub window: WindowConfig,
     pub present_mode: Option<BootstrapPresentMode>,
@@ -69,7 +92,7 @@ pub(crate) struct PlayerConfig {
     pub pipeline_cache: Vec<u8>,
     pub frame_limit: Option<u64>,
     pub debug_view: DebugView,
-    pub render_assets: PreparedRenderAssets,
+    pub game: GameStart,
     pub activation: PendingActivation,
     pub cursor: CursorControl,
     pub script_tx: Sender<ScriptControl>,
@@ -77,14 +100,11 @@ pub(crate) struct PlayerConfig {
     pub render_rx: Receiver<RenderControl>,
     pub frame_rx: Receiver<Arc<FrameSnapshot>>,
     pub resources: Receiver<RenderResourceRequest>,
-    pub script_stopped_rx: std::sync::mpsc::Receiver<()>,
-    pub prefab_loader_stopped_rx: std::sync::mpsc::Receiver<()>,
     pub interrupt: ScriptInterruptHandle,
     pub status: Arc<RuntimeStatus>,
     /// Связь с редактором (`--editor-ipc`): статус, журнал и запрос остановки.
     pub editor_ipc: Option<Arc<EditorIpc>>,
     pub resource_stats: ResourceHandle,
-    pub startup: StartupProfile,
     pub input: Arc<Mutex<InputAccumulator>>,
     /// Фокус InputField из scripts thread: по нему включается IME окна.
     pub text_focus: Arc<AtomicBool>,
@@ -112,7 +132,7 @@ pub(crate) fn run_window(config: PlayerConfig, modules: &mut ModuleHost) -> u8 {
         pipeline_cache,
         frame_limit,
         debug_view,
-        render_assets,
+        game,
         activation,
         cursor,
         script_tx,
@@ -120,13 +140,10 @@ pub(crate) fn run_window(config: PlayerConfig, modules: &mut ModuleHost) -> u8 {
         render_rx,
         frame_rx,
         resources,
-        script_stopped_rx,
-        prefab_loader_stopped_rx,
         interrupt,
         status,
         editor_ipc,
         resource_stats,
-        startup,
         input,
         text_focus,
         platform,
@@ -153,7 +170,13 @@ pub(crate) fn run_window(config: PlayerConfig, modules: &mut ModuleHost) -> u8 {
         dlss_application_id,
         dlss_engine_version,
         pipeline_cache,
-        render_assets: Arc::new(render_assets),
+        game: Some(game),
+        render_assets: None,
+        splash: None,
+        splash_renderer: None,
+        splash_window: None,
+        prepare: None,
+        preparing: None,
         modules,
         activation,
         cursor,
@@ -162,13 +185,13 @@ pub(crate) fn run_window(config: PlayerConfig, modules: &mut ModuleHost) -> u8 {
         render_rx,
         frame_rx: Some(frame_rx),
         resource_rx: Some(resources),
-        script_stopped_rx,
-        prefab_loader_stopped_rx: Some(prefab_loader_stopped_rx),
+        script_stopped_rx: None,
+        prefab_loader_stopped_rx: None,
         interrupt,
         status: Arc::clone(&status),
         editor_ipc,
         resource_stats,
-        startup,
+        startup: StartupProfile::default(),
         render_stopped_rx: None,
         close_deadline: None,
         window_exit: None,
@@ -226,7 +249,18 @@ struct PlayerWindow<'a> {
     dlss_application_id: Option<u64>,
     dlss_engine_version: Option<String>,
     pipeline_cache: Vec<u8>,
-    render_assets: Arc<PreparedRenderAssets>,
+    /// Ещё не принятая окном игра; после `init` — `None`.
+    game: Option<GameStart>,
+    /// Ресурсы сцены, пока поток рендера не запущен.
+    render_assets: Option<Arc<PreparedRenderAssets>>,
+    /// Показ сплешскринов; renderer живёт на главном потоке, пока игра не запущена.
+    splash: Option<SplashScreen>,
+    splash_renderer: Option<Renderer>,
+    splash_window: Option<Arc<Window>>,
+    /// Отложенная подготовка: запускается после сплешскринов, если `preload_scene` выключен.
+    prepare: Option<Box<dyn FnOnce() -> PreparedGame + Send>>,
+    /// Ответ потока подготовки, который ещё не пришёл.
+    preparing: Option<Receiver<PreparedGame>>,
     modules: &'a mut ModuleHost,
     activation: PendingActivation,
     cursor: CursorControl,
@@ -235,7 +269,7 @@ struct PlayerWindow<'a> {
     render_rx: Receiver<RenderControl>,
     frame_rx: Option<Receiver<Arc<FrameSnapshot>>>,
     resource_rx: Option<Receiver<RenderResourceRequest>>,
-    script_stopped_rx: std::sync::mpsc::Receiver<()>,
+    script_stopped_rx: Option<std::sync::mpsc::Receiver<()>>,
     prefab_loader_stopped_rx: Option<std::sync::mpsc::Receiver<()>>,
     interrupt: ScriptInterruptHandle,
     status: Arc<RuntimeStatus>,
@@ -326,6 +360,12 @@ impl PlayerWindow<'_> {
             return;
         }
         self.cleaned = true;
+        self.wait_for_preparation();
+        if let (Some(mut splash), Some(renderer)) =
+            (self.splash.take(), self.splash_renderer.as_mut())
+        {
+            splash.release(renderer);
+        }
         let _ = self.script_tx.send(ScriptControl::Shutdown);
         self.stop_prefab_loader();
 
@@ -340,14 +380,239 @@ impl PlayerWindow<'_> {
             }
         }
 
-        cleanup_threads(
+        if let Some(stopped) = &self.script_stopped_rx {
+            cleanup_threads(
+                self.modules,
+                self.status.render_stopped(),
+                stopped,
+                &self.interrupt,
+                &self.status,
+                Duration::from_secs(2),
+            );
+        }
+        // Renderer сплешскринов уничтожается раньше окна.
+        self.splash_renderer = None;
+    }
+
+    /// Закрытие во время подготовки: скрипты прерываются, а готовая игра принимается, чтобы её
+    /// потоки остановились общим порядком. Зависший поток подготовки остаётся отсоединённым.
+    fn wait_for_preparation(&mut self) {
+        self.prepare = None;
+        let Some(preparing) = self.preparing.take() else {
+            return;
+        };
+        self.interrupt.interrupt();
+        match preparing.recv_timeout(PREPARE_STOP_TIMEOUT) {
+            Ok(Ok(ready)) => self.accept_game(ready),
+            Ok(Err((code, message))) => {
+                if code != 0 {
+                    self.status.record_failure(message);
+                }
+            }
+            Err(_) => self
+                .status
+                .record_failure("подготовка сцены не завершилась после закрытия окна"),
+        }
+    }
+
+    /// Принимает подготовленную игру: её потоки переходят под управление окна.
+    fn accept_game(&mut self, ready: GameReady) {
+        let GameReady {
+            modules,
+            render_assets,
+            prefab_loader_stopped_rx,
+            script_stopped_rx,
+            startup,
+        } = ready;
+        self.modules.absorb(modules);
+        self.render_assets = Some(Arc::new(render_assets));
+        self.prefab_loader_stopped_rx = Some(prefab_loader_stopped_rx);
+        self.script_stopped_rx = Some(script_stopped_rx);
+        self.startup.merge(startup);
+    }
+
+    fn spawn_preparation(&mut self, prepare: Box<dyn FnOnce() -> PreparedGame + Send>) {
+        let (sender, receiver) = flume::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("rve-prepare".to_owned())
+            .spawn(move || {
+                let _ = sender.send(prepare());
+            });
+        match spawned {
+            Ok(_) => self.preparing = Some(receiver),
+            Err(error) => self
+                .status
+                .record_failure(format!("не удалось запустить подготовку сцены: {error}")),
+        }
+    }
+
+    /// Кадр фазы сплешскринов. `false` завершает цикл окна.
+    fn update_splash(&mut self) -> bool {
+        if let Some(preparing) = &self.preparing {
+            match preparing.try_recv() {
+                Ok(Ok(ready)) => {
+                    self.preparing = None;
+                    self.accept_game(ready);
+                }
+                Ok(Err((code, message))) => {
+                    self.preparing = None;
+                    if code != 0 {
+                        self.status.record_failure_with_code(code, message);
+                    }
+                    return false;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.preparing = None;
+                    self.status
+                        .record_failure("поток подготовки сцены завершился без результата");
+                    return false;
+                }
+            }
+        }
+        if self.preparing.is_none() && self.render_assets.is_none() && self.prepare.is_none() {
+            // Подготовку не удалось запустить.
+            return false;
+        }
+        let (Some(splash), Some(renderer), Some(window)) = (
+            self.splash.as_mut(),
+            self.splash_renderer.as_mut(),
+            self.splash_window.as_ref(),
+        ) else {
+            return true;
+        };
+        let size = window.inner_size();
+        if let Err(error) = splash.render(renderer, (size.width, size.height), Instant::now()) {
+            self.status
+                .record_failure(format!("ошибка кадра сплешскрина: {error}"));
+            return false;
+        }
+        if !splash.is_finished() {
+            return true;
+        }
+        if let Some(prepare) = self.prepare.take() {
+            self.spawn_preparation(prepare);
+            return self.preparing.is_some();
+        }
+        if self.render_assets.is_none() {
+            return true;
+        }
+        let (Some(mut splash), Some(mut renderer), Some(window)) = (
+            self.splash.take(),
+            self.splash_renderer.take(),
+            self.splash_window.take(),
+        ) else {
+            return true;
+        };
+        splash.release(&mut renderer);
+        self.start_game(renderer, &window)
+    }
+
+    /// Загружает сцену в GPU, запускает поток рендера и отправляет сцену скриптам.
+    fn start_game(&mut self, mut renderer: Renderer, window: &Window) -> bool {
+        let Some(render_assets) = self.render_assets.clone() else {
+            return self.fail_init("сцена не подготовлена при запуске рендера");
+        };
+        let size = window.inner_size();
+        let latency = renderer.latency_handle();
+        #[cfg(feature = "dev-console")]
+        {
+            self.wireframe_supported = renderer.capabilities().wireframe;
+        }
+        let phase_started = Instant::now();
+        let mut material_caches = MaterialUploadCaches::default();
+        let mut gpu_scene = match upload_scene(
+            &mut renderer,
+            &render_assets,
+            &mut material_caches,
+            SceneParticles::Emitters,
+            0,
+        ) {
+            Ok(scene) => scene,
+            Err(error) => {
+                return self.fail_init(format!("ошибка загрузки GPU-ресурсов: {error}"));
+            }
+        };
+        self.startup.record("GPU upload", phase_started.elapsed());
+        self.startup.publish(&self.status.profile);
+        let Some(frame_rx) = self.frame_rx.take() else {
+            return self.fail_init("канал кадров отсутствует при запуске рендера");
+        };
+        let Some(resource_rx) = self.resource_rx.take() else {
+            return self.fail_init("канал ресурсов отсутствует при запуске рендера");
+        };
+        let Some(window_exit) = self.window_exit.clone() else {
+            return self.fail_init("WindowProxy не прикреплён перед init");
+        };
+        let (render_stopped_tx, render_stopped_rx) = flume::bounded(1);
+        self.render_stopped_rx = Some(render_stopped_rx);
+        let backend =
+            VulkanBackend::new(renderer, self.pipeline_cache_path.clone(), self.debug_view)
+                .with_particle_emitters(std::mem::take(&mut gpu_scene.particles))
+                .with_scene_skin_instances(gpu_scene.skin_instance_ids())
+                .with_scene_terrains(gpu_scene.terrain_resources())
+                .with_ui_images(std::mem::take(&mut gpu_scene.ui_images))
+                .with_scene_screen_shaders(gpu_scene.screen_shader_ids())
+                .with_scene_color_luts(gpu_scene.color_lut_ids())
+                .with_material_uploads(Arc::clone(&render_assets), material_caches);
+        let backend = match self.platform.take_screenshot_queue() {
+            Some(screenshots) => backend.with_screenshots(screenshots),
+            None => backend,
+        };
+        #[cfg(feature = "dev-console")]
+        let backend = backend.with_console(Arc::clone(&self.console_ui));
+        if let Err(error) = start_render(
             self.modules,
-            self.status.render_stopped(),
-            &self.script_stopped_rx,
-            &self.interrupt,
-            &self.status,
-            Duration::from_secs(2),
-        );
+            RenderThreadConfig {
+                backend: Box::new(backend),
+                width: size.width,
+                height: size.height,
+                frame_limit: self.frame_limit,
+                frame_rx,
+                resources: resource_rx,
+                control_tx: self.render_tx.clone(),
+                control_rx: self.render_rx.clone(),
+                script_tx: self.script_tx.clone(),
+                interrupt: self.interrupt.clone(),
+                status: Arc::clone(&self.status),
+                resource_stats: Some(self.resource_stats.clone()),
+                stopped_tx: render_stopped_tx,
+                exit: window_exit,
+            },
+        ) {
+            return self.fail_init(format!("не удалось запустить поток рендера: {error}"));
+        }
+        self.render_started = true;
+        if let Some(latency) = latency
+            && self
+                .script_tx
+                .send(ScriptControl::Latency(Arc::new(latency)))
+                .is_err()
+        {
+            self.status
+                .record_failure("поток скриптов завершился до запуска сцены");
+            let _ = self.render_tx.send(RenderControl::Shutdown);
+            return false;
+        }
+        if self
+            .script_tx
+            .send(ScriptControl::Go(Box::new(gpu_scene)))
+            .is_err()
+        {
+            self.status
+                .record_failure("поток скриптов завершился до запуска сцены");
+            let _ = self.render_tx.send(RenderControl::Shutdown);
+            return false;
+        }
+        if let Some(ipc) = &self.editor_ipc {
+            ipc.send_status(PlayerStatus::Running);
+        }
+        true
+    }
+
+    /// Сплешскрины показываются, а поток рендера игры ещё не запущен.
+    fn in_splash(&self) -> bool {
+        self.splash_renderer.is_some()
     }
 
     #[cfg(feature = "dev-console")]
@@ -826,6 +1091,13 @@ impl WindowHandler for PlayerWindow<'_> {
                 .map_or(console_wakeup, |current| current.min(console_wakeup));
             return Some(window);
         }
+        if self.in_splash() {
+            let frame = Instant::now() + SPLASH_FRAME;
+            return Some(
+                self.close_deadline
+                    .map_or(frame, |deadline| deadline.min(frame)),
+            );
+        }
         self.close_deadline
     }
 
@@ -840,7 +1112,7 @@ impl WindowHandler for PlayerWindow<'_> {
         // UI раскладывается по размеру окна до первого события `resized`.
         lock_input(&self.input).set_window_size(size.width, size.height);
         let phase_started = Instant::now();
-        let mut renderer = match Renderer::new(
+        let renderer = match Renderer::new(
             Arc::clone(&window),
             size.width,
             size.height,
@@ -876,100 +1148,24 @@ impl WindowHandler for PlayerWindow<'_> {
             Err(error) => return self.fail_init(format!("ошибка renderer: {error}")),
         };
         self.startup.record("renderer", phase_started.elapsed());
-        let latency = renderer.latency_handle();
-        #[cfg(feature = "dev-console")]
-        {
-            self.wireframe_supported = renderer.capabilities().wireframe;
-        }
-        let phase_started = Instant::now();
-        let mut material_caches = MaterialUploadCaches::default();
-        let mut gpu_scene = match upload_scene(
-            &mut renderer,
-            &self.render_assets,
-            &mut material_caches,
-            SceneParticles::Emitters,
-            0,
-        ) {
-            Ok(scene) => scene,
-            Err(error) => {
-                return self.fail_init(format!("ошибка загрузки GPU-ресурсов: {error}"));
+        match self.game.take() {
+            Some(GameStart::Ready(ready)) => {
+                self.accept_game(*ready);
+                self.start_game(renderer, &window)
             }
-        };
-        self.startup.record("GPU upload", phase_started.elapsed());
-        self.startup.publish(&self.status.profile);
-        let Some(frame_rx) = self.frame_rx.take() else {
-            return self.fail_init("канал кадров отсутствует при запуске рендера");
-        };
-        let Some(resource_rx) = self.resource_rx.take() else {
-            return self.fail_init("канал ресурсов отсутствует при запуске рендера");
-        };
-        let Some(window_exit) = self.window_exit.clone() else {
-            return self.fail_init("WindowProxy не прикреплён перед init");
-        };
-        let (render_stopped_tx, render_stopped_rx) = flume::bounded(1);
-        self.render_stopped_rx = Some(render_stopped_rx);
-        let backend =
-            VulkanBackend::new(renderer, self.pipeline_cache_path.clone(), self.debug_view)
-                .with_particle_emitters(std::mem::take(&mut gpu_scene.particles))
-                .with_scene_skin_instances(gpu_scene.skin_instance_ids())
-                .with_scene_terrains(gpu_scene.terrain_resources())
-                .with_ui_images(std::mem::take(&mut gpu_scene.ui_images))
-                .with_scene_screen_shaders(gpu_scene.screen_shader_ids())
-                .with_scene_color_luts(gpu_scene.color_lut_ids())
-                .with_material_uploads(Arc::clone(&self.render_assets), material_caches);
-        let backend = match self.platform.take_screenshot_queue() {
-            Some(screenshots) => backend.with_screenshots(screenshots),
-            None => backend,
-        };
-        #[cfg(feature = "dev-console")]
-        let backend = backend.with_console(Arc::clone(&self.console_ui));
-        if let Err(error) = start_render(
-            self.modules,
-            RenderThreadConfig {
-                backend: Box::new(backend),
-                width: size.width,
-                height: size.height,
-                frame_limit: self.frame_limit,
-                frame_rx,
-                resources: resource_rx,
-                control_tx: self.render_tx.clone(),
-                control_rx: self.render_rx.clone(),
-                script_tx: self.script_tx.clone(),
-                interrupt: self.interrupt.clone(),
-                status: Arc::clone(&self.status),
-                resource_stats: Some(self.resource_stats.clone()),
-                stopped_tx: render_stopped_tx,
-                exit: window_exit,
-            },
-        ) {
-            return self.fail_init(format!("не удалось запустить поток рендера: {error}"));
+            Some(GameStart::AfterSplash(start)) => {
+                self.splash = Some(SplashScreen::new(&start.settings, &start.resources));
+                if start.settings.preload_scene {
+                    self.spawn_preparation(start.prepare);
+                } else {
+                    self.prepare = Some(start.prepare);
+                }
+                self.splash_renderer = Some(renderer);
+                self.splash_window = Some(window);
+                true
+            }
+            None => self.fail_init("игра уже запущена"),
         }
-        self.render_started = true;
-        if let Some(latency) = latency
-            && self
-                .script_tx
-                .send(ScriptControl::Latency(Arc::new(latency)))
-                .is_err()
-        {
-            self.status
-                .record_failure("поток скриптов завершился до запуска сцены");
-            let _ = self.render_tx.send(RenderControl::Shutdown);
-            return false;
-        }
-        if self
-            .script_tx
-            .send(ScriptControl::Go(Box::new(gpu_scene)))
-            .is_err()
-        {
-            self.status
-                .record_failure("поток скриптов завершился до запуска сцены");
-            let _ = self.render_tx.send(RenderControl::Shutdown);
-            return false;
-        }
-        if let Some(ipc) = &self.editor_ipc {
-            ipc.send_status(PlayerStatus::Running);
-        }
-        true
     }
 
     fn frame(&mut self, _window: &Window) -> bool {
@@ -981,8 +1177,13 @@ impl WindowHandler for PlayerWindow<'_> {
             .editor_ipc
             .as_ref()
             .is_some_and(|ipc| ipc.stop_requested());
-        if editor_stop_begins_close(stop_requested, self.close_deadline.is_some()) {
-            self.close_requested();
+        if editor_stop_begins_close(stop_requested, self.close_deadline.is_some())
+            && self.close_requested()
+        {
+            return false;
+        }
+        if self.in_splash() && !self.update_splash() {
+            return false;
         }
         if close_timed_out(
             Instant::now(),
@@ -1003,6 +1204,9 @@ impl WindowHandler for PlayerWindow<'_> {
 
     fn resized(&mut self, width: u32, height: u32) {
         lock_input(&self.input).set_window_size(width, height);
+        if let Some(renderer) = self.splash_renderer.as_mut() {
+            renderer.resize(width, height);
+        }
         let _ = self.render_tx.send(RenderControl::Resize(width, height));
         #[cfg(feature = "dev-console")]
         if width > 0 && height > 0 && self.overlays.visible() && !self.window_occluded {
@@ -1019,7 +1223,8 @@ impl WindowHandler for PlayerWindow<'_> {
         }
         let _ = self.script_tx.send(ScriptControl::Shutdown);
         let _ = self.render_tx.send(RenderControl::Shutdown);
-        false
+        // Без потока рендера некому завершить цикл окна: сплешскрины закрываются сразу.
+        !self.render_started
     }
 
     fn occluded(&mut self, occluded: bool) {
@@ -1036,6 +1241,12 @@ impl WindowHandler for PlayerWindow<'_> {
     }
 
     fn key(&mut self, key: Key, pressed: bool) {
+        if self.in_splash() {
+            if pressed && let Some(splash) = self.splash.as_mut() {
+                splash.skip();
+            }
+            return;
+        }
         self.platform.key(key, pressed);
         #[cfg(feature = "dev-console")]
         if key == Key::F8 {
@@ -1060,6 +1271,12 @@ impl WindowHandler for PlayerWindow<'_> {
     }
 
     fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        if self.in_splash() {
+            if pressed && let Some(splash) = self.splash.as_mut() {
+                splash.skip();
+            }
+            return;
+        }
         #[cfg(feature = "dev-console")]
         if self.overlays.console_open() {
             return;

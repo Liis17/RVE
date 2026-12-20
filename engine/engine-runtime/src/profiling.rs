@@ -337,6 +337,13 @@ impl StartupProfile {
         self.phases.push((label, elapsed));
     }
 
+    /// Ставит фазы `earlier` перед уже записанными: подготовка сцены идёт раньше фаз окна.
+    pub(crate) fn merge(&mut self, earlier: StartupProfile) {
+        let mut phases = earlier.phases;
+        phases.append(&mut self.phases);
+        self.phases = phases;
+    }
+
     /// Публикует отчёт старта с итогом в конце. Вызывается один раз после подготовки.
     pub(crate) fn publish(&self, board: &ProfileBoard) {
         let total: Duration = self.phases.iter().map(|(_, elapsed)| *elapsed).sum();

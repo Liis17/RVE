@@ -4,6 +4,7 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod game;
+pub mod splash;
 
 #[cfg(feature = "egui")]
 pub mod console;

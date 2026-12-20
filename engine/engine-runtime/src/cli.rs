@@ -75,6 +75,8 @@ pub(crate) struct PlayerArgs {
     pub editor_ipc: bool,
     /// Virtual path sent by the editor for this Process Play session.
     pub editor_scene: Option<String>,
+    /// Play из редактора без сплешскринов; задаётся сообщением `start`, не флагом CLI.
+    pub skip_splash: bool,
     pub save_path: Option<PathBuf>,
     pub prefab_catalog: Option<PathBuf>,
     pub network: NetworkArgs,
