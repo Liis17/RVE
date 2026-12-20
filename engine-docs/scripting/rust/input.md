@@ -1003,6 +1003,36 @@ impl Script for Probe {
 }
 ```
 
+### Inspect controller bindings and trigger effects
+
+Use these helpers in a binding inspector to separate the slot from a name such as `Gamepad1.South`, round-trip numeric controller settings and display the effect mode after ABI validation.
+
+```rust
+use rve_sdk::{GamepadKind, GamepadTrigger, GamepadTriggerEffect};
+use rve_sdk::abi::split_gamepad_name;
+
+fn binding_label(name: &str) -> Option<String> {
+    let (slot, button) = split_gamepad_name(name)?;
+    Some(match slot {
+        Some(n) => format!("Pad {n}: {button}"),
+        None => format!("Any pad: {button}"),
+    })
+}
+
+fn encode(kind: GamepadKind, trigger: GamepadTrigger) -> [u32; 2] {
+    [kind.code(), trigger.code()]
+}
+
+fn decode([kind, trigger]: [u32; 2]) -> Option<(GamepadKind, GamepadTrigger)> {
+    Some((GamepadKind::from_code(kind)?, GamepadTrigger::from_code(trigger)?))
+}
+
+fn effect_label(effect: GamepadTriggerEffect) -> Option<&'static str> {
+    let raw = effect.to_abi();
+    Some(GamepadTriggerEffect::from_abi(&raw)?.mode_name())
+}
+```
+
 ## Pitfalls
 
 A frame can contain multiple fixed steps. Sample button edges in `on_update` to avoid firing the same action repeatedly. Held controls can be suppressed after rebinding.

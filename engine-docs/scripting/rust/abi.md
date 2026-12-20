@@ -57,6 +57,38 @@ fn migrate(from: u32, mut values: Params) -> Result<Params, String> {
 rve_sdk::export_save_migration!(migrate);
 ```
 
+### Copy borrowed strings and parameters
+
+Use these helpers in a custom ABI adapter when script data must outlive the callback. Place them alongside Probe in `Scripts/src/lib.rs`.
+
+```rust
+use rve_sdk::abi::{RveParamEntry, RveParams, RveStr, RveValue};
+use rve_sdk::{Params, Value, ValueError};
+
+fn copy_label(label: &str) -> Result<String, std::str::Utf8Error> {
+    let raw = RveStr::from_str_ref(label);
+    // SAFETY: label stays readable until the copy completes.
+    unsafe { raw.to_str().map(str::to_owned) }
+}
+
+fn default_texture() -> Result<Value, ValueError> {
+    let asset = RveValue::static_asset("textures/marker.png");
+    // SAFETY: the constructor sets the tag and the path is static.
+    unsafe { asset.into_owned() }
+}
+
+fn marker_defaults() -> Result<Params, ValueError> {
+    let entries = [
+        RveParamEntry { key: RveStr::from_static("visible"), value: RveValue::boolean(true) },
+        RveParamEntry { key: RveStr::from_static("opacity"), value: RveValue::float(0.8) },
+        RveParamEntry { key: RveStr::from_static("label"), value: RveValue::static_string("Exit") },
+    ];
+    let raw = RveParams { entries: entries.as_ptr(), len: entries.len() };
+    // SAFETY: entries live through the call, tags match and all strings are static.
+    unsafe { raw.into_owned() }
+}
+```
+
 ## Pitfalls
 
 If loading fails with `script library has no rve_script_module entry point`, check the selected library and export invocation. For `script ABI version … is unsupported`, rebuild with the SDK shipped with the target runtime and replace the deployed library. Changing a version number by hand cannot make incompatible layouts safe.

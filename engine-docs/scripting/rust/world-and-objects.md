@@ -1135,6 +1135,36 @@ impl Script for Probe {
 }
 ```
 
+### Spawn a marker and disable its controller
+
+Create `prefabs/marker.rveprefab` and attach Probe to its intended parent. If Probe’s own parent has a script keyed `Blink`, Probe disables it on its first update. Probe then disables itself.
+
+```rust
+use rve_sdk::{Context, Script, SpawnOptions};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        let options = SpawnOptions::new().parent(ctx.object());
+        if let Some(marker) = ctx.spawn("prefabs/marker.rveprefab", &options) {
+            if marker.is_pending(ctx) {
+                ctx.log_info("Marker queued");
+            }
+        }
+    }
+
+    fn on_update(&mut self, ctx: &mut Context<'_>, _dt: f32) {
+        if let Some(parent) = ctx.object().parent(ctx) {
+            if let Some(blink) = parent.script(ctx, "Blink") {
+                blink.set_enabled(ctx, false);
+            }
+        }
+        ctx.set_enabled(false);
+    }
+}
+```
+
 ## Pitfalls
 
 After destruction, reacquire the object by ID. Copying a world position into a local transform requires an untransformed parent or conversion to parent space.

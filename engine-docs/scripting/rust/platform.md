@@ -261,6 +261,24 @@ impl Script for Probe {
 }
 ```
 
+### Capture a frame on F12
+
+Use this Probe implementation in a windowed game to save a PNG in the default screenshot folder.
+
+```rust
+use rve_sdk::{Context, Script, Key};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_update(&mut self, ctx: &mut Context<'_>, _dt: f32) {
+        if ctx.input().key_pressed(Key::F12) && !ctx.take_screenshot(None) {
+            ctx.log_info("Screenshot request rejected");
+        }
+    }
+}
+```
+
 ## Pitfalls
 
 A headless server has no window. Handle refused requests and avoid toggling fullscreen every frame while a key is held.

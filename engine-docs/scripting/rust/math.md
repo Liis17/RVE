@@ -292,6 +292,25 @@ impl Script for Probe {
 }
 ```
 
+### Convert a direction to local space
+
+Attach Probe to a root object. The conjugate of its unit rotation maps world directions back into its local axes.
+
+```rust
+use rve_sdk::{Context, Script, Quat, Vec3};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        let [x, y, z] = ctx.transform.rotation_deg;
+        let rotation = Quat::from_euler(Vec3::new(x, y, z));
+        let local = rotation.conjugate().rotate_vec3(Vec3::Z);
+        ctx.log_info(format!("World +Z in local space: {local:?}"));
+    }
+}
+```
+
 ## Pitfalls
 
 The local transform stores Euler angles in degrees. Do not pass radians directly or treat a rotated direction as a world position.

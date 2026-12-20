@@ -637,6 +637,46 @@ impl Script for Probe {
 }
 ```
 
+### Adjust a motion and stop playback
+
+Attach Probe to an animated object with a motion named `Walk`. Press Space to reduce its weight or Escape to stop playback.
+
+```rust
+use rve_sdk::{Context, Script, Key};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_update(&mut self, ctx: &mut Context<'_>, _dt: f32) {
+        let actor = ctx.object();
+        let result = if ctx.input().key_pressed(Key::Space) {
+            actor.set_animation_weight(ctx, "Walk", 0.5, 0.2)
+        } else if ctx.input().key_pressed(Key::Escape) {
+            actor.stop_animation(ctx)
+        } else {
+            return;
+        };
+        if let Err(error) = result {
+            ctx.log_info(format!("Animation command failed: {error:?}"));
+        }
+    }
+}
+```
+
+When saving graphics presets as numeric codes, check both values when loading them.
+
+```rust
+use rve_sdk::{AntiAliasing, Tonemapper};
+
+fn encode(aa: AntiAliasing, tone: Tonemapper) -> [u32; 2] {
+    [aa.code(), tone.code()]
+}
+
+fn decode([aa, tone]: [u32; 2]) -> Option<(AntiAliasing, Tonemapper)> {
+    Some((AntiAliasing::from_code(aa)?, Tonemapper::from_code(tone)?))
+}
+```
+
 ## Pitfalls
 
 Handle a missing component separately from a false flag. A successful write can still be discarded if the callback fails.
