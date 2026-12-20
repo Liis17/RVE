@@ -1,13 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Pivot Center">
-  <defs>
-    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#DCDDE0"/>
-      <stop offset="1" stop-color="#AEB0B5"/>
-    </linearGradient>
-  </defs>
-  <g color="#ADB6C1" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="12" y="12" width="40" height="40" rx="4" fill="none" stroke="#ADB6C1" stroke-width="3.2"/>
-    <path d="M32 23V15 M32 41V49 M23 32H15 M41 32H49" stroke="#ADB6C1" stroke-width="3.3"/>
-    <circle cx="32" cy="32" r="4.5" fill="url(#tone)" stroke="none" stroke-width="3.2"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Pivot Center">
+  <g fill="none" stroke="#778799" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12" r="5.5" fill="#334456"/>
+    <path d="M12 3.3v4.1m0 9.2v4.1M3.3 12h4.1m9.2 0h4.1"/>
+    <circle cx="12" cy="12" r="1.4" fill="#d5e2ee" stroke="none"/>
   </g>
 </svg>

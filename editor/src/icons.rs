@@ -3,7 +3,7 @@
 use crate::assets_fs::AssetKind;
 use crate::scene_edit::ComponentKind;
 use engine_render::{RenderError, Renderer};
-use engine_scene::SceneObject;
+use engine_scene::{ColliderShape, SceneObject};
 use engine_ui::render::UiBridge;
 use std::collections::HashMap;
 
@@ -68,21 +68,63 @@ pub fn folder_icon(name: &str, has_children: bool) -> &'static str {
     }
 }
 
-/// Иконка плитки файла; `None` — плитка показывает превью или заглушку по типу.
+/// Пиктограмма категории ресурса. Для Other конкретный файл уточняет редактор,
+/// не расширяя контракт AssetKind для скриптов/загрузчиков движка.
 pub fn file_icon(kind: AssetKind) -> Option<&'static str> {
-    match kind {
-        AssetKind::Scene => Some("Folders/scene"),
-        AssetKind::Prefab => Some("prefab"),
-        AssetKind::Ui => Some("ui-canvas"),
-        AssetKind::Script => Some("script"),
-        AssetKind::Texture | AssetKind::Hdr => Some("texture"),
-        AssetKind::CameraSettings => Some("camera-settings"),
-        AssetKind::PostProcess => Some("camera-settings"),
-        AssetKind::Material => Some("material"),
-        AssetKind::Shader => Some("shader"),
-        AssetKind::Model => Some("3d-model"),
-        _ => None,
+    Some(match kind {
+        AssetKind::Scene => "Folders/scene",
+        AssetKind::Prefab => "prefab",
+        AssetKind::Ui => "ui-canvas",
+        AssetKind::Script => "script",
+        AssetKind::Texture => "texture",
+        AssetKind::Hdr => "hdr-environment",
+        AssetKind::CameraSettings => "camera-settings",
+        AssetKind::PostProcess => "post-process-volume",
+        AssetKind::Material => "material",
+        AssetKind::Shader => "shader",
+        AssetKind::ScreenShader => "screen-shader",
+        AssetKind::PhysicsMaterial => "physics-material",
+        AssetKind::Audio => "audio-file",
+        AssetKind::Terrain => "terrain",
+        AssetKind::Model => "3d-model",
+        AssetKind::Other => return None,
+    })
+}
+
+/// Один выбор для Project, Inspector и системного drag-and-drop. Размер/наличие
+/// файла не опрашивается: список и карточку перетаскивания рисуем каждый кадр.
+pub fn project_file_icon(path: &str) -> &'static str {
+    if let Some(icon) = file_icon(AssetKind::of(path)) {
+        return icon;
     }
+    if crate::image_convert::is_convertible(path) {
+        return "texture";
+    }
+    if engine_project::SplashMedia::from_path(path) == Some(engine_project::SplashMedia::Video) {
+        return "animation-clip";
+    }
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default();
+    for (extension, icon) in [
+        ("rveacoustic", "acoustic-material"),
+        ("rveacoustics", "acoustic-probes"),
+        ("rvepadpreset", "pad-preset"),
+        ("rvetchunk", "terrain"),
+        ("rveprefabs", "prefab"),
+        ("rveproject", "project-settings"),
+        ("rves", "project-settings"),
+        ("cube", "color-lut"),
+        ("ttf", "font"),
+        ("otf", "font"),
+        ("rs", "script"),
+    ] {
+        if ext.eq_ignore_ascii_case(extension) {
+            return icon;
+        }
+    }
+    "file"
 }
 
 /// Иконка заголовка Lua- и Rust-скрипта в Inspector.
@@ -98,34 +140,37 @@ pub const TOOL_ICONS: [&str; 6] = [
     "grid-snap",
 ];
 
-/// Иконка в заголовке компонента Inspector; `None` — заголовок без иконки.
-pub fn component_icon(kind: ComponentKind) -> Option<&'static str> {
+/// Каждый поддерживаемый компонент Inspector имеет узнаваемую пиктограмму.
+pub fn component_icon(kind: ComponentKind) -> &'static str {
     match kind {
-        ComponentKind::Transform => Some("rve-gizmo-cube"),
-        ComponentKind::Camera => Some("camera"),
-        ComponentKind::MeshRenderer => Some("mesh-renderer"),
-        ComponentKind::DirectionalLight => Some("directional-light"),
-        ComponentKind::PointLight => Some("point-light"),
-        ComponentKind::SpotLight => Some("spot-light"),
-        ComponentKind::Collider => Some("collider"),
-        ComponentKind::RigidBody => Some("rigidbody"),
-        ComponentKind::CharacterController => Some("character-controller"),
-        ComponentKind::AudioSource => Some("audio-component"),
-        ComponentKind::AudioZone => Some("audio-component"),
-        ComponentKind::AcousticShape | ComponentKind::AcousticProbes => Some("audio-component"),
-        ComponentKind::Animator => Some("animation-controller"),
-        ComponentKind::ParticleEmitter => Some("particle-system"),
-        ComponentKind::NetworkIdentity => Some("network-identity"),
-        ComponentKind::NetworkTransform => Some("network-transform"),
-        ComponentKind::UiCanvas => Some("ui-canvas"),
-        ComponentKind::Terrain | ComponentKind::LodGroup | ComponentKind::Environment => None,
+        ComponentKind::Transform => "rve-gizmo-cube",
+        ComponentKind::Camera => "camera",
+        ComponentKind::MeshRenderer => "mesh-renderer",
+        ComponentKind::DirectionalLight => "directional-light",
+        ComponentKind::PointLight => "point-light",
+        ComponentKind::SpotLight => "spot-light",
+        ComponentKind::Collider => "collider",
+        ComponentKind::RigidBody => "rigidbody",
+        ComponentKind::CharacterController => "character-controller",
+        ComponentKind::AudioSource => "audio-component",
+        ComponentKind::AudioZone => "audio-zone",
+        ComponentKind::AcousticShape => "acoustic-shape",
+        ComponentKind::AcousticProbes => "acoustic-probes",
+        ComponentKind::Animator => "animation-controller",
+        ComponentKind::ParticleEmitter => "particle-system",
+        ComponentKind::NetworkIdentity => "network-identity",
+        ComponentKind::NetworkTransform => "network-transform",
+        ComponentKind::UiCanvas => "ui-canvas",
+        ComponentKind::Terrain => "terrain",
+        ComponentKind::LodGroup => "lod-group",
+        ComponentKind::Environment => "environment",
     }
 }
 
 /// Иконка строки Hierarchy по компонентам объекта. При нескольких компонентах
 /// побеждает первый: камера, свет (направленный, точечный, прожектор), Mesh Renderer.
-/// Объект только с Transform получает `empty-object`; с другими компонентами — `None`.
-pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
+/// Затем выбирается компонент или скрипт, а чистый Transform остаётся пустым объектом.
+pub fn object_icon(object: &SceneObject) -> &'static str {
     // Полное деструктурирование: новый компонент SceneObject не скомпилируется,
     // пока не решено, делает ли он объект непустым.
     let SceneObject {
@@ -163,36 +208,60 @@ pub fn object_icon(object: &SceneObject) -> Option<&'static str> {
         keep_on_load: _,
     } = object;
     if camera.is_some() {
-        Some("camera")
-    } else if directional_light.is_some() {
-        Some("directional-light")
-    } else if point_light.is_some() {
-        Some("point-light")
-    } else if spot_light.is_some() {
-        Some("spot-light")
-    } else if mesh_renderer.is_some() {
-        Some("mesh-cube")
-    } else if lod_group.is_none()
-        && environment.is_none()
-        && collider.is_none()
-        && rigid_body.is_none()
-        && character_controller.is_none()
-        && audio_source.is_none()
-        && audio_zone.is_none()
-        && acoustic_shape.is_none()
-        && acoustic_probes.is_none()
-        && animator.is_none()
-        && particle_emitter.is_none()
-        && network_identity.is_none()
-        && network_transform.is_none()
-        && terrain.is_none()
-        && ui_canvas.is_none()
-        && lite_scripts.is_empty()
-        && heavy_scripts.is_empty()
-    {
-        Some("empty-object")
+        return "camera";
+    }
+    if directional_light.is_some() {
+        return "directional-light";
+    }
+    if point_light.is_some() {
+        return "point-light";
+    }
+    if spot_light.is_some() {
+        return "spot-light";
+    }
+    if mesh_renderer.is_some() {
+        return "mesh-cube";
+    }
+    if let Some(collider) = collider {
+        return if collider.trigger {
+            "trigger-volume"
+        } else {
+            match collider.shape {
+                ColliderShape::Sphere => "sphere-collider",
+                ColliderShape::Capsule => "capsule-collider",
+                ColliderShape::Box | ColliderShape::ConvexMesh | ColliderShape::TriangleMesh => {
+                    "collider"
+                }
+            }
+        };
+    }
+    for (present, kind) in [
+        (terrain.is_some(), ComponentKind::Terrain),
+        (environment.is_some(), ComponentKind::Environment),
+        (lod_group.is_some(), ComponentKind::LodGroup),
+        (rigid_body.is_some(), ComponentKind::RigidBody),
+        (
+            character_controller.is_some(),
+            ComponentKind::CharacterController,
+        ),
+        (audio_source.is_some(), ComponentKind::AudioSource),
+        (audio_zone.is_some(), ComponentKind::AudioZone),
+        (acoustic_shape.is_some(), ComponentKind::AcousticShape),
+        (acoustic_probes.is_some(), ComponentKind::AcousticProbes),
+        (animator.is_some(), ComponentKind::Animator),
+        (particle_emitter.is_some(), ComponentKind::ParticleEmitter),
+        (network_identity.is_some(), ComponentKind::NetworkIdentity),
+        (network_transform.is_some(), ComponentKind::NetworkTransform),
+        (ui_canvas.is_some(), ComponentKind::UiCanvas),
+    ] {
+        if present {
+            return component_icon(kind);
+        }
+    }
+    if lite_scripts.is_empty() && heavy_scripts.is_empty() {
+        "empty-object"
     } else {
-        None
+        SCRIPT_ICON
     }
 }
 
@@ -205,6 +274,76 @@ pub struct IconCache {
 }
 
 impl IconCache {
+    fn button_image(&self, ui: &egui::Ui, name: &str, label: &str) -> Option<egui::Image<'static>> {
+        self.get(name).map(|texture| {
+            // Рисунок в строке 16pt; не уменьшаем саму область нажатия.
+            let side = (ui.spacing().interact_size.y - 4.0).clamp(10.0, 16.0);
+            egui::Image::new(egui::load::SizedTexture::new(
+                texture,
+                egui::Vec2::splat(side),
+            ))
+            .alt_text(label)
+        })
+    }
+
+    pub fn button<'a>(&self, ui: &egui::Ui, name: &str, label: &'a str) -> egui::Button<'a> {
+        egui::Button::opt_image_and_text(self.button_image(ui, name, label), Some(label.into()))
+    }
+
+    /// Для компактной навигации и транспорта: прежняя текстовая кнопка доступна
+    /// до загрузки текстур. Смысл передаётся также подсказке и accessibility API.
+    pub fn compact(
+        &self,
+        ui: &mut egui::Ui,
+        name: &str,
+        fallback: &str,
+        label: &str,
+        enabled: bool,
+        selected: Option<bool>,
+    ) -> egui::Response {
+        let mut button = match self.button_image(ui, name, label) {
+            Some(image) => {
+                egui::Button::image(image).min_size(egui::Vec2::splat(ui.spacing().interact_size.y))
+            }
+            None => egui::Button::new(fallback),
+        };
+        if let Some(selected) = selected {
+            button = button.selected(selected);
+        }
+        let response = ui.add_enabled(enabled, button);
+        response.widget_info(|| match selected {
+            Some(selected) => egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                response.enabled(),
+                selected,
+                label,
+            ),
+            None => egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label),
+        });
+        response.on_hover_text(label)
+    }
+
+    /// Тест ручного ввода с теми же RGBA, что в renderer; handle удерживает текстуру
+    /// до последнего кадра теста. Производственная загрузка остаётся в UiBridge.
+    #[cfg(test)]
+    pub(crate) fn load_test_texture(
+        &mut self,
+        ctx: &egui::Context,
+        name: &'static str,
+    ) -> egui::TextureHandle {
+        let source = SOURCES.iter().find(|icon| icon.name == name).unwrap();
+        let handle = ctx.load_texture(
+            name,
+            egui::ColorImage::from_rgba_premultiplied(
+                [source.width as usize, source.height as usize],
+                source.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+        self.textures.insert(name, handle.id());
+        handle
+    }
+
     /// Загружает все иконки в GPU при первом вызове; вызывается до построения UI.
     pub fn upload(
         &mut self,
@@ -289,105 +428,101 @@ mod tests {
     }
 
     #[test]
-    fn component_and_file_icons_are_in_the_generated_list() {
-        assert_eq!(
-            component_icon(ComponentKind::Transform),
-            Some("rve-gizmo-cube")
-        );
-        assert_eq!(component_icon(ComponentKind::Camera), Some("camera"));
-        assert_eq!(
-            component_icon(ComponentKind::MeshRenderer),
-            Some("mesh-renderer")
-        );
-        assert_eq!(
-            component_icon(ComponentKind::DirectionalLight),
-            Some("directional-light")
-        );
-        assert_eq!(
-            component_icon(ComponentKind::PointLight),
-            Some("point-light")
-        );
-        assert_eq!(component_icon(ComponentKind::SpotLight), Some("spot-light"));
-        assert_eq!(component_icon(ComponentKind::Collider), Some("collider"));
-        assert_eq!(
-            component_icon(ComponentKind::AudioSource),
-            Some("audio-component")
-        );
-        assert_eq!(
-            component_icon(ComponentKind::NetworkIdentity),
-            Some("network-identity")
-        );
-        assert_eq!(
-            component_icon(ComponentKind::NetworkTransform),
-            Some("network-transform")
-        );
-        assert_eq!(component_icon(ComponentKind::RigidBody), Some("rigidbody"));
-        assert_eq!(
-            component_icon(ComponentKind::CharacterController),
-            Some("character-controller")
-        );
-        assert_eq!(
-            component_icon(ComponentKind::Animator),
-            Some("animation-controller")
-        );
-        assert_eq!(
-            component_icon(ComponentKind::ParticleEmitter),
-            Some("particle-system")
-        );
-        assert_eq!(component_icon(ComponentKind::UiCanvas), Some("ui-canvas"));
-        assert_eq!(component_icon(ComponentKind::LodGroup), None);
-        assert_eq!(
-            file_icon(AssetKind::CameraSettings),
-            Some("camera-settings")
-        );
-        assert_eq!(file_icon(AssetKind::Scene), Some("Folders/scene"));
-        assert_eq!(file_icon(AssetKind::Prefab), Some("prefab"));
-        assert_eq!(file_icon(AssetKind::Texture), Some("texture"));
-        assert_eq!(file_icon(AssetKind::Model), Some("3d-model"));
-        assert_eq!(file_icon(AssetKind::Material), Some("material"));
-        assert_eq!(file_icon(AssetKind::Shader), Some("shader"));
-        let components = [
-            ComponentKind::Transform,
-            ComponentKind::Camera,
-            ComponentKind::MeshRenderer,
-            ComponentKind::LodGroup,
-            ComponentKind::DirectionalLight,
-            ComponentKind::PointLight,
-            ComponentKind::SpotLight,
-            ComponentKind::Environment,
-            ComponentKind::Collider,
-            ComponentKind::RigidBody,
-            ComponentKind::CharacterController,
-            ComponentKind::AudioSource,
-            ComponentKind::AudioZone,
-            ComponentKind::AcousticShape,
-            ComponentKind::AcousticProbes,
-            ComponentKind::Animator,
-            ComponentKind::ParticleEmitter,
-            ComponentKind::NetworkIdentity,
-            ComponentKind::NetworkTransform,
-            ComponentKind::UiCanvas,
+    fn every_project_mapping_uses_an_embedded_icon_and_keeps_the_generic_fallback() {
+        for (path, icon) in [
+            ("a.rvescene", "Folders/scene"),
+            ("a.rveprefab", "prefab"),
+            ("a.rveui", "ui-canvas"),
+            ("a.PnG", "texture"),
+            ("source.EXR", "texture"),
+            ("source.jpg", "texture"),
+            ("source.tif", "texture"),
+            ("splash.MOV", "animation-clip"),
+            ("splash.M4V", "animation-clip"),
+            ("splash.mp4", "animation-clip"),
+            ("splash.webm", "file"),
+            ("a.HDR", "hdr-environment"),
+            ("a.FBX", "3d-model"),
+            ("a.lua", "script"),
+            ("a.RS", "script"),
+            ("a.rveterrain", "terrain"),
+            ("a.rvetchunk", "terrain"),
+            ("a.camerasettings", "camera-settings"),
+            ("a.postprocess", "post-process-volume"),
+            ("a.GLSL", "screen-shader"),
+            ("a.rvephysmat", "physics-material"),
+            ("a.RVEMAT", "material"),
+            ("a.rveshader", "shader"),
+            ("a.wav", "audio-file"),
+            ("a.ogg", "audio-file"),
+            ("a.rvesound", "audio-file"),
+            ("a.RVEACOUSTIC", "acoustic-material"),
+            ("a.rveacoustics", "acoustic-probes"),
+            ("a.rvepadpreset", "pad-preset"),
+            ("a.cube", "color-lut"),
+            ("a.ttf", "font"),
+            ("a.otf", "font"),
+            ("a.rveproject", "project-settings"),
+            ("a.rves", "project-settings"),
+            ("a.rveprefabs", "prefab"),
+            ("jpg.folder/untyped", "file"),
+            ("unknown.zz", "file"),
+            ("no-extension", "file"),
+        ] {
+            assert_eq!(project_file_icon(path), icon, "{path}");
+            assert!(SOURCES.iter().any(|s| s.name == icon), "{icon}");
+        }
+    }
+
+    #[test]
+    fn every_tool_and_inspector_component_has_a_registered_icon() {
+        use ComponentKind::*;
+        let all = [
+            Transform,
+            Terrain,
+            Camera,
+            MeshRenderer,
+            LodGroup,
+            DirectionalLight,
+            PointLight,
+            SpotLight,
+            Environment,
+            Collider,
+            RigidBody,
+            CharacterController,
+            AudioSource,
+            AudioZone,
+            AcousticShape,
+            AcousticProbes,
+            Animator,
+            ParticleEmitter,
+            NetworkIdentity,
+            NetworkTransform,
+            UiCanvas,
         ];
-        let icons = components
-            .into_iter()
-            .filter_map(component_icon)
-            .chain(file_icon(AssetKind::Scene))
-            .chain(file_icon(AssetKind::Prefab))
-            .chain(file_icon(AssetKind::Ui))
-            .chain(file_icon(AssetKind::Script))
-            .chain(file_icon(AssetKind::Texture))
-            .chain(TOOL_ICONS)
-            .chain([SCRIPT_ICON])
-            .chain(file_icon(AssetKind::CameraSettings))
-            .chain(file_icon(AssetKind::Material))
-            .chain(file_icon(AssetKind::Shader))
-            .chain(file_icon(AssetKind::Model))
-            .chain(object_icon(&SceneObject {
-                mesh_renderer: Some(mesh_renderer()),
-                ..SceneObject::default()
-            }));
-        for icon in icons {
-            assert!(SOURCES.iter().any(|source| source.name == icon), "{icon}");
+        let mut component_names = std::collections::HashSet::new();
+        for kind in all {
+            let icon = component_icon(kind);
+            assert!(
+                component_names.insert(icon),
+                "ambiguous component: {kind:?}"
+            );
+            assert!(SOURCES.iter().any(|s| s.name == icon), "{icon}");
+        }
+        for icon in TOOL_ICONS.into_iter().chain([
+            "nav-up",
+            "nav-back",
+            "nav-forward",
+            "bake-acoustics",
+            "play",
+            "pause",
+            "stop",
+            "copy",
+            "clear",
+            "pin",
+            SCRIPT_ICON,
+        ]) {
+            assert!(SOURCES.iter().any(|s| s.name == icon), "{icon}");
         }
     }
 
@@ -399,25 +534,25 @@ mod tests {
             parent: Some("root".to_owned()),
             ..SceneObject::default()
         };
-        assert_eq!(object_icon(&empty), Some("empty-object"));
+        assert_eq!(object_icon(&empty), "empty-object");
         assert!(SOURCES.iter().any(|source| source.name == "empty-object"));
         let with_collider = SceneObject {
             collider: Some(Default::default()),
             ..empty.clone()
         };
-        assert_eq!(object_icon(&with_collider), None);
+        assert_eq!(object_icon(&with_collider), "collider");
         let with_audio = SceneObject {
             audio_source: Some(engine_scene::AudioSourceComponent::with_clip(
                 VirtualPath::parse("/audio/jump.wav").unwrap(),
             )),
             ..empty.clone()
         };
-        assert_eq!(object_icon(&with_audio), None);
+        assert_eq!(object_icon(&with_audio), "audio-component");
         let with_zone = SceneObject {
             audio_zone: Some(engine_scene::AudioZoneComponent::default()),
             ..empty.clone()
         };
-        assert_eq!(object_icon(&with_zone), None);
+        assert_eq!(object_icon(&with_zone), "audio-zone");
         let with_ui = SceneObject {
             ui_canvas: Some(engine_scene::UiCanvasComponent {
                 document: VirtualPath::parse("/ui/hud.rveui").unwrap(),
@@ -426,7 +561,7 @@ mod tests {
             }),
             ..empty.clone()
         };
-        assert_eq!(object_icon(&with_ui), None);
+        assert_eq!(object_icon(&with_ui), "ui-canvas");
         let with_script = SceneObject {
             lite_scripts: vec![engine_scene::LiteScript {
                 path: VirtualPath::parse("/scripts/spin.lua").unwrap(),
@@ -435,23 +570,44 @@ mod tests {
             }],
             ..empty
         };
-        assert_eq!(object_icon(&with_script), None);
+        assert_eq!(object_icon(&with_script), "script");
     }
 
     #[test]
     fn object_icon_prefers_camera_then_lights_then_mesh() {
         let mut object = SceneObject::default();
-        assert_eq!(object_icon(&object), Some("empty-object"));
+        assert_eq!(object_icon(&object), "empty-object");
         object.mesh_renderer = Some(mesh_renderer());
-        assert_eq!(object_icon(&object), Some("mesh-cube"));
+        assert_eq!(object_icon(&object), "mesh-cube");
         object.spot_light = Some(Default::default());
-        assert_eq!(object_icon(&object), Some("spot-light"));
+        assert_eq!(object_icon(&object), "spot-light");
         object.point_light = Some(Default::default());
-        assert_eq!(object_icon(&object), Some("point-light"));
+        assert_eq!(object_icon(&object), "point-light");
         object.directional_light = Some(default_light());
-        assert_eq!(object_icon(&object), Some("directional-light"));
+        assert_eq!(object_icon(&object), "directional-light");
         object.camera = Some(Default::default());
-        assert_eq!(object_icon(&object), Some("camera"));
+        assert_eq!(object_icon(&object), "camera");
+    }
+
+    #[test]
+    fn collider_variants_and_trigger_are_recognizable_in_hierarchy() {
+        for (shape, trigger, expected) in [
+            (ColliderShape::Box, false, "collider"),
+            (ColliderShape::Sphere, false, "sphere-collider"),
+            (ColliderShape::Capsule, false, "capsule-collider"),
+            (ColliderShape::Sphere, true, "trigger-volume"),
+        ] {
+            let object = SceneObject {
+                collider: Some(engine_scene::ColliderComponent {
+                    shape,
+                    trigger,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(object_icon(&object), expected);
+            assert!(SOURCES.iter().any(|s| s.name == expected));
+        }
     }
 
     #[test]

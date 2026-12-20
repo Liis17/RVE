@@ -1,10 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Empty Object — outlined cube">
-  <!-- Neutral outline for an empty GameObject in the RVE hierarchy. -->
-  <g fill="none" stroke="#ADB6C1" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round">
-    <!-- upper isometric rhombus -->
-    <path d="M32 11.5 50 22 32 32.4 14 22Z"/>
-    <!-- three vertical edges -->
-    <path d="M14 22V43L32 53.5 50 43V22"/>
-    <path d="M32 32.4V53.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Empty Object">
+  <g fill="none" stroke="#778799" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9.2 4h-5v5m10.6-5h5v5M4.2 15v5h5m10.6-5v5h-5"/>
+    <circle cx="12" cy="12" r="1.9" fill="#778799" stroke="none"/>
   </g>
 </svg>

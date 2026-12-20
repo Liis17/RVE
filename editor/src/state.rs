@@ -259,6 +259,8 @@ impl Default for PadTestSettings {
 
 pub struct EditorState {
     pub dock_pins: crate::layout::DockPins,
+    /// Native alpha is effective and this frame has an open, split main dock.
+    pub(crate) backdrop_dock_gaps: bool,
     pub ui_document: Option<crate::ui_editor::CanvasEditor>,
     pub ui_pending_path: Option<String>,
     pub ui_editor_requested: bool,
@@ -448,6 +450,7 @@ impl EditorState {
     pub fn new(scripts_path: Option<PathBuf>) -> Self {
         Self {
             dock_pins: Default::default(),
+            backdrop_dock_gaps: false,
             ui_document: None,
             ui_pending_path: None,
             ui_editor_requested: false,

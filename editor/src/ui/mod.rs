@@ -1,11 +1,13 @@
 //! Панели и диалоги редактора.
 
+pub(crate) mod appearance;
 pub mod asset_inspector;
 pub mod console;
 mod debug_view;
 pub mod game_view;
 pub mod hierarchy;
 pub mod inspector;
+mod material_form;
 pub mod material_preview;
 pub mod pad_presets;
 mod player_build;
@@ -36,16 +38,17 @@ pub(crate) fn editor_context() -> egui::Context {
     ctx
 }
 
-/// Единый цвет выделения элементов Project и Hierarchy, не меняет тему остальных панелей.
+/// Исходный цвет выделения Project/Hierarchy и независимой рамки активной панели.
 const ITEM_SELECTION: egui::Color32 = egui::Color32::from_rgb(0x70, 0x4b, 0x34);
 
 fn paint_marquee(ui: &egui::Ui, rect: egui::Rect) {
+    let fill = appearance::item_fill(ui.ctx());
     ui.painter()
-        .rect_filled(rect, 0.0, ITEM_SELECTION.gamma_multiply(0.3));
+        .rect_filled(rect, 0.0, fill.gamma_multiply(0.3));
     ui.painter().rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0, ITEM_SELECTION),
+        egui::Stroke::new(1.0, fill),
         egui::StrokeKind::Inside,
     );
 }
@@ -138,7 +141,13 @@ pub(super) fn scene_camera_input(
 }
 
 fn focus_border_stroke(appearance: crate::settings::AppearanceSettings) -> egui::Stroke {
-    egui::Stroke::new(appearance.focus_border, ITEM_SELECTION)
+    egui::Stroke::new(
+        appearance.focus_border,
+        appearance
+            .focus_border_color
+            .map(appearance::rgb)
+            .unwrap_or(ITEM_SELECTION),
+    )
 }
 
 pub fn show_with_mcp(
@@ -235,6 +244,10 @@ fn show_workspace(
     toolbar::show_with_mcp(ui, state, dock, preferences, mcp_settings);
     show_status_bar(ui, state);
 
+    state.backdrop_dock_gaps = preferences.shows_dock_gaps()
+        && state.project.is_some()
+        && dock.main_surface().iter().any(egui_dock::Node::is_parent)
+        && !state.player_build_modal_open();
     if state.project.is_none() {
         egui::CentralPanel::default().show(ui, |ui| show_welcome(ui, state));
     } else {

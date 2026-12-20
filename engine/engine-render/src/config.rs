@@ -13,6 +13,9 @@ pub struct RendererConfig {
     pub upscalers: UpscalerConfig,
     /// NVIDIA Reflex через `VK_NV_low_latency2`; без поддержки устройством работает как `Off`.
     pub low_latency: LowLatencyMode,
+    /// Opt in to premultiplied compositing on an alpha-capable 8-bit window swapchain.
+    /// Unsupported surfaces retain the ordinary presentation path. The caller still owns the clear color.
+    pub premultiplied_window_alpha: bool,
 }
 
 /// Optional vendor runtime configuration for temporal upscalers.

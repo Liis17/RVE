@@ -1,8 +1,9 @@
 //! Inspector for files and folders selected in Project: materials and shaders, physics
 //! materials, camera settings, post-processing and a summary with actions for other assets.
 
+use super::material_form as form;
 use crate::assets_fs::AssetKind;
-use crate::icons::{file_icon, folder_icon};
+use crate::icons::{file_icon, folder_icon, project_file_icon};
 use crate::materials::{material_to_toml_value, shader_schema, sorted_paths};
 use crate::project::OpenProject;
 use crate::state::{Action, AssetDrag, EditorState};
@@ -526,7 +527,7 @@ fn note_terrain_response(response: &egui::Response, changed: &mut bool, finished
 fn asset_header(ui: &mut egui::Ui, state: &EditorState, path: &str, kind: AssetKind) {
     let name = path.rsplit('/').next().unwrap_or(path);
     ui.horizontal(|ui| {
-        if let Some(texture) = file_icon(kind).and_then(|icon| state.icons.get(icon)) {
+        if let Some(texture) = state.icons.get(project_file_icon(path)) {
             let size = ui.spacing().interact_size.y * 1.5;
             ui.image(egui::load::SizedTexture::new(
                 texture,
@@ -1020,8 +1021,12 @@ fn combine_label(mode: CombineMode) -> &'static str {
 }
 
 pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
-    ui.heading("Material");
-    ui.label(path);
+    form::show(ui, |ui| material_fields(ui, state, path));
+}
+
+fn material_fields(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
+    let icon = file_icon(AssetKind::Material).and_then(|name| state.icons.get(name));
+    form::header(ui, path, file_name(path), icon);
     if let Some(cached) = state.materials.material(path).cloned() {
         if let Some(error) = &cached.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -1030,11 +1035,11 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
             return;
         };
         let mut changed = false;
-        ui.horizontal(|ui| {
-            if ui.button("Open in Editor").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(form::action("Open in Editor")).clicked() {
                 open_external(state, path);
             }
-            if ui.button("Preview").clicked() {
+            if ui.add(form::action("Preview")).clicked() {
                 request_preview(state, path);
             }
             for (label, redo) in [("Undo material", false), ("Redo material", true)] {
@@ -1042,7 +1047,7 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
                     .add_enabled(
                         cached.draft.is_none()
                             && state.materials.history_value(path, redo).is_some(),
-                        egui::Button::new(label),
+                        form::action(label),
                     )
                     .clicked()
                 {
@@ -1058,11 +1063,13 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
         {
             material = updated.clone();
         }
-        ui.separator();
+        form::section(ui, "Surface");
         let shader_paths = sorted_paths(state.materials.shader_paths().map(str::to_owned));
         let mut shader = material.shader.clone();
-        dotted_row(ui, "Shader", |ui| {
+        form::row(ui, "Shader", 115.0, |ui| {
             egui::ComboBox::from_id_salt(("material-shader", path))
+                .width(ui.available_width().clamp(1.0, 182.0))
+                .truncate()
                 .selected_text(
                     shader
                         .as_ref()
@@ -1079,15 +1086,23 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
                             );
                         }
                     }
-                });
+                })
+                .response
+                .on_hover_text(
+                    shader
+                        .as_ref()
+                        .map_or("Lit (built-in)", |value| value.as_str()),
+                );
         });
         if shader != material.shader {
             material.shader = shader;
             changed = true;
         }
         let before = material.alpha_mode;
-        dotted_row(ui, "Alpha Mode", |ui| {
+        form::row(ui, "Alpha Mode", 100.0, |ui| {
             egui::ComboBox::from_id_salt(("material-alpha", path))
+                .width(ui.available_width().clamp(1.0, 182.0))
+                .truncate()
                 .selected_text(alpha_label(&material.alpha_mode))
                 .show_ui(ui, |ui| {
                     for mode in [
@@ -1101,7 +1116,7 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
         });
         changed |= before != material.alpha_mode;
         if material.alpha_mode == MaterialAlphaMode::Mask {
-            changed |= dotted_row(ui, "Alpha Cutoff", |ui| {
+            changed |= form::row(ui, "Alpha Cutoff", 55.0, |ui| {
                 ui.add(
                     egui::DragValue::new(&mut material.alpha_cutoff)
                         .range(0.0..=1.0)
@@ -1110,7 +1125,7 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
                 .changed()
             });
         }
-        changed |= dotted_row(ui, "Double Sided", |ui| {
+        changed |= form::row(ui, "Double Sided", 30.0, |ui| {
             ui.checkbox(&mut material.double_sided, "").changed()
         });
 
@@ -1124,8 +1139,7 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         let schema = shader_schema(selected_shader.and_then(|shader| shader.asset.as_ref()));
-        ui.separator();
-        ui.heading("Properties");
+        form::section(ui, "Properties");
         for (index, layout) in schema.properties.iter().enumerate() {
             let property = &layout.property;
             ui.push_id((path, "property", index), |ui| {
@@ -1139,12 +1153,17 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
                     .unwrap_or(toml::Value::Float(0.0));
                 let mut value = current;
                 let mut reset = false;
-                dotted_row(ui, &property.label, |ui| {
-                    if ui
-                        .small_button("↺")
-                        .on_hover_text("Reset to default")
-                        .clicked()
-                    {
+                let field_min = match property.kind {
+                    ShaderPropertyKind::Texture => 146.0,
+                    ShaderPropertyKind::Vec2 => 120.0,
+                    ShaderPropertyKind::Vec3 | ShaderPropertyKind::Vec4 => 184.0,
+                    _ if schema.builtin_lit && matches!(key, "wetness" | "ripple_strength") => {
+                        150.0
+                    }
+                    _ => 74.0,
+                };
+                form::row(ui, &property.label, field_min, |ui| {
+                    if form::reset(ui, "Reset to default").clicked() {
                         reset = true;
                     }
                     if property_widget(ui, property, &mut value, state, schema.builtin_lit) {
@@ -1160,11 +1179,8 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
                 });
                 if property.kind == ShaderPropertyKind::Texture {
                     let mut scale = material.texture_scales.get(key).copied().unwrap_or(1.0);
-                    dotted_row(ui, "Texture Scale", |ui| {
-                        let reset_scale = ui
-                            .small_button("↺")
-                            .on_hover_text("Reset texture scale to 1")
-                            .clicked();
+                    form::row(ui, "Texture Scale", 72.0, |ui| {
+                        let reset_scale = form::reset(ui, "Reset texture scale to 1").clicked();
                         let response = ui
                             .add(
                                 egui::DragValue::new(&mut scale)
@@ -1210,9 +1226,9 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
             .cloned()
             .collect::<Vec<_>>();
         if !unused.is_empty() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Unused properties: {}", unused.len()));
-                if ui.button("Remove unused").clicked() {
+                if ui.add(form::action("Remove unused")).clicked() {
                     for key in &unused {
                         material.properties.remove(key);
                     }
@@ -1242,37 +1258,6 @@ pub(super) fn show_material(ui: &mut egui::Ui, state: &mut EditorState, path: &s
             "Материал ещё не загружен в библиотеку.",
         );
     }
-}
-
-/// Строка Inspector: подпись слева, поля у правого края, между ними пунктир.
-/// `add` работает в раскладке справа налево: первый добавленный виджет стоит правее всех.
-fn dotted_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.horizontal(|ui| {
-        let label = ui.label(label);
-        let fields = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // The floating scrollbar hit-tests its full width even when collapsed.
-            let scroll = ui.spacing().scroll;
-            if scroll.floating {
-                ui.add_space(scroll.bar_width + scroll.bar_outer_margin);
-            }
-            add(ui)
-        });
-        let gap = ui.spacing().item_spacing.x;
-        let left = label.rect.right() + gap;
-        let right = fields.response.rect.left() - gap;
-        if right > left {
-            let y = label.rect.center().y;
-            let color = ui.visuals().weak_text_color().gamma_multiply(0.5);
-            ui.painter().extend(egui::Shape::dashed_line(
-                &[egui::pos2(left, y), egui::pos2(right, y)],
-                egui::Stroke::new(1.0, color),
-                3.0,
-                3.0,
-            ));
-        }
-        fields.inner
-    })
-    .inner
 }
 
 const TEXTURE_TILE: f32 = 64.0;
@@ -1352,22 +1337,7 @@ fn texture_field(
     } else {
         file_name(current)
     };
-    let button = match thumbnail {
-        Some(texture) => egui::Button::image_and_text(
-            egui::load::SizedTexture::new(texture, egui::vec2(16.0, 16.0)),
-            name,
-        ),
-        None => egui::Button::new(name),
-    };
-    let field = ui
-        .add_sized(
-            [
-                ui.available_width().min(180.0),
-                ui.spacing().interact_size.y,
-            ],
-            button.sense(egui::Sense::click_and_drag()),
-        )
-        .on_hover_text(if current.is_empty() { "None" } else { current });
+    let field = form::texture_button(ui, name, thumbnail).on_hover_text(name_or_path(current));
     let mut next = None;
     if let Some(valid) = field
         .dnd_hover_payload::<AssetDrag>()
@@ -1478,6 +1448,9 @@ fn property_widget(
                 .filter(|number| number.is_finite())
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
+            ui.spacing_mut().slider_width =
+                (ui.available_width() - ui.spacing().interact_size.x - ui.spacing().item_spacing.x)
+                    .clamp(16.0, ui.spacing().slider_width);
             let changed = ui
                 .add(egui::Slider::new(&mut strength, 0.0..=1.0))
                 .changed();
@@ -1513,19 +1486,16 @@ fn property_widget(
                 let mut color = [values[0], values[1], values[2]];
                 egui::color_picker::color_edit_button_rgb(ui, &mut color);
                 values.copy_from_slice(&color);
+            } else if count > 1 {
+                form::vector(ui, &mut values);
             } else {
-                // Раскладка строки идёт справа налево: компоненты добавляются с конца.
-                for value in values.iter_mut().rev() {
-                    let mut drag = egui::DragValue::new(value).speed(0.01);
-                    if count == 1 {
-                        if let Some(min) = property.min {
-                            drag = drag.range(min..=property.max.unwrap_or(f32::MAX));
-                        } else if let Some(max) = property.max {
-                            drag = drag.range(f32::MIN..=max);
-                        }
-                    }
-                    ui.add(drag);
+                let mut drag = egui::DragValue::new(&mut values[0]).speed(0.01);
+                if let Some(min) = property.min {
+                    drag = drag.range(min..=property.max.unwrap_or(f32::MAX));
+                } else if let Some(max) = property.max {
+                    drag = drag.range(f32::MIN..=max);
                 }
+                ui.add(drag);
             }
             if values == old {
                 false
@@ -1727,16 +1697,23 @@ mod tests {
                                 egui::ScrollArea::vertical()
                                     .auto_shrink(false)
                                     .show(ui, |ui| {
-                                        controls =
-                                            Some(super::dotted_row(ui, "Texture Scale", |ui| {
-                                                let reset = ui.small_button("↺");
+                                        controls = Some(super::form::row(
+                                            ui,
+                                            "Texture Scale",
+                                            72.0,
+                                            |ui| {
+                                                let reset = super::form::reset(
+                                                    ui,
+                                                    "Reset texture scale to 1",
+                                                );
                                                 let number =
                                                     ui.add(egui::DragValue::new(&mut value));
                                                 if reset.clicked() {
                                                     value = 1.0;
                                                 }
                                                 (reset.rect, number.rect)
-                                            }));
+                                            },
+                                        ));
                                         ui.add_space(400.0); // overflow in this narrow Inspector
                                     });
                             shown = Some((area.inner_rect, area.state.offset.y));

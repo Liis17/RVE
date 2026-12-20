@@ -280,6 +280,8 @@ pub struct EditorApp {
     settings: Option<SettingsStore>,
     user_settings: UserSettings,
     preferences: Preferences,
+    #[cfg(windows)]
+    native_backdrop: Option<crate::window_backdrop::AppliedBackdrop>,
     mcp_host: McpHost,
     mcp_cli_enabled: bool,
     stored_mcp_enabled: bool,
@@ -336,6 +338,8 @@ impl EditorApp {
             settings: None,
             user_settings,
             preferences: Preferences::default(),
+            #[cfg(windows)]
+            native_backdrop: None,
             mcp_host: McpHost::default(),
             mcp_cli_enabled: false,
             stored_mcp_enabled: false,
@@ -402,6 +406,8 @@ impl EditorApp {
         let mut preferences = Preferences::default();
         preferences.set_ide(user.ide.clone());
         preferences.set_appearance(user.appearance);
+        let egui_ctx = ui::editor_context();
+        ui::appearance::set_accent(&egui_ctx, user.appearance.accent_color);
         Self {
             state,
             acoustic_bake: AcousticBakeManager::default(),
@@ -412,12 +418,14 @@ impl EditorApp {
             settings,
             user_settings: user,
             preferences,
+            #[cfg(windows)]
+            native_backdrop: None,
             mcp_host: McpHost::default(),
             mcp_cli_enabled: mcp,
             stored_mcp_enabled,
             initial_project: project,
             gpu: None,
-            egui_ctx: ui::editor_context(),
+            egui_ctx,
             egui_state: None,
             native_drag: Default::default(),
             console_overlay: ConsoleOverlay::default(),
@@ -2655,8 +2663,9 @@ impl EditorApp {
                 && console_open
                 && let Some(rect) = state.game_view.rect
             {
-                console_output =
-                    console_overlay.show(ui.ctx(), rect, &console_lines, &command_catalog);
+                console_output = ui::appearance::with_game_selection(ui.ctx(), || {
+                    console_overlay.show(ui.ctx(), rect, &console_lines, &command_catalog)
+                });
             }
             if console_output.toggled {
                 state.console_open = console_overlay.is_open();
@@ -2829,6 +2838,8 @@ impl EditorApp {
             .managed
             .apply_frees(&output.textures_delta, &mut gpu.renderer)?;
         output.textures_delta.clear();
+        #[cfg(windows)]
+        self.sync_native_backdrop();
 
         // Пропущенный кадр не показал обновление, поэтому он повторяется.
         // Сплешскрины идут при сессии на паузе, но им тоже нужны кадры.
@@ -2856,6 +2867,55 @@ impl EditorApp {
             self.repaint_at = Instant::now().checked_add(delay);
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn sync_native_backdrop(&mut self) {
+        use crate::window_backdrop::Effect;
+
+        if self.native_backdrop.is_none() {
+            return;
+        }
+        let Some(gpu) = &self.gpu else {
+            return;
+        };
+        let effect = match gpu.renderer.premultiplied_window_alpha() {
+            Some(true) => Effect::SystemMaterial,
+            Some(false) => Effect::UnsupportedSurface,
+            None => Effect::PendingSurface,
+        };
+        if effect == self.preferences.backdrop.effect {
+            return;
+        }
+        self.preferences.backdrop.effect = effect;
+        let device = &gpu.renderer.capabilities().device_name;
+        match effect {
+            Effect::SystemMaterial => {
+                self.state.log.info(format!(
+                    "Window backdrop: {} with premultiplied Vulkan alpha ({device}). Windows controls the visible effect.",
+                    self.preferences.backdrop.requested.label(),
+                ));
+            }
+            Effect::UnsupportedSurface => {
+                // The frame which changes swapchains is skipped; restore DWM before the
+                // next frame can paint the ordinary Solid shell.
+                if let Some(mut native) = self.native_backdrop.take()
+                    && let Err(error) = native.restore_original()
+                {
+                    self.state.log.push(
+                        LogLevel::Warn,
+                        format!("Could not restore the original native window backdrop: {error}"),
+                    );
+                }
+                self.state.log.push(
+                    LogLevel::Warn,
+                    format!(
+                        "Window backdrop: using Solid; {device} did not enable a premultiplied 8-bit Vulkan window swapchain."
+                    ),
+                );
+            }
+            _ => {}
+        }
     }
 
     fn drain_engine_log(&mut self) {
@@ -3131,6 +3191,11 @@ fn render_scene_frame(
     ui: &[UiPrimitive<'_>],
     game_ui: &[UiPrimitive<'_>],
 ) -> Result<(FrameStatus, bool), RenderError> {
+    let window_clear = if state.backdrop_dock_gaps {
+        [0.0; 4]
+    } else {
+        WINDOW_CLEAR
+    };
     let drawable = |view: crate::state::SceneViewInfo| {
         (view.visible && view.size[0] > 0 && view.size[1] > 0).then_some(view.size)
     };
@@ -3149,7 +3214,7 @@ fn render_scene_frame(
     if !capture::needs_scene_frame(scene_size.is_some(), game_size.is_some(), offscreen_capture)
         && preview_size.is_none()
     {
-        return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
+        return render_ui_only(renderer, ui, &[], window_clear).map(|status| (status, false));
     }
     let scene_material_drag = if state.is_playing() || scene_size.is_none() {
         None
@@ -3196,7 +3261,7 @@ fn render_scene_frame(
         placement_bounds,
     ) = {
         let Some(mut parts) = state.frame_parts() else {
-            return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
+            return render_ui_only(renderer, ui, &[], window_clear).map(|status| (status, false));
         };
         scene.sync_assets(
             renderer,
@@ -3343,7 +3408,7 @@ fn render_scene_frame(
                 play.restore_particle_dt(particle_dt);
             }
         }
-        return render_ui_only(renderer, ui, &[]).map(|status| (status, false));
+        return render_ui_only(renderer, ui, &[], window_clear).map(|status| (status, false));
     };
     let capture_camera = capture_frame
         .as_ref()
@@ -3583,7 +3648,7 @@ fn render_scene_frame(
         .any(|frame| {
             frame.debug_view == DebugView::Lit && renderer.draws_have_water_ripples(frame.draws)
         });
-    let result = renderer.render_frame_with_ui(&scenes, &primitives, WINDOW_CLEAR);
+    let result = renderer.render_frame_with_ui(&scenes, &primitives, window_clear);
     state.scene_pick_lod = scene_pick_lod;
     if result.is_ok() {
         scene.commit_motion_history();
@@ -3642,9 +3707,10 @@ fn render_ui_only(
     renderer: &mut Renderer,
     primitives: &[UiPrimitive<'_>],
     drawn: &[ViewportId],
+    window_clear: [f32; 4],
 ) -> Result<FrameStatus, RenderError> {
     let filtered = visible_primitives(primitives, drawn);
-    renderer.render_frame_with_ui(&[], &filtered, WINDOW_CLEAR)
+    renderer.render_frame_with_ui(&[], &filtered, window_clear)
 }
 
 impl WindowHandler for EditorApp {
@@ -3654,6 +3720,28 @@ impl WindowHandler for EditorApp {
 
     fn init(&mut self, window: Arc<Window>) -> bool {
         crate::editor_session::place_window(&window, self.user_settings.window_size);
+        #[cfg(windows)]
+        {
+            use crate::window_backdrop::{AppliedBackdrop, Effect, NativeError};
+
+            let mode = self.user_settings.appearance.window_backdrop;
+            self.preferences.backdrop.requested = mode;
+            match AppliedBackdrop::apply(&window, mode) {
+                Ok(applied) => self.native_backdrop = applied,
+                Err(error) => {
+                    self.preferences.backdrop.effect =
+                        if matches!(error, NativeError::Unsupported(_)) {
+                            Effect::UnsupportedWindows
+                        } else {
+                            Effect::NativeFailure
+                        };
+                    self.state.log.push(
+                        LogLevel::Warn,
+                        format!("Window backdrop: using Solid; {error}"),
+                    );
+                }
+            }
+        }
         let size = window.inner_size();
         let renderer = Renderer::new(
             Arc::clone(&window),
@@ -3667,6 +3755,8 @@ impl WindowHandler for EditorApp {
                     Some(BootstrapReflexMode::Off) | None => LowLatencyMode::Off,
                 },
                 pipeline_cache: self.pipeline_cache.clone(),
+                #[cfg(windows)]
+                premultiplied_window_alpha: self.native_backdrop.is_some(),
                 ..RendererConfig::default()
             },
         );
@@ -3700,6 +3790,8 @@ impl WindowHandler for EditorApp {
             game_ui: engine_ui::game::GameUi::default(),
         });
         self.window = Some(Arc::clone(&window));
+        #[cfg(windows)]
+        self.sync_native_backdrop();
         self.state
             .log
             .info(format!("RVE Editor {}", crate::VERSION));
@@ -3858,8 +3950,10 @@ impl WindowHandler for EditorApp {
         self.apply_ide_preference();
         let appearance = self.preferences.appearance();
         if self.user_settings.appearance != appearance {
+            ui::appearance::set_accent(&self.egui_ctx, appearance.accent_color);
             self.user_settings.appearance = appearance;
             self.save_settings();
+            window.request_redraw();
         }
         let previous_mcp_status = self.mcp_host.status().clone();
         self.mcp_host.apply_settings(
@@ -4048,6 +4142,10 @@ impl WindowHandler for EditorApp {
         // Renderer удерживает окно и освобождается до него.
         self.gpu = None;
         self.egui_state = None;
+        #[cfg(windows)]
+        {
+            self.native_backdrop = None;
+        }
         self.window = None;
     }
 

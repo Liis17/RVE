@@ -499,6 +499,17 @@ impl Renderer {
         self.swapchain_dirty = true;
     }
 
+    /// Whether the active swapchain honors the opt-in premultiplied window alpha.
+    /// `None` means requested, but no swapchain has been created yet (e.g. at zero size).
+    pub fn premultiplied_window_alpha(&self) -> Option<bool> {
+        if !self.config.premultiplied_window_alpha {
+            return Some(false);
+        }
+        self.swapchain
+            .as_ref()
+            .map(|swapchain| swapchain.premultiplied_window_alpha)
+    }
+
     fn instance(&self) -> Result<&ash::Instance, RenderError> {
         self.instance
             .as_ref()
