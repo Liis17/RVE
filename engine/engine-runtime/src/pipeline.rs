@@ -517,7 +517,7 @@ pub(crate) struct ScriptThreadConfig {
     pub interrupt: ScriptInterruptHandle,
     pub clock: Arc<dyn Clock>,
     pub background_tick_hz: u32,
-    /// Открывать ли геймпады (`gilrs`). `false` для выделенного сервера без окна: он не читает устройства ввода.
+    /// Открывать ли геймпады (SDL). `false` для выделенного сервера без окна: он не читает устройства ввода.
     pub gamepad_devices: bool,
     pub control_tx: Sender<ScriptControl>,
     pub control_rx: Receiver<ScriptControl>,

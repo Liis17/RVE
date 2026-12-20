@@ -25,7 +25,7 @@ use crate::viewport::picking::PickCache;
 use engine_animation::AnimationBridge;
 use engine_assets::Model;
 use engine_files::VirtualPath;
-use engine_input::GilrsBackend;
+use engine_input::GamepadBackend;
 use engine_render::DebugView;
 use engine_scene::{AntiAliasing, CameraSettings, World};
 use engine_script::{ParamSchema, ScriptInterruptHandle, ScriptLibrary};
@@ -266,7 +266,7 @@ pub struct EditorState {
     /// Действие, отложенное до выхода Play-процесса: выход или смена проекта.
     pub play_deferred: Option<Action>,
     /// The editor's gamepad backend, created by the first Play and kept across Play sessions.
-    pub gamepads: Option<GilrsBackend>,
+    pub gamepads: Option<GamepadBackend>,
     pub scripts_path: Option<PathBuf>,
     /// Недавние проекты из настроек пользователя, последний открытый — первым.
     pub recent_projects: Vec<PathBuf>,

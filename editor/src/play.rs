@@ -9,7 +9,7 @@ use engine_audio::{AudioBridge, AudioConfig, AudioEngine, AudioHandle};
 use engine_console::{CommandCatalog, CommandLine};
 use engine_files::VirtualPath;
 use engine_gui::paint::{UiImageData, UiPaint};
-use engine_input::{GamepadSnapshot, GamepadTuning, GilrsBackend, PadGate};
+use engine_input::{GamepadBackend, GamepadSnapshot, GamepadTuning, PadGate};
 use engine_network::SpawnedRoot;
 use engine_physics::{
     BodyChange, BodyHandle, ModelGeometry, ModelMesh as PhysicsModelMesh, PhysicsClient,
@@ -787,16 +787,16 @@ pub fn gamepad_tuning(settings: &GamepadSettings) -> GamepadTuning {
 }
 
 /// Returns the editor's single gamepad backend, creating it on first use and keeping it for later
-/// Play sessions. Tests run without devices so they never open `gilrs`.
+/// Play sessions. Tests run without devices so they never start SDL.
 pub fn editor_gamepads(
-    slot: &mut Option<GilrsBackend>,
+    slot: &mut Option<GamepadBackend>,
     tuning: GamepadTuning,
-) -> &mut GilrsBackend {
+) -> &mut GamepadBackend {
     slot.get_or_insert_with(|| {
         if cfg!(test) {
-            GilrsBackend::without_devices(tuning)
+            GamepadBackend::without_devices(tuning)
         } else {
-            GilrsBackend::new(tuning)
+            GamepadBackend::new(tuning)
         }
     })
 }
@@ -1126,7 +1126,7 @@ impl PlaySession {
     /// Reads the gamepads for the next update and delivers the rumble of the last update. Pads
     /// count only while `accepting` is true: the editor window has focus and the console is
     /// closed. Otherwise they read as released, and rumble stops and is dropped.
-    pub fn poll_gamepads(&mut self, gamepads: &mut GilrsBackend, accepting: bool) {
+    pub fn poll_gamepads(&mut self, gamepads: &mut GamepadBackend, accepting: bool) {
         gamepads.poll();
         let pads = gamepads.snapshot();
         self.apply_gamepads(&pads, accepting);
@@ -2307,7 +2307,7 @@ function Rumble:on_update(dt)
 end
 return Rumble
 "#;
-        let mut gamepads = GilrsBackend::without_devices(GamepadTuning::default());
+        let mut gamepads = GamepadBackend::without_devices(GamepadTuning::default());
         let mut session = start(RUMBLE).unwrap();
 
         session.step(0.1).unwrap();

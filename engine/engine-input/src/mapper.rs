@@ -106,18 +106,6 @@ impl GamepadMapper {
                 }
                 Some(slot)
             }
-            MapperEvent::DPad { horizontal, value } => {
-                let slot = self.slot_for(id)?;
-                let raw = &mut self.slots[slot];
-                if horizontal {
-                    press(raw, GamepadButton::DPadLeft, value < -0.5);
-                    press(raw, GamepadButton::DPadRight, value > 0.5);
-                } else {
-                    press(raw, GamepadButton::DPadDown, value < -0.5);
-                    press(raw, GamepadButton::DPadUp, value > 0.5);
-                }
-                Some(slot)
-            }
         }
     }
 
@@ -391,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn bumpers_and_dpad_axes_drive_their_button_bits() {
+    fn bumpers_and_dpad_buttons_drive_their_button_bits() {
         let mut mapper = mapper();
         connect(&mut mapper, 1);
         let left = 1_u32 << GamepadButton::DPadLeft as u32;
@@ -407,9 +395,9 @@ mod tests {
         );
         mapper.handle(
             1,
-            MapperEvent::DPad {
-                horizontal: true,
-                value: -1.0,
+            MapperEvent::Button {
+                button: GamepadButton::DPadLeft,
+                pressed: true,
             },
         );
         let buttons = mapper.snapshot()[0].buttons;
@@ -418,9 +406,9 @@ mod tests {
 
         mapper.handle(
             1,
-            MapperEvent::DPad {
-                horizontal: true,
-                value: 0.0,
+            MapperEvent::Button {
+                button: GamepadButton::DPadLeft,
+                pressed: false,
             },
         );
         assert_eq!(mapper.snapshot()[0].buttons & left, 0);

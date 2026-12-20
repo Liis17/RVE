@@ -315,9 +315,9 @@ pub(crate) fn scripts_thread(
         &mut published_catalog_generation,
     );
     let mut gamepads = if gamepad_devices {
-        engine_input::GilrsBackend::new(pad_tuning)
+        engine_input::GamepadBackend::new(pad_tuning)
     } else {
-        engine_input::GilrsBackend::without_devices(pad_tuning)
+        engine_input::GamepadBackend::without_devices(pad_tuning)
     };
     let interval = Duration::from_secs_f64(1.0 / background_tick_hz.max(1) as f64);
     let now = clock.now();

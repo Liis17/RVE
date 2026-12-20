@@ -1,78 +1,97 @@
-//! `gilrs` adapter: non-blocking event polling, the initial pad enumeration, and rumble.
+//! SDL3 adapter: non-blocking event polling, the open pad table, and rumble.
 
 use crate::mapper::{GamepadMapper, GamepadSnapshot, GamepadTuning, SLOT_COUNT};
-use crate::translate::{MapperEvent, translate};
-use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
-use gilrs::{GamepadId, Gilrs, GilrsBuilder};
+use crate::translate::{MapperEvent, axis_event, button_event};
+use sdl3_sys::events::*;
+use sdl3_sys::gamepad::*;
+use sdl3_sys::hints::{
+    SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, SDL_HINT_NO_SIGNAL_HANDLERS, SDL_SetHint,
+};
+use sdl3_sys::init::{SDL_INIT_GAMEPAD, SDL_InitSubSystem, SDL_QuitSubSystem};
+use sdl3_sys::joystick::SDL_JoystickID;
+use sdl3_sys::properties::SDL_GetBooleanProperty;
+use std::ffi::CStr;
+use std::ptr::NonNull;
 
-/// Owns the `gilrs` context. Create it on the thread that polls it: the runtime and the editor
-/// each keep one instance and call [`GilrsBackend::poll`] once per update.
-pub struct GilrsBackend {
-    gilrs: Option<Gilrs>,
+/// Owns the SDL gamepad subsystem. Create it on the thread that polls it: the runtime and the
+/// editor each keep one instance and call [`GamepadBackend::poll`] once per update.
+pub struct GamepadBackend {
+    sdl: Option<SdlPads>,
     mapper: GamepadMapper,
-    /// Rumble effects keyed by slot. Dropping an effect stops it, so replacing one ends the old.
-    effects: Vec<(usize, Effect)>,
 }
 
-impl GilrsBackend {
-    /// Opens `gilrs` without its default filters: the dead zone and the D-pad conversion are done
-    /// by [`GamepadMapper`], so `[input.gamepad]` is the only dead zone. If opening fails, logs a
-    /// warning and runs with no gamepads: snapshots stay empty and rumble does nothing.
+/// A device change or an input event read from SDL.
+enum PadEvent {
+    Added(usize),
+    Removed(usize),
+    Input(usize, MapperEvent),
+}
+
+/// The initialized SDL gamepad subsystem and the pads it opened, in connection order.
+struct SdlPads {
+    pads: Vec<(usize, NonNull<SDL_Gamepad>)>,
+}
+
+impl GamepadBackend {
+    /// Starts the SDL gamepad subsystem. If that fails, logs a warning and runs with no gamepads:
+    /// snapshots stay empty and rumble does nothing.
     pub fn new(tuning: GamepadTuning) -> Self {
         let mut backend = Self::without_devices(tuning);
-        match GilrsBuilder::new().with_default_filters(false).build() {
-            Ok(gilrs) => {
-                backend.gilrs = Some(gilrs);
-                backend.register_connected();
-            }
+        match SdlPads::init() {
+            Ok(sdl) => backend.sdl = Some(sdl),
             Err(error) => log::warn!("gamepad input is unavailable: {error}"),
         }
         backend
     }
 
-    /// Creates a backend without `gilrs`, for tests and hosts that must not touch devices. Its
+    /// Creates a backend without SDL, for tests and hosts that must not touch devices. Its
     /// snapshots stay empty and rumble does nothing.
     pub fn without_devices(tuning: GamepadTuning) -> Self {
         Self {
-            gilrs: None,
+            sdl: None,
             mapper: GamepadMapper::new(tuning),
-            effects: Vec::new(),
         }
     }
 
-    /// Prepares the backend for a new Play session: discards queued events and pad state, applies
+    /// Prepares the backend for a new Play session: discards queued input and pad state, applies
     /// `tuning`, and registers the pads that are already connected.
     pub fn begin_session(&mut self, tuning: GamepadTuning) {
-        self.effects.clear();
+        self.stop_rumble();
         self.discard_events();
         self.mapper = GamepadMapper::new(tuning);
-        self.register_connected();
-    }
-
-    /// Drops queued backend events without applying them. The editor calls it outside Play so
-    /// the `gilrs` queue does not grow; pad state is untouched and the next session starts from
-    /// [`GilrsBackend::begin_session`] anyway.
-    pub fn discard_events(&mut self) {
-        if let Some(gilrs) = self.gilrs.as_mut() {
-            while gilrs.next_event().is_some() {}
+        if let Some(sdl) = self.sdl.as_ref() {
+            for (id, _) in &sdl.pads {
+                self.mapper.handle(*id, MapperEvent::Connected);
+            }
         }
     }
 
-    /// Ends a Play session: stops rumble and releases every pad. The `gilrs` context stays open.
+    /// Drops queued input without applying it. The editor calls it outside Play so the SDL queue
+    /// does not grow; device changes still update the open pad table, so the next session
+    /// registers the pads that are connected then.
+    pub fn discard_events(&mut self) {
+        if let Some(sdl) = self.sdl.as_mut() {
+            while sdl.next_event().is_some() {}
+        }
+    }
+
+    /// Ends a Play session: stops rumble and releases every pad. SDL stays initialized.
     pub fn end_session(&mut self) {
         self.stop_rumble();
         self.mapper.reset();
     }
 
-    /// Drains pending backend events without blocking.
+    /// Drains pending SDL events without blocking.
     pub fn poll(&mut self) {
-        let Some(gilrs) = self.gilrs.as_mut() else {
+        let Some(sdl) = self.sdl.as_mut() else {
             return;
         };
-        while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
-            if let Some(event) = translate(event) {
-                self.mapper.handle(usize::from(id), event);
-            }
+        while let Some(event) = sdl.next_event() {
+            match event {
+                PadEvent::Added(id) => self.mapper.handle(id, MapperEvent::Connected),
+                PadEvent::Removed(id) => self.mapper.handle(id, MapperEvent::Disconnected),
+                PadEvent::Input(id, event) => self.mapper.handle(id, event),
+            };
         }
     }
 
@@ -82,45 +101,35 @@ impl GilrsBackend {
     }
 
     /// Plays rumble on slot `pad` (1..=4), or on every slot for `pad` 0. Values must already be
-    /// normalized: intensities in [0, 1] and seconds in [0, 5]. Pads without force feedback are
-    /// skipped and logged at debug level. A new request replaces the previous one on the same slot.
+    /// normalized: intensities in [0, 1] and seconds in [0, 5]. Pads without rumble are skipped
+    /// and logged at debug level. A new request replaces the previous one on the same slot, and
+    /// a zero request stops it.
     pub fn rumble(&mut self, pad: u8, strong: f32, weak: f32, seconds: f32) {
-        let Some(gilrs) = self.gilrs.as_mut() else {
-            return;
-        };
-        let slots: Vec<usize> = if pad == 0 {
-            (0..SLOT_COUNT).collect()
-        } else {
-            vec![usize::from(pad) - 1]
-        };
-        self.effects.retain(|(slot, _)| !slots.contains(slot));
-
         let duration_ms = (seconds * 1000.0).round() as u32;
-        if duration_ms == 0 || (strong <= 0.0 && weak <= 0.0) {
-            return;
-        }
+        let (strong, weak) = if duration_ms == 0 {
+            (0, 0)
+        } else {
+            (magnitude(strong), magnitude(weak))
+        };
+        let slots = if pad == 0 {
+            0..SLOT_COUNT
+        } else {
+            let slot = usize::from(pad) - 1;
+            slot..slot + 1
+        };
         for slot in slots {
-            let Some(id) = self.mapper.id_for_slot(slot) else {
+            let Some(gamepad) = self.gamepad_in_slot(slot) else {
                 continue;
             };
-            let Some(gamepad) = gilrs
-                .gamepads()
-                .find_map(|(gid, _)| (usize::from(gid) == id).then_some(gid))
-            else {
-                continue;
-            };
-            if !gilrs.gamepad(gamepad).is_ff_supported() {
-                log::debug!("gamepad in slot {} has no force feedback", slot + 1);
-                continue;
-            }
-            match build_effect(gilrs, gamepad, strong, weak, duration_ms) {
-                Ok(effect) => {
-                    if let Err(error) = effect.play() {
-                        log::debug!("gamepad rumble failed to start: {error}");
-                    }
-                    self.effects.push((slot, effect));
+            // SAFETY: the pointer belongs to a pad that SDL opened and has not closed yet.
+            unsafe {
+                if !has_capability(gamepad, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN) {
+                    log::debug!("gamepad in slot {} has no rumble", slot + 1);
+                    continue;
                 }
-                Err(error) => log::debug!("gamepad rumble rejected: {error}"),
+                if !SDL_RumbleGamepad(gamepad.as_ptr(), strong, weak, duration_ms) {
+                    log::debug!("gamepad rumble failed: {}", sdl_error());
+                }
             }
         }
     }
@@ -135,21 +144,135 @@ impl GilrsBackend {
         }
     }
 
-    /// Stops every rumble effect, for example on focus loss or when Play stops.
+    /// Stops rumble on every open pad, for example on focus loss or when Play stops.
     pub fn stop_rumble(&mut self) {
-        self.effects.clear();
-    }
-
-    /// Assigns slots to pads that gilrs already reports as connected. gilrs sends no `Connected`
-    /// event for them, so this is the only way they reach the mapper.
-    fn register_connected(&mut self) {
-        let Some(gilrs) = self.gilrs.as_ref() else {
+        let Some(sdl) = self.sdl.as_ref() else {
             return;
         };
-        for (id, _) in gilrs.gamepads() {
-            self.mapper.handle(usize::from(id), MapperEvent::Connected);
+        for (_, gamepad) in &sdl.pads {
+            // SAFETY: the pointer belongs to a pad that SDL opened and has not closed yet.
+            unsafe { SDL_RumbleGamepad(gamepad.as_ptr(), 0, 0, 0) };
         }
     }
+
+    fn gamepad_in_slot(&self, slot: usize) -> Option<NonNull<SDL_Gamepad>> {
+        let id = self.mapper.id_for_slot(slot)?;
+        let sdl = self.sdl.as_ref()?;
+        sdl.pads
+            .iter()
+            .find_map(|(pad, gamepad)| (*pad == id).then_some(*gamepad))
+    }
+}
+
+impl SdlPads {
+    fn init() -> Result<Self, String> {
+        // SAFETY: hints are plain C strings set before the subsystem starts; SDL copies them.
+        unsafe {
+            // SDL would otherwise turn Ctrl+C into its own quit event, which nobody reads here.
+            SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, c"1".as_ptr());
+            // SDL has no window of its own here; focus gating is done by `PadGate`.
+            SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
+            if !SDL_InitSubSystem(SDL_INIT_GAMEPAD) {
+                return Err(sdl_error());
+            }
+        }
+        Ok(Self { pads: Vec::new() })
+    }
+
+    /// Reads SDL events until one concerns gamepads. Device events also update the pad table.
+    fn next_event(&mut self) -> Option<PadEvent> {
+        // SAFETY: `SDL_Event` is a plain C union; SDL fills it when it returns true, and each
+        // branch reads the member that matches the event type.
+        unsafe {
+            let mut event: SDL_Event = std::mem::zeroed();
+            while SDL_PollEvent(&mut event) {
+                let kind = event.r#type;
+                if kind == SDL_EVENT_GAMEPAD_ADDED.0 {
+                    if let Some(id) = self.open(event.gdevice.which) {
+                        return Some(PadEvent::Added(id));
+                    }
+                } else if kind == SDL_EVENT_GAMEPAD_REMOVED.0 {
+                    if let Some(id) = self.close(event.gdevice.which) {
+                        return Some(PadEvent::Removed(id));
+                    }
+                } else if kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN.0
+                    || kind == SDL_EVENT_GAMEPAD_BUTTON_UP.0
+                {
+                    let button = event.gbutton;
+                    if let Some(input) = button_event(button.button, button.down) {
+                        return Some(PadEvent::Input(button.which.0 as usize, input));
+                    }
+                } else if kind == SDL_EVENT_GAMEPAD_AXIS_MOTION.0 {
+                    let axis = event.gaxis;
+                    if let Some(input) = axis_event(axis.axis, axis.value) {
+                        return Some(PadEvent::Input(axis.which.0 as usize, input));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Opens a newly added pad. A repeated add for an open pad keeps the existing handle.
+    unsafe fn open(&mut self, which: SDL_JoystickID) -> Option<usize> {
+        let id = which.0 as usize;
+        if self.pads.iter().any(|(pad, _)| *pad == id) {
+            return Some(id);
+        }
+        // SAFETY: `which` comes from an SDL add event; a failed open returns null.
+        match NonNull::new(unsafe { SDL_OpenGamepad(which) }) {
+            Some(gamepad) => {
+                self.pads.push((id, gamepad));
+                Some(id)
+            }
+            None => {
+                log::warn!("gamepad {id} could not be opened: {}", sdl_error());
+                None
+            }
+        }
+    }
+
+    unsafe fn close(&mut self, which: SDL_JoystickID) -> Option<usize> {
+        let id = which.0 as usize;
+        let index = self.pads.iter().position(|(pad, _)| *pad == id)?;
+        let (_, gamepad) = self.pads.remove(index);
+        // SAFETY: the handle was opened by `open` and is closed exactly once here.
+        unsafe { SDL_CloseGamepad(gamepad.as_ptr()) };
+        Some(id)
+    }
+}
+
+impl Drop for SdlPads {
+    fn drop(&mut self) {
+        // SAFETY: every handle was opened by `open`; the subsystem was started by `init`.
+        unsafe {
+            for (_, gamepad) in self.pads.drain(..) {
+                SDL_RumbleGamepad(gamepad.as_ptr(), 0, 0, 0);
+                SDL_CloseGamepad(gamepad.as_ptr());
+            }
+            SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+        }
+    }
+}
+
+/// Reads one boolean capability property of an open pad.
+unsafe fn has_capability(gamepad: NonNull<SDL_Gamepad>, name: *const std::ffi::c_char) -> bool {
+    // SAFETY: the caller passes an open pad; property names are SDL's static strings.
+    unsafe {
+        let properties = SDL_GetGamepadProperties(gamepad.as_ptr());
+        SDL_GetBooleanProperty(properties, name, false)
+    }
+}
+
+fn sdl_error() -> String {
+    // SAFETY: SDL_GetError always returns a valid, possibly empty, C string.
+    unsafe { CStr::from_ptr(sdl3_sys::error::SDL_GetError()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn magnitude(value: f32) -> u16 {
+    (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16
 }
 
 /// Keeps the last request for each slot, in order. Pad 0 sets every slot; a pad outside 0..=4 is
@@ -169,44 +292,10 @@ fn latest_per_slot(
     latest
 }
 
-fn build_effect(
-    gilrs: &mut Gilrs,
-    gamepad: GamepadId,
-    strong: f32,
-    weak: f32,
-    duration_ms: u32,
-) -> Result<Effect, gilrs::ff::Error> {
-    let replay = Replay {
-        play_for: Ticks::from_ms(duration_ms),
-        ..Replay::default()
-    };
-    let magnitude = |value: f32| (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16;
-    EffectBuilder::new()
-        .add_effect(BaseEffect {
-            kind: BaseEffectType::Strong {
-                magnitude: magnitude(strong),
-            },
-            scheduling: replay,
-            envelope: Default::default(),
-        })
-        .add_effect(BaseEffect {
-            kind: BaseEffectType::Weak {
-                magnitude: magnitude(weak),
-            },
-            scheduling: replay,
-            envelope: Default::default(),
-        })
-        // gilrs repeats an effect forever by default; the effect must end after its duration.
-        .repeat(Repeat::For(Ticks::from_ms(duration_ms)))
-        .gamepads(&[gamepad])
-        .finish(gilrs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mapper::PadSnapshot;
-    use crate::translate::MapperEvent;
     use rve_sdk::GamepadButton;
 
     const SOUTH: u32 = 1 << GamepadButton::South as u32;
@@ -243,8 +332,15 @@ mod tests {
     }
 
     #[test]
+    fn rumble_magnitudes_clamp_to_the_u16_range() {
+        assert_eq!(magnitude(-1.0), 0);
+        assert_eq!(magnitude(0.5), 32768);
+        assert_eq!(magnitude(2.0), u16::MAX);
+    }
+
+    #[test]
     fn discarding_idle_events_without_devices_leaves_the_next_session_clean() {
-        let mut backend = GilrsBackend::without_devices(GamepadTuning::default());
+        let mut backend = GamepadBackend::without_devices(GamepadTuning::default());
         backend.discard_events();
         backend.begin_session(GamepadTuning::default());
         assert_eq!(backend.snapshot(), [PadSnapshot::default(); SLOT_COUNT]);
@@ -252,7 +348,7 @@ mod tests {
 
     #[test]
     fn ending_a_session_releases_pads_and_a_new_session_starts_clean() {
-        let mut backend = GilrsBackend::without_devices(GamepadTuning::default());
+        let mut backend = GamepadBackend::without_devices(GamepadTuning::default());
         backend.mapper.handle(7, MapperEvent::Connected);
         backend.mapper.handle(
             7,
