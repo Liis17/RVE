@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Bake Acoustics">
+  <g fill="none" stroke="#c48495" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m3.4 18 2.4-9.3h5l2.4 9.3Z" fill="#604051"/>
+    <path d="M7.1 5.5h2.4"/>
+    <path d="M14.4 8.8a4.1 4.1 0 0 1 0 5.8m2.9-8.8a8.2 8.2 0 0 1 0 11.8"/>
+    <path d="M6.1 15.1h4.1" stroke="#f8d9df"/>
+  </g>
+</svg>

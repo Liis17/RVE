@@ -1,12 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Scale Tool">
-  <defs>
-    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#91E8FF"/>
-      <stop offset="1" stop-color="#55C3ED"/>
-    </linearGradient>
-  </defs>
-  <g color="#68CFF3" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="10" y="34" width="20" height="20" rx="3" fill="url(#tone)" stroke="#68CFF3" stroke-width="3.2"/>
-    <path d="M28 36 53 11 M41 11H53V23" stroke="#68CFF3" stroke-width="3.3"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Scale Tool">
+  <g fill="none" stroke="#8897a8" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3.1" y="13.7" width="7.2" height="7.2" rx="1.1"/>
+    <path d="m10 14 9.9-10m-6.1 0h6.3v6.2"/>
+    <path d="M4 10V4.1h5.9"/>
   </g>
 </svg>

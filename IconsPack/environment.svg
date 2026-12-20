@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Environment">
+  <g fill="none" stroke="#62a695" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M2.8 17.1h18.4m-15.3 3h12.2"/>
+    <path d="M5.1 16.8a6.9 6.9 0 0 1 13.8 0Z" fill="#284e49"/>
+    <path d="M12 4v2.2m-7.6.9 1.6 1.5m12-1.5-1.5 1.5" stroke="#c1ebdc"/>
+  </g>
+</svg>

@@ -1,14 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Joint">
-  <defs>
-    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#97F3D1"/>
-      <stop offset="1" stop-color="#3BC99B"/>
-    </linearGradient>
-  </defs>
-  <g color="#64DDB6" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M17 42 32 26 47 42" stroke="currentColor" stroke-width="4.2"/>
-    <circle cx="32" cy="25" r="7" fill="url(#tone)" stroke="currentColor" stroke-width="3.2"/>
-    <circle cx="15" cy="45" r="5" fill="url(#tone)" stroke="currentColor" stroke-width="3.2"/>
-    <circle cx="49" cy="45" r="5" fill="url(#tone)" stroke="currentColor" stroke-width="3.2"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Joint">
+  <g fill="none" stroke="#87a36b" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 18.9 10 13m2-2.1 6.4-6.4"/>
+    <circle cx="11.7" cy="12.3" r="4.1" fill="#3a5038"/>
+    <circle cx="11.7" cy="12.3" r="1.25" fill="#d9eac9" stroke="none"/>
+    <circle cx="4.1" cy="19" r="1.65" fill="#3a5038"/>
+    <circle cx="19" cy="5" r="1.65" fill="#3a5038"/>
   </g>
 </svg>

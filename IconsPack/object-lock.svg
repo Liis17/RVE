@@ -1,14 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="RVE Object Lock">
-  <defs>
-    <linearGradient id="tone" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#DCDDE0"/>
-      <stop offset="1" stop-color="#AEB0B5"/>
-    </linearGradient>
-  </defs>
-  <g color="#ADB6C1" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M21 28V21a11 11 0 0 1 22 0v7" stroke="#ADB6C1" stroke-width="3.3"/>
-    <rect x="15" y="27" width="34" height="26" rx="5" fill="url(#tone)" stroke="none" stroke-width="3.2"/>
-    <circle cx="32" cy="39" r="3.3" fill="#78858F"/>
-    <path d="M32 39V45" stroke="#78858F" stroke-width="3"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Object Lock">
+  <g fill="none" stroke="#8897a8" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="4.7" y="10.4" width="14.6" height="10.1" rx="2.2" fill="#334456"/>
+    <path d="M8.1 10.4V7a3.9 3.9 0 0 1 7.8 0v3.4"/>
+    <path d="M12 14.1v2.5" stroke="#d5e2ee"/>
   </g>
 </svg>
