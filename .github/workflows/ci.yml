@@ -2,7 +2,7 @@ name: Rust CI
 
 on:
   pull_request:
-    branches: [son-croissant, mommy]
+    branches: [dev, mommy]
   push:
     branches: [mommy]
   workflow_dispatch:
