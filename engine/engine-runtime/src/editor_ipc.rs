@@ -18,6 +18,7 @@ enum StartSignal {
     Started {
         password: Option<String>,
         scene: Option<String>,
+        splash: bool,
     },
     Stopped,
     ParentGone,
@@ -49,14 +50,19 @@ impl EditorIpc {
         })
     }
 
-    pub(crate) fn wait_for_start(&self) -> Option<(Option<String>, Option<String>)> {
+    /// Ждёт `start`: пароль сети, сцена Play и показ сплешскринов.
+    pub(crate) fn wait_for_start(&self) -> Option<(Option<String>, Option<String>, bool)> {
         match self
             .start_receiver
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .recv()
         {
-            Ok(StartSignal::Started { password, scene }) => Some((password, scene)),
+            Ok(StartSignal::Started {
+                password,
+                scene,
+                splash,
+            }) => Some((password, scene, splash)),
             Ok(StartSignal::Stopped | StartSignal::ParentGone) | Err(_) => None,
         }
     }
@@ -171,9 +177,17 @@ fn read_commands(
         let line = String::from_utf8_lossy(&line);
         let line = line.strip_suffix('\n').unwrap_or(&line);
         match decode_editor_line(line) {
-            Ok(Some(EditorMessage::Start { password, scene })) if !start_sent => {
+            Ok(Some(EditorMessage::Start {
+                password,
+                scene,
+                splash,
+            })) if !start_sent => {
                 start_sent = true;
-                let _ = start_sender.send(StartSignal::Started { password, scene });
+                let _ = start_sender.send(StartSignal::Started {
+                    password,
+                    scene,
+                    splash,
+                });
             }
             Ok(Some(EditorMessage::Start { .. })) => {}
             Ok(Some(EditorMessage::Stop)) => {
@@ -242,7 +256,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let mut armed = false;
         read_commands(
-            Cursor::new(b"garbage\nstart\tpa\\nss\tscenes/open.rvescene\nstop\n"),
+            Cursor::new(b"garbage\nstart\tpa\\nss\tscenes/open.rvescene\tsplash\nstop\n"),
             &pending,
             &sender,
             || armed = true,
@@ -252,6 +266,7 @@ mod tests {
             StartSignal::Started {
                 password: Some(password),
                 scene: Some(scene),
+                splash: true,
             } if password == "pa\nss" && scene == "scenes/open.rvescene"
         ));
         assert!(pending.stop_requested());
@@ -283,6 +298,7 @@ mod tests {
             StartSignal::Started {
                 password: None,
                 scene: None,
+                splash: false,
             }
         ));
         assert!(pending.stop_requested());
@@ -322,6 +338,7 @@ mod tests {
             StartSignal::Started {
                 password: None,
                 scene: None,
+                splash: false,
             }
         ));
         assert!(pending.stop_requested());

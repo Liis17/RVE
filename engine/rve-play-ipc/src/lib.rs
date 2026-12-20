@@ -5,7 +5,7 @@ use std::fmt;
 
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_RECORD_BYTES: usize = 64 * 1024;
 
 const PREFIX: &str = "\u{1e}@rve-play ";
@@ -96,6 +96,8 @@ pub enum EditorMessage {
     Start {
         password: Option<String>,
         scene: Option<String>,
+        /// Показать сплешскрины проекта перед сценой.
+        splash: bool,
     },
     Stop,
 }
@@ -230,18 +232,22 @@ pub fn encode_editor_message(message: &EditorMessage) -> String {
         EditorMessage::Start {
             password: None,
             scene: None,
+            splash: false,
         } => "start\n".to_owned(),
         EditorMessage::Start {
             password: Some(password),
             scene: None,
+            splash: false,
         } => format!("start\t{}\n", escape(password)),
         EditorMessage::Start {
             password,
-            scene: Some(scene),
+            scene,
+            splash,
         } => format!(
-            "start\t{}\t{}\n",
+            "start\t{}\t{}{}\n",
             password.as_deref().map(escape).unwrap_or_default(),
-            escape(scene)
+            scene.as_deref().map(escape).unwrap_or_default(),
+            if *splash { "\tsplash" } else { "" }
         ),
         EditorMessage::Stop => "stop\n".to_owned(),
     }
@@ -260,8 +266,16 @@ pub fn decode_editor_line(line: &str) -> Result<Option<EditorMessage>, ProtocolE
                 (Some(password), _) => Some(unescape(password)?),
                 (None, _) => None,
             };
-            let scene = scene_field.map(unescape).transpose()?;
-            Ok(Some(EditorMessage::Start { password, scene }))
+            let scene = scene_field
+                .filter(|scene| !scene.is_empty())
+                .map(unescape)
+                .transpose()?;
+            let splash = fields.next() == Some("splash");
+            Ok(Some(EditorMessage::Start {
+                password,
+                scene,
+                splash,
+            }))
         }
         "stop" => Ok(Some(EditorMessage::Stop)),
         _ => Ok(None),
@@ -519,7 +533,7 @@ mod tests {
 
     #[test]
     fn hello_version_is_available_for_compatibility_checks() {
-        let decoded = decode_player_record("\u{1e}@rve-play hello\t3\t42\t0.40.0");
+        let decoded = decode_player_record("\u{1e}@rve-play hello\t4\t42\t0.40.0");
         assert_eq!(
             decoded,
             DecodedPlayerMessage::Message(PlayerMessage::Hello {
@@ -634,18 +648,32 @@ mod tests {
             EditorMessage::Start {
                 password: None,
                 scene: None,
+                splash: false,
             },
             EditorMessage::Start {
                 password: Some("pa\\ss\tword\nnext".into()),
                 scene: None,
+                splash: false,
             },
             EditorMessage::Start {
                 password: None,
                 scene: Some("scenes/current scene.rvescene".into()),
+                splash: false,
             },
             EditorMessage::Start {
                 password: Some("secret".into()),
                 scene: Some("scenes/current.rvescene".into()),
+                splash: false,
+            },
+            EditorMessage::Start {
+                password: None,
+                scene: Some("scenes/start.rvescene".into()),
+                splash: true,
+            },
+            EditorMessage::Start {
+                password: None,
+                scene: None,
+                splash: true,
             },
             EditorMessage::Stop,
         ] {

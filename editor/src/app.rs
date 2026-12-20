@@ -96,6 +96,23 @@ fn open_scene_for_play(scene: Option<&EditorScene>) -> Option<&EditorScene> {
     scene.filter(|scene| !scene.document().is_prefab())
 }
 
+/// Play показывает сплешскрины, только когда открыта стартовая сцена проекта и включён
+/// `show_in_start_scene`; другие сцены и запуск без открытой сцены идут без них.
+fn play_shows_splash(
+    settings: &engine_project::ProjectSettings,
+    open: Option<&EditorScene>,
+) -> bool {
+    settings.splash.is_active()
+        && settings.splash.show_in_start_scene
+        && open
+            .filter(|scene| !scene.document().is_prefab())
+            .and_then(EditorScene::path)
+            .zip(settings.starting_scene())
+            .is_some_and(|(path, start)| {
+                VirtualPath::parse(start).is_ok_and(|start| &start == path)
+            })
+}
+
 enum PlaySceneSource<'a> {
     Open(&'a EditorScene),
     ProjectStart(Box<EditorScene>),
@@ -2089,6 +2106,7 @@ impl EditorApp {
         };
         let root = project.root.clone();
         let editor_scene = open_scene_for_play(self.state.scene.as_ref());
+        let splash = play_shows_splash(&project.settings, editor_scene);
         let network = match self
             .state
             .play_network
@@ -2137,6 +2155,7 @@ impl EditorApp {
             scripts.as_deref(),
             snapshot,
             editor_scene,
+            splash,
             program,
             &network_args,
             password,
@@ -2878,6 +2897,7 @@ fn spawn_play_process(
     scripts: Option<&Path>,
     snapshot: Option<&ProjectPrefabs>,
     editor_scene: Option<&EditorScene>,
+    splash: bool,
     program: PathBuf,
     network_args: &[String],
     password: Option<String>,
@@ -2919,6 +2939,7 @@ fn spawn_play_process(
         ),
         password,
         scene,
+        splash,
         temp_files: temp_files.clone(),
         env: Vec::new(),
     };
@@ -4291,6 +4312,36 @@ mod tests {
     }
 
     #[test]
+    fn play_shows_splash_only_for_the_open_start_scene() {
+        let settings = engine_project::ProjectSettings::parse(
+            "id = \"game\"\nname = \"Game\"\nversion = \"1\"\nstart_scene = \"/scenes/start.rvescene\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n\n[[scenes]]\npath = \"/scenes/other.rvescene\"\n\n[splash]\nenabled = true\nshow_in_start_scene = true\n\n[[splash.items]]\npath = \"/splash/logo.png\"\n",
+        )
+        .unwrap();
+        let scene = |path: &str| {
+            EditorScene::parse(
+                VirtualPath::parse(path).unwrap(),
+                "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+                crate::scene_edit::no_prefabs(),
+            )
+            .unwrap()
+        };
+        let start = scene("scenes/start.rvescene");
+
+        assert!(play_shows_splash(&settings, Some(&start)));
+        assert!(!play_shows_splash(
+            &settings,
+            Some(&scene("scenes/other.rvescene"))
+        ));
+        assert!(!play_shows_splash(&settings, None));
+        let mut hidden = settings.clone();
+        hidden.splash.show_in_start_scene = false;
+        assert!(!play_shows_splash(&hidden, Some(&start)));
+        let mut disabled = settings;
+        disabled.splash.enabled = false;
+        assert!(!play_shows_splash(&disabled, Some(&start)));
+    }
+
+    #[test]
     fn play_start_writes_the_autosave_before_scripts_run() {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5137,6 +5188,7 @@ return S
             None,
             Some(&list),
             None,
+            false,
             root.join("no-such-player"),
             &[],
             None,
@@ -5152,6 +5204,7 @@ return S
             Some(Path::new("/nonexistent/lib.dylib")),
             Some(&list),
             None,
+            false,
             std::env::current_exe().unwrap(),
             &[],
             None,

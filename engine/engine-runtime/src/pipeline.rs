@@ -367,7 +367,15 @@ impl Default for RuntimeStatus {
 
 impl RuntimeStatus {
     pub fn record_failure(&self, message: impl Into<String>) {
-        self.exit_code.store(1, Ordering::Release);
+        self.record_failure_with_code(1, message);
+    }
+
+    /// Ошибка с кодом выхода `code`, например 2 для некорректной сцены при подготовке игры.
+    /// Код и сообщение задаёт первая ошибка.
+    pub fn record_failure_with_code(&self, code: u8, message: impl Into<String>) {
+        let _ = self
+            .exit_code
+            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
         let message = message.into();
         if let Ok(mut error) = self.error.lock()
             && error.is_none()
