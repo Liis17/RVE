@@ -1,4 +1,6 @@
 from pathlib import Path
+import plistlib
+import shutil
 import tempfile
 import subprocess
 import sys
@@ -164,7 +166,7 @@ class ProfileProbeTests(unittest.TestCase):
         self.assertEqual(self.bootstrap.read_bytes(), before)
 
 
-@unittest.skipUnless(sys.platform == "darwin", "requires macOS ditto")
+@unittest.skipUnless(sys.platform == "darwin", "requires macOS codesign, clang and ditto")
 class MacOSSDKArchiveTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -173,8 +175,32 @@ class MacOSSDKArchiveTests(unittest.TestCase):
         self.sdk = self.root / "sdk"
         self.binary_dir = self.sdk / "RVE Editor.app/Contents/MacOS"
         self.archive = self.root / "rve-macos.zip"
+        self.binary_dir.mkdir(parents=True)
+        (self.binary_dir.parent / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "rve.game.editor", "CFBundlePackageType": "APPL",
+            "CFBundleExecutable": "rve-editor", "CFBundleVersion": "0.25.0",
+        }))
+        # A real Mach-O with the editor's pre-window CLI error path and a stand-in builder.
+        editor = self.binary_dir / "rve-editor"
+        subprocess.run(["clang", "-x", "c", "-", "-o", editor], check=True, input=b"""
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--sdk-launch-probe")) {
+        fputs(argv[1], stderr);
+        return 2;
+    }
+    execv("RVE Editor.app/Contents/Resources/builder.sh", argv);
+    return 1;
+}
+""")
+        for name in ["rve-build", "rve-player", "rve-player-dev", "rve-server",
+                     "rve-player-debug", "rve-server-debug", "rve-crash-monitor"]:
+            shutil.copy(editor, self.binary_dir / name)
+        subprocess.run(["clang", "-dynamiclib", "-x", "c", "-", "-o",
+                        self.binary_dir / "libsteam_api.dylib"], input=b"int steam;", check=True)
         for relative in [
-            "rve-editor", "rve-build", "rve-player", "rve-player-dev", "rve-server", "rve-player-debug", "rve-server-debug", "rve-crash-monitor", "libsteam_api.dylib",
             "rve-sdk.toml", "rve-sdk/Cargo.toml", "rve-sdk/src/lib.rs",
             "toolchain/bin/cargo", "toolchain/bin/rustc",
         ]:
@@ -193,12 +219,29 @@ class MacOSSDKArchiveTests(unittest.TestCase):
         subprocess.run(["/usr/bin/ditto", "-x", "-k", str(self.archive), str(extracted)], check=True)
         app = extracted / "RVE Editor.app/Contents"
         binary = app / "MacOS/rve-editor"
-        self.assertEqual(binary.read_text(), "rve-editor")
+        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app.parent], check=True)
+        for name in ["rve-sdk.toml", "rve-sdk", "toolchain"]:
+            self.assertEqual((app / "MacOS" / name).readlink(), Path("../Resources") / name)
+        self.assertEqual((app / "MacOS/rve-sdk/src/lib.rs").read_text(), "rve-sdk/src/lib.rs")
         self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
         link = app / "MacOS/toolchain/bin/rustdoc"
         self.assertTrue(link.is_symlink())
         self.assertEqual(link.read_text(), "toolchain/bin/rustc")
         self.assertEqual((app / "Resources/Engine/libMoltenVK.dylib").read_bytes(), b"vulkan")
+
+    def test_modified_resource_blocks_smoke_test_before_launch(self):
+        package_sdk(self.sdk, self.archive, "darwin")
+        with zipfile.ZipFile(self.archive, "a") as archive:
+            archive.writestr("RVE Editor.app/Contents/Resources/unsealed.txt", "extra")
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            smoke_test(self.archive, self.root / "unused-template", "darwin")
+        self.assertEqual(error.exception.cmd[0], "/usr/bin/codesign")
+
+    def test_invalid_plist_blocks_archive(self):
+        (self.binary_dir.parent / "Info.plist").write_bytes(b"invalid")
+        with self.assertRaises(subprocess.CalledProcessError):
+            package_sdk(self.sdk, self.archive, "darwin")
+        self.assertFalse(self.archive.exists())
 
     def test_incomplete_app_is_not_archived(self):
         (self.binary_dir / "toolchain/bin/rustc").unlink()
@@ -214,7 +257,8 @@ class MacOSSDKArchiveTests(unittest.TestCase):
 
     def test_smoke_test_runs_extracted_builder_with_system_only_path(self):
         # Stand-in builder checks the invocation contract without compiling or opening a window.
-        (self.binary_dir / "rve-build").write_text("""#!/bin/sh
+        builder = self.binary_dir.parent / "Resources/builder.sh"
+        builder.write_text("""#!/bin/sh
 set -eu
 test "$PATH" = /usr/bin:/bin:/usr/sbin:/sbin
 test -d "$2"
@@ -233,6 +277,7 @@ case "$1" in
   *) exit 1 ;;
 esac
 """)
+        builder.chmod(0o755)
         template = self.root / "template"
         template.mkdir()
         package_sdk(self.sdk, self.archive, "darwin")

@@ -38,15 +38,44 @@ def stage_steam(sdk, platform):
             (sdk_binary_dir(sdk, platform) / library).write_bytes(stream.read())
 
 
+def verify_macos_app(app):
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", app],
+                   check=True)
+
+
+def archive_macos_app(source, archive, helpers):
+    # Work on a copy: codesign rewrites the binaries, and the SDK may be packaged again.
+    with tempfile.TemporaryDirectory(prefix="RVE SDK signing ") as temporary:
+        app = Path(temporary) / source.name
+        subprocess.run(["/usr/bin/ditto", source, app], check=True)
+        binaries = app / "Contents/MacOS"
+        # codesign treats items in MacOS as nested code. Keep the lookup paths used by
+        # the editor and builder, but seal the mixed Rust toolchain and SDK as resources.
+        for name in ["rve-sdk.toml", "rve-sdk", "toolchain"]:
+            path = binaries / name
+            path.rename(app / "Contents/Resources" / name)
+            path.symlink_to(Path("../Resources") / name)
+
+        # Ad-hoc bundle signing binds Info.plist and resources. It does not confer Developer ID.
+        for name in helpers:
+            subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", binaries / name], check=True)
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", app], check=True)
+        verify_macos_app(app)
+        subprocess.run([
+            "/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, archive,
+        ], check=True)
+
+
 def package_sdk(sdk, archive, platform="win32"):
     binary_dir = sdk_binary_dir(sdk, platform)
     suffix = "" if platform == "darwin" else ".exe"
+    helpers = [
+        "rve-build", "rve-player", "rve-player-dev", "rve-server",
+        "rve-player-debug", "rve-server-debug", "rve-crash-monitor",
+    ]
     required = [
         steam_library(platform),
-        *(name + suffix for name in [
-            "rve-editor", "rve-build", "rve-player", "rve-player-dev", "rve-server",
-            "rve-player-debug", "rve-server-debug", "rve-crash-monitor",
-        ]),
+        *(name + suffix for name in ["rve-editor", *helpers]),
         "rve-sdk.toml", "rve-sdk/Cargo.toml", "rve-sdk/src/lib.rs",
         "toolchain/bin/cargo" + suffix, "toolchain/bin/rustc" + suffix,
     ]
@@ -56,11 +85,7 @@ def package_sdk(sdk, archive, platform="win32"):
     if platform == "darwin":
         if archive.exists():
             raise FileExistsError(archive)
-        # ditto preserves executable modes and toolchain symlinks in the app bundle.
-        subprocess.run([
-            "/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent",
-            str(sdk / "RVE Editor.app"), str(archive),
-        ], check=True)
+        archive_macos_app(sdk / "RVE Editor.app", archive, [*helpers, steam_library(platform)])
     else:
         with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as output:
             for path in sorted(sdk.rglob("*")):
@@ -103,12 +128,20 @@ def smoke_test(archive, template, platform=sys.platform, render=False):
         root = Path(temporary)
         if platform == "darwin":
             subprocess.run(["/usr/bin/ditto", "-x", "-k", str(archive), str(root)], check=True)
+            verify_macos_app(root / "RVE Editor.app")
             binary_dir = sdk_binary_dir(root, platform)
             # Keep Apple build tools available, but exclude Homebrew and rustup.
             environment = {key: os.environ[key] for key in ["HOME", "TMPDIR"] if key in os.environ}
             environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
             player_relative = Path("New Project.app/Contents/MacOS/New Project")
             resources_relative = Path("New Project.app/Contents/Resources")
+            # Reach the actual editor CLI before window and Vulkan initialization.
+            probe = subprocess.run(
+                [binary_dir / "rve-editor", "--sdk-launch-probe"], cwd=root, env=environment,
+                capture_output=True, timeout=30,
+            )
+            if probe.returncode != 2 or b"--sdk-launch-probe" not in probe.stderr:
+                raise RuntimeError(f"editor launch probe failed: {probe.returncode}, {probe.stderr!r}")
             builder = binary_dir / "rve-build"
         else:
             with zipfile.ZipFile(archive) as source:
