@@ -1,4 +1,5 @@
 use crate::input_settings::InputSettings;
+use crate::splash::SplashSettings;
 use engine_files::VirtualPath;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -49,6 +50,9 @@ pub struct ProjectSettings {
     /// Таблицы строк игрового UI: `[localization]`. Без секции ключи показываются как есть.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub localization: Option<LocalizationSettings>,
+    /// Сплешскрины перед стартовой сценой: `[splash]`. Значения по умолчанию не сериализуются.
+    #[serde(default, skip_serializing_if = "SplashSettings::is_default")]
+    pub splash: SplashSettings,
 }
 
 /// Локализация проекта: таблица строк на каждый язык и язык по умолчанию.
@@ -586,6 +590,7 @@ impl ProjectSettings {
         self.tags.validate()?;
         self.layers.validate()?;
         self.audio.validate()?;
+        self.splash.validate()?;
         if let Some(localization) = &self.localization {
             localization.validate()?;
         }
@@ -967,6 +972,37 @@ mod tests {
                 collision_matrix: Default::default(),
             }
         );
+    }
+
+    #[test]
+    fn splash_section_parses_round_trips_and_is_optional() {
+        let plain =
+            ProjectSettings::parse(&project("[[scenes]]\npath = \"scene.rvescene\"\n")).unwrap();
+        assert!(!plain.splash.is_active());
+        assert!(!plain.to_toml().unwrap().contains("splash"));
+
+        let settings = ProjectSettings::parse(&project(
+            "[[scenes]]\npath = \"scene.rvescene\"\n\
+             [splash]\nenabled = true\nskip = \"one\"\npreload_scene = true\nshow_in_start_scene = true\n\
+             [[splash.items]]\npath = \"/splash/logo.png\"\nbackground = [1.0, 1.0, 1.0]\nrotation = 15.0\nappear = \"zoom\"\n\
+             [[splash.items]]\npath = \"splash/intro.mp4\"\nexit = \"none\"\nmute = true\n",
+        ))
+        .unwrap();
+        assert!(settings.splash.is_active());
+        assert_eq!(settings.splash.skip, crate::SplashSkip::One);
+        assert!(settings.splash.preload_scene && settings.splash.show_in_start_scene);
+        assert_eq!(settings.splash.items.len(), 2);
+        assert_eq!(settings.splash.items[0].appear, crate::SplashEffect::Zoom);
+        assert_eq!(settings.splash.items[0].appear_seconds, 0.5);
+        assert!(settings.splash.items[1].mute);
+        let text = settings.to_toml().unwrap();
+        assert_eq!(ProjectSettings::parse(&text).unwrap(), settings);
+
+        let error = ProjectSettings::parse(&project(
+            "[[scenes]]\npath = \"scene.rvescene\"\n[splash]\n[[splash.items]]\npath = \"intro.avi\"\n",
+        ))
+        .unwrap_err();
+        assert!(error.contains("[[splash.items]] #1"), "{error}");
     }
 
     #[test]

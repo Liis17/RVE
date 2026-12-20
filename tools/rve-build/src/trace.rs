@@ -46,6 +46,8 @@ pub(crate) enum ArchiveReason {
     StringTable { language: String },
     /// Lua-мигратор `[save] migration` всегда лежит в `base`.
     SaveMigration,
+    /// Картинка или видео `[[splash.items]]` всегда лежит в `base`: показ идёт до первой сцены.
+    Splash,
     /// Явный архив, заданный владельцем; источник ищется в трассе по владельцу и имени архива.
     Explicit { owner: Owner, archive: String },
     /// Явные архивы тяжёлых префабов расходятся: ресурс уходит в `shared`.
@@ -68,6 +70,8 @@ pub(crate) struct BuildTrace {
     pub(crate) string_tables: Vec<(String, VirtualPath)>,
     /// Lua-мигратор сохранений `[save] migration`, если задан.
     pub(crate) save_migration: Option<VirtualPath>,
+    /// Файлы `[[splash.items]]` включённых сплешскринов.
+    pub(crate) splash: Vec<VirtualPath>,
     pub(crate) reasons: BTreeMap<VirtualPath, ArchiveReason>,
     /// Рёбра по владельцу контекста раскрытия: одна и та же сцена или префаб может раскрываться
     /// по-разному в разных контекстах, поэтому обход идёт только по рёбрам своего владельца.

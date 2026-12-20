@@ -26,6 +26,7 @@ mod event;
 pub mod mixer;
 #[cfg(feature = "device")]
 pub mod output;
+pub mod pcm;
 pub mod prepared;
 mod steam;
 pub mod stream;

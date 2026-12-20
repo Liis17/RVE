@@ -96,6 +96,23 @@ fn open_scene_for_play(scene: Option<&EditorScene>) -> Option<&EditorScene> {
     scene.filter(|scene| !scene.document().is_prefab())
 }
 
+/// Play показывает сплешскрины, только когда открыта стартовая сцена проекта и включён
+/// `show_in_start_scene`; другие сцены и запуск без открытой сцены идут без них.
+fn play_shows_splash(
+    settings: &engine_project::ProjectSettings,
+    open: Option<&EditorScene>,
+) -> bool {
+    settings.splash.is_active()
+        && settings.splash.show_in_start_scene
+        && open
+            .filter(|scene| !scene.document().is_prefab())
+            .and_then(EditorScene::path)
+            .zip(settings.starting_scene())
+            .is_some_and(|(path, start)| {
+                VirtualPath::parse(start).is_ok_and(|start| &start == path)
+            })
+}
+
 enum PlaySceneSource<'a> {
     Open(&'a EditorScene),
     ProjectStart(Box<EditorScene>),
@@ -2002,6 +2019,12 @@ impl EditorApp {
         let mut ui_images = None;
         let player_save_path = player_save_path(&project.root);
         let mut save_warning = None;
+        let splash = play_shows_splash(&project.settings, self.state.scene.as_ref()).then(|| {
+            crate::play_splash::PlaySplash::new(
+                &project.settings.splash,
+                &project.resource_handle(),
+            )
+        });
         let result: Result<PlaySession, String> = (|| {
             let mut world =
                 World::from_document(&play_document).map_err(|error| error.to_string())?;
@@ -2069,6 +2092,9 @@ impl EditorApp {
                     return;
                 }
                 self.state.enter_play(session);
+                if let Some(splash) = splash {
+                    self.state.begin_play_splash(splash);
+                }
                 self.state.play_cursor.reset();
                 play_cursor::focus_game_tab(&mut self.dock);
                 self.state.log.info("Play");
@@ -2089,6 +2115,7 @@ impl EditorApp {
         };
         let root = project.root.clone();
         let editor_scene = open_scene_for_play(self.state.scene.as_ref());
+        let splash = play_shows_splash(&project.settings, editor_scene);
         let network = match self
             .state
             .play_network
@@ -2137,6 +2164,7 @@ impl EditorApp {
             scripts.as_deref(),
             snapshot,
             editor_scene,
+            splash,
             program,
             &network_args,
             password,
@@ -2642,13 +2670,19 @@ impl EditorApp {
         let pads_accepted = ui_accepting;
         apply_play_scene_request(&mut self.state);
         apply_play_platform_requests(&mut self.state, run_play_file_dialog);
-        let play_error = self.state.play.as_mut().and_then(|play| {
-            if let Some(gamepads) = self.state.gamepads.as_mut() {
-                play.poll_gamepads(gamepads, pads_accepted);
-            }
-            play.update_ui_input(ui_tick);
-            play.tick().err()
-        });
+        let splash_shown = self.state.advance_play_splash(Instant::now());
+        let play_error = self
+            .state
+            .play
+            .as_mut()
+            .filter(|_| !splash_shown)
+            .and_then(|play| {
+                if let Some(gamepads) = self.state.gamepads.as_mut() {
+                    play.poll_gamepads(gamepads, pads_accepted);
+                }
+                play.update_ui_input(ui_tick);
+                play.tick().err()
+            });
         if play_error.is_none() {
             Self::stop_play_if_requested(&mut self.state, Some(gpu));
         }
@@ -2736,11 +2770,13 @@ impl EditorApp {
         output.textures_delta.clear();
 
         // Пропущенный кадр не показал обновление, поэтому он повторяется.
+        // Сплешскрины идут при сессии на паузе, но им тоже нужны кадры.
         let playing_now = self
             .state
             .play
             .as_ref()
-            .is_some_and(|play| !play.is_paused());
+            .is_some_and(|play| !play.is_paused())
+            || self.state.play_splash.is_some();
         let size = window.inner_size();
         let skipped = status == FrameStatus::Skipped && size.width != 0 && size.height != 0;
         // Превью проигрывается без Play: кадры нужны, пока оно идёт.
@@ -2878,6 +2914,7 @@ fn spawn_play_process(
     scripts: Option<&Path>,
     snapshot: Option<&ProjectPrefabs>,
     editor_scene: Option<&EditorScene>,
+    splash: bool,
     program: PathBuf,
     network_args: &[String],
     password: Option<String>,
@@ -2919,6 +2956,7 @@ fn spawn_play_process(
         ),
         password,
         scene,
+        splash,
         temp_files: temp_files.clone(),
         env: Vec::new(),
     };
@@ -4291,6 +4329,36 @@ mod tests {
     }
 
     #[test]
+    fn play_shows_splash_only_for_the_open_start_scene() {
+        let settings = engine_project::ProjectSettings::parse(
+            "id = \"game\"\nname = \"Game\"\nversion = \"1\"\nstart_scene = \"/scenes/start.rvescene\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n\n[[scenes]]\npath = \"/scenes/other.rvescene\"\n\n[splash]\nenabled = true\nshow_in_start_scene = true\n\n[[splash.items]]\npath = \"/splash/logo.png\"\n",
+        )
+        .unwrap();
+        let scene = |path: &str| {
+            EditorScene::parse(
+                VirtualPath::parse(path).unwrap(),
+                "[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+                crate::scene_edit::no_prefabs(),
+            )
+            .unwrap()
+        };
+        let start = scene("scenes/start.rvescene");
+
+        assert!(play_shows_splash(&settings, Some(&start)));
+        assert!(!play_shows_splash(
+            &settings,
+            Some(&scene("scenes/other.rvescene"))
+        ));
+        assert!(!play_shows_splash(&settings, None));
+        let mut hidden = settings.clone();
+        hidden.splash.show_in_start_scene = false;
+        assert!(!play_shows_splash(&hidden, Some(&start)));
+        let mut disabled = settings;
+        disabled.splash.enabled = false;
+        assert!(!play_shows_splash(&disabled, Some(&start)));
+    }
+
+    #[test]
     fn play_start_writes_the_autosave_before_scripts_run() {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5137,6 +5205,7 @@ return S
             None,
             Some(&list),
             None,
+            false,
             root.join("no-such-player"),
             &[],
             None,
@@ -5152,6 +5221,7 @@ return S
             Some(Path::new("/nonexistent/lib.dylib")),
             Some(&list),
             None,
+            false,
             std::env::current_exe().unwrap(),
             &[],
             None,
