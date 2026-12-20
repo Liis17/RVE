@@ -806,6 +806,55 @@ fn support_contact_boxes(
     contact_point(point_a, point_b, penetration, 0)
 }
 
+/// Exact sphere/triangle contact avoids EPA expansion at shared vertices of a
+/// zero-thickness surface. The triangle is two-sided, like the generic mesh path.
+fn sphere_triangle_contact(
+    center: Vec3,
+    radius: f32,
+    vertices: [Vec3; 3],
+    feature_id: u64,
+) -> Result<Option<(Vec3, ContactPoint)>, NarrowphaseError> {
+    let geometric = (vertices[1] - vertices[0])
+        .cross(vertices[2] - vertices[0])
+        .try_normalize()
+        .ok_or(GeometryError::DegenerateTriangle)?;
+    let signed_distance = (center - vertices[0]).dot(geometric);
+    let projected = center - geometric * signed_distance;
+    let closest = if point_in_triangle(projected, vertices, geometric, 0.0) {
+        projected
+    } else {
+        (0..3)
+            .map(|index| closest_point_segment(center, vertices[index], vertices[(index + 1) % 3]))
+            .min_by(|a, b| {
+                a.distance_squared(center)
+                    .total_cmp(&b.distance_squared(center))
+            })
+            .expect("three triangle edges")
+    };
+    let delta = closest - center;
+    let distance = delta.length();
+    let depth = radius - distance;
+    if depth < -linear_epsilon(radius, center, closest) {
+        return Ok(None);
+    }
+    let normal = if distance > f32::MIN_POSITIVE {
+        delta / distance
+    } else if signed_distance < 0.0 {
+        geometric
+    } else {
+        -geometric
+    };
+    Ok(Some((
+        normal,
+        contact_point(
+            center + normal * radius,
+            closest,
+            depth.max(0.0),
+            feature_id,
+        ),
+    )))
+}
+
 fn collide_convex_mesh(
     convex: &Shape,
     convex_pose: Pose,
@@ -834,9 +883,16 @@ fn collide_convex_mesh(
             .triangle(triangle_index)
             .map(|point| transform_point(mesh_pose, point));
         let triangle = TriangleProxy { vertices };
-        if let Some((mut epa_normal, mut contact)) =
-            generic_contact(&convex_proxy, &triangle, triangle_index as u64 + 1)?
-        {
+        let triangle_contact = match convex {
+            Shape::Sphere { radius } => sphere_triangle_contact(
+                convex_pose.position,
+                *radius,
+                vertices,
+                triangle_index as u64 + 1,
+            )?,
+            _ => generic_contact(&convex_proxy, &triangle, triangle_index as u64 + 1)?,
+        };
+        if let Some((mut epa_normal, mut contact)) = triangle_contact {
             // Deep penetration can make EPA choose the opposite side of an open triangle.
             // For heightfields recover the surface contact when the support projects inside it.
             if matches!(mesh, Triangles::HeightField(_)) {
@@ -2637,5 +2693,67 @@ mod tests {
                 "no contact at the capsule end x = {end_x}: {manifold:?}"
             );
         }
+    }
+
+    #[test]
+    fn sphere_triangle_contacts_cover_faces_edges_vertices_and_both_sides() {
+        let mesh = Shape::TriMesh(Arc::new(
+            TriMesh::new(vec![Vec3::ZERO, Vec3::Z, Vec3::X], vec![[0, 1, 2]]).unwrap(),
+        ));
+        let sphere = Shape::sphere(0.5).unwrap();
+        for mesh_pose in [
+            Pose::IDENTITY,
+            Pose::new(Vec3::new(256., 5., 10.), Quat::from_rotation_z(0.4)).unwrap(),
+        ] {
+            for (center, closest) in [
+                (Vec3::new(0.25, 0.1, 0.25), Vec3::new(0.25, 0., 0.25)),
+                (Vec3::new(0.5, 0.1, 0.5), Vec3::new(0.5, 0., 0.5)),
+                (Vec3::new(0., 0.1, 0.), Vec3::ZERO),
+                (Vec3::new(0.75, 0.1, 0.75), Vec3::new(0.5, 0., 0.5)),
+                (Vec3::new(-0.2, 0.1, -0.2), Vec3::ZERO),
+                (Vec3::new(0.25, -0.1, 0.25), Vec3::new(0.25, 0., 0.25)),
+                (Vec3::new(0.25, 0.5, 0.25), Vec3::new(0.25, 0., 0.25)),
+            ] {
+                let pose = Pose::new(
+                    mesh_pose.position + mesh_pose.rotation * center,
+                    Quat::IDENTITY,
+                )
+                .unwrap();
+                let manifold = collide(&sphere, pose, &mesh, mesh_pose).unwrap().unwrap();
+                let normal = mesh_pose.rotation * (closest - center).normalize();
+                assert!(
+                    manifold.normal.distance(normal) < 1e-3,
+                    "{center:?}: {manifold:?}"
+                );
+                assert_eq!(manifold.contacts.len(), 1);
+                let contact = &manifold.contacts[0];
+                assert!(
+                    contact
+                        .point_b
+                        .distance(mesh_pose.position + mesh_pose.rotation * closest)
+                        < 1e-3
+                );
+                assert!((contact.penetration - (0.5 - center.distance(closest))).abs() < 1e-3);
+                assert!(contact.feature_id != 0);
+                let reversed = collide(&mesh, mesh_pose, &sphere, pose).unwrap().unwrap();
+                assert!(reversed.normal.distance(-normal) < 1e-3);
+            }
+            let separated = Pose::new(
+                mesh_pose.position + mesh_pose.rotation * Vec3::new(0.25, 1., 0.25),
+                Quat::IDENTITY,
+            )
+            .unwrap();
+            assert!(
+                collide(&sphere, separated, &mesh, mesh_pose)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let coincident = Pose::new(Vec3::new(0.25, 0., 0.25), Quat::IDENTITY).unwrap();
+        let manifold = collide(&sphere, coincident, &mesh, Pose::IDENTITY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifold.normal, -Vec3::Y);
+        assert_eq!(manifold.contacts[0].penetration, 0.5);
     }
 }
