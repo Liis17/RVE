@@ -1,5 +1,6 @@
 //! Панели и диалоги редактора.
 
+pub(crate) mod appearance;
 pub mod asset_inspector;
 pub mod console;
 mod debug_view;
@@ -37,16 +38,17 @@ pub(crate) fn editor_context() -> egui::Context {
     ctx
 }
 
-/// Единый цвет выделения элементов Project и Hierarchy, не меняет тему остальных панелей.
+/// Исходный цвет выделения Project/Hierarchy и независимой рамки активной панели.
 const ITEM_SELECTION: egui::Color32 = egui::Color32::from_rgb(0x70, 0x4b, 0x34);
 
 fn paint_marquee(ui: &egui::Ui, rect: egui::Rect) {
+    let fill = appearance::item_fill(ui.ctx());
     ui.painter()
-        .rect_filled(rect, 0.0, ITEM_SELECTION.gamma_multiply(0.3));
+        .rect_filled(rect, 0.0, fill.gamma_multiply(0.3));
     ui.painter().rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0, ITEM_SELECTION),
+        egui::Stroke::new(1.0, fill),
         egui::StrokeKind::Inside,
     );
 }
@@ -139,7 +141,13 @@ pub(super) fn scene_camera_input(
 }
 
 fn focus_border_stroke(appearance: crate::settings::AppearanceSettings) -> egui::Stroke {
-    egui::Stroke::new(appearance.focus_border, ITEM_SELECTION)
+    egui::Stroke::new(
+        appearance.focus_border,
+        appearance
+            .focus_border_color
+            .map(appearance::rgb)
+            .unwrap_or(ITEM_SELECTION),
+    )
 }
 
 pub fn show_with_mcp(

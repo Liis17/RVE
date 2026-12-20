@@ -402,6 +402,8 @@ impl EditorApp {
         let mut preferences = Preferences::default();
         preferences.set_ide(user.ide.clone());
         preferences.set_appearance(user.appearance);
+        let egui_ctx = ui::editor_context();
+        ui::appearance::set_accent(&egui_ctx, user.appearance.accent_color);
         Self {
             state,
             acoustic_bake: AcousticBakeManager::default(),
@@ -417,7 +419,7 @@ impl EditorApp {
             stored_mcp_enabled,
             initial_project: project,
             gpu: None,
-            egui_ctx: ui::editor_context(),
+            egui_ctx,
             egui_state: None,
             native_drag: Default::default(),
             console_overlay: ConsoleOverlay::default(),
@@ -2655,8 +2657,9 @@ impl EditorApp {
                 && console_open
                 && let Some(rect) = state.game_view.rect
             {
-                console_output =
-                    console_overlay.show(ui.ctx(), rect, &console_lines, &command_catalog);
+                console_output = ui::appearance::with_game_selection(ui.ctx(), || {
+                    console_overlay.show(ui.ctx(), rect, &console_lines, &command_catalog)
+                });
             }
             if console_output.toggled {
                 state.console_open = console_overlay.is_open();
@@ -3858,8 +3861,10 @@ impl WindowHandler for EditorApp {
         self.apply_ide_preference();
         let appearance = self.preferences.appearance();
         if self.user_settings.appearance != appearance {
+            ui::appearance::set_accent(&self.egui_ctx, appearance.accent_color);
             self.user_settings.appearance = appearance;
             self.save_settings();
+            window.request_redraw();
         }
         let previous_mcp_status = self.mcp_host.status().clone();
         self.mcp_host.apply_settings(

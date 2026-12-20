@@ -424,6 +424,8 @@ impl TreeContext<'_> {
         });
         if instance.is_some() || part {
             text = text.color(PREFAB_COLOR);
+        } else if selected && let Some(ink) = super::appearance::item_ink(ui.ctx()) {
+            text = text.color(ink);
         }
         if self.inactive.contains(&object.id) {
             text = text.weak();
@@ -442,7 +444,7 @@ impl TreeContext<'_> {
             .frame_when_inactive(selected)
             .sense(egui::Sense::click_and_drag());
         let response = ui.add(if selected {
-            button.fill(super::ITEM_SELECTION)
+            button.fill(super::appearance::item_fill(ui.ctx()))
         } else {
             button
         });

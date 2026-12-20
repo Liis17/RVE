@@ -128,6 +128,19 @@ pub fn show(
                         PreferencesTab::Mcp => show_mcp(ui, preferences, status),
                         PreferencesTab::ExternalTools => show_external_tools(ui, preferences),
                         PreferencesTab::Appearance => {
+                            let native = ui.visuals().selection.bg_fill;
+                            color_setting(
+                                ui,
+                                "Accent color",
+                                &mut preferences.appearance.accent_color,
+                                native,
+                            );
+                            color_setting(
+                                ui,
+                                "Active panel border color",
+                                &mut preferences.appearance.focus_border_color,
+                                super::ITEM_SELECTION,
+                            );
                             ui.add(
                                 egui::Slider::new(
                                     &mut preferences.appearance.focus_border,
@@ -144,6 +157,35 @@ pub fn show(
             }
         });
     preferences.open = open;
+}
+
+fn color_setting(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: &mut Option<[u8; 3]>,
+    default: egui::Color32,
+) {
+    ui.push_id(title, |ui| {
+        ui.horizontal(|ui| {
+            let label = ui.label(title);
+            let mut color = value.unwrap_or([default.r(), default.g(), default.b()]);
+            if ui
+                .color_edit_button_srgb(&mut color)
+                .labelled_by(label.id)
+                .on_hover_text(title)
+                .changed()
+            {
+                *value = Some(color);
+            }
+            if ui
+                .add_enabled(value.is_some(), egui::Button::new("Reset"))
+                .on_hover_text(format!("Reset {title}"))
+                .clicked()
+            {
+                *value = None;
+            }
+        })
+    });
 }
 
 fn ide_label(setting: &IdeSetting, detected: &[Ide]) -> String {

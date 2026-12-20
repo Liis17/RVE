@@ -529,12 +529,16 @@ fn folder_button(
                 egui::vec2(size, size),
             ))
         });
-    let button = egui::Button::opt_image_and_text(image, Some(name.into()))
+    let mut title = egui::RichText::new(name);
+    if selected && let Some(ink) = super::appearance::item_ink(ui.ctx()) {
+        title = title.color(ink);
+    }
+    let button = egui::Button::opt_image_and_text(image, Some(title.into()))
         .selected(selected)
         .frame_when_inactive(selected)
         .sense(egui::Sense::click_and_drag());
     ui.add(if selected {
-        button.fill(super::ITEM_SELECTION)
+        button.fill(super::appearance::item_fill(ui.ctx()))
     } else {
         button
     })
@@ -770,10 +774,15 @@ fn tile(
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&response);
         let painter = ui.painter();
-        if state.project_files.paths.contains(&entry.path)
-            || state.project_selection.as_deref() == Some(entry.path.as_str())
-        {
-            painter.rect_filled(rect, 4.0, super::ITEM_SELECTION);
+        let selected = state.project_files.paths.contains(&entry.path)
+            || state.project_selection.as_deref() == Some(entry.path.as_str());
+        let text_color = if selected {
+            super::appearance::item_ink(ui.ctx()).unwrap_or_else(|| visuals.text_color())
+        } else {
+            visuals.text_color()
+        };
+        if selected {
+            painter.rect_filled(rect, 4.0, super::appearance::item_fill(ui.ctx()));
         } else if response.hovered() {
             painter.rect_filled(rect, 4.0, visuals.bg_fill);
         }
@@ -835,16 +844,14 @@ fn tile(
         let mut job = egui::text::LayoutJob::simple(
             entry.name.clone(),
             egui::FontId::proportional(11.0),
-            visuals.text_color(),
+            text_color,
             name_rect.width(),
         );
         job.halign = egui::Align::Center;
         let galley = painter.layout_job(job);
-        painter.with_clip_rect(name_rect).galley(
-            name_rect.center_top(),
-            galley,
-            visuals.text_color(),
-        );
+        painter
+            .with_clip_rect(name_rect)
+            .galley(name_rect.center_top(), galley, text_color);
     }
     let response = if !entry.is_dir && crate::image_convert::is_convertible(&entry.path) {
         response.on_hover_text(format!(

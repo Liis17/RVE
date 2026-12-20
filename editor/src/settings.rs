@@ -93,11 +93,15 @@ pub const FOCUS_BORDER_RANGE: std::ops::RangeInclusive<f32> = 1.0..=6.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AppearanceSettings {
     pub focus_border: f32,
+    pub accent_color: Option<[u8; 3]>,
+    pub focus_border_color: Option<[u8; 3]>,
 }
 impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
             focus_border: DEFAULT_FOCUS_BORDER,
+            accent_color: None,
+            focus_border_color: None,
         }
     }
 }
@@ -200,6 +204,8 @@ impl SettingsStore {
         let mut problems = Vec::new();
         let settings = UserSettings {
             appearance: AppearanceSettings {
+                accent_color: field(&value, "accent_color", &mut problems),
+                focus_border_color: field(&value, "focus_border_color", &mut problems),
                 focus_border: field(&value, "focus_border", &mut problems)
                     .filter(|width| FOCUS_BORDER_RANGE.contains(width))
                     .unwrap_or(DEFAULT_FOCUS_BORDER),
@@ -237,6 +243,8 @@ impl SettingsStore {
         }
         let value = serde_json::json!({
             "focus_border": settings.appearance.focus_border,
+            "accent_color": settings.appearance.accent_color,
+            "focus_border_color": settings.appearance.focus_border_color,
             "window_size": settings.window_size,
             "recent_projects": settings.recent_projects,
             "layout": settings.layout,
@@ -337,6 +345,56 @@ mod tests {
     }
 
     #[test]
+    fn appearance_colors_load_independently_and_round_trip_without_migration() {
+        let dir = TempDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let store = SettingsStore::in_dir(&dir.0);
+        for (input, accent, border, invalid) in [
+            (r#"{"focus_border":3.5}"#, None, None, false),
+            (
+                r#"{"focus_border":3.5,"accent_color":null,"focus_border_color":null}"#,
+                None,
+                None,
+                false,
+            ),
+            (
+                r#"{"focus_border":3.5,"accent_color":[256,12,5],"focus_border_color":[1,2,3]}"#,
+                None,
+                Some([1, 2, 3]),
+                true,
+            ),
+            (
+                r#"{"focus_border":3.5,"accent_color":[255,0,123],"focus_border_color":"red"}"#,
+                Some([255, 0, 123]),
+                None,
+                true,
+            ),
+            (
+                r#"{"focus_border":3.5,"accent_color":[1,2,3,4],"focus_border_color":[-1,0,0]}"#,
+                None,
+                None,
+                true,
+            ),
+        ] {
+            std::fs::write(&store.file, input).unwrap();
+            let (settings, warning) = store.load();
+            assert_eq!(
+                settings.appearance,
+                AppearanceSettings {
+                    focus_border: 3.5,
+                    accent_color: accent,
+                    focus_border_color: border
+                }
+            );
+            assert_eq!(warning.is_some(), invalid);
+            store.save(&settings).unwrap();
+            let (again, warn) = store.load();
+            assert_eq!(again.appearance, settings.appearance);
+            assert!(warn.is_none());
+        }
+    }
+
+    #[test]
     fn play_in_process_is_off_for_old_files_and_survives_a_save() {
         let dir = TempDir::new();
         std::fs::create_dir_all(&dir.0).unwrap();
@@ -394,7 +452,11 @@ mod tests {
         let settings = UserSettings {
             recent_projects: vec![PathBuf::from("a"), PathBuf::from("b")],
             window_size: Some([1100, 780]),
-            appearance: AppearanceSettings { focus_border: 4.0 },
+            appearance: AppearanceSettings {
+                focus_border: 4.0,
+                accent_color: Some([9, 102, 235]),
+                focus_border_color: Some([74, 93, 15]),
+            },
             scroll_navigation: crate::gestures::ScrollNavigation::Trackpad,
             pinned_tabs: [Tab::Scene, Tab::Project].into_iter().collect(),
             layout: Some(layout.clone()),
@@ -404,7 +466,7 @@ mod tests {
         store.save(&settings).unwrap();
         let (loaded, message) = store.load();
         assert_eq!(message, None);
-        assert_eq!(loaded.appearance.focus_border, 4.0);
+        assert_eq!(loaded.appearance, settings.appearance);
         assert_eq!(loaded.window_size, Some([1100, 780]));
         assert_eq!(loaded.ide, crate::ide::IdeSetting::System);
         assert_eq!(loaded.recent_projects, settings.recent_projects);
