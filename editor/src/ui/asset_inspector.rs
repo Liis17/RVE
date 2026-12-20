@@ -3,7 +3,7 @@
 
 use super::material_form as form;
 use crate::assets_fs::AssetKind;
-use crate::icons::{file_icon, folder_icon};
+use crate::icons::{file_icon, folder_icon, project_file_icon};
 use crate::materials::{material_to_toml_value, shader_schema, sorted_paths};
 use crate::project::OpenProject;
 use crate::state::{Action, AssetDrag, EditorState};
@@ -527,7 +527,7 @@ fn note_terrain_response(response: &egui::Response, changed: &mut bool, finished
 fn asset_header(ui: &mut egui::Ui, state: &EditorState, path: &str, kind: AssetKind) {
     let name = path.rsplit('/').next().unwrap_or(path);
     ui.horizontal(|ui| {
-        if let Some(texture) = file_icon(kind).and_then(|icon| state.icons.get(icon)) {
+        if let Some(texture) = state.icons.get(project_file_icon(path)) {
             let size = ui.spacing().interact_size.y * 1.5;
             ui.image(egui::load::SizedTexture::new(
                 texture,

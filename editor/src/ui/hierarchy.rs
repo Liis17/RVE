@@ -418,9 +418,11 @@ impl TreeContext<'_> {
         let instance = self.scene.instance(&object.id);
         let part = self.scene.is_prefab_part(&object.id);
         // Корень экземпляра помечен значком, объекты префаба — цветом, как в Unity.
-        let mut text = egui::RichText::new(match instance {
-            Some(_) => format!("📦 {}", row_name(object)),
-            None => row_name(object).to_owned(),
+        let prefab_icon = instance.and_then(|_| self.icons.get("prefab"));
+        let mut text = egui::RichText::new(if instance.is_some() && prefab_icon.is_none() {
+            format!("📦 {}", row_name(object))
+        } else {
+            row_name(object).to_owned()
         });
         if instance.is_some() || part {
             text = text.color(PREFAB_COLOR);
@@ -430,8 +432,8 @@ impl TreeContext<'_> {
         if self.inactive.contains(&object.id) {
             text = text.weak();
         }
-        let image = object_icon(object)
-            .and_then(|name| self.icons.get(name))
+        let image = prefab_icon
+            .or_else(|| self.icons.get(object_icon(object)))
             .map(|texture| {
                 let size = ui.spacing().interact_size.y;
                 egui::Image::new(egui::load::SizedTexture::new(

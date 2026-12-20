@@ -23,7 +23,7 @@ impl Harness {
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.other).id(Id::new("other")));
-                    show_log(ui, &mut self.log);
+                    show_log(ui, &mut self.log, &Default::default());
                 });
             },
         );

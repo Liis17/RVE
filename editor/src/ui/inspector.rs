@@ -311,7 +311,16 @@ fn show_terrain_chunks(ui: &mut egui::Ui, state: &mut EditorState, object_id: &s
         return;
     };
     ui.separator();
-    ui.label(format!("Terrain Chunks ({})", chunks.len()));
+    ui.horizontal(|ui| {
+        if let Some(texture) = component_icon(state, ComponentKind::Terrain) {
+            let side = ui.spacing().interact_size.y;
+            ui.image(egui::load::SizedTexture::new(
+                texture,
+                egui::Vec2::splat(side),
+            ));
+        }
+        ui.label(format!("Terrain Chunks ({})", chunks.len()));
+    });
     ui.horizontal(|ui| {
         ui.add(egui::DragValue::new(&mut state.terrain_chunk_coord[0]).prefix("X "));
         ui.add(egui::DragValue::new(&mut state.terrain_chunk_coord[1]).prefix("Z "));
@@ -741,7 +750,7 @@ struct HeaderTitle<'a> {
 
 /// Загруженная иконка компонента; без рисунка или до загрузки — `None`.
 fn component_icon(state: &EditorState, kind: ComponentKind) -> Option<egui::TextureId> {
-    icons::component_icon(kind).and_then(|name| state.icons.get(name))
+    state.icons.get(icons::component_icon(kind))
 }
 
 /// Заголовок компонента: иконка (если есть), кнопка удаления и контекстное меню Reset/Copy/Paste по щелчку ПКМ.

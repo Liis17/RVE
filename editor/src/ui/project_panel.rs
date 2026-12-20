@@ -2,7 +2,7 @@
 
 use crate::asset_refs::{self, PathRemap, Reference, ReferenceSource};
 use crate::assets_fs::{AssetEntry, AssetKind};
-use crate::icons::{file_icon, folder_icon};
+use crate::icons::{folder_icon, project_file_icon};
 use crate::state::{Action, AssetDrag, EditorState};
 use engine_scene::AcousticMaterialPreset;
 
@@ -172,22 +172,36 @@ pub(crate) fn replace_tree(state: &mut EditorState, tree: Vec<AssetEntry>) {
 
 fn navigation_bar(ui: &mut egui::Ui, state: &mut EditorState) {
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!state.current_folder.is_empty(), egui::Button::new("↑"))
-            .on_hover_text("Parent folder")
+        if state
+            .icons
+            .compact(
+                ui,
+                "nav-up",
+                "↑",
+                "Parent folder",
+                !state.current_folder.is_empty(),
+                None,
+            )
             .clicked()
         {
             let folder = parent(&state.current_folder).to_owned();
             navigate(state, &folder);
             select_current_folder(state);
         }
-        for (forward, label, hint) in [(false, "←", "Back"), (true, "→", "Forward")] {
-            if ui
-                .add_enabled(
+        for (forward, icon, label, hint) in [
+            (false, "nav-back", "←", "Back"),
+            (true, "nav-forward", "→", "Forward"),
+        ] {
+            if state
+                .icons
+                .compact(
+                    ui,
+                    icon,
+                    label,
+                    hint,
                     state.folder_history.can_step(forward),
-                    egui::Button::new(label),
+                    None,
                 )
-                .on_hover_text(hint)
                 .clicked()
                 && state
                     .folder_history
@@ -432,7 +446,7 @@ pub fn show_external_drag_preview(ctx: &egui::Context, state: &EditorState) {
             .path
             .as_ref()
             .and_then(|path| path.to_str())
-            .and_then(|path| file_icon(AssetKind::of(path)))
+            .map(project_file_icon)
             .unwrap_or("file")
     };
     let pointer = ctx
@@ -498,7 +512,7 @@ pub fn drag_icon(tree: &[AssetEntry], path: &str) -> &'static str {
             return if entry.is_dir {
                 folder_icon(&entry.name, !entry.children.is_empty())
             } else {
-                file_icon(AssetKind::of(path)).unwrap_or("file")
+                project_file_icon(path)
             };
         }
         if path
@@ -803,11 +817,11 @@ fn tile(
         })
         .flatten();
         let icon = if entry.is_dir {
-            Some(folder_icon(&entry.name, !entry.children.is_empty()))
+            folder_icon(&entry.name, !entry.children.is_empty())
         } else {
-            file_icon(AssetKind::of(&entry.path))
-        }
-        .and_then(|name| state.icons.get(name));
+            project_file_icon(&entry.path)
+        };
+        let icon = state.icons.get(icon);
         match preview.or(icon) {
             Some(texture) => {
                 painter.image(

@@ -3308,6 +3308,60 @@ fn project_toolbar_keeps_navigation_and_search_apart_from_file_actions() {
 }
 
 #[test]
+fn project_icon_controls_work_with_uploaded_rasters_in_a_narrow_panel() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("Sounds/hit.WAV", "test");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let tex = ["nav-up", "nav-back", "nav-forward", "audio-file"]
+        .map(|name| h.state.icons.load_test_texture(&h.ctx, name));
+    let labels = project_panel_frame(&mut h, Vec::new());
+    project_click_with(&mut h, position_of(&labels, "Sounds"), Modifiers::NONE);
+    let draw = |h: &mut Harness, events| {
+        let mut input = h.input(events);
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(360.0, 280.0)));
+        let output = h.ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| project_panel::show(ui, &mut h.state));
+        });
+        h.ctx.tessellate(output.shapes, output.pixels_per_point)
+    };
+    let mesh_rect = |draw: &[egui::ClippedPrimitive], id| {
+        draw.iter()
+            .find_map(|p| match &p.primitive {
+                egui::epaint::Primitive::Mesh(m) if m.texture_id == id => {
+                    Some(m.calc_bounds().intersect(p.clip_rect))
+                }
+                _ => None,
+            })
+            .filter(|rect| rect.is_positive())
+            .expect("visible icon mesh")
+    };
+    let first = draw(&mut h, vec![]);
+    let [up, back, forward, file] = tex.each_ref().map(|t| mesh_rect(&first, t.id()));
+    assert!(up.right() < back.left() && back.right() < forward.left());
+    assert_eq!(
+        project_panel::drag_icon(&h.state.asset_tree, "Sounds/hit.WAV"),
+        "audio-file"
+    );
+    assert!(file.width() > up.width());
+    let click = |h: &mut Harness, at| {
+        draw(h, vec![Event::PointerMoved(at)]);
+        draw(h, vec![button(at, PointerButton::Primary, true)]);
+        draw(h, vec![button(at, PointerButton::Primary, false)]);
+    };
+    click(&mut h, up.center());
+    assert!(h.state.current_folder.is_empty());
+    click(&mut h, up.center()); // disabled at Assets
+    assert!(h.state.current_folder.is_empty());
+    click(&mut h, back.center());
+    assert_eq!(h.state.current_folder, "Sounds");
+    click(&mut h, forward.center());
+    assert!(h.state.current_folder.is_empty());
+}
+
+#[test]
 fn project_parent_history_and_breadcrumb_update_the_grid_and_clear_search() {
     let fixture = ProjectFixture::new("");
     fixture.write_asset("Textures/Brick/wall.txt", "");

@@ -159,7 +159,14 @@ impl TabViewer for EditorTabs<'_> {
     fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Tab, _: egui_dock::NodePath) {
         let pins = &mut self.state.dock_pins.tabs;
         let pinned = pins.contains(tab);
-        if ui.button(if pinned { "Unpin" } else { "Pin" }).clicked() {
+        if ui
+            .add(
+                self.state
+                    .icons
+                    .button(ui, "pin", if pinned { "Unpin" } else { "Pin" }),
+            )
+            .clicked()
+        {
             if pinned {
                 pins.remove(tab);
             } else {

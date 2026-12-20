@@ -138,20 +138,30 @@ fn paint_selection(ui: &Ui, galley: &Galley, origin: Pos2, selection: egui::text
 }
 
 pub fn show(ui: &mut Ui, state: &mut EditorState) {
-    show_log(ui, &mut state.log);
+    show_log(ui, &mut state.log, &state.icons);
 }
 
-fn show_log(ui: &mut Ui, log: &mut ConsoleLog) {
+fn show_log(ui: &mut Ui, log: &mut ConsoleLog, icons: &crate::icons::IconCache) {
     let id = text_id();
     let mut filter = ui.data(|d| d.get_temp::<Filter>(id)).unwrap_or_default();
     let mut copy_logs = false;
+    // Оставляем фильтры доступными в узком доке: используем те же кнопки,
+    // но не прибавляем ширину двух подписей на таких панелях.
+    let narrow = ui.available_width() < 300.0;
+    let action = |ui: &mut Ui, name: &str, label: &str| {
+        if narrow {
+            icons.compact(ui, name, label, label, true, None)
+        } else {
+            ui.add(icons.button(ui, name, label))
+        }
+    };
     let mut header = ui.available_rect_before_wrap();
     header.max.y = ui
         .horizontal(|ui| {
-            if ui.button("Clear").clicked() {
+            if action(ui, "clear", "Clear").clicked() {
                 log.clear();
             }
-            copy_logs = ui.button("Copy Logs").clicked();
+            copy_logs = action(ui, "copy", "Copy Logs").clicked();
             ui.separator();
             ui.toggle_value(&mut filter.info, "Info");
             ui.toggle_value(&mut filter.warn, "Warn");
