@@ -513,7 +513,7 @@ fn show_status_bar(ui: &mut egui::Ui, state: &EditorState) {
                 ui.separator();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     if let Some(entry) = state.log.entries().next_back() {
-                        ui.add(egui::Label::new(console::entry_text(entry)).truncate());
+                        ui.add(egui::Label::new(console::entry_text(ui, entry)).truncate());
                     }
                 });
             });

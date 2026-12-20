@@ -1,5 +1,6 @@
 //! Панель Console: прокручиваемый журнал с одним доступным только для чтения выделением.
 
+use super::workspace_chrome as chrome;
 use crate::console::{ConsoleLog, LogEntry, LogLevel};
 use crate::state::EditorState;
 use egui::text::{LayoutJob, TextFormat};
@@ -34,20 +35,40 @@ impl Filter {
     }
 }
 
-fn level_color(level: LogLevel) -> Option<Color32> {
-    match level {
-        LogLevel::Info => None,
-        LogLevel::Warn => Some(Color32::from_rgb(230, 190, 80)),
-        LogLevel::Error => Some(Color32::from_rgb(235, 100, 90)),
+#[derive(Clone, Copy, PartialEq)]
+struct Inks {
+    warn: Color32,
+    error: Color32,
+}
+
+impl Inks {
+    fn new(ui: &Ui, surface: Color32) -> Self {
+        let v = ui.visuals();
+        Self {
+            warn: chrome::readable_ink(v.warn_fg_color, surface),
+            error: chrome::readable_ink(v.error_fg_color, surface),
+        }
+    }
+
+    fn level(self, level: LogLevel) -> Option<Color32> {
+        match level {
+            LogLevel::Info => None,
+            LogLevel::Warn => Some(self.warn),
+            LogLevel::Error => Some(self.error),
+        }
     }
 }
 
-pub fn entry_text(entry: &LogEntry) -> RichText {
+pub fn entry_text(ui: &Ui, entry: &LogEntry) -> RichText {
     let text = RichText::new(&entry.message);
-    match level_color(entry.level) {
+    match Inks::new(ui, ui.visuals().panel_fill).level(entry.level) {
         Some(color) => text.color(color),
         None => text,
     }
+}
+
+fn log_font(style: &egui::Style) -> FontId {
+    FontId::monospace(egui::TextStyle::Body.resolve(style).size)
 }
 
 fn text_id() -> Id {
@@ -69,11 +90,12 @@ struct Document {
     start: u64,
     filter: Filter,
     font: FontId,
+    inks: Inks,
     job: Arc<LayoutJob>,
 }
 
 impl Document {
-    fn new(log: &ConsoleLog, filter: Filter, font: FontId) -> Self {
+    fn new(log: &ConsoleLog, filter: Filter, font: FontId, inks: Inks) -> Self {
         let mut job = LayoutJob {
             keep_trailing_whitespace: true,
             ..Default::default()
@@ -85,7 +107,7 @@ impl Document {
         {
             let format = TextFormat::simple(
                 font.clone(),
-                level_color(entry.level).unwrap_or(Color32::PLACEHOLDER),
+                inks.level(entry.level).unwrap_or(Color32::PLACEHOLDER),
             );
             if i != 0 {
                 job.append("\n", 0.0, format.clone());
@@ -98,6 +120,7 @@ impl Document {
             start,
             filter,
             font,
+            inks,
             job: Arc::new(job),
         }
     }
@@ -144,39 +167,53 @@ pub fn show(ui: &mut Ui, state: &mut EditorState) {
 fn show_log(ui: &mut Ui, log: &mut ConsoleLog, icons: &crate::icons::IconCache) {
     let id = text_id();
     let mut filter = ui.data(|d| d.get_temp::<Filter>(id)).unwrap_or_default();
-    let mut copy_logs = false;
-    // Оставляем фильтры доступными в узком доке: используем те же кнопки,
-    // но не прибавляем ширину двух подписей на таких панелях.
-    let narrow = ui.available_width() < 300.0;
-    let action = |ui: &mut Ui, name: &str, label: &str| {
-        if narrow {
-            icons.compact(ui, name, label, label, true, None)
-        } else {
-            ui.add(icons.button(ui, name, label))
-        }
-    };
-    let mut header = ui.available_rect_before_wrap();
-    header.max.y = ui
-        .horizontal(|ui| {
+    let compact = ui.available_width() < 320.0;
+    let toolbar = chrome::shelf(ui, |ui| {
+        chrome::quiet_controls(ui);
+        ui.horizontal_wrapped(|ui| {
+            let action = |ui: &mut Ui, name, label| {
+                let response = if compact {
+                    icons.compact(ui, name, label, label, true, None)
+                } else {
+                    ui.add(
+                        icons
+                            .button(ui, name, label)
+                            .min_size(egui::vec2(0.0, 24.0)),
+                    )
+                };
+                chrome::focus(ui, &response);
+                response
+            };
             if action(ui, "clear", "Clear").clicked() {
                 log.clear();
             }
-            copy_logs = action(ui, "copy", "Copy Logs").clicked();
+            let copy = action(ui, "copy", "Copy Logs").clicked();
             ui.separator();
-            ui.toggle_value(&mut filter.info, "Info");
-            ui.toggle_value(&mut filter.warn, "Warn");
-            ui.toggle_value(&mut filter.error, "Error");
+            for (enabled, label) in [
+                (&mut filter.info, "Info"),
+                (&mut filter.warn, "Warn"),
+                (&mut filter.error, "Error"),
+            ] {
+                let response = ui.add(chrome::choice(label, *enabled));
+                chrome::focus(ui, &response);
+                if response.clicked() {
+                    *enabled = !*enabled;
+                }
+            }
+            copy
         })
-        .response
-        .rect
-        .bottom();
-    if ui.rect_contains_pointer(header) && ui.input(|i| i.pointer.primary_clicked()) {
+        .inner
+    });
+    if ui.rect_contains_pointer(toolbar.response.rect) && ui.input(|i| i.pointer.primary_clicked())
+    {
         request_focus(ui.ctx());
     }
-    ui.separator();
 
     let (revision, start) = log.snapshot_key();
-    let font = egui::TextStyle::Body.resolve(ui.style());
+    let font = log_font(ui.style());
+    let surface = chrome::Surfaces::new(ui).card;
+    let inks = Inks::new(ui, surface);
+    let text_ink = chrome::readable_ink(ui.visuals().text_color(), surface);
     let cached = ui.data(|d| d.get_temp::<Document>(id));
     let mut cursor = ui
         .data(|d| d.get_temp::<TextCursorState>(id))
@@ -188,12 +225,27 @@ fn show_log(ui: &mut Ui, log: &mut ConsoleLog, icons: &crate::icons::IconCache) 
         cursor = TextCursorState::default();
     }
     let doc = cached
-        .filter(|doc| doc.revision == revision && doc.filter == filter && doc.font == font)
-        .unwrap_or_else(|| Document::new(log, filter, font));
-    if copy_logs && !doc.job.text.is_empty() {
+        .filter(|doc| {
+            doc.revision == revision && doc.filter == filter && doc.font == font && doc.inks == inks
+        })
+        .unwrap_or_else(|| Document::new(log, filter, font, inks));
+    if toolbar.inner && !doc.job.text.is_empty() {
         ui.ctx().copy_text(doc.job.text.clone());
     }
 
+    egui::Frame::NONE
+        .fill(surface)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| log_viewport(ui, &doc, &mut cursor, text_ink));
+    ui.data_mut(|d| {
+        d.insert_temp(id, cursor);
+        d.insert_temp(id, doc);
+        d.insert_temp(id, filter);
+    });
+}
+fn log_viewport(ui: &mut Ui, doc: &Document, cursor: &mut TextCursorState, text_ink: Color32) {
+    let id = text_id();
     egui::ScrollArea::both()
         .auto_shrink(false)
         .stick_to_bottom(true)
@@ -243,14 +295,8 @@ fn show_log(ui: &mut Ui, log: &mut ConsoleLog, icons: &crate::icons::IconCache) 
                     paint_selection(ui, &galley, rect.min, range);
                 }
             }
-            ui.painter()
-                .galley(rect.min, galley, ui.visuals().text_color());
+            ui.painter().galley(rect.min, galley, text_ink);
         });
-    ui.data_mut(|d| {
-        d.insert_temp(id, cursor);
-        d.insert_temp(id, doc);
-        d.insert_temp(id, filter);
-    });
 }
 
 #[cfg(test)]

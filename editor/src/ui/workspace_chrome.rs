@@ -1,4 +1,4 @@
-//! Visual roles shared by the asset browser, scene tree and dock headers.
+//! Theme-derived chrome for editor panels, tab headers, and dialogs.
 //! All paint is scoped to editor widgets; never install these on the global egui context.
 use super::appearance;
 use egui::{Color32, Margin, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
@@ -169,4 +169,94 @@ pub(crate) fn dock(ui: &Ui, style: &mut egui_dock::Style) {
             se: 0,
         };
     }
+}
+
+/// Opaque editor-only surfaces shared by tool strips, dialog headers, and settings pages.
+pub(super) fn shelf<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    egui::Frame::NONE
+        .fill(Surfaces::new(ui).shelf)
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            draw(ui)
+        })
+}
+
+pub(super) fn banner(ui: &mut Ui, title: impl Into<String>, description: impl Into<String>) {
+    shelf(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(RichText::new(title).size(17.0).strong());
+        ui.label(RichText::new(description).small());
+    });
+}
+
+/// Preserve native response IDs and keyboard input. Give each state identical margins
+/// so entering a button does not move it (or move a neighboring button onto the cursor).
+pub(super) fn quiet_controls(ui: &mut Ui) {
+    let c = Surfaces::new(ui);
+    ui.spacing_mut().button_padding = vec2(7.0, 3.0);
+    ui.spacing_mut().item_spacing.x = 5.0;
+    let accent = appearance::item_fill(ui.ctx());
+    let v = ui.visuals_mut();
+    for (state, fill) in [
+        (&mut v.widgets.inactive, Color32::TRANSPARENT),
+        (&mut v.widgets.hovered, c.hover),
+        (&mut v.widgets.active, c.hover),
+        (&mut v.widgets.open, c.hover),
+    ] {
+        state.corner_radius = 4.into();
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::NONE;
+        state.expansion = 0.0;
+    }
+    // Used only in tool strips, never for edit fields or other editor/game widgets.
+    v.selection.bg_fill = v.panel_fill.lerp_to_gamma(accent, 0.32);
+    v.selection.stroke.color = readable_ink(v.strong_text_color(), v.selection.bg_fill);
+}
+
+pub(super) fn action(label: &str) -> egui::Button<'_> {
+    egui::Button::new(label).min_size(vec2(0.0, 24.0))
+}
+
+pub(super) fn choice(label: &str, selected: bool) -> egui::Button<'_> {
+    action(label).selected(selected)
+}
+
+pub(super) fn focus(ui: &Ui, response: &Response) {
+    if response.has_focus() {
+        let surface = Surfaces::new(ui).hover;
+        ui.painter().rect_stroke(
+            response.rect,
+            4,
+            Stroke::new(1.0, readable_ink(ui.visuals().strong_text_color(), surface)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+// Opaque widget colors: use the hue as long as it is legible, then move it toward
+// the high-contrast ink on that surface. No alpha blending with the desktop.
+pub(super) fn readable_ink(ink: Color32, surface: Color32) -> Color32 {
+    let luminance = |c: Color32| {
+        let c = egui::Rgba::from(c);
+        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+    };
+    let y = luminance(surface);
+    let contrast = |c| {
+        let x = luminance(c);
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    };
+    let high_contrast = if y > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    for mix in [0.0, 0.18, 0.34, 0.55, 0.78] {
+        let candidate = ink.lerp_to_gamma(high_contrast, mix);
+        if contrast(candidate) >= 4.5 {
+            return candidate;
+        }
+    }
+    high_contrast
 }
