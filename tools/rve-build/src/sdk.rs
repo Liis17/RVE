@@ -1,6 +1,6 @@
 use crate::error::BuildError;
 use crate::platform;
-use crate::player;
+use crate::player::{self, BuildProfile, PlayerFlavor};
 use crate::temporary::TempDir;
 use engine_assets::PREBUILT_MODEL_VERSION;
 use engine_audio::prepared::PREPARED_AUDIO_VERSION;
@@ -43,17 +43,17 @@ pub(crate) enum PlayerLocation {
 
 pub(crate) fn locate_player_in(
     executable_dir: &Path,
-    flavor: player::PlayerFlavor,
-    checkout_player: impl FnOnce(player::PlayerFlavor) -> Result<CheckoutPlayer, BuildError>,
+    flavor: PlayerFlavor,
+    checkout_player: impl FnOnce(PlayerFlavor) -> Result<CheckoutPlayer, BuildError>,
 ) -> Result<PlayerLocation, BuildError> {
     locate_player_in_with_dlss(executable_dir, flavor, false, checkout_player)
 }
 
 pub(crate) fn locate_player_in_with_dlss(
     executable_dir: &Path,
-    flavor: player::PlayerFlavor,
+    flavor: PlayerFlavor,
     requires_dlss: bool,
-    checkout_player: impl FnOnce(player::PlayerFlavor) -> Result<CheckoutPlayer, BuildError>,
+    checkout_player: impl FnOnce(PlayerFlavor) -> Result<CheckoutPlayer, BuildError>,
 ) -> Result<PlayerLocation, BuildError> {
     let marker = executable_dir.join(SDK_MARKER);
     let contents = match fs::read_to_string(&marker) {
@@ -80,7 +80,7 @@ pub(crate) fn locate_player_in_with_dlss(
             marker.display()
         ))
     })?;
-    validate_sdk_manifest(&manifest, flavor != player::PlayerFlavor::Dev)?;
+    validate_sdk_manifest(&manifest, flavor != PlayerFlavor::Dev)?;
     if requires_dlss && !manifest.dlss_enabled {
         return Err(BuildError::operational(
             "этот SDK player собран без DLSS; пересоберите SDK с RVE_DLSS_SDK, указывающим на NVIDIA DLSS SDK",
@@ -89,6 +89,16 @@ pub(crate) fn locate_player_in_with_dlss(
 
     let executable = executable_dir.join(player_filename(flavor));
     if !executable.is_file() {
+        if matches!(
+            flavor,
+            PlayerFlavor::Distribution(BuildProfile::Debug)
+                | PlayerFlavor::Server(BuildProfile::Debug)
+        ) {
+            return Err(BuildError::operational(format!(
+                "SDK не содержит Debug-шаблон {}: обновите SDK или выберите Release",
+                player_filename(flavor)
+            )));
+        }
         return Err(BuildError::operational(format!(
             "в SDK отсутствует {} рядом с rve-build; повторно соберите SDK из checkout командой `rve-build sdk --output <dir>`",
             executable.display()
@@ -163,14 +173,18 @@ pub(crate) fn crash_monitor_filename() -> &'static str {
 }
 
 /// Имя исполняемого файла варианта player или сервера рядом с rve-build и в release-раскладке.
-pub(crate) fn player_filename(flavor: player::PlayerFlavor) -> &'static str {
+pub(crate) fn player_filename(flavor: PlayerFlavor) -> &'static str {
     match (cfg!(windows), flavor) {
-        (true, player::PlayerFlavor::Distribution) => "rve-player.exe",
-        (true, player::PlayerFlavor::Dev) => "rve-player-dev.exe",
-        (true, player::PlayerFlavor::Server) => "rve-server.exe",
-        (false, player::PlayerFlavor::Distribution) => "rve-player",
-        (false, player::PlayerFlavor::Dev) => "rve-player-dev",
-        (false, player::PlayerFlavor::Server) => "rve-server",
+        (true, PlayerFlavor::Distribution(BuildProfile::Release)) => "rve-player.exe",
+        (true, PlayerFlavor::Distribution(BuildProfile::Debug)) => "rve-player-debug.exe",
+        (true, PlayerFlavor::Server(BuildProfile::Debug)) => "rve-server-debug.exe",
+        (true, PlayerFlavor::Dev) => "rve-player-dev.exe",
+        (true, PlayerFlavor::Server(BuildProfile::Release)) => "rve-server.exe",
+        (false, PlayerFlavor::Distribution(BuildProfile::Release)) => "rve-player",
+        (false, PlayerFlavor::Distribution(BuildProfile::Debug)) => "rve-player-debug",
+        (false, PlayerFlavor::Server(BuildProfile::Debug)) => "rve-server-debug",
+        (false, PlayerFlavor::Dev) => "rve-player-dev",
+        (false, PlayerFlavor::Server(BuildProfile::Release)) => "rve-server",
     }
 }
 
@@ -210,18 +224,21 @@ pub(crate) fn build_sdk(
     let dlss_enabled = cfg!(windows) && std::env::var_os("RVE_DLSS_SDK").is_some();
     let location = locate_player_in(
         &executable_dir,
-        player::PlayerFlavor::Distribution,
-        |flavor| {
-            player::build_sdk_player(flavor == player::PlayerFlavor::Distribution, dlss_enabled)
-        },
+        PlayerFlavor::Distribution(BuildProfile::Release),
+        |_| player::build_sdk_player(dlss_enabled),
     )?;
     let checkout = checkout_player_for_sdk(location)?;
     let rve_player = checkout.executable;
     let rve_crash_monitor = checkout.crash_monitor;
-    let rve_player_dev = player::build_sdk_binary("rve-player", false, dlss_enabled, false)?;
-    let rve_server = player::build_sdk_binary("rve-server", true, false, true)?;
-    let rve_editor = player::build_sdk_binary("rve-editor", false, false, false)?;
-    let rve_build = player::build_sdk_binary("rve-build", false, false, false)?;
+    let rve_player_dev = player::build_sdk_binary("rve-player", None, dlss_enabled, false)?;
+    let rve_server =
+        player::build_sdk_binary("rve-server", Some(BuildProfile::Release), false, true)?;
+    let rve_player_debug =
+        player::build_sdk_binary("rve-player", Some(BuildProfile::Debug), dlss_enabled, false)?;
+    let rve_server_debug =
+        player::build_sdk_binary("rve-server", Some(BuildProfile::Debug), false, true)?;
+    let rve_editor = player::build_sdk_binary("rve-editor", None, false, false)?;
+    let rve_build = player::build_sdk_binary("rve-build", None, false, false)?;
 
     let output_parent = output.parent().ok_or_else(|| {
         BuildError::input(format!(
@@ -278,6 +295,8 @@ pub(crate) fn build_sdk(
             rve_build: &rve_build,
             rve_player: &rve_player,
             rve_player_dev: &rve_player_dev,
+            rve_player_debug: &rve_player_debug,
+            rve_server_debug: &rve_server_debug,
             rve_server: &rve_server,
             rve_crash_monitor: &rve_crash_monitor,
             rve_sdk: &root.join("engine/rve-sdk"),
@@ -317,6 +336,8 @@ struct SdkSources<'a> {
     rve_build: &'a Path,
     rve_player: &'a Path,
     rve_player_dev: &'a Path,
+    rve_player_debug: &'a Path,
+    rve_server_debug: &'a Path,
     rve_server: &'a Path,
     rve_crash_monitor: &'a Path,
     rve_sdk: &'a Path,
@@ -337,15 +358,27 @@ fn assemble_sdk_layout(staging: &Path, sources: &SdkSources<'_>) -> Result<(), B
     player::copy_file(sources.rve_build, &staging.join(rve_build_filename()))?;
     player::copy_file(
         sources.rve_player,
-        &staging.join(player_filename(player::PlayerFlavor::Distribution)),
+        &staging.join(player_filename(PlayerFlavor::Distribution(
+            BuildProfile::Release,
+        ))),
     )?;
     player::copy_file(
         sources.rve_player_dev,
-        &staging.join(player_filename(player::PlayerFlavor::Dev)),
+        &staging.join(player_filename(PlayerFlavor::Dev)),
     )?;
     player::copy_file(
         sources.rve_server,
-        &staging.join(player_filename(player::PlayerFlavor::Server)),
+        &staging.join(player_filename(PlayerFlavor::Server(BuildProfile::Release))),
+    )?;
+    player::copy_file(
+        sources.rve_player_debug,
+        &staging.join(player_filename(PlayerFlavor::Distribution(
+            BuildProfile::Debug,
+        ))),
+    )?;
+    player::copy_file(
+        sources.rve_server_debug,
+        &staging.join(player_filename(PlayerFlavor::Server(BuildProfile::Debug))),
     )?;
     player::copy_file(
         sources.rve_crash_monitor,
@@ -479,7 +512,7 @@ mod tests {
         locate_player_in_with_dlss, player_filename,
     };
     use crate::error::BuildError;
-    use crate::player::PlayerFlavor;
+    use crate::player::{BuildProfile, PlayerFlavor};
     use crate::temporary::TempDir;
     use engine_assets::PREBUILT_MODEL_VERSION;
     use engine_audio::prepared::PREPARED_AUDIO_VERSION;
@@ -493,7 +526,7 @@ mod tests {
     }
 
     fn player_name() -> &'static str {
-        player_filename(PlayerFlavor::Distribution)
+        player_filename(PlayerFlavor::Distribution(BuildProfile::Release))
     }
 
     fn dev_player_name() -> &'static str {
@@ -501,7 +534,7 @@ mod tests {
     }
 
     fn server_name() -> &'static str {
-        player_filename(PlayerFlavor::Server)
+        player_filename(PlayerFlavor::Server(BuildProfile::Release))
     }
 
     fn build_name() -> &'static str {
@@ -545,6 +578,32 @@ mod tests {
     }
 
     #[test]
+    fn debug_lookup_never_substitutes_release_or_play_templates() {
+        let root = temp_dir("rve-sdk-debug");
+        fs::write(
+            root.path().join("rve-sdk.toml"),
+            sdk_marker(rve_sdk::abi::RVE_SCRIPT_ABI_VERSION, &current_target()),
+        )
+        .unwrap();
+        for name in [player_name(), dev_player_name(), server_name()] {
+            fs::write(root.path().join(name), b"legacy runtime").unwrap();
+        }
+        for flavor in [
+            PlayerFlavor::Distribution(BuildProfile::Debug),
+            PlayerFlavor::Server(BuildProfile::Debug),
+        ] {
+            let error = locate_player_in(root.path(), flavor, |_| panic!("unexpected checkout"))
+                .unwrap_err();
+            assert!(error.to_string().contains("Debug-шаблон"));
+            let path = root.path().join(player_filename(flavor));
+            fs::write(&path, b"debug runtime").unwrap();
+            let found =
+                locate_player_in(root.path(), flavor, |_| panic!("unexpected checkout")).unwrap();
+            assert!(matches!(found, PlayerLocation::Sdk { executable, .. } if executable == path));
+        }
+    }
+
+    #[test]
     fn sdk_without_crash_monitor_is_located_with_none() {
         let root = temp_dir("rve-sdk-no-monitor");
         fs::write(
@@ -555,9 +614,11 @@ mod tests {
         let executable = root.path().join(player_name());
         fs::write(&executable, b"prebuilt player").unwrap();
 
-        let found = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let found = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap();
         assert!(matches!(
             found,
@@ -569,9 +630,11 @@ mod tests {
 
         let monitor = root.path().join(crash_monitor_filename());
         fs::write(&monitor, b"monitor").unwrap();
-        let found = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let found = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap();
         assert!(matches!(
             found,
@@ -597,9 +660,11 @@ mod tests {
     #[test]
     fn checkout_failure_hints_that_the_sdk_marker_may_be_missing() {
         let root = temp_dir("rve-sdk-checkout-error");
-        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            Err(BuildError::operational("checkout unavailable"))
-        })
+        let error = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| Err(BuildError::operational("checkout unavailable")),
+        )
         .unwrap_err();
 
         assert_eq!(error.exit_code(), 1);
@@ -618,9 +683,11 @@ mod tests {
         let executable = root.path().join(player_name());
         fs::write(&executable, b"prebuilt player").unwrap();
 
-        let found = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let found = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap();
         assert!(matches!(
             found,
@@ -676,9 +743,11 @@ mod tests {
             PlayerLocation::Sdk { manifest, .. } if manifest.prebuilt_model_version == 0
         ));
 
-        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let error = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("не содержит версию формата готовой модели"));
@@ -697,9 +766,11 @@ mod tests {
         );
         fs::write(root.path().join("rve-sdk.toml"), marker).unwrap();
 
-        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let error = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap_err();
         let message = error.to_string();
         assert!(message.contains(&format!(
@@ -721,9 +792,11 @@ mod tests {
         );
         fs::write(root.path().join("rve-sdk.toml"), marker).unwrap();
 
-        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let error = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap_err();
         let message = error.to_string();
         assert!(message.contains(&format!(
@@ -745,9 +818,11 @@ mod tests {
         );
         fs::write(root.path().join("rve-sdk.toml"), marker).unwrap();
 
-        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let error = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap_err();
         assert!(
             error
@@ -769,20 +844,26 @@ mod tests {
             sdk_marker(rve_sdk::abi::RVE_SCRIPT_ABI_VERSION, &current_target()),
         )
         .unwrap();
-        let error = locate_player_in(root.path(), PlayerFlavor::Server, |_| {
-            panic!("checkout must not be used")
-        })
+        let error = locate_player_in(
+            root.path(),
+            PlayerFlavor::Server(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap_err();
         assert!(
             error.to_string().contains("повторно соберите SDK"),
             "{error}"
         );
 
-        let executable = root.path().join(player_filename(PlayerFlavor::Server));
+        let executable = root
+            .path()
+            .join(player_filename(PlayerFlavor::Server(BuildProfile::Release)));
         fs::write(&executable, b"server").unwrap();
-        let found = locate_player_in(root.path(), PlayerFlavor::Server, |_| {
-            panic!("checkout must not be used")
-        })
+        let found = locate_player_in(
+            root.path(),
+            PlayerFlavor::Server(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap();
         assert!(
             matches!(found, PlayerLocation::Sdk { executable: path, .. } if path == executable)
@@ -836,9 +917,11 @@ mod tests {
         )
         .unwrap();
 
-        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let error = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap_err();
         assert_eq!(error.exit_code(), 1);
         assert!(error.to_string().contains("rve-player"));
@@ -854,9 +937,11 @@ mod tests {
         )
         .unwrap();
 
-        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let error = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("ABI version"));
     }
@@ -873,9 +958,11 @@ mod tests {
             )
             .unwrap();
 
-            let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-                panic!("checkout must not be used")
-            })
+            let error = locate_player_in(
+                root.path(),
+                PlayerFlavor::Distribution(BuildProfile::Release),
+                |_| panic!("checkout must not be used"),
+            )
             .unwrap_err();
             assert!(
                 error
@@ -898,9 +985,11 @@ mod tests {
         )
         .unwrap();
 
-        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let error = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("target"));
     }
@@ -910,9 +999,11 @@ mod tests {
         let root = temp_dir("rve-sdk-invalid-toml");
         fs::write(root.path().join("rve-sdk.toml"), "abi_version = [\n").unwrap();
 
-        let error = locate_player_in(root.path(), PlayerFlavor::Distribution, |_| {
-            panic!("checkout must not be used")
-        })
+        let error = locate_player_in(
+            root.path(),
+            PlayerFlavor::Distribution(BuildProfile::Release),
+            |_| panic!("checkout must not be used"),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("SDK-маркер"));
     }
@@ -974,6 +1065,10 @@ mod tests {
         let rve_build = source.join("rve-build");
         let rve_player = source.join("rve-player");
         let rve_player_dev = source.join("rve-player-dev");
+        let rve_player_debug = source.join("rve-player-debug");
+        let rve_server_debug = source.join("rve-server-debug");
+        fs::write(&rve_player_debug, b"debug runtime").unwrap();
+        fs::write(&rve_server_debug, b"debug server").unwrap();
         let rve_server = source.join("rve-server");
         let rve_crash_monitor = source.join(crash_monitor_filename());
         let target = current_target();
@@ -985,6 +1080,8 @@ mod tests {
                 rve_build: &rve_build,
                 rve_player: &rve_player,
                 rve_player_dev: &rve_player_dev,
+                rve_player_debug: &rve_player_debug,
+                rve_server_debug: &rve_server_debug,
                 rve_server: &rve_server,
                 rve_crash_monitor: &rve_crash_monitor,
                 rve_sdk: &sdk_source,
@@ -1010,6 +1107,21 @@ mod tests {
             fs::read(staging.join(dev_player_name())).unwrap(),
             b"dev player binary"
         );
+        for (flavor, bytes) in [
+            (
+                PlayerFlavor::Distribution(BuildProfile::Debug),
+                b"debug runtime".as_slice(),
+            ),
+            (
+                PlayerFlavor::Server(BuildProfile::Debug),
+                b"debug server".as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                fs::read(staging.join(player_filename(flavor))).unwrap(),
+                bytes
+            );
+        }
         assert_eq!(
             fs::read(staging.join(server_name())).unwrap(),
             b"server binary"

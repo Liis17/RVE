@@ -36,10 +36,11 @@ def copy_demo_game(source, destination):
     shutil.copytree(source, destination, ignore=shutil.ignore_patterns(".rve"))
 
 
-def run_logged(command, cwd):
+def run_logged(command, cwd, env=None):
     result = subprocess.run(
         command,
         cwd=cwd,
+        env=env,
         encoding="utf-8",
         errors="replace",
         stdout=subprocess.PIPE,
@@ -127,6 +128,21 @@ def main():
             raise RuntimeError("release built from the SDK has no crash monitor")
         if "rve-player: rebuilt" in sdk_build or "rve-player: up to date" in sdk_build:
             raise RuntimeError("SDK build reported a checkout player build")
+
+        debug_dir = temp_root / "out-sdk-debug"
+        debug_build = run_logged(
+            [str(bundled_rve_build), "build", str(game_sdk), "--output", str(debug_dir),
+             "--debug", "--with-server"],
+            build_dir, env={**os.environ, "RVE_BUILD_PROGRESS": "1"},
+        )
+        for role in ["rve-player", "rve-server"]:
+            require_contains(debug_build, f"{role}: prebuilt (SDK)", "SDK debug build")
+        if not (debug_dir / f"rve-server{executable_suffix}").is_file():
+            raise RuntimeError("SDK debug distribution is missing its server")
+        prefix = "RVE_BUILD_STAGE:"
+        stages = [line[len(prefix):] for line in debug_build.splitlines() if line.startswith(prefix)]
+        if stages != ["prepare", "scripts", "runtime", "assets", "package"]:
+            raise RuntimeError(f"unexpected distribution progress: {stages!r}")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 
 mod transform_controls;
 
+mod dock_pins;
+
 use super::*;
 use crate::layout::default_layout;
 use crate::project::OpenProject;
@@ -1732,6 +1734,78 @@ fn build_player_menu_item_queues_the_action() {
 }
 
 #[test]
+fn player_settings_debug_and_cancel_hit_the_real_modal_without_starting_a_job() {
+    let mut harness = Harness::new();
+    let root = std::env::temp_dir().join(format!(
+        "rve-build-dialog-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+    std::fs::write(root.join("project.rveproject"),
+        "id = \"game\"\nname = \"Game\"\nversion = \"1\"\n\n[[scenes]]\npath = \"/scenes/start.rvescene\"\n").unwrap();
+    harness.state.project = Some(OpenProject::open(&root).unwrap());
+    let mut dock = default_layout();
+    let new_settings = || crate::build::BuildSettings {
+        folder: root.join("builds").display().to_string(),
+        with_server: true,
+        profile: crate::build::BuildProfile::Release,
+        tool_error: None,
+        debug_error: None,
+        error: None,
+    };
+    let mut frame = |harness: &mut Harness, events: Vec<Event>| {
+        let input = harness.input(events);
+        let mut out = harness
+            .ctx
+            .run_ui(input, |ui| super::show(ui, &mut harness.state, &mut dock));
+        out.textures_delta.clear();
+        out.shapes
+    };
+    let mut click = |h: &mut Harness, text: &str| {
+        // The first sizing pass of a fresh modal is invisible.
+        frame(h, Vec::new());
+        let shapes = frame(h, Vec::new());
+        let at = find_text(&shapes, text).unwrap_or_else(|| panic!("{text} not shown"));
+        frame(h, vec![Event::PointerMoved(at)]);
+        frame(h, vec![button(at, PointerButton::Primary, true)]);
+        frame(h, vec![button(at, PointerButton::Primary, false)]);
+    };
+    harness.state.build_settings = Some(new_settings());
+    click(&mut harness, "Debug");
+    assert_eq!(
+        harness.state.build_settings.as_ref().unwrap().profile,
+        crate::build::BuildProfile::Debug
+    );
+    click(&mut harness, "Cancel");
+    assert!(harness.state.build_settings.is_none() && harness.state.actions.is_empty());
+    harness.state.build_settings = Some(new_settings());
+    click(&mut harness, "Debug");
+    click(&mut harness, "Build");
+    if !cfg!(any(windows, target_os = "macos")) {
+        assert!(harness.state.actions.is_empty() && harness.state.build_settings.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    assert_eq!(
+        harness.state.actions,
+        [Action::BuildPlayerAt {
+            output: root
+                .join("builds")
+                .join(&harness.state.project.as_ref().unwrap().settings.id),
+            with_server: true,
+            profile: crate::build::BuildProfile::Debug,
+        }]
+    );
+    assert!(harness.state.build.is_none());
+    assert!(!root.join("builds").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn new_project_menu_item_queues_the_action() {
     let mut harness = Harness::new();
     let mut dock = default_layout();
@@ -3208,7 +3282,7 @@ fn project_drags_move_the_selection_to_tree_and_grid_folders() {
 }
 
 #[test]
-fn project_toolbar_keeps_only_the_path_and_search() {
+fn project_toolbar_keeps_navigation_and_search_apart_from_file_actions() {
     let fixture = ProjectFixture::new("");
     let mut h = Harness::new();
     open_asset_fixture(&mut h, &fixture);
@@ -3225,8 +3299,74 @@ fn project_toolbar_keeps_only_the_path_and_search() {
     ] {
         assert!(!labels.iter().any(|(text, _)| text == gone), "{gone}");
     }
-    position_of(&labels, "Assets");
-    position_of(&labels, "Search");
+    let x = |label: &str| position_of(&labels, label).x;
+    assert!(x("↑") < x("←") && x("←") < x("→"));
+    assert!(x("→") < x("Assets") && x("Assets") < x("Search"));
+}
+
+#[test]
+fn project_parent_history_and_breadcrumb_update_the_grid_and_clear_search() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("Textures/Brick/wall.txt", "");
+    fixture.write_asset("Scenes/demo.txt", "");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    let click = |h: &mut Harness, label| {
+        let labels = project_panel_frame(h, Vec::new());
+        project_click_with(h, position_of(&labels, label), Modifiers::NONE);
+    };
+    click(&mut h, "Brick"); // tree, outside the current directory
+    assert_eq!(h.state.current_folder, "Textures/Brick");
+    h.state.project_filter = "demo".into();
+    click(&mut h, "↑");
+    assert_eq!(h.state.current_folder, "Textures");
+    assert_eq!(h.state.inspected_asset.as_deref(), Some("Textures"));
+    assert!(h.state.project_filter.is_empty());
+    click(&mut h, "←");
+    assert_eq!(h.state.current_folder, "Textures/Brick");
+    position_of(&project_panel_frame(&mut h, Vec::new()), "wall.txt");
+    click(&mut h, "→");
+    assert_eq!(h.state.current_folder, "Textures");
+    click(&mut h, "←");
+    click(&mut h, "Assets"); // breadcrumb, not the identically named root tree row
+    assert!(h.state.current_folder.is_empty());
+    assert!(h.state.project_selection.is_none());
+    click(&mut h, "→"); // unavailable: the breadcrumb forked the old history
+    assert!(h.state.current_folder.is_empty());
+    click(&mut h, "←");
+    assert_eq!(h.state.current_folder, "Textures/Brick");
+    h.state.project_replaced();
+    assert!(h.state.current_folder.is_empty());
+    click(&mut h, "←");
+    assert!(h.state.current_folder.is_empty());
+}
+
+#[test]
+fn project_search_folder_opens_outside_the_query_and_refresh_recovers_to_parent() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("Long/Needle/Inside/contents.txt", "");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    h.state.project_filter = "Needle".into();
+    let at = last_position_of(&project_panel_frame(&mut h, Vec::new()), "Needle");
+    // A fast native-like double-click on the result tile, not its tree row.
+    for pressed in [true, false, true, false] {
+        project_panel_frame(
+            &mut h,
+            vec![
+                Event::PointerMoved(at),
+                button(at, PointerButton::Primary, pressed),
+            ],
+        );
+    }
+    assert_eq!(h.state.current_folder, "Long/Needle");
+    assert!(h.state.project_filter.is_empty());
+    assert_eq!(h.state.project_selection.as_deref(), Some("Long/Needle"));
+    std::fs::remove_dir_all(fixture.0.join("Assets/Long/Needle")).unwrap();
+    let tree = h.state.project.as_ref().unwrap().assets_dir.list().unwrap();
+    project_panel::replace_tree(&mut h.state, tree);
+    assert_eq!(h.state.current_folder, "Long");
+    assert_eq!(h.state.inspected_asset.as_deref(), Some("Long"));
 }
 
 #[test]

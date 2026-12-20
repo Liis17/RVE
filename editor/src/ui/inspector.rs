@@ -5041,9 +5041,10 @@ fn navigate_asset(state: &mut EditorState, path: &str) {
     state.project_files = Default::default();
     state.project_files.paths.insert(path.to_owned());
     state.project_selection = Some(path.to_owned());
-    state.current_folder = path
-        .rsplit_once('/')
-        .map_or_else(String::new, |(folder, _)| folder.to_owned());
+    super::project_panel::navigate(
+        state,
+        path.rsplit_once('/').map_or("", |(folder, _)| folder),
+    );
 }
 
 fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {

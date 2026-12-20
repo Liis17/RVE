@@ -341,7 +341,7 @@ impl EditorApp {
             stored_mcp_enabled: false,
             initial_project: None,
             gpu: None,
-            egui_ctx: egui::Context::default(),
+            egui_ctx: ui::editor_context(),
             egui_state: None,
             native_drag: Default::default(),
             console_overlay: ConsoleOverlay::default(),
@@ -390,6 +390,11 @@ impl EditorApp {
             user.mcp.enabled = true;
         }
         let dock = user.layout_or_default();
+        state.dock_pins.tabs = user.pinned_tabs.clone();
+        state
+            .dock_pins
+            .tabs
+            .retain(|tab| crate::layout::is_open(&dock, *tab));
         state.scroll_navigation = user.scroll_navigation;
         state.play_in_process = user.play_in_process;
         state.recent_projects = user.recent_projects.clone();
@@ -412,7 +417,7 @@ impl EditorApp {
             stored_mcp_enabled,
             initial_project: project,
             gpu: None,
-            egui_ctx: egui::Context::default(),
+            egui_ctx: ui::editor_context(),
             egui_state: None,
             native_drag: Default::default(),
             console_overlay: ConsoleOverlay::default(),
@@ -582,7 +587,6 @@ impl EditorApp {
         self.state.project = Some(project);
         self.state.project_replaced();
         self.save_settings();
-        self.state.current_folder.clear();
         self.reset_project_assets();
         self.watch_project_assets();
         self.refresh_tree_only();
@@ -844,6 +848,7 @@ impl EditorApp {
             return Err("save or discard unsaved changes before building".to_owned());
         }
         self.run_explicit_path_action(Action::BuildPlayerAt {
+            profile: crate::build::BuildProfile::Release,
             output: output.to_owned(),
             with_server,
         })
@@ -877,12 +882,24 @@ impl EditorApp {
             Action::BuildPlayerAt {
                 output,
                 with_server,
-            } => self.start_build_at(&output, with_server),
+                profile,
+            } => {
+                let result = self.start_build_at(&output, with_server, profile);
+                if let Err(error) = &result
+                    && self.state.build.is_none()
+                    && self.state.scripts_job.is_none()
+                {
+                    self.state.build_succeeded = Some(false);
+                    self.state.build_output_tail = vec![format!("Build failed to start: {error}")];
+                }
+                result
+            }
             _ => Err("action does not carry an explicit path".to_owned()),
         }
     }
 
     fn cancel_project_jobs(&mut self) {
+        self.state.build_settings = None;
         self.acoustic_bake.reset();
         if let Some(job) = self.state.build.take() {
             job.kill();
@@ -950,6 +967,9 @@ impl EditorApp {
     }
 
     fn start_scripts_build(&mut self) -> bool {
+        if self.state.build.is_some() {
+            return false;
+        }
         if self.state.scripts_job.is_some() {
             return true;
         }
@@ -1011,6 +1031,9 @@ impl EditorApp {
         };
         self.user_settings.recent_projects = self.state.recent_projects.clone();
         self.user_settings.layout = Some(self.dock.clone());
+        self.user_settings
+            .pinned_tabs
+            .clone_from(&self.state.dock_pins.tabs);
         self.user_settings.scroll_navigation = self.state.scroll_navigation;
         self.user_settings.play_in_process = self.state.play_in_process;
         let runtime_enabled = self.user_settings.mcp.enabled;
@@ -1528,7 +1551,6 @@ impl EditorApp {
             }
             Action::NewProject | Action::CreateProject { .. } => {}
             Action::Exit => self.exit = true,
-            Action::BuildPlayer { with_server } => self.start_build(with_server),
             Action::CreatePrefab(id) => {
                 if let Err(error) = self.create_prefab(&id) {
                     self.state.log.error(error);
@@ -1538,29 +1560,45 @@ impl EditorApp {
         }
     }
 
-    /// Запускает `rve-build` в выбранный каталог `<папка>/<id проекта>`; сцена уже
-    /// сохранена, потому что сборщик читает её с диска.
-    fn start_build(&mut self, with_server: bool) {
-        if self.state.build.is_some() {
-            self.state.log.error("Сборка уже идёт");
-            return;
-        }
-        let Some(project) = &self.state.project else {
+    fn open_build_settings(&mut self, with_server: bool) {
+        let Some(project) = self.state.project.as_ref() else {
             return;
         };
-        let id = project.settings.id.clone();
-        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+        if self.state.is_playing() || self.state.pending_play {
             return;
-        };
-        let output = folder.join(id);
-        if let Err(error) = self.start_build_at(&output, with_server) {
-            self.state.log.error(error);
         }
+        let tool = crate::build::BuildTool::for_editor();
+        let debug_error = tool
+            .as_ref()
+            .ok()
+            .and_then(|tool| tool.check_debug(with_server).err());
+        self.state.build_settings = Some(crate::build::BuildSettings {
+            folder: project.root.join("Builds").display().to_string(),
+            with_server,
+            profile: crate::build::BuildProfile::Release,
+            tool_error: tool.err(),
+            debug_error,
+            error: None,
+        });
+        self.egui_ctx.memory_mut(|memory| memory.stop_text_input());
     }
 
-    fn start_build_at(&mut self, output: &Path, with_server: bool) -> Result<(), String> {
+    fn start_build_at(
+        &mut self,
+        output: &Path,
+        with_server: bool,
+        profile: crate::build::BuildProfile,
+    ) -> Result<(), String> {
         if self.state.build.is_some() {
-            return Err("a build is already running".to_owned());
+            return Err("a build is already running".into());
+        }
+        if self.state.is_playing() || self.state.pending_play {
+            return Err("stop Play before building".into());
+        }
+        if self.state.scripts_job.is_some() {
+            return Err(
+                "Scripts are still compiling. Wait for them to finish before exporting.".into(),
+            );
         }
         let project_dir = self
             .state
@@ -1576,22 +1614,22 @@ impl EditorApp {
                 output.display()
             ));
         }
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_owned));
-        let tool = crate::build::locate_build_tool(
-            exe_dir.as_deref(),
-            &crate::build::checkout_workspace(),
-            std::env::var_os("CARGO"),
-        )?;
-        let command = tool.command(&project_dir, &output, with_server);
+        let tool = crate::build::BuildTool::for_editor()?;
+        if profile == crate::build::BuildProfile::Debug {
+            tool.check_debug(with_server)?;
+        }
+        let command = tool.command(&project_dir, &output, with_server, profile);
         let job = crate::build::BuildJob::spawn(command, output.clone())
             .map_err(|error| format!("rve-build: {error}"))?;
         self.state.build_output_tail.clear();
         self.state.build_succeeded = None;
-        self.state
-            .log
-            .info(format!("Build Player: {}", output.display()));
+        self.state.log.info(format!(
+            "Build Player ({}): {}",
+            profile.label(),
+            output.display()
+        ));
+        self.state.build_profile = profile;
+        self.egui_ctx.memory_mut(|memory| memory.stop_text_input());
         self.state.build = Some(job);
         Ok(())
     }
@@ -1904,7 +1942,7 @@ impl EditorApp {
     fn refresh_tree_only(&mut self) {
         if let Some(project) = &self.state.project {
             match project.assets_dir.list() {
-                Ok(tree) => self.state.asset_tree = tree,
+                Ok(tree) => ui::project_panel::replace_tree(&mut self.state, tree),
                 Err(error) => self.state.log.error(error.to_string()),
             }
         }
@@ -2304,6 +2342,10 @@ impl EditorApp {
 
     fn run_actions(&mut self) {
         for action in std::mem::take(&mut self.state.actions) {
+            if self.state.player_build_modal_open() {
+                // The dialog dismisses itself before posting its confirmed action.
+                continue;
+            }
             match action {
                 Action::Save => {
                     if !self.state.is_playing() {
@@ -2380,7 +2422,8 @@ impl EditorApp {
                             .refresh_all(project, &self.state.asset_tree);
                     }
                 }
-                action @ (Action::BuildPlayer { .. } | Action::BuildPlayerAt { .. }) => {
+                Action::BuildPlayer { with_server } => self.open_build_settings(with_server),
+                action @ Action::BuildPlayerAt { .. } => {
                     if self.state.is_playing() {
                         self.state.log.error("Сначала остановите Play-режим");
                     } else {
@@ -2388,13 +2431,16 @@ impl EditorApp {
                     }
                 }
                 Action::Discard(then) => {
-                    // Отказ от изменений делает копию ненужной.
-                    let scene = self
-                        .state
-                        .scene
-                        .as_ref()
-                        .and_then(|scene| scene.path().cloned());
-                    self.remove_autosave(scene.as_ref());
+                    // При экспорте Discard означает «собрать с диска», а не бросить работу
+                    // в редакторе. Не удалять её единственную актуальную копию восстановления.
+                    if !matches!(&*then, Action::BuildPlayerAt { .. }) {
+                        let scene = self
+                            .state
+                            .scene
+                            .as_ref()
+                            .and_then(|scene| scene.path().cloned());
+                        self.remove_autosave(scene.as_ref());
+                    }
                     self.run_confirmed(*then);
                 }
                 Action::RestoreAutosave(index) => self.restore_autosave(index),
@@ -2603,7 +2649,10 @@ impl EditorApp {
                 state.stop_pad_preset_test();
             }
             cursor_request = play_cursor::sync(ui.ctx(), state, dock, window_focused);
-            if console_open && let Some(rect) = state.game_view.rect {
+            if !state.player_build_modal_open()
+                && console_open
+                && let Some(rect) = state.game_view.rect
+            {
                 console_output =
                     console_overlay.show(ui.ctx(), rect, &console_lines, &command_catalog);
             }
@@ -2825,7 +2874,8 @@ impl EditorApp {
 }
 
 pub(crate) fn console_modal_open(state: &EditorState) -> bool {
-    state.unsaved_prompt.is_some()
+    state.player_build_modal_open()
+        || state.unsaved_prompt.is_some()
         || state.project_dialog.is_some()
         || state.new_project_dialog.is_some()
         || state.recovery_prompt.is_some()
@@ -3687,7 +3737,18 @@ impl WindowHandler for EditorApp {
         {
             self.user_settings.window_size = Some(size);
         }
-        if matches!(event, WindowEvent::DoubleTapGesture { .. }) {
+        let building = self.state.player_build_modal_open();
+        if building
+            && matches!(
+                event,
+                WindowEvent::DroppedFile(_)
+                    | WindowEvent::HoveredFile(_)
+                    | WindowEvent::HoveredFileCancelled
+            )
+        {
+            return;
+        }
+        if !building && matches!(event, WindowEvent::DoubleTapGesture { .. }) {
             self.state.smart_zoom = true;
             window.request_redraw();
         }
@@ -3718,6 +3779,7 @@ impl WindowHandler for EditorApp {
             ..
         } = event
             && let PhysicalKey::Code(code) = event.physical_key
+            && !building
             && let Some(command) = numpad_command(code, self.modifiers.control_key())
             && event.state == ElementState::Pressed
             && (!event.repeat || command.repeats())
@@ -3737,7 +3799,8 @@ impl WindowHandler for EditorApp {
         {
             return;
         }
-        if !self.state.project_files.drag_paths().is_empty()
+        if !building
+            && !self.state.project_files.drag_paths().is_empty()
             && matches!(
                 event,
                 WindowEvent::CursorLeft { .. } | WindowEvent::CursorMoved { .. }
@@ -3826,11 +3889,16 @@ impl WindowHandler for EditorApp {
         for error in self.state.external_editor.drain_errors() {
             self.state.log.error(error);
         }
-        if let Some(changes) = self.asset_changes.take_ready(now) {
+        if self.state.build.is_none()
+            && let Some(changes) = self.asset_changes.take_ready(now)
+        {
             self.apply_asset_changes(changes);
             window.request_redraw();
         }
-        if self.state.scene_file_check_pending && !self.state.is_playing() {
+        if self.state.scene_file_check_pending
+            && !self.state.is_playing()
+            && self.state.build.is_none()
+        {
             self.state.check_scene_file();
             window.request_redraw();
         }
@@ -3926,7 +3994,11 @@ impl WindowHandler for EditorApp {
             play_deadline,
             self.mcp_host.next_wakeup(),
             self.autosave_deadline(),
-            self.asset_changes.deadline(),
+            self.state
+                .build
+                .is_none()
+                .then(|| self.asset_changes.deadline())
+                .flatten(),
         ]
         .into_iter()
         .flatten()
@@ -4762,6 +4834,138 @@ mod tests {
 
         // Первая запись заполняет один слот, вторая и третья пытаются удалить прежний файл.
         assert_eq!(warnings(&app), 1);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn player_settings_precede_the_save_prompt_and_preserve_the_confirmed_request() {
+        let root = temp_project("player-settings");
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        let mut scene = EditorScene::new_untitled().unwrap();
+        scene
+            .create_object(&crate::scene_edit::NewObject::Empty, None)
+            .unwrap();
+        app.state.scene = Some(scene);
+        app.state.action(Action::BuildPlayer { with_server: true });
+        app.run_actions();
+        let dialog = app.state.build_settings.as_ref().unwrap();
+        assert!(dialog.with_server);
+        assert_eq!(dialog.profile, crate::build::BuildProfile::Release);
+        assert!(app.state.unsaved_prompt.is_none());
+        assert!(app.state.build.is_none());
+        app.state.action(Action::NewScene); // Queued input behind the settings modal is ignored.
+        app.run_actions();
+        assert!(app.state.unsaved_prompt.is_none());
+        app.state.build_settings.take();
+        let action = Action::BuildPlayerAt {
+            output: root.join("export"),
+            with_server: true,
+            profile: crate::build::BuildProfile::Debug,
+        };
+        app.state.action(action.clone());
+        app.run_actions();
+        assert_eq!(app.state.unsaved_prompt.as_ref().unwrap().then, action);
+        assert!(app.state.build.is_none());
+        assert!(!root.join("export").exists());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn build_from_disk_keeps_unsaved_scene_and_its_recovery_copy() {
+        let root = temp_project("build-autosave");
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        app.state.project = Some(OpenProject::open(&root).unwrap());
+        app.state.scene = Some(EditorScene::new_untitled().unwrap());
+        app.state
+            .create_object(&crate::scene_edit::NewObject::Empty, None);
+        app.write_autosave();
+        let store = AutosaveStore::for_project(&root);
+        let copy = store.read(None).copies.remove(0).contents;
+        // If the destination appeared after preview, starting the build must fail cleanly.
+        app.state
+            .action(Action::Discard(Box::new(Action::BuildPlayerAt {
+                output: root.clone(),
+                with_server: false,
+                profile: crate::build::BuildProfile::Release,
+            })));
+        app.run_actions();
+        assert_eq!(app.state.build_succeeded, Some(false));
+        assert!(app.state.scene.as_ref().unwrap().is_dirty());
+        assert!(app.state.build_output_tail[0].contains("already exists"));
+        assert_eq!(store.read(None).copies[0].contents, copy);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A fake exporter stays alive after its last stage until the test permits real exit.
+    #[test]
+    fn waiting_export_helper() {
+        let Ok(gate) = std::env::var("RVE_TEST_EXPORT_GATE") else {
+            return;
+        };
+        eprintln!("RVE_BUILD_STAGE:package");
+        println!("Build completed: this text is not an exit status");
+        while !Path::new(&gate).is_file() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!("rve-build: simulated export failure");
+        std::process::exit(2);
+    }
+
+    #[test]
+    fn player_progress_only_unlocks_after_process_exit_and_drained_logs() {
+        let root = temp_project("export-gate");
+        let gate = root.join("exit");
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "app::tests::waiting_export_helper",
+                "--nocapture",
+                "-q",
+            ])
+            .env("RVE_TEST_EXPORT_GATE", &gate);
+        app.state.build =
+            Some(crate::build::BuildJob::spawn(command, root.join("export")).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.state.build.as_ref().and_then(|job| job.stage)
+            != Some(crate::build::BuildStage::Package)
+        {
+            assert!(Instant::now() < deadline);
+            app.poll_build();
+            std::thread::yield_now();
+        }
+        assert!(app.state.player_build_modal_open());
+        assert_eq!(app.state.build_succeeded, None);
+        app.state.action(Action::Exit);
+        app.state.action(Action::BuildPlayer { with_server: false });
+        app.run_actions();
+        assert!(!app.exit && app.state.build_settings.is_none());
+        assert!(console_modal_open(&app.state)); // also blocks the Backquote overlay
+        std::fs::write(&gate, []).unwrap();
+        while app.state.player_build_modal_open() {
+            assert!(Instant::now() < deadline);
+            app.poll_build();
+            std::thread::yield_now();
+        }
+        assert_eq!(app.state.build_succeeded, Some(false));
+        assert!(
+            app.state
+                .build_output_tail
+                .iter()
+                .any(|line| line == "rve-build: simulated export failure")
+        );
+        assert!(
+            app.state
+                .build_output_tail
+                .last()
+                .unwrap()
+                .starts_with("Build failed:")
+        );
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }

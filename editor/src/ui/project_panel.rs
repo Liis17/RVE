@@ -6,6 +6,10 @@ use crate::icons::{file_icon, folder_icon};
 use crate::state::{Action, AssetDrag, EditorState};
 use engine_scene::AcousticMaterialPreset;
 
+mod navigation;
+pub use navigation::FolderHistory;
+use navigation::{breadcrumbs, parent};
+
 const TILE_SIZE: f32 = 88.0;
 
 #[derive(Default)]
@@ -134,27 +138,103 @@ fn open_folder(state: &mut EditorState, folder: &str) {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
-    // Создание, импорт и Show in Explorer — в контекстном меню; сверху только путь и поиск.
+/// Record all routes into a folder, including the Inspector and search results.
+/// Callers choosing a file or a range keep their own asset selection.
+pub(crate) fn navigate(state: &mut EditorState, folder: &str) {
+    state
+        .folder_history
+        .visit(&mut state.current_folder, folder);
+    state.project_filter.clear();
+}
+
+fn select_current_folder(state: &mut EditorState) {
+    state.project_files = FileSelection::default();
+    let folder = (!state.current_folder.is_empty()).then(|| state.current_folder.clone());
+    if let Some(path) = &folder {
+        state.project_files.select(path, &[], false, false);
+    }
+    state.project_selection = folder.clone();
+    state.inspected_asset = folder;
+    state.asset_edit = None;
+}
+
+pub(crate) fn replace_tree(state: &mut EditorState, tree: Vec<AssetEntry>) {
+    if state
+        .folder_history
+        .reconcile(&mut state.current_folder, |p| {
+            find_folder(&tree, p).is_some()
+        })
+    {
+        select_current_folder(state);
+    }
+    state.asset_tree = tree;
+}
+
+fn navigation_bar(ui: &mut egui::Ui, state: &mut EditorState) {
     ui.horizontal(|ui| {
-        let folder = if state.current_folder.is_empty() {
-            "Assets".to_owned()
-        } else {
-            format!("Assets/{}", state.current_folder)
-        };
+        if ui
+            .add_enabled(!state.current_folder.is_empty(), egui::Button::new("↑"))
+            .on_hover_text("Parent folder")
+            .clicked()
+        {
+            let folder = parent(&state.current_folder).to_owned();
+            navigate(state, &folder);
+            select_current_folder(state);
+        }
+        for (forward, label, hint) in [(false, "←", "Back"), (true, "→", "Forward")] {
+            if ui
+                .add_enabled(
+                    state.folder_history.can_step(forward),
+                    egui::Button::new(label),
+                )
+                .on_hover_text(hint)
+                .clicked()
+                && state
+                    .folder_history
+                    .step(&mut state.current_folder, forward)
+            {
+                state.project_filter.clear();
+                select_current_folder(state);
+            }
+        }
+        // Reserve Search before laying out the path: long paths scroll independently.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Узкая вкладка сжимает поиск, чтобы строка не выходила за её левый край.
-            let search_width = (ui.available_width() * 0.5).min(180.0);
+            let search_width = (ui.available_width() * 0.3).min(180.0);
             ui.add(
                 egui::TextEdit::singleline(&mut state.project_filter)
                     .hint_text("Search")
                     .desired_width(search_width),
             );
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(folder).strong()).truncate());
+                let mut dest = None;
+                egui::ScrollArea::horizontal()
+                    .id_salt("project_breadcrumbs")
+                    .min_scrolled_width(0.0)
+                    .stick_to_right(true)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (name, path) in breadcrumbs(&state.current_folder) {
+                                if !path.is_empty() {
+                                    ui.weak("/");
+                                }
+                                if ui.add(egui::Button::new(name).frame(false)).clicked() {
+                                    dest = Some(path.to_owned());
+                                }
+                            }
+                        });
+                    });
+                if let Some(folder) = dest {
+                    navigate(state, &folder);
+                    select_current_folder(state);
+                }
             });
         });
     });
+}
+
+pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
+    navigation_bar(ui, state);
     ui.separator();
     egui::Panel::left("project_tree")
         .default_size(180.0)
@@ -169,9 +249,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                     root_selected,
                 );
                 if root_response.clicked() {
-                    state.current_folder.clear();
-                    state.project_files = FileSelection::default();
-                    state.project_selection = None;
+                    navigate(state, "");
+                    select_current_folder(state);
                 }
                 folder_drop(ui, state, &root_response, "");
                 root_response.context_menu(|ui| {
@@ -180,12 +259,26 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 });
                 let tree = std::mem::take(&mut state.asset_tree);
                 let mut rows = Vec::new();
-                folder_tree(ui, state, &tree, &mut rows);
+                let tree_id = ui.make_persistent_id("project_folder");
+                if std::mem::take(&mut state.folder_history.reveal) {
+                    // Set all ancestors before drawing; nested headers may still be animating.
+                    for (_, path) in breadcrumbs(parent(&state.current_folder)).skip(1) {
+                        let mut node =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                tree_id.with(path),
+                                true,
+                            );
+                        node.set_open(true);
+                        node.store(ui.ctx());
+                    }
+                }
+                folder_tree(ui, state, &tree, tree_id, &mut rows);
                 let ordered: Vec<_> = rows.iter().map(|(entry, _)| entry.path.as_str()).collect();
                 for (entry, response) in &rows {
                     entry_interaction(ui, state, entry, response, &ordered);
                     if response.clicked() {
-                        state.current_folder = entry.path.clone();
+                        navigate(state, &entry.path);
                     }
                 }
                 state.asset_tree = tree;
@@ -451,14 +544,16 @@ fn folder_tree<'a>(
     ui: &mut egui::Ui,
     state: &mut EditorState,
     entries: &'a [AssetEntry],
+    tree_id: egui::Id,
     rows: &mut Vec<(&'a AssetEntry, egui::Response)>,
 ) {
     for entry in entries.iter().filter(|entry| entry.is_dir) {
-        let selected = state.project_files.paths.contains(&entry.path);
+        let selected =
+            state.current_folder == entry.path || state.project_files.paths.contains(&entry.path);
         let has_folders = entry.children.iter().any(|child| child.is_dir);
         let has_children = !entry.children.is_empty();
         if has_folders {
-            let id = ui.make_persistent_id(("project_folder", &entry.path));
+            let id = tree_id.with(&entry.path);
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
                 .show_header(ui, |ui| {
                     let response = folder_button(ui, state, &entry.name, has_children, selected);
@@ -467,7 +562,7 @@ fn folder_tree<'a>(
                     });
                     rows.push((entry, response));
                 })
-                .body(|ui| folder_tree(ui, state, &entry.children, rows));
+                .body(|ui| folder_tree(ui, state, &entry.children, tree_id, rows));
         } else {
             let response = ui
                 .horizontal(|ui| {
@@ -765,7 +860,7 @@ fn tile(
         } else if !entry.is_dir && is_pad_preset(&entry.path) {
             state.open_pad_preset(&entry.path);
         } else if entry.is_dir {
-            state.current_folder = entry.path.clone();
+            navigate(state, &entry.path);
         } else if matches!(
             AssetKind::of(&entry.path),
             AssetKind::Scene | AssetKind::Prefab
@@ -892,7 +987,7 @@ fn folder_actions(ui: &mut egui::Ui, state: &mut EditorState, folder: &str) {
         .clicked()
     {
         // Импорт кладёт файлы в текущую папку Project.
-        state.current_folder = folder.to_owned();
+        navigate(state, folder);
         state.action(Action::ImportDialog);
         ui.close();
     }
@@ -1347,13 +1442,9 @@ pub(crate) fn apply_trash_outcome(
     {
         state.asset_edit = None;
     }
-    while removed(&state.current_folder) {
-        state.current_folder = state
-            .current_folder
-            .rsplit_once('/')
-            .map_or("", |(parent, _)| parent)
-            .to_owned();
-    }
+    state
+        .folder_history
+        .reconcile(&mut state.current_folder, |p| !removed(p));
     state.project_files.cancel_drag();
     for path in outcome.trashed {
         state.log.info(format!("В корзину: {path}"));
@@ -1437,9 +1528,9 @@ fn follow_rename(
     written: &[ReferenceSource],
     update_references: bool,
 ) {
-    state.current_folder = remap
-        .map_asset_path(&state.current_folder)
-        .unwrap_or_else(|| state.current_folder.clone());
+    state
+        .folder_history
+        .remap(&mut state.current_folder, |path| remap.map_asset_path(path));
     state.project_files.paths = state
         .project_files
         .paths

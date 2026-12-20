@@ -602,7 +602,7 @@ fn show_folder(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
         });
     ui.separator();
     if ui.button("Open Folder").clicked() {
-        state.current_folder = path.to_owned();
+        super::project_panel::navigate(state, path);
     }
 }
 
@@ -1700,6 +1700,99 @@ fn request_preview(state: &mut EditorState, path: &str) {
 mod tests {
     use super::{AcousticMaterialDraft, acoustic_material_source, load_acoustic_material};
     use engine_scene::{AcousticMaterialAsset, AcousticMaterialPreset};
+
+    #[test]
+    fn narrow_inspector_resets_values_without_scrollbar_overlap() {
+        use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, pos2, vec2};
+
+        let ctx = crate::ui::editor_context();
+        let mut value = 2.0;
+        let mut time = 0.0;
+        let mut frame = |events| {
+            let mut shown = None;
+            let mut controls = None;
+            time += 0.1;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(214.0, 104.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            let area =
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink(false)
+                                    .show(ui, |ui| {
+                                        controls =
+                                            Some(super::dotted_row(ui, "Texture Scale", |ui| {
+                                                let reset = ui.small_button("↺");
+                                                let number =
+                                                    ui.add(egui::DragValue::new(&mut value));
+                                                if reset.clicked() {
+                                                    value = 1.0;
+                                                }
+                                                (reset.rect, number.rect)
+                                            }));
+                                        ui.add_space(400.0); // overflow in this narrow Inspector
+                                    });
+                            shown = Some((area.inner_rect, area.state.offset.y));
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            let (inner, offset) = shown.unwrap();
+            let (reset, number) = controls.unwrap();
+            (inner, reset, number, value, offset)
+        };
+        // VisibleWhenNeeded computes content height on the preceding frame. Let its first layout settle.
+        frame(vec![]);
+        frame(vec![]);
+        let before = frame(vec![]);
+        let inner = before.0;
+        assert!(inner.right() < 214.0, "expected a reserved track");
+        assert!(inner.contains_rect(before.1));
+        assert!(inner.contains_rect(before.2));
+        let track = pos2(
+            inner.right() + (214.0 - inner.right()) * 0.8,
+            inner.top() + 8.0,
+        );
+        let hover = frame(vec![Event::PointerMoved(track)]);
+        assert_eq!((hover.0, hover.1, hover.2), (before.0, before.1, before.2));
+
+        let event = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let at = before.1.center();
+        frame(vec![Event::PointerMoved(at)]);
+        frame(vec![event(at, true)]);
+        assert_eq!(frame(vec![event(at, false)]).3, 1.0);
+
+        frame(vec![Event::PointerMoved(track)]);
+        frame(vec![event(track, true)]);
+        frame(vec![Event::PointerMoved(track + vec2(0.0, 14.0))]);
+        let drag = frame(vec![event(track + vec2(0.0, 14.0), false)]);
+        assert!(drag.4 > 0.0, "reserved track should still drag");
+        let wheel = frame(vec![
+            Event::PointerMoved(inner.center()),
+            Event::MouseWheel {
+                phase: egui::TouchPhase::Move,
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0.0, -30.0),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert!(
+            wheel.4 > drag.4,
+            "scrolling inside the pane must still work"
+        );
+    }
 
     #[test]
     fn acoustic_material_inspector_preserves_preset_and_explicit_forms() {

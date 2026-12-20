@@ -111,6 +111,7 @@ pub struct UserSettings {
     pub recent_projects: Vec<PathBuf>,
     /// Раскладка панелей; `None` — раскладка по умолчанию.
     pub layout: Option<DockState<Tab>>,
+    pub pinned_tabs: std::collections::BTreeSet<Tab>,
     pub mcp: McpSettings,
     /// Play в отдельном процессе `rve-player`; `false` — встроенный Play.
     pub play_in_process: bool,
@@ -209,6 +210,7 @@ impl SettingsStore {
             scroll_navigation: field(&value, "scroll_navigation", &mut problems)
                 .unwrap_or_default(),
             layout: field(&value, "layout", &mut problems),
+            pinned_tabs: field(&value, "pinned_tabs", &mut problems).unwrap_or_default(),
             play_in_process: field(&value, "play_in_process", &mut problems).unwrap_or_default(),
             ide: field(&value, "ide", &mut problems).unwrap_or_default(),
             mcp: field(&value, "mcp", &mut problems)
@@ -238,6 +240,7 @@ impl SettingsStore {
             "window_size": settings.window_size,
             "recent_projects": settings.recent_projects,
             "layout": settings.layout,
+            "pinned_tabs": settings.pinned_tabs,
             "scroll_navigation": settings.scroll_navigation,
             "mcp": settings.mcp,
             "play_in_process": settings.play_in_process,
@@ -360,6 +363,7 @@ mod tests {
         assert_eq!(settings.appearance.focus_border, DEFAULT_FOCUS_BORDER);
         assert!(settings.recent_projects.is_empty());
         assert!(settings.layout.is_none());
+        assert!(settings.pinned_tabs.is_empty());
         assert_eq!(message, None);
     }
 
@@ -392,6 +396,7 @@ mod tests {
             window_size: Some([1100, 780]),
             appearance: AppearanceSettings { focus_border: 4.0 },
             scroll_navigation: crate::gestures::ScrollNavigation::Trackpad,
+            pinned_tabs: [Tab::Scene, Tab::Project].into_iter().collect(),
             layout: Some(layout.clone()),
             ide: crate::ide::IdeSetting::System,
             ..UserSettings::default()
@@ -405,6 +410,7 @@ mod tests {
         assert_eq!(loaded.recent_projects, settings.recent_projects);
         assert_eq!(loaded.scroll_navigation, settings.scroll_navigation);
         assert_eq!(tabs(&loaded.layout_or_default()), tabs(&layout));
+        assert_eq!(loaded.pinned_tabs, settings.pinned_tabs);
         assert!(
             !std::fs::read_dir(dir.0.join("nested"))
                 .unwrap()

@@ -2,7 +2,7 @@
 
 use crate::asset_watch::AssetChanges;
 use crate::assets_fs::{AssetEntry, AssetKind};
-use crate::build::{BuildJob, ScriptGeneration, ScriptsJob};
+use crate::build::{BuildJob, BuildProfile, BuildSettings, ScriptGeneration, ScriptsJob};
 use crate::console::ConsoleLog;
 use crate::external_editor::ExternalEditor;
 use crate::icons::IconCache;
@@ -70,12 +70,13 @@ pub enum Action {
     /// Отразить собственную файловую операцию в дереве Project.
     RefreshTree,
     AssetsRelocated,
-    /// Выбрать каталог и собрать релиз проекта через `rve-build`; сцена сохраняется заранее.
+    /// Открыть настройки экспорта, не сохраняя сцену до подтверждения.
     BuildPlayer {
         with_server: bool,
     },
-    /// Собрать релиз в явно заданный каталог без системного диалога.
+    /// После подтверждения собрать игру в итоговый каталог без системного диалога.
     BuildPlayerAt {
+        profile: BuildProfile,
         output: PathBuf,
         with_server: bool,
     },
@@ -257,6 +258,7 @@ impl Default for PadTestSettings {
 }
 
 pub struct EditorState {
+    pub dock_pins: crate::layout::DockPins,
     pub ui_document: Option<crate::ui_editor::CanvasEditor>,
     pub ui_pending_path: Option<String>,
     pub ui_editor_requested: bool,
@@ -337,6 +339,7 @@ pub struct EditorState {
     pub scene_file_check_pending: bool,
     pub asset_tree: Vec<AssetEntry>,
     pub current_folder: String,
+    pub folder_history: crate::ui::project_panel::FolderHistory,
     /// Ресурс, на который перешёл Inspector.
     pub project_selection: Option<String>,
     pub project_files: crate::ui::project_panel::FileSelection,
@@ -403,7 +406,9 @@ pub struct EditorState {
     pub pick_cache: PickCache,
     /// Объект, чьи overrides ждут подтверждения переноса в префаб.
     pub apply_prompt: Option<String>,
-    /// Идущая сборка релиза; одновременно — не больше одной.
+    pub build_settings: Option<BuildSettings>,
+    pub build_profile: BuildProfile,
+    /// Идущая сборка игры; одновременно — не больше одной.
     pub build: Option<BuildJob>,
     /// Хвост вывода последней/текущей сборки для MCP build_status.
     pub build_output_tail: Vec<String>,
@@ -439,6 +444,7 @@ pub enum ProjectSettingsSubtab {
 impl EditorState {
     pub fn new(scripts_path: Option<PathBuf>) -> Self {
         Self {
+            dock_pins: Default::default(),
             ui_document: None,
             ui_pending_path: None,
             ui_editor_requested: false,
@@ -491,6 +497,7 @@ impl EditorState {
             scene_file_check_pending: false,
             asset_tree: Vec::new(),
             current_folder: String::new(),
+            folder_history: Default::default(),
             project_selection: None,
             project_files: Default::default(),
             project_dialog: None,
@@ -540,6 +547,8 @@ impl EditorState {
             pending_frame: None,
             models: HashMap::new(),
             pick_cache: PickCache::default(),
+            build_settings: None,
+            build_profile: BuildProfile::Release,
             build: None,
             build_output_tail: Vec::new(),
             build_succeeded: None,
@@ -1029,6 +1038,9 @@ impl EditorState {
     /// Список тяжёлых префабов относится к проекту, который открыт сейчас: при открытии другого
     /// проекта несохранённые правки прошлого списка не переносятся.
     pub fn project_replaced(&mut self) {
+        self.current_folder.clear();
+        self.folder_history = Default::default();
+        self.project_filter.clear();
         self.project_prefabs = None;
         self.tags_layers = None;
         self.project_splash = None;
@@ -1040,6 +1052,11 @@ impl EditorState {
         self.inspected_asset = None;
         self.material_preview_asset = None;
         self.preview_requested = false;
+    }
+
+    /// Настройки и запущенный экспорт блокируют остальные команды редактора.
+    pub fn player_build_modal_open(&self) -> bool {
+        self.build.is_some() || self.build_settings.is_some()
     }
 
     /// Есть ли несохранённые правки сцены или списка тяжёлых префабов.

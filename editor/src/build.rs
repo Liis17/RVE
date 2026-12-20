@@ -13,6 +13,75 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Профиль именно экспортируемой игры, не самого инструмента сборки.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BuildProfile {
+    #[default]
+    Release,
+    Debug,
+}
+
+impl BuildProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Release => "Release",
+            Self::Debug => "Debug",
+        }
+    }
+}
+
+/// Папка-родитель редактируется в диалоге; в CLI передаётся итоговый путь без повторного join.
+pub struct BuildSettings {
+    pub folder: String,
+    pub with_server: bool,
+    pub profile: BuildProfile,
+    pub tool_error: Option<String>,
+    pub debug_error: Option<String>,
+    pub error: Option<String>,
+}
+
+impl BuildSettings {
+    pub fn output(&self, id: &str) -> Result<PathBuf, String> {
+        let parent = Path::new(&self.folder);
+        if self.folder.trim().is_empty() || !parent.is_absolute() {
+            return Err("Choose an absolute output folder.".into());
+        }
+        Ok(parent.join(id))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildStage {
+    Prepare,
+    Scripts,
+    Runtime,
+    Assets,
+    Package,
+}
+
+impl BuildStage {
+    fn from_stderr(line: &str) -> Option<Self> {
+        Some(match line.strip_prefix("RVE_BUILD_STAGE:")? {
+            "prepare" => Self::Prepare,
+            "scripts" => Self::Scripts,
+            "runtime" => Self::Runtime,
+            "assets" => Self::Assets,
+            "package" => Self::Package,
+            _ => return None,
+        })
+    }
+
+    pub fn display(self) -> (usize, &'static str) {
+        match self {
+            Self::Prepare => (1, "Preparing project"),
+            Self::Scripts => (2, "Building game scripts"),
+            Self::Runtime => (3, "Preparing game executables"),
+            Self::Assets => (4, "Building assets"),
+            Self::Package => (5, "Packaging and publishing"),
+        }
+    }
+}
+
 /// Способ запустить `rve-build`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BuildTool {
@@ -55,11 +124,59 @@ pub fn locate_build_tool(
 }
 
 impl BuildTool {
+    pub fn for_editor() -> Result<Self, String> {
+        let exe = std::env::current_exe().ok();
+        locate_build_tool(
+            exe.as_deref().and_then(Path::parent),
+            &checkout_workspace(),
+            std::env::var_os("CARGO"),
+        )
+    }
+
+    /// Старый SDK годится для Release, но его "dev" player оптимизирован для Play, не Debug.
+    pub fn check_debug(&self, with_server: bool) -> Result<(), String> {
+        let Self::Binary(binary) = self else {
+            return Ok(());
+        };
+        let Some(dir) = binary.parent() else {
+            return Ok(());
+        };
+        if dir.join("rve-sdk.toml").is_file() {
+            for (required, name) in [
+                (true, "rve-player-debug"),
+                (with_server, "rve-server-debug"),
+            ] {
+                if required
+                    && !dir
+                        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+                        .is_file()
+                {
+                    return Err(format!(
+                        "This SDK has no {name} template. Install a Debug-capable SDK or build from a checkout."
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Команда `build <project> --output <output>`; пути должны быть абсолютными,
     /// потому что cargo запускается из корня workspace.
-    pub fn command(&self, project: &Path, output: &Path, with_server: bool) -> Command {
+    pub fn command(
+        &self,
+        project: &Path,
+        output: &Path,
+        with_server: bool,
+        profile: BuildProfile,
+    ) -> Command {
         let mut command = self.command_for("build", project);
-        command.arg("--output").arg(output);
+        command
+            .arg("--output")
+            .arg(output)
+            .env("RVE_BUILD_PROGRESS", "1");
+        if profile == BuildProfile::Debug {
+            command.arg("--debug");
+        }
         if with_server {
             command.arg("--with-server");
         }
@@ -145,7 +262,7 @@ pub struct ScriptsJob {
 impl ScriptsJob {
     pub fn spawn(command: Command, project: PathBuf) -> std::io::Result<Self> {
         Ok(Self {
-            job: BuildJob::spawn_with_finish(command, project, finish_scripts_message)?,
+            job: BuildJob::spawn_with_finish(command, project, finish_scripts_message, false)?,
         })
     }
 
@@ -405,11 +522,13 @@ impl Drop for ProcessTree {
 
 /// Запущенная сборка; строки и итог забираются `poll` из цикла кадра.
 pub struct BuildJob {
+    pub stage: Option<BuildStage>,
+    track_stages: bool,
     child: Child,
     receiver: Receiver<Message>,
     readers: Vec<JoinHandle<()>>,
     process_tree: Option<ProcessTree>,
-    output: PathBuf,
+    pub output: PathBuf,
     finish: fn(Option<i32>, &Path) -> (LogLevel, String),
     last_stdout_line: Option<String>,
     completion: Option<JobCompletion>,
@@ -419,13 +538,14 @@ pub struct BuildJob {
 impl BuildJob {
     /// Запускает команду с перехваченными stdout и stderr; `output` попадает в итог.
     pub fn spawn(command: Command, output: PathBuf) -> std::io::Result<Self> {
-        Self::spawn_with_finish(command, output, finish_message)
+        Self::spawn_with_finish(command, output, finish_message, true)
     }
 
     fn spawn_with_finish(
         mut command: Command,
         output: PathBuf,
         finish: fn(Option<i32>, &Path) -> (LogLevel, String),
+        track_stages: bool,
     ) -> std::io::Result<Self> {
         let mut process_tree = ProcessTree::prepare(&mut command)?;
         command
@@ -461,6 +581,8 @@ impl BuildJob {
             ));
         }
         Ok(Self {
+            stage: None,
+            track_stages,
             child,
             receiver,
             readers,
@@ -496,6 +618,14 @@ impl BuildJob {
         loop {
             match self.receiver.try_recv() {
                 Ok(Message::Line(stream, level, line)) => {
+                    if self.track_stages
+                        && stream == Stream::Stderr
+                        && let Some(stage) = BuildStage::from_stderr(&line)
+                    {
+                        self.stage = Some(stage);
+                        lines.push((LogLevel::Info, stage.display().1.to_owned()));
+                        continue;
+                    }
                     if stream == Stream::Stdout {
                         self.last_stdout_line = Some(line.clone());
                     }
@@ -708,7 +838,12 @@ mod tests {
             cargo: "cargo".into(),
             workspace: PathBuf::from("ws"),
         };
-        let command = tool.command(Path::new("/game"), Path::new("/out"), false);
+        let command = tool.command(
+            Path::new("/game"),
+            Path::new("/out"),
+            false,
+            BuildProfile::Release,
+        );
         assert_eq!(command.get_current_dir(), Some(Path::new("ws")));
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(
@@ -731,12 +866,78 @@ mod tests {
     fn build_command_passes_the_server_flag_only_when_requested() {
         let tool = BuildTool::Binary(PathBuf::from("rve-build"));
         let has_flag = |with_server| {
-            tool.command(Path::new("/game"), Path::new("/out"), with_server)
-                .get_args()
-                .any(|arg| arg == "--with-server")
+            tool.command(
+                Path::new("/game"),
+                Path::new("/out"),
+                with_server,
+                BuildProfile::Release,
+            )
+            .get_args()
+            .any(|arg| arg == "--with-server")
         };
         assert!(!has_flag(false));
         assert!(has_flag(true));
+    }
+
+    #[test]
+    fn export_command_only_adds_debug_for_an_explicit_debug_export() {
+        let tool = BuildTool::Binary(PathBuf::from("rve-build"));
+        let args = |profile, server| {
+            let cmd = tool.command(Path::new("project"), Path::new("out"), server, profile);
+            assert!(
+                cmd.get_envs()
+                    .any(|(key, value)| key == "RVE_BUILD_PROGRESS"
+                        && value == Some(std::ffi::OsStr::new("1")))
+            );
+            cmd.get_args().map(|s| s.to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            args(BuildProfile::Release, false),
+            ["build", "project", "--output", "out"]
+        );
+        assert_eq!(
+            args(BuildProfile::Debug, true),
+            [
+                "build",
+                "project",
+                "--output",
+                "out",
+                "--debug",
+                "--with-server"
+            ]
+        );
+        let scripts = tool.scripts_command(Path::new("project"));
+        assert!(scripts.get_envs().next().is_none());
+    }
+
+    #[test]
+    fn old_sdk_cannot_silently_use_play_or_release_templates_for_debug() {
+        let dir = TempDir::new();
+        let tool = BuildTool::Binary(dir.0.join("rve-build"));
+        fs::write(dir.0.join("rve-sdk.toml"), "").unwrap();
+        let write = |name: &str| {
+            fs::write(
+                dir.0
+                    .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+                "",
+            )
+            .unwrap()
+        };
+        write("rve-player-dev");
+        assert!(
+            tool.check_debug(false)
+                .unwrap_err()
+                .contains("rve-player-debug")
+        );
+        write("rve-player-debug");
+        assert!(tool.check_debug(false).is_ok());
+        assert!(
+            tool.check_debug(true)
+                .unwrap_err()
+                .contains("rve-server-debug")
+        );
+        write("rve-server-debug");
+        assert!(tool.check_debug(true).is_ok());
     }
 
     #[test]

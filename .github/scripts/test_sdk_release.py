@@ -3,9 +3,10 @@ import tempfile
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 import zipfile
 
-from package_sdk_release import package_sdk, smoke_test
+from package_sdk_release import package_sdk, probe_player, smoke_test
 from select_sdk_release import needs_sdk_release
 from test_affected_packages import ROOT, package
 
@@ -72,7 +73,7 @@ class SDKArchiveTests(unittest.TestCase):
         self.sdk = self.root / "sdk"
         self.archive = self.root / "sdk-verified.zip"
         for relative in [
-            "rve-editor.exe", "rve-build.exe", "rve-player.exe", "rve-player-dev.exe", "rve-crash-monitor.exe",
+            "rve-editor.exe", "rve-build.exe", "rve-player.exe", "rve-player-dev.exe", "rve-server.exe", "rve-player-debug.exe", "rve-server-debug.exe", "rve-crash-monitor.exe",
             "rve-sdk.toml", "rve-sdk/Cargo.toml", "rve-sdk/src/lib.rs",
             "toolchain/bin/cargo.exe", "toolchain/bin/rustc.exe",
             "toolchain/lib/rustlib/x86_64-pc-windows-gnu/bin/rust-lld.exe",
@@ -99,11 +100,57 @@ class SDKArchiveTests(unittest.TestCase):
             package_sdk(self.sdk, self.archive)
         self.assertFalse(self.archive.exists())
 
+    def test_missing_debug_template_prevents_sdk_publication(self):
+        (self.sdk / "rve-server-debug.exe").unlink()
+        with self.assertRaisesRegex(RuntimeError, "rve-server-debug.exe"):
+            package_sdk(self.sdk, self.archive)
+        self.assertFalse(self.archive.exists())
+
     def test_existing_archive_is_not_overwritten(self):
         self.archive.write_bytes(b"existing")
         with self.assertRaises(FileExistsError):
             package_sdk(self.sdk, self.archive)
         self.assertEqual(self.archive.read_bytes(), b"existing")
+
+
+class ProfileProbeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.bootstrap = self.root / "Engine/bootstrap.rves"
+        self.bootstrap.parent.mkdir()
+        self.bootstrap.write_bytes(b"WindowSizeX=640\r\n")
+        self.player = self.root / "Custom Game.exe"
+        self.cwd = self.root / "unrelated"
+        self.cwd.mkdir()
+        self.env = {"PATH": "no-project-no-system-rust"}
+
+    def test_relocated_probes_profiles_and_never_require_a_project_for_play(self):
+        for debug in [False, True]:
+            messages = [b"WindowSizeX", b"missing-smoke-project" if debug else
+                        "--debug-view доступен только в dev-player".encode()]
+            def run(args, **kwargs):
+                self.assertEqual(kwargs["cwd"], self.cwd)
+                self.assertEqual(kwargs["env"], self.env)
+                if len(args) == 1:
+                    self.assertEqual(self.bootstrap.read_text(), "WindowSizeX=0\n")
+                else:
+                    self.assertEqual(self.bootstrap.read_bytes(), b"WindowSizeX=640\r\n")
+                return subprocess.CompletedProcess(args, 2 if messages else 0,
+                                                   b"", messages.pop(0) if messages else b"")
+            with self.subTest(debug=debug), patch("package_sdk_release.subprocess.run", side_effect=run) as child:
+                probe_player(self.player, self.root, self.cwd, self.env, debug, render=debug)
+                calls = [call.args[0][1:] for call in child.call_args_list]
+                self.assertEqual(calls, [[], ["--project", "missing-smoke-project", "--debug-view", "lit"]]
+                                 + ([["--frames", "2"]] if debug else []))
+
+    def test_bootstrap_restored_when_executable_cannot_launch(self):
+        before = self.bootstrap.read_bytes()
+        with patch("package_sdk_release.subprocess.run", side_effect=OSError("test launch failed")):
+            with self.assertRaisesRegex(OSError, "test launch failed"):
+                probe_player(self.player, self.root, self.cwd, self.env, True, render=False)
+        self.assertEqual(self.bootstrap.read_bytes(), before)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "requires macOS ditto")
@@ -116,7 +163,7 @@ class MacOSSDKArchiveTests(unittest.TestCase):
         self.binary_dir = self.sdk / "RVE Editor.app/Contents/MacOS"
         self.archive = self.root / "rve-macos.zip"
         for relative in [
-            "rve-editor", "rve-build", "rve-player", "rve-player-dev", "rve-crash-monitor",
+            "rve-editor", "rve-build", "rve-player", "rve-player-dev", "rve-server", "rve-player-debug", "rve-server-debug", "rve-crash-monitor",
             "rve-sdk.toml", "rve-sdk/Cargo.toml", "rve-sdk/src/lib.rs",
             "toolchain/bin/cargo", "toolchain/bin/rustc",
         ]:
@@ -165,8 +212,12 @@ case "$1" in
   build)
     test -f "$2/scripts-checked"
     test "$3" = --output
-    mkdir -p "$4/New Project.app/Contents/MacOS"
-    touch "$4/New Project.app/Contents/MacOS/New Project"
+    mkdir -p "$4/New Project.app/Contents/MacOS" "$4/New Project.app/Contents/Resources/Assets" "$4/New Project.app/Contents/Resources/Engine"
+    touch "$4/New Project.app/Contents/MacOS/New Project" "$4/New Project.app/Contents/Resources/Assets/base.rvepak" "$4/New Project.app/Contents/Resources/Engine/libgame_scripts.dylib"
+    if test "$#" -gt 4; then
+      test "$5" = --debug && test "$6" = --with-server
+      touch "$4/rve-server"
+    fi
     ;;
   *) exit 1 ;;
 esac
@@ -174,7 +225,9 @@ esac
         template = self.root / "template"
         template.mkdir()
         package_sdk(self.sdk, self.archive, "darwin")
-        smoke_test(self.archive, template, "darwin")
+        with patch("package_sdk_release.probe_player") as probe:
+            smoke_test(self.archive, template, "darwin")
+        self.assertEqual([call.args[4] for call in probe.call_args_list], [False, True])
 
 
 if __name__ == "__main__":
