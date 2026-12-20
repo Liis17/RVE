@@ -106,12 +106,15 @@ impl InputAccumulator {
     /// Applies the backend's pad snapshot to the script snapshot. Outside accepted input, pads
     /// report no buttons and zero axes; connection state is still reported. Buttons held when
     /// input is regained stay masked until released. Returns whether input is accepted, so the
-    /// caller can stop rumble while it is not.
+    /// caller can hold pad outputs back while it is not. Kind and capabilities are always
+    /// reported; touchpad fingers only with accepted input.
     pub(crate) fn set_pads(&mut self, pads: &GamepadSnapshot) -> bool {
         let accepting = self.accepting_input();
         for (index, pad) in self.pad_gate.apply(accepting, pads).iter().enumerate() {
             self.input
                 .set_pad(index, pad.connected, pad.buttons, pad.axes);
+            self.input
+                .set_pad_device(index, pad.kind.code(), pad.caps, pad.abi_touch());
         }
         accepting
     }
@@ -404,6 +407,37 @@ mod tests {
     }
 
     #[test]
+    fn pad_kind_and_caps_reach_scripts_always_and_touch_only_with_accepted_input() {
+        use engine_input::{GamepadSnapshot, TouchPoint};
+        use rve_sdk::GamepadKind;
+
+        let mut input = InputAccumulator {
+            focused: true,
+            ..Default::default()
+        };
+        let mut pads = GamepadSnapshot::default();
+        pads[0].connected = true;
+        pads[0].kind = GamepadKind::DualSense;
+        pads[0].caps = 0b11_1101;
+        pads[0].touch[1] = TouchPoint {
+            down: true,
+            x: 0.25,
+            y: 0.75,
+        };
+        assert!(input.set_pads(&pads));
+        let device = input.take_frame().gamepad_device(1).unwrap();
+        assert_eq!(device.kind, GamepadKind::DualSense.code());
+        assert_eq!(device.caps, 0b11_1101);
+        assert_eq!((device.touch[1].down, device.touch[1].x), (1, 0.25));
+
+        input.focused = false;
+        assert!(!input.set_pads(&pads));
+        let device = input.take_frame().gamepad_device(1).unwrap();
+        assert_eq!(device.kind, GamepadKind::DualSense.code());
+        assert_eq!(device.touch[1].down, 0);
+    }
+
+    #[test]
     fn pad_tap_latched_into_one_poll_is_pressed_then_released_in_script_frames() {
         use engine_input::GamepadSnapshot;
 
@@ -520,6 +554,7 @@ mod tests {
                 connected,
                 buttons,
                 axes: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ..PadSnapshot::default()
             };
             pads
         }

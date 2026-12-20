@@ -12,7 +12,10 @@ mod platform;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use abi::RveScriptTime;
-pub use abi::{GamepadAxis, GamepadButton, Key, MouseButton, PhysicalInput};
+pub use abi::{
+    GamepadAxis, GamepadButton, GamepadKind, GamepadTrigger, GamepadTriggerEffect, Key,
+    MouseButton, PhysicalInput,
+};
 use abi::{
     RVE_ANTI_ALIASING_DLSS, RVE_ANTI_ALIASING_FSR, RVE_ANTI_ALIASING_FXAA, RVE_ANTI_ALIASING_NONE,
     RVE_ANTI_ALIASING_TAA, RVE_BODY_DYNAMIC, RVE_BODY_KINEMATIC, RVE_BODY_STATIC, RVE_COLLIDER_BOX,
@@ -651,6 +654,35 @@ impl GamepadState {
                 self.axis(GamepadAxis::RightY),
             ],
         }
+    }
+}
+
+/// Kind, capabilities and touchpad of one gamepad slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GamepadDevice {
+    device: abi::RveGamepadDevice,
+}
+
+impl GamepadDevice {
+    /// Returns the pad family, or [`GamepadKind::None`] for an empty slot.
+    pub fn kind(&self) -> GamepadKind {
+        GamepadKind::from_code(self.device.kind).unwrap_or_default()
+    }
+
+    /// Returns whether the pad has a capability (`abi::RVE_PAD_CAP_*`).
+    pub fn has(&self, capability: u32) -> bool {
+        self.device.caps & capability == capability
+    }
+
+    /// Returns touchpad finger `finger` (0 or 1) as `(down, [x, y])`, with `x` to the right and
+    /// `y` downwards in [0, 1]. Unknown fingers are up.
+    pub fn touch(&self, finger: usize) -> (bool, [f32; 2]) {
+        self.device
+            .touch
+            .get(finger)
+            .map_or((false, [0.0; 2]), |touch| {
+                (touch.down != 0, [touch.x, touch.y])
+            })
     }
 }
 
@@ -2431,6 +2463,111 @@ impl Input<'_> {
         };
         // SAFETY: the host pointer remains valid during this script callback.
         unsafe { callback(self.host.call_ctx(), u32::from(pad), strong, weak, seconds) }
+    }
+
+    /// Returns the kind, capabilities and touchpad of slot `pad` (1..=4). Empty slots, unknown
+    /// slots and hosts without ABI v33 gamepad callbacks return [`GamepadKind::None`].
+    pub fn gamepad_device(&self, pad: u8) -> GamepadDevice {
+        let Some(callback) = self.host.gamepad_device else {
+            return GamepadDevice::default();
+        };
+        let mut device = abi::RveGamepadDevice::default();
+        // SAFETY: the host pointer and output slot remain valid during this script callback.
+        if unsafe { callback(self.host.call_ctx(), u32::from(pad), &mut device) } {
+            GamepadDevice { device }
+        } else {
+            GamepadDevice::default()
+        }
+    }
+
+    /// Queues trigger motor rumble (Xbox impulse triggers) for slot `pad` (0 for every slot).
+    /// Values are clamped like [`Input::rumble`]. Returns `false` when the host refuses it.
+    pub fn rumble_triggers(&self, pad: u8, left: f32, right: f32, seconds: f32) -> bool {
+        let Some(callback) = self.host.gamepad_rumble_triggers else {
+            return false;
+        };
+        // SAFETY: the host pointer remains valid during this script callback.
+        unsafe { callback(self.host.call_ctx(), u32::from(pad), left, right, seconds) }
+    }
+
+    /// Queues a light colour (channels in [0, 1]) for slot `pad` (0 for every slot); `None`
+    /// returns the slot to its default colour. Returns `false` when the host refuses it.
+    pub fn set_gamepad_light(&self, pad: u8, color: Option<[f32; 3]>) -> bool {
+        let Some(callback) = self.host.gamepad_set_light else {
+            return false;
+        };
+        let [red, green, blue] = color.unwrap_or_default();
+        let restore = u32::from(color.is_none());
+        // SAFETY: the host pointer remains valid during this script callback.
+        unsafe {
+            callback(
+                self.host.call_ctx(),
+                u32::from(pad),
+                red,
+                green,
+                blue,
+                restore,
+            )
+        }
+    }
+
+    /// Queues the player lights in `mask` (bits 0..=4, left to right) for slot `pad` (0 for every
+    /// slot); `None` returns the slot to its default lights.
+    pub fn set_gamepad_player_lights(&self, pad: u8, mask: Option<u8>) -> bool {
+        let Some(callback) = self.host.gamepad_set_player_lights else {
+            return false;
+        };
+        let restore = u32::from(mask.is_none());
+        let mask = u32::from(mask.unwrap_or_default());
+        // SAFETY: the host pointer remains valid during this script callback.
+        unsafe { callback(self.host.call_ctx(), u32::from(pad), mask, restore) }
+    }
+
+    /// Queues an adaptive trigger effect for slot `pad` (0 for every slot).
+    pub fn set_gamepad_trigger_effect(
+        &self,
+        pad: u8,
+        trigger: GamepadTrigger,
+        effect: GamepadTriggerEffect,
+    ) -> bool {
+        let Some(callback) = self.host.gamepad_set_trigger_effect else {
+            return false;
+        };
+        let effect = effect.to_abi();
+        // SAFETY: the host pointer and effect remain valid during this script callback.
+        unsafe {
+            callback(
+                self.host.call_ctx(),
+                u32::from(pad),
+                trigger.code(),
+                &effect,
+            )
+        }
+    }
+
+    /// Queues the `.rvepadpreset` at project virtual path `path` for slot `pad` (0 for every
+    /// slot). A missing or invalid preset is reported as a script error when it is loaded.
+    pub fn play_gamepad_preset(&self, pad: u8, path: &str) -> bool {
+        let Some(callback) = self.host.gamepad_play_preset else {
+            return false;
+        };
+        // SAFETY: the host pointer and path remain valid during this script callback.
+        unsafe {
+            callback(
+                self.host.call_ctx(),
+                u32::from(pad),
+                RveStr::from_str_ref(path),
+            )
+        }
+    }
+
+    /// Queues a stop of the preset playing on slot `pad` (0 for every slot).
+    pub fn stop_gamepad_preset(&self, pad: u8) -> bool {
+        let Some(callback) = self.host.gamepad_stop_preset else {
+            return false;
+        };
+        // SAFETY: the host pointer remains valid during this script callback.
+        unsafe { callback(self.host.call_ctx(), u32::from(pad)) }
     }
 
     /// Returns whether a key is currently held.

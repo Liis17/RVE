@@ -1,6 +1,7 @@
 //! Translation from SDL gamepad event codes to engine gamepad events. The functions are pure, so
 //! tests can drive them without hardware or an initialized SDL.
 
+use crate::mapper::{TOUCH_FINGERS, TouchPoint};
 use rve_sdk::{GamepadAxis, GamepadButton};
 use sdl3_sys::gamepad::*;
 
@@ -20,6 +21,11 @@ pub enum MapperEvent {
     Axis {
         axis: GamepadAxis,
         value: f32,
+    },
+    /// A touchpad finger moved, touched or lifted.
+    Touch {
+        finger: u8,
+        point: TouchPoint,
     },
 }
 
@@ -42,6 +48,7 @@ pub fn button_event(button: u8, pressed: bool) -> Option<MapperEvent> {
         SDL_GAMEPAD_BUTTON_DPAD_DOWN => GamepadButton::DPadDown,
         SDL_GAMEPAD_BUTTON_DPAD_LEFT => GamepadButton::DPadLeft,
         SDL_GAMEPAD_BUTTON_DPAD_RIGHT => GamepadButton::DPadRight,
+        SDL_GAMEPAD_BUTTON_TOUCHPAD => GamepadButton::Touchpad,
         _ => return None,
     };
     Some(MapperEvent::Button { button, pressed })
@@ -61,6 +68,29 @@ pub fn axis_event(axis: u8, value: i16) -> Option<MapperEvent> {
         _ => return None,
     };
     Some(MapperEvent::Axis { axis, value })
+}
+
+/// Maps a finger on the first touchpad. Other touchpads and fingers past [`TOUCH_FINGERS`] are
+/// ignored; coordinates are clamped to [0, 1].
+pub fn touch_event(touchpad: i32, finger: i32, down: bool, x: f32, y: f32) -> Option<MapperEvent> {
+    if touchpad != 0 || !(0..TOUCH_FINGERS as i32).contains(&finger) {
+        return None;
+    }
+    let unit = |value: f32| {
+        if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    Some(MapperEvent::Touch {
+        finger: finger as u8,
+        point: TouchPoint {
+            down,
+            x: unit(x),
+            y: unit(y),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -149,5 +179,29 @@ mod tests {
             assert_eq!(button(code, true), None);
         }
         assert_eq!(axis_event(200, 100), None);
+    }
+
+    #[test]
+    fn touchpad_click_is_a_button_and_fingers_are_clamped_and_limited() {
+        assert_eq!(
+            button(SDL_GAMEPAD_BUTTON_TOUCHPAD, true),
+            Some(MapperEvent::Button {
+                button: GamepadButton::Touchpad,
+                pressed: true,
+            })
+        );
+        assert_eq!(
+            touch_event(0, 1, true, 1.5, f32::NAN),
+            Some(MapperEvent::Touch {
+                finger: 1,
+                point: TouchPoint {
+                    down: true,
+                    x: 1.0,
+                    y: 0.0,
+                },
+            })
+        );
+        assert_eq!(touch_event(0, 2, true, 0.5, 0.5), None);
+        assert_eq!(touch_event(1, 0, true, 0.5, 0.5), None);
     }
 }

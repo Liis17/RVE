@@ -45,7 +45,7 @@ pub use rve_sdk::{Key, MouseButton};
 pub use save_file::{SaveData, decode_save_data, encode_save_data};
 pub use save_migration::{LuaSaveMigration, SaveSchema};
 pub use types::{
-    MAX_RUMBLE_SECONDS, RumbleRequest, ScriptCursor, ScriptEvent, ScriptEventLevel,
+    GamepadRequest, MAX_RUMBLE_SECONDS, RumbleRequest, ScriptCursor, ScriptEvent, ScriptEventLevel,
     ScriptFrameTime, ScriptInput, ScriptParams, ScriptTime, ScriptTransform,
 };
 pub use ui_assets::{

@@ -82,6 +82,7 @@ use std::time::{Duration, Instant};
 
 mod backend;
 mod changes;
+mod gamepad;
 mod materials;
 mod particles;
 mod physics;
@@ -519,6 +520,8 @@ pub(crate) struct ScriptThreadConfig {
     pub background_tick_hz: u32,
     /// Открывать ли геймпады (SDL). `false` для выделенного сервера без окна: он не читает устройства ввода.
     pub gamepad_devices: bool,
+    /// Ресурсы для `.rvepadpreset`, которые запускают скрипты; `None` — пресеты не загружаются.
+    pub pad_presets: Option<ResourceHandle>,
     pub control_tx: Sender<ScriptControl>,
     pub control_rx: Receiver<ScriptControl>,
     pub frame_tx: Sender<Arc<FrameSnapshot>>,

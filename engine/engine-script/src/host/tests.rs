@@ -2,8 +2,8 @@ use super::{
     ScriptHost, ScriptInterruptHandle, ScriptLoadError, ScriptLoadOptions, ScriptUpdateProfile,
 };
 use crate::{
-    Key, MouseButton, RumbleRequest, ScriptCursor, ScriptEventLevel, ScriptInput, ScriptLibrary,
-    ScriptTime,
+    GamepadRequest, Key, MouseButton, RumbleRequest, ScriptCursor, ScriptEventLevel, ScriptInput,
+    ScriptLibrary, ScriptTime,
 };
 use engine_console::CommandLine;
 use engine_physics::{
@@ -5705,23 +5705,142 @@ return Input
         event.level == ScriptEventLevel::Info && event.message == "gamepad snapshot"
     }));
     assert_eq!(
-        host.take_rumble_requests(),
+        host.take_gamepad_requests(),
         vec![
-            RumbleRequest {
+            GamepadRequest::Rumble(RumbleRequest {
                 pad: 2,
                 strong: 0.0,
                 weak: 0.0,
                 seconds: 0.0,
-            },
-            RumbleRequest {
+            }),
+            GamepadRequest::Rumble(RumbleRequest {
                 pad: 0,
                 strong: 0.5,
                 weak: 0.25,
                 seconds: 5.0,
-            },
+            }),
         ]
     );
-    assert!(host.take_rumble_requests().is_empty());
+    assert!(host.take_gamepad_requests().is_empty());
+}
+
+#[test]
+fn lua_gamepad_control_reads_the_device_and_queues_lights_triggers_and_presets_in_order() {
+    let (mut world, sources) = gamepad_lite_world(
+        r#"
+local Input = {}
+function Input:on_update()
+  local down, x, y = rve.input.gamepad_touch(1, 2)
+  if rve.input.gamepad_kind(2) ~= "DualSense" or rve.input.gamepad_kind() ~= "None"
+      or not rve.input.gamepad_has("AdaptiveTriggers", 2)
+      or rve.input.gamepad_has("TriggerRumble", 2)
+      or not down or x ~= 0.5 or y ~= 0.25 then
+    error("device mismatch")
+  end
+  rve.input.gamepad_set_light(1, 0, 0.5, 2)
+  rve.input.gamepad_reset_light()
+  rve.input.gamepad_set_player_lights(0x15, 2)
+  rve.input.gamepad_set_trigger("Right", { mode = "Weapon", start = 2, ["end"] = 6, strength = 8 }, 2)
+  rve.input.gamepad_set_trigger("Left", "Off")
+  rve.input.gamepad_rumble_triggers(1, 0.5, 1)
+  rve.input.gamepad_play_preset("Assets/hit.rvepadpreset", 2)
+  rve.input.gamepad_stop_preset()
+end
+return Input
+"#,
+    );
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    let mut input = ScriptInput::default();
+    input.set_pad(1, true, 0, [0.0; 6]);
+    let touch = rve_sdk::abi::RveGamepadTouch {
+        down: 1,
+        x: 0.5,
+        y: 0.25,
+    };
+    input.set_pad_device(
+        1,
+        rve_sdk::abi::RVE_PAD_KIND_DUALSENSE,
+        rve_sdk::abi::RVE_PAD_CAP_ADAPTIVE_TRIGGERS,
+        [touch, Default::default()],
+    );
+    host.set_input(input);
+    host.update(&mut world, 0.1, ScriptTime::default());
+    let errors: Vec<_> = host
+        .drain_events()
+        .into_iter()
+        .filter(|event| event.level == ScriptEventLevel::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        host.take_gamepad_requests(),
+        vec![
+            GamepadRequest::Light {
+                pad: 2,
+                color: Some([255, 0, 128]),
+            },
+            GamepadRequest::Light {
+                pad: 0,
+                color: None,
+            },
+            GamepadRequest::PlayerLights {
+                pad: 2,
+                mask: Some(0x15),
+            },
+            GamepadRequest::TriggerEffect {
+                pad: 2,
+                trigger: rve_sdk::GamepadTrigger::Right,
+                effect: rve_sdk::GamepadTriggerEffect::Weapon {
+                    start: 2,
+                    end: 6,
+                    strength: 8,
+                },
+            },
+            GamepadRequest::TriggerEffect {
+                pad: 0,
+                trigger: rve_sdk::GamepadTrigger::Left,
+                effect: rve_sdk::GamepadTriggerEffect::Off,
+            },
+            GamepadRequest::TriggerRumble(RumbleRequest {
+                pad: 0,
+                strong: 1.0,
+                weak: 0.5,
+                seconds: 1.0,
+            }),
+            GamepadRequest::PlayPreset {
+                pad: 2,
+                path: engine_files::VirtualPath::parse("Assets/hit.rvepadpreset").unwrap(),
+            },
+            GamepadRequest::StopPreset { pad: 0 },
+        ]
+    );
+}
+
+#[test]
+fn lua_gamepad_control_rejects_unknown_effects_and_preset_files() {
+    let (mut world, sources) = gamepad_lite_world(
+        r#"
+local Input = {}
+function Input:on_update()
+  local ok_mode = pcall(rve.input.gamepad_set_trigger, "Right", { mode = "Spring" })
+  local ok_zones = pcall(rve.input.gamepad_set_trigger, "Right", { mode = "Zones", zones = { 1, 2 } })
+  local ok_file = pcall(rve.input.gamepad_play_preset, "Assets/hit.toml")
+  local ok_cap = pcall(rve.input.gamepad_has, "Laser")
+  if ok_mode or ok_zones or ok_file or ok_cap then
+    error("bad arguments were accepted")
+  end
+  rve.log_info("rejected")
+end
+return Input
+"#,
+    );
+    let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+    host.update(&mut world, 0.1, ScriptTime::default());
+    assert!(
+        host.drain_events()
+            .iter()
+            .any(|event| event.message == "rejected")
+    );
+    assert!(host.take_gamepad_requests().is_empty());
 }
 
 #[test]
@@ -5761,7 +5880,7 @@ return Input
     );
     let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
     host.update(&mut world, 0.1, ScriptTime::default());
-    assert!(host.take_rumble_requests().is_empty());
+    assert!(host.take_gamepad_requests().is_empty());
 }
 
 #[test]
@@ -5779,6 +5898,6 @@ fn lua_rumble_is_unavailable_during_script_creation() {
         None,
     );
     assert!(
-        matches!(result, Err(ScriptLoadError::Lite { message, .. }) if message.contains("rumble is unavailable during script creation"))
+        matches!(result, Err(ScriptLoadError::Lite { message, .. }) if message.contains("gamepad requests are unavailable during script creation"))
     );
 }

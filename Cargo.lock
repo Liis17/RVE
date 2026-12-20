@@ -1194,9 +1194,12 @@ dependencies = [
 name = "engine-input"
 version = "0.2.0"
 dependencies = [
+ "getrandom 0.4.3",
  "log",
  "rve-sdk",
  "sdl3-sys",
+ "serde",
+ "toml",
 ]
 
 [[package]]
@@ -1325,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1387,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "engine-console",
  "engine-files",
@@ -3980,7 +3983,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.70.1"
+version = "0.71.0"
 dependencies = [
  "base64",
  "blake3",
@@ -4045,7 +4048,7 @@ dependencies = [
 
 [[package]]
 name = "rve-sdk"
-version = "0.31.0"
+version = "0.32.0"
 
 [[package]]
 name = "rve-server"

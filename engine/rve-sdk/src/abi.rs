@@ -36,7 +36,9 @@ pub const RVE_SCRIPT_ABI_MIN_VERSION: u32 = 3;
 /// Version 30 appends spatializer and acoustic group callbacks after the v29 audio tail.
 /// Version 31 appends per-instance Lit wetness without changing the mesh factors' C layout.
 /// Version 32 appends per-instance Lit ripple strength after the v31 wetness callback.
-pub const RVE_SCRIPT_ABI_VERSION: u32 = 32;
+/// Version 33 appends gamepad device, light, trigger and preset callbacks after the v32 ripple
+/// callback and adds the `Touchpad` gamepad button.
+pub const RVE_SCRIPT_ABI_VERSION: u32 = 33;
 
 /// Validate an external property write before any `Script::set_property` hook runs.
 pub const RVE_PROPERTY_PHASE_VALIDATE: u32 = 0;
@@ -355,11 +357,13 @@ pub enum GamepadButton {
     DPadDown = 14,
     DPadLeft = 15,
     DPadRight = 16,
+    /// Touchpad click (DualSense, Steam Deck). Added with ABI v33; older hosts never report it.
+    Touchpad = 17,
 }
 
 impl GamepadButton {
     /// Every button in ABI code order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::South,
         Self::East,
         Self::West,
@@ -377,6 +381,7 @@ impl GamepadButton {
         Self::DPadDown,
         Self::DPadLeft,
         Self::DPadRight,
+        Self::Touchpad,
     ];
 
     /// Converts an API name to a gamepad button.
@@ -404,6 +409,7 @@ impl GamepadButton {
             14 => Some(Self::DPadDown),
             15 => Some(Self::DPadLeft),
             16 => Some(Self::DPadRight),
+            17 => Some(Self::Touchpad),
             _ => None,
         }
     }
@@ -428,6 +434,7 @@ impl GamepadButton {
             Self::DPadDown => "DPadDown",
             Self::DPadLeft => "DPadLeft",
             Self::DPadRight => "DPadRight",
+            Self::Touchpad => "Touchpad",
         }
     }
 }
@@ -1560,6 +1567,327 @@ pub type RveGamepadStateFn =
 /// Appended in ABI v11.
 pub type RveGamepadRumbleFn =
     unsafe extern "C" fn(ctx: *mut c_void, pad: u32, strong: f32, weak: f32, seconds: f32) -> bool;
+
+/// File extension of a pad preset played by [`RveGamepadPlayPresetFn`].
+pub const PAD_PRESET_EXTENSION: &str = "rvepadpreset";
+
+/// Pad family code in [`RveGamepadDevice::kind`]: no pad in the slot.
+pub const RVE_PAD_KIND_NONE: u32 = 0;
+/// Pad family code: a pad the engine drives only through its SDL mapping and capabilities.
+pub const RVE_PAD_KIND_GENERIC: u32 = 1;
+/// Pad family code: Xbox One or Xbox Series pad.
+pub const RVE_PAD_KIND_XBOX: u32 = 2;
+/// Pad family code: DualSense or DualSense Edge.
+pub const RVE_PAD_KIND_DUALSENSE: u32 = 3;
+/// Pad family code: Steam Deck built-in controls.
+pub const RVE_PAD_KIND_STEAM_DECK: u32 = 4;
+
+/// Capability bit in [`RveGamepadDevice::caps`]: two body motors.
+pub const RVE_PAD_CAP_RUMBLE: u32 = 1 << 0;
+/// Capability bit: motors in the triggers (Xbox impulse triggers).
+pub const RVE_PAD_CAP_TRIGGER_RUMBLE: u32 = 1 << 1;
+/// Capability bit: RGB light (DualSense light bar).
+pub const RVE_PAD_CAP_LIGHT: u32 = 1 << 2;
+/// Capability bit: player indicator lights (the five DualSense lights under the touchpad).
+pub const RVE_PAD_CAP_PLAYER_LIGHTS: u32 = 1 << 3;
+/// Capability bit: adaptive trigger resistance (DualSense).
+pub const RVE_PAD_CAP_ADAPTIVE_TRIGGERS: u32 = 1 << 4;
+/// Capability bit: touchpad with finger positions.
+pub const RVE_PAD_CAP_TOUCHPAD: u32 = 1 << 5;
+
+/// Number of touchpad fingers in [`RveGamepadDevice::touch`].
+pub const RVE_PAD_TOUCH_FINGERS: usize = 2;
+/// Number of trigger zones of an adaptive trigger, from released (0) to fully pulled (9).
+pub const RVE_TRIGGER_ZONES: usize = 10;
+/// Mask of the five player lights, left to right in bits 0..=4.
+pub const RVE_PLAYER_LIGHTS_MASK: u32 = 0x1F;
+
+/// Trigger code: left trigger.
+pub const RVE_TRIGGER_LEFT: u32 = 0;
+/// Trigger code: right trigger.
+pub const RVE_TRIGGER_RIGHT: u32 = 1;
+
+/// Trigger effect mode in [`RveTriggerEffect::mode`]: no resistance.
+pub const RVE_TRIGGER_EFFECT_OFF: u32 = 0;
+/// Trigger effect mode: constant resistance from `start`.
+pub const RVE_TRIGGER_EFFECT_FEEDBACK: u32 = 1;
+/// Trigger effect mode: resistance between `start` and `end` that gives way past `end`.
+pub const RVE_TRIGGER_EFFECT_WEAPON: u32 = 2;
+/// Trigger effect mode: vibration from `start` with `strength` and `frequency`.
+pub const RVE_TRIGGER_EFFECT_VIBRATION: u32 = 3;
+/// Trigger effect mode: one force per zone in `zones`.
+pub const RVE_TRIGGER_EFFECT_ZONES: u32 = 4;
+
+/// One touchpad finger. `x` grows to the right and `y` downwards, both in [0, 1]. Appended in
+/// ABI v33.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RveGamepadTouch {
+    /// Non-zero while the finger touches the pad.
+    pub down: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Kind, capabilities and touchpad of one slot, copied by [`RveGamepadDeviceFn`]. Appended in
+/// ABI v33.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RveGamepadDevice {
+    /// `RVE_PAD_KIND_*` code.
+    pub kind: u32,
+    /// `RVE_PAD_CAP_*` bits.
+    pub caps: u32,
+    pub touch: [RveGamepadTouch; RVE_PAD_TOUCH_FINGERS],
+}
+
+/// Adaptive trigger effect passed to [`RveGamepadSetTriggerEffectFn`]. Zones count trigger travel
+/// 0..=9; `strength` is 1..=8; `frequency` is in Hz (1..=255); `zones` holds 0..=8 per zone.
+/// Fields a mode does not use are ignored and out-of-range values are clamped. Appended in ABI v33.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RveTriggerEffect {
+    /// `RVE_TRIGGER_EFFECT_*` code.
+    pub mode: u32,
+    pub start: u32,
+    pub end: u32,
+    pub strength: u32,
+    pub frequency: u32,
+    pub zones: [u8; RVE_TRIGGER_ZONES],
+}
+
+/// Pad family reported by [`RveGamepadDevice::kind`].
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum GamepadKind {
+    /// No pad in the slot.
+    #[default]
+    None,
+    Generic,
+    Xbox,
+    DualSense,
+    SteamDeck,
+}
+
+impl GamepadKind {
+    /// Every kind in code order.
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::Generic,
+        Self::Xbox,
+        Self::DualSense,
+        Self::SteamDeck,
+    ];
+
+    /// Returns the `RVE_PAD_KIND_*` code.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::None => RVE_PAD_KIND_NONE,
+            Self::Generic => RVE_PAD_KIND_GENERIC,
+            Self::Xbox => RVE_PAD_KIND_XBOX,
+            Self::DualSense => RVE_PAD_KIND_DUALSENSE,
+            Self::SteamDeck => RVE_PAD_KIND_STEAM_DECK,
+        }
+    }
+
+    /// Converts an `RVE_PAD_KIND_*` code; unknown codes give `None`.
+    pub fn from_code(code: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.code() == code)
+    }
+
+    /// Returns the stable kind name used by Lua and pad presets.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Generic => "Generic",
+            Self::Xbox => "Xbox",
+            Self::DualSense => "DualSense",
+            Self::SteamDeck => "SteamDeck",
+        }
+    }
+
+    /// Converts a stable kind name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+}
+
+/// Stable names of the `RVE_PAD_CAP_*` bits, used by Lua and pad presets.
+pub const RVE_PAD_CAP_NAMES: [(&str, u32); 6] = [
+    ("Rumble", RVE_PAD_CAP_RUMBLE),
+    ("TriggerRumble", RVE_PAD_CAP_TRIGGER_RUMBLE),
+    ("Light", RVE_PAD_CAP_LIGHT),
+    ("PlayerLights", RVE_PAD_CAP_PLAYER_LIGHTS),
+    ("AdaptiveTriggers", RVE_PAD_CAP_ADAPTIVE_TRIGGERS),
+    ("Touchpad", RVE_PAD_CAP_TOUCHPAD),
+];
+
+/// Left or right trigger of a gamepad.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GamepadTrigger {
+    Left,
+    Right,
+}
+
+impl GamepadTrigger {
+    /// Returns the `RVE_TRIGGER_*` code.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Left => RVE_TRIGGER_LEFT,
+            Self::Right => RVE_TRIGGER_RIGHT,
+        }
+    }
+
+    /// Converts an `RVE_TRIGGER_*` code.
+    pub const fn from_code(code: u32) -> Option<Self> {
+        match code {
+            RVE_TRIGGER_LEFT => Some(Self::Left),
+            RVE_TRIGGER_RIGHT => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    /// Converts `"Left"` or `"Right"`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Left" => Some(Self::Left),
+            "Right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+/// Adaptive trigger effect. Zones count trigger travel 0..=9; `strength` is 1..=8; `frequency`
+/// is in Hz (1..=255); a zone value of 0 in `Zones` means no force. The host clamps values out of
+/// range.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum GamepadTriggerEffect {
+    /// No resistance.
+    #[default]
+    Off,
+    /// Constant resistance from zone `start` to the end of travel.
+    Feedback { start: u8, strength: u8 },
+    /// Resistance between `start` (2..=7) and `end` (start+1..=8) that gives way past `end`.
+    Weapon { start: u8, end: u8, strength: u8 },
+    /// Vibration from zone `start` to the end of travel.
+    Vibration {
+        start: u8,
+        strength: u8,
+        frequency: u8,
+    },
+    /// Resistance profile with one force per zone.
+    Zones { zones: [u8; RVE_TRIGGER_ZONES] },
+}
+
+impl GamepadTriggerEffect {
+    /// Converts to the C layout.
+    pub fn to_abi(self) -> RveTriggerEffect {
+        let mut abi = RveTriggerEffect::default();
+        match self {
+            Self::Off => abi.mode = RVE_TRIGGER_EFFECT_OFF,
+            Self::Feedback { start, strength } => {
+                abi.mode = RVE_TRIGGER_EFFECT_FEEDBACK;
+                abi.start = start.into();
+                abi.strength = strength.into();
+            }
+            Self::Weapon {
+                start,
+                end,
+                strength,
+            } => {
+                abi.mode = RVE_TRIGGER_EFFECT_WEAPON;
+                abi.start = start.into();
+                abi.end = end.into();
+                abi.strength = strength.into();
+            }
+            Self::Vibration {
+                start,
+                strength,
+                frequency,
+            } => {
+                abi.mode = RVE_TRIGGER_EFFECT_VIBRATION;
+                abi.start = start.into();
+                abi.strength = strength.into();
+                abi.frequency = frequency.into();
+            }
+            Self::Zones { zones } => {
+                abi.mode = RVE_TRIGGER_EFFECT_ZONES;
+                abi.zones = zones;
+            }
+        }
+        abi
+    }
+
+    /// Converts from the C layout, saturating fields to `u8`. An unknown mode gives `None`.
+    pub fn from_abi(abi: &RveTriggerEffect) -> Option<Self> {
+        let byte = |value: u32| u8::try_from(value).unwrap_or(u8::MAX);
+        Some(match abi.mode {
+            RVE_TRIGGER_EFFECT_OFF => Self::Off,
+            RVE_TRIGGER_EFFECT_FEEDBACK => Self::Feedback {
+                start: byte(abi.start),
+                strength: byte(abi.strength),
+            },
+            RVE_TRIGGER_EFFECT_WEAPON => Self::Weapon {
+                start: byte(abi.start),
+                end: byte(abi.end),
+                strength: byte(abi.strength),
+            },
+            RVE_TRIGGER_EFFECT_VIBRATION => Self::Vibration {
+                start: byte(abi.start),
+                strength: byte(abi.strength),
+                frequency: byte(abi.frequency),
+            },
+            RVE_TRIGGER_EFFECT_ZONES => Self::Zones { zones: abi.zones },
+            _ => return None,
+        })
+    }
+
+    /// Returns the stable mode name used by Lua and pad presets.
+    pub const fn mode_name(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Feedback { .. } => "Feedback",
+            Self::Weapon { .. } => "Weapon",
+            Self::Vibration { .. } => "Vibration",
+            Self::Zones { .. } => "Zones",
+        }
+    }
+}
+
+/// Copies the device of slot `pad` (1..=4). Returns `false` and zeroes `out` for an empty or
+/// unknown slot. Appended in ABI v33.
+pub type RveGamepadDeviceFn =
+    unsafe extern "C" fn(ctx: *mut c_void, pad: u32, out: *mut RveGamepadDevice) -> bool;
+/// Queues trigger motor rumble for `pad` (0 for every slot). Appended in ABI v33.
+pub type RveGamepadRumbleTriggersFn =
+    unsafe extern "C" fn(ctx: *mut c_void, pad: u32, left: f32, right: f32, seconds: f32) -> bool;
+/// Queues a light colour for `pad` (0 for every slot) with channels in [0, 1]. Non-zero
+/// `restore` returns the slot to its default colour and ignores the channels. Appended in ABI v33.
+pub type RveGamepadSetLightFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    pad: u32,
+    red: f32,
+    green: f32,
+    blue: f32,
+    restore: u32,
+) -> bool;
+/// Queues the player lights in `mask` (bits 0..=4) for `pad` (0 for every slot). Non-zero
+/// `restore` returns the slot to its default lights. Appended in ABI v33.
+pub type RveGamepadSetPlayerLightsFn =
+    unsafe extern "C" fn(ctx: *mut c_void, pad: u32, mask: u32, restore: u32) -> bool;
+/// Queues an adaptive trigger effect for `pad` (0 for every slot) on `trigger`
+/// (`RVE_TRIGGER_*`). Appended in ABI v33.
+pub type RveGamepadSetTriggerEffectFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    pad: u32,
+    trigger: u32,
+    effect: *const RveTriggerEffect,
+) -> bool;
+/// Queues a `.rvepadpreset` by project virtual path for `pad` (0 for every slot). Appended in
+/// ABI v33.
+pub type RveGamepadPlayPresetFn =
+    unsafe extern "C" fn(ctx: *mut c_void, pad: u32, path: RveStr) -> bool;
+/// Queues a stop of the preset playing on `pad` (0 for every slot). Appended in ABI v33.
+pub type RveGamepadStopPresetFn = unsafe extern "C" fn(ctx: *mut c_void, pad: u32) -> bool;
 /// Network mode code returned by [`RveHost::net_mode`]: no network.
 pub const RVE_NET_MODE_OFFLINE: u32 = 0;
 /// Network mode code: listen server, which also has a local client.
@@ -2076,6 +2404,14 @@ pub struct RveHost {
     pub mesh_set_wetness: Option<unsafe extern "C" fn(*mut c_void, u64, f32) -> bool>,
     /// Streams a per-object Lit ripple strength override; appended in ABI v32.
     pub mesh_set_ripple_strength: Option<unsafe extern "C" fn(*mut c_void, u64, f32) -> bool>,
+    /// Gamepad device, light, trigger and preset callbacks; appended in ABI v33.
+    pub gamepad_device: Option<RveGamepadDeviceFn>,
+    pub gamepad_rumble_triggers: Option<RveGamepadRumbleTriggersFn>,
+    pub gamepad_set_light: Option<RveGamepadSetLightFn>,
+    pub gamepad_set_player_lights: Option<RveGamepadSetPlayerLightsFn>,
+    pub gamepad_set_trigger_effect: Option<RveGamepadSetTriggerEffectFn>,
+    pub gamepad_play_preset: Option<RveGamepadPlayPresetFn>,
+    pub gamepad_stop_preset: Option<RveGamepadStopPresetFn>,
 }
 
 impl RveHost {
@@ -3137,7 +3473,7 @@ mod tests {
 
     #[test]
     fn post_process_settings_are_c_layout_and_appended_to_host_in_v12() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 33);
         assert_eq!(RVE_EXPOSURE_MODE_AUTO, 1);
         assert_eq!(RVE_AO_QUALITY_HIGH, 2);
         assert_eq!(std::mem::align_of::<RvePostProcessSettings>(), 4);
@@ -3191,7 +3527,7 @@ mod tests {
     fn runtime_physics_callbacks_follow_the_hierarchy_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 33);
         assert_eq!(RVE_TRIGGER_STAY, 4);
         assert_eq!(
             offset_of!(RveHost, physics_get_collider),
@@ -3218,7 +3554,7 @@ mod tests {
     fn abi20_clock_and_script_callbacks_append_to_the_v19_prefixes() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 33);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(size_of::<super::RveScriptTime>(), 40);
         assert_eq!(align_of::<super::RveScriptTime>(), 8);
@@ -3296,7 +3632,7 @@ mod tests {
     fn abi21_callbacks_append_after_the_abi20_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 33);
         assert_eq!(
             offset_of!(super::RveHost, save_set),
             offset_of!(super::RveHost, save_get) + size_of::<Option<super::RveSaveGetFn>>()
@@ -3367,7 +3703,7 @@ mod tests {
     fn abi23_app_quit_callback_appends_after_the_scene_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 33);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(
             offset_of!(super::RveHost, app_quit),
@@ -3384,7 +3720,7 @@ mod tests {
     fn abi24_window_and_dialog_callbacks_append_after_the_abi23_quit_callback() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 33);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveWindowFullscreenFn>>(), pointer);
         assert_eq!(
@@ -3413,7 +3749,7 @@ mod tests {
     fn abi25_interrupt_flag_appends_after_the_abi24_dialog_callbacks() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 33);
         let pointer = size_of::<usize>();
         assert_eq!(
             offset_of!(super::RveHost, interrupt),
@@ -3429,7 +3765,7 @@ mod tests {
     fn abi26_audio_callbacks_append_after_the_abi25_interrupt_flag() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 33);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_stop_source_fade),
@@ -3454,7 +3790,7 @@ mod tests {
     fn abi27_ui_language_callbacks_append_after_the_abi26_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 32);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 33);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveUiLanguageFn>>(), pointer);
         assert_eq!(
@@ -3514,6 +3850,88 @@ mod tests {
     }
 
     #[test]
+    fn trigger_effects_round_trip_through_the_c_layout_and_unknown_modes_fail() {
+        use super::{GamepadTriggerEffect, RveTriggerEffect};
+        let mut zones = [0; super::RVE_TRIGGER_ZONES];
+        zones[3] = 8;
+        for effect in [
+            GamepadTriggerEffect::Off,
+            GamepadTriggerEffect::Feedback {
+                start: 2,
+                strength: 5,
+            },
+            GamepadTriggerEffect::Weapon {
+                start: 2,
+                end: 6,
+                strength: 8,
+            },
+            GamepadTriggerEffect::Vibration {
+                start: 0,
+                strength: 3,
+                frequency: 40,
+            },
+            GamepadTriggerEffect::Zones { zones },
+        ] {
+            assert_eq!(
+                GamepadTriggerEffect::from_abi(&effect.to_abi()),
+                Some(effect)
+            );
+        }
+        let unknown = RveTriggerEffect {
+            mode: 99,
+            ..RveTriggerEffect::default()
+        };
+        assert_eq!(GamepadTriggerEffect::from_abi(&unknown), None);
+        let large = RveTriggerEffect {
+            mode: super::RVE_TRIGGER_EFFECT_FEEDBACK,
+            start: 1000,
+            ..RveTriggerEffect::default()
+        };
+        assert_eq!(
+            GamepadTriggerEffect::from_abi(&large),
+            Some(GamepadTriggerEffect::Feedback {
+                start: u8::MAX,
+                strength: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn pad_kinds_round_trip_by_code_and_name() {
+        use super::GamepadKind;
+        for kind in GamepadKind::ALL {
+            assert_eq!(GamepadKind::from_code(kind.code()), Some(kind));
+            assert_eq!(GamepadKind::from_name(kind.name()), Some(kind));
+        }
+        assert_eq!(GamepadKind::from_code(99), None);
+    }
+
+    #[test]
+    fn abi33_gamepad_callbacks_follow_the_ripple_callback_in_order() {
+        use std::mem::{offset_of, size_of};
+        let pointer = size_of::<usize>();
+        let tail = [
+            offset_of!(super::RveHost, mesh_set_ripple_strength),
+            offset_of!(super::RveHost, gamepad_device),
+            offset_of!(super::RveHost, gamepad_rumble_triggers),
+            offset_of!(super::RveHost, gamepad_set_light),
+            offset_of!(super::RveHost, gamepad_set_player_lights),
+            offset_of!(super::RveHost, gamepad_set_trigger_effect),
+            offset_of!(super::RveHost, gamepad_play_preset),
+            offset_of!(super::RveHost, gamepad_stop_preset),
+        ];
+        for pair in tail.windows(2) {
+            assert_eq!(pair[1], pair[0] + pointer);
+        }
+        assert_eq!(size_of::<super::RveHost>(), tail[7] + pointer);
+        assert_eq!(size_of::<super::RveGamepadTouch>(), 12);
+        assert_eq!(size_of::<super::RveGamepadDevice>(), 32);
+        assert_eq!(offset_of!(super::RveGamepadDevice, touch), 8);
+        assert_eq!(size_of::<super::RveTriggerEffect>(), 32);
+        assert_eq!(offset_of!(super::RveTriggerEffect, zones), 20);
+    }
+
+    #[test]
     fn abi32_ripple_callback_keeps_the_wetness_and_material_factor_abi() {
         use std::mem::{offset_of, size_of};
         let pointer = size_of::<usize>();
@@ -3522,7 +3940,6 @@ mod tests {
             ripple_offset,
             offset_of!(super::RveHost, mesh_set_wetness) + pointer
         );
-        assert_eq!(size_of::<super::RveHost>(), ripple_offset + pointer);
         assert_eq!(size_of::<super::RveMeshMaterialParams>(), 36);
     }
 
@@ -3530,7 +3947,7 @@ mod tests {
     fn abi30_appends_acoustic_callbacks_after_the_abi29_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 32);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 33);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_set_spatializer),

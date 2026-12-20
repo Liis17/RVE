@@ -2,13 +2,25 @@
 //! assigns up to four pads to slots 1..=4 and builds processed snapshots.
 
 mod backend;
+mod effects;
 mod gate;
 mod mapper;
+mod preset;
 mod translate;
 
-pub use backend::GamepadBackend;
+pub use backend::{GamepadBackend, PadInfo};
+pub use effects::{MAX_TRIGGER_STRENGTH, encode_trigger_effect};
 pub use gate::PadGate;
-pub use mapper::{GamepadMapper, GamepadSnapshot, GamepadTuning, PadSnapshot, SLOT_COUNT};
+pub use mapper::{
+    GamepadMapper, GamepadSnapshot, GamepadTuning, PadSnapshot, SLOT_COUNT, TOUCH_FINGERS,
+    TouchPoint,
+};
+pub use preset::{
+    BUILT_IN_DEVICES, CurveKey, CustomDevice, Interpolation, MAX_PRESET_SECONDS,
+    PAD_PRESET_EXTENSION, PadPreset, PlayState, PlayerLightsKey, PresetCache, PresetChannel,
+    PresetFrame, PresetTrack, PresetTrigger, TriggerEffectKey, TriggerMode, new_guid, play_state,
+    sample_curve,
+};
 pub use translate::MapperEvent;
 
 /// Версия крейта `engine-input`.

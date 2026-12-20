@@ -15,7 +15,7 @@ use crate::scene_state::{SharedSceneState, check_scene_request};
 use crate::script_refs::{ScriptRefError, ScriptRefs, coerce_property, find_entry, find_serial};
 use crate::timeline::{CoroutineWait, ScriptCoroutine, ScriptTimeline, TimelineOp, TimerCallback};
 use crate::types::{
-    RumbleRequest, ScriptCursor, ScriptEvent, ScriptEventLevel, ScriptInput, ScriptTransform,
+    GamepadRequest, ScriptCursor, ScriptEvent, ScriptEventLevel, ScriptInput, ScriptTransform,
 };
 use crate::ui::{UiJournal, UiScriptState};
 use engine_physics::{
@@ -366,7 +366,7 @@ pub(crate) struct ScriptTransaction {
     acoustic_group_cache: AcousticGroupCache,
     /// Группы, предупреждение о которых выдано в текущем вызове; фиксируются на commit.
     pending_acoustic_warned: Vec<(Option<ObjectHandle>, String)>,
-    pending_rumble: Vec<RumbleRequest>,
+    pending_rumble: Vec<GamepadRequest>,
     pending_animation: Vec<AnimationRequest>,
     /// Кадры motion matching после последнего продвижения моста; `begin` их не сбрасывает.
     animation_matches: HashMap<ObjectHandle, AnimationMatch>,
@@ -1402,15 +1402,17 @@ impl ScriptTransaction {
     }
 
     /// Ставит запрос вибрации до коммита. Как и звук, он отбрасывается вместе с отказавшим вызовом.
-    pub(crate) fn stage_rumble(&mut self, request: RumbleRequest) -> Result<(), String> {
+    /// Queues a gamepad request; rumble, lights, trigger effects and presets share one per-frame
+    /// limit and keep their commit order.
+    pub(crate) fn stage_gamepad(&mut self, request: GamepadRequest) -> Result<(), String> {
         if !self.writable {
-            return Err("rumble is unavailable during script creation".to_owned());
+            return Err("gamepad requests are unavailable during script creation".to_owned());
         }
         if self.queued_rumble.saturating_add(self.pending_rumble.len())
             >= MAX_RUMBLE_REQUESTS_PER_FRAME
         {
             return Err(format!(
-                "rumble requests limit ({MAX_RUMBLE_REQUESTS_PER_FRAME} per frame) reached"
+                "gamepad requests limit ({MAX_RUMBLE_REQUESTS_PER_FRAME} per frame) reached"
             ));
         }
         self.pending_rumble.push(request);
@@ -3546,7 +3548,7 @@ impl ScriptTransaction {
         audio: &mut Vec<AudioRequest>,
         animation: &mut Vec<AnimationRequest>,
         net: &mut Vec<NetRequest>,
-        rumble: &mut Vec<RumbleRequest>,
+        rumble: &mut Vec<GamepadRequest>,
         particle_commands: &mut Vec<ParticleCommand>,
     ) -> Result<Vec<ActionMutation>, String> {
         let transforms_are_finite = self.pending_transforms.values().all(|transform| {

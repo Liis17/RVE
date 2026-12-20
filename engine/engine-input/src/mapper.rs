@@ -2,8 +2,8 @@
 //! zone and trigger threshold applied.
 
 use crate::translate::MapperEvent;
-use rve_sdk::abi::RVE_GAMEPAD_SLOTS;
-use rve_sdk::{GamepadAxis, GamepadButton};
+use rve_sdk::abi::{RVE_GAMEPAD_SLOTS, RveGamepadTouch};
+use rve_sdk::{GamepadAxis, GamepadButton, GamepadKind};
 use std::collections::{HashMap, HashSet};
 
 /// Number of gamepad slots, numbered 1..=4 in scripts.
@@ -27,6 +27,17 @@ impl Default for GamepadTuning {
     }
 }
 
+/// Number of touchpad fingers tracked per pad.
+pub const TOUCH_FINGERS: usize = 2;
+
+/// One touchpad finger. `x` grows to the right and `y` downwards, both in [0, 1].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TouchPoint {
+    pub down: bool,
+    pub x: f32,
+    pub y: f32,
+}
+
 /// Processed state of one slot, ready for the script input snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PadSnapshot {
@@ -35,6 +46,23 @@ pub struct PadSnapshot {
     pub buttons: u32,
     /// Axis values by [`GamepadAxis`] code.
     pub axes: [f32; 6],
+    /// Touchpad fingers; all up on pads without a touchpad.
+    pub touch: [TouchPoint; TOUCH_FINGERS],
+    /// Pad family; [`GamepadKind::None`] for an empty slot. Filled by the backend.
+    pub kind: GamepadKind,
+    /// `RVE_PAD_CAP_*` bits of the pad. Filled by the backend.
+    pub caps: u32,
+}
+
+impl PadSnapshot {
+    /// Touchpad fingers in the script ABI layout.
+    pub fn abi_touch(&self) -> [RveGamepadTouch; TOUCH_FINGERS] {
+        self.touch.map(|point| RveGamepadTouch {
+            down: u32::from(point.down),
+            x: point.x,
+            y: point.y,
+        })
+    }
 }
 
 /// Processed state of every slot, indexed by slot (0 is pad 1).
@@ -50,6 +78,7 @@ struct RawPad {
     /// scripts. Cleared by [`GamepadMapper::snapshot`].
     latched: u32,
     axes: [f32; 6],
+    touch: [TouchPoint; TOUCH_FINGERS],
 }
 
 /// Owns the slot table. Every event goes through here, including connection changes outside
@@ -104,6 +133,11 @@ impl GamepadMapper {
                 {
                     set_bit(&mut raw.latched, button, true);
                 }
+                Some(slot)
+            }
+            MapperEvent::Touch { finger, point } => {
+                let slot = self.slot_for(id)?;
+                *self.slots[slot].touch.get_mut(usize::from(finger))? = point;
                 Some(slot)
             }
         }
@@ -186,6 +220,8 @@ impl GamepadMapper {
             connected: raw.connected,
             buttons,
             axes,
+            touch: raw.touch,
+            ..PadSnapshot::default()
         }
     }
 }
@@ -271,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_while_held_releases_buttons_and_zeroes_axes() {
+    fn disconnect_while_held_releases_buttons_touches_and_zeroes_axes() {
         let mut mapper = mapper();
         connect(&mut mapper, 1);
         mapper.handle(
@@ -288,7 +324,21 @@ mod tests {
                 value: 0.8,
             },
         );
-        assert_eq!(mapper.snapshot()[0].buttons, SOUTH);
+        let finger = TouchPoint {
+            down: true,
+            x: 0.25,
+            y: 0.75,
+        };
+        mapper.handle(
+            1,
+            MapperEvent::Touch {
+                finger: 1,
+                point: finger,
+            },
+        );
+        let pad = mapper.snapshot()[0];
+        assert_eq!(pad.buttons, SOUTH);
+        assert_eq!(pad.touch, [TouchPoint::default(), finger]);
 
         mapper.handle(1, MapperEvent::Disconnected);
         let pad = mapper.snapshot()[0];

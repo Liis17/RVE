@@ -108,7 +108,7 @@ Squash merge в этом репозитории не используется: P
   - engine-audio (потребители engine-runtime, rve-editor и rve-build): engine-resources, engine-scene, blake3, cpal (опционально, feature `device`), lewton, ogg, flume, rtrb, log, libloading, sha2.
   - engine-animation (потребители engine-runtime и rve-editor): engine-assets, engine-files, engine-scene, glam.
   - engine-network (потребители engine-runtime и rve-editor): engine-scene, blake3, chacha20poly1305, ed25519-dalek, x25519-dalek, getrandom, zeroize, engine-files, flume, glam, log. От скриптов, runtime, renderer и окна не зависит.
-  - engine-input (потребители engine-runtime и rve-editor): gilrs, log, rve-sdk.
+  - engine-input (потребители engine-runtime и rve-editor): sdl3-sys (SDL3 собирается из исходников), getrandom, log, serde, toml, rve-sdk.
   - engine-mcp (потребитель rve-editor): tiny_http, base64, getrandom, flume, serde_json.
   - engine-scene-render (потребители engine-runtime, rve-editor и sandbox): engine-scene, engine-render, engine-terrain.
   - engine-pak (потребители engine-resources, rve-build и утилита rvepak): engine-files.

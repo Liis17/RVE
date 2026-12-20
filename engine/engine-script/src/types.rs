@@ -1,6 +1,13 @@
+use engine_files::VirtualPath;
 use engine_scene::{CameraCursor, ParamValue};
-use rve_sdk::abi::{RVE_GAMEPAD_SLOTS, RveGamepadState};
-use rve_sdk::{GamepadAxis, GamepadButton, GamepadStick, Key, MouseButton};
+use rve_sdk::abi::{
+    PAD_PRESET_EXTENSION, RVE_GAMEPAD_SLOTS, RVE_PAD_TOUCH_FINGERS, RVE_PLAYER_LIGHTS_MASK,
+    RveGamepadDevice, RveGamepadState, RveGamepadTouch,
+};
+use rve_sdk::{
+    GamepadAxis, GamepadButton, GamepadStick, GamepadTrigger, GamepadTriggerEffect, Key,
+    MouseButton,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -116,6 +123,10 @@ pub(crate) struct PadState {
     released: u32,
     /// Axis values in [`GamepadAxis`] code order.
     axes: [f32; 6],
+    /// `RVE_PAD_KIND_*` code and `RVE_PAD_CAP_*` bits of the pad in the slot.
+    kind: u32,
+    caps: u32,
+    touch: [RveGamepadTouch; RVE_PAD_TOUCH_FINGERS],
 }
 
 impl PadState {
@@ -296,6 +307,32 @@ impl ScriptInput {
         pad.released |= pad.down & !buttons;
         pad.down = buttons;
         pad.axes = axes;
+    }
+
+    /// Applies one slot's device snapshot: the `RVE_PAD_KIND_*` code, `RVE_PAD_CAP_*` bits and
+    /// touchpad fingers. `index` is 0..=3 for pads 1..=4; other indices are ignored.
+    pub fn set_pad_device(
+        &mut self,
+        index: usize,
+        kind: u32,
+        caps: u32,
+        touch: [RveGamepadTouch; RVE_PAD_TOUCH_FINGERS],
+    ) {
+        if let Some(pad) = self.pads.get_mut(index) {
+            pad.kind = kind;
+            pad.caps = caps;
+            pad.touch = touch;
+        }
+    }
+
+    /// Returns the device of slot `pad` (1..=4), or `None` for other numbers.
+    pub fn gamepad_device(&self, pad: u32) -> Option<RveGamepadDevice> {
+        let pad = self.pads.get(usize::try_from(pad).ok()?.checked_sub(1)?)?;
+        Some(RveGamepadDevice {
+            kind: pad.kind,
+            caps: pad.caps,
+            touch: pad.touch,
+        })
     }
 
     /// Returns the gamepad state for ABI slot `pad`: 0 is the aggregate of all slots, 1..=4 is one
@@ -480,6 +517,108 @@ impl RumbleRequest {
     }
 }
 
+/// Gamepad request committed by a script, delivered in commit order. `pad` is 0 for every slot
+/// or 1..=4 for one slot.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GamepadRequest {
+    Rumble(RumbleRequest),
+    /// Trigger motors: `strong` is the left trigger and `weak` the right one.
+    TriggerRumble(RumbleRequest),
+    /// Light colour; `None` restores the slot default.
+    Light {
+        pad: u8,
+        color: Option<[u8; 3]>,
+    },
+    /// Player lights in bits 0..=4; `None` restores the slot default.
+    PlayerLights {
+        pad: u8,
+        mask: Option<u8>,
+    },
+    TriggerEffect {
+        pad: u8,
+        trigger: GamepadTrigger,
+        effect: GamepadTriggerEffect,
+    },
+    PlayPreset {
+        pad: u8,
+        path: VirtualPath,
+    },
+    StopPreset {
+        pad: u8,
+    },
+}
+
+impl GamepadRequest {
+    /// Light colour from channels in [0, 1]; NaN becomes 0. `None` restores the default.
+    pub fn light(pad: u32, color: Option<[f32; 3]>) -> Result<Self, String> {
+        let pad = request_pad(pad)?;
+        let color = color.map(|rgb| {
+            rgb.map(|channel| (finite_or_zero(channel).clamp(0.0, 1.0) * 255.0).round() as u8)
+        });
+        Ok(Self::Light { pad, color })
+    }
+
+    /// Player lights from the low five bits of `mask`. `None` restores the default.
+    pub fn player_lights(pad: u32, mask: Option<u32>) -> Result<Self, String> {
+        let pad = request_pad(pad)?;
+        let mask = mask.map(|mask| (mask & RVE_PLAYER_LIGHTS_MASK) as u8);
+        Ok(Self::PlayerLights { pad, mask })
+    }
+
+    pub fn trigger_effect(
+        pad: u32,
+        trigger: GamepadTrigger,
+        effect: GamepadTriggerEffect,
+    ) -> Result<Self, String> {
+        Ok(Self::TriggerEffect {
+            pad: request_pad(pad)?,
+            trigger,
+            effect,
+        })
+    }
+
+    /// Trigger motors with the same normalization as rumble.
+    pub fn trigger_rumble(pad: u32, left: f32, right: f32, seconds: f32) -> Result<Self, String> {
+        RumbleRequest::new(pad, left, right, seconds)
+            .map(Self::TriggerRumble)
+            .ok_or_else(|| pad_error(pad))
+    }
+
+    /// Preset by project virtual path; the path must name a `.rvepadpreset` file.
+    pub fn play_preset(pad: u32, path: &str) -> Result<Self, String> {
+        let pad = request_pad(pad)?;
+        let path = VirtualPath::parse(path).map_err(|error| error.to_string())?;
+        if !path
+            .as_str()
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension == PAD_PRESET_EXTENSION)
+        {
+            return Err(format!(
+                "gamepad preset must be a .{PAD_PRESET_EXTENSION} file, got {}",
+                path.as_str()
+            ));
+        }
+        Ok(Self::PlayPreset { pad, path })
+    }
+
+    pub fn stop_preset(pad: u32) -> Result<Self, String> {
+        Ok(Self::StopPreset {
+            pad: request_pad(pad)?,
+        })
+    }
+}
+
+fn request_pad(pad: u32) -> Result<u8, String> {
+    u8::try_from(pad)
+        .ok()
+        .filter(|pad| usize::from(*pad) <= RVE_GAMEPAD_SLOTS)
+        .ok_or_else(|| pad_error(pad))
+}
+
+fn pad_error(pad: u32) -> String {
+    format!("gamepad slot must be 0 or from 1 to 4, got {pad}")
+}
+
 fn finite_or_zero(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
@@ -646,6 +785,54 @@ mod tests {
         let aggregate = input.gamepad_state(0).unwrap();
         assert_eq!(aggregate.axes[GamepadAxis::LeftX as usize], 0.0);
         assert_eq!(aggregate.axes[GamepadAxis::LeftY as usize], 0.5);
+    }
+
+    #[test]
+    fn gamepad_requests_normalize_colors_masks_and_reject_bad_slots_and_paths() {
+        assert_eq!(
+            GamepadRequest::light(1, Some([1.5, f32::NAN, 0.5])),
+            Ok(GamepadRequest::Light {
+                pad: 1,
+                color: Some([255, 0, 128]),
+            })
+        );
+        assert_eq!(
+            GamepadRequest::player_lights(0, Some(0xFF)),
+            Ok(GamepadRequest::PlayerLights {
+                pad: 0,
+                mask: Some(0x1F),
+            })
+        );
+        assert!(GamepadRequest::light(5, None).is_err());
+        assert!(GamepadRequest::stop_preset(9).is_err());
+        assert!(GamepadRequest::play_preset(1, "Assets/hit.rvepadpreset").is_ok());
+        assert!(GamepadRequest::play_preset(1, "Assets/hit.toml").is_err());
+        assert!(GamepadRequest::play_preset(1, "../hit.rvepadpreset").is_err());
+    }
+
+    #[test]
+    fn pad_device_is_reported_per_slot_and_unknown_slots_are_none() {
+        let mut input = ScriptInput::default();
+        let touch = [
+            RveGamepadTouch {
+                down: 1,
+                x: 0.5,
+                y: 0.25,
+            },
+            RveGamepadTouch::default(),
+        ];
+        input.set_pad_device(1, 3, 0b101, touch);
+        assert_eq!(
+            input.gamepad_device(2),
+            Some(RveGamepadDevice {
+                kind: 3,
+                caps: 0b101,
+                touch,
+            })
+        );
+        assert_eq!(input.gamepad_device(1), Some(RveGamepadDevice::default()));
+        assert_eq!(input.gamepad_device(0), None);
+        assert_eq!(input.gamepad_device(5), None);
     }
 
     #[test]

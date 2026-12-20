@@ -75,6 +75,7 @@ pub(crate) fn scripts_thread(
         clock,
         background_tick_hz,
         gamepad_devices,
+        pad_presets,
         control_rx,
         frame_tx,
         render_tx,
@@ -319,6 +320,7 @@ pub(crate) fn scripts_thread(
     } else {
         engine_input::GamepadBackend::without_devices(pad_tuning)
     };
+    let mut pad_outputs = super::gamepad::PadOutputs::new(pad_presets);
     let interval = Duration::from_secs_f64(1.0 / background_tick_hz.max(1) as f64);
     let now = clock.now();
     let mut next_background_tick =
@@ -543,9 +545,7 @@ pub(crate) fn scripts_thread(
                 accumulator.window_size(),
             )
         };
-        if !accepting_input {
-            gamepads.stop_rumble();
-        }
+        gamepads.set_output_active(accepting_input);
         let ui_started = Instant::now();
         let pointer = Some(input_frame.cursor());
         let input_frame = ui_input.tick(
@@ -600,14 +600,7 @@ pub(crate) fn scripts_thread(
                 Err((path, error)) => scripts.report_scene_failure(&path, &error),
             }
         }
-        let rumble = scripts.take_rumble_requests();
-        if accepting_input {
-            gamepads.rumble_frame(
-                rumble
-                    .iter()
-                    .map(|request| (request.pad, request.strong, request.weak, request.seconds)),
-            );
-        }
+        pad_outputs.apply(&mut gamepads, scripts.take_gamepad_requests());
         publish_script_cursor(&scripts, &cursor, &mut published_cursor);
         timings.record(
             script_phase::LOOP,
