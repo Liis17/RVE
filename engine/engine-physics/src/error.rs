@@ -16,6 +16,7 @@ pub enum GeometryError {
     InvalidTriangleIndex,
     DegenerateTriangle,
     TriangleMeshMassUnsupported,
+    HeightFieldMassUnsupported,
 }
 
 impl fmt::Display for GeometryError {
@@ -36,6 +37,7 @@ impl fmt::Display for GeometryError {
             Self::EmptyTriangleMesh => "triangle mesh requires at least one triangle",
             Self::InvalidTriangleIndex => "triangle mesh index is out of range",
             Self::DegenerateTriangle => "triangle mesh contains a degenerate triangle",
+            Self::HeightFieldMassUnsupported => "heightfields do not have dynamic mass properties",
             Self::TriangleMeshMassUnsupported => {
                 "triangle meshes do not have dynamic mass properties"
             }

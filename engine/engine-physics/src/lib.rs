@@ -7,6 +7,7 @@ pub mod broad;
 pub mod bvh;
 pub mod character;
 mod error;
+pub mod heightfield;
 pub mod hull;
 mod island;
 mod material;
@@ -17,6 +18,7 @@ pub mod scene;
 pub mod shape;
 mod solver;
 pub mod thread;
+mod triangles;
 pub mod world;
 
 pub use broad::{
@@ -29,6 +31,7 @@ pub use character::{
     CharacterMoveResult, MAX_PUSH_SPEED,
 };
 pub use error::GeometryError;
+pub use heightfield::HeightField;
 pub use hull::{Hull, MAX_HULL_INPUT_POINTS, MAX_HULL_ITERATIONS, MAX_HULL_VERTICES, Plane};
 pub use material::{CombineMode, CombinedMaterial, PhysicsMaterial, combine_materials};
 pub use narrow::{

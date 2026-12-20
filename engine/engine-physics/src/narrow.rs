@@ -3,7 +3,7 @@ use std::fmt;
 
 use glam::{DVec3, Vec3};
 
-use crate::bvh::TriMesh;
+use crate::triangles::Triangles;
 use crate::{Aabb, GeometryError, Pose, Shape};
 
 pub const GJK_MAX_ITERATIONS: usize = 64;
@@ -273,10 +273,23 @@ pub fn collide(
     shape_b.local_aabb()?;
 
     match (shape_a, shape_b) {
-        (Shape::TriMesh(_), Shape::TriMesh(_)) => Err(NarrowphaseError::NonConvexPair),
-        (Shape::TriMesh(mesh), convex) => collide_convex_mesh(convex, pose_b, mesh, pose_a)
-            .map(|manifold| manifold.map(invert_manifold)),
-        (convex, Shape::TriMesh(mesh)) => collide_convex_mesh(convex, pose_a, mesh, pose_b),
+        (Shape::TriMesh(_) | Shape::HeightField(_), Shape::TriMesh(_) | Shape::HeightField(_)) => {
+            Err(NarrowphaseError::NonConvexPair)
+        }
+        (Shape::HeightField(field), convex) => {
+            collide_convex_mesh(convex, pose_b, Triangles::HeightField(field), pose_a)
+                .map(|manifold| manifold.map(invert_manifold))
+        }
+        (convex, Shape::HeightField(field)) => {
+            collide_convex_mesh(convex, pose_a, Triangles::HeightField(field), pose_b)
+        }
+        (Shape::TriMesh(mesh), convex) => {
+            collide_convex_mesh(convex, pose_b, Triangles::Mesh(mesh), pose_a)
+                .map(|manifold| manifold.map(invert_manifold))
+        }
+        (convex, Shape::TriMesh(mesh)) => {
+            collide_convex_mesh(convex, pose_a, Triangles::Mesh(mesh), pose_b)
+        }
         (Shape::Sphere { radius: radius_a }, Shape::Sphere { radius: radius_b }) => Ok(
             sphere_sphere(pose_a.position, *radius_a, pose_b.position, *radius_b),
         ),
@@ -348,7 +361,9 @@ pub fn distance(
     shape_b: &Shape,
     pose_b: Pose,
 ) -> Result<DistanceResult, NarrowphaseError> {
-    if matches!(shape_a, Shape::TriMesh(_)) || matches!(shape_b, Shape::TriMesh(_)) {
+    if matches!(shape_a, Shape::TriMesh(_) | Shape::HeightField(_))
+        || matches!(shape_b, Shape::TriMesh(_) | Shape::HeightField(_))
+    {
         return Err(NarrowphaseError::NonConvexPair);
     }
     let a = WorldShape::new(shape_a, Pose::new(pose_a.position, pose_a.rotation)?)?;
@@ -794,7 +809,7 @@ fn support_contact_boxes(
 fn collide_convex_mesh(
     convex: &Shape,
     convex_pose: Pose,
-    mesh: &TriMesh,
+    mesh: Triangles<'_>,
     mesh_pose: Pose,
 ) -> Result<Option<ContactManifold>, NarrowphaseError> {
     let convex_proxy = WorldShape::new(convex, convex_pose)?;
@@ -815,13 +830,44 @@ fn collide_convex_mesh(
     let mut normal = None;
     let mut group_depth = -1.0;
     for triangle_index in candidates {
-        let indices = mesh.triangles()[triangle_index as usize];
-        let vertices =
-            indices.map(|index| transform_point(mesh_pose, mesh.vertices()[index as usize]));
+        let vertices = mesh
+            .triangle(triangle_index)
+            .map(|point| transform_point(mesh_pose, point));
         let triangle = TriangleProxy { vertices };
-        if let Some((epa_normal, contact)) =
+        if let Some((mut epa_normal, mut contact)) =
             generic_contact(&convex_proxy, &triangle, triangle_index as u64 + 1)?
         {
+            // Deep penetration can make EPA choose the opposite side of an open triangle.
+            // For heightfields recover the surface contact when the support projects inside it.
+            if matches!(mesh, Triangles::HeightField(_)) {
+                let geometric = (vertices[1] - vertices[0])
+                    .cross(vertices[2] - vertices[0])
+                    .normalize_or_zero();
+                let toward = if (convex_pose.position - vertices[0]).dot(geometric) >= 0.0 {
+                    -geometric
+                } else {
+                    geometric
+                };
+                if epa_normal.dot(toward) < 0.0 {
+                    let local_direction = convex_pose.rotation.inverse() * toward;
+                    if let Some(support) = convex.support(local_direction)? {
+                        let point_a = transform_point(convex_pose, support);
+                        let depth = (point_a - vertices[0]).dot(toward);
+                        let point_b = point_a - toward * depth;
+                        if depth >= 0.0
+                            && point_in_triangle(
+                                point_b,
+                                vertices,
+                                geometric,
+                                face_tolerance(convex),
+                            )
+                        {
+                            epa_normal = toward;
+                            contact = contact_point(point_a, point_b, depth, contact.feature_id);
+                        }
+                    }
+                }
+            }
             let feature_id = (triangle_index as u64 + 1) << 32;
             let (triangle_normal, triangle_contacts, fallback) = match triangle_face_contacts(
                 convex,
@@ -1279,7 +1325,7 @@ struct WorldShape<'a> {
 impl<'a> WorldShape<'a> {
     fn new(shape: &'a Shape, pose: Pose) -> Result<Self, GeometryError> {
         let bounds = shape.local_aabb()?;
-        if matches!(shape, Shape::TriMesh(_)) {
+        if matches!(shape, Shape::TriMesh(_) | Shape::HeightField(_)) {
             return Err(GeometryError::InvalidDimensions);
         }
         Ok(Self {

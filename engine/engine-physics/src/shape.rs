@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use glam::{Mat3, Quat, Vec3};
 
-use crate::{GeometryError, Hull, TriMesh};
+use crate::{GeometryError, HeightField, Hull, TriMesh};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 /// Local-space axis-aligned bounds for a shape or geometry node.
@@ -143,6 +143,7 @@ pub enum Shape {
     },
     ConvexHull(Arc<Hull>),
     TriMesh(Arc<TriMesh>),
+    HeightField(Arc<HeightField>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -185,7 +186,7 @@ impl Shape {
         Ok(Self::Capsule { radius, height })
     }
 
-    /// Returns a local-space support point; triangle meshes are not convex and return `None`.
+    /// Returns a local-space support point; nonconvex forms return `None`.
     pub fn support(&self, direction: Vec3) -> Result<Option<Vec3>, GeometryError> {
         if !direction.is_finite() {
             return Err(GeometryError::NonFiniteInput);
@@ -226,7 +227,7 @@ impl Shape {
                         }
             }
             Self::ConvexHull(hull) => return Ok(Some(hull.support(direction)?)),
-            Self::TriMesh(_) => return Ok(None),
+            Self::TriMesh(_) | Self::HeightField(_) => return Ok(None),
             _ => return Err(GeometryError::InvalidDimensions),
         };
         if !support.is_finite() {
@@ -255,6 +256,7 @@ impl Shape {
             }
             Self::ConvexHull(hull) => Ok(hull.bounds()),
             Self::TriMesh(mesh) => Ok(mesh.bounds()),
+            Self::HeightField(field) => Ok(field.bounds()),
             _ => Err(GeometryError::InvalidDimensions),
         }
     }
@@ -327,6 +329,7 @@ impl Shape {
             }
             Self::ConvexHull(hull) => hull.mass_properties(mass),
             Self::TriMesh(_) => Err(GeometryError::TriangleMeshMassUnsupported),
+            Self::HeightField(_) => Err(GeometryError::HeightFieldMassUnsupported),
             _ => Err(GeometryError::InvalidDimensions),
         }
     }

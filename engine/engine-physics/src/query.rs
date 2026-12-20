@@ -7,8 +7,9 @@ use glam::Vec3;
 use crate::broad::MAX_BROADPHASE_ITEMS;
 use crate::narrow::{MAX_MESH_CANDIDATES, collide, convex_triangle_distance};
 use crate::ray::{Ray, RayHit, raycast};
+use crate::triangles::Triangles;
 use crate::world::{BodyHandle, BodyKind, PHYSICS_LAYER_COUNT, layers_collide};
-use crate::{Aabb, DistanceResult, GeometryError, NarrowphaseError, Pose, Shape, TriMesh};
+use crate::{Aabb, DistanceResult, GeometryError, NarrowphaseError, Pose, Shape};
 
 pub const MAX_QUERY_CANDIDATES: usize = MAX_BROADPHASE_ITEMS;
 pub const MAX_SHAPE_CAST_ITERATIONS: usize = 32;
@@ -377,7 +378,7 @@ impl QuerySnapshot {
         filter: QueryFilter,
         overrides: QueryOverrides<'_>,
     ) -> Result<Vec<BodyHandle>, QueryError> {
-        if matches!(shape, Shape::TriMesh(_)) {
+        if matches!(shape, Shape::TriMesh(_) | Shape::HeightField(_)) {
             return Err(QueryError::NonConvexShape);
         }
         let pose = Pose::new(pose.position, pose.rotation)?;
@@ -470,7 +471,7 @@ impl QuerySnapshot {
         if !displacement.is_finite() || !skin.is_finite() || skin < 0.0 {
             return Err(QueryError::InvalidCast);
         }
-        if matches!(shape, Shape::TriMesh(_)) {
+        if matches!(shape, Shape::TriMesh(_) | Shape::HeightField(_)) {
             return Err(QueryError::NonConvexCast);
         }
         let pose = Pose::new(pose.position, pose.rotation)?;
@@ -735,13 +736,22 @@ pub(crate) fn cast_against(
     sweep_bounds: Aabb,
 ) -> Result<Option<(f32, DistanceResult, Option<u32>)>, QueryError> {
     match other {
+        Shape::HeightField(field) => cast_against_mesh(
+            shape,
+            pose,
+            displacement,
+            skin,
+            other_pose,
+            Triangles::HeightField(field),
+            sweep_bounds,
+        ),
         Shape::TriMesh(mesh) => cast_against_mesh(
             shape,
             pose,
             displacement,
             skin,
             other_pose,
-            mesh,
+            Triangles::Mesh(mesh),
             sweep_bounds,
         ),
         other => {
@@ -763,7 +773,7 @@ fn cast_against_mesh(
     displacement: Vec3,
     skin: f32,
     mesh_pose: Pose,
-    mesh: &TriMesh,
+    mesh: Triangles<'_>,
     sweep_bounds: Aabb,
 ) -> Result<Option<(f32, DistanceResult, Option<u32>)>, QueryError> {
     let tolerance = cast_tolerance(pose.position, displacement);
@@ -778,9 +788,9 @@ fn cast_against_mesh(
     }
     let mut closest: Option<(f32, DistanceResult, Option<u32>)> = None;
     for triangle_index in candidates {
-        let indices = mesh.triangles()[triangle_index as usize];
-        let vertices = indices
-            .map(|index| mesh_pose.position + mesh_pose.rotation * mesh.vertices()[index as usize]);
+        let vertices = mesh
+            .triangle(triangle_index)
+            .map(|point| mesh_pose.position + mesh_pose.rotation * point);
         let triangle_normal = (vertices[1] - vertices[0])
             .cross(vertices[2] - vertices[0])
             .try_normalize()
