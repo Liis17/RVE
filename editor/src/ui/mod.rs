@@ -20,6 +20,7 @@ pub mod project_tags;
 pub mod scene_assets;
 pub mod scene_view;
 pub mod toolbar;
+pub(crate) mod workspace_chrome;
 
 #[cfg(test)]
 mod tests;
