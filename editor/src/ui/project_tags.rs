@@ -199,35 +199,7 @@ fn show_tags_layers(ui: &mut egui::Ui, state: &mut EditorState) {
         commands.push(TagsCommand::AddLayer);
     }
 
-    for command in commands {
-        match command {
-            TagsCommand::AddTag => {
-                let next = format!("tag_{}", draft.tags_mut().len() + 1);
-                draft.tags_mut().push(next);
-            }
-            TagsCommand::RemoveTag(index) => {
-                if let Some(name) = draft.remove_tag(index) {
-                    state.log.warn(format!(
-                        "тег «{name}» удалён из [tags]: объекты сцены с ним сохранят тег, но он не записан в списке"
-                    ));
-                }
-            }
-            TagsCommand::AddLayer => {
-                let next = format!("layer_{}", draft.layers_mut().len());
-                draft.layers_mut().push(next);
-            }
-            TagsCommand::ClearLayer(index) => draft.clear_layer(index),
-            TagsCommand::Revert => draft.revert(),
-            TagsCommand::Save => {
-                if let Some(project) = state.project.as_mut() {
-                    match draft.save(&project.settings) {
-                        Ok(settings) => project.settings = settings,
-                        Err(error) => state.log.error(error),
-                    }
-                }
-            }
-        }
-    }
+    apply_tags_commands(commands, state, &mut draft);
     state.tags_layers = Some(draft);
 }
 
@@ -331,6 +303,22 @@ fn apply_tags_commands(
 ) {
     for command in commands {
         match command {
+            TagsCommand::AddTag => {
+                let next = format!("tag_{}", draft.tags_mut().len() + 1);
+                draft.tags_mut().push(next);
+            }
+            TagsCommand::RemoveTag(index) => {
+                if let Some(name) = draft.remove_tag(index) {
+                    state.log.warn(format!(
+                        "тег «{name}» удалён из [tags]: объекты сцены с ним сохранят тег, но он не записан в списке"
+                    ));
+                }
+            }
+            TagsCommand::AddLayer => {
+                let next = format!("layer_{}", draft.layers_mut().len());
+                draft.layers_mut().push(next);
+            }
+            TagsCommand::ClearLayer(index) => draft.clear_layer(index),
             TagsCommand::Revert => draft.revert(),
             TagsCommand::Save => {
                 if let Some(project) = state.project.as_mut() {
@@ -340,10 +328,6 @@ fn apply_tags_commands(
                     }
                 }
             }
-            TagsCommand::AddTag
-            | TagsCommand::RemoveTag(_)
-            | TagsCommand::AddLayer
-            | TagsCommand::ClearLayer(_) => {}
         }
     }
 }

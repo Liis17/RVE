@@ -572,9 +572,12 @@ impl ProjectSettings {
         }
         if let Some(developer) = &self.developer
             && !developer.is_empty()
-            && !is_safe_path_component(developer)
+            && (developer.chars().count() > 64 || developer.chars().any(char::is_control))
         {
-            return Err("developer должен соответствовать [A-Za-z0-9_-]{1,64}".to_owned());
+            return Err(
+                "developer должен быть не длиннее 64 символов и без управляющих символов"
+                    .to_owned(),
+            );
         }
         if self.version.trim().is_empty() {
             return Err("version не должен быть пустым".to_owned());
@@ -752,13 +755,6 @@ fn is_relative_project_path(value: &str) -> bool {
         && !value.starts_with(['/', '\\'])
         && !windows_drive_prefix
         && !value.split(['/', '\\']).any(|component| component == "..")
-}
-
-fn is_safe_path_component(value: &str) -> bool {
-    (1..=64).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 fn default_enabled() -> bool {
@@ -1026,24 +1022,20 @@ mod tests {
     }
 
     #[test]
-    fn developer_must_be_a_safe_path_component_when_nonempty() {
-        for developer in [
-            "../outside",
-            "bad/name",
-            "bad name",
-            "CON:",
-            &"x".repeat(65),
-        ] {
+    fn developer_rejects_control_characters_and_overlong_names() {
+        for developer in ["bad\\tname", &"x".repeat(65)] {
             let error = ProjectSettings::parse(&format!(
                 "id = \"demo-game\"\nname = \"Demo Game\"\ndeveloper = \"{developer}\"\nversion = \"1.2.3\"\n[[scenes]]\npath = \"scene.rvescene\"\n"
             ))
             .unwrap_err();
             assert!(error.contains("developer"), "{developer}: {error}");
         }
-        let empty = ProjectSettings::parse(
-            "id = \"demo-game\"\nname = \"Demo Game\"\ndeveloper = \"\"\nversion = \"1.2.3\"\n[[scenes]]\npath = \"scene.rvescene\"\n",
-        );
-        assert!(empty.is_ok());
+        for developer in ["", "My Studio", "Студия/Q"] {
+            let settings = ProjectSettings::parse(&format!(
+                "id = \"demo-game\"\nname = \"Demo Game\"\ndeveloper = \"{developer}\"\nversion = \"1.2.3\"\n[[scenes]]\npath = \"scene.rvescene\"\n"
+            ));
+            assert!(settings.is_ok(), "{developer}");
+        }
     }
 
     #[test]
