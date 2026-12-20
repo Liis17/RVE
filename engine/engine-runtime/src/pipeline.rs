@@ -540,6 +540,8 @@ pub(crate) struct ScriptThreadConfig {
     pub cursor: CursorControl,
     pub physics_client: Option<PhysicsClient>,
     pub physics_initialization: Option<PhysicsInitialization>,
+    /// Complete prebuilt scene bindings and shared immutable terrain shapes.
+    pub prebuilt_physics: Option<(PhysicsSceneSync, ShapeCache)>,
     /// Sound subsystem handle; `None` disables audio for this scripts thread.
     pub audio: Option<(engine_audio::AudioHandle, ResourceHandle)>,
     /// Быстрые префабы сцены: шаблоны для регистрации в скриптах и лимиты создания.

@@ -155,6 +155,7 @@ return Input
             frame_limit: None,
             physics_client: None,
             physics_initialization: None,
+            prebuilt_physics: None,
             audio: None,
             script_module: None,
             interrupt: ScriptInterruptHandle::new(),
@@ -256,6 +257,7 @@ return Input
             frame_limit: None,
             physics_client: None,
             physics_initialization: None,
+            prebuilt_physics: None,
             audio: None,
             script_module: None,
             interrupt: ScriptInterruptHandle::new(),
@@ -1284,6 +1286,7 @@ return Script
             input: test_input(),
             physics_client: None,
             physics_initialization: None,
+            prebuilt_physics: None,
             audio: None,
             command_catalog: Arc::clone(&catalog),
         },
@@ -2541,6 +2544,7 @@ fn physics_step_sent_after_host_stopped_physics_is_not_a_failure() {
                 physics_reply_rx,
             )),
             physics_initialization: Some(initialization),
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -2685,6 +2689,7 @@ return Clock
                 physics_reply_rx,
             )),
             physics_initialization: Some(initialization),
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -2806,6 +2811,7 @@ return Script
                 physics_reply_rx,
             )),
             physics_initialization: Some(initialization),
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -2939,6 +2945,7 @@ return Move
                 physics_reply_rx,
             )),
             physics_initialization: Some(initialization),
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -3130,6 +3137,7 @@ fn physics_reply_disconnect_sets_runtime_exit_code_one() {
                 physics_reply_rx,
             )),
             physics_initialization: Some(initialization),
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -3221,6 +3229,7 @@ fn scripts_input_edges_follow_background_transitions() {
             input: Arc::clone(&input),
             physics_client: None,
             physics_initialization: None,
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -3553,6 +3562,7 @@ fn lua_load_error_is_reported_before_window_and_stops_modules() {
             input: test_input(),
             physics_client: None,
             physics_initialization: None,
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -3623,6 +3633,7 @@ fn script_library_load_error_is_reported_before_ready() {
             input: test_input(),
             physics_client: None,
             physics_initialization: None,
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -3692,6 +3703,7 @@ fn graceful_script_shutdown_runs_on_destroy_before_interrupt() {
             input: test_input(),
             physics_client: None,
             physics_initialization: None,
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -3771,6 +3783,7 @@ fn script_quit_stops_the_headless_pipeline_gracefully_with_success_status() {
             input: test_input(),
             physics_client: None,
             physics_initialization: None,
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -3855,6 +3868,7 @@ fn script_thread_panic_after_ready_sets_failure_and_stops_render() {
             input: test_input(),
             physics_client: None,
             physics_initialization: None,
+            prebuilt_physics: None,
             audio: None,
             #[cfg(feature = "dev-console")]
             command_catalog: test_command_catalog(),
@@ -4023,6 +4037,7 @@ fn start_test_scripts_configured(
 /// Без канала render thread замена применяется на scripts thread (headless).
 #[derive(Default)]
 struct SceneWiring {
+    prebuilt_physics: Option<(engine_physics::PhysicsSceneSync, engine_physics::ShapeCache)>,
     loader: Option<SceneLoader>,
     render_resources: Option<Sender<RenderResourceRequest>>,
     enabled_scenes: Vec<String>,
@@ -4088,6 +4103,7 @@ fn start_test_scripts_wired(
             input: test_input(),
             physics_client,
             physics_initialization,
+            prebuilt_physics: wiring.prebuilt_physics,
             audio: None,
             prefabs,
             physics_geometry: Vec::new(),
@@ -4292,6 +4308,7 @@ kind = \"dynamic\"
         None,
         false,
         SceneWiring {
+            prebuilt_physics: None,
             loader: Some(loader),
             render_resources: None,
             enabled_scenes: vec!["levels/b.rvescene".to_owned()],
@@ -4364,6 +4381,7 @@ return Switcher
         None,
         false,
         SceneWiring {
+            prebuilt_physics: None,
             loader: Some(loader),
             render_resources: Some(render_tx),
             enabled_scenes: vec!["levels/b.rvescene".to_owned()],
@@ -4490,6 +4508,7 @@ fn scene_preparation_leaves_the_current_scene_ticking_until_its_result_arrives()
         None,
         false,
         SceneWiring {
+            prebuilt_physics: None,
             loader: Some(loader),
             render_resources: Some(render_tx),
             enabled_scenes: vec!["levels/b.rvescene".to_owned()],
@@ -4582,6 +4601,7 @@ fn newer_scene_request_replaces_a_scene_that_is_still_being_prepared() {
         None,
         false,
         SceneWiring {
+            prebuilt_physics: None,
             loader: Some(loader),
             render_resources: Some(render_tx),
             enabled_scenes: vec![
@@ -4679,6 +4699,7 @@ fn enabled_scene_without_a_file_keeps_the_current_scene_ticking() {
         None,
         false,
         SceneWiring {
+            prebuilt_physics: None,
             loader: Some(loader),
             render_resources: Some(render_tx),
             // Сцена включена, поэтому запрос доходит до загрузчика (а не отклоняется скриптом).
@@ -4738,6 +4759,7 @@ fn shutdown_during_scene_preparation_stops_without_an_upload() {
         None,
         false,
         SceneWiring {
+            prebuilt_physics: None,
             loader: Some(loader),
             render_resources: Some(render_tx),
             enabled_scenes: vec!["levels/b.rvescene".to_owned()],
@@ -5688,4 +5710,106 @@ fn lod_level_palette_is_translated_to_the_level_skeleton() {
     );
     // Палитра другой длины не переводится: уровень рисуется без скиннинга.
     assert_eq!(level_palette(Some(&remap), &palette[..1]), None);
+}
+
+#[test]
+fn terrain_pipeline_activation_reuses_prebuilt_chunk_shapes_and_bindings() {
+    use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
+    let document=engine_scene::SceneDocument::parse("terrain.rvescene","[[assets]]\npath='/ground.rveterrain'\n[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='ground'\nstatic=true\nactive=false\n[objects.terrain]\nterrain='/ground.rveterrain'\n").unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let ground = world.handle("ground").unwrap();
+    let mut descriptor = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/ground.png")]);
+    descriptor.chunks = vec![ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+    let terrain = Terrain::new(descriptor).unwrap();
+    let mut cache = engine_physics::ShapeCache::default();
+    cache.insert_terrain("ground.rveterrain", &terrain).unwrap();
+    let (mut driver, mut sync) =
+        engine_physics::PhysicsSceneDesc::from_world(&world, &[], Vec3::ZERO, 60, 8)
+            .unwrap()
+            .build_with_terrains(&world, &mut cache)
+            .unwrap();
+    let mut spawn = SpawnPhysics {
+        shapes: cache,
+        ..SpawnPhysics::default()
+    };
+    world.take_activity_changes();
+    world.set_active(ground, true).unwrap();
+    super::apply_activity_changes(&mut world, Some(&mut sync), &mut spawn);
+    assert_eq!(spawn.changes.len(), 2);
+    assert_eq!(sync.terrain_bindings()[&ground].len(), 2);
+    driver
+        .advance_step_with_changes(0., std::mem::take(&mut spawn.changes), [])
+        .unwrap();
+    // Reporting the already-bound object again must not create duplicate chunks.
+    super::apply_activity_changes(&mut world, Some(&mut sync), &mut spawn);
+    assert!(spawn.changes.is_empty());
+    world.set_active(ground, false).unwrap();
+    super::apply_activity_changes(&mut world, Some(&mut sync), &mut spawn);
+    assert_eq!(spawn.changes.len(), 2);
+    assert!(sync.terrain_bindings().is_empty());
+    driver
+        .advance_step_with_changes(0., std::mem::take(&mut spawn.changes), [])
+        .unwrap();
+    world.set_active(ground, true).unwrap();
+    super::apply_activity_changes(&mut world, Some(&mut sync), &mut spawn);
+    assert_eq!(spawn.changes.len(), 2);
+    assert_eq!(sync.terrain_bindings()[&ground].len(), 2);
+}
+
+#[test]
+fn terrain_prebuilt_snapshot_is_available_to_runtime_on_start() {
+    use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
+    let source = "[[assets]]\npath='/ground.rveterrain'\n[[assets]]\npath='/probe.lua'\n[[objects]]\nid='camera'\n[objects.camera]\n[[objects.lite_scripts]]\npath='/probe.lua'\n[[objects]]\nid='ground'\nstatic=true\n[objects.terrain]\nterrain='/ground.rveterrain'\n";
+    let world =
+        World::from_document(&SceneDocument::parse("terrain.rvescene", source).unwrap()).unwrap();
+    let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/ground.png")]);
+    desc.chunks = vec![ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+    let mut shapes = engine_physics::ShapeCache::default();
+    shapes
+        .insert_terrain("ground.rveterrain", &Terrain::new(desc).unwrap())
+        .unwrap();
+    let (driver, sync) = PhysicsSceneDesc::from_world(&world, &[], Vec3::ZERO, 60, 8)
+        .unwrap()
+        .build_with_terrains(&world, &mut shapes)
+        .unwrap();
+    let initialization =
+        PhysicsInitialization::from_prebuilt(&driver, sync.bindings().to_vec()).unwrap();
+    let (request_tx, request_rx) = flume::unbounded();
+    let (reply_tx, reply_rx) = flume::unbounded();
+    let worker = std::thread::spawn(move || {
+        let _ = PhysicsServer::run_preinitialized(request_rx, reply_tx, driver);
+    });
+    let script = r#"
+local Probe={}
+function Probe:on_start()
+  local hit=rve.physics.raycast({x=300,y=2,z=10},{x=0,y=-1,z=0},4)
+  assert(hit and hit.object.id=="ground")
+  self.transform.position={x=7,y=0,z=0}
+end
+return Probe
+"#;
+    let scripts = start_test_scripts_wired(
+        world,
+        &[("probe.lua", script)],
+        PreparedPrefabs::default(),
+        Some((
+            PhysicsClient::new_preinitialized(request_tx, reply_rx),
+            initialization,
+        )),
+        Arc::new(FakeClock::default()),
+        None,
+        false,
+        SceneWiring {
+            prebuilt_physics: Some((sync, shapes)),
+            ..SceneWiring::default()
+        },
+    );
+    scripts.thread.ready.recv().unwrap().unwrap();
+    scripts
+        .control
+        .send(ScriptControl::Go(Box::default()))
+        .unwrap();
+    let frame = scripts.frames.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!((frame.camera.position.x - 7.).abs() < 1e-5);
+    stop_test_scripts(scripts, worker);
 }

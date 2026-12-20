@@ -542,7 +542,7 @@ fn run_from_args(
                 return Err(game_error(2, format!("ошибка списка префабов: {error}")));
             }
             let physics_geometry = prepared.physics_geometry();
-            let (physics_driver, physics_bindings) =
+            let (physics_driver, physics_sync) =
                 match prepared.build_physics(&physics_geometry, &project.physics) {
                     Ok(physics) => physics,
                     Err(error) => {
@@ -552,16 +552,18 @@ fn run_from_args(
                         ));
                     }
                 };
-            let physics_initialization =
-                match PhysicsInitialization::from_prebuilt(&physics_driver, physics_bindings) {
-                    Ok(initialization) => initialization,
-                    Err(error) => {
-                        return Err(game_error(
-                            2,
-                            format!("ошибка инициализации физической сцены: {error}"),
-                        ));
-                    }
-                };
+            let physics_initialization = match PhysicsInitialization::from_prebuilt(
+                &physics_driver,
+                physics_sync.bindings().to_vec(),
+            ) {
+                Ok(initialization) => initialization,
+                Err(error) => {
+                    return Err(game_error(
+                        2,
+                        format!("ошибка инициализации физической сцены: {error}"),
+                    ));
+                }
+            };
 
             startup.record("physics build", phase_started.elapsed());
             phase_started = Instant::now();
@@ -630,6 +632,7 @@ fn run_from_args(
                 render_assets,
                 prefabs,
                 sound_events,
+                physics_shapes,
                 ui,
                 ..
             } = prepared;
@@ -719,6 +722,7 @@ fn run_from_args(
                     cursor: cursor.clone(),
                     physics_client: Some(physics_client),
                     physics_initialization: Some(physics_initialization),
+                    prebuilt_physics: Some((physics_sync, physics_shapes)),
                     audio: Some((audio_handle, resource_handle.clone())),
                     prefabs,
                     physics_geometry,

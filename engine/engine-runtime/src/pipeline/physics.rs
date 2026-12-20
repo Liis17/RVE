@@ -22,7 +22,7 @@ pub(crate) fn apply_physics_step(
         result.substeps,
         result.interpolation_alpha,
     );
-    scripts.set_physics_snapshot(result.snapshot, sync.bindings());
+    scripts.set_physics_snapshot_with_sync(result.snapshot, sync);
     scripts.queue_physics_events(result.events);
     Ok(())
 }
@@ -55,7 +55,7 @@ pub(crate) fn receive_physics_interruptibly(
 }
 
 /// Состояние физики spawn-объектов, которое копится до ближайшего шага физики.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SpawnPhysics {
     /// Формы мешей, построенные для spawn-объектов; переиспользуются между spawn одной модели.
     pub(crate) shapes: ShapeCache,
@@ -71,18 +71,29 @@ pub(crate) struct SpawnPhysics {
 }
 
 impl SpawnPhysics {
-    /// Добавляет геометрию тяжёлого префаба. Путь, уже занятый сценой или другим префабом,
-    /// не заменяется: содержимое одной модели одинаково.
-    /// Геометрия моделей замены сцены. Без счётчика ссылок: её не выгружают тяжёлые префабы.
-    /// Вставляет тела объектов, добавленных заменой сцены. Пробная сборка физики сцены проверила
-    /// те же объекты до замены (`SceneLoader::prepare`), поэтому отказ здесь нарушает инвариант.
+    /// Stages bodies for a replacement scene. The caller uses cloned bindings,
+    /// so any rejection leaves the live scene and pending changes untouched.
     pub(crate) fn insert_scene_bodies(
         &mut self,
         sync: &mut PhysicsSceneSync,
         world: &World,
         objects: &[ObjectHandle],
     ) -> Result<(), PhysicsSceneSyncError> {
+        for warning in sync.take_warnings() {
+            log::warn!("[physics] {warning}");
+        }
         let inserted = sync.insert_objects(world, objects, &self.geometry, &mut self.shapes)?;
+        for warning in sync.take_warnings() {
+            if matches!(
+                &warning,
+                PhysicsSceneSyncError::Scene(
+                    engine_physics::PhysicsSceneError::TerrainBodyLimit { .. }
+                )
+            ) {
+                return Err(warning);
+            }
+            log::warn!("[physics] {warning}");
+        }
         self.changes.extend(inserted);
         Ok(())
     }

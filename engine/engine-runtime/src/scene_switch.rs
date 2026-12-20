@@ -516,6 +516,7 @@ struct PendingScene {
     prefabs: PreparedPrefabs,
     ui: PreparedUi,
     physics_geometry: Vec<engine_physics::ModelGeometry>,
+    physics_shapes: engine_physics::ShapeCache,
 }
 
 /// Всё, что нужно для применения замены на scripts thread.
@@ -604,6 +605,7 @@ impl SceneSwitch {
             sources,
             sound_events,
             render_assets,
+            physics_shapes,
             prefabs,
             ui,
             ..
@@ -618,6 +620,7 @@ impl SceneSwitch {
                 prefabs,
                 ui,
                 physics_geometry,
+                physics_shapes,
             },
         ));
         Ok(Some(SceneUpload {
@@ -693,6 +696,25 @@ impl SceneSwitch {
         ctx.world
             .check_scene_replacement(&pending.world)
             .map_err(|error| error.to_string())?;
+        let staged_physics = if let Some(sync) = ctx.physics.as_deref() {
+            let mut trial_world = ctx.world.clone();
+            let replacement = trial_world
+                .replace_nonpersistent(pending.world.clone())
+                .map_err(|error| error.to_string())?;
+            let mut trial_sync = sync.clone();
+            let mut trial_spawn = ctx.spawn_physics.clone();
+            trial_spawn
+                .changes
+                .extend(trial_sync.remove_objects(&replacement.removed));
+            trial_spawn.shapes = pending.physics_shapes.clone();
+            trial_spawn.add_scene_geometry(pending.physics_geometry.clone());
+            trial_spawn
+                .insert_scene_bodies(&mut trial_sync, &trial_world, &replacement.added)
+                .map_err(|error| error.to_string())?;
+            Some((trial_sync, trial_spawn))
+        } else {
+            None
+        };
         let ui_registration = ctx.ui_registry.prepare(&pending.ui)?;
 
         let scene_objects: Vec<ObjectHandle> = pending
@@ -717,16 +739,15 @@ impl SceneSwitch {
             .into_iter()
             .zip(replacement.added.iter().copied())
             .collect();
-        ctx.spawn_physics
-            .add_scene_geometry(pending.physics_geometry);
-        // Тела новых объектов привязываются здесь, а не после коммита, поэтому отказ вставки
-        // не может оставить мир уже замененным. Отказа не бывает: пробная сборка физики в
-        // `SceneLoader::prepare` вызывает ту же `scene_body` и `insert_body` для тех же объектов
-        // сцены, а новые хендлы никогда не привязаны. Поэтому вставка здесь только `expect`.
-        if let Some(sync) = ctx.physics.as_deref_mut() {
+        if let Some((sync, spawn)) = staged_physics {
+            if let Some(current) = ctx.physics.as_deref_mut() {
+                *current = sync;
+            }
+            *ctx.spawn_physics = spawn;
+        } else {
             ctx.spawn_physics
-                .insert_scene_bodies(sync, &*ctx.world, &replacement.added)
-                .expect("scene bodies were validated by the trial physics build");
+                .add_scene_geometry(pending.physics_geometry);
+            ctx.spawn_physics.shapes = pending.physics_shapes;
         }
         let gpu = &mut *ctx.gpu_scene;
         // Удалённые объекты: их отображение, материалы и скиннинг уходят из таблицы до расчёта живых
@@ -1138,10 +1159,10 @@ return Script
             let loader =
                 SceneLoader::new(resources.handle(), PhysicsSettings::default(), false, false);
             let (prepared, geometry) = loader.prepare(start, &|| false, None).unwrap();
-            let (_, bindings) = prepared
+            let (_, physics) = prepared
                 .build_physics(&geometry, &PhysicsSettings::default())
                 .unwrap();
-            let physics = engine_physics::PhysicsSceneSync::new(&prepared.world, bindings).unwrap();
+            let shapes = prepared.physics_shapes.clone();
             let PreparedScene {
                 mut world,
                 sources,
@@ -1176,7 +1197,11 @@ return Script
                 world,
                 host,
                 gpu: GpuSceneTable::default(),
-                spawn_physics: SpawnPhysics::default(),
+                spawn_physics: SpawnPhysics {
+                    shapes,
+                    geometry,
+                    ..SpawnPhysics::default()
+                },
                 physics: Some(physics),
                 prefabs: PrefabLoads::new(loader_tx, render_tx),
                 render_rx,
@@ -2187,5 +2212,92 @@ return Script
             .expect("остановка не зависает на подготовке сцены");
         assert!(errors.is_empty(), "{errors:?}");
         assert!(preparer.take_result().is_none());
+    }
+
+    fn terrain_level(count: usize) -> String {
+        let mut source="[[assets]]\npath='/terrain/ground.rveterrain'\n[[objects]]\nid='terrain_camera'\n[objects.camera]\n".to_owned();
+        for i in 0..count {
+            source.push_str(&format!("[[objects]]\nid='ground_{i}'\nstatic=true\n[objects.terrain]\nterrain='/terrain/ground.rveterrain'\n"));
+        }
+        source
+    }
+
+    fn write_terrain(rig: &Rig, height: i64) {
+        use engine_terrain::{ChunkCoord, TerrainChunk, TerrainDesc, TerrainLayer};
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/ground.png")]);
+        desc.chunks = vec![ChunkCoord::new(0, 0)];
+        rig._dir
+            .write("terrain/ground.rveterrain", &desc.to_toml().unwrap());
+        let mut chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 0).unwrap();
+        chunk.replace_heights_q(&vec![height; 257 * 257]).unwrap();
+        rig._dir.write_bytes(
+            "terrain/ground.chunks/c_0_0.rvetchunk",
+            &chunk.encode().unwrap(),
+        );
+        rig._dir.write_bytes("ground.png", TEST_PNG);
+    }
+
+    #[test]
+    fn terrain_switch_3000_to_3000_uses_final_body_set_and_new_cache_without_panicking() {
+        let mut rig = Rig::new();
+        write_terrain(&rig, 0);
+        rig._dir
+            .write("levels/terrain_a.rvescene", &terrain_level(3000));
+        rig._dir
+            .write("levels/terrain_b.rvescene", &terrain_level(3000));
+        rig._dir
+            .write("levels/terrain_overflow.rvescene", &terrain_level(4097));
+        rig.load("levels/terrain_a.rvescene").unwrap();
+        assert!(rig.commit().is_empty());
+        assert_eq!(rig.physics.as_ref().unwrap().terrain_bindings().len(), 3000);
+        rig.spawn_physics.changes.clear();
+        // Same virtual path, different immutable data: replacement must use its new cache.
+        write_terrain(&rig, 320);
+        rig.load("levels/terrain_b.rvescene").unwrap();
+        assert!(rig.commit().is_empty());
+        assert_eq!(rig.host.current_scene(), "levels/terrain_b.rvescene");
+        assert_eq!(rig.physics.as_ref().unwrap().terrain_bindings().len(), 3000);
+        let changes = &rig.spawn_physics.changes;
+        assert_eq!(changes.len(), 6000);
+        assert!(
+            changes[..3000]
+                .iter()
+                .all(|change| matches!(change, engine_physics::BodyChange::Remove { .. }))
+        );
+        for change in &changes[3000..] {
+            let engine_physics::BodyChange::Insert { desc, .. } = change else {
+                panic!("removal after insertion")
+            };
+            assert_eq!(desc.pose.position.y, 5.);
+        }
+        let names = rig.names();
+        let changes = rig.spawn_physics.changes.len();
+        let error = rig.load("levels/terrain_overflow.rvescene").unwrap_err();
+        assert!(error.contains("4096"), "{error}");
+        assert!(rig.commit().is_empty());
+        assert_eq!(rig.names(), names);
+        assert_eq!(rig.spawn_physics.changes.len(), changes);
+        assert_eq!(rig.host.current_scene(), "levels/terrain_b.rvescene");
+        assert_eq!(rig.physics.as_ref().unwrap().terrain_bindings().len(), 3000);
+    }
+
+    #[test]
+    fn terrain_scene_commit_failure_keeps_old_world_and_physics_unchanged() {
+        let mut rig = Rig::new();
+        write_terrain(&rig, 0);
+        rig._dir.write("levels/terrain.rvescene", &terrain_level(1));
+        rig.load("levels/terrain.rvescene").unwrap();
+        // Exercise insertion rejection after preparation, before committing the live world.
+        rig.switch.awaiting.as_mut().unwrap().1.physics_shapes =
+            engine_physics::ShapeCache::default();
+        let names = rig.names();
+        let bindings = rig.physics.as_ref().unwrap().bindings().to_vec();
+        let failures = rig.commit();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].1.contains("terrain"));
+        assert_eq!(rig.names(), names);
+        assert_eq!(rig.physics.as_ref().unwrap().bindings(), bindings);
+        assert!(rig.physics.as_ref().unwrap().terrain_bindings().is_empty());
+        assert!(rig.spawn_physics.changes.is_empty());
     }
 }
