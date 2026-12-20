@@ -6,6 +6,8 @@ struct Harness {
     ctx: egui::Context,
     log: ConsoleLog,
     other: String,
+    width: Option<f32>,
+    icons: crate::icons::IconCache,
     time: f64,
 }
 
@@ -14,7 +16,10 @@ impl Harness {
         self.time += 0.05;
         let mut output = self.ctx.run_ui(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560.0, 200.0))),
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(self.width.unwrap_or(560.0), 200.0),
+                )),
                 events,
                 focused: true,
                 time: Some(self.time),
@@ -23,7 +28,7 @@ impl Harness {
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.other).id(Id::new("other")));
-                    show_log(ui, &mut self.log, &Default::default());
+                    show_log(ui, &mut self.log, &self.icons);
                 });
             },
         );
@@ -102,7 +107,7 @@ fn selection_starts_in_trailing_space_and_spans_utf8_rows() {
     h.log.error("конец");
     h.frame(vec![]);
     let origin = h.body().min;
-    let font = egui::TextStyle::Body.resolve(&h.ctx.global_style());
+    let font = log_font(&h.ctx.global_style());
     let height = h.ctx.fonts_mut(|f| f.row_height(&font));
     let from = origin + vec2(320.0, height * 0.5);
     let to = origin + vec2(320.0, height * 2.5);
@@ -174,7 +179,11 @@ fn filtered_document_preserves_blank_and_multiline_entries() {
     log.info("");
     log.error("one\ntwo");
     log.info("");
-    let doc = Document::new(&log, Filter::default(), FontId::proportional(13.0));
+    let inks = Inks {
+        warn: Color32::WHITE,
+        error: Color32::RED,
+    };
+    let doc = Document::new(&log, Filter::default(), FontId::proportional(13.0), inks);
     assert_eq!(doc.job.text, "\none\ntwo\n");
     let filtered = Document::new(
         &log,
@@ -184,6 +193,7 @@ fn filtered_document_preserves_blank_and_multiline_entries() {
             error: false,
         },
         FontId::proportional(13.0),
+        inks,
     );
     assert!(filtered.job.text.is_empty());
 }
@@ -217,4 +227,67 @@ fn cut_delete_and_paste_never_change_log_and_append_keeps_selection() {
             .collect::<Vec<_>>(),
         ["first", "later"]
     );
+}
+
+#[test]
+fn narrow_console_keeps_icons_filters_and_clipboard_on_theme_switch() {
+    let mut h = Harness {
+        width: Some(240.0),
+        ctx: crate::ui::editor_context(),
+        ..Default::default()
+    };
+    h.log.info("Info entry");
+    h.log.warn("Warn entry");
+    h.log.error("Error entry");
+    let icons = [
+        h.icons.load_test_texture(&h.ctx, "clear"),
+        h.icons.load_test_texture(&h.ctx, "copy"),
+    ];
+    h.ctx.set_theme(egui::Theme::Dark);
+    let mut previous_inks = None;
+    for (theme, expected) in [
+        (egui::Theme::Dark, "Info entry\nWarn entry\nError entry"),
+        (egui::Theme::Light, "Info entry\nError entry"),
+    ] {
+        h.ctx.set_theme(theme);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        let output = h.frame(vec![]);
+        let meshes = h.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let icon_bounds = icons.each_ref().map(|icon| {
+            meshes
+                .iter()
+                .find_map(|p| match &p.primitive {
+                    egui::epaint::Primitive::Mesh(m) if m.texture_id == icon.id() => {
+                        Some(m.calc_bounds().intersect(p.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        });
+        assert!(
+            icon_bounds
+                .iter()
+                .all(|r| r.is_positive() && r.right() <= 240.0)
+        );
+        for title in ["Info", "Warn", "Error"] {
+            assert!(h.at_text(title).x < 240.0);
+        }
+        let warn = h.at_text("Warn");
+        h.frame(vec![Event::PointerMoved(warn)]);
+        assert_eq!(h.at_text("Warn"), warn);
+        let inks = h
+            .ctx
+            .data(|d| d.get_temp::<Document>(text_id()).unwrap().inks);
+        if let Some(dark_inks) = previous_inks {
+            assert!(dark_inks != inks);
+        }
+        previous_inks = Some(inks);
+        let copy = h.click(icon_bounds[1].center());
+        assert_eq!(copied(&copy), [expected]);
+        if theme == egui::Theme::Dark {
+            h.click(warn);
+        }
+    }
 }

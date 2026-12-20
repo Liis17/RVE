@@ -1,25 +1,14 @@
 //! Interactive export entry point; explicit paths from MCP remain non-interactive.
 
-use crate::build::{BuildProfile, BuildSettings};
+use super::workspace_chrome as chrome;
+use crate::build::{BuildJob, BuildProfile, BuildSettings};
 use crate::state::{Action, EditorState};
 
 pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
     if let Some(job) = state.build.as_ref() {
         egui::Modal::new(egui::Id::new("player_build_running")).show(ctx, |ui| {
-            ui.set_min_width(340.0);
-            ui.heading("Building Player");
-            ui.label(format!("{} · {}", host_name(), state.build_profile.label()));
-            ui.label(job.output.display().to_string());
-            ui.add_space(8.0);
-            if let Some(stage) = job.stage {
-                // A phase count, not a prediction of how many seconds are left.
-                let (number, label) = stage.display();
-                ui.label(format!("Stage {number}/5: {label}"));
-                ui.add(egui::ProgressBar::new((number - 1) as f32 / 5.0).animate(true));
-            } else {
-                ui.label("Build running…");
-                busy_bar(ui);
-            }
+            modal_size(ui);
+            running(ui, job, state.build_profile);
         });
         return; // Never close a running job on Escape or an outside click.
     }
@@ -32,86 +21,33 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
     let mut cancel = false;
     let mut confirmed = None;
     let response = egui::Modal::new(egui::Id::new("player_build_settings")).show(ctx, |ui| {
-        ui.set_min_width(350.0);
-        ui.heading("Build Settings");
-        ui.label(if settings.with_server {
-            "Player with dedicated server"
-        } else {
-            "Player"
-        });
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Platform");
-            platform_option(ui, "Windows");
-            platform_option(ui, "macOS");
-        });
-        ui.weak(format!(
-            "Native export only. Use {} for a {} build.",
-            if cfg!(windows) {
-                "a Mac or macOS CI"
-            } else {
-                "Windows or Windows CI"
-            },
-            if cfg!(windows) { "macOS" } else { "Windows" }
-        ));
-        ui.horizontal(|ui| {
-            ui.label("Configuration");
-            ui.selectable_value(&mut settings.profile, BuildProfile::Release, "Release");
-            ui.add_enabled_ui(settings.debug_error.is_none(), |ui| {
-                ui.selectable_value(&mut settings.profile, BuildProfile::Debug, "Debug");
-            });
-        });
-        if let Some(reason) = &settings.debug_error {
-            ui.weak(reason);
-        } else if settings.profile == BuildProfile::Debug {
-            ui.weak("Standalone Debug game with the in-game console (~).");
-        }
+        modal_size(ui);
+        let body_height = (ctx.content_rect().height() - 84.0).max(96.0);
+        let output = egui::ScrollArea::vertical()
+            .id_salt("player_build_form")
+            .max_height(body_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                setup(
+                    ui,
+                    &mut settings,
+                    &project.settings.id,
+                    state.scripts_job.is_some(),
+                )
+            })
+            .inner;
 
-        ui.add_space(4.0);
-        ui.label("Parent folder");
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 78.0).max(120.0);
-            if ui
-                .add(egui::TextEdit::singleline(&mut settings.folder).desired_width(width))
-                .changed()
-            {
-                settings.error = None;
-            }
-            if ui.button("Browse…").clicked() {
-                let mut dialog = rfd::FileDialog::new();
-                let path = std::path::Path::new(&settings.folder);
-                if path.is_dir() {
-                    dialog = dialog.set_directory(path);
-                }
-                if let Some(folder) = dialog.pick_folder() {
-                    settings.folder = folder.to_string_lossy().into_owned();
-                    settings.error = None;
-                }
-            }
-        });
-        let output = settings.output(&project.settings.id);
-        match &output {
-            Ok(path) => {
-                ui.label(format!("Build output: {}", path.display()));
-            }
-            Err(reason) => {
-                ui.weak(reason);
-            }
-        }
-        if let Some(error) = settings.tool_error.as_ref().or(settings.error.as_ref()) {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-        if state.scripts_job.is_some() {
-            ui.weak("Waiting for the current scripts build to finish…");
-        }
         let enabled = output.is_ok()
             && settings.tool_error.is_none()
             && state.scripts_job.is_none()
             && host_supported();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(enabled, egui::Button::new("Build"))
-                .clicked()
+        ui.add_space(4.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            chrome::quiet_controls(ui);
+            let selected = ui.visuals().selection;
+            let response = ui.add_enabled(enabled, chrome::action("Build").fill(selected.bg_fill));
+            chrome::focus(ui, &response);
+            if response.clicked()
                 && let Ok(path) = output
             {
                 match confirm(&settings, path) {
@@ -119,7 +55,9 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
                     Err(error) => settings.error = Some(error),
                 }
             }
-            cancel = ui.button("Cancel").clicked();
+            let response = ui.add(chrome::action("Cancel"));
+            chrome::focus(ui, &response);
+            cancel = response.clicked();
         });
     });
     if let Some(action) = confirmed {
@@ -127,6 +65,153 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
     } else if !cancel && !response.should_close() {
         state.build_settings = Some(settings);
     }
+}
+
+fn modal_size(ui: &mut egui::Ui) {
+    // Keep a single width for Setup and running, including on a small/high-DPI viewport.
+    ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(1.0, 428.0));
+    ui.spacing_mut().item_spacing.y = 6.0;
+}
+
+fn setup(
+    ui: &mut egui::Ui,
+    settings: &mut BuildSettings,
+    project_id: &str,
+    scripts_busy: bool,
+) -> Result<std::path::PathBuf, String> {
+    chrome::banner(
+        ui,
+        "Build Settings",
+        if settings.with_server {
+            "Player with dedicated server"
+        } else {
+            "Standalone player"
+        },
+    );
+    chrome::section(ui, "Target");
+    ui.horizontal_wrapped(|ui| {
+        chrome::quiet_controls(ui);
+        ui.label("Platform");
+        platform_option(ui, "Windows");
+        platform_option(ui, "macOS");
+    });
+    let native = if cfg!(windows) {
+        "Native export only. Use a Mac or macOS CI for a macOS build."
+    } else if cfg!(target_os = "macos") {
+        "Native export only. Use Windows or Windows CI for a Windows build."
+    } else {
+        "Export is available only on a Windows or macOS host."
+    };
+    ui.small(native);
+
+    ui.horizontal_wrapped(|ui| {
+        chrome::quiet_controls(ui);
+        ui.label("Configuration");
+        for profile in [BuildProfile::Release, BuildProfile::Debug] {
+            let response = ui.add_enabled(
+                profile != BuildProfile::Debug || settings.debug_error.is_none(),
+                chrome::choice(profile.label(), settings.profile == profile),
+            );
+            chrome::focus(ui, &response);
+            if response.clicked() {
+                settings.profile = profile;
+            }
+        }
+    });
+    if let Some(reason) = &settings.debug_error {
+        ui.small(reason);
+    } else if settings.profile == BuildProfile::Debug {
+        ui.small("Standalone Debug game with the in-game console (~).");
+    }
+
+    ui.add_space(4.0);
+    chrome::section(ui, "Export location");
+    let parent = ui.label("Parent folder");
+    ui.horizontal(|ui| {
+        let width = ui.available_width();
+        let color = chrome::Surfaces::new(ui).shelf;
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut settings.folder)
+                    .background_color(color)
+                    .margin(egui::Margin::symmetric(6, 4))
+                    .desired_width((width - 90.0).max(0.0)),
+            )
+            .labelled_by(parent.id)
+            .changed()
+        {
+            settings.error = None;
+        }
+        if ui.add(chrome::action("Browse…")).clicked() {
+            browse(settings);
+        }
+    });
+
+    let output = settings.output(project_id);
+    chrome::shelf(ui, |ui| {
+        ui.small("Build output");
+        match &output {
+            Ok(path) => {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(path.display().to_string()).monospace())
+                        .wrap(),
+                );
+            }
+            Err(reason) => {
+                ui.label(reason);
+            }
+        }
+    });
+    if let Some(error) = settings.tool_error.as_ref().or(settings.error.as_ref()) {
+        let v = ui.visuals();
+        ui.colored_label(chrome::readable_ink(v.error_fg_color, v.panel_fill), error);
+    }
+    if scripts_busy {
+        ui.small("Waiting for the current scripts build to finish…");
+    }
+    output
+}
+
+fn browse(settings: &mut BuildSettings) {
+    let mut dialog = rfd::FileDialog::new();
+    let path = std::path::Path::new(&settings.folder);
+    if path.is_dir() {
+        dialog = dialog.set_directory(path);
+    }
+    if let Some(folder) = dialog.pick_folder() {
+        settings.folder = folder.to_string_lossy().into_owned();
+        settings.error = None;
+    }
+}
+
+fn running(ui: &mut egui::Ui, job: &BuildJob, profile: BuildProfile) {
+    chrome::banner(
+        ui,
+        "Building Player",
+        format!("{} · {}", host_name(), profile.label()),
+    );
+    chrome::section(ui, "Progress");
+    if let Some(stage) = job.stage {
+        // A phase count, not a prediction of how many seconds are left.
+        let (number, label) = stage.display();
+        ui.strong(format!("Stage {number}/5: {label}"));
+        ui.add(
+            egui::ProgressBar::new((number - 1) as f32 / 5.0)
+                .desired_height(8.0)
+                .corner_radius(4)
+                .fill(progress_ink(ui))
+                .animate(true),
+        );
+    } else {
+        ui.strong("Build running…");
+        busy_bar(ui);
+    }
+    chrome::shelf(ui, |ui| {
+        ui.small("Build output");
+        let path = job.output.display().to_string();
+        ui.add(egui::Label::new(egui::RichText::new(&path).monospace()).truncate())
+            .on_hover_text(path);
+    });
 }
 
 fn confirm(settings: &BuildSettings, output: std::path::PathBuf) -> Result<Action, String> {
@@ -165,8 +250,14 @@ fn host_name() -> &'static str {
 fn platform_option(ui: &mut egui::Ui, name: &str) {
     // The build tool packages native artifacts only. Never produce a file for the wrong target.
     let native = name == host_name();
-    ui.add_enabled(native, egui::Button::selectable(native, name))
+    let response = ui
+        .add_enabled(native, chrome::choice(name, native))
         .on_disabled_hover_text(format!("Run RVE on {name} to build for {name}."));
+    chrome::focus(ui, &response);
+}
+
+fn progress_ink(ui: &egui::Ui) -> egui::Color32 {
+    super::appearance::item_fill(ui.ctx()).lerp_to_gamma(ui.visuals().strong_text_color(), 0.27)
 }
 
 fn busy_bar(ui: &mut egui::Ui) {
@@ -182,8 +273,7 @@ fn busy_bar(ui: &mut egui::Ui) {
         egui::pos2(head, rect.top()),
         egui::vec2(width, rect.height()),
     );
-    ui.painter()
-        .rect_filled(pulse, 4.0, ui.visuals().selection.bg_fill);
+    ui.painter().rect_filled(pulse, 4.0, progress_ink(ui));
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(50));
 }

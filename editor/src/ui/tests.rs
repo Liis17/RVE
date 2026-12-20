@@ -8,6 +8,7 @@ mod appearance_tests;
 mod backdrop_tests;
 mod dock_pins;
 mod material_form;
+mod workflow_panels;
 mod workspace_panels;
 
 use super::*;
