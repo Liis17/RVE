@@ -47,6 +47,8 @@ mod toml_preserve;
 mod ui;
 mod ui_editor;
 mod viewport;
+#[cfg(any(windows, test))]
+mod window_backdrop;
 
 use engine_project::{BootstrapReflexMode, ProjectSettings};
 use engine_window::{RedrawMode, WindowConfig};

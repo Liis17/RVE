@@ -244,6 +244,10 @@ fn show_workspace(
     toolbar::show_with_mcp(ui, state, dock, preferences, mcp_settings);
     show_status_bar(ui, state);
 
+    state.backdrop_dock_gaps = preferences.shows_dock_gaps()
+        && state.project.is_some()
+        && dock.main_surface().iter().any(egui_dock::Node::is_parent)
+        && !state.player_build_modal_open();
     if state.project.is_none() {
         egui::CentralPanel::default().show(ui, |ui| show_welcome(ui, state));
     } else {

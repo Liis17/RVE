@@ -90,11 +90,22 @@ pub struct McpPermissionSettings {
 pub const DEFAULT_FOCUS_BORDER: f32 = 2.0;
 pub const FOCUS_BORDER_RANGE: std::ops::RangeInclusive<f32> = 1.0..=6.0;
 
+/// System material requested for the editor's main window, applied at startup on Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowBackdrop {
+    #[default]
+    Solid,
+    Mica,
+    Acrylic,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AppearanceSettings {
     pub focus_border: f32,
     pub accent_color: Option<[u8; 3]>,
     pub focus_border_color: Option<[u8; 3]>,
+    pub window_backdrop: WindowBackdrop,
 }
 impl Default for AppearanceSettings {
     fn default() -> Self {
@@ -102,6 +113,7 @@ impl Default for AppearanceSettings {
             focus_border: DEFAULT_FOCUS_BORDER,
             accent_color: None,
             focus_border_color: None,
+            window_backdrop: WindowBackdrop::Solid,
         }
     }
 }
@@ -206,6 +218,8 @@ impl SettingsStore {
             appearance: AppearanceSettings {
                 accent_color: field(&value, "accent_color", &mut problems),
                 focus_border_color: field(&value, "focus_border_color", &mut problems),
+                window_backdrop: field(&value, "window_backdrop", &mut problems)
+                    .unwrap_or_default(),
                 focus_border: field(&value, "focus_border", &mut problems)
                     .filter(|width| FOCUS_BORDER_RANGE.contains(width))
                     .unwrap_or(DEFAULT_FOCUS_BORDER),
@@ -245,6 +259,7 @@ impl SettingsStore {
             "focus_border": settings.appearance.focus_border,
             "accent_color": settings.appearance.accent_color,
             "focus_border_color": settings.appearance.focus_border_color,
+            "window_backdrop": settings.appearance.window_backdrop,
             "window_size": settings.window_size,
             "recent_projects": settings.recent_projects,
             "layout": settings.layout,
@@ -383,7 +398,8 @@ mod tests {
                 AppearanceSettings {
                     focus_border: 3.5,
                     accent_color: accent,
-                    focus_border_color: border
+                    focus_border_color: border,
+                    window_backdrop: WindowBackdrop::Solid,
                 }
             );
             assert_eq!(warning.is_some(), invalid);
@@ -391,6 +407,50 @@ mod tests {
             let (again, warn) = store.load();
             assert_eq!(again.appearance, settings.appearance);
             assert!(warn.is_none());
+        }
+    }
+
+    #[test]
+    fn window_backdrop_modes_round_trip_with_legacy_and_invalid_values_falling_back_to_solid() {
+        let dir = TempDir::new();
+        let store = SettingsStore::in_dir(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        for (input, expected, warning) in [
+            ("{}", WindowBackdrop::Solid, false),
+            (r#"{"window_backdrop":null}"#, WindowBackdrop::Solid, false),
+            (
+                r#"{"window_backdrop":"solid"}"#,
+                WindowBackdrop::Solid,
+                false,
+            ),
+            (r#"{"window_backdrop":"mica"}"#, WindowBackdrop::Mica, false),
+            (
+                r#"{"window_backdrop":"acrylic"}"#,
+                WindowBackdrop::Acrylic,
+                false,
+            ),
+            (
+                r#"{"window_backdrop":"unknown","accent_color":[1,2,3]}"#,
+                WindowBackdrop::Solid,
+                true,
+            ),
+            (
+                r#"{"window_backdrop":42,"accent_color":[1,2,3]}"#,
+                WindowBackdrop::Solid,
+                true,
+            ),
+        ] {
+            std::fs::write(&store.file, input).unwrap();
+            let (settings, problem) = store.load();
+            assert_eq!(settings.appearance.window_backdrop, expected);
+            assert_eq!(problem.is_some(), warning);
+            if warning {
+                assert_eq!(settings.appearance.accent_color, Some([1, 2, 3]));
+            }
+            store.save(&settings).unwrap();
+            let (loaded, problem) = store.load();
+            assert_eq!(loaded.appearance, settings.appearance);
+            assert!(problem.is_none());
         }
     }
 
@@ -456,6 +516,7 @@ mod tests {
                 focus_border: 4.0,
                 accent_color: Some([9, 102, 235]),
                 focus_border_color: Some([74, 93, 15]),
+                window_backdrop: WindowBackdrop::Acrylic,
             },
             scroll_navigation: crate::gestures::ScrollNavigation::Trackpad,
             pinned_tabs: [Tab::Scene, Tab::Project].into_iter().collect(),

@@ -98,6 +98,7 @@ impl Renderer {
         let surface_format = self.surface_format;
         let output_extent = self.output_extent;
         let requested_present_mode = self.config.present_mode;
+        let request_window_alpha = self.config.premultiplied_window_alpha;
         let present_fence_mode = self.capabilities.present_fence;
         let submission_generation = self.submission_generation;
         recreate_swapchain(
@@ -112,6 +113,7 @@ impl Renderer {
                     output_extent,
                     capabilities,
                     requested_present_mode,
+                    request_window_alpha,
                     latency.is_some(),
                     replacement_generation,
                 )?;
@@ -176,6 +178,9 @@ impl Renderer {
             latency.lock_swapchain().replace(new_swapchain.handle);
         }
         self.present_mode = new_swapchain.present_mode;
+        // If the requested mode fails or disappears, keep Solid for the rest of this
+        // renderer's lifetime. The caller can now restore its native window attributes.
+        self.config.premultiplied_window_alpha = new_swapchain.premultiplied_window_alpha;
         if self.present_mode == self.config.present_mode {
             self.last_warned_present_mode = None;
         } else if self.last_warned_present_mode != Some(self.present_mode) {
@@ -310,6 +315,7 @@ pub(crate) struct SwapchainBundle {
     pub(crate) extent: vk::Extent2D,
     pub(crate) present_mode: PresentMode,
     pub(crate) generation: u64,
+    pub(crate) premultiplied_window_alpha: bool,
     /// Изображения созданы с `TRANSFER_SRC`: доступен захват окна.
     pub(crate) transfer_src: bool,
 }
@@ -319,7 +325,7 @@ struct SwapchainPlan {
     surface_format: vk::SurfaceFormatKHR,
     extent: vk::Extent2D,
     image_count: u32,
-    composite_alpha: vk::CompositeAlphaFlagsKHR,
+    alpha: SwapchainAlpha,
     current_transform: vk::SurfaceTransformFlagsKHR,
     selected_present_mode: vk::PresentModeKHR,
     image_usage: vk::ImageUsageFlags,
@@ -338,6 +344,7 @@ impl SwapchainBundle {
         requested_extent: vk::Extent2D,
         capabilities: vk::SurfaceCapabilitiesKHR,
         requested_present_mode: PresentMode,
+        request_window_alpha: bool,
         low_latency: bool,
         generation: u64,
     ) -> Result<SwapchainPlan, RenderError> {
@@ -352,10 +359,14 @@ impl SwapchainBundle {
         if capabilities.max_image_count != 0 {
             image_count = image_count.min(capabilities.max_image_count);
         }
-        let composite_alpha = select_composite_alpha(capabilities.supported_composite_alpha)
-            .ok_or_else(|| {
-                RenderError::Unsupported("surface не поддерживает composite alpha".to_owned())
-            })?;
+        let alpha = SwapchainAlpha::select(
+            capabilities.supported_composite_alpha,
+            surface_format,
+            request_window_alpha,
+        )
+        .ok_or_else(|| {
+            RenderError::Unsupported("surface не поддерживает composite alpha".to_owned())
+        })?;
         // SAFETY: the physical device and surface belong to this live instance.
         let present_modes = unsafe {
             surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
@@ -375,7 +386,7 @@ impl SwapchainBundle {
             surface_format,
             extent,
             image_count,
-            composite_alpha,
+            alpha,
             current_transform: capabilities.current_transform,
             selected_present_mode,
             image_usage,
@@ -397,7 +408,7 @@ impl SwapchainBundle {
             surface_format,
             extent,
             image_count,
-            composite_alpha,
+            alpha,
             current_transform,
             selected_present_mode,
             image_usage,
@@ -415,17 +426,24 @@ impl SwapchainBundle {
             .image_usage(image_usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(current_transform)
-            .composite_alpha(composite_alpha)
             .present_mode(selected_present_mode)
-            .clipped(true)
-            .old_swapchain(old_swapchain);
+            .clipped(true);
         let mut latency_create_info =
             vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(low_latency);
         if low_latency {
             create_info = create_info.push_next(&mut latency_create_info);
         }
-        // SAFETY: all swapchain parameters were checked against the current surface capabilities.
-        let handle = unsafe { loader.create_swapchain(&create_info, None) }?;
+        let (handle, premultiplied_window_alpha) =
+            alpha.create(old_swapchain, |mode, previous| {
+                // SAFETY: both alpha modes were checked against the current surface capabilities.
+                // Only the first attempt can reference the old swapchain, which is now retired.
+                unsafe {
+                    loader.create_swapchain(
+                        &create_info.composite_alpha(mode).old_swapchain(previous),
+                        None,
+                    )
+                }
+            })?;
         let mut bundle = Self {
             instance: instance.clone(),
             device: device.clone(),
@@ -436,6 +454,7 @@ impl SwapchainBundle {
             extent,
             present_mode: PresentMode::from_vk(selected_present_mode),
             generation,
+            premultiplied_window_alpha,
             transfer_src,
         };
         // SAFETY: the swapchain was just created by this loader and is still alive.
@@ -567,10 +586,164 @@ pub(crate) fn select_composite_alpha(
     .find(|alpha| supported.contains(*alpha))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SwapchainAlpha {
+    selected: vk::CompositeAlphaFlagsKHR,
+    window_alpha: bool,
+    fallback: Option<vk::CompositeAlphaFlagsKHR>,
+}
+
+impl SwapchainAlpha {
+    fn select(
+        supported: vk::CompositeAlphaFlagsKHR,
+        format: vk::SurfaceFormatKHR,
+        requested: bool,
+    ) -> Option<Self> {
+        let premultiplied = vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED;
+        if requested
+            && supported.contains(premultiplied)
+            && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+            && matches!(
+                format.format,
+                vk::Format::B8G8R8A8_SRGB
+                    | vk::Format::B8G8R8A8_UNORM
+                    | vk::Format::R8G8B8A8_SRGB
+                    | vk::Format::R8G8B8A8_UNORM
+            )
+        {
+            return Some(Self {
+                selected: premultiplied,
+                window_alpha: true,
+                fallback: select_composite_alpha(supported & !premultiplied),
+            });
+        }
+        Some(Self {
+            selected: select_composite_alpha(supported)?,
+            window_alpha: false,
+            fallback: None,
+        })
+    }
+
+    fn create(
+        self,
+        old: vk::SwapchainKHR,
+        mut create: impl FnMut(
+            vk::CompositeAlphaFlagsKHR,
+            vk::SwapchainKHR,
+        ) -> Result<vk::SwapchainKHR, vk::Result>,
+    ) -> Result<(vk::SwapchainKHR, bool), vk::Result> {
+        match create(self.selected, old) {
+            Ok(handle) => Ok((handle, self.window_alpha)),
+            Err(error)
+                if let Some(fallback) = self.fallback
+                    && !matches!(
+                        error,
+                        vk::Result::ERROR_DEVICE_LOST
+                            | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                            | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                            | vk::Result::ERROR_SURFACE_LOST_KHR
+                    ) =>
+            {
+                log::warn!("Premultiplied window swapchain was rejected ({error:?}); using Solid");
+                // Even a failed vkCreateSwapchainKHR retires a non-null oldSwapchain.
+                create(fallback, vk::SwapchainKHR::null()).map(|handle| (handle, false))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::recreate_swapchain;
+    use super::{SwapchainAlpha, recreate_swapchain};
     use ash::vk::{self, Handle as _};
+
+    #[test]
+    fn window_alpha_requires_opt_in_premultiplied_mode_and_a_supported_rgba_format() {
+        let opaque = vk::CompositeAlphaFlagsKHR::OPAQUE;
+        let pre = vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED;
+        let inherit = vk::CompositeAlphaFlagsKHR::INHERIT;
+        let surface = |format| {
+            vk::SurfaceFormatKHR::default()
+                .format(format)
+                .color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
+        };
+        let rgba = surface(vk::Format::B8G8R8A8_SRGB);
+        let select =
+            |modes, format, requested| SwapchainAlpha::select(modes, format, requested).unwrap();
+        assert_eq!(
+            select(opaque | pre, rgba, true),
+            SwapchainAlpha {
+                selected: pre,
+                window_alpha: true,
+                fallback: Some(opaque),
+            }
+        );
+        for (modes, format, requested, expected) in [
+            (opaque | pre, rgba, false, opaque),
+            (opaque | inherit, rgba, true, opaque),
+            (inherit, rgba, true, inherit),
+            (
+                opaque | pre,
+                surface(vk::Format::B8G8R8_UNORM),
+                true,
+                opaque,
+            ),
+            (
+                opaque | pre,
+                rgba.color_space(vk::ColorSpaceKHR::HDR10_ST2084_EXT),
+                true,
+                opaque,
+            ),
+        ] {
+            let alpha = select(modes, format, requested);
+            assert_eq!(alpha.selected, expected);
+            assert!(!alpha.window_alpha);
+            assert!(alpha.fallback.is_none());
+        }
+    }
+
+    #[test]
+    fn a_rejected_alpha_swapchain_retries_once_without_a_retired_handle() {
+        let opaque = vk::CompositeAlphaFlagsKHR::OPAQUE;
+        let pre = vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED;
+        let alpha = || SwapchainAlpha {
+            selected: pre,
+            window_alpha: true,
+            fallback: Some(opaque),
+        };
+        let old = vk::SwapchainKHR::from_raw(8);
+        let new = vk::SwapchainKHR::from_raw(9);
+        let mut attempts = Vec::new();
+        assert_eq!(
+            alpha().create(old, |mode, previous| {
+                attempts.push((mode, previous));
+                if mode == pre {
+                    Err(vk::Result::ERROR_INITIALIZATION_FAILED)
+                } else {
+                    Ok(new)
+                }
+            }),
+            Ok((new, false))
+        );
+        assert_eq!(attempts, [(pre, old), (opaque, vk::SwapchainKHR::null())]);
+        for root_cause in [
+            vk::Result::ERROR_DEVICE_LOST,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_SURFACE_LOST_KHR,
+        ] {
+            let mut count = 0;
+            assert_eq!(
+                alpha().create(old, |_, _| {
+                    count += 1;
+                    Err(root_cause)
+                }),
+                Err(root_cause)
+            );
+            assert_eq!(count, 1);
+        }
+    }
 
     #[test]
     fn preparation_failure_keeps_active_swapchain_and_next_attempt_uses_its_handle() {

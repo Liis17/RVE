@@ -95,6 +95,15 @@ pub struct DockPins {
 /// move only while the source ID is dragged and draggable_tabs is true; gate *before* show.
 /// Closing, clicking, resizing, and drags that started on a different tab stay native.
 pub fn show_dock(ui: &mut egui::Ui, state: &mut EditorState, dock: &mut DockState<Tab>) {
+    let mut style = Style::from_egui(ui.style().as_ref());
+    if state.backdrop_dock_gaps {
+        // This changes only the main window's shell, not the colors or opacity of panel content.
+        style.separator.width = 5.0;
+        style.separator.color_idle = egui::Color32::TRANSPARENT;
+        // Docking feedback keeps its normal highlight, but must not expose the desktop
+        // through whole panels when egui_dock fades the other surfaces during a drag.
+        style.overlay.surface_fade_opacity = 1.0;
+    }
     let pins = &mut state.dock_pins;
     pins.locked_drag = ui
         .ctx()
@@ -103,7 +112,7 @@ pub fn show_dock(ui: &mut egui::Ui, state: &mut EditorState, dock: &mut DockStat
     let locked_drag = pins.locked_drag.is_some();
     pins.header_ids.clear();
     DockArea::new(dock)
-        .style(Style::from_egui(ui.style().as_ref()))
+        .style(style)
         .draggable_tabs(!locked_drag)
         .show_inside(ui, &mut EditorTabs { state });
     if locked_drag {
@@ -224,7 +233,9 @@ impl TabViewer for EditorTabs<'_> {
     }
 
     fn clear_background(&self, tab: &Tab) -> bool {
-        !matches!(tab, Tab::Scene | Tab::Game)
+        // Scene and Game normally use the opaque swapchain clear beneath their contents.
+        // Give them an opaque egui body when the editor's dock shell clears to transparent.
+        self.state.backdrop_dock_gaps || !matches!(tab, Tab::Scene | Tab::Game)
     }
 
     /// Панели сами управляют прокруткой; изображение сцены занимает всю область.

@@ -65,6 +65,7 @@ fn appearance_swatches_reset_independently_of_each_other_and_the_width() {
         focus_border: 4.5,
         accent_color: Some([11, 102, 31]),
         focus_border_color: Some([8, 55, 124]),
+        ..AppearanceSettings::default()
     });
     prefs.open(&Default::default());
     prefs.select_tab(preferences::PreferencesTab::Appearance);
@@ -166,6 +167,7 @@ fn choosing_an_accent_in_the_actual_picker_leaves_the_border_untouched() {
         focus_border: 5.0,
         accent_color: Some(accent),
         focus_border_color: Some(border),
+        ..AppearanceSettings::default()
     });
     prefs.open(&Default::default());
     prefs.select_tab(preferences::PreferencesTab::Appearance);

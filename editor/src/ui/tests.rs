@@ -4,6 +4,8 @@ mod transform_controls;
 
 #[path = "tests/appearance.rs"]
 mod appearance_tests;
+#[path = "tests/backdrop.rs"]
+mod backdrop_tests;
 mod dock_pins;
 mod material_form;
 

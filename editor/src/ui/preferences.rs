@@ -36,6 +36,8 @@ pub struct Preferences {
     detected_ides: Vec<Ide>,
     pending_ide: Option<IdeSetting>,
     appearance: crate::settings::AppearanceSettings,
+    #[cfg(any(windows, test))]
+    pub(crate) backdrop: crate::window_backdrop::Session,
     cache_job: Option<CacheJob>,
     /// Отчёт и проект, к которому он относится.
     cache_report: Option<(PathBuf, CacheReport)>,
@@ -47,6 +49,17 @@ impl Preferences {
     }
     pub fn set_appearance(&mut self, appearance: crate::settings::AppearanceSettings) {
         self.appearance = appearance;
+    }
+
+    pub(crate) fn shows_dock_gaps(&self) -> bool {
+        #[cfg(any(windows, test))]
+        {
+            self.backdrop.shows_dock_gaps()
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            false
+        }
     }
 
     pub fn open(&mut self, settings: &McpSettings) {
@@ -150,6 +163,12 @@ pub fn show(
                                 .suffix(" px")
                                 .text("Active panel border"),
                             );
+                            #[cfg(any(windows, test))]
+                            window_backdrop_setting(
+                                ui,
+                                &mut preferences.appearance.window_backdrop,
+                                preferences.backdrop,
+                            );
                         }
                         PreferencesTab::Cache => show_cache(ui, preferences, context),
                         PreferencesTab::About => unreachable!(),
@@ -157,6 +176,36 @@ pub fn show(
             }
         });
     preferences.open = open;
+}
+
+#[cfg(any(windows, test))]
+fn window_backdrop_setting(
+    ui: &mut egui::Ui,
+    mode: &mut crate::settings::WindowBackdrop,
+    session: crate::window_backdrop::Session,
+) {
+    use crate::settings::WindowBackdrop;
+
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label("Window backdrop");
+        egui::ComboBox::from_id_salt("window_backdrop")
+            .selected_text(mode.label())
+            .show_ui(ui, |ui| {
+                for option in [
+                    WindowBackdrop::Solid,
+                    WindowBackdrop::Mica,
+                    WindowBackdrop::Acrylic,
+                ] {
+                    ui.selectable_value(mode, option, option.label());
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
+    ui.weak(session.description());
+    if *mode != session.requested {
+        ui.label("Restart the editor to apply this change.");
+    }
 }
 
 fn color_setting(
