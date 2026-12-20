@@ -24,7 +24,7 @@ rve-server [--project DIR] [--scripts FILE] [--frames N] [--bind ADDRESS]
 | `--frames N` | Positive u64. Stop after N successful presentations or N headless updates. Otherwise run until stopped. |
 | `--debug-view MODE` | Development player with `--project` only. Default `lit`. Alternatives `wireframe`, `normals`, `overdraw`, `lod`, `cascades`. Developer console support is built into development and debug players. There is no console CLI switch. |
 | `--editor-ipc` | Editor-controlled Play. Wait for editor startup instructions and report logs and exit status. Requires `--project`. Leave off for an ordinary launch. |
-| `--save-path FILE`, `--prefab-catalog FILE` | Player with `--project` only. Override the user save location and project heavy prefab list respectively, for example with Play session snapshots. |
+| `--save-path FILE`, `--prefab-catalog FILE` | Player with `--project` only. `--save-path` overrides the user save location; `--prefab-catalog` overrides the project heavy prefab list. Used for example with Play session snapshots. |
 | `--host`, `--connect ADDRESS` | Player defaults to offline. Choose one for a listen server or a client. Network modes require an enabled project. |
 | `--host-addr ADDRESS`, `--bind ADDRESS` | Listen address for `--host` and dedicated server respectively. Default all IPv4 interfaces on the project port. Use numeric IP and port, e.g. `127.0.0.1:7777` or `[::1]:7777`. |
 | `--server-key FILE` | Host or server only. Load or create a persistent identity here. Default ephemeral identity. |
@@ -100,7 +100,7 @@ rve-player --project Orbit --editor-ipc --frames 120
 
 | Key | Type | Default | Meaning and constraints |
 |---|---|---|---|
-| `--save-path FILE` | FILE | user save | Player with `--project` only. Override the user save location and project heavy prefab list respectively, for example with Play session snapshots. |
+| `--save-path FILE` | FILE | user save | Player with `--project` only. Overrides the user save location, for example with a Play session snapshot. |
 
 Invalid arguments return 2. See exit status for launch failures.
 
@@ -113,7 +113,7 @@ rve-player --project Orbit --save-path test.save --frames 120
 
 | Key | Type | Default | Meaning and constraints |
 |---|---|---|---|
-| `--prefab-catalog FILE` | FILE | project catalog | Player with `--project` only. Override the user save location and project heavy prefab list respectively, for example with Play session snapshots. |
+| `--prefab-catalog FILE` | FILE | project catalog | Player with `--project` only. Overrides the project heavy prefab list, for example with a Play session snapshot. |
 
 Invalid arguments return 2. See exit status for launch failures.
 

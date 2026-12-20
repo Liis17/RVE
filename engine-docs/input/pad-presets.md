@@ -10,7 +10,7 @@ Require `guid` (32 lowercase hexadecimal characters), nonblank `name`, `device` 
 - Each `[[tracks]]` needs a unique `channel` and nonempty `keys` array. Channels are `StrongMotor`, `WeakMotor`, `LeftTriggerMotor`, `RightTriggerMotor`, `LightRed`, `LightGreen`, `LightBlue`. Each key has `time`, `value` (0–1) and optional `curve` (`Linear` by default, `Step` or `Smooth`). Outside the keyed interval the endpoint values hold.
 - `[[player_lights]]` needs `time` and `mask` (0–31).
 - `[[trigger_effects]]` needs `time`, `trigger` (`Left` or `Right`) and `mode`. Use [trigger fields](gamepads.md) for that mode. Unused `start`, `end`, `strength`, `frequency` and ten `zones` default to zero. Optional `last_zone` limits Feedback or Vibration to an inclusive end from `start` through 9.
-- Each list uses nondecreasing times in seconds from 0 through `length`. Invalid times or values reject the preset.
+- Each list uses nondecreasing times in seconds from 0 through `length`. Invalid times, track values outside 0–1, a bad `mask` or `last_zone`, `[custom]` errors and duplicate channels reject the preset. Trigger effect parameters outside their ranges are not rejected: they are clamped when the effect is sent.
 
 ## Reference
 
@@ -66,11 +66,11 @@ Require `guid` (32 lowercase hexadecimal characters), nonblank `name`, `device` 
 | time | number | required | 0 through length in seconds |
 | trigger | string | required | Left or Right |
 | mode | string | required | Off, Feedback, Weapon, Vibration or Zones |
-| start | integer | 0 | 0–9, Weapon 2–7 |
-| end | integer | 0 | Weapon only, start + 1 through 8 |
+| start | integer | 0 | Clamped to 0–9; Weapon clamps to 2–7 |
+| end | integer | 0 | Weapon only, clamped to start + 1 through 8 |
 | last_zone | integer | absent | Feedback or Vibration, start through 9 |
-| strength | integer | 0 | 1–8 for Feedback, Weapon or Vibration |
-| frequency | integer | 0 | Vibration 1–255 Hz |
+| strength | integer | 0 | Feedback, Weapon or Vibration; clamped to 1–8, so the default 0 acts as 1, not off |
+| frequency | integer | 0 | Vibration, Hz; values below 1 act as 1 |
 | zones | integer[10] | all zero | Zones forces 0–8 |
 
 ## Examples

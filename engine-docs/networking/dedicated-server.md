@@ -78,7 +78,7 @@ The player also accepts the common project, scripts and frame options. Supply ea
 
 | Syntax | Value, default and restrictions |
 |---|---|
-| `--server-key FILE` | Server only. Read a 32-byte private key or create the file if absent. Without it a fresh identity is generated each run. |
+| `--server-key FILE` | Host (`rve-player --host`) or dedicated server only. Read a 32-byte private key or create the file if absent. Without it a fresh identity is generated each run. |
 
 ### --server-fingerprint
 

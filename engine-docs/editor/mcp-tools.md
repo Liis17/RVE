@@ -33,7 +33,7 @@ With no project open.
 ```
 
 ```json
-{"id":2,"jsonrpc":"2.0","result":{"content":[{"text":"{\"dirty\":false,\"panel_sizes\":{\"game\":[0,0],\"scene\":[0,0]},\"permissions\":{\"assets\":false,\"build\":false,\"edit_scene\":false,\"play\":false,\"read\":true},\"playing\":false,\"project\":null,\"scene\":null,\"selection\":null,\"versions\":{\"editor\":\"0.81.0\",\"engine_mcp\":\"0.2.0\",\"engine_project\":\"0.17.0\"}}","type":"text"}],"structuredContent":{"dirty":false,"panel_sizes":{"game":[0,0],"scene":[0,0]},"permissions":{"assets":false,"build":false,"edit_scene":false,"play":false,"read":true},"playing":false,"project":null,"scene":null,"selection":null,"versions":{"editor":"0.81.0","engine_mcp":"0.2.0","engine_project":"0.17.0"}}}}
+{"id":2,"jsonrpc":"2.0","result":{"content":[{"text":"{\"dirty\":false,\"panel_sizes\":{\"game\":[0,0],\"scene\":[0,0]},\"permissions\":{\"assets\":false,\"build\":false,\"edit_scene\":false,\"play\":false,\"read\":true},\"playing\":false,\"project\":null,\"scene\":null,\"selection\":null,\"versions\":{\"editor\":\"<editor version>\",\"engine_mcp\":\"<version>\",\"engine_project\":\"<version>\"}}","type":"text"}],"structuredContent":{"dirty":false,"panel_sizes":{"game":[0,0],"scene":[0,0]},"permissions":{"assets":false,"build":false,"edit_scene":false,"play":false,"read":true},"playing":false,"project":null,"scene":null,"selection":null,"versions":{"editor":"<editor version>","engine_mcp":"<version>","engine_project":"<version>"}}}}
 ```
 
 ### list_assets

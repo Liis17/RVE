@@ -104,9 +104,9 @@ screenshot_hotkey = false
 | `background_tick_hz` | u32 | 30 | Background update rate, must exceed zero |
 | `fsr_library` | string | absent | Project-relative Windows loader with amd_fidelityfx_upscaler_vk.dll alongside |
 | `dlss_library` | string | absent | Project-relative nvngx_dlss.dll, requires a DLSS-enabled SDK and exactly one ID |
-| `dlss_project_id` | string | absent | Hex GUID 8-4-4-4-12, requires DLL |
+| `dlss_project_id` | string | absent | Hex GUID 8-4-4-4-12, requires DLL and `dlss_engine_version` |
 | `dlss_application_id` | u64 | absent | Positive application ID, requires DLL |
-| `dlss_engine_version` | string | absent | GUID mode only, nonblank ≤64 bytes without NUL |
+| `dlss_engine_version` | string | absent | Required with `dlss_project_id`; nonblank ≤64 bytes without NUL |
 
 ```toml
 [runtime]
@@ -394,7 +394,7 @@ Use virtual paths, RGB and position arrays of floats, float angles, scale and ti
 | `path` | Required virtual PNG image or MP4, M4V or MOV video path. |
 | `background` | Three RGB numbers in 0–1, default black `[0.0, 0.0, 0.0]`. |
 | `scale` | Screen-fit multiplier, greater than 0 through 10, default 1.0. |
-| `position` | Offset from centre in window width and height fractions, each −1 to 1, Y down. Default `[0.0, 0.0]`. |
+| `position` | Offset of the item centre from the window centre in half-window units, each −1 to 1, Y down: ±1 puts the centre on the window edge, so `0.5` moves it by a quarter of the window. Default `[0.0, 0.0]`. |
 | `rotation` | Finite degrees, default 0.0. |
 | `appear`, `exit` | Each accepts `"none"`, `"fade"` (default) or `"zoom"` (80% to full size on entry, reversed on exit). |
 | `appear_seconds`, `duration_seconds`, `exit_seconds` | Each 0–60 seconds, defaults 0.5, 2.0 and 0.5. Images use their sum. Video uses its own length with transitions overlaid. |
