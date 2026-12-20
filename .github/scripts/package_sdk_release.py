@@ -1,6 +1,10 @@
 """Archive a Windows or macOS SDK and verify the extracted distribution without system Rust."""
 
 import argparse
+import hashlib
+import io
+import tarfile
+import urllib.request
 import os
 from pathlib import Path
 import shutil
@@ -14,10 +18,30 @@ def sdk_binary_dir(sdk, platform):
     return sdk / "RVE Editor.app/Contents/MacOS" if platform == "darwin" else sdk
 
 
+def steam_library(platform):
+    return "libsteam_api.dylib" if platform == "darwin" else "steam_api64.dll"
+
+
+def stage_steam(sdk, platform):
+    # Pin the complete crates.io package and extract only the native redistributable.
+    name = "steamworks-sys-0.13.0"
+    url = f"https://static.crates.io/crates/steamworks-sys/{name}.crate"
+    with urllib.request.urlopen(url, timeout=60) as response:
+        data = response.read()
+    if hashlib.sha256(data).hexdigest() != "ae139f051204a4af015d4f0ed3a1f7a51020d03a44c7cf249168c543d88131e9":
+        raise RuntimeError("Steamworks archive checksum mismatch")
+    folder = "osx" if platform == "darwin" else "win64"
+    library = steam_library(platform)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as source:
+        with source.extractfile(f"{name}/lib/steam/redistributable_bin/{folder}/{library}") as stream:
+            (sdk_binary_dir(sdk, platform) / library).write_bytes(stream.read())
+
+
 def package_sdk(sdk, archive, platform="win32"):
     binary_dir = sdk_binary_dir(sdk, platform)
     suffix = "" if platform == "darwin" else ".exe"
     required = [
+        steam_library(platform),
         *(name + suffix for name in [
             "rve-editor", "rve-build", "rve-player", "rve-player-dev", "rve-server",
             "rve-player-debug", "rve-server-debug", "rve-crash-monitor",
@@ -134,6 +158,7 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("--run-player", action="store_true", help="also render two frames (requires a native Vulkan desktop)")
     args = parser.parse_args()
+    stage_steam(args.sdk.resolve(), sys.platform)
     package_sdk(args.sdk.resolve(), args.archive.resolve(), sys.platform)
     template = Path(__file__).resolve().parents[2] / "editor/templates/new_project"
     smoke_test(args.archive.resolve(), template, render=args.run_player)

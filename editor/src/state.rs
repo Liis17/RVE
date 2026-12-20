@@ -276,6 +276,7 @@ pub struct EditorState {
     pub project_prefabs: Option<ProjectPrefabs>,
     /// Вкладка Project Settings, выбранная в текущем открытом проекте.
     pub project_settings_subtab: ProjectSettingsSubtab,
+    pub steam_draft: Option<String>,
     /// Несохранённые общие параметры проекта и bootstrap.
     pub project_general: Option<crate::project_general::ProjectGeneralDraft>,
     /// Несохранённые теги и слои проекта (вкладка Project Settings).
@@ -439,6 +440,7 @@ pub enum ProjectSettingsSubtab {
     General,
     TagsLayers,
     Physics,
+    Steam,
     Splash,
 }
 
@@ -458,6 +460,7 @@ impl EditorState {
             project: None,
             project_prefabs: None,
             project_settings_subtab: ProjectSettingsSubtab::General,
+            steam_draft: None,
             project_general: None,
             project_splash: None,
             tags_layers: None,
@@ -680,6 +683,12 @@ impl EditorState {
             .unwrap_or_default();
         let gamepads = crate::play::editor_gamepads(&mut self.gamepads, tuning);
         gamepads.begin_session(tuning);
+        gamepads.start_steam(
+            self.project
+                .as_ref()
+                .and_then(|p| p.settings.steam)
+                .map(|s| s.app_id),
+        );
         self.pad_test_session = true;
     }
 
@@ -1050,6 +1059,7 @@ impl EditorState {
         self.ui_document = None;
         self.ui_pending_path = None;
         self.stop_pad_preset_test();
+        self.steam_draft = None;
         self.pad_preset = None;
         self.materials = MaterialLibrary::default();
         self.inspected_asset = None;

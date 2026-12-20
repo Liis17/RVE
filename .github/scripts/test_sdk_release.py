@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from package_sdk_release import package_sdk, probe_player, smoke_test
+from package_sdk_release import package_sdk, probe_player, smoke_test, stage_steam
 from select_sdk_release import needs_sdk_release
 from test_affected_packages import ROOT, package
 
@@ -73,7 +73,7 @@ class SDKArchiveTests(unittest.TestCase):
         self.sdk = self.root / "sdk"
         self.archive = self.root / "sdk-verified.zip"
         for relative in [
-            "rve-editor.exe", "rve-build.exe", "rve-player.exe", "rve-player-dev.exe", "rve-server.exe", "rve-player-debug.exe", "rve-server-debug.exe", "rve-crash-monitor.exe",
+            "rve-editor.exe", "rve-build.exe", "rve-player.exe", "rve-player-dev.exe", "rve-server.exe", "rve-player-debug.exe", "rve-server-debug.exe", "rve-crash-monitor.exe", "steam_api64.dll",
             "rve-sdk.toml", "rve-sdk/Cargo.toml", "rve-sdk/src/lib.rs",
             "toolchain/bin/cargo.exe", "toolchain/bin/rustc.exe",
             "toolchain/lib/rustlib/x86_64-pc-windows-gnu/bin/rust-lld.exe",
@@ -82,6 +82,17 @@ class SDKArchiveTests(unittest.TestCase):
             target = self.sdk / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(relative.encode())
+
+    def test_missing_steam_library_and_invalid_download_block_publication(self):
+        import io
+        library = self.sdk / "steam_api64.dll"
+        library.unlink()
+        with self.assertRaisesRegex(RuntimeError, "steam_api64"):
+            package_sdk(self.sdk, self.archive)
+        with patch("package_sdk_release.urllib.request.urlopen", return_value=io.BytesIO(b"bad")):
+            with self.assertRaisesRegex(RuntimeError, "checksum"):
+                stage_steam(self.sdk, "win32")
+        self.assertFalse(library.exists())
 
     def test_archive_preserves_layout_toolchain_and_contents(self):
         package_sdk(self.sdk, self.archive)
@@ -163,7 +174,7 @@ class MacOSSDKArchiveTests(unittest.TestCase):
         self.binary_dir = self.sdk / "RVE Editor.app/Contents/MacOS"
         self.archive = self.root / "rve-macos.zip"
         for relative in [
-            "rve-editor", "rve-build", "rve-player", "rve-player-dev", "rve-server", "rve-player-debug", "rve-server-debug", "rve-crash-monitor",
+            "rve-editor", "rve-build", "rve-player", "rve-player-dev", "rve-server", "rve-player-debug", "rve-server-debug", "rve-crash-monitor", "libsteam_api.dylib",
             "rve-sdk.toml", "rve-sdk/Cargo.toml", "rve-sdk/src/lib.rs",
             "toolchain/bin/cargo", "toolchain/bin/rustc",
         ]:

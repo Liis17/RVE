@@ -75,6 +75,7 @@ pub(crate) fn scripts_thread(
         clock,
         background_tick_hz,
         gamepad_devices,
+        steam_app_id,
         pad_presets,
         control_rx,
         frame_tx,
@@ -320,6 +321,9 @@ pub(crate) fn scripts_thread(
     } else {
         engine_input::GamepadBackend::without_devices(pad_tuning)
     };
+    if gamepad_devices {
+        gamepads.start_steam(steam_app_id);
+    }
     let mut pad_outputs = super::gamepad::PadOutputs::new(pad_presets);
     let interval = Duration::from_secs_f64(1.0 / background_tick_hz.max(1) as f64);
     let now = clock.now();

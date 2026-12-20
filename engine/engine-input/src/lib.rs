@@ -8,6 +8,7 @@ mod effects;
 mod gate;
 mod mapper;
 mod preset;
+mod steam;
 mod translate;
 
 pub use backend::{GamepadBackend, PadInfo};

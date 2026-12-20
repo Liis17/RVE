@@ -283,13 +283,11 @@ fn device_wizard(ui: &mut egui::Ui, state: &mut EditorState, preset: &mut PadPre
                 }) {
                     Ok(mapping) => {
                         pad_preset_edit::set_device(preset, DeviceChoice::Custom);
+                        preset.device.clone_from(name);
+                        if preset.built_in_device().is_some() {
+                            preset.device.push_str(" Custom");
+                        }
                         if let Some(custom) = &mut preset.custom {
-                            custom.name = name.clone();
-                            preset.device = name.clone();
-                            if preset.built_in_device().is_some() {
-                                preset.device.push_str(" Custom");
-                            }
-                            let custom = preset.custom.as_mut().unwrap();
                             custom.name = preset.device.clone();
                             custom.mapping = mapping;
                         }

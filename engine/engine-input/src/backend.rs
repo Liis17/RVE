@@ -34,6 +34,7 @@ const PRESET_MOTOR_REFRESH: Duration = Duration::from_millis(100);
 /// Owns the SDL gamepad subsystem. Create it on the thread that polls it: the runtime and the
 /// editor each keep one instance and call [`GamepadBackend::poll`] once per update.
 pub struct GamepadBackend {
+    steam: Option<crate::steam::Steam>,
     capture: Option<crate::capture::Capture>,
     sdl: Option<SdlPads>,
     mapper: GamepadMapper,
@@ -43,7 +44,7 @@ pub struct GamepadBackend {
     output_active: bool,
     /// Preset played on each slot. Its frame overlays the script outputs while it plays.
     plays: [Option<PresetPlay>; SLOT_COUNT],
-    /// Custom device mappings already given to SDL.
+    /// Only the currently registered mapping for each joystick GUID.
     mappings: Vec<String>,
     /// Output last written to each slot's pad; `None` forces a full write. Only changed fields
     /// are sent again: a repeated DualSense effect packet can restart a trigger effect.
@@ -115,6 +116,7 @@ impl GamepadBackend {
     /// snapshots stay empty and rumble does nothing.
     pub fn without_devices(tuning: GamepadTuning) -> Self {
         Self {
+            steam: None,
             capture: None,
             sdl: None,
             mapper: GamepadMapper::new(tuning),
@@ -124,6 +126,35 @@ impl GamepadBackend {
             mappings: Vec::new(),
             written: [None; SLOT_COUNT],
         }
+    }
+
+    /// Opt in for this session. SDL remains available if Steam is absent.
+    pub fn start_steam(&mut self, app_id: Option<u32>) {
+        self.steam = None;
+        if let Some(id) = app_id
+            && self.sdl.is_some()
+        {
+            match crate::steam::Steam::open(id) {
+                Ok(steam) => self.steam = Some(steam),
+                Err(e) => log::warn!("Steam Input disabled: {e}"),
+            }
+        }
+    }
+
+    fn refresh_steam(&mut self, slot: usize) -> bool {
+        let Some(steam) = &self.steam else {
+            return false;
+        };
+        let handle = self.pad_in_slot(slot).map_or(0, |p| {
+            // SAFETY: SDL owns this open gamepad until removal.
+            unsafe { SDL_GetGamepadSteamHandle(p.gamepad.as_ptr()) }
+        });
+        if steam.handle(slot) == handle {
+            return false;
+        }
+        self.steam.as_mut().unwrap().bind(slot, handle);
+        self.written[slot] = None;
+        true
     }
 
     pub fn joysticks(&self) -> Vec<crate::JoystickInfo> {
@@ -170,6 +201,7 @@ impl GamepadBackend {
     pub fn begin_session(&mut self, tuning: GamepadTuning) {
         self.cancel_capture();
         self.stop_rumble();
+        self.steam = None;
         self.discard_events();
         self.mapper = GamepadMapper::new(tuning);
         self.outputs = [PadOutput::default(); SLOT_COUNT];
@@ -201,6 +233,7 @@ impl GamepadBackend {
     pub fn end_session(&mut self) {
         self.cancel_capture();
         self.stop_rumble();
+        self.steam = None;
         self.outputs = [PadOutput::default(); SLOT_COUNT];
         self.plays = [const { None }; SLOT_COUNT];
         for slot in 0..SLOT_COUNT {
@@ -212,8 +245,11 @@ impl GamepadBackend {
 
     /// Drains pending SDL events without blocking and advances preset plays.
     pub fn poll(&mut self) {
-        self.advance_presets(Instant::now());
+        if let Some(steam) = &mut self.steam {
+            steam.poll(Instant::now());
+        }
         let Some(sdl) = self.sdl.as_mut() else {
+            self.advance_presets(Instant::now());
             return;
         };
         let mut attached = Vec::new();
@@ -230,15 +266,28 @@ impl GamepadBackend {
                 }
             }
         }
-        for slot in attached {
-            self.attach(slot);
+        // A swap must release both old handles before either slot sends its new outputs.
+        let changed: [bool; SLOT_COUNT] = std::array::from_fn(|slot| self.refresh_steam(slot));
+        for (slot, rebound) in changed.into_iter().enumerate() {
+            if attached.contains(&slot) || rebound {
+                self.attach(slot);
+            }
         }
+        self.advance_presets(Instant::now());
     }
 
     /// Returns the kind and capabilities of the pad in slot `pad` (1..=4), or `None` when the
     /// slot is empty.
     pub fn pad_info(&self, pad: u8) -> Option<PadInfo> {
         let slot = usize::from(pad).checked_sub(1)?;
+        if slot >= SLOT_COUNT {
+            return None;
+        }
+        if let Some(steam) = &self.steam
+            && steam.handle(slot) != 0
+        {
+            return Some(steam.info(steam.handle(slot)));
+        }
         self.pad_in_slot(slot).map(|pad| pad.info)
     }
 
@@ -272,6 +321,12 @@ impl GamepadBackend {
         }
         let (left, right, duration_ms) = rumble_values(left, right, seconds);
         for slot in slots(pad) {
+            if let Some(steam) = &mut self.steam
+                && steam.handle(slot) != 0
+            {
+                steam.rumble(slot, steam.handle(slot), true, [left, right], duration_ms);
+                continue;
+            }
             let Some(pad) = self.pad_in_slot(slot) else {
                 continue;
             };
@@ -312,11 +367,9 @@ impl GamepadBackend {
     pub fn prepare_preset_mapping(&mut self, preset: &PadPreset) {
         if let Some(custom) = &preset.custom
             && !self.mappings.contains(&custom.mapping)
+            && let Err(error) = self.add_mapping(&custom.mapping)
         {
-            if let Err(error) = self.add_mapping(&custom.mapping) {
-                log::warn!("mapping of gamepad {:?} was rejected: {error}", custom.name);
-            }
-            self.mappings.push(custom.mapping.clone());
+            log::warn!("mapping of gamepad {:?} was rejected: {error}", custom.name);
         }
     }
 
@@ -339,14 +392,21 @@ impl GamepadBackend {
     /// of a custom device from a pad preset. Pads that are already open use it after they
     /// reconnect.
     pub fn add_mapping(&mut self, mapping: &str) -> Result<(), String> {
-        if self.sdl.is_none() {
-            return Ok(());
+        if self.sdl.is_some() {
+            let text = CString::new(mapping).map_err(|_| "mapping contains a NUL byte")?;
+            // SAFETY: the subsystem is running and text is a valid C string SDL copies.
+            if unsafe { SDL_AddGamepadMapping(text.as_ptr()) } < 0 {
+                return Err(sdl_error());
+            }
         }
-        let mapping = CString::new(mapping).map_err(|_| "mapping contains a NUL byte")?;
-        // SAFETY: the subsystem is running and `mapping` is a valid C string SDL copies.
-        if unsafe { SDL_AddGamepadMapping(mapping.as_ptr()) } < 0 {
-            return Err(sdl_error());
-        }
+        let guid = mapping.split(',').next().unwrap_or_default();
+        self.mappings.retain(|old| {
+            !old.split(',')
+                .next()
+                .unwrap_or_default()
+                .eq_ignore_ascii_case(guid)
+        });
+        self.mappings.push(mapping.to_owned());
         Ok(())
     }
 
@@ -499,7 +559,7 @@ impl GamepadBackend {
     pub fn snapshot(&mut self) -> GamepadSnapshot {
         let mut snapshot = self.mapper.snapshot();
         for (slot, pad) in snapshot.iter_mut().enumerate() {
-            if let Some(info) = self.pad_in_slot(slot).map(|open| open.info) {
+            if let Some(info) = self.pad_info(slot as u8 + 1) {
                 pad.kind = info.kind;
                 pad.caps = info.caps;
             }
@@ -517,6 +577,12 @@ impl GamepadBackend {
         }
         let (strong, weak, duration_ms) = rumble_values(strong, weak, seconds);
         for slot in slots(pad) {
+            if let Some(steam) = &mut self.steam
+                && steam.handle(slot) != 0
+            {
+                steam.rumble(slot, steam.handle(slot), false, [strong, weak], duration_ms);
+                continue;
+            }
             let Some(pad) = self.pad_in_slot(slot) else {
                 continue;
             };
@@ -543,6 +609,9 @@ impl GamepadBackend {
 
     /// Stops rumble on every open pad, for example on focus loss or when Play stops.
     pub fn stop_rumble(&mut self) {
+        if let Some(steam) = &mut self.steam {
+            steam.stop();
+        }
         let Some(sdl) = self.sdl.as_ref() else {
             return;
         };
@@ -602,6 +671,21 @@ impl GamepadBackend {
             return;
         };
         let changes = OutputChanges::between(self.written[slot], output);
+        if let Some(steam) = &self.steam
+            && steam.handle(slot) != 0
+        {
+            let handle = steam.handle(slot);
+            if steam.info(handle).kind == GamepadKind::DualSense {
+                if changes.light {
+                    steam.light(handle, output.light);
+                }
+                if changes.triggers.contains(&true) {
+                    steam.triggers(handle, output.triggers, output.last_zones, changes.triggers);
+                }
+            }
+            self.written[slot] = Some(output);
+            return;
+        }
         let (default_color, default_lights) = default_slot_lights(slot);
         let gamepad = pad.gamepad.as_ptr();
         let (kind, caps) = (pad.info.kind, pad.info.caps);
@@ -1129,6 +1213,42 @@ mod tests {
         assert_eq!(magnitude(-1.0), 0);
         assert_eq!(magnitude(0.5), 32768);
         assert_eq!(magnitude(2.0), u16::MAX);
+    }
+
+    #[test]
+    fn wizard_replacement_does_not_hide_the_original_preset_mapping() {
+        let mut pads = GamepadBackend::without_devices(GamepadTuning::default());
+        let mut preset = light_preset(1.0);
+        let original = format!("{},Custom,a:b1,", preset.guid);
+        Arc::make_mut(&mut preset).custom = Some(crate::CustomDevice {
+            mapping: original.clone(),
+            ..Default::default()
+        });
+        pads.prepare_preset_mapping(&preset);
+        pads.add_mapping(&format!("{},Custom,a:b2,", preset.guid.to_uppercase()))
+            .unwrap();
+        assert!(!pads.mappings.contains(&original));
+        pads.prepare_preset_mapping(&preset);
+        assert_eq!(pads.mappings, [original]);
+    }
+
+    #[test]
+    fn no_devices_cannot_start_capture_or_steam_and_still_advances_presets() {
+        let mut pads = GamepadBackend::without_devices(GamepadTuning::default());
+        pads.start_steam(Some(480));
+        assert!(pads.steam.is_none());
+        assert!(pads.joysticks().is_empty());
+        assert!(pads.listen_for_control(123).is_err());
+        assert_eq!(pads.captured_control("a").unwrap(), None);
+        pads.play_preset_at(
+            1,
+            light_preset(0.1),
+            0.0,
+            1,
+            Instant::now() - Duration::from_secs(1),
+        );
+        pads.poll();
+        assert!(!pads.preset_playing(1));
     }
 
     #[test]

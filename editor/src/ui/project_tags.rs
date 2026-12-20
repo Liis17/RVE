@@ -30,6 +30,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             (ProjectSettingsSubtab::General, "General"),
             (ProjectSettingsSubtab::TagsLayers, "Tags & Layers"),
             (ProjectSettingsSubtab::Physics, "Physics"),
+            (ProjectSettingsSubtab::Steam, "Steam"),
             (ProjectSettingsSubtab::Splash, "Splash"),
         ] {
             if ui
@@ -46,8 +47,73 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         ProjectSettingsSubtab::General => show_general(ui, state),
         ProjectSettingsSubtab::TagsLayers => show_tags_layers(ui, state),
         ProjectSettingsSubtab::Physics => show_physics(ui, state),
+        ProjectSettingsSubtab::Steam => show_steam(ui, state),
         ProjectSettingsSubtab::Splash => super::project_splash::show(ui, state),
     }
+}
+
+fn show_steam(ui: &mut egui::Ui, state: &mut EditorState) {
+    let Some(project) = state.project.as_mut() else {
+        return;
+    };
+    let saved = project
+        .settings
+        .steam
+        .map(|s| s.app_id.to_string())
+        .unwrap_or_default();
+    let draft = state.steam_draft.get_or_insert_with(|| saved.clone());
+    ui.heading("Steam Input");
+    ui.label(
+        "Enter the Steam App ID or leave blank to disable Steamworks. Restart Play after saving.",
+    );
+    ui.horizontal(|ui| {
+        ui.label("App ID");
+        ui.text_edit_singleline(draft);
+    });
+    let steam = if draft.trim().is_empty() {
+        None
+    } else if let Ok(app_id) = draft.trim().parse::<std::num::NonZeroU32>() {
+        Some(engine_project::SteamSettings {
+            app_id: app_id.get(),
+        })
+    } else {
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            "Enter a positive 32-bit App ID.",
+        );
+        if ui.button("Revert").clicked() {
+            *draft = saved;
+        }
+        return;
+    };
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(saved != *draft, egui::Button::new("Save"))
+            .clicked()
+        {
+            let path = project.root.join("project.rveproject");
+            let mut next = project.settings.clone();
+            next.steam = steam;
+            if engine_project::ProjectSettings::load(&path).as_ref() != Ok(&project.settings) {
+                state
+                    .log
+                    .error("Project file changed on disk. Reopen the project.".to_owned());
+            } else {
+                match next.to_toml().and_then(|text| {
+                    crate::project_tags::write_atomically(&path, &text).map_err(|e| e.to_string())
+                }) {
+                    Ok(()) => {
+                        project.settings = next;
+                        *draft = steam.map(|s| s.app_id.to_string()).unwrap_or_default();
+                    }
+                    Err(e) => state.log.error(e),
+                }
+            }
+        }
+        if ui.button("Revert").clicked() {
+            *draft = saved;
+        }
+    });
 }
 
 fn show_general(ui: &mut egui::Ui, state: &mut EditorState) {

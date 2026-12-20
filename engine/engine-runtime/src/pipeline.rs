@@ -528,6 +528,7 @@ pub(crate) struct ScriptThreadConfig {
     pub background_tick_hz: u32,
     /// Открывать ли геймпады (SDL). `false` для выделенного сервера без окна: он не читает устройства ввода.
     pub gamepad_devices: bool,
+    pub steam_app_id: Option<u32>,
     /// Ресурсы для `.rvepadpreset`, которые запускают скрипты; `None` — пресеты не загружаются.
     pub pad_presets: Option<ResourceHandle>,
     pub control_tx: Sender<ScriptControl>,

@@ -564,6 +564,8 @@ Inspector редактирует Canvas settings, видимость/interactabi
 
 Во время Play Game view подаёт pointer/text input в тот же UI bridge, который использует runtime, и отрисовывает полученный paint через `GameUi` вместе с кадром камеры. UI принимает ввод, только когда Game tab активна, окно редактора в фокусе и console закрыта; pointer переводится в координаты viewport Game. При потере этого гейта bridge сбрасывает UI interaction/focus. Play загружает таблицы строк `[localization]` проекта (`PlayPrefabs::prepare_localization` после `prepare_ui`); ошибка таблицы не даёт запустить Play. Превью UI Editor таблиц не использует и показывает ключи как есть; поля ключей (`key`, `placeholder_key`, `option_keys`) редактируются через Advanced element JSON. Документ игрового UI и его runtime-ограничения описаны в [[Engine/EngineGui]]. Реализация editor — `editor/src/ui_editor.rs`, создание/открытие документа — `editor/src/ui/project_panel.rs`, присоединение scene component — `editor/src/ui/inspector.rs`, Play input/render — `editor/src/{app,play}.rs`.
 
+Project Settings → Steam сохраняет App ID в `[steam]` проекта. Пустое поле отключает интеграцию. Изменение применяется при следующем запуске Play или новой сессии настройки пресета (см. [[Engine/EngineInput]]).
+
 ## Pad Presets
 
 Окно `Tab::PadPresets` (`editor/src/ui/pad_presets.rs`, документ — `editor/src/pad_preset_edit.rs`) правит один [[Glossary#Пресет геймпада|пресет геймпада]]. Пресет создаётся пунктом Create → Pad Preset в текущей папке Project (новый GUID, устройство DualSense, короткий импульс сильного мотора) и открывается двойным щелчком по `.rvepadpreset`. Пресеты хранятся только в файлах проекта; библиотеки пресетов редактора нет.

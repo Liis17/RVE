@@ -8,6 +8,7 @@ license.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+libloading.workspace = true
 getrandom.workspace = true
 sdl3-sys.workspace = true
 serde.workspace = true
