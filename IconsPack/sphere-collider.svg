@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Sphere Collider">
-  <g fill="none" stroke="#87a36b" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="#718d56" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <circle cx="12" cy="12" r="8.4" fill="#3a5038"/>
     <ellipse cx="12" cy="12" rx="8" ry="3.2"/>
     <path d="M11.7 4.1q-5.2 7.7 0 15.8" stroke="#d9eac9" stroke-width="1.4"/>

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Directional Light">
-  <g fill="none" stroke="#ba9754" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="#a7803d" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <path d="m4.1 8.4 4.4-4.6 4.2 3.8-4.6 4.7Z" fill="#605032"/>
-    <path d="m11 13.5 5.8 5.8m-1.4-8.5 5 5m-12.8.5 4.7 4.7" stroke="#fff0c6"/>
+    <path d="m11 13.5 5.8 5.8m-1.4-8.5 5 5m-12.8.5 4.7 4.7"/>
   </g>
 </svg>

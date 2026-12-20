@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Texture">
-  <g fill="none" stroke="#62a695" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="#4a907e" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <rect x="3.2" y="3.6" width="17.6" height="16.8" rx="2.2" fill="#284e49"/>
-    <path d="m4.1 17 4.6-5 3.2 2.5 3.9-4.4 4.1 5.3v2.4q0 1.5-1.5 1.5H5.5q-1.4 0-1.4-1.3Z" fill="#62a695" stroke="none"/>
+    <path d="m4.1 17 4.6-5 3.2 2.5 3.9-4.4 4.1 5.3v2.4q0 1.5-1.5 1.5H5.5q-1.4 0-1.4-1.3Z" fill="#4a907e" stroke="none"/>
     <circle cx="8.4" cy="8.7" r="1.65" fill="#c1ebdc" stroke="none"/>
   </g>
 </svg>

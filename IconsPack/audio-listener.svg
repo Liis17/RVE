@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Audio Listener">
-  <g fill="none" stroke="#c48495" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="#b17081" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <path d="M5 12.8V11a7 7 0 0 1 14 0v1.8"/>
     <rect x="3.3" y="11" width="4.8" height="7.7" rx="2" fill="#604051"/>
     <rect x="15.9" y="11" width="4.8" height="7.7" rx="2" fill="#604051"/>

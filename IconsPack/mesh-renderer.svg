@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Mesh Renderer">
-  <g fill="none" stroke="#66a2ce" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="#508eb9" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <rect x="2.7" y="4.1" width="18.6" height="13.6" rx="2.2" fill="#294f70"/>
     <path d="M7.9 20.2h8.2M12 17.8v2.2"/>
     <path d="m12 7.1 4 2.2v3.7l-4 2.2-4-2.2V9.3Zm-3.7 2.4 3.7 2 3.7-2m-3.7 2v3.1" stroke="#c2e3f7"/>

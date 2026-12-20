@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Pad Preset">
+  <g fill="none" stroke="#778799" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7.6 6.4h8.8q3.8 0 4.3 4.2l1 5.1q.6 3.7-2.6 3.1l-4-3.4H9L5 18.8q-3 .6-2.6-3.1l1-5.1q.6-4.2 4.2-4.2Z" fill="#334456"/>
+    <path d="M6 10.9h4.4m-2.2-2.2v4.4" stroke="#d5e2ee"/>
+    <circle cx="15.6" cy="11.4" r="1.1" fill="#d5e2ee" stroke="none"/>
+    <circle cx="18.2" cy="9.7" r="0.95" fill="#d5e2ee" stroke="none"/>
+  </g>
+</svg>

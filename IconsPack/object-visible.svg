@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Object Visible">
-  <g fill="none" stroke="#8897a8" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="#778799" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <path d="M2.5 12q4.4-6.3 9.5-6.3t9.5 6.3q-4.4 6.3-9.5 6.3T2.5 12Z" fill="#334456"/>
     <circle cx="12" cy="12" r="3" fill="#334456"/>
     <circle cx="12.7" cy="11.3" r="0.9" fill="#d5e2ee" stroke="none"/>

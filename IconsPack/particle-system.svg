@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Particle System">
-  <g fill="none" stroke="#c48495" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="#b17081" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <path d="m5.1 19.1 5.9-7m-2.3 7.3 6-3.8m-10-.2 2.7-6.2"/>
     <circle cx="13.5" cy="8.4" r="2.3" fill="#604051"/>
-    <circle cx="17.9" cy="13" r="1.7" fill="#c48495" stroke="none"/>
-    <circle cx="8.8" cy="5.3" r="1.2" fill="#c48495" stroke="none"/>
+    <circle cx="17.9" cy="13" r="1.7" fill="#b17081" stroke="none"/>
+    <circle cx="8.8" cy="5.3" r="1.2" fill="#b17081" stroke="none"/>
     <path d="M17.8 3.5v3.7m-1.8-1.9h3.7"/>
   </g>
 </svg>

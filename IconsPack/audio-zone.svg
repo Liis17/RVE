@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Audio Zone">
-  <g fill="none" stroke="#c48495" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="#b17081" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <path d="M4.2 8V4.4h4.1m7.4 0h4.1V8M4.2 16v3.6h4.1m7.4 0h4.1V16"/>
-    <path d="M6.8 12h2.4l1.7-3.9 2.1 7.8 1.6-3.9h2.6" stroke="#f8d9df"/>
+    <path d="M6.8 12h2.4l1.7-3.9 2.1 7.8 1.6-3.9h2.6"/>
   </g>
 </svg>

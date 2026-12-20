@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Camera">
-  <g fill="none" stroke="#66a2ce" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="#508eb9" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <rect x="2.9" y="6.4" width="12.9" height="11.3" rx="2.7" fill="#294f70"/>
     <path d="m15.8 10.1 5.4-2.8v9.5l-5.4-2.8Z" fill="#294f70"/>
     <path d="M5.8 9.3h3.8" stroke="#c2e3f7"/>
