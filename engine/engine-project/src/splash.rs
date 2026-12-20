@@ -376,7 +376,8 @@ mod tests {
 
     #[test]
     fn invalid_items_are_rejected() {
-        let cases: [(&str, fn(&mut SplashItem)); 7] = [
+        type Change = fn(&mut SplashItem);
+        let cases: [(&str, Change); 7] = [
             ("path", |item| item.path = "../x.png".to_owned()),
             ("поддерживаются", |item| {
                 item.path = "a.jpg".to_owned()
