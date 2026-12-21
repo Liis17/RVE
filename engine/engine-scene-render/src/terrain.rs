@@ -136,26 +136,72 @@ pub fn terrain_chunk_data(
     let chunk = terrain
         .chunk(coord)
         .ok_or_else(|| format!("terrain chunk {coord} is missing"))?;
-    let mut heights_q = Vec::with_capacity((CHUNK_VERTICES + 2) * (CHUNK_VERTICES + 2));
-    for z in -1_i64..=CHUNK_CELLS as i64 + 1 {
-        for x in -1_i64..=CHUNK_CELLS as i64 + 1 {
-            let global_x = i64::from(coord.x) * CHUNK_CELLS as i64 + x;
-            let global_z = i64::from(coord.z) * CHUNK_CELLS as i64 + z;
-            let local_x = x.clamp(0, CHUNK_CELLS as i64) as usize;
-            let local_z = z.clamp(0, CHUNK_CELLS as i64) as usize;
-            let height =
-                if (0..=CHUNK_CELLS as i64).contains(&x) && (0..=CHUNK_CELLS as i64).contains(&z) {
-                    chunk.height_q(local_x, local_z)
-                } else {
-                    terrain
-                        .height_q_at(global_x, global_z)
-                        .or_else(|| chunk.height_q(local_x, local_z))
+    // Resolve the nine source chunks once. Seam vertices are equal by the CPU contract.
+    let neighbors: [[_; 3]; 3] = std::array::from_fn(|z| {
+        std::array::from_fn(|x| {
+            coord.x.checked_add(x as i32 - 1).and_then(|cx| {
+                coord
+                    .z
+                    .checked_add(z as i32 - 1)
+                    .and_then(|cz| terrain.chunk(ChunkCoord::new(cx, cz)))
+            })
+        })
+    });
+    let side = CHUNK_VERTICES + 2;
+    let mut heights_q = vec![0; side * side];
+    for z in 0..CHUNK_VERTICES {
+        let source = &chunk.height_offsets()[z * CHUNK_VERTICES..][..CHUNK_VERTICES];
+        let target = &mut heights_q[(z + 1) * side + 1..][..CHUNK_VERTICES];
+        for (out, offset) in target.iter_mut().zip(source) {
+            let height = i64::from(chunk.base()) + i64::from(*offset);
+            *out = i32::try_from(height)
+                .map_err(|_| format!("terrain height {height} exceeds i32"))?;
+        }
+    }
+    for row in 0..side {
+        let z = row as i64 - 1;
+        for column in 0..side {
+            if row != 0 && row != side - 1 && column != 0 && column != side - 1 {
+                continue;
+            }
+            let x = column as i64 - 1;
+            let mut height = None;
+            // At a seam either adjacent source may exist. All loaded copies agree.
+            for nx in 0..3 {
+                let lx = x - (nx as i64 - 1) * CHUNK_CELLS as i64;
+                if !(0..CHUNK_VERTICES as i64).contains(&lx) {
+                    continue;
                 }
-                .ok_or_else(|| format!("terrain chunk {coord} has no height at ({x}, {z})"))?;
-            heights_q.push(
-                i32::try_from(height)
-                    .map_err(|_| format!("terrain height {height} exceeds i32"))?,
-            );
+                for (nz, source_row) in neighbors.iter().enumerate() {
+                    let lz = z - (nz as i64 - 1) * CHUNK_CELLS as i64;
+                    if !(0..CHUNK_VERTICES as i64).contains(&lz) {
+                        continue;
+                    }
+                    if let Some(source) = source_row[nx] {
+                        height = Some(
+                            i64::from(source.base())
+                                + i64::from(
+                                    source.height_offsets()
+                                        [lz as usize * CHUNK_VERTICES + lx as usize],
+                                ),
+                        );
+                        break;
+                    }
+                }
+                if height.is_some() {
+                    break;
+                }
+            }
+            let height = height.unwrap_or_else(|| {
+                i64::from(chunk.base())
+                    + i64::from(
+                        chunk.height_offsets()[z.clamp(0, CHUNK_CELLS as i64) as usize
+                            * CHUNK_VERTICES
+                            + x.clamp(0, CHUNK_CELLS as i64) as usize],
+                    )
+            });
+            heights_q[row * side + column] = i32::try_from(height)
+                .map_err(|_| format!("terrain height {height} exceeds i32"))?;
         }
     }
 
@@ -176,21 +222,9 @@ pub fn terrain_chunk_data(
         vec![0_u8; CHUNK_VERTICES * CHUNK_VERTICES * 4],
         vec![0_u8; CHUNK_VERTICES * CHUNK_VERTICES * 4],
     ];
-    for z in 0..CHUNK_VERTICES {
-        for x in 0..CHUNK_VERTICES {
-            let vertex = z * CHUNK_VERTICES + x;
-            for slot in 0..TERRAIN_PALETTE_SIZE {
-                let layer_id = chunk.palette()[slot];
-                let value = if layer_id == u8::MAX {
-                    0
-                } else {
-                    chunk.layer_weight(x, z, layer_id).unwrap_or(0)
-                };
-                let map = slot / 4;
-                let channel = slot % 4;
-                weights[map][vertex * 4 + channel] = value;
-            }
-        }
+    for (vertex, values) in chunk.vertex_weights().iter().enumerate() {
+        weights[0][vertex * 4..vertex * 4 + 4].copy_from_slice(&values[..4]);
+        weights[1][vertex * 4..vertex * 4 + 4].copy_from_slice(&values[4..]);
     }
     Ok(TerrainChunkBuffers {
         coord: [coord.x, coord.z],
@@ -757,7 +791,10 @@ mod tests {
     fn upload_buffers_match_reference_with_fixed_seed() {
         let mut seed = 79_u64;
         for missing in [false, true] {
-            let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "ground.png")]);
+            let mut desc = TerrainDesc::new(vec![
+                TerrainLayer::new(0, "ground", "ground.png"),
+                TerrainLayer::new(7, "rock", "rock.png"),
+            ]);
             desc.chunks = (-1..=1)
                 .flat_map(|z| (-1..=1).map(move |x| ChunkCoord::new(x, z)))
                 .filter(|c| !missing || c.x == 0 || c.z == 0)
@@ -771,6 +808,13 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             terrain.write_heights_q(rect, &values).unwrap();
+            let weights = (0..769 * 769)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (seed >> 32) as u8
+                })
+                .collect::<Vec<_>>();
+            terrain.write_layer_weights(rect, 7, &weights).unwrap();
             for (&coord, _) in terrain.chunks() {
                 assert_eq!(
                     terrain_chunk_data(&terrain, coord),

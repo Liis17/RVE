@@ -216,12 +216,12 @@ pub fn dab(terrain: &mut Terrain, brush: Brush, center: [f64; 2]) -> Result<Chan
         return Err("stroke exceeds 64 chunks".into());
     }
     let heights = terrain.read_heights_q(rect).map_err(|e| e.to_string())?;
-    let layers = if matches!(brush.tool, Tool::PaintLayer(_)) {
+    let layers = if let Tool::PaintLayer(id) = brush.tool {
         terrain
-            .read_layer_weights(rect)
+            .read_layer_weight(rect, id)
             .map_err(|e| e.to_string())?
     } else {
-        vec![None; heights.len()]
+        vec![0; heights.len()]
     };
     let foliage = if cells {
         terrain.read_foliage(rect).map_err(|e| e.to_string())?
@@ -245,11 +245,8 @@ pub fn dab(terrain: &mut Terrain, brush: Brush, center: [f64; 2]) -> Result<Chan
                     brush.hardness,
                 );
             match brush.tool {
-                Tool::PaintLayer(id) => {
-                    let old = layers[i]
-                        .as_ref()
-                        .and_then(|v| v.iter().find(|v| v.layer_id == id))
-                        .map_or(0, |v| v.weight);
+                Tool::PaintLayer(_) => {
+                    let old = layers[i];
                     w[i] = (f64::from(old) + (255.0 - f64::from(old)) * weight).round() as u8;
                 }
                 Tool::PaintFoliage(id) if weight > 0.0 && foliage[i].is_some() => {
@@ -337,11 +334,8 @@ pub fn dab(terrain: &mut Terrain, brush: Brush, center: [f64; 2]) -> Result<Chan
                     let i = (z - rect.min_z) as usize * width + (x - rect.min_x) as usize;
                     h[i] = heights[i].unwrap_or(0);
                     f[i] = foliage[i].unwrap_or(FoliageCell::EMPTY);
-                    if let Tool::PaintLayer(id) = brush.tool {
-                        w[i] = layers[i]
-                            .as_ref()
-                            .and_then(|v| v.iter().find(|v| v.layer_id == id))
-                            .map_or(0, |v| v.weight);
+                    if let Tool::PaintLayer(_) = brush.tool {
+                        w[i] = layers[i];
                     }
                 }
             }

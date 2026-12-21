@@ -61,6 +61,16 @@ impl TerrainChunk {
         &self.palette
     }
 
+    /// Row-major height offsets relative to `base()` (257 vertices per row).
+    pub fn height_offsets(&self) -> &[u16] {
+        &self.heights
+    }
+
+    /// Row-major vertex weights in palette-slot order.
+    pub fn vertex_weights(&self) -> &[[u8; TERRAIN_PALETTE_SIZE]] {
+        &self.weights
+    }
+
     pub fn height_q(&self, local_x: usize, local_z: usize) -> Option<i64> {
         if local_x > CHUNK_CELLS || local_z > CHUNK_CELLS {
             return None;
@@ -165,6 +175,66 @@ impl TerrainChunk {
             .iter()
             .map(|height| i64::from(self.base) + i64::from(*height))
             .collect()
+    }
+
+    pub(crate) fn reweighted_layer_array(
+        &self,
+        index: usize,
+        target: u8,
+        value: u8,
+    ) -> [(u8, u8); TERRAIN_PALETTE_SIZE + 1] {
+        let mut result = [(u8::MAX, 0); TERRAIN_PALETTE_SIZE + 1];
+        result[TERRAIN_PALETTE_SIZE] = (target, value);
+        let mut total = 0_u16;
+        for (slot, &id) in self.palette.iter().enumerate() {
+            if id != u8::MAX && id != target {
+                total += u16::from(self.weights[index][slot]);
+            }
+        }
+        let remainder = u16::from(255 - value);
+        if let Some(total) = NonZeroU16::new(total) {
+            let mut residuals = [(0_u16, 0_usize); TERRAIN_PALETTE_SIZE];
+            let mut count = 0;
+            let mut allocated = 0;
+            for (slot, &id) in self.palette.iter().enumerate() {
+                let weight = self.weights[index][slot];
+                if id == u8::MAX || id == target || weight == 0 {
+                    continue;
+                }
+                let product = remainder * u16::from(weight);
+                let amount = product / total;
+                result[slot] = (id, amount as u8);
+                allocated += amount;
+                residuals[count] = (product % total, slot);
+                count += 1;
+            }
+            residuals[..count].sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            for &(_, slot) in residuals.iter().take((remainder - allocated) as usize) {
+                result[slot].1 += 1;
+            }
+        } else if remainder != 0 {
+            let fallback = self
+                .palette
+                .iter()
+                .enumerate()
+                .filter(|(slot, id)| **id != u8::MAX && self.weights[index][*slot] != 0)
+                .map(|(_, &id)| id)
+                .min()
+                .or_else(|| {
+                    self.palette
+                        .iter()
+                        .copied()
+                        .filter(|&id| id != u8::MAX)
+                        .min()
+                })
+                .expect("valid vertex has a layer");
+            if fallback == target {
+                result[TERRAIN_PALETTE_SIZE].1 = 255;
+            } else {
+                result[0] = (fallback, remainder as u8);
+            }
+        }
+        result
     }
 
     pub(crate) fn reweighted_layer_values(
