@@ -141,8 +141,16 @@ pub fn radius(ty: &FoliageType, wind: Wind) -> f32 {
     extent.sqrt() * ty.scale[1] * (1. + ty.align_to_normal)
         + ty.wind_bend * wind.strength * (1. + wind.gust_strength)
 }
-/// Masks and expanded bounds are rebuilt from published cells; caller may cache them
-/// until the next publication. Sorting never depends on input chunk iteration order.
+/// Published chunk input for tile selection. The foliage map stays on the GPU;
+/// only its 64 type masks and the existing bordered heights are needed here.
+#[derive(Clone, Copy)]
+pub struct TileSource<'a> {
+    pub coord: [i32; 2],
+    pub masks: &'a [[u64; 4]; 64],
+    pub heights_q: &'a [i32],
+}
+
+/// CPU reference convenience wrapper for callers holding complete chunk data.
 #[allow(clippy::too_many_arguments)]
 pub fn select_tiles(
     chunks: &[([i32; 2], TerrainChunkData<'_>)],
@@ -153,25 +161,58 @@ pub fn select_tiles(
     eye: [f32; 3],
     wind: Wind,
 ) -> Vec<Tile> {
+    let masks: Vec<_> = chunks.iter().map(|(_, c)| tile_masks(c.foliage)).collect();
+    let sources: Vec<_> = chunks
+        .iter()
+        .zip(&masks)
+        .map(|((coord, c), masks)| TileSource {
+            coord: *coord,
+            masks,
+            heights_q: c.heights_q,
+        })
+        .collect();
+    select_tiles_from_masks(&sources, types, cell_size, height_step, origin, eye, wind)
+}
+
+/// Selects published tiles without reading or retaining the CPU foliage map.
+/// Sorting never depends on input chunk iteration order. Heights are sampled only
+/// for tiles whose drawable types intersect the camera distance circle.
+#[allow(clippy::too_many_arguments)]
+pub fn select_tiles_from_masks(
+    chunks: &[TileSource<'_>],
+    types: &[FoliageType],
+    cell_size: f32,
+    height_step: f32,
+    origin: [f32; 3],
+    eye: [f32; 3],
+    wind: Wind,
+) -> Vec<Tile> {
+    let mut enabled = [0u64; 4];
+    let mut params = [(0f32, 0f32); 256];
+    for t in types {
+        if t.kind.is_some() && t.density > 0. {
+            let id = usize::from(t.id);
+            enabled[id / 64] |= 1u64 << (id % 64);
+            params[id] = (t.max_distance, radius(t, wind));
+        }
+    }
     let mut out = Vec::new();
-    for (coord, chunk) in chunks {
+    for chunk in chunks {
+        let coord = chunk.coord;
         for index in 0..64 {
             let x0 = index % 8 * 32;
             let z0 = index / 8 * 32;
             let mut mask = [0u64; 4];
             let mut distance = 0f32;
             let mut r = 0f32;
-            for z in z0..z0 + 32 {
-                for x in x0..x0 + 32 {
-                    let [id, d] = chunk.foliage[z * 256 + x];
-                    if id == 255 || d == 0 {
-                        continue;
-                    }
-                    if let Some(t) = types.iter().find(|t| t.id == id && t.kind.is_some()) {
-                        mask[id as usize / 64] |= 1u64 << (id % 64);
-                        distance = distance.max(t.max_distance);
-                        r = r.max(radius(t, wind));
-                    }
+            for word in 0..4 {
+                mask[word] = chunk.masks[index][word] & enabled[word];
+                let mut remaining = mask[word];
+                while remaining != 0 {
+                    let id = word * 64 + remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    distance = distance.max(params[id].0);
+                    r = r.max(params[id].1);
                 }
             }
             if mask == [0; 4] {
@@ -183,6 +224,10 @@ pub fn select_tiles(
                     origin[axis] + (coord[axis / 2] as f32 * 256. + start as f32) * cell_size;
                 bounds[1][axis] = bounds[0][axis] + 32. * cell_size;
             }
+            let d = rect_distance(bounds, eye);
+            if d > distance * distance {
+                continue;
+            }
             bounds[0][1] = f32::INFINITY;
             bounds[1][1] = f32::NEG_INFINITY;
             for z in z0..=z0 + 32 {
@@ -192,14 +237,10 @@ pub fn select_tiles(
                     bounds[1][1] = bounds[1][1].max(h);
                 }
             }
-            let d = rect_distance(bounds, eye);
-            if d > distance * distance {
-                continue;
-            }
             bounds[0] = bounds[0].map(|v| v - r);
             bounds[1] = bounds[1].map(|v| v + r);
             out.push(Tile {
-                coord: *coord,
+                coord,
                 index: index as u8,
                 types: mask,
                 bounds,
@@ -531,6 +572,79 @@ mod tests {
             foliage: map,
         }
     }
+    #[test]
+    fn published_masks_select_without_map() {
+        let heights = vec![7; 259 * 259];
+        let mut masks = [[0; 4]; 64];
+        masks[0][0] = 1;
+        masks[1][1] = 1;
+        let mut disabled = ty(64);
+        disabled.kind = None;
+        let sources = [
+            TileSource {
+                coord: [1, 0],
+                masks: &masks,
+                heights_q: &heights,
+            },
+            TileSource {
+                coord: [0, 0],
+                masks: &masks,
+                heights_q: &heights,
+            },
+        ];
+        let types = [ty(0), disabled];
+        let selected =
+            select_tiles_from_masks(&sources, &types, 1., 2., [0.; 3], [0.; 3], Wind::default());
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].coord, [0, 0]);
+        assert_eq!(selected[1].coord, [1, 0]);
+        assert!(
+            selected
+                .iter()
+                .all(|t| t.index == 0 && t.types == [1, 0, 0, 0])
+        );
+        let reversed = [sources[1], sources[0]];
+        assert_eq!(
+            selected,
+            select_tiles_from_masks(&reversed, &types, 1., 2., [0.; 3], [0.; 3], Wind::default())
+        );
+    }
+
+    #[test]
+    fn rejected_masks_do_not_read_heights() {
+        let mut masks = [[0; 4]; 64];
+        masks[0][0] = 1;
+        let sources = [TileSource {
+            coord: [10, 10],
+            masks: &masks,
+            heights_q: &[],
+        }];
+        let mut t = ty(0);
+        t.max_distance = 1.;
+        assert!(
+            select_tiles_from_masks(
+                &sources,
+                &[t.clone()],
+                1.,
+                1.,
+                [0.; 3],
+                [0.; 3],
+                Wind::default()
+            )
+            .is_empty()
+        );
+        t.density = 0.;
+        t.max_distance = 2000.;
+        assert!(
+            select_tiles_from_masks(&sources, &[t], 1., 1., [0.; 3], [0.; 3], Wind::default())
+                .is_empty()
+        );
+        assert!(
+            select_tiles_from_masks(&sources, &[], 1., 1., [0.; 3], [0.; 3], Wind::default())
+                .is_empty()
+        );
+    }
+
     #[test]
     fn count_formula_and_empty_sentinel() {
         for (d, density, area, h, expected) in [
