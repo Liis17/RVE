@@ -336,3 +336,5 @@ Renderer рисует тирейн из чанков, которые получ�
 ## Игровой UI
 
 `Frame.ui` принимает готовые `UiPrimitive` с UI-текстурами и рисует их внутри output pass данного вида после scene/post-process output. Путь не зависит от egui; runtime готовит игровые UI primitives в `engine-ui::game`, editor/developer UI использует отдельный адаптер egui. Полный поток — [[Engine/EngineGui]]. UI не проходит через HDR scene target и temporal processing.
+
+`Renderer::terrain_free_chunk_slots` возвращает число свободных слотов после reclaim по завершённым frame/upload serial. Кроме reclaim состояние ресурса не меняется; запрос не публикует данные и не выделяет слоты.

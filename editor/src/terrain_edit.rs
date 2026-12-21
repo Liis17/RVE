@@ -108,6 +108,15 @@ pub struct EditorTerrain {
     brush_changes: crate::terrain_brush::Changes,
 }
 
+pub(crate) fn surface_brushes_available(chunk_count: usize) -> bool {
+    chunk_count.saturating_add(16) <= 1024
+}
+
+pub enum TerrainPublication<T> {
+    Deferred,
+    Published { resource: T, complete: bool },
+}
+
 impl EditorTerrain {
     pub fn slot(&self) -> u64 {
         self.slot
@@ -141,6 +150,12 @@ impl EditorTerrain {
         &self.brush_changes
     }
 
+    // используется в шагах 5–6
+    #[allow(dead_code)]
+    pub fn supports_surface_brushes(&self) -> bool {
+        surface_brushes_available(self.terrain.desc().chunks.len())
+    }
+
     pub fn changed_chunks(&self) -> &BTreeSet<ChunkCoord> {
         &self.changed_chunks
     }
@@ -162,7 +177,7 @@ impl EditorTerrain {
     pub fn sync_render<T, E: std::fmt::Display>(
         &mut self,
         gpu_revision: Option<u64>,
-        publish: impl FnOnce(&Self) -> Result<T, E>,
+        publish: impl FnOnce(&Self) -> Result<TerrainPublication<T>, E>,
     ) -> Result<Option<T>, E> {
         if self.render_error.is_some()
             || (!self.manifest_render_dirty
@@ -171,9 +186,15 @@ impl EditorTerrain {
         {
             return Ok(None);
         }
-        let resource = publish(self).inspect_err(|error| {
+        let outcome = publish(self).inspect_err(|error| {
             self.render_error = Some(error.to_string());
         })?;
+        let TerrainPublication::Published { resource, complete } = outcome else {
+            return Ok(None);
+        };
+        if !complete {
+            return Ok(Some(resource));
+        }
         self.manifest_render_dirty = false;
         self.changed_chunks.clear();
         self.brush_changes.heights.clear();
@@ -466,9 +487,18 @@ impl EditorTerrains {
             }
             TerrainEdit::AddChunk { coord, .. } => {
                 entry.changed_chunks.insert(*coord);
+                // Topology replaces the whole heightfield, including any pending brush region.
+                entry
+                    .brush_changes
+                    .heights
+                    .insert(*coord, engine_terrain::GridRect::new(0, 0, 257, 257));
             }
             TerrainEdit::RemoveChunk { chunk, .. } => {
                 entry.changed_chunks.insert(chunk.coord());
+                entry
+                    .brush_changes
+                    .heights
+                    .insert(chunk.coord(), engine_terrain::GridRect::new(0, 0, 257, 257));
             }
             TerrainEdit::SetManifest { .. } | TerrainEdit::RemoveLayer { .. } => {
                 entry.manifest_render_dirty = true;

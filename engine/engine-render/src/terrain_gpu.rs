@@ -1096,6 +1096,14 @@ impl Renderer {
         Ok(())
     }
 
+    /// Returns reusable chunk slots after reclaiming completed frame/upload work.
+    pub fn terrain_free_chunk_slots(&mut self, id: TerrainId) -> Result<usize, RenderError> {
+        let frame = self.completed_frame_generation;
+        let upload = self.completed_upload_serial;
+        let terrain = self.terrain_resource_mut(id)?;
+        Ok(terrain.slots.free_after_reclaim(frame, upload))
+    }
+
     pub fn set_terrain_chunks(
         &mut self,
         id: TerrainId,

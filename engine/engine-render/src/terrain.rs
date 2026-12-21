@@ -1793,6 +1793,11 @@ impl TerrainSlotPool {
         self.free.len()
     }
 
+    pub fn free_after_reclaim(&mut self, frame: u64, upload: u64) -> usize {
+        self.reclaim(frame, upload);
+        self.free_count()
+    }
+
     pub fn reclaim(&mut self, completed_frame_serial: u64, completed_upload_serial: u64) {
         let mut pending = Vec::with_capacity(self.retired.len());
         for retired in self.retired.drain(..) {
@@ -2011,6 +2016,21 @@ mod tests {
     const TEST_ALBEDO: [u8; 4] = [128, 128, 255, 255];
     const TEST_NORMAL: [u8; 4] = [128, 128, 255, 255];
     const TEST_HEIGHT: [u8; 1] = [128];
+
+    #[test]
+    fn free_slot_query_only_reclaims_completed_work() {
+        let mut slots = TerrainSlotPool::new(3);
+        slots.set_group(&[[0, 0]], 1, 1, || Ok(())).unwrap();
+        slots.set_group(&[[0, 0]], 4, 5, || Ok(())).unwrap();
+        let active = slots.active_slot([0, 0]);
+        assert_eq!(slots.free_after_reclaim(4, 0), 1);
+        assert_eq!(slots.free_after_reclaim(3, 5), 1);
+        assert_eq!(slots.free_after_reclaim(4, 5), 2);
+        assert_eq!(slots.active_slot([0, 0]), active);
+        let snapshot = slots.clone();
+        assert_eq!(slots.free_after_reclaim(4, 5), 2);
+        assert_eq!(slots, snapshot);
+    }
 
     #[test]
     fn terrain_frame_validation_checks_ids_and_finite_origins() {

@@ -149,6 +149,33 @@ pub fn terrain_publish_group(terrain: &Terrain, changed: &[ChunkCoord]) -> Vec<C
     group.into_iter().collect()
 }
 
+/// Selects loaded chunks whose upload data intersects changed height/weight regions.
+/// Rectangles use global grid coordinates and exclusive maxima. Foliage has no GPU data.
+pub fn terrain_publish_regions(
+    terrain: &Terrain,
+    heights: impl IntoIterator<Item = engine_terrain::GridRect>,
+    weights: impl IntoIterator<Item = ChunkCoord>,
+) -> Vec<ChunkCoord> {
+    let mut group: BTreeSet<_> = weights
+        .into_iter()
+        .filter(|coord| terrain.chunk(*coord).is_some())
+        .collect();
+    for rect in heights {
+        for &coord in &terrain.desc().chunks {
+            let x = i64::from(coord.x) * CHUNK_CELLS as i64;
+            let z = i64::from(coord.z) * CHUNK_CELLS as i64;
+            if rect.min_x <= x + 257
+                && rect.max_x > x - 1
+                && rect.min_z <= z + 257
+                && rect.max_z > z - 1
+            {
+                group.insert(coord);
+            }
+        }
+    }
+    group.into_iter().collect()
+}
+
 /// Resamples every decoded layer map to the maximum width and height across all maps.
 pub fn terrain_layer_maps(layers: &[TerrainLayerImages<'_>]) -> Result<TerrainLayerMaps, String> {
     if layers.is_empty() {
@@ -382,6 +409,89 @@ mod tests {
 
     fn image(size: [u32; 2], rgba: &[u8]) -> TerrainImage<'_> {
         TerrainImage { size, rgba }
+    }
+
+    #[test]
+    fn foliage_changes_do_not_change_upload_data() {
+        let coord = ChunkCoord::new(-1, 0);
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "ground.png")]);
+        desc.chunks = vec![coord];
+        desc.foliage_types
+            .push(engine_terrain::TerrainFoliageType::new(0, "grass"));
+        let mut terrain = Terrain::new(desc).unwrap();
+        let before = terrain_chunk_data(&terrain, coord).unwrap();
+        terrain
+            .set_foliage(
+                -256,
+                0,
+                engine_terrain::FoliageCell {
+                    type_id: 0,
+                    density: 200,
+                },
+            )
+            .unwrap();
+        assert_eq!(terrain_chunk_data(&terrain, coord).unwrap(), before);
+        assert!(super::terrain_publish_regions(&terrain, [], []).is_empty());
+    }
+
+    #[test]
+    fn region_groups_match_changed_uploads() {
+        for origin in [0, -2] {
+            for missing in [false, true] {
+                let center = ChunkCoord::new(origin, origin);
+                let mut desc = TerrainDesc::new(vec![
+                    TerrainLayer::new(0, "ground", "ground.png"),
+                    TerrainLayer::new(1, "paint", "paint.png"),
+                ]);
+                desc.chunks = (-1..=1)
+                    .flat_map(|z| (-1..=1).map(move |x| ChunkCoord::new(origin + x, origin + z)))
+                    .filter(|c| !missing || *c == center)
+                    .collect();
+                let terrain = Terrain::new(desc).unwrap();
+                let baseline = terrain
+                    .desc()
+                    .chunks
+                    .iter()
+                    .map(|&c| (c, terrain_chunk_data(&terrain, c).unwrap()))
+                    .collect::<Vec<_>>();
+                for x in [0, 1, 2, 254, 255, 256] {
+                    for z in [0, 1, 2, 254, 255, 256] {
+                        let gx = i64::from(origin) * 256 + x;
+                        let gz = i64::from(origin) * 256 + z;
+                        let mut edited = terrain.clone();
+                        edited.set_height_q(gx, gz, 10).unwrap();
+                        let expected = baseline
+                            .iter()
+                            .filter_map(|(c, data)| {
+                                (*data != terrain_chunk_data(&edited, *c).unwrap()).then_some(*c)
+                            })
+                            .collect::<std::collections::BTreeSet<_>>();
+                        let actual = super::terrain_publish_regions(
+                            &edited,
+                            [GridRect::new(gx, gz, gx + 1, gz + 1)],
+                            [],
+                        )
+                        .into_iter()
+                        .collect::<std::collections::BTreeSet<_>>();
+                        assert_eq!(actual, expected, "{origin} {missing} {x} {z}");
+                        edited = terrain.clone();
+                        edited.set_layer_weight(gx, gz, 1, 128).unwrap();
+                        let mut expected = baseline
+                            .iter()
+                            .filter_map(|(c, data)| {
+                                (*data != terrain_chunk_data(&edited, *c).unwrap()).then_some(*c)
+                            })
+                            .collect::<Vec<_>>();
+                        expected.sort();
+                        assert_eq!(
+                            super::terrain_publish_regions(&edited, [], expected.clone()),
+                            expected
+                        );
+                    }
+                }
+                assert!(super::terrain_publish_regions(&terrain, [], []).is_empty());
+            }
+        }
     }
 
     #[test]

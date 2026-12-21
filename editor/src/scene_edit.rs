@@ -4622,7 +4622,10 @@ mod tests {
                 if std::mem::take(&mut self.fail_next) {
                     return Err("recreation failed");
                 }
-                Ok(entry.terrain().clone())
+                Ok(crate::terrain_edit::TerrainPublication::Published {
+                    resource: entry.terrain().clone(),
+                    complete: true,
+                })
             });
             if let Ok(Some(resource)) = result {
                 self.published = Some(resource);
@@ -4880,7 +4883,14 @@ mod tests {
         scene.commit_terrain_stroke();
         let before = stroke_bytes(&scene, slot);
         let entry = scene.terrains.iter_mut().next().unwrap();
-        entry.sync_render(None, |_| Ok::<_, String>(())).unwrap();
+        entry
+            .sync_render(None, |_| {
+                Ok::<_, String>(crate::terrain_edit::TerrainPublication::Published {
+                    resource: (),
+                    complete: true,
+                })
+            })
+            .unwrap();
         let revision = entry.revision();
         scene
             .remove_terrain_foliage_type_by_path("Terrain.rveterrain", 0)
@@ -4898,7 +4908,12 @@ mod tests {
         let entry = scene.terrains.iter_mut().next().unwrap();
         assert!(
             entry
-                .sync_render(Some(revision), |_| Err::<(), _>("foliage must not publish"))
+                .sync_render(Some(revision), |_| Err::<
+                    crate::terrain_edit::TerrainPublication<()>,
+                    _,
+                >(
+                    "foliage must not publish"
+                ))
                 .unwrap()
                 .is_none()
         );

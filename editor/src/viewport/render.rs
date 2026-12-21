@@ -47,7 +47,8 @@ use engine_scene::{CubeLut, PostProcessSettings};
 use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
 use engine_scene_render::{
     TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMaps, particle_emitter_desc,
-    terrain_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_render_desc,
+    terrain_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_publish_regions,
+    terrain_render_desc,
 };
 use engine_terrain::{ChunkCoord, Terrain};
 use glam::{Mat3, Mat4, Vec3};
@@ -109,6 +110,9 @@ struct GpuTerrain<Id> {
     id: Id,
     chunks: BTreeSet<ChunkCoord>,
     revision: u64,
+    capacity: u32,
+    target_revision: u64,
+    pending: BTreeSet<ChunkCoord>,
 }
 
 trait TerrainResourcePublisher {
@@ -126,6 +130,7 @@ trait TerrainResourcePublisher {
         removed: &[[i32; 2]],
         chunks: &[TerrainChunkBuffers],
     ) -> Result<(), RenderError>;
+    fn free_slots(&mut self, id: Self::Id) -> Result<usize, RenderError>;
     fn destroy(&mut self, id: Self::Id) -> Result<(), RenderError>;
 }
 
@@ -133,6 +138,7 @@ fn terrain_capacity(chunk_count: usize) -> u32 {
     chunk_count
         .saturating_mul(2)
         .saturating_add(18)
+        .max(chunk_count.saturating_add(48))
         .min(MAX_TERRAIN_CHUNKS) as u32
 }
 
@@ -173,6 +179,10 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         } else {
             self.renderer.remove_terrain_chunks(id, removed, &inputs)
         }
+    }
+
+    fn free_slots(&mut self, id: TerrainId) -> Result<usize, RenderError> {
+        self.renderer.terrain_free_chunk_slots(id)
     }
 
     fn destroy(&mut self, id: TerrainId) -> Result<(), RenderError> {
@@ -259,7 +269,8 @@ fn publish_terrain<P: TerrainResourcePublisher>(
     entry: &EditorTerrain,
     previous: Option<&GpuTerrain<P::Id>>,
     log: &mut ConsoleLog,
-) -> Result<GpuTerrain<P::Id>, RenderError> {
+) -> Result<crate::terrain_edit::TerrainPublication<GpuTerrain<P::Id>>, RenderError> {
+    use crate::terrain_edit::TerrainPublication;
     let terrain = entry.terrain();
     let chunks = terrain
         .desc()
@@ -273,40 +284,110 @@ fn publish_terrain<P: TerrainResourcePublisher>(
         )));
     }
     let revision = entry.revision();
-    let mut capacity = terrain_capacity(chunks.len());
+    let capacity = terrain_capacity(chunks.len());
     let mut publish_error = None;
-    if let Some(old) = previous.filter(|_| !entry.manifest_render_dirty()) {
+    if let Some(old) = previous.filter(|old| {
+        !entry.manifest_render_dirty()
+            && (old.chunks.len() >= chunks.len()
+                || old.capacity as usize >= chunks.len().saturating_add(16).min(1024))
+    }) {
         let removed = old
             .chunks
             .difference(&chunks)
             .map(|coord| [coord.x, coord.z])
             .collect::<Vec<_>>();
         let changed = entry.changed_chunks().iter().copied().collect::<Vec<_>>();
-        let group = terrain_publish_group(terrain, &changed);
-        let buffers = terrain_chunk_buffers(terrain, group).map_err(RenderError::InvalidTerrain)?;
+        let mut group = old.pending.clone();
+        if old.target_revision != revision {
+            let changes = entry.brush_changes();
+            let topology = changed
+                .iter()
+                .copied()
+                .filter(|coord| {
+                    !changes.heights.contains_key(coord) && !changes.weights.contains_key(coord)
+                })
+                .collect::<Vec<_>>();
+            group.extend(terrain_publish_group(terrain, &topology));
+            let heights = changes.heights.iter().map(|(coord, rect)| {
+                let x = i64::from(coord.x) * 256;
+                let z = i64::from(coord.z) * 256;
+                engine_terrain::GridRect::new(
+                    x + rect.min_x,
+                    z + rect.min_z,
+                    x + rect.max_x,
+                    z + rect.max_z,
+                )
+            });
+            group.extend(terrain_publish_regions(
+                terrain,
+                heights,
+                changes.weights.keys().copied(),
+            ));
+        }
+        if old.target_revision != revision {
+            group.extend(terrain_publish_group(
+                terrain,
+                &old.chunks
+                    .symmetric_difference(&chunks)
+                    .copied()
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        group.retain(|coord| chunks.contains(coord));
+        let batch = group.iter().copied().take(16).collect::<Vec<_>>();
+        // Topology edits remain available even when a copy-on-write group cannot
+        // ever fit beside the live chunks. Retired slots alone only defer below.
+        if old.chunks != chunks && chunks.len().saturating_add(batch.len()) > old.capacity as usize
+        {
+            return recreate_terrain(publisher, entry, previous, log, chunks, capacity).map(
+                |resource| TerrainPublication::Published {
+                    resource,
+                    complete: true,
+                },
+            );
+        }
+        if publisher.free_slots(old.id)? < batch.len() {
+            return Ok(TerrainPublication::Deferred);
+        }
+        let mut published_chunks = old.chunks.clone();
+        published_chunks.retain(|coord| chunks.contains(coord));
+        for coord in &batch {
+            group.remove(coord);
+            published_chunks.insert(*coord);
+        }
+        let buffers = terrain_chunk_buffers(terrain, batch).map_err(RenderError::InvalidTerrain)?;
         if (!removed.is_empty() || !buffers.is_empty())
             && let Err(error) = publisher.publish(old.id, &removed, &buffers)
         {
             log.warn(format!("{}: {error}", entry.path()));
             publish_error = Some(error);
-            capacity = terrain_capacity(chunks.len() + buffers.len());
         } else {
-            return Ok(GpuTerrain {
-                id: old.id,
-                chunks,
-                revision,
+            let complete = group.is_empty();
+            return Ok(TerrainPublication::Published {
+                resource: GpuTerrain {
+                    id: old.id,
+                    chunks: published_chunks,
+                    revision: if complete { revision } else { old.revision },
+                    capacity: old.capacity,
+                    target_revision: revision,
+                    pending: group,
+                },
+                complete,
             });
         }
     }
 
-    recreate_terrain(publisher, entry, previous, log, chunks, capacity).map_err(|error| {
-        match publish_error {
+    recreate_terrain(publisher, entry, previous, log, chunks, capacity)
+        .map(|resource| TerrainPublication::Published {
+            resource,
+            complete: true,
+        })
+        .map_err(|error| match publish_error {
             Some(first) => RenderError::InvalidTerrain(format!(
                 "Публикация тирейна — {first}. Пересоздание ресурса — {error}"
             )),
             None => error,
-        }
-    })
+        })
 }
 
 fn recreate_terrain<P: TerrainResourcePublisher>(
@@ -335,6 +416,9 @@ fn recreate_terrain<P: TerrainResourcePublisher>(
         id,
         chunks,
         revision: entry.revision(),
+        capacity,
+        target_revision: entry.revision(),
+        pending: BTreeSet::new(),
     })
 }
 
@@ -5498,6 +5582,8 @@ range = 10
         capacities: Vec<u32>,
         destroyed: Vec<usize>,
         free: usize,
+        groups: Vec<usize>,
+        uploaded: std::collections::BTreeMap<[i32; 2], TerrainChunkBuffers>,
         fail_create: bool,
         fail_publish: Option<usize>,
     }
@@ -5525,14 +5611,21 @@ range = 10
             _: &[[i32; 2]],
             chunks: &[TerrainChunkBuffers],
         ) -> Result<(), RenderError> {
+            self.groups.push(chunks.len());
             if self.fail_publish == Some(id) {
                 return Err(RenderError::InvalidTerrain("publish failed".into()));
             }
+            self.uploaded
+                .extend(chunks.iter().map(|c| (c.coord, c.clone())));
             self.free = self
                 .free
                 .checked_sub(chunks.len())
                 .ok_or_else(|| RenderError::InvalidTerrain("capacity exhausted".into()))?;
             Ok(())
+        }
+
+        fn free_slots(&mut self, _: usize) -> Result<usize, RenderError> {
+            Ok(self.free)
         }
 
         fn destroy(&mut self, id: usize) -> Result<(), RenderError> {
@@ -5617,7 +5710,7 @@ range = 10
                 .contains("create failed")
         );
         assert_eq!(test.publisher.destroyed, [1]);
-        assert_eq!(test.publisher.capacities, [20, 20]);
+        assert_eq!(test.publisher.capacities, [49, 49]);
     }
 
     #[test]
@@ -5658,7 +5751,7 @@ range = 10
         assert!(test.publisher.destroyed.is_empty());
         test.publisher.fail_create = false;
         test.sync();
-        assert_eq!(test.publisher.capacities, [20, 20]);
+        assert_eq!(test.publisher.capacities, [49, 49]);
         test.terrains.iter_mut().next().unwrap().retry_render();
         test.sync();
         assert_eq!(draws(&test, &instances), [3, 3]);
@@ -5671,50 +5764,187 @@ range = 10
         let mut test = TerrainTest::new();
         for _ in 0..50 {
             test.replace_chunk();
-            assert_eq!(test.publisher.free, 18);
+            assert_eq!(test.publisher.free, 47);
             test.publisher.free += 1;
         }
-        assert_eq!(test.publisher.capacities, [20]);
+        assert_eq!(test.publisher.capacities, [49]);
         assert!(test.publisher.destroyed.is_empty());
     }
 
     #[test]
-    fn exhausted_slots_trigger_recreation() {
+    fn deferred_brush_and_undo_publish_latest_cpu_data() {
         let mut test = TerrainTest::new();
-        for _ in 0..20 {
-            test.replace_chunk();
+        let coord = ChunkCoord::new(0, 0);
+        let before = test.terrains.by_slot(0).unwrap().terrain().clone();
+        let mut after = before.clone();
+        after.set_height_q(10, 10, 200).unwrap();
+        let mut changes = crate::terrain_brush::Changes::default();
+        changes
+            .heights
+            .insert(coord, engine_terrain::GridRect::new(10, 10, 11, 11));
+        let edit = crate::terrain_edit::TerrainEdit::Stroke {
+            slot: 0,
+            before: vec![(coord, before.chunk(coord).unwrap().encode().unwrap())],
+            after: vec![(coord, after.chunk(coord).unwrap().encode().unwrap())],
+            changes,
+        };
+        test.publisher.free = 0;
+        test.terrains.apply_edit(&edit, true).unwrap();
+        for _ in 0..3 {
+            test.sync();
         }
-        assert_eq!(test.publisher.capacities, [20, 22]);
-        assert_eq!(test.publisher.destroyed, [1]);
-        assert_eq!(terrain_capacity(503), 1024);
-        assert_eq!(terrain_capacity(MAX_TERRAIN_CHUNKS), 1024);
+        test.terrains.apply_edit(&edit, false).unwrap();
+        test.sync();
+        test.terrains.apply_edit(&edit, true).unwrap();
+        test.sync();
+        test.publisher.free = 16;
+        test.sync();
+        assert_eq!(
+            test.publisher.uploaded[&[0, 0]],
+            terrain_chunk_data(&after, coord).unwrap()
+        );
+        assert_eq!(test.publisher.capacities, [49]);
+        assert!(test.publisher.destroyed.is_empty());
+        assert!(test.terrains.by_slot(0).unwrap().render_error().is_none());
+        assert!(
+            test.terrains
+                .by_slot(0)
+                .unwrap()
+                .brush_changes()
+                .heights
+                .is_empty()
+        );
     }
 
     #[test]
-    fn failed_recreation_keeps_cpu_edit_and_next_change_retries_after_reclaim() {
+    fn topology_recreates_when_live_chunks_leave_no_room_for_the_group() {
+        let mut test = TerrainTest::new();
+        test.resources
+            .get_mut(&(test.terrains.registry_id, 0))
+            .unwrap()
+            .capacity = 2;
+        test.publisher.free = 0;
+        test.terrains
+            .apply_edit(
+                &crate::terrain_edit::TerrainEdit::AddChunk {
+                    slot: 0,
+                    coord: ChunkCoord::new(1, 0),
+                },
+                true,
+            )
+            .unwrap();
+        test.sync();
+        assert_eq!(test.publisher.capacities, [49, 50]);
+        assert_eq!(test.publisher.destroyed, [1]);
+        assert!(
+            test.terrains
+                .by_slot(0)
+                .unwrap()
+                .changed_chunks()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn large_updates_publish_in_successive_frames() {
+        let mut test = TerrainTest::new();
+        for x in 1..=20 {
+            test.terrains
+                .apply_edit(
+                    &crate::terrain_edit::TerrainEdit::AddChunk {
+                        slot: 0,
+                        coord: ChunkCoord::new(x, 0),
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+        test.sync();
+        assert_eq!(test.publisher.groups, [1, 16]);
+        assert!(
+            !test
+                .terrains
+                .by_slot(0)
+                .unwrap()
+                .changed_chunks()
+                .is_empty()
+        );
+        test.sync();
+        assert_eq!(test.publisher.groups, [1, 16, 5]);
+        assert!(
+            test.terrains
+                .by_slot(0)
+                .unwrap()
+                .changed_chunks()
+                .is_empty()
+        );
+        test.sync();
+        assert_eq!(test.publisher.groups, [1, 16, 5]);
+        assert_eq!(test.publisher.capacities, [49]);
+    }
+
+    #[test]
+    fn deferred_changes_and_undo_are_published_on_retry() {
         let mut test = TerrainTest::new();
         test.publisher.free = 0;
-        test.publisher.fail_publish = Some(2);
         let edit = crate::terrain_edit::TerrainEdit::AddChunk {
             slot: 0,
             coord: ChunkCoord::new(1, 0),
         };
         test.terrains.apply_edit(&edit, true).unwrap();
         test.sync();
-        let entry = test.terrains.by_slot(0).unwrap();
-        let warning = entry.render_error().unwrap();
-        assert!(warning.contains("capacity exhausted"));
-        assert!(warning.contains("publish failed"));
-        assert_eq!(test.resources[&(test.terrains.registry_id, 0)].id, 1);
-        assert!(entry.is_dirty());
-        assert!(entry.terrain().chunk(ChunkCoord::new(1, 0)).is_some());
-        assert_eq!(test.publisher.capacities, [20, 26]);
-        assert_eq!(test.publisher.destroyed, [2]);
-        test.publisher.free = 19;
+        test.sync();
         test.terrains.apply_edit(&edit, false).unwrap();
         test.sync();
         assert!(test.terrains.by_slot(0).unwrap().render_error().is_none());
-        assert_eq!(test.publisher.free, 18);
-        assert_eq!(test.publisher.capacities, [20, 26]);
+        test.publisher.free = 16;
+        test.sync();
+        assert!(
+            test.terrains
+                .by_slot(0)
+                .unwrap()
+                .changed_chunks()
+                .is_empty()
+        );
+        assert_eq!(
+            test.resources[&(test.terrains.registry_id, 0)].chunks.len(),
+            1
+        );
+        assert!(test.publisher.destroyed.is_empty());
+    }
+
+    #[test]
+    fn permanent_capacity_limit_disables_only_surface_brushes() {
+        assert!(crate::terrain_edit::surface_brushes_available(1008));
+        assert!(!crate::terrain_edit::surface_brushes_available(1009));
+        assert!(!crate::terrain_edit::surface_brushes_available(1024));
+    }
+
+    #[test]
+    fn exhausted_slots_defer_and_retry_without_user_action() {
+        let mut test = TerrainTest::new();
+        test.publisher.free = 0;
+        let previous = test.resources[&(test.terrains.registry_id, 0)].revision;
+        for _ in 0..3 {
+            test.replace_chunk();
+            assert!(test.terrains.by_slot(0).unwrap().render_error().is_none());
+            assert_eq!(
+                test.resources[&(test.terrains.registry_id, 0)].revision,
+                previous
+            );
+        }
+        test.publisher.free = 16;
+        test.sync();
+        assert_eq!(test.publisher.capacities, [49]);
+        assert!(test.publisher.destroyed.is_empty());
+        assert!(
+            test.terrains
+                .by_slot(0)
+                .unwrap()
+                .changed_chunks()
+                .is_empty()
+        );
+        assert_eq!(terrain_capacity(503), 1024);
+        assert_eq!(terrain_capacity(MAX_TERRAIN_CHUNKS), 1024);
     }
 }
