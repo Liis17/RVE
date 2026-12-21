@@ -1,4 +1,5 @@
-//! Deterministic CPU reference for the future compute pipeline (no GPU allocation).
+//! Deterministic CPU reference and scatter shader ABI (no GPU allocation).
+pub mod scatter;
 use crate::{Frustum, RenderError, TerrainChunkData};
 
 pub const CANDIDATE_BUDGET: u32 = 1_048_576;

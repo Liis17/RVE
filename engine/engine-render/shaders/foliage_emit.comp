@@ -1,0 +1,45 @@
+#version 450
+// FOLIAGE_SHARED
+layout(local_size_x=64) in;
+void main() {
+    uint tile=gl_GlobalInvocationID.x;
+    if (tile>=min(push.counts.x,FOLIAGE_MAX_TILES)) return;
+    uvec4 range=ranges.values[tile];
+    if (range.y==0u) return;
+    Tile t=tiles.values[tile];
+    uint output_index=range.x;
+    for (uint c=0u;c<FOLIAGE_TILE_CELLS*FOLIAGE_TILE_CELLS;++c) {
+        uvec2 cell=tile_cell(t,c);
+        uvec2 entry=map_cell(t,cell);
+        uint n=count_cell(t,cell,entry);
+        if (n==0u) continue;
+        FoliageType ty=types.values[entry.x];
+        uint seed=cell_seed(t,cell,entry.x);
+        vec4 h=vec4(height_at(t,cell),height_at(t,cell+uvec2(1u,0u)),
+                    height_at(t,cell+uvec2(0u,1u)),height_at(t,cell+uvec2(1u,1u)));
+        for (uint i=0u;i<n;++i) {
+            // Defensive bound also preserves the capped CPU count contract.
+            if (output_index>=range.x+range.y) return;
+            uint stable=hash_word(seed ^ hash_word(i));
+            vec2 uv=vec2(unit_hash(stable ^ 1u),unit_hash(stable ^ 2u));
+            float y,dx,dz;
+            if (uv.x>=uv.y) {
+                y=h.x*(1.0-uv.x)+h.w*uv.y+h.y*(uv.x-uv.y); dx=h.y-h.x; dz=h.w-h.y;
+            } else {
+                y=h.x*(1.0-uv.y)+h.z*(uv.y-uv.x)+h.w*uv.x; dx=h.w-h.z; dz=h.z-h.x;
+            }
+            vec3 normal=normalize(vec3(-dx,push.origin_cell.w,-dz));
+            // Explicit round matches the CPU reference, including negative ties.
+            vec2 packed=sign(normal.xz)*floor(abs(normal.xz)*32767.0+vec2(0.5));
+            uint normal_bits=(uint(int(packed.x)) & 65535u) | ((uint(int(packed.y)) & 65535u)<<16u);
+            vec2 xz=push.origin_cell.xz+(vec2(t.coord)*256.0+vec2(cell)+uv)*push.origin_cell.w;
+            Instance instance;
+            instance.position=vec3(xz.x,push.origin_cell.y+y,xz.y);
+            instance.yaw=ty.flags.y!=0u ? unit_hash(stable ^ 3u)*6.283185307179586 : 0.0;
+            instance.scale=ty.density_scale_distance.y+unit_hash(stable ^ 4u)*(ty.density_scale_distance.z-ty.density_scale_distance.y);
+            instance.normal=normal_bits; instance.type_id=entry.x; instance.stable_id=stable;
+            candidates.values[output_index]=instance;
+            ++output_index;
+        }
+    }
+}

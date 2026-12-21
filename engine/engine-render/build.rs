@@ -27,6 +27,24 @@ type ShaderBuild = (
 
 const SHADERS: &[ShaderBuild] = &[
     (
+        "foliage_count.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "foliage_count.comp.spv",
+    ),
+    (
+        "foliage_prefix.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "foliage_prefix.comp.spv",
+    ),
+    (
+        "foliage_emit.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "foliage_emit.comp.spv",
+    ),
+    (
         "equirect_to_cube.comp",
         naga::ShaderStage::Compute,
         &[],
@@ -341,6 +359,16 @@ fn main() {
         println!("cargo::rerun-if-changed={}", path.display());
         let source = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("не удалось прочитать {}: {error}", path.display()));
+        let source = if name.starts_with("foliage_") {
+            let shared_path = "shaders/foliage_scatter.glsl";
+            println!("cargo::rerun-if-changed={shared_path}");
+            source.replace(
+                "// FOLIAGE_SHARED",
+                &fs::read_to_string(shared_path).expect("foliage scatter ABI"),
+            )
+        } else {
+            source
+        };
         let mut shader_options = glsl::Options::from(stage);
         shader_options.defines.extend(
             defines

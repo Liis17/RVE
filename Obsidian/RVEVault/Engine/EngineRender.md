@@ -349,4 +349,11 @@ Renderer рисует тирейн из чанков, которые получ�
 
 `Instance` — repr(C), 32 байта без padding: position float3 (0), yaw f32 (12), scale f32 (16), normal u32 (20: два snorm16 x/z с положительным y), type_id u32 (24), stable_id u32 (28). Сериализация эталона little-endian. Stable id — hash(global_cell, type, ordinal). Bounds типа дают консервативную сферу с максимальным scale, запасом align и wind_bend · strength · (1+gust_strength); AABB поверхности тайла расширяется на этот радиус. Cull использует сферу в frustum, дистанции камеры и сфере света. CPU-отбор тайлов использует расширенные bounds. Арена индексов ограничена 4 × бюджет; диапазоны идут по проходу (основной, каскады, локальные), затем type id; parts типа используют один диапазон. Переполнение сохраняет детерминированный префикс.
 
-`Frame.wind: Wind` пока передаётся потребителями как Default (strength 0; direction 0, gust_strength 0, gust_frequency 0.5). GPU-шейдеров растительности и ветра пока нет; temporal state появится вместе с GPU-конвейером.
+`Frame.wind: Wind` пока передаётся потребителями как Default (strength 0; direction 0, gust_strength 0, gust_frequency 0.5). Шейдеры scatter описаны ниже; runtime-dispatch, ветер GPU и temporal state пока не подключены.
+
+
+### Растительность: scatter
+
+`foliage_count.comp`, `foliage_prefix.comp`, `foliage_emit.comp` компилируются naga вместе с остальными шейдерами. Общий `foliage_scatter.glsl` задаёт set 0: карта RG8_UINT, высоты R16_UINT, sampler, затем storage-буферы тайлов, типов (индекс id), диапазонов, кандидатов и счётчиков. Высота восстанавливается из base опубликованного слоя. Host ABI и размеры находятся в `terrain_foliage/scatter.rs`: push constants 48 Б, тайл 32 Б, тип 32 Б, диапазон 16 Б; кандидаты 32 MiB, до 65 536 тайлов. Count и emit обрабатывают один тайл на invocation в порядке ячейка/номер; prefix выполняется одним invocation с насыщаемым dropped и отбрасыванием всего хвоста после первого переполнения.
+
+Это подготовленные шейдеры и ABI: runtime-пайплайны, выделение буферов по (frame_slot, view), dispatch, retire, статистика и граница профайлера ещё не подключены. Sandbox использует прежний путь, scatter не выполняется. Соответствие GPU-результата CPU-эталону пока не проверялось на устройстве.
