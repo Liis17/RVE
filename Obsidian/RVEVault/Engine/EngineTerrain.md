@@ -4,7 +4,7 @@ Parent: [[Index]]
 
 ## Назначение
 
-`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; потребители — `engine-physics` (форма heightfield, см. [[Engine/EnginePhysics]]), `sandbox` (сцена `--scene terrain`), `engine-scene-render` (перевод чанков и материалов в renderer types), `engine-runtime` (загрузка сцены) и `rve-build` (проверка и упаковка ресурсов). Версию `0.2.0` публикует `engine_terrain::VERSION`.
+`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; потребители — `engine-physics` (форма heightfield, см. [[Engine/EnginePhysics]]), `sandbox` (сцена `--scene terrain`), `engine-scene-render` (перевод чанков и материалов в renderer types), `engine-runtime` (загрузка сцены и подготовка физики), `rve-editor` (CPU-registry и снимок для Play) и `rve-build` (проверка и упаковка ресурсов). Версию `0.2.0` публикует `engine_terrain::VERSION`.
 
 ## Источники
 
@@ -18,7 +18,7 @@ Parent: [[Index]]
 
 ## Зависимости и взаимодействия
 
-Крейт зависит от `engine-files` (`VirtualPath`), glam, serde, toml и zstd. Он не зависит от других крейтов workspace. Renderer `engine-terrain` не импортирует и получает срезы от вызывающей стороны.
+Крейт зависит от `engine-files` (`VirtualPath`), glam, serde, toml и zstd. От сцены, renderer и физики он не зависит. Renderer `engine-terrain` не импортирует и получает срезы от вызывающей стороны.
 
 ## Публичные контракты
 
@@ -66,3 +66,7 @@ Parent: [[Index]]
 - Фаза 3: сцена хранит ссылку на `.rveterrain`; runtime загружает каждый уникальный ресурс, его чанки и карты слоёв, проверяет швы и создаёт общий GPU-ресурс на путь. Headless загружает те же CPU-данные без GPU. `rve-build` проверяет манифест, чанки и PNG и пакует зависимости вместе с владельцем; renderer по-прежнему получает срезы через `engine-scene-render`.
 - Фаза 10: camera-relative координаты. До неё `Terrain` и renderer работают в мировых f32 (см. [[Engine/EngineRender]], раздел «Тирейн»).
 - Граница: `engine-render` не зависит от `engine-terrain`. Данные идут `Terrain` → вызывающая сторона → renderer.
+
+## Физика и демо
+
+Контракт heightfield и тел-чанков описан в [[Engine/EnginePhysics]]. Runtime и headless server готовят формы из загруженных CPU-данных, Play редактора берёт стартовый снимок из `EditorTerrains`, а последующие сцены — с диска. Обновление CPU-данных во время Play не перестраивает физику. `examples/demo-game/Assets/terrain/hills.rveterrain` содержит сетку 2×2 чанка с шагом 0.25 м; `.chunks` закодированы через `TerrainChunk::encode`, высоты записаны общим `Terrain::write_heights_meters`, поэтому общие вершины совпадают. Сцена `scenes/terrain.rvescene` размещает сетку в `[-64, 0, -64]`.

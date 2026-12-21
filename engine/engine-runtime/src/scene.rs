@@ -3513,13 +3513,61 @@ id = "camera"
             "/scenes/physics.rvescene",
             "/scenes/main.rvescene",
             "/scenes/second.rvescene",
+            "/scenes/terrain.rvescene",
         ] {
             let prepared = load_scene(&handle, &resources.assets, scene, true)
                 .unwrap_or_else(|error| panic!("{scene}: {error}"));
             let geometry = prepared.physics_geometry();
-            prepared
+            let (driver, sync) = prepared
                 .build_physics(&geometry, &PhysicsSettings::default())
                 .unwrap_or_else(|error| panic!("{scene}: {error}"));
+            if scene == "/scenes/terrain.rvescene" {
+                let ground = prepared.world.handle("terrain").unwrap();
+                assert_eq!(sync.terrain_bindings()[&ground].len(), 4);
+                assert_eq!(sync.bindings().len(), 6); // Four crates, ball and player.
+                assert_eq!(
+                    sync.bindings()
+                        .iter()
+                        .filter(|body| body.kind == BodyKind::Dynamic)
+                        .count(),
+                    5
+                );
+                let terrain = &prepared.render_assets.terrains["terrain/hills.rveterrain"].terrain;
+                let controller = prepared
+                    .world
+                    .object_by_id("player")
+                    .unwrap()
+                    .character_controller
+                    .as_ref()
+                    .unwrap();
+                let slope = |x: f64| {
+                    ((terrain.height_at(x, 56.0).unwrap() - terrain.height_at(x, 56.25).unwrap())
+                        / 0.25)
+                        .atan()
+                        .to_degrees()
+                };
+                assert!(slope(58.0) > 15.0 && slope(58.0) < f64::from(controller.max_slope_deg));
+                assert!(slope(70.0) > f64::from(controller.max_slope_deg));
+                assert!(terrain.height_at(84.0, 46.0).unwrap() > 6.9);
+                let snapshot = driver.world().query_snapshot().unwrap();
+                for x in [-0.1_f32, 0.1] {
+                    let ray = engine_physics::Ray::new(
+                        glam::Vec3::new(x, 30.0, -1.0),
+                        -glam::Vec3::Y,
+                        60.0,
+                    )
+                    .unwrap();
+                    let hit = snapshot
+                        .raycast(&ray, engine_physics::QueryFilter::default())
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(sync.object_for_body(hit.body), Some(ground));
+                    let height = terrain.height_at(f64::from(x) + 64.0, 63.0).unwrap();
+                    assert!((f64::from(hit.point.y) - height).abs() < 1e-4);
+                }
+                engine_script::ScriptHost::load(&prepared.world, scene, &prepared.sources, None)
+                    .unwrap();
+            }
         }
 
         let prepared =

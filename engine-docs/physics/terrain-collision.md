@@ -1,0 +1,187 @@
+# Terrain collision
+
+Terrain provides static collision for bodies, character controllers and physics queries in the player, headless server and embedded editor Play.
+
+## Concepts
+
+An active terrain object with `collides = true` creates one static body per chunk. Two objects referencing the same terrain each have their own bodies. Each body uses the object's collision layer and optional physical material. Collision follows the same two triangles per cell as the visible height surface, including the chunk's height base and the object's translation. Missing chunks have no surface.
+
+## Reference
+
+### Scene settings
+
+Use the [terrain component](../scenes/components.md#terrain) on a static root object with zero rotation and unit scale. Declare its `.rveterrain` and optional `.rvephysmat` in `[[assets]]`.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| `collides: bool` | `true` | Create chunk bodies; `false` leaves terrain visible without collision |
+| `physics_material: path` | absent | `.rvephysmat` for every chunk; absent means static and dynamic friction 0.5, bounciness 0 |
+| Object `layer: integer` | `0` | Collision matrix and query layer filters apply to every chunk |
+
+Terrain cannot also have `collider`, `rigid_body` or `character_controller`. It cannot be a prefab or use `keep_on_load`. Invalid combinations, unresolved materials and more than 4,096 active chunk bodies reject scene loading; player/server startup scene-load errors exit with code 2. Count bodies across all terrain objects, including repeated references. The editor's separate limit of 1,024 chunks per terrain still applies.
+
+Deactivating a terrain removes all its chunk bodies. Reactivation restores them from the prepared terrain data. If activation would exceed 4,096, that terrain object receives no bodies, other objects in the batch can activate, and a warning is logged. `collides = false` contributes zero bodies. A failed scene preparation retains the current scene.
+
+### Queries and callbacks
+
+Use the existing [Lua and Rust physics queries](scripting.md). Raycasts and shape casts return the terrain **object**, not a chunk identifier. Overlap arrays contain one entry per intersected body: the same terrain object can appear more than once at a seam. Collision callbacks also identify the terrain object. Setting `ignore` to that object excludes **all** of its chunks. Layer masks apply normally; terrain bodies are not triggers.
+
+Terrain has no collider component exposed by `get_collider` or `set_collider`; rigid-body commands cannot move it. Queries use the physics snapshot, so newly activated bodies become visible with a subsequent physics result. A query miss is `nil` in Lua or `Ok(None)` in Rust; overlap misses are empty arrays. Invalid input and geometry candidate/numerical limits report a query error rather than a partial result. See the query reference for each signature, options and errors.
+
+## Examples
+
+### Minimal colliding ground
+
+In the editor choose **GameObject → Terrain**, name it Ground, and save its asset. This creates `Assets/Ground.rveterrain`, its first chunk and layer PNG. Save the following as `Assets/scenes/terrain.rvescene`, add `/scenes/terrain.rvescene` to the project's scene list, and open it. The falling sphere needs no rendering model to exercise collision.
+
+```toml
+[[assets]]
+path = "/Ground.rveterrain"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "ground"
+static = true
+[objects.terrain]
+terrain = "/Ground.rveterrain"
+[[objects]]
+id = "ball"
+[objects.transform]
+position = [2.0, 3.0, 2.0]
+[objects.collider]
+shape = "sphere"
+radius = 0.5
+[objects.rigid_body]
+kind = "dynamic"
+mass = 1.0
+```
+
+Set `collides = false` below `terrain` and restart Play to let the ball fall through the visible ground. Restore `true` to enable collision again.
+
+### Shared ground material and a seam
+
+Add chunk `(1, 0)` to Ground in Inspector and save. Save this complete material as `Assets/ground.rvephysmat`:
+
+```toml
+static_friction = 0.7
+dynamic_friction = 0.6
+bounciness = 0.0
+```
+
+Save this scene as `Assets/scenes/seam.rvescene` and register it in the project. With Ground's default `cell_size = 1`, the seam is at X = 256. This scene creates two terrain bodies and a controller. Attach your movement script to `player` as described in [movement examples](scripting.md#examples).
+
+```toml
+[[assets]]
+path = "/Ground.rveterrain"
+[[assets]]
+path = "/ground.rvephysmat"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "ground"
+static = true
+[objects.terrain]
+terrain = "/Ground.rveterrain"
+collides = true
+physics_material = "/ground.rvephysmat"
+[[objects]]
+id = "player"
+[objects.transform]
+position = [255.5, 1.0, 2.0]
+[objects.character_controller]
+radius = 0.35
+height = 1.1
+max_slope_deg = 45.0
+use_gravity = true
+```
+
+### Minimal height probe: Lua and Rust
+
+For Lua save `Assets/scripts/terrain-probe.lua`. In either ground scene declare that script in `[[assets]]` and attach `[[objects.lite_scripts]]` with `path = "/scripts/terrain-probe.lua"` to `camera`.
+
+```lua
+local Probe = {}
+function Probe:on_start()
+  local hit = rve.physics.raycast({x=2,y=50,z=2}, {x=0,y=-1,z=0}, 100)
+  if hit then
+    rve.log_info(hit.object.id .. " height=" .. tostring(hit.point.y))
+  end
+end
+return Probe
+```
+
+Rust alternative: save as your script crate's `src/lib.rs`, build scripts, and attach `[[objects.heavy_scripts]]` with `name = "TerrainProbe"` to `camera`. Do not attach the Lua alternative as well unless both logs are desired. The crate uses the project's SDK dependency and build setup from [Rust scripts](../scripting/rust/README.md).
+
+```rust
+use rve_sdk::{Context, Params, Script};
+struct TerrainProbe;
+impl Script for TerrainProbe {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        if let Ok(Some(hit)) = ctx.physics().raycast([2.0, 50.0, 2.0], [0.0, -1.0, 0.0], 100.0) {
+            ctx.log_info(format!("Terrain height: {}", hit.point[1]));
+        }
+    }
+}
+fn create(_: &Params) -> Result<Box<dyn Script>, String> { Ok(Box::new(TerrainProbe)) }
+rve_sdk::export_scripts! { "TerrainProbe" => create, }
+```
+
+### Check a seam and exclude the entire ground: Lua and Rust
+
+Use the two-chunk scene above. Replace `terrain-probe.lua` with this script and attach it to `camera`. The small sphere intersects both flat chunk surfaces at the seam. The first log can include the same object twice; ignoring ground removes both entries. The downward cast reports ground.
+
+```lua
+local Probe = {}
+function Probe:on_start()
+  local ground = rve.find("ground")
+  local center = {x=256,y=0.1,z=2}
+  local hits = rve.physics.overlap_sphere(center, 0.5)
+  rve.log_info("Chunk hits: " .. tostring(#hits))
+  local ignored = rve.physics.overlap_sphere(center, 0.5, {ignore=ground})
+  rve.log_info("After ignoring ground: " .. tostring(#ignored))
+  local hit = rve.physics.sphere_cast({x=256,y=3,z=2}, 0.3, {x=0,y=-5,z=0})
+  if hit then rve.log_info("Cast: " .. hit.object.id) end
+end
+return Probe
+```
+
+Rust alternative: replace `src/lib.rs`, rebuild scripts and keep the `TerrainProbe` attachment.
+
+```rust
+use rve_sdk::{Context, Params, QueryOptions, Script};
+struct TerrainProbe;
+impl Script for TerrainProbe {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        let Some(ground) = ctx.find("ground") else { return };
+        let ignore = [ground];
+        let options = QueryOptions { ignore: &ignore, ..Default::default() };
+        let hits = ctx.physics().overlap_sphere([256.0, 0.1, 2.0], 0.5, QueryOptions::default());
+        let ignored = ctx.physics().overlap_sphere([256.0, 0.1, 2.0], 0.5, options);
+        if let (Ok(hits), Ok(ignored)) = (hits, ignored) {
+            ctx.log_info(format!("Chunk hits: {}; ignored: {}", hits.len(), ignored.len()));
+        }
+        if let Ok(Some(hit)) = ctx.physics().sphere_cast(
+            [256.0, 3.0, 2.0], 0.3, [0.0, -5.0, 0.0], 0.02, QueryOptions::default()
+        ) {
+            ctx.log_info(format!("Cast height: {}", hit.point[1]));
+        }
+    }
+}
+fn create(_: &Params) -> Result<Box<dyn Script>, String> { Ok(Box::new(TerrainProbe)) }
+rve_sdk::export_scripts! { "TerrainProbe" => create, }
+```
+
+## Pitfalls
+
+- Chunk seams use separate contact manifolds. They are not welded into one collision mesh; match all shared heights. Sphere contacts use the closest point on each triangle, including edges and vertices.
+- Sphere, box, capsule and convex hull can collide with terrain. Two nonconvex surfaces (terrain/terrain, terrain/triangle mesh or triangle mesh/triangle mesh) do not collide, including trigger pairs. A static triangle-mesh trigger above terrain can still detect convex bodies.
+- CCD tests translation against static/kinematic obstacles. It does not cover rotation, fast dynamic/dynamic pairs or triggers. An obstacle body already touching the moving body can be skipped by CCD; an adjacent terrain chunk is a separate obstacle body.
+- Large overlap shapes or sweeps over dense grids can exceed the budget of 16,384 candidate triangles per tested body pair and fail. Simulation can skip failed pairs and log degraded results. Reduce the query footprint or split the operation. Raycasts use grid traversal instead of the volume-query triangle budget.
+- Terrain collision is frozen when the scene is prepared. Editing terrain during Play does not rebuild its physics; Stop and restart. Embedded Play starts with the editor's CPU terrain data; scenes loaded later read disk assets.
+- Network scene compatibility checks do not hash chunk contents. Matching scene settings do not guarantee matching terrain data: distribute identical chunk files to all peers.
+
+## See also
+
+[Terrain format](../scenes/terrain.md) · [Simulation](simulation.md) · [Queries](scripting.md) · [Terrain Inspector](../editor/terrain-tools.md) · [Play](../editor/play-mode.md)

@@ -1,0 +1,156 @@
+# Four chunks at 0.25 m spacing. Gentle ramp: x=-6, z=-8 (20 degrees).
+# Steep ramp: x=6, z=-8 (60 degrees). Seams: world x=0 and z=0.
+
+[[assets]]
+path = "/models/shared-cube.fbx"
+
+[[assets]]
+path = "/cameras/default.camerasettings"
+
+[[assets]]
+path = "/scripts/player.lua"
+
+[[assets]]
+path = "/audio/jump.wav"
+
+[[assets]]
+path = "/materials/rubber.rvephysmat"
+
+[[assets]]
+path = "/terrain/hills.rveterrain"
+
+[[objects]]
+id = "sun"
+name = "Directional Light"
+[objects.transform]
+rotation = [-35.0, 30.0, 0.0]
+[objects.directional_light]
+color = [1.0, 0.95, 0.82]
+ambient = [0.18, 0.18, 0.2]
+shadows = true
+shadow_distance = 60.0
+shadow_cascades = 3
+
+[[objects]]
+id = "environment"
+name = "Environment"
+[objects.environment]
+intensity = 1.0
+skybox = true
+[objects.environment.procedural]
+zenith_color = [0.18, 0.32, 0.58]
+horizon_color = [0.68, 0.74, 0.82]
+ground_color = [0.12, 0.11, 0.10]
+sun_size_deg = 1.0
+sun_intensity = 1.0
+
+[[objects]]
+id = "terrain"
+name = "Terrain Hills"
+static = true
+[objects.transform]
+position = [-64.0, 0.0, -64.0]
+[objects.terrain]
+terrain = "/terrain/hills.rveterrain"
+collides = true
+
+[[objects]]
+id = "crate-a"
+name = "Crate A"
+[objects.transform]
+position = [1.5, 0.5, 1.0]
+scale = [0.5, 0.5, 0.5]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+[objects.rigid_body]
+kind = "dynamic"
+mass = 2.0
+
+[[objects]]
+id = "crate-b"
+name = "Crate B"
+[objects.transform]
+position = [2.6, 0.5, 1.0]
+scale = [0.5, 0.5, 0.5]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+[objects.rigid_body]
+kind = "dynamic"
+mass = 2.0
+
+[[objects]]
+id = "crate-c"
+name = "Crate C"
+[objects.transform]
+position = [2.05, 1.55, 1.0]
+scale = [0.5, 0.5, 0.5]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+[objects.rigid_body]
+kind = "dynamic"
+mass = 1.0
+
+[[objects]]
+id = "crate-d"
+name = "Crate D"
+[objects.transform]
+position = [-0.5, 0.5, 1.5]
+scale = [0.5, 0.5, 0.5]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+[objects.collider]
+half_extents = [1.0, 1.0, 1.0]
+[objects.rigid_body]
+kind = "dynamic"
+mass = 1.0
+
+[[objects]]
+id = "rubber-ball"
+name = "Rubber Ball"
+[objects.transform]
+position = [2.0, 4.0, -2.0]
+[objects.collider]
+shape = "sphere"
+radius = 0.5
+material = "/materials/rubber.rvephysmat"
+[objects.rigid_body]
+kind = "dynamic"
+mass = 1.0
+
+[[objects]]
+id = "player"
+name = "Player"
+[objects.transform]
+position = [0.0, 1.0, 4.0]
+[objects.character_controller]
+radius = 0.35
+height = 1.1
+step_height = 0.3
+max_slope_deg = 45.0
+[[objects.lite_scripts]]
+path = "/scripts/player.lua"
+
+[[objects]]
+id = "player-body"
+name = "Player Body"
+parent = "player"
+[objects.transform]
+scale = [0.35, 0.9, 0.35]
+[objects.mesh_renderer]
+model = "/models/shared-cube.fbx"
+
+[[objects]]
+id = "player-camera"
+name = "Player Camera"
+parent = "player"
+[objects.transform]
+position = [0.0, 0.6, 3.5]
+rotation = [-8.0, 0.0, 0.0]
+[objects.camera]
+settings = "/cameras/default.camerasettings"

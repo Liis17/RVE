@@ -491,6 +491,42 @@ Returns `id,kind`. **Possible failure** — Invalid component fields.
 {"id":23,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"cube\",\"kind\":\"transform\"}","type":"text"}],"structuredContent":{"id":"cube","kind":"transform"}}}
 ```
 
+### Terrain collision fields
+
+For `kind: "terrain"`, `set_component` accepts `terrain` (required declared `.rveterrain` path), `casts_shadow` (boolean, default true), `collides` (boolean, default true) and `physics_material` (optional `.rvephysmat` path, default absent). Missing collision material uses friction 0.5 and bounciness 0. The material is added to scene assets. `get_object` returns these settings under `object.terrain`; default-true booleans and an absent material may be omitted. Treat omitted `collides` as true. Unknown fields, invalid paths or a non-static/non-root object reject the edit; incompatible physics components reject physics preparation. Play must be stopped. See [terrain component](../scenes/components.md#terrain) and [Terrain Inspector](terrain-tools.md).
+
+**Minimal toggle.** Open the complete Ground scene from the [terrain component examples](../scenes/components.md#terrain), which uses object ID `ground`, and grant `edit_scene` and `read`. Send these requests through the existing MCP session. The first is undoable; the second returns `object.terrain.collides = false`.
+
+```json
+{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"set_component","arguments":{"id":"ground","kind":"terrain","value":{"collides":false}}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"get_object","arguments":{"id":"ground","source":"edit"}}}
+```
+
+**Material assignment and removal.** Keep that terrain object, and save `Assets/ground.rvephysmat` with the following complete contents:
+
+```toml
+static_friction = 0.7
+dynamic_friction = 0.6
+bounciness = 0.0
+```
+
+Send the assignment, then read it back. To return to the default material, replace the complete component with no material field. Here the terrain created in the first example is at `/Ground.rveterrain`. `merge: false` resets unspecified fields to defaults; the last edit can be undone to restore the material.
+
+```json
+{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"set_component","arguments":{"id":"ground","kind":"terrain","value":{"collides":true,"physics_material":"/ground.rvephysmat"}}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"get_object","arguments":{"id":"ground","source":"edit"}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"set_component","arguments":{"id":"ground","kind":"terrain","merge":false,"value":{"terrain":"/Ground.rveterrain","collides":true}}}}
+```
+
 ### remove_component
 
 `remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas")`
