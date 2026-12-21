@@ -458,6 +458,55 @@ mod deep_overlap_tests {
     use std::sync::Arc;
 
     #[test]
+    fn below_surface_contacts_push_up() {
+        let field = Shape::HeightField(Arc::new(
+            HeightField::new(8, 8, 1.0, vec![0.0; 81]).unwrap(),
+        ));
+        for (shape, expected) in [
+            (Shape::sphere(0.3).unwrap(), 0.35),
+            (Shape::cuboid(Vec3::splat(0.3)).unwrap(), 0.35),
+            (Shape::capsule(0.3, 0.5).unwrap(), 0.6),
+        ] {
+            let pose = Pose::new(Vec3::new(3.4, -0.05, 3.3), Quat::IDENTITY).unwrap();
+            let contact = crate::collide(&shape, pose, &field, Pose::IDENTITY)
+                .unwrap()
+                .unwrap();
+            assert!(contact.normal.y < -0.9, "{contact:?}");
+            assert!(
+                contact
+                    .contacts
+                    .iter()
+                    .any(|point| (point.penetration - expected).abs() < 0.01),
+                "{contact:?}"
+            );
+        }
+        let mut world = crate::PhysicsWorld::default();
+        world
+            .insert_body(crate::BodyDesc::static_collider(field, Pose::IDENTITY))
+            .unwrap();
+        let body = world
+            .insert_body(crate::BodyDesc::dynamic(
+                Shape::sphere(0.3).unwrap(),
+                Pose::new(Vec3::new(3.4, -0.05, 3.3), Quat::IDENTITY).unwrap(),
+                1.0,
+            ))
+            .unwrap();
+        let mut driver = crate::StepDriver::new(world, 60, 8).unwrap();
+        for _ in 0..20 {
+            driver.advance_step(1.0 / 60.0, []).unwrap();
+        }
+        assert!(driver.world().body_pose(body).unwrap().position.y > 0.25);
+        let controller =
+            crate::CharacterController::new(0.25, 0.5, 0.0, 45.0, 0.2, 0.01, 1.5).unwrap();
+        let snapshot = driver.world().query_snapshot().unwrap();
+        let pose = Pose::new(Vec3::new(1.5, 0.5 - 1e-4, 1.5), Quat::IDENTITY).unwrap();
+        let result = controller
+            .move_capsule(&snapshot, crate::BodyHandle(u64::MAX), pose, Vec3::ZERO)
+            .unwrap();
+        assert!(pose.position.y + result.translation.y >= 0.5, "{result:?}");
+    }
+
+    #[test]
     fn capsule_deep_overlap_normal_points_toward_heightfield() {
         let field = Shape::HeightField(Arc::new(
             HeightField::new(8, 8, 1.0, vec![0.0; 81]).unwrap(),

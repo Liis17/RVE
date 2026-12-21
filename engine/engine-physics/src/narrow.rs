@@ -813,6 +813,7 @@ fn sphere_triangle_contact(
     radius: f32,
     vertices: [Vec3; 3],
     feature_id: u64,
+    one_sided: bool,
 ) -> Result<Option<(Vec3, ContactPoint)>, NarrowphaseError> {
     let geometric = (vertices[1] - vertices[0])
         .cross(vertices[2] - vertices[0])
@@ -837,7 +838,14 @@ fn sphere_triangle_contact(
     if depth < -linear_epsilon(radius, center, closest) {
         return Ok(None);
     }
-    let normal = if distance > f32::MIN_POSITIVE {
+    let depth = if one_sided {
+        radius - signed_distance
+    } else {
+        depth
+    };
+    let normal = if one_sided {
+        -geometric
+    } else if distance > f32::MIN_POSITIVE {
         delta / distance
     } else if signed_distance < 0.0 {
         geometric
@@ -889,6 +897,7 @@ fn collide_convex_mesh(
                 *radius,
                 vertices,
                 triangle_index as u64 + 1,
+                matches!(mesh, Triangles::HeightField(_)),
             )?,
             _ => generic_contact(&convex_proxy, &triangle, triangle_index as u64 + 1)?,
         };
@@ -899,12 +908,8 @@ fn collide_convex_mesh(
                 let geometric = (vertices[1] - vertices[0])
                     .cross(vertices[2] - vertices[0])
                     .normalize_or_zero();
-                let toward = if (convex_pose.position - vertices[0]).dot(geometric) >= 0.0 {
-                    -geometric
-                } else {
-                    geometric
-                };
-                if epa_normal.dot(toward) < 0.0 {
+                let toward = -geometric;
+                {
                     let local_direction = convex_pose.rotation.inverse() * toward;
                     if let Some(support) = convex.support(local_direction)? {
                         let point_a = transform_point(convex_pose, support);
