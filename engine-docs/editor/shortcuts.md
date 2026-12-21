@@ -32,6 +32,11 @@ Focus determines the shortcut target. View changes move the editor camera. Objec
 | Numpad 1 / 3 / 7 | Front / right / top. With Ctrl use back / left / bottom |
 | Numpad 2 / 8 / 4 / 6 | Rotate down / up / left / right by 15° per step |
 | Numpad 9 / 0 | Opposite view / align editor view to Game |
+| Left drag with a terrain brush | Paint one stroke (one Undo entry) |
+| Shift with Raise/Lower / Paint Foliage | Lower / erase foliage |
+| Physical Ctrl+click with Flatten | Sample terrain-local target height |
+| `[` / `]` with a terrain brush | Divide / multiply radius by 1.1, within brush limits |
+| Escape with a terrain tool | Finish the stroke and switch to None; Undo reverts its edits |
 | Shift / Alt on UI anchor preset | Also set pivot / position |
 
 **Edit → Scene Navigation** defaults to Auto. Point scrolling orbits, Shift pans, line scrolling zooms. In Trackpad mode swipe to orbit, Shift+swipe to pan, pinch or Mod+swipe to zoom. Mouse forces wheel zoom.
@@ -64,4 +69,4 @@ Text fields, modal dialogs and Game input can take keyboard focus. Release the r
 
 ## See also
 
-[Scene editing](scene-editing.md)
+[Scene editing](scene-editing.md), [Terrain tools](terrain-tools.md)
