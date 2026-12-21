@@ -1,4 +1,4 @@
-//! Scatter resources only; dispatch is connected separately.
+//! Per-slot scatter resources and command recording.
 use super::scatter::{CANDIDATE_BYTES, PushConstants, RANGE_BYTES, TILE_BYTES, TypeGpu};
 use crate::*;
 
@@ -105,13 +105,14 @@ pub(crate) struct ScatterBuffers {
     pub(crate) set: vk::DescriptorSet,
     _buffers: Vec<DeviceBuffer>,
     _types: HostBuffer,
+    counters: HostBuffer,
 }
 impl ScatterBuffers {
     pub(crate) fn new(renderer: &Renderer, terrain: &TerrainResource) -> Result<Self, RenderError> {
         let device = renderer.device()?;
         let instance = renderer.instance()?;
         let physical = renderer.physical_device;
-        let sizes = [TILE_BYTES, RANGE_BYTES, CANDIDATE_BYTES, 16];
+        let sizes = [TILE_BYTES, RANGE_BYTES, CANDIDATE_BYTES];
         let buffers = sizes
             .into_iter()
             .map(|size| {
@@ -149,6 +150,13 @@ impl ScatterBuffers {
             physical,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             &types,
+        )?;
+        let counters = HostBuffer::new(
+            instance,
+            device,
+            physical,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            &[0; 16],
         )?;
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
@@ -212,7 +220,7 @@ impl ScatterBuffers {
             (4, types.buffer, types.size),
             (5, buffers[1].buffer, RANGE_BYTES),
             (6, buffers[2].buffer, CANDIDATE_BYTES),
-            (7, buffers[3].buffer, 16),
+            (7, counters.buffer, 16),
         ] {
             let info = [vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
@@ -234,7 +242,121 @@ impl ScatterBuffers {
             set,
             _buffers: buffers,
             _types: types,
+            counters,
         })
+    }
+}
+
+pub(crate) struct ScatterPass {
+    pub(crate) set: vk::DescriptorSet,
+    pub(crate) tiles: vk::Buffer,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) push: PushConstants,
+    pub(crate) layout: vk::PipelineLayout,
+    pub(crate) pipelines: [vk::Pipeline; 3],
+    pub(crate) completed: [u32; 2],
+}
+impl ScatterPipelines {
+    pub(crate) fn pass(
+        &self,
+        buffers: &ScatterBuffers,
+        bytes: Vec<u8>,
+        push: PushConstants,
+    ) -> Result<ScatterPass, RenderError> {
+        // Fence of this frame slot has completed, like profiler timestamp readback.
+        // Report actual previous GPU counts instead of estimating from tile masks.
+        let counts = buffers.counters.read_bytes(8)?;
+        Ok(ScatterPass {
+            set: buffers.set,
+            tiles: buffers._buffers[0].buffer,
+            bytes,
+            push,
+            layout: self
+                .layout
+                .ok_or(RenderError::InvalidState("scatter pipeline missing"))?,
+            pipelines: self
+                .pipelines
+                .as_slice()
+                .try_into()
+                .map_err(|_| RenderError::InvalidState("scatter pipelines missing"))?,
+            completed: [
+                u32::from_ne_bytes(counts[..4].try_into().unwrap()),
+                u32::from_ne_bytes(counts[4..].try_into().unwrap()),
+            ],
+        })
+    }
+}
+pub(crate) fn dispatch_groups(tile_count: u32) -> Option<[u32; 3]> {
+    (tile_count > 0).then(|| {
+        [
+            tile_count.div_ceil(super::scatter::LOCAL_SIZE),
+            1,
+            tile_count.div_ceil(super::scatter::LOCAL_SIZE),
+        ]
+    })
+}
+pub(crate) fn record(device: &ash::Device, command: vk::CommandBuffer, pass: &ScatterPass) {
+    let Some(groups) = dispatch_groups(pass.push.counts[0]) else {
+        return;
+    };
+    // SAFETY: outside rendering, live per-slot buffers after fence; aligned updates <= 64 KiB.
+    unsafe {
+        for (index, bytes) in pass.bytes.chunks(65536).enumerate() {
+            device.cmd_update_buffer(command, pass.tiles, (index * 65536) as u64, bytes);
+        }
+        let upload = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+        device.cmd_pipeline_barrier2(
+            command,
+            &vk::DependencyInfo::default().memory_barriers(&upload),
+        );
+        device.cmd_bind_descriptor_sets(
+            command,
+            vk::PipelineBindPoint::COMPUTE,
+            pass.layout,
+            0,
+            &[pass.set],
+            &[],
+        );
+        let push = std::slice::from_raw_parts(
+            (&pass.push as *const PushConstants).cast::<u8>(),
+            size_of::<PushConstants>(),
+        );
+        device.cmd_push_constants(command, pass.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+        for (index, groups) in groups.into_iter().enumerate() {
+            device.cmd_bind_pipeline(
+                command,
+                vk::PipelineBindPoint::COMPUTE,
+                pass.pipelines[index],
+            );
+            device.cmd_dispatch(command, groups, 1, 1);
+            let last = index == 2;
+            let barriers = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(if last {
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::VERTEX_SHADER
+                        | vk::PipelineStageFlags2::DRAW_INDIRECT
+                        | vk::PipelineStageFlags2::HOST
+                } else {
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                })
+                .dst_access_mask(if last {
+                    vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::INDIRECT_COMMAND_READ
+                        | vk::AccessFlags2::HOST_READ
+                } else {
+                    vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                })];
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().memory_barriers(&barriers),
+            );
+        }
     }
 }
 
@@ -242,6 +364,21 @@ impl ScatterBuffers {
 mod tests {
     use super::*;
     use std::rc::Rc;
+    #[test]
+    fn dispatch_selection() {
+        // Whole-tile truncation retains all three stages, with the prefix flag.
+        let clipped = super::super::candidate_prefix(&[2, 1], 2);
+        assert!(clipped.truncated);
+        assert_eq!(clipped.dropped, 1);
+        assert_eq!(dispatch_groups(2), Some([1, 1, 1]));
+        assert_eq!(dispatch_groups(0), None);
+        assert_eq!(dispatch_groups(1), Some([1, 1, 1]));
+        assert_eq!(dispatch_groups(65), Some([2, 1, 2]));
+        assert_eq!(
+            dispatch_groups(super::super::scatter::MAX_TILES),
+            Some([1024, 1, 1024])
+        );
+    }
     #[test]
     fn lazy_creation_reuse_and_removal() {
         assert_eq!(resource_action(false, false), ResourceAction::None);

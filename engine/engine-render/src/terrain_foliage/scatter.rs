@@ -1,4 +1,4 @@
-//! Host ABI for scatter compute shaders. Runtime dispatch is not connected yet.
+//! Host ABI for scatter compute shaders.
 use super::{CANDIDATE_BUDGET, Instance};
 pub const MAX_TILES: u32 = 65_536;
 pub const LOCAL_SIZE: u32 = 64;

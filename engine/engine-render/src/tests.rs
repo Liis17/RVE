@@ -4104,6 +4104,7 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
     let marks = [
         Some(100),
         Some(110),
+        None,
         Some(125),
         Some(140),
         Some(145),
@@ -4130,6 +4131,7 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
         view.passes,
         [
             Some(ns(10)),
+            None,
             Some(ns(15)),
             Some(ns(15)),
             Some(ns(5)),
@@ -4161,6 +4163,7 @@ fn view_timings_skip_unexecuted_passes_and_keep_sum() {
         Some(100),
         Some(110),
         None,
+        None,
         Some(140),
         Some(150),
         Some(160),
@@ -4174,13 +4177,13 @@ fn view_timings_skip_unexecuted_passes_and_keep_sum() {
     assert_eq!(view.passes[0], Some(ns(10)));
     assert_eq!(view.passes[1], None);
     assert_eq!(
-        view.passes[2],
+        view.passes[3],
         Some(ns(30)),
         "ShadowLocal считается от Clusters"
     );
-    assert_eq!(view.passes[6], None);
+    assert_eq!(view.passes[7], None);
     assert_eq!(
-        view.passes[7],
+        view.passes[8],
         Some(ns(25)),
         "TemporalResolve считается от Transparent"
     );
@@ -4400,7 +4403,7 @@ fn particle_stages_follow_wireframe_in_profile_order() {
 
 #[test]
 fn query_ranges_of_views_and_output_cover_pool_without_overlap() {
-    assert_eq!(TIMESTAMP_QUERY_COUNT, 82);
+    assert_eq!(TIMESTAMP_QUERY_COUNT, 86);
     let mut owner = [None::<usize>; TIMESTAMP_QUERY_COUNT as usize];
     let mut layout = GpuProfileLayout::default();
     for index in 0..MAX_PROFILED_VIEWS {

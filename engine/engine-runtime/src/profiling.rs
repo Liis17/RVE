@@ -552,6 +552,8 @@ mod tests {
                 shadow_culled: 1,
                 terrain_draw_calls: 0,
                 terrain_patches: 0,
+                foliage_candidates: 0,
+                foliage_dropped: 0,
             },
         };
 
@@ -599,6 +601,8 @@ mod tests {
                 shadow_culled: 0,
                 terrain_draw_calls: 0,
                 terrain_patches: 0,
+                foliage_candidates: 23,
+                foliage_dropped: 5,
             },
             ..FrameProfile::default()
         };
@@ -614,6 +618,8 @@ mod tests {
                 ("shadow culled", ProfileValue::Count(0)),
                 ("terrain draw calls", ProfileValue::Count(0)),
                 ("terrain patches", ProfileValue::Count(0)),
+                ("foliage candidates", ProfileValue::Count(23)),
+                ("foliage dropped", ProfileValue::Count(5)),
             ])
         );
     }

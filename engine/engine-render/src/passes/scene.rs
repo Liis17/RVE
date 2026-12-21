@@ -100,6 +100,22 @@ pub(crate) fn record_scene(
     // SAFETY: the barrier publishes the just-written cluster SSBO to the fragment shader reads.
     unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
 
+    if !scene.terrain.scatter.is_empty() {
+        let mut stats = scene.stats.get();
+        for pass in &scene.terrain.scatter {
+            terrain_foliage::gpu::record(device, command_buffer, pass);
+            stats.foliage_candidates = stats.foliage_candidates.saturating_add(pass.completed[0]);
+            stats.foliage_dropped = stats.foliage_dropped.saturating_add(pass.completed[1]);
+        }
+        scene.stats.set(stats);
+        mark_pass(
+            device,
+            command_buffer,
+            scene.timestamps,
+            GpuPass::FoliageScatter,
+        );
+    }
+
     let (previous_stage, previous_access) = offscreen_previous_use(target.layout);
     let scene_barrier = vk::ImageMemoryBarrier2::default()
         .src_stage_mask(previous_stage)

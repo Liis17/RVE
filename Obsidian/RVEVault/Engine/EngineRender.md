@@ -349,15 +349,14 @@ Renderer рисует тирейн из чанков, которые получ�
 
 `Instance` — repr(C), 32 байта без padding: position float3 (0), yaw f32 (12), scale f32 (16), normal u32 (20: два snorm16 x/z с положительным y), type_id u32 (24), stable_id u32 (28). Сериализация эталона little-endian. Stable id — hash(global_cell, type, ordinal). Bounds типа дают консервативную сферу с максимальным scale, запасом align и wind_bend · strength · (1+gust_strength); AABB поверхности тайла расширяется на этот радиус. Cull использует сферу в frustum, дистанции камеры и сфере света. CPU-отбор тайлов использует расширенные bounds. Арена индексов ограничена 4 × бюджет; диапазоны идут по проходу (основной, каскады, локальные), затем type id; parts типа используют один диапазон. Переполнение сохраняет детерминированный префикс.
 
-`Frame.wind: Wind` пока передаётся потребителями как Default (strength 0; direction 0, gust_strength 0, gust_frequency 0.5). Шейдеры scatter описаны ниже; runtime-dispatch, ветер GPU и temporal state пока не подключены.
+`Frame.wind: Wind` пока передаётся потребителями как Default (strength 0; direction 0, gust_strength 0, gust_frequency 0.5). Шейдеры scatter описаны ниже; ветер GPU и temporal state пока не подключены.
 
 
 ### Растительность: scatter
 
 `foliage_count.comp`, `foliage_prefix.comp`, `foliage_emit.comp` компилируются naga вместе с остальными шейдерами. Общий `foliage_scatter.glsl` задаёт set 0: карта RG8_UINT, высоты R16_UINT, sampler, затем storage-буферы тайлов, типов (индекс id), диапазонов, кандидатов и счётчиков. Высота восстанавливается из base опубликованного слоя. Host ABI и размеры находятся в `terrain_foliage/scatter.rs`: push constants 48 Б, тайл 32 Б, тип 32 Б, диапазон 16 Б; кандидаты 32 MiB, до 65 536 тайлов. Count и emit обрабатывают один тайл на invocation в порядке ячейка/номер; prefix выполняется одним invocation с насыщаемым dropped и отбрасыванием всего хвоста после первого переполнения.
-
-Это подготовленные шейдеры и ABI: dispatch, статистика и граница профайлера ещё не подключены. Sandbox использует прежний путь, scatter не выполняется. Соответствие GPU-результата CPU-эталону пока не проверялось на устройстве.
-
 `select_tiles_from_masks` принимает опубликованные маски типов и существующие высоты с рамкой (`TileSource`), без CPU-карты растительности. Типы без kind или с нулевой density исключаются; проверка дистанции выполняется до чтения высот. `select_tiles` строит маски из карты и вызывает тот же алгоритм для CPU-эталона. Для расширенных bounds отобранных тайлов достаточно существующих высот; дополнительных постоянных данных не требуется.
 
-Scatter count/prefix/emit имеют compute pipelines и layouts. Буферы и descriptor sets создаются лениво для рисуемых типов по (тирейн, frame_slot, view), переиспользуются и освобождаются через retire или teardown; dispatch пока не подключён.
+Scatter записывается для активного тирейна и вида до early depth prepass, вне dynamic rendering: upload выбранных тайлов → count → compute-барьер → prefix → compute-барьер → emit. Финальный барьер открывает результаты для compute, vertex shader, indirect draw и host readback. При пустом выборе нет команд scatter и timestamp; граница `FoliageScatter` ставится после стадии.
+
+`DrawStats.foliage_candidates` и `foliage_dropped` читаются из coherent GPU-счётчиков после fence повторно используемого frame slot, как данные профайлера. Это точные результаты предыдущей отправки активного тирейна/вида, а не CPU-оценка текущего кадра; первое использование возвращает нули. Dropped насыщается на `u32::MAX`. Cull и draw растительности пока не подключены. Буферы и descriptor sets создаются лениво по (тирейн, frame_slot, view), переиспользуются и освобождаются через retire или teardown.

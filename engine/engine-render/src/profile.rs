@@ -7,6 +7,8 @@ use crate::*;
 pub enum GpuPass {
     /// Compute кластеризации света.
     Clusters,
+    /// Terrain foliage count, prefix and emit, outside rendering.
+    FoliageScatter,
     /// Каскады directional shadow.
     ShadowDirectional,
     /// Локальные теневые слои.
@@ -49,10 +51,11 @@ pub enum GpuPass {
 
 impl GpuPass {
     /// Число проходов, для которых записываются границы.
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 20;
     /// Все проходы в порядке выполнения.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Clusters,
+        Self::FoliageScatter,
         Self::ShadowDirectional,
         Self::ShadowLocal,
         Self::DepthPrepass,
@@ -77,6 +80,7 @@ impl GpuPass {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Clusters => "Clusters",
+            Self::FoliageScatter => "FoliageScatter",
             Self::ShadowDirectional => "Shadow directional",
             Self::ShadowLocal => "Shadow local",
             Self::DepthPrepass => "Depth prepass",
@@ -177,21 +181,27 @@ pub struct DrawStats {
     pub terrain_draw_calls: u32,
     /// Terrain patch instances recorded in scene and shadow passes.
     pub terrain_patches: u32,
+    /// Candidates from the previous completed submission of each active slot/view.
+    pub foliage_candidates: u32,
+    /// Saturating dropped count from the same delayed GPU readback.
+    pub foliage_dropped: u32,
 }
 
 impl DrawStats {
     /// Подписи значений [`DrawStats::values`] для профайлеров.
-    pub const LABELS: [&'static str; 6] = [
+    pub const LABELS: [&'static str; 8] = [
         "scene draw calls",
         "scene culled",
         "shadow draw calls",
         "shadow culled",
         "terrain draw calls",
         "terrain patches",
+        "foliage candidates",
+        "foliage dropped",
     ];
 
     /// Значения в порядке [`DrawStats::LABELS`].
-    pub fn values(&self) -> [u32; 6] {
+    pub fn values(&self) -> [u32; 8] {
         [
             self.scene_draw_calls,
             self.scene_culled,
@@ -199,6 +209,8 @@ impl DrawStats {
             self.shadow_culled,
             self.terrain_draw_calls,
             self.terrain_patches,
+            self.foliage_candidates,
+            self.foliage_dropped,
         ]
     }
 
@@ -220,7 +232,7 @@ mod draw_stats_tests {
         stats.record_terrain_draw(2);
         assert_eq!(stats.terrain_draw_calls, 2);
         assert_eq!(stats.terrain_patches, 5);
-        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5]);
+        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5, 0, 0]);
         assert_eq!(DrawStats::LABELS.len(), stats.values().len());
     }
 }

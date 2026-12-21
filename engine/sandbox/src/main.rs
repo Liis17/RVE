@@ -1767,6 +1767,8 @@ mod tests {
                     shadow_culled: 1,
                     terrain_draw_calls: 0,
                     terrain_patches: 0,
+                    foliage_candidates: 0,
+                    foliage_dropped: 0,
                 },
                 ..FrameProfile::default()
             };

@@ -56,6 +56,7 @@ pub(crate) struct TerrainDrawBatch {
 }
 
 pub(crate) struct TerrainViewDraws {
+    pub(crate) scatter: Vec<terrain_foliage::gpu::ScatterPass>,
     pub(crate) scene: Vec<TerrainDrawBatch>,
     pub(crate) directional_shadows: Vec<Vec<TerrainDrawBatch>>,
     pub(crate) local_shadows: Vec<Vec<TerrainDrawBatch>>,
@@ -74,6 +75,7 @@ pub(crate) struct TerrainFrameSource<'frame, 'data> {
 impl TerrainViewDraws {
     fn new(renderer: &Renderer) -> Result<Self, RenderError> {
         Ok(Self {
+            scatter: Vec::new(),
             scene: Vec::new(),
             directional_shadows: Vec::new(),
             local_shadows: Vec::new(),
@@ -579,7 +581,7 @@ impl Renderer {
         self.terrains.used_resources.fill(false);
         let index_ranges = self.terrains.index_ranges;
         let mut output = Vec::with_capacity(sources.len());
-        for source in sources {
+        for (view_index, source) in sources.iter().enumerate() {
             let mut view_draws = TerrainViewDraws::new(self)?;
             view_draws
                 .directional_shadows
@@ -607,6 +609,55 @@ impl Renderer {
                         )
                     })?;
                 used_resources[resource_index] = true;
+                if let Some(buffers) = resource.scatter.get(&(frame_slot, view_index)) {
+                    let chunks: Vec<_> = resource
+                        .chunks
+                        .iter()
+                        .map(|(coord, chunk)| terrain_foliage::TileSource {
+                            coord: *coord,
+                            masks: &chunk._foliage_masks,
+                            heights_q: &chunk.heights_q,
+                        })
+                        .collect();
+                    let tiles = terrain_foliage::select_tiles_from_masks(
+                        &chunks,
+                        &resource.foliage_types,
+                        resource.cell_size,
+                        resource.height_step,
+                        terrain_frame.origin,
+                        source.frame.camera.position,
+                        source.frame.wind,
+                    );
+                    if !tiles.is_empty() {
+                        let mut bytes = Vec::with_capacity(tiles.len() * 32);
+                        for tile in &tiles {
+                            let chunk = &resource.chunks[&tile.coord];
+                            for word in [
+                                tile.coord[0] as u32,
+                                tile.coord[1] as u32,
+                                u32::from(tile.index),
+                                chunk.table.layer,
+                                chunk.base as u32,
+                                0,
+                                0,
+                                0,
+                            ] {
+                                bytes.extend_from_slice(&word.to_ne_bytes());
+                            }
+                        }
+                        let origin = terrain_frame.origin;
+                        let eye = source.frame.camera.position;
+                        let push = terrain_foliage::scatter::PushConstants {
+                            origin_cell: [origin[0], origin[1], origin[2], resource.cell_size],
+                            eye_step: [eye[0], eye[1], eye[2], resource.height_step],
+                            counts: [tiles.len() as u32, 0, 0, 0],
+                        };
+                        view_draws
+                            .scatter
+                            .push(self.scatter_pipelines.pass(buffers, bytes, push)?);
+                    }
+                }
+
                 if resource.chunks.is_empty() {
                     continue;
                 }
