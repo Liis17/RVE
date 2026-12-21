@@ -194,6 +194,7 @@ pub(crate) struct TerrainLayerInfo {
 
 pub(crate) struct TerrainChunk {
     heights_q: Vec<i32>,
+    _foliage_masks: [[u64; 4]; 64],
     height_ranges: terrain::TerrainHeightPyramid,
     palette: [u8; TERRAIN_PALETTE_SLOTS],
     base: i32,
@@ -208,6 +209,8 @@ pub(crate) struct TerrainResource {
     pub(crate) chunk_normals: DeviceImage,
     pub(crate) chunk_weights_0: DeviceImage,
     pub(crate) chunk_weights_1: DeviceImage,
+    pub(crate) chunk_foliage: DeviceImage,
+    foliage_types: Vec<terrain_foliage::FoliageType>,
     _layer_albedo: DeviceImage,
     _layer_normals: DeviceImage,
     _layer_heights: DeviceImage,
@@ -831,12 +834,26 @@ impl Renderer {
             chunk_range,
             desc.chunk_capacity,
         )?;
+        let chunk_foliage = DeviceImage::new_array_without_layer_views(
+            &instance,
+            &device,
+            self.physical_device,
+            vk::Extent2D {
+                width: 256,
+                height: 256,
+            },
+            vk::Format::R8G8_UINT,
+            chunk_usage,
+            chunk_range,
+            desc.chunk_capacity,
+        )?;
         self.clear_terrain_chunk_images(
             [
                 chunk_heights.image,
                 chunk_normals.image,
                 chunk_weights_0.image,
                 chunk_weights_1.image,
+                chunk_foliage.image,
             ],
             desc.chunk_capacity,
         )?;
@@ -1053,6 +1070,8 @@ impl Renderer {
             chunk_normals,
             chunk_weights_0,
             chunk_weights_1,
+            chunk_foliage,
+            foliage_types: desc.foliage_types.clone(),
             _layer_albedo: layer_albedo,
             _layer_normals: layer_normals,
             _layer_heights: layer_heights,
@@ -1243,6 +1262,7 @@ impl Renderer {
                 *coord,
                 TerrainChunk {
                     heights_q: chunk.heights_q.to_vec(),
+                    _foliage_masks: terrain_foliage::tile_masks(chunk.foliage),
                     height_ranges,
                     palette: chunk.palette,
                     base,
@@ -1276,6 +1296,7 @@ impl Renderer {
             resource.chunk_normals.image,
             resource.chunk_weights_0.image,
             resource.chunk_weights_1.image,
+            resource.chunk_foliage.image,
         ];
         resource.slots.set_remove_group(
             removals,
@@ -1338,7 +1359,7 @@ impl Renderer {
 
     fn clear_terrain_chunk_images(
         &self,
-        images: [vk::Image; 4],
+        images: [vk::Image; 5],
         layers: u32,
     ) -> Result<(), RenderError> {
         let device = self.device()?;
@@ -1636,6 +1657,9 @@ fn validate_terrain_chunk_inputs(
     chunks: &[([i32; 2], TerrainChunkData<'_>)],
 ) -> Result<(), RenderError> {
     terrain::validate_chunk_group_parts(terrain.layers.len(), terrain.height_step, chunks)?;
+    for (_, chunk) in chunks {
+        terrain_foliage::validate_map(chunk.foliage, &terrain.foliage_types)?;
+    }
     let mut coordinates = Vec::with_capacity(chunks.len());
     for (coord, _) in chunks {
         coordinates.push(*coord);
@@ -1649,6 +1673,10 @@ fn validate_terrain_device_support(
     desc: &TerrainDesc<'_>,
 ) -> Result<(), RenderError> {
     let requirements = [
+        (
+            vk::Format::R8G8_UINT,
+            vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST,
+        ),
         (
             vk::Format::R16_UINT,
             vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST,
@@ -1690,6 +1718,12 @@ fn validate_terrain_device_support(
         validate_terrain_format_features(properties.optimal_tiling_features, required, format)?;
     }
     for (format, usage, layers, is_chunk) in [
+        (
+            vk::Format::R8G8_UINT,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            desc.chunk_capacity,
+            true,
+        ),
         (
             vk::Format::R16_UINT,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
@@ -1874,6 +1908,14 @@ fn pack_terrain_chunk(
     }
     target[layout.weights_0..layout.weights_0 + vertices * 4].copy_from_slice(chunk.weights[0]);
     target[layout.weights_1..layout.weights_1 + vertices * 4].copy_from_slice(chunk.weights[1]);
+    for (out, cell) in target[layout.foliage..layout.foliage + 256 * 256 * 2]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(chunk.foliage)
+    {
+        out.copy_from_slice(&[cell[0], if cell[0] == 255 { 0 } else { cell[1] }]);
+    }
 }
 
 fn append_pod<T>(bytes: &mut Vec<u8>, value: &T) {
@@ -1896,7 +1938,7 @@ fn validate_terrain_image_feature_helper_for_test(
 impl UploadBatch {
     fn record_terrain_chunk_copies(
         &self,
-        images: [vk::Image; 4],
+        images: [vk::Image; 5],
         slots: &[u32],
         layout: terrain::TerrainStagingLayout,
         group_offset: usize,
@@ -1908,14 +1950,23 @@ impl UploadBatch {
                 layout.normals,
                 layout.weights_0,
                 layout.weights_1,
+                layout.foliage,
             ];
-            for index in 0..4 {
+            for index in 0..5 {
                 let region = [vk::BufferImageCopy::default()
                     .buffer_offset((offset + offsets[index]) as u64)
                     .image_subresource(color_subresource_layers().base_array_layer(*slot))
                     .image_extent(vk::Extent3D {
-                        width: TERRAIN_CHUNK_EXTENT,
-                        height: TERRAIN_CHUNK_EXTENT,
+                        width: if index == 4 {
+                            256
+                        } else {
+                            TERRAIN_CHUNK_EXTENT
+                        },
+                        height: if index == 4 {
+                            256
+                        } else {
+                            TERRAIN_CHUNK_EXTENT
+                        },
                         depth: 1,
                     })];
                 unsafe {
@@ -1939,7 +1990,8 @@ impl UploadBatch {
                     vk::PipelineStageFlags2::COPY,
                     vk::AccessFlags2::TRANSFER_WRITE,
                     vk::PipelineStageFlags2::VERTEX_SHADER
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_SAMPLED_READ,
                 )
             });
@@ -1955,6 +2007,35 @@ impl UploadBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foliage_upload_normalizes_sentinel_and_keeps_rg8_order() {
+        let heights = vec![0; 259 * 259];
+        let weights = vec![0; 257 * 257 * 4];
+        let normals = vec![[0., 1., 0.]; 257 * 257];
+        let mut map = vec![[255, 200]; 256 * 256];
+        map[0] = [7, 180];
+        map[255] = [3, 99];
+        let data = TerrainChunkData {
+            heights_q: &heights,
+            palette: [255; 8],
+            weights: [&weights, &weights],
+            foliage: &map,
+        };
+        let layout = terrain::terrain_staging_layout();
+        let mut packed = vec![0; layout.chunk_stride];
+        pack_terrain_chunk(&mut packed, layout, &data, 0, &normals);
+        assert_eq!(
+            &packed[layout.foliage..layout.foliage + 4],
+            &[7, 180, 255, 0]
+        );
+        assert_eq!(
+            &packed[layout.foliage + 510..layout.foliage + 512],
+            &[3, 99]
+        );
+        assert_eq!(layout.foliage % 4, 0);
+        assert_eq!(layout.chunk_stride - layout.foliage, 128 * 1024);
+    }
 
     #[test]
     fn terrain_format_feature_check_reports_unsupported_before_gpu_creation() {

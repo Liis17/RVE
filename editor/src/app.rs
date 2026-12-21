@@ -3606,6 +3606,7 @@ fn render_scene_frame(
     };
     let preview_view = preview_draw.as_ref().map(|preview| Frame {
         scene_time: preview_time,
+        wind: Default::default(),
         clear_color: [0.035, 0.04, 0.05, 1.0],
         camera: FrameCamera {
             view: preview.camera.view().to_cols_array_2d(),

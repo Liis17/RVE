@@ -328,6 +328,8 @@ pub struct FrameEnvironment {
 pub struct Frame<'a> {
     /// Elapsed scene time in seconds, used to animate surface effects. Use zero for stills.
     pub scene_time: f64,
+    /// Global scene wind.
+    pub wind: crate::terrain_foliage::Wind,
     pub clear_color: [f32; 4],
     pub camera: FrameCamera,
     pub environment: Option<FrameEnvironment>,

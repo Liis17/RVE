@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.30.1"
+version = "0.31.0"
 dependencies = [
  "ash",
  "engine-platform",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene-render"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "engine-render",
  "engine-scene",
@@ -3994,7 +3994,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.86.5"
+version = "0.87.0"
 dependencies = [
  "base64",
  "blake3",

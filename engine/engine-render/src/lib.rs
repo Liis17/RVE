@@ -609,3 +609,7 @@ mod fxaa_reference_tests;
 
 #[cfg(test)]
 mod transfer_tests;
+
+/// Deterministic CPU foliage reference.
+pub mod terrain_foliage;
+pub use terrain_foliage::Wind;

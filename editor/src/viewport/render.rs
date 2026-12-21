@@ -305,7 +305,9 @@ fn publish_terrain<P: TerrainResourcePublisher>(
                 .iter()
                 .copied()
                 .filter(|coord| {
-                    !changes.heights.contains_key(coord) && !changes.weights.contains_key(coord)
+                    !changes.heights.contains_key(coord)
+                        && !changes.weights.contains_key(coord)
+                        && !changes.foliage.contains_key(coord)
                 })
                 .collect::<Vec<_>>();
             group.extend(terrain_publish_group(terrain, &topology));
@@ -322,7 +324,11 @@ fn publish_terrain<P: TerrainResourcePublisher>(
             group.extend(terrain_publish_regions(
                 terrain,
                 heights,
-                changes.weights.keys().copied(),
+                changes
+                    .weights
+                    .keys()
+                    .chain(changes.foliage.keys())
+                    .copied(),
             ));
         }
         if old.target_revision != revision {
@@ -2475,6 +2481,7 @@ impl SceneRenderer {
         let environment = self.frame_environment(environment_state);
         Frame {
             scene_time,
+            wind: Default::default(),
             joint_palettes,
             clear_color: [
                 settings.render.clear_color[0],
@@ -5823,6 +5830,84 @@ range = 10
         assert_eq!(test.publisher.groups.len(), initial + 4);
         assert!(test.publisher.groups.iter().all(|&n| n <= 16));
         assert_eq!(test.publisher.capacities, [49]);
+    }
+
+    #[test]
+    fn foliage_stroke_undo_redo_upload_one_chunk_and_type_edits_recreate() {
+        use crate::terrain_edit::TerrainEdit;
+        let mut test = TerrainTest::new();
+        test.terrains
+            .apply_edit(
+                &TerrainEdit::AddChunk {
+                    slot: 0,
+                    coord: ChunkCoord::new(1, 0),
+                },
+                true,
+            )
+            .unwrap();
+        let before = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
+        let mut after = before.clone();
+        after
+            .foliage_types
+            .push(engine_terrain::TerrainFoliageType::new(0, "Grass"));
+        let schema = TerrainEdit::SetManifest {
+            slot: 0,
+            before,
+            after,
+        };
+        test.terrains.apply_edit(&schema, true).unwrap();
+        test.sync();
+        let creates = test.publisher.capacities.len();
+        let before = test.terrains.by_slot(0).unwrap().terrain().clone();
+        let mut after = before.clone();
+        after
+            .set_foliage(
+                255,
+                5,
+                engine_terrain::FoliageCell {
+                    type_id: 0,
+                    density: 200,
+                },
+            )
+            .unwrap();
+        let coord = ChunkCoord::new(0, 0);
+        let mut changes = crate::terrain_brush::Changes::default();
+        changes
+            .foliage
+            .insert(coord, engine_terrain::GridRect::new(255, 5, 256, 6));
+        let stroke = TerrainEdit::Stroke {
+            slot: 0,
+            before: vec![(coord, before.chunk(coord).unwrap().encode().unwrap())],
+            after: vec![(coord, after.chunk(coord).unwrap().encode().unwrap())],
+            changes,
+        };
+        test.publisher.groups.clear();
+        for forward in [true, false, true] {
+            test.terrains.apply_edit(&stroke, forward).unwrap();
+            test.sync();
+            assert_eq!(
+                test.publisher.uploaded[&[0, 0]].foliage[5 * 256 + 255],
+                if forward { [0, 200] } else { [255, 0] }
+            );
+            test.publisher.free += 1;
+        }
+        assert_eq!(test.publisher.groups, [1, 1, 1]);
+        assert_eq!(test.publisher.capacities.len(), creates);
+        let before = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
+        let mut after = before.clone();
+        after.foliage_types[0].density = 2.;
+        test.terrains
+            .apply_edit(
+                &TerrainEdit::SetManifest {
+                    slot: 0,
+                    before,
+                    after,
+                },
+                true,
+            )
+            .unwrap();
+        test.sync();
+        assert_eq!(test.publisher.capacities.len(), creates + 1);
     }
 
     #[test]

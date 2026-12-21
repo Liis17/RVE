@@ -4985,7 +4985,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_foliage_type_history_is_exact_and_cpu_only() {
+    fn remove_foliage_type_history_recreates_renderer_resource() {
         let (mut scene, slot) = stroke_fixture();
         paint_stroke(
             &mut scene,
@@ -5018,16 +5018,18 @@ mod tests {
                 .is_empty()
         );
         let entry = scene.terrains.iter_mut().next().unwrap();
+        assert!(entry.manifest_render_dirty());
         assert!(
             entry
-                .sync_render(Some(revision), |_| Err::<
-                    crate::terrain_edit::TerrainPublication<()>,
-                    _,
-                >(
-                    "foliage must not publish"
-                ))
+                .sync_render(Some(revision), |entry| {
+                    assert!(entry.manifest_render_dirty());
+                    Ok::<_, String>(crate::terrain_edit::TerrainPublication::Published {
+                        resource: (),
+                        complete: true,
+                    })
+                })
                 .unwrap()
-                .is_none()
+                .is_some()
         );
         assert!(scene.undo());
         assert_eq!(stroke_bytes(&scene, slot), before);
