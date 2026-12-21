@@ -458,6 +458,62 @@ mod deep_overlap_tests {
     use std::sync::Arc;
 
     #[test]
+    fn plateau_edge_keeps_sphere_contacts_vertical() {
+        for angle in [60.0_f32, 30.0, 10.0] {
+            let heights = (0..9)
+                .flat_map(|_| {
+                    (0..9).map(|x| -((x as f32 - 4.0).max(0.0)) * angle.to_radians().tan())
+                })
+                .collect();
+            let field = Shape::HeightField(Arc::new(HeightField::new(8, 8, 1.0, heights).unwrap()));
+            for dx in [0.02, 0.0] {
+                let sphere = Shape::sphere(0.3).unwrap();
+                let pose = Pose::new(Vec3::new(4.0 - dx, 0.297, 3.5), Quat::IDENTITY).unwrap();
+                let contact = crate::collide(&sphere, pose, &field, Pose::IDENTITY)
+                    .unwrap()
+                    .unwrap();
+                let depth = contact
+                    .contacts
+                    .iter()
+                    .map(|point| point.penetration)
+                    .fold(0.0_f32, f32::max);
+                println!(
+                    "angle={angle} dx={dx}: normal={:?}, depth={depth}",
+                    contact.normal
+                );
+                assert!((contact.normal + Vec3::Y).length() < 1e-4, "{contact:?}");
+                assert!((depth - 0.003).abs() < 1e-5, "{contact:?}");
+                if angle == 60.0 {
+                    let mut world = crate::PhysicsWorld::default();
+                    world
+                        .insert_body(crate::BodyDesc::static_collider(
+                            field.clone(),
+                            Pose::IDENTITY,
+                        ))
+                        .unwrap();
+                    let body = world
+                        .insert_body(crate::BodyDesc::dynamic(sphere, pose, 1.0))
+                        .unwrap();
+                    let mut driver = crate::StepDriver::new(world, 60, 8).unwrap();
+                    for _ in 0..30 {
+                        driver.advance_step(1.0 / 60.0, []).unwrap();
+                    }
+                    assert!(
+                        (driver.world().body_pose(body).unwrap().position.x - pose.position.x)
+                            .abs()
+                            < 1e-4
+                    );
+                    let velocity = driver.world().body_velocity(body).unwrap();
+                    assert!(
+                        velocity.x.abs() < 1e-4 && velocity.z.abs() < 1e-4,
+                        "{velocity:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn below_surface_contacts_push_up() {
         let field = Shape::HeightField(Arc::new(
             HeightField::new(8, 8, 1.0, vec![0.0; 81]).unwrap(),

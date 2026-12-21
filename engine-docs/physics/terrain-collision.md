@@ -175,9 +175,9 @@ rve_sdk::export_scripts! { "TerrainProbe" => create, }
 
 ## Pitfalls
 
-Terrain collision is one-sided: bodies penetrating below the height surface are pushed upward. Triangle meshes retain two-sided collision.
+Terrain contacts recover bodies penetrating below the height surface upward. This contact recovery is one-sided; shape casts and CCD still detect both sides. Raycasts also hit from above or below, and their normal follows triangle winding (upward for terrain), even for a ray from below. Triangle-mesh contacts remain two-sided.
 
-- Chunk seams use separate contact manifolds. They are not welded into one collision mesh; match all shared heights. Sphere contacts use the closest point on each triangle, including edges and vertices.
+- Chunk seams use separate contact manifolds. They are not welded into one collision mesh; match all shared heights. For a sphere whose center is on or above the triangle plane, contacts use the closest point, including edges and vertices. When its center is below the plane, recovery uses the upward surface orientation and signed plane distance. This preserves shallow vertical contacts on plateaus beside descending slopes.
 - Sphere, box, capsule and convex hull can collide with terrain. Two nonconvex surfaces (terrain/terrain, terrain/triangle mesh or triangle mesh/triangle mesh) do not collide, including trigger pairs. A static triangle-mesh trigger above terrain can still detect convex bodies.
 - CCD tests translation against static/kinematic obstacles. It does not cover rotation, fast dynamic/dynamic pairs or triggers. An obstacle body already touching the moving body can be skipped by CCD; an adjacent terrain chunk is a separate obstacle body.
 - Large overlap shapes or sweeps over dense grids can exceed the budget of 16,384 candidate triangles per tested body pair and fail. Simulation can skip failed pairs and log degraded results. Reduce the query footprint or split the operation. Raycasts use grid traversal instead of the volume-query triangle budget.

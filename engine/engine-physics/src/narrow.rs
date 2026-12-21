@@ -807,7 +807,8 @@ fn support_contact_boxes(
 }
 
 /// Exact sphere/triangle contact avoids EPA expansion at shared vertices of a
-/// zero-thickness surface. The triangle is two-sided, like the generic mesh path.
+/// zero-thickness surface. Mesh triangles are two-sided; heightfields recover
+/// centers below the plane upward and retain closest-point contacts above it.
 fn sphere_triangle_contact(
     center: Vec3,
     radius: f32,
@@ -838,12 +839,13 @@ fn sphere_triangle_contact(
     if depth < -linear_epsilon(radius, center, closest) {
         return Ok(None);
     }
-    let depth = if one_sided {
+    let recover_below = one_sided && signed_distance < 0.0;
+    let depth = if recover_below {
         radius - signed_distance
     } else {
         depth
     };
-    let normal = if one_sided {
+    let normal = if recover_below {
         -geometric
     } else if distance > f32::MIN_POSITIVE {
         delta / distance
@@ -904,7 +906,8 @@ fn collide_convex_mesh(
         if let Some((mut epa_normal, mut contact)) = triangle_contact {
             // Deep penetration can make EPA choose the opposite side of an open triangle.
             // For heightfields recover the surface contact when the support projects inside it.
-            if matches!(mesh, Triangles::HeightField(_)) {
+            if matches!(mesh, Triangles::HeightField(_)) && !matches!(convex, Shape::Sphere { .. })
+            {
                 let geometric = (vertices[1] - vertices[0])
                     .cross(vertices[2] - vertices[0])
                     .normalize_or_zero();
