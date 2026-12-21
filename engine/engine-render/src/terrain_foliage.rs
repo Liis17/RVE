@@ -1,4 +1,5 @@
 //! Deterministic CPU reference, scatter ABI and Vulkan resource ownership.
+pub mod cull;
 pub(crate) mod gpu;
 pub mod scatter;
 use crate::{Frustum, RenderError, TerrainChunkData};
@@ -740,6 +741,58 @@ mod tests {
         );
         assert_eq!(first.dropped, 1348);
     }
+    #[test]
+    fn pass_tile_selection_respects_shadow_types_and_expanded_bounds() {
+        let identity = [
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ];
+        let main = Pass {
+            view_projection: identity,
+            shadow: false,
+            light: None,
+        };
+        let shadow = Pass {
+            shadow: true,
+            ..main
+        };
+        let mut no_shadow = ty(1);
+        no_shadow.casts_shadow = false;
+        let types = [ty(0), no_shadow];
+        let tiles = [
+            Tile {
+                coord: [0, 0],
+                index: 0,
+                types: [1, 0, 0, 0],
+                bounds: [[0., 0., 0.], [3., 1., 1.]],
+                distance_squared: 0.,
+            },
+            Tile {
+                coord: [0, 0],
+                index: 1,
+                types: [2, 0, 0, 0],
+                bounds: [[0., 0., 0.], [1., 1., 1.]],
+                distance_squared: 0.,
+            },
+            Tile {
+                coord: [0, 0],
+                index: 2,
+                types: [1, 0, 0, 0],
+                bounds: [[100., 0., 0.], [101., 1., 1.]],
+                distance_squared: 0.,
+            },
+        ];
+        assert_eq!(
+            cull::select_pass_tiles(&tiles, &types, &[main, shadow]),
+            cull::PassTiles {
+                offsets: vec![0, 2, 3],
+                indices: vec![0, 1, 0],
+            }
+        );
+    }
+
     #[test]
     fn crowns_survive_main_cascade_point_and_spot_planes() {
         let t = ty(0);
