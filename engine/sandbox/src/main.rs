@@ -1769,6 +1769,7 @@ mod tests {
                     terrain_patches: 0,
                     foliage_candidates: 0,
                     foliage_dropped: 0,
+                    foliage_instances: 0,
                 },
                 ..FrameProfile::default()
             };

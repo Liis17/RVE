@@ -1,4 +1,4 @@
-//! Cull resources; command recording is added separately.
+//! Per-slot cull resources and command recording.
 use super::cull::*;
 use crate::*;
 #[derive(Default)]
@@ -82,8 +82,9 @@ impl CullPipelines {
 // Pool must drop before its buffers and before the borrowed scatter buffers.
 pub(crate) struct CullBuffers {
     _pool: OwnedDescriptorPool,
-    _set: vk::DescriptorSet,
-    _buffers: Vec<DeviceBuffer>,
+    set: vk::DescriptorSet,
+    buffers: Vec<DeviceBuffer>,
+    counters: HostBuffer,
 }
 impl CullBuffers {
     pub(crate) fn new(
@@ -94,12 +95,20 @@ impl CullBuffers {
     ) -> Result<Self, RenderError> {
         let device = renderer.device()?;
         let sizes = buffer_sizes(parts);
+        let counters = HostBuffer::new(
+            renderer.instance()?,
+            device,
+            renderer.physical_device,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            &vec![0; sizes[3]],
+        )?;
         let buffers = sizes
             .into_iter()
             .enumerate()
             .map(|(index, size)| {
-                let mut usage =
-                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+                let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::TRANSFER_SRC;
                 if index == 5 {
                     usage |= vk::BufferUsageFlags::INDIRECT_BUFFER;
                 }
@@ -156,8 +165,9 @@ impl CullBuffers {
         }
         Ok(Self {
             _pool: pool,
-            _set: set,
-            _buffers: buffers,
+            set,
+            buffers,
+            counters,
         })
     }
 }
@@ -170,5 +180,236 @@ mod tests {
         assert_eq!(resource_action(true, false), ResourceAction::Create);
         assert_eq!(resource_action(true, true), ResourceAction::Reuse);
         assert_eq!(resource_action(false, true), ResourceAction::Retire);
+    }
+}
+
+pub(crate) struct CullPass {
+    set: vk::DescriptorSet,
+    uploads: Vec<(vk::Buffer, Vec<u8>)>,
+    counts: vk::Buffer,
+    readback: vk::Buffer,
+    groups: Option<[u32; 3]>,
+    push: PushConstants,
+    layout: vk::PipelineLayout,
+    pipelines: [vk::Pipeline; 3],
+    pub(crate) completed: u32,
+}
+fn bytes<T: Copy>(values: &[T]) -> Vec<u8> {
+    // SAFETY: used only with the fully initialized, padding-free cull ABI records.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)).to_vec() }
+}
+/// Main remains first; non-casters have no shadow tile ranges or shader work.
+pub(crate) fn dispatch_groups(tile_count: usize, pass_count: usize) -> Option<[u32; 3]> {
+    (tile_count > 0 && pass_count > 0).then(|| {
+        let groups = (pass_count as u32 * TYPE_COUNT as u32).div_ceil(LOCAL_SIZE);
+        [groups, 1, groups]
+    })
+}
+impl CullPipelines {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pass(
+        &self,
+        buffers: &CullBuffers,
+        tiles: &[super::Tile],
+        types: &[super::FoliageType],
+        passes: &[super::Pass],
+        wind: super::Wind,
+        eye: [f32; 3],
+    ) -> Result<CullPass, RenderError> {
+        assert!(passes.len() <= MAX_PASSES);
+        let selected = select_pass_tiles(tiles, types, passes);
+        let mut params = Vec::new();
+        for (index, pass) in passes.iter().enumerate() {
+            let planes = Frustum::from_view_projection(pass.view_projection).planes;
+            let (position, radius) = pass.light.unwrap_or(([0.; 3], 0.));
+            params.push(PassGpu {
+                planes: planes.unwrap_or_default(),
+                light: [position[0], position[1], position[2], radius],
+                flags: [
+                    u32::from(pass.shadow),
+                    u32::from(pass.light.is_some()),
+                    u32::from(planes.is_some()),
+                    selected.offsets[index],
+                ],
+            });
+        }
+        params.push(PassGpu {
+            flags: [0, 0, 0, *selected.offsets.last().unwrap()],
+            ..PassGpu::default()
+        });
+        let mut type_params = [TypeGpu::default(); TYPE_COUNT];
+        for ty in types {
+            type_params[ty.id as usize] = TypeGpu::new(ty, wind);
+        }
+        // Placeholder geometry until model parts are resolved; one command per type.
+        let parts: Vec<[u32; 4]> = (0..TYPE_COUNT as u32).map(|id| [0, 0, 0, id]).collect();
+        let counts = buffers.counters.read_bytes(buffer_sizes(TYPE_COUNT)[3])?;
+        let total_offset = MAX_PASSES * TYPE_COUNT * 16;
+        let completed =
+            u32::from_ne_bytes(counts[total_offset..total_offset + 4].try_into().unwrap());
+        Ok(CullPass {
+            set: buffers.set,
+            groups: dispatch_groups(tiles.len(), passes.len()),
+            uploads: vec![
+                (buffers.buffers[0].buffer, bytes(&selected.indices)),
+                (buffers.buffers[1].buffer, bytes(&params)),
+                (buffers.buffers[2].buffer, bytes(&type_params)),
+                (buffers.buffers[6].buffer, bytes(&parts)),
+            ],
+            counts: buffers.buffers[3].buffer,
+            readback: buffers.counters.buffer,
+            push: PushConstants {
+                eye: [eye[0], eye[1], eye[2], 0.],
+                counts: [passes.len() as u32, TYPE_COUNT as u32, 0, 0],
+            },
+            layout: self
+                .layout
+                .ok_or(RenderError::InvalidState("cull pipeline missing"))?,
+            pipelines: self
+                .pipelines
+                .as_slice()
+                .try_into()
+                .map_err(|_| RenderError::InvalidState("cull pipelines missing"))?,
+            completed,
+        })
+    }
+}
+pub(crate) fn record(device: &ash::Device, command: vk::CommandBuffer, pass: &CullPass) {
+    let Some(groups) = pass.groups else {
+        return;
+    };
+    // SAFETY: outside rendering, live per-slot buffers after fence; aligned updates <= 64 KiB.
+    unsafe {
+        for (buffer, data) in &pass.uploads {
+            for (index, bytes) in data.chunks(65536).enumerate() {
+                device.cmd_update_buffer(command, *buffer, (index * 65536) as u64, bytes);
+            }
+        }
+        let upload = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+        device.cmd_pipeline_barrier2(
+            command,
+            &vk::DependencyInfo::default().memory_barriers(&upload),
+        );
+        device.cmd_bind_descriptor_sets(
+            command,
+            vk::PipelineBindPoint::COMPUTE,
+            pass.layout,
+            0,
+            &[pass.set],
+            &[],
+        );
+        let push = std::slice::from_raw_parts(
+            (&pass.push as *const PushConstants).cast::<u8>(),
+            size_of::<PushConstants>(),
+        );
+        device.cmd_push_constants(command, pass.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+        for (index, groups) in groups.into_iter().enumerate() {
+            device.cmd_bind_pipeline(
+                command,
+                vk::PipelineBindPoint::COMPUTE,
+                pass.pipelines[index],
+            );
+            device.cmd_dispatch(command, groups, 1, 1);
+            let last = index == 2;
+            let barriers = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(if last {
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::VERTEX_SHADER
+                        | vk::PipelineStageFlags2::DRAW_INDIRECT
+                        | vk::PipelineStageFlags2::TRANSFER
+                } else {
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                })
+                .dst_access_mask(if last {
+                    vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::INDIRECT_COMMAND_READ
+                        | vk::AccessFlags2::TRANSFER_READ
+                } else {
+                    vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                })];
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().memory_barriers(&barriers),
+            );
+        }
+        let copy = [vk::BufferCopy::default().size(buffer_sizes(TYPE_COUNT)[3] as u64)];
+        device.cmd_copy_buffer(command, pass.counts, pass.readback, &copy);
+        let host = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        device.cmd_pipeline_barrier2(
+            command,
+            &vk::DependencyInfo::default().memory_barriers(&host),
+        );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    #[test]
+    fn stages_and_shadow_pass_tiles() {
+        assert_eq!(dispatch_groups(0, 5), None);
+        assert_eq!(dispatch_groups(1, 0), None);
+        assert_eq!(dispatch_groups(1, 5), Some([20, 1, 20]));
+        let mut ty = super::super::FoliageType {
+            id: 0,
+            kind: Some(super::super::FoliageKind::Card),
+            density: 1.,
+            scale: [1.; 2],
+            random_yaw: false,
+            align_to_normal: 0.,
+            max_distance: 100.,
+            fade_distance: 10.,
+            casts_shadow: false,
+            wind_bend: 0.,
+            width: 1.,
+            height: 1.,
+            alpha_cutoff: 0.5,
+            local_bounds: [[0.; 3], [1.; 3]],
+        };
+        ty.id = 0;
+        let tile = super::super::Tile {
+            coord: [0, 0],
+            index: 0,
+            types: [1, 0, 0, 0],
+            bounds: [[0.; 3], [1.; 3]],
+            distance_squared: 0.,
+        };
+        let main = super::super::Pass {
+            view_projection: [[f32::NAN; 4]; 4],
+            shadow: false,
+            light: None,
+        };
+        let passes = [
+            main,
+            super::super::Pass {
+                shadow: true,
+                ..main
+            },
+        ];
+        ty.casts_shadow = false;
+        assert_eq!(
+            select_pass_tiles(
+                std::slice::from_ref(&tile),
+                std::slice::from_ref(&ty),
+                &passes
+            )
+            .offsets,
+            [0, 1, 1]
+        );
+        ty.casts_shadow = true;
+        assert_eq!(
+            select_pass_tiles(&[tile], &[ty], &passes).offsets,
+            [0, 1, 2]
+        );
     }
 }

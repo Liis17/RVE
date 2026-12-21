@@ -528,6 +528,7 @@ pub struct FrameOutcome {
 pub(crate) struct PreparedFrame {
     pub(crate) uniforms: [u8; FRAME_UNIFORMS_SIZE],
     pub(crate) light_bytes: Vec<u8>,
+    pub(crate) local_shadow_spheres: Vec<([f32; 3], f32)>,
     pub(crate) local_shadow_matrices: Vec<[[f32; 4]; 4]>,
     pub(crate) cluster_bounds: Vec<ClusterBounds>,
 }
@@ -567,7 +568,28 @@ pub(crate) fn prepare_frame_with_temporal(
         frame_uniform_bytes_with_count(frame, lights.len(), depth_range, render_extent, temporal)?;
     let light_bytes =
         local_light_bytes_for_selected(&lights, &shadow_plan.assignments, frame.camera.view)?;
+    let mut local_shadow_spheres = vec![([0.; 3], 0.); shadow_plan.matrices.len()];
+    for (light, slot) in lights.iter().zip(&shadow_plan.assignments) {
+        if let Some(slot) = slot {
+            let (position, range) = match light.light {
+                LocalLight::Point {
+                    position, range, ..
+                }
+                | LocalLight::Spot {
+                    position, range, ..
+                } => (position, range),
+            };
+            let count = if slot.kind == LocalShadowKind::Point {
+                6
+            } else {
+                1
+            };
+            local_shadow_spheres[slot.layer_base as usize..slot.layer_base as usize + count]
+                .fill((position, range));
+        }
+    }
     Ok(PreparedFrame {
+        local_shadow_spheres,
         uniforms,
         light_bytes,
         local_shadow_matrices: shadow_plan.matrices,

@@ -116,6 +116,20 @@ pub(crate) fn record_scene(
         );
     }
 
+    if !scene.terrain.cull.is_empty() {
+        let mut stats = scene.stats.get();
+        for pass in &scene.terrain.cull {
+            terrain_foliage::cull_gpu::record(device, command_buffer, pass);
+            stats.foliage_instances = stats.foliage_instances.saturating_add(pass.completed);
+        }
+        scene.stats.set(stats);
+        mark_pass(
+            device,
+            command_buffer,
+            scene.timestamps,
+            GpuPass::FoliageCull,
+        );
+    }
     let (previous_stage, previous_access) = offscreen_previous_use(target.layout);
     let scene_barrier = vk::ImageMemoryBarrier2::default()
         .src_stage_mask(previous_stage)

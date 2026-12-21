@@ -625,6 +625,7 @@ impl Renderer {
                 *frame_delta_ms,
                 fallback_reason.clone(),
                 post_frame,
+                prepared.local_shadow_spheres.as_slice(),
             ));
         }
 
@@ -642,7 +643,7 @@ impl Renderer {
                 UiImage::Viewport(viewport) => {
                     if !rendered
                         .iter()
-                        .any(|(drawn, _, _, _, _, _, _, _, _, _, _, _, _)| *drawn == viewport)
+                        .any(|(drawn, _, _, _, _, _, _, _, _, _, _, _, _, _)| *drawn == viewport)
                     {
                         continue;
                     }
@@ -661,6 +662,7 @@ impl Renderer {
             .map(|entry| TerrainFrameSource {
                 frame: entry.1,
                 local_shadow_matrices: entry.9,
+                local_shadow_spheres: entry.13,
                 culling_padding: [entry.2.jitter_ndc[0].abs(), entry.2.jitter_ndc[1].abs()],
             })
             .collect::<Vec<_>>();
@@ -787,6 +789,7 @@ impl Renderer {
                         frame_delta_ms,
                         upscaler_fallback_reason,
                         post_frame,
+                        _,
                     ),
                 )| {
                     // Условие совпадает с подготовкой цели вида в prepare_occlusion.

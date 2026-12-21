@@ -117,6 +117,7 @@ impl Renderer {
         let terrain_sources = [TerrainFrameSource {
             frame,
             local_shadow_matrices: &prepared.local_shadow_matrices,
+            local_shadow_spheres: &prepared.local_shadow_spheres,
             culling_padding: [
                 temporal_plan.jitter_ndc[0].abs(),
                 temporal_plan.jitter_ndc[1].abs(),

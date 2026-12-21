@@ -57,6 +57,7 @@ pub(crate) struct TerrainDrawBatch {
 
 pub(crate) struct TerrainViewDraws {
     pub(crate) scatter: Vec<terrain_foliage::gpu::ScatterPass>,
+    pub(crate) cull: Vec<terrain_foliage::cull_gpu::CullPass>,
     pub(crate) scene: Vec<TerrainDrawBatch>,
     pub(crate) directional_shadows: Vec<Vec<TerrainDrawBatch>>,
     pub(crate) local_shadows: Vec<Vec<TerrainDrawBatch>>,
@@ -69,6 +70,7 @@ pub(crate) struct TerrainViewDraws {
 pub(crate) struct TerrainFrameSource<'frame, 'data> {
     pub(crate) frame: &'frame Frame<'data>,
     pub(crate) local_shadow_matrices: &'frame [[[f32; 4]; 4]],
+    pub(crate) local_shadow_spheres: &'frame [([f32; 3], f32)],
     pub(crate) culling_padding: [f32; 2],
 }
 
@@ -76,6 +78,7 @@ impl TerrainViewDraws {
     fn new(renderer: &Renderer) -> Result<Self, RenderError> {
         Ok(Self {
             scatter: Vec::new(),
+            cull: Vec::new(),
             scene: Vec::new(),
             directional_shadows: Vec::new(),
             local_shadows: Vec::new(),
@@ -636,7 +639,7 @@ impl Renderer {
                                 tile.coord[0] as u32,
                                 tile.coord[1] as u32,
                                 u32::from(tile.index),
-                                chunk.table.layer,
+                                resource.record_table(tile.coord, chunk)?.layer,
                                 chunk.base as u32,
                                 0,
                                 0,
@@ -655,6 +658,41 @@ impl Renderer {
                         view_draws
                             .scatter
                             .push(self.scatter_pipelines.pass(buffers, bytes, push)?);
+                        let main = terrain_foliage::Pass {
+                            view_projection: multiply_4x4(
+                                source.frame.camera.projection,
+                                source.frame.camera.view,
+                            ),
+                            shadow: false,
+                            light: None,
+                        };
+                        let mut passes = vec![main];
+                        for matrix in source.frame.shadow_cascades {
+                            passes.push(terrain_foliage::Pass {
+                                view_projection: *matrix,
+                                shadow: true,
+                                light: None,
+                            });
+                        }
+                        for (matrix, sphere) in source
+                            .local_shadow_matrices
+                            .iter()
+                            .zip(source.local_shadow_spheres)
+                        {
+                            passes.push(terrain_foliage::Pass {
+                                view_projection: *matrix,
+                                shadow: true,
+                                light: Some(*sphere),
+                            });
+                        }
+                        view_draws.cull.push(self.cull_pipelines.pass(
+                            &buffers.cull,
+                            &tiles,
+                            &resource.foliage_types,
+                            &passes,
+                            source.frame.wind,
+                            eye,
+                        )?);
                     }
                 }
 

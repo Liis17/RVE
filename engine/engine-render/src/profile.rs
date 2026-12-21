@@ -9,6 +9,8 @@ pub enum GpuPass {
     Clusters,
     /// Terrain foliage count, prefix and emit, outside rendering.
     FoliageScatter,
+    /// Terrain foliage per-pass lists and indirect commands.
+    FoliageCull,
     /// Каскады directional shadow.
     ShadowDirectional,
     /// Локальные теневые слои.
@@ -51,11 +53,12 @@ pub enum GpuPass {
 
 impl GpuPass {
     /// Число проходов, для которых записываются границы.
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 21;
     /// Все проходы в порядке выполнения.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Clusters,
         Self::FoliageScatter,
+        Self::FoliageCull,
         Self::ShadowDirectional,
         Self::ShadowLocal,
         Self::DepthPrepass,
@@ -81,6 +84,7 @@ impl GpuPass {
         match self {
             Self::Clusters => "Clusters",
             Self::FoliageScatter => "FoliageScatter",
+            Self::FoliageCull => "FoliageCull",
             Self::ShadowDirectional => "Shadow directional",
             Self::ShadowLocal => "Shadow local",
             Self::DepthPrepass => "Depth prepass",
@@ -185,11 +189,13 @@ pub struct DrawStats {
     pub foliage_candidates: u32,
     /// Saturating dropped count from the same delayed GPU readback.
     pub foliage_dropped: u32,
+    /// Admitted instances across passes from the previous completed slot/view.
+    pub foliage_instances: u32,
 }
 
 impl DrawStats {
     /// Подписи значений [`DrawStats::values`] для профайлеров.
-    pub const LABELS: [&'static str; 8] = [
+    pub const LABELS: [&'static str; 9] = [
         "scene draw calls",
         "scene culled",
         "shadow draw calls",
@@ -198,10 +204,11 @@ impl DrawStats {
         "terrain patches",
         "foliage candidates",
         "foliage dropped",
+        "foliage instances",
     ];
 
     /// Значения в порядке [`DrawStats::LABELS`].
-    pub fn values(&self) -> [u32; 8] {
+    pub fn values(&self) -> [u32; 9] {
         [
             self.scene_draw_calls,
             self.scene_culled,
@@ -211,6 +218,7 @@ impl DrawStats {
             self.terrain_patches,
             self.foliage_candidates,
             self.foliage_dropped,
+            self.foliage_instances,
         ]
     }
 
@@ -232,7 +240,7 @@ mod draw_stats_tests {
         stats.record_terrain_draw(2);
         assert_eq!(stats.terrain_draw_calls, 2);
         assert_eq!(stats.terrain_patches, 5);
-        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5, 0, 0]);
+        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5, 0, 0, 0]);
         assert_eq!(DrawStats::LABELS.len(), stats.values().len());
     }
 }
