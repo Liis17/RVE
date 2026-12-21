@@ -469,6 +469,46 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
             });
     });
 
+    let mut remove_foliage = None;
+    ui.add_enabled_ui(!state.is_playing(), |ui| {
+        ui.collapsing("Foliage Types", |ui| {
+            for foliage in &mut draft.desc.foliage_types {
+                ui.push_id(foliage.id, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(foliage.id.to_string());
+                        note_terrain_response(
+                            &ui.text_edit_singleline(&mut foliage.name),
+                            &mut changed,
+                            &mut finished,
+                        );
+                        if ui.button("Remove").clicked() {
+                            remove_foliage = Some(foliage.id);
+                        }
+                    });
+                });
+            }
+            if ui.button("Add Foliage Type").clicked()
+                && let Some(id) =
+                    (0..255).find(|id| draft.desc.foliage_types.iter().all(|f| f.id != *id))
+            {
+                draft
+                    .desc
+                    .foliage_types
+                    .push(engine_terrain::TerrainFoliageType::new(
+                        id,
+                        format!("Foliage {id}"),
+                    ));
+                changed = true;
+                discrete_changed = true;
+            }
+        });
+    });
+    if let Some(id) = remove_foliage {
+        state.edit_scene(|scene| scene.remove_terrain_foliage_type_by_path(path, id));
+        ui.ctx()
+            .data_mut(|data| data.remove::<TerrainManifestDraft>(draft_id));
+        return;
+    }
     if let Some(layer_id) = remove_layer {
         state.edit_scene(|scene| scene.remove_terrain_layer_by_path(path, layer_id));
         ui.ctx()

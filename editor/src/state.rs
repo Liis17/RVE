@@ -391,6 +391,7 @@ pub struct EditorState {
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
     pub terrain_chunk_editing: bool,
+    pub terrain_tools: crate::ui::scene_view::terrain_tools::Settings,
     pub terrain_chunk_coord: [i32; 2],
     pub selected_terrain_chunk: Option<(String, ChunkCoord)>,
     pub game_viewport_texture: Option<egui::TextureId>,
@@ -544,6 +545,7 @@ impl EditorState {
                 ..Default::default()
             },
             terrain_chunk_editing: false,
+            terrain_tools: Default::default(),
             terrain_chunk_coord: [0, 0],
             selected_terrain_chunk: None,
             game_viewport_texture: None,

@@ -4148,7 +4148,7 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
         "Colliders",
         "Audio Zones",
         "Acoustics",
-        "Edit Chunks",
+        "Foliage",
     ] {
         let labels = h.labels(Vec::new(), scene_view::show);
         let (_, rect) = labels
@@ -4161,7 +4161,7 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
     assert!(h.state.scene_view.show_colliders);
     assert!(h.state.scene_view.show_audio_zones);
     assert!(h.state.scene_view.show_acoustics);
-    assert!(h.state.terrain_chunk_editing);
+    assert!(h.state.terrain_tools.show_foliage);
 }
 
 #[test]
@@ -5307,4 +5307,240 @@ fn pad_preset_test_outside_play_holds_a_backend_session_until_the_preset_ends() 
     assert!(!h.state.pad_test_session);
     assert!(!h.state.gamepads.as_ref().unwrap().preset_playing(1));
     assert!(!h.state.tick_pad_preset_test());
+}
+
+fn terrain_brush_harness() -> Harness {
+    let mut h = Harness::new();
+    h.scene_mut()
+        .create_terrain(
+            VirtualPath::parse("Terrain.rveterrain").unwrap(),
+            VirtualPath::parse("Terrain.layers/default.png").unwrap(),
+            crate::terrain_edit::grey_albedo_png().unwrap(),
+            [0.0; 3],
+        )
+        .unwrap();
+    h.panel(Vec::new(), scene_view::show);
+    h.panel(Vec::new(), scene_view::show);
+    h
+}
+#[test]
+fn terrain_tools_visibility_chunk_mode_and_escape() {
+    let mut h = Harness::new();
+    assert!(
+        !h.labels(Vec::new(), scene_view::show)
+            .iter()
+            .any(|(t, _)| t == "Terrain Tools")
+    );
+    let mut h = terrain_brush_harness();
+    let labels = h.labels(Vec::new(), scene_view::show);
+    assert!(labels.iter().any(|(t, _)| t == "Terrain Tools"));
+    let labels = h.labels(Vec::new(), scene_view::show);
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Edit Chunks")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, scene_view::show);
+    assert!(h.state.terrain_chunk_editing);
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(h.state.terrain_tools.tool, 0);
+    assert!(!h.state.terrain_chunk_editing);
+    let mut document = h.scene().document().clone();
+    for object in &mut document.objects {
+        if let Some(terrain) = &mut object.terrain {
+            terrain.collides = false;
+        }
+    }
+    h.state.play =
+        Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
+    h.state.terrain_tools.tool = 2;
+    assert!(
+        !h.labels(Vec::new(), scene_view::show)
+            .iter()
+            .any(|(t, _)| t == "Terrain Tools")
+    );
+    assert_eq!(h.state.terrain_tools.tool, 0);
+    h.state.play = None;
+    h.scene_mut().select(None);
+    assert!(
+        !h.labels(Vec::new(), scene_view::show)
+            .iter()
+            .any(|(t, _)| t == "Terrain Tools")
+    );
+}
+#[test]
+fn foliage_types_add_remove_use_history() {
+    let fixture = ProjectFixture::new("");
+    let mut h = terrain_brush_harness();
+    h.state.project = Some(OpenProject::open(&fixture.0).unwrap());
+    let labels = h.labels(Vec::new(), terrain_manifest_panel);
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Foliage Types")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, terrain_manifest_panel);
+    let labels = h.labels(Vec::new(), terrain_manifest_panel);
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Add Foliage Type")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, terrain_manifest_panel);
+    assert_eq!(
+        h.scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .desc()
+            .foliage_types
+            .len(),
+        1
+    );
+    assert!(h.scene_mut().undo());
+    assert!(
+        h.scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .desc()
+            .foliage_types
+            .is_empty()
+    );
+    assert!(h.scene_mut().redo());
+    let labels = h.labels(Vec::new(), terrain_manifest_panel);
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Foliage 0")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, terrain_manifest_panel);
+    h.panel(
+        vec![
+            key_with(egui::Key::A, Modifiers::COMMAND),
+            Event::Text("Grass".to_owned()),
+        ],
+        terrain_manifest_panel,
+    );
+    h.panel(vec![key(egui::Key::Enter)], terrain_manifest_panel);
+    assert_eq!(
+        h.scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .desc()
+            .foliage_types[0]
+            .name,
+        "Grass"
+    );
+    assert!(h.scene_mut().undo());
+    assert_eq!(
+        h.scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .desc()
+            .foliage_types[0]
+            .name,
+        "Foliage 0"
+    );
+    assert!(h.scene_mut().redo());
+    let labels = h.labels(Vec::new(), terrain_manifest_panel);
+    // The foliage row's Remove button is the last Remove button in this panel.
+    let at = labels
+        .iter()
+        .rev()
+        .find(|(t, _)| t == "Remove")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, terrain_manifest_panel);
+    assert!(
+        h.scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .desc()
+            .foliage_types
+            .is_empty()
+    );
+    assert!(h.scene_mut().undo());
+    assert_eq!(
+        h.scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .desc()
+            .foliage_types
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn terrain_mouse_stroke_is_one_undo_record() {
+    let mut h = terrain_brush_harness();
+    h.state.camera.focus(Vec3::new(128.0, 0.0, 128.0), 30.0);
+    h.state.terrain_tools.tool = 2;
+    h.panel(Vec::new(), scene_view::show);
+    let before = h
+        .scene()
+        .terrains()
+        .by_path("Terrain.rveterrain")
+        .unwrap()
+        .terrain()
+        .chunk(engine_terrain::ChunkCoord::new(0, 0))
+        .unwrap()
+        .encode()
+        .unwrap();
+    let a = h.project(Vec3::new(128.0, 0.0, 128.0));
+    let b = h.project(Vec3::new(138.0, 0.0, 128.0));
+    h.drag(a, b, PointerButton::Primary, scene_view::show);
+    let after = h
+        .scene()
+        .terrains()
+        .by_path("Terrain.rveterrain")
+        .unwrap()
+        .terrain()
+        .chunk(engine_terrain::ChunkCoord::new(0, 0))
+        .unwrap()
+        .encode()
+        .unwrap();
+    assert_ne!(before, after);
+    assert!(h.scene_mut().undo());
+    assert_eq!(
+        h.scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .chunk(engine_terrain::ChunkCoord::new(0, 0))
+            .unwrap()
+            .encode()
+            .unwrap(),
+        before
+    );
+    assert!(h.scene_mut().redo());
+    assert_eq!(
+        h.scene()
+            .terrains()
+            .by_path("Terrain.rveterrain")
+            .unwrap()
+            .terrain()
+            .chunk(engine_terrain::ChunkCoord::new(0, 0))
+            .unwrap()
+            .encode()
+            .unwrap(),
+        after
+    );
 }

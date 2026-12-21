@@ -558,8 +558,6 @@ impl EditorScene {
         Ok(())
     }
 
-    // Connected to UI and MCP in phases 5–6.
-    #[allow(dead_code)]
     pub fn begin_terrain_stroke(&mut self, slot: u64) -> Result<(), String> {
         self.commit_terrain_stroke();
         self.terrains
@@ -571,7 +569,6 @@ impl EditorScene {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn update_terrain_stroke(
         &mut self,
         brush: crate::terrain_brush::Brush,
@@ -586,6 +583,10 @@ impl EditorScene {
             self.commit_terrain_stroke();
         }
         result
+    }
+
+    pub fn terrain_stroke_active(&self) -> bool {
+        self.stroke.is_some()
     }
 
     pub fn commit_terrain_stroke(&mut self) {

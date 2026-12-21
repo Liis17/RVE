@@ -37,7 +37,6 @@ pub(crate) fn grey_albedo_png() -> Result<Vec<u8>, String> {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub enum TerrainEdit {
     Stroke {
         slot: u64,
@@ -126,7 +125,6 @@ impl EditorTerrain {
         &self.path
     }
 
-    #[allow(dead_code)]
     pub fn terrain(&self) -> &Terrain {
         &self.terrain
     }
@@ -135,7 +133,6 @@ impl EditorTerrain {
         self.dirty
     }
 
-    #[allow(dead_code)]
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -144,14 +141,10 @@ impl EditorTerrain {
         self.manifest_render_dirty
     }
 
-    // Consumed by chunk publication and foliage overlays in phases 4–5.
-    #[allow(dead_code)]
     pub fn brush_changes(&self) -> &crate::terrain_brush::Changes {
         &self.brush_changes
     }
 
-    // используется в шагах 5–6
-    #[allow(dead_code)]
     pub fn supports_surface_brushes(&self) -> bool {
         surface_brushes_available(self.terrain.desc().chunks.len())
     }

@@ -1,5 +1,4 @@
-//! Deterministic CPU terrain brushes. UI and MCP are connected in phases 5–6.
-#![allow(dead_code)]
+//! Deterministic CPU terrain brushes shared by editor tools.
 
 use engine_terrain::{
     ChunkCoord, FoliageCell, GridRect, Terrain, TerrainChunk, TerrainError, quantize_height,
@@ -411,6 +410,7 @@ pub fn dab(terrain: &mut Terrain, brush: Brush, center: [f64; 2]) -> Result<Chan
 }
 
 /// Validates a whole request before any CPU mutation. Callers share this path for MCP.
+#[allow(dead_code)] // MCP request validation is connected in phase 6.
 pub fn prepare_path(
     terrain: &Terrain,
     brush: Brush,
