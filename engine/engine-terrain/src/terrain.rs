@@ -80,6 +80,49 @@ impl Terrain {
         self.chunks.iter()
     }
 
+    /// Atomically replaces existing chunks, validating storage, references and all shared seams.
+    /// Duplicate or missing coordinates and invalid chunks leave the terrain unchanged.
+    pub fn replace_chunks(&mut self, chunks: Vec<TerrainChunk>) -> Result<(), TerrainError> {
+        let mut replacements = BTreeMap::new();
+        for chunk in chunks {
+            let coord = chunk.coord();
+            if !self.chunks.contains_key(&coord) {
+                return Err(TerrainError::ChunkMissing(coord));
+            }
+            validate_chunk(&self.desc, &chunk)?;
+            if replacements.insert(coord, chunk).is_some() {
+                return Err(TerrainError::ChunkExists(coord));
+            }
+        }
+        let candidate = self
+            .chunks
+            .iter()
+            .map(|(coord, chunk)| (*coord, replacements.get(coord).unwrap_or(chunk)))
+            .collect();
+        validate_seam_refs(&self.desc, &candidate)?;
+        self.chunks.extend(replacements);
+        Ok(())
+    }
+
+    /// Removes a foliage type and clears its cells; an unknown id leaves all data unchanged.
+    pub fn remove_foliage_type(&mut self, id: u8) -> Result<(), TerrainError> {
+        let index = self
+            .desc
+            .foliage_types
+            .iter()
+            .position(|entry| entry.id == id)
+            .ok_or(TerrainError::UnknownFoliageTypeId(id))?;
+        for chunk in self.chunks.values_mut() {
+            for cell in &mut chunk.foliage {
+                if cell.type_id == id {
+                    *cell = FoliageCell::EMPTY;
+                }
+            }
+        }
+        self.desc.foliage_types.remove(index);
+        Ok(())
+    }
+
     pub fn add_layer(&mut self, layer: TerrainLayer) -> Result<(), TerrainError> {
         let mut desc = self.desc.clone();
         desc.layers.push(layer);
@@ -1049,6 +1092,19 @@ fn validate_chunk(desc: &TerrainDesc, chunk: &TerrainChunk) -> Result<(), Terrai
 fn validate_seams(
     desc: &TerrainDesc,
     chunks: &BTreeMap<ChunkCoord, TerrainChunk>,
+) -> Result<(), TerrainError> {
+    validate_seam_refs(
+        desc,
+        &chunks
+            .iter()
+            .map(|(coord, chunk)| (*coord, chunk))
+            .collect(),
+    )
+}
+
+fn validate_seam_refs(
+    desc: &TerrainDesc,
+    chunks: &BTreeMap<ChunkCoord, &TerrainChunk>,
 ) -> Result<(), TerrainError> {
     for (coord, chunk) in chunks {
         if let Some(x) = coord.x.checked_add(1) {
