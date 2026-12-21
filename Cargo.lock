@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.29.0"
+version = "0.30.1"
 dependencies = [
  "ash",
  "engine-platform",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene-render"
-version = "0.2.0"
+version = "0.3.2"
 dependencies = [
  "engine-render",
  "engine-scene",
@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "engine-terrain"
-version = "0.2.0"
+version = "0.3.2"
 dependencies = [
  "engine-files",
  "glam",
@@ -3994,7 +3994,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.82.0"
+version = "0.86.5"
 dependencies = [
  "base64",
  "blake3",

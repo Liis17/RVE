@@ -1,5 +1,6 @@
 //! Панель Scene: изображение сцены, камера редактора, выделение и гизмо.
 
+pub(crate) mod terrain_tools;
 mod transform_handles;
 use transform_handles::{Projected, View as HandleView};
 
@@ -97,7 +98,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
                 ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
                 ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
-                ui.checkbox(&mut state.terrain_chunk_editing, "Edit Chunks");
+                ui.checkbox(&mut state.terrain_tools.show_foliage, "Foliage");
             });
     });
     if let Some(scene) = &mut state.scene {
@@ -140,10 +141,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     }
     let [width, height] = state.scene_view.size;
     if state.player_build_modal_open() {
+        terrain_tools::hide(state);
         return;
     }
 
     if state.is_playing() {
+        terrain_tools::hide(state);
         feed_play_pointer(ui, state, rect, pixels_per_point);
         return;
     }
@@ -154,8 +157,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     }
     let view_projection = state.camera.camera().view_projection(width, height);
     let Some(markers) = collect_markers(state) else {
+        terrain_tools::hide(state);
         return;
     };
+    let brush_taken = terrain_tools::show(ui, state, &response, &markers, view_projection, rect);
     let asset_owns_pointer = scene_asset_drag(ui, state, &response, &markers, view_projection);
     draw_markers(ui, &markers, view_projection, rect);
     let chunk_markers = collect_chunk_markers(state, &markers, view_projection, rect);
@@ -165,7 +170,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let wires = collider_wires(state);
     draw_colliders(ui, &wires, view_projection, rect);
     draw_component_wires(ui, state, view_projection, rect);
-    let gizmo_taken = asset_owns_pointer
+    let gizmo_taken = brush_taken
+        || asset_owns_pointer
         || chunk_marker_taken
         || handle_gizmo(ui, state, &response, view_projection, rect);
     if !gizmo_taken

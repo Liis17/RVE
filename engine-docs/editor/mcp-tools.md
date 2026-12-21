@@ -10,6 +10,43 @@ Examples are independent. Assume an open starter scene unless the example specif
 
 ## Reference
 
+### terrain_brush
+
+Apply one undoable terrain stroke. Requires `edit_scene`, an open editable scene and a loaded terrain object. Any pending UI stroke is committed first, including before request validation. See [Terrain tools](terrain-tools.md) for falloff, per-dab formulas, warnings and publication behavior.
+
+| Argument | JSON type, requiredness and limits | Default |
+|---|---|---|
+| `object` | Required string, scene object ID with loaded terrain | None |
+| `tool` | Required string: `raise`, `lower`, `smooth`, `flatten`, `noise`, `paint_layer`, `paint_foliage`, `erase_foliage` | None |
+| `points` | Required array of 1–1,024 finite number pairs `[x, z]` in world metres; object X/Z translation is subtracted | None |
+| `radius` | Required finite number, 0.1–min(128, 128 × Cell Size), metres | None |
+| `strength` | Required finite number, 0–1 | None |
+| `hardness` | Optional finite number, 0–1 | 0.5 |
+| `spacing` | Optional finite number, 0.05–2, fraction of radius between dabs | 0.25 |
+| `target_height` | Finite number required for `flatten`; terrain-local metres, subject to quantization and height-span limits | None |
+| `noise_scale` | Optional finite number greater than zero, metres | 10 |
+| `layer_id` | Integer required for `paint_layer`, 0–255 syntactically; must identify an existing layer (valid manifest IDs are 0–254) | None |
+| `foliage_type_id` | Integer required for `paint_foliage`, 0–255 syntactically; must identify an existing type (valid manifest IDs are 0–254) | None |
+| `density` | Integer 1–255 required for `paint_foliage`; optional for other tools | 255 for other tools |
+
+Supplied numeric options are validated even when unused by the tool. No additional arguments are advertised. Returns `{"changed_chunks": integer, "warnings": [string, ...]}`: the number of distinct changed chunks and any skipped-chunk warning. A no-op returns zero and adds no Undo entry. A changed request adds one entry.
+
+The whole path is checked before painting: at most 4,096 dabs and 64 intersected chunks. A segment cannot exceed 4,096 dab intervals. A dab grid is limited to 4,096 samples per axis and 1,048,576 samples total. Points outside the footprint produce no edits when their brush footprint does not overlap terrain. The Scene panel and MCP reject height and layer brushes above 1,008 terrain chunks. Foliage brushes remain available.
+
+Failures set `result.isError`: Play active, no scene, missing permission, object without loaded terrain, unknown tool/layer/type, missing required argument, wrong JSON type, nonfinite or out-of-range numbers, invalid path or work budget. Budget/path preflight rejection leaves this request unapplied. If a dab fails after painting starts, the entire request is rolled back without an Undo entry. Height-span or layer-palette overflow instead skips affected chunks and shared vertices and returns a warning. `target_height` is local even though path points are world coordinates.
+
+Minimal raise: create a terrain object with ID `ground`, stop Play and target a point on its surface.
+
+```json
+{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"terrain_brush","arguments":{"object":"ground","tool":"raise","points":[[10,10]],"radius":2,"strength":0.5}}}
+```
+
+Realistic foliage path: add a type in Inspector, use its displayed ID (0 here), and paint a meadow with overlapping dabs. This example assumes Ground covers these world coordinates.
+
+```json
+{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"terrain_brush","arguments":{"object":"ground","tool":"paint_foliage","points":[[10,10],[25,12],[40,18]],"radius":8,"strength":0.8,"hardness":0.6,"spacing":0.25,"foliage_type_id":0,"density":180}}}
+```
+
 ### Read
 
 Folders default to the corresponding root. Asset paths start below Assets. Project file paths include Assets when applicable. Listing is nonrecursive unless requested. Omit kind or level for all. File access can fail on hidden or restricted paths, invalid UTF-8 or oversize files. The project and scene in status can be null. Hierarchy rows include id, name, parent, children, component kinds and prefab origin. Source defaults to edit. Play inspection requires an embedded session. Missing IDs, components and invalid settings produce tool errors. Console reads start at zero-based sequence 0 by default, include that sequence and return up to 100 entries by default. Each entry has sequence, level and message. Script entries can have a null schema when declarations are unavailable. Feed next_since back as since to continue.

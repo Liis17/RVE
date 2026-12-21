@@ -255,6 +255,9 @@ fn show_workspace(
         crate::layout::show_dock(ui, state, dock);
     }
 
+    if !state.scene_view.visible {
+        scene_view::terrain_tools::hide(state);
+    }
     if state.player_build_modal_open() {
         return; // Other dialogs must not steal input or replace the build modal.
     }

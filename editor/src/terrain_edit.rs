@@ -37,8 +37,19 @@ pub(crate) fn grey_albedo_png() -> Result<Vec<u8>, String> {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub enum TerrainEdit {
+    Stroke {
+        slot: u64,
+        before: Vec<(ChunkCoord, Vec<u8>)>,
+        after: Vec<(ChunkCoord, Vec<u8>)>,
+        changes: crate::terrain_brush::Changes,
+    },
+    RemoveFoliageType {
+        slot: u64,
+        before: TerrainDesc,
+        chunks: Vec<TerrainChunk>,
+        type_id: u8,
+    },
     CreateTerrain {
         slot: u64,
         path: String,
@@ -70,7 +81,9 @@ pub enum TerrainEdit {
 impl TerrainEdit {
     pub fn slot(&self) -> u64 {
         match self {
-            Self::AddChunk { slot, .. }
+            Self::Stroke { slot, .. }
+            | Self::RemoveFoliageType { slot, .. }
+            | Self::AddChunk { slot, .. }
             | Self::RemoveChunk { slot, .. }
             | Self::SetManifest { slot, .. }
             | Self::RemoveLayer { slot, .. }
@@ -91,6 +104,43 @@ pub struct EditorTerrain {
     created_files: BTreeMap<String, Vec<u8>>,
     manifest_render_dirty: bool,
     changed_chunks: BTreeSet<ChunkCoord>,
+    brush_changes: SurfaceChanges,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SurfaceChanges {
+    pub heights: BTreeMap<ChunkCoord, engine_terrain::GridRect>,
+    pub weights: BTreeMap<ChunkCoord, engine_terrain::GridRect>,
+}
+
+impl SurfaceChanges {
+    fn merge(&mut self, changes: &crate::terrain_brush::Changes) {
+        for (target, source) in [
+            (&mut self.heights, &changes.heights),
+            (&mut self.weights, &changes.weights),
+        ] {
+            for (&coord, &rect) in source {
+                target
+                    .entry(coord)
+                    .and_modify(|r| {
+                        r.min_x = r.min_x.min(rect.min_x);
+                        r.min_z = r.min_z.min(rect.min_z);
+                        r.max_x = r.max_x.max(rect.max_x);
+                        r.max_z = r.max_z.max(rect.max_z);
+                    })
+                    .or_insert(rect);
+            }
+        }
+    }
+}
+
+pub(crate) fn surface_brushes_available(chunk_count: usize) -> bool {
+    chunk_count.saturating_add(16) <= 1024
+}
+
+pub enum TerrainPublication<T> {
+    Deferred,
+    Published { resource: T, complete: bool },
 }
 
 impl EditorTerrain {
@@ -102,7 +152,6 @@ impl EditorTerrain {
         &self.path
     }
 
-    #[allow(dead_code)]
     pub fn terrain(&self) -> &Terrain {
         &self.terrain
     }
@@ -111,13 +160,20 @@ impl EditorTerrain {
         self.dirty
     }
 
-    #[allow(dead_code)]
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
     pub fn manifest_render_dirty(&self) -> bool {
         self.manifest_render_dirty
+    }
+
+    pub fn brush_changes(&self) -> &SurfaceChanges {
+        &self.brush_changes
+    }
+
+    pub fn supports_surface_brushes(&self) -> bool {
+        surface_brushes_available(self.terrain.desc().chunks.len())
     }
 
     pub fn changed_chunks(&self) -> &BTreeSet<ChunkCoord> {
@@ -141,20 +197,28 @@ impl EditorTerrain {
     pub fn sync_render<T, E: std::fmt::Display>(
         &mut self,
         gpu_revision: Option<u64>,
-        publish: impl FnOnce(&Self) -> Result<T, E>,
+        publish: impl FnOnce(&Self) -> Result<TerrainPublication<T>, E>,
     ) -> Result<Option<T>, E> {
         if self.render_error.is_some()
-            || (gpu_revision == Some(self.revision)
-                && !self.manifest_render_dirty
-                && self.changed_chunks.is_empty())
+            || (!self.manifest_render_dirty
+                && self.changed_chunks.is_empty()
+                && gpu_revision.is_some())
         {
             return Ok(None);
         }
-        let resource = publish(self).inspect_err(|error| {
+        let outcome = publish(self).inspect_err(|error| {
             self.render_error = Some(error.to_string());
         })?;
+        let TerrainPublication::Published { resource, complete } = outcome else {
+            return Ok(None);
+        };
+        if !complete {
+            return Ok(Some(resource));
+        }
         self.manifest_render_dirty = false;
         self.changed_chunks.clear();
+        self.brush_changes.heights.clear();
+        self.brush_changes.weights.clear();
         Ok(Some(resource))
     }
 }
@@ -326,6 +390,7 @@ impl EditorTerrains {
                         created_files: created_files.clone(),
                         manifest_render_dirty: true,
                         changed_chunks,
+                        brush_changes: Default::default(),
                     },
                 );
                 self.by_path.insert(path.clone(), *slot);
@@ -373,6 +438,28 @@ impl EditorTerrains {
                     .insert_chunk(chunk.clone())
                     .map_err(|error| error.to_string())?;
             }
+            TerrainEdit::Stroke { before, after, .. } => {
+                let snapshots = if forward { after } else { before };
+                let chunks = snapshots
+                    .iter()
+                    .map(|(coord, bytes)| TerrainChunk::decode(bytes, *coord))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                entry
+                    .terrain
+                    .replace_chunks(chunks)
+                    .map_err(|e| e.to_string())?;
+            }
+            TerrainEdit::RemoveFoliageType { type_id, .. } if forward => {
+                entry
+                    .terrain
+                    .remove_foliage_type(*type_id)
+                    .map_err(|e| e.to_string())?;
+            }
+            TerrainEdit::RemoveFoliageType { before, chunks, .. } => {
+                entry.terrain = Terrain::from_parts(before.clone(), chunks.clone())
+                    .map_err(|e| e.to_string())?;
+            }
             TerrainEdit::SetManifest { before, after, .. } => {
                 let desc = if forward { after } else { before };
                 entry.terrain = terrain_with_desc(&entry.terrain, desc.clone())?;
@@ -390,11 +477,31 @@ impl EditorTerrains {
             TerrainEdit::CreateTerrain { .. } => unreachable!(),
         }
         match edit {
+            TerrainEdit::Stroke { changes, .. } => {
+                entry.brush_changes.merge(changes);
+                entry.changed_chunks.extend(
+                    changes
+                        .heights
+                        .keys()
+                        .chain(changes.weights.keys())
+                        .copied(),
+                );
+            }
+            TerrainEdit::RemoveFoliageType { .. } => {}
             TerrainEdit::AddChunk { coord, .. } => {
                 entry.changed_chunks.insert(*coord);
+                // Topology replaces the whole heightfield, including any pending brush region.
+                entry
+                    .brush_changes
+                    .heights
+                    .insert(*coord, engine_terrain::GridRect::new(0, 0, 257, 257));
             }
             TerrainEdit::RemoveChunk { chunk, .. } => {
                 entry.changed_chunks.insert(chunk.coord());
+                entry
+                    .brush_changes
+                    .heights
+                    .insert(chunk.coord(), engine_terrain::GridRect::new(0, 0, 257, 257));
             }
             TerrainEdit::SetManifest { .. } | TerrainEdit::RemoveLayer { .. } => {
                 entry.manifest_render_dirty = true;
@@ -405,6 +512,35 @@ impl EditorTerrains {
         entry.revision = revision;
         entry.render_error = None;
         Ok(())
+    }
+
+    pub fn update_stroke(
+        &mut self,
+        slot: u64,
+        stroke: &mut crate::terrain_brush::Stroke,
+        brush: crate::terrain_brush::Brush,
+        point: [f64; 2],
+    ) -> Result<crate::terrain_brush::Changes, String> {
+        let revision = self.allocate_revision();
+        let entry = self
+            .entries
+            .get_mut(&slot)
+            .ok_or("terrain slot is not loaded")?;
+        let changes = stroke.update(&mut entry.terrain, brush, point)?;
+        if !changes.coords().is_empty() {
+            entry.brush_changes.merge(&changes);
+            entry.changed_chunks.extend(
+                changes
+                    .heights
+                    .keys()
+                    .chain(changes.weights.keys())
+                    .copied(),
+            );
+            entry.dirty = true;
+            entry.revision = revision;
+            entry.render_error = None;
+        }
+        Ok(changes)
     }
 
     pub fn touched_by(&self, relative_path: &str) -> Vec<u64> {
@@ -633,6 +769,7 @@ impl EditorTerrains {
                 created_files: BTreeMap::new(),
                 manifest_render_dirty: true,
                 changed_chunks,
+                brush_changes: Default::default(),
             },
         );
         self.by_path.insert(path, slot);
@@ -755,6 +892,7 @@ fn load_entry(assets_root: &Path, path: &str, slot: u64) -> Result<(EditorTerrai
             slot,
             path: path.to_owned(),
             changed_chunks: terrain.desc().chunks.iter().copied().collect(),
+            brush_changes: Default::default(),
             terrain,
             dirty: false,
             revision: 0,
@@ -1335,6 +1473,7 @@ mod tests {
             created_files: BTreeMap::new(),
             manifest_render_dirty: false,
             changed_chunks: BTreeSet::new(),
+            brush_changes: Default::default(),
         };
         let (writes, deletes, _) = serialized_changes(&entry).unwrap();
         let probe_root = root("operation-count");
@@ -1395,6 +1534,7 @@ mod tests {
             created_files: BTreeMap::new(),
             manifest_render_dirty: false,
             changed_chunks: BTreeSet::new(),
+            brush_changes: Default::default(),
         };
         let (writes, deletes, _) = serialized_changes(&entry).unwrap();
         for fail_before in [9, 10, 11, 12, 13] {
@@ -1458,6 +1598,7 @@ mod tests {
             created_files: BTreeMap::new(),
             manifest_render_dirty: false,
             changed_chunks: BTreeSet::new(),
+            brush_changes: Default::default(),
         };
         let (writes, deletes, _) = serialized_changes(&entry).unwrap();
         let root = root("cleanup-failure");

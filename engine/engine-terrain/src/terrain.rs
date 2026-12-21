@@ -80,6 +80,49 @@ impl Terrain {
         self.chunks.iter()
     }
 
+    /// Atomically replaces existing chunks, validating storage, references and all shared seams.
+    /// Duplicate or missing coordinates and invalid chunks leave the terrain unchanged.
+    pub fn replace_chunks(&mut self, chunks: Vec<TerrainChunk>) -> Result<(), TerrainError> {
+        let mut replacements = BTreeMap::new();
+        for chunk in chunks {
+            let coord = chunk.coord();
+            if !self.chunks.contains_key(&coord) {
+                return Err(TerrainError::ChunkMissing(coord));
+            }
+            validate_chunk(&self.desc, &chunk)?;
+            if replacements.insert(coord, chunk).is_some() {
+                return Err(TerrainError::ChunkExists(coord));
+            }
+        }
+        let candidate = self
+            .chunks
+            .iter()
+            .map(|(coord, chunk)| (*coord, replacements.get(coord).unwrap_or(chunk)))
+            .collect();
+        validate_seam_refs(&self.desc, &candidate)?;
+        self.chunks.extend(replacements);
+        Ok(())
+    }
+
+    /// Removes a foliage type and clears its cells; an unknown id leaves all data unchanged.
+    pub fn remove_foliage_type(&mut self, id: u8) -> Result<(), TerrainError> {
+        let index = self
+            .desc
+            .foliage_types
+            .iter()
+            .position(|entry| entry.id == id)
+            .ok_or(TerrainError::UnknownFoliageTypeId(id))?;
+        for chunk in self.chunks.values_mut() {
+            for cell in &mut chunk.foliage {
+                if cell.type_id == id {
+                    *cell = FoliageCell::EMPTY;
+                }
+            }
+        }
+        self.desc.foliage_types.remove(index);
+        Ok(())
+    }
+
     pub fn add_layer(&mut self, layer: TerrainLayer) -> Result<(), TerrainError> {
         let mut desc = self.desc.clone();
         desc.layers.push(layer);
@@ -192,6 +235,38 @@ impl Terrain {
         Ok(values)
     }
 
+    /// Reads one layer channel, returning zero for unloaded vertices or absent layers.
+    pub fn read_layer_weight(&self, rect: GridRect, layer_id: u8) -> Result<Vec<u8>, TerrainError> {
+        let (width, _, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        let mut values = vec![0; len];
+        if len == 0 {
+            return Ok(values);
+        }
+        for (&coord, chunk) in &self.chunks {
+            let ox = i64::from(coord.x) * CHUNK_CELLS as i64;
+            let oz = i64::from(coord.z) * CHUNK_CELLS as i64;
+            let Some(slot) = chunk.palette.iter().position(|&id| id == layer_id) else {
+                continue;
+            };
+            let x0 = rect.min_x.max(ox);
+            let x1 = rect.max_x.min(ox + CHUNK_VERTICES as i64);
+            if x0 >= x1 {
+                continue;
+            }
+            for z in rect.min_z.max(oz)..rect.max_z.min(oz + CHUNK_VERTICES as i64) {
+                let source = (z - oz) as usize * CHUNK_VERTICES + (x0 - ox) as usize;
+                let target = (z - rect.min_z) as usize * width + (x0 - rect.min_x) as usize;
+                for (out, weights) in values[target..target + (x1 - x0) as usize]
+                    .iter_mut()
+                    .zip(&chunk.weights[source..source + (x1 - x0) as usize])
+                {
+                    *out = weights[slot];
+                }
+            }
+        }
+        Ok(values)
+    }
+
     pub fn read_layer_weights(
         &self,
         rect: GridRect,
@@ -227,8 +302,12 @@ impl Terrain {
         Ok(values)
     }
 
-    /// Writes quantized heights to every loaded copy of each global vertex.
-    pub fn write_heights_q(&mut self, rect: GridRect, values: &[i64]) -> Result<(), TerrainError> {
+    #[cfg(test)]
+    fn write_heights_q_reference(
+        &mut self,
+        rect: GridRect,
+        values: &[i64],
+    ) -> Result<(), TerrainError> {
         let (width, height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
         if values.len() != len {
             return Err(TerrainError::RegionBufferLength);
@@ -270,6 +349,82 @@ impl Terrain {
         Ok(())
     }
 
+    /// Writes quantized heights to every loaded copy of each global vertex.
+    pub fn write_heights_q(&mut self, rect: GridRect, values: &[i64]) -> Result<(), TerrainError> {
+        let (width, _height, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        if values.len() != len {
+            return Err(TerrainError::RegionBufferLength);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        if values.iter().any(|value| i32::try_from(*value).is_err()) {
+            return Err(TerrainError::HeightOutOfRange);
+        }
+
+        // Prepare bounds first: failed writes must leave every seam copy unchanged.
+        let mut prepared = Vec::new();
+        for (&coord, chunk) in &self.chunks {
+            let ox = i64::from(coord.x) * CHUNK_CELLS as i64;
+            let oz = i64::from(coord.z) * CHUNK_CELLS as i64;
+            let x0 = rect.min_x.max(ox);
+            let z0 = rect.min_z.max(oz);
+            let x1 = rect.max_x.min(ox + CHUNK_VERTICES as i64);
+            let z1 = rect.max_z.min(oz + CHUNK_VERTICES as i64);
+            if x0 >= x1 || z0 >= z1 {
+                continue;
+            }
+            let mut min = i64::MAX;
+            let mut max = i64::MIN;
+            for z in 0..CHUNK_VERTICES {
+                for x in 0..CHUNK_VERTICES {
+                    let gx = ox + x as i64;
+                    let gz = oz + z as i64;
+                    let value = if gx >= x0 && gx < x1 && gz >= z0 && gz < z1 {
+                        values[(gz - rect.min_z) as usize * width + (gx - rect.min_x) as usize]
+                    } else {
+                        i64::from(chunk.base) + i64::from(chunk.heights[z * CHUNK_VERTICES + x])
+                    };
+                    min = min.min(value);
+                    max = max.max(value);
+                }
+            }
+            if max - min > i64::from(u16::MAX) {
+                return Err(TerrainError::HeightSpanExceeded);
+            }
+            prepared.push((coord, min as i32, ox, oz, x0, z0, x1, z1));
+        }
+        for (coord, base, ox, oz, x0, z0, x1, z1) in prepared {
+            let chunk = self.chunks.get_mut(&coord).expect("prepared chunk exists");
+            if base != chunk.base {
+                let delta = i64::from(chunk.base) - i64::from(base);
+                // Updated entries are overwritten below; only preserved entries need rebasing.
+                for z in 0..CHUNK_VERTICES {
+                    for x in 0..CHUNK_VERTICES {
+                        let gx = ox + x as i64;
+                        let gz = oz + z as i64;
+                        if gx < x0 || gx >= x1 || gz < z0 || gz >= z1 {
+                            let h = &mut chunk.heights[z * CHUNK_VERTICES + x];
+                            *h = (i64::from(*h) + delta) as u16;
+                        }
+                    }
+                }
+            }
+            for z in z0..z1 {
+                let source = (z - rect.min_z) as usize * width + (x0 - rect.min_x) as usize;
+                let target = (z - oz) as usize * CHUNK_VERTICES + (x0 - ox) as usize;
+                for (out, value) in chunk.heights[target..target + (x1 - x0) as usize]
+                    .iter_mut()
+                    .zip(&values[source..source + (x1 - x0) as usize])
+                {
+                    *out = (*value - i64::from(base)) as u16;
+                }
+            }
+            chunk.base = base;
+        }
+        Ok(())
+    }
+
     pub fn write_heights_meters(
         &mut self,
         rect: GridRect,
@@ -301,6 +456,111 @@ impl Terrain {
 
     /// Writes one global layer weight per vertex and frees unused palette slots before allocating.
     pub fn write_layer_weights(
+        &mut self,
+        rect: GridRect,
+        layer_id: u8,
+        values: &[u8],
+    ) -> Result<(), TerrainError> {
+        let (width, _, len) = rect.dimensions().ok_or(TerrainError::InvalidRegion)?;
+        if values.len() != len {
+            return Err(TerrainError::RegionBufferLength);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        if self.desc.layer(layer_id).is_none() {
+            return Err(TerrainError::UnknownLayerId(layer_id));
+        }
+        let mut prepared = Vec::new();
+        for (&coord, chunk) in &self.chunks {
+            let ox = i64::from(coord.x) * CHUNK_CELLS as i64;
+            let oz = i64::from(coord.z) * CHUNK_CELLS as i64;
+            let x0 = rect.min_x.max(ox);
+            let z0 = rect.min_z.max(oz);
+            let x1 = rect.max_x.min(ox + CHUNK_VERTICES as i64);
+            let z1 = rect.max_z.min(oz + CHUNK_VERTICES as i64);
+            if x0 >= x1 || z0 >= z1 {
+                continue;
+            }
+            let mut updates = Vec::with_capacity(((x1 - x0) * (z1 - z0)) as usize);
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    let index = (z - oz) as usize * CHUNK_VERTICES + (x - ox) as usize;
+                    let value =
+                        values[(z - rect.min_z) as usize * width + (x - rect.min_x) as usize];
+                    let (source, source_index) = if x == ox
+                        || x == ox + CHUNK_CELLS as i64
+                        || z == oz
+                        || z == oz + CHUNK_CELLS as i64
+                    {
+                        let (c, lx, lz) = self.vertex_targets(x, z)[0];
+                        (&self.chunks[&c], lz * CHUNK_VERTICES + lx)
+                    } else {
+                        (chunk, index)
+                    };
+                    updates.push((
+                        index,
+                        source.reweighted_layer_array(source_index, layer_id, value),
+                    ));
+                }
+            }
+            let mut used = [false; 255];
+            let mut next = updates.iter().peekable();
+            for (index, weights) in chunk.weights.iter().enumerate() {
+                if next.peek().is_some_and(|(i, _)| *i == index) {
+                    for &(id, weight) in &next.next().unwrap().1 {
+                        if weight != 0 {
+                            used[id as usize] = true;
+                        }
+                    }
+                } else {
+                    for (&id, &weight) in chunk.palette.iter().zip(weights) {
+                        if id != u8::MAX && weight != 0 {
+                            used[id as usize] = true;
+                        }
+                    }
+                }
+            }
+            if used.iter().filter(|&&v| v).count() > crate::TERRAIN_PALETTE_SIZE {
+                return Err(TerrainError::LayerPaletteFull);
+            }
+            let mut output = chunk.clone();
+            for id in &mut output.palette {
+                if *id != u8::MAX && !used[*id as usize] {
+                    *id = u8::MAX;
+                }
+            }
+            for (id, &present) in used.iter().enumerate() {
+                if present && !output.palette.contains(&(id as u8)) {
+                    let slot = output.palette.iter().position(|&v| v == u8::MAX).unwrap();
+                    output.palette[slot] = id as u8;
+                }
+            }
+            let mut slots = [0; 255];
+            for (slot, &id) in output.palette.iter().enumerate() {
+                if id != u8::MAX {
+                    slots[id as usize] = slot;
+                }
+            }
+            for (index, weights) in updates {
+                let out = &mut output.weights[index];
+                *out = [0; crate::TERRAIN_PALETTE_SIZE];
+                for (id, weight) in weights {
+                    if weight != 0 {
+                        out[slots[id as usize]] = weight;
+                    }
+                }
+            }
+            prepared.push((coord, output));
+        }
+        for (coord, chunk) in prepared {
+            self.chunks.insert(coord, chunk);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn write_layer_weights_reference(
         &mut self,
         rect: GridRect,
         layer_id: u8,
@@ -1050,6 +1310,19 @@ fn validate_seams(
     desc: &TerrainDesc,
     chunks: &BTreeMap<ChunkCoord, TerrainChunk>,
 ) -> Result<(), TerrainError> {
+    validate_seam_refs(
+        desc,
+        &chunks
+            .iter()
+            .map(|(coord, chunk)| (*coord, chunk))
+            .collect(),
+    )
+}
+
+fn validate_seam_refs(
+    desc: &TerrainDesc,
+    chunks: &BTreeMap<ChunkCoord, &TerrainChunk>,
+) -> Result<(), TerrainError> {
     for (coord, chunk) in chunks {
         if let Some(x) = coord.x.checked_add(1) {
             let east = ChunkCoord::new(x, coord.z);
@@ -1452,4 +1725,103 @@ fn normalized_weight_map(values: &BTreeMap<u8, f64>, default_layer: u8) -> BTree
         .into_iter()
         .filter_map(|(layer_id, weight, _)| (weight != 0).then_some((layer_id, f64::from(weight))))
         .collect()
+}
+
+#[cfg(test)]
+mod optimization_tests {
+    use super::*;
+    #[test]
+    fn layer_writes_and_reads_match_reference_with_fixed_seed() {
+        let mut desc = TerrainDesc::new(
+            (0..10)
+                .map(|id| crate::TerrainLayer::new(id, format!("layer{id}"), "ground.png"))
+                .collect(),
+        );
+        desc.chunks = vec![
+            ChunkCoord::new(-1, -1),
+            ChunkCoord::new(0, -1),
+            ChunkCoord::new(-1, 0),
+            ChunkCoord::new(0, 0),
+        ];
+        let mut actual = Terrain::new(desc).unwrap();
+        let mut expected = actual.clone();
+        let mut seed = 953_u64;
+        for iteration in 0..60 {
+            let mut next = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 32) as i64
+            };
+            let x = next() % 24 - 12;
+            let z = next() % 24 - 12;
+            let rect = GridRect::new(x, z, x + 25, z + 25);
+            let layer = (iteration % 10) as u8;
+            let values = (0..625).map(|_| next() as u8).collect::<Vec<_>>();
+            assert_eq!(
+                actual.write_layer_weights(rect, layer, &values),
+                expected.write_layer_weights_reference(rect, layer, &values)
+            );
+            for (coord, chunk) in actual.chunks() {
+                assert_eq!(
+                    chunk.encode().unwrap(),
+                    expected.chunk(*coord).unwrap().encode().unwrap()
+                );
+            }
+            assert_eq!(
+                actual.read_layer_weight(rect, layer).unwrap(),
+                expected
+                    .read_layer_weights(rect)
+                    .unwrap()
+                    .iter()
+                    .map(|v| v
+                        .as_ref()
+                        .and_then(|v| v.iter().find(|v| v.layer_id == layer))
+                        .map_or(0, |v| v.weight))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn height_writes_match_reference_with_fixed_seed() {
+        let mut desc = TerrainDesc::new(vec![crate::TerrainLayer::new(0, "ground", "ground.png")]);
+        desc.chunks = vec![
+            ChunkCoord::new(-1, -1),
+            ChunkCoord::new(0, -1),
+            ChunkCoord::new(-1, 0),
+            ChunkCoord::new(0, 0),
+        ];
+        let mut actual = Terrain::new(desc).unwrap();
+        let mut expected = actual.clone();
+        let mut seed = 1729_u64;
+        for iteration in 0..40 {
+            let mut next = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 32) as i64
+            };
+            let x = next() % 500 - 250;
+            let z = next() % 500 - 250;
+            let width = next() % 30 + 1;
+            let height = next() % 30 + 1;
+            let rect = GridRect::new(x, z, x + width, z + height);
+            let values = (0..width * height)
+                .map(|_| {
+                    if iteration % 7 == 0 {
+                        next()
+                    } else {
+                        next() % 5000 - 2500
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual.write_heights_q(rect, &values),
+                expected.write_heights_q_reference(rect, &values)
+            );
+            for (coord, chunk) in actual.chunks() {
+                assert_eq!(
+                    chunk.encode().unwrap(),
+                    expected.chunk(*coord).unwrap().encode().unwrap()
+                );
+            }
+        }
+    }
 }

@@ -1,6 +1,6 @@
-# Terrain chunks
+# Terrain tools
 
-Use the editor to create a terrain and change its footprint on the X/Z grid.
+Create terrain, edit its footprint, sculpt heights and paint layers or foliage in Scene.
 
 ## Concepts
 
@@ -12,11 +12,57 @@ The scene object references a terrain manifest. Chunk data and layer textures li
 
 **GameObject → Terrain** opens a naming dialog. Confirm a fresh asset name to create a root terrain with an initial chunk at `(0, 0)` and a default layer. Select the object and find **Terrain Chunks** in Inspector. X and Z are integer chunk coordinates. Click **+** to add the coordinate, select a row to copy its coordinates to the controls, or click **×** on that row to remove it. The editor allows up to 1,024 chunks per terrain. Stop Play before editing. Project → Create → Terrain also offers a named terrain asset. Save terrain changes before moving or deleting its manifest, chunk folder or textures.
 
+### Scene Terrain Tools
+
+Select an object with a loaded terrain outside Play to show **Terrain Tools** in Scene. **None** (the initial selection) restores normal selection and gizmos. **Edit Chunks** enables the add/remove markers; it is in this panel, rather than Overlays. The remaining tools use a circular brush. Settings persist for the editor session.
+
+| Setting | Range and meaning | Initial value |
+|---|---|---|
+| Radius | 0.1 to min(128, 128 × Cell Size), metres | 10, clamped by the control to the terrain limit |
+| Strength | 0–1, influence per dab | 0.5 |
+| Hardness | 0–1, fraction of radius with full influence | 0.5 |
+| Spacing | 0.05–2, distance between dabs divided by radius | 0.25 |
+| Flatten Height | Any finite terrain-local height in metres; storage quantization still applies | 0 |
+| Noise Scale | 0.001 to the largest finite double, metres | 10 |
+| Layer | An existing manifest layer; unavailable IDs cannot be selected | ID 0 if present, otherwise first layer |
+| Foliage Type | An existing manifest foliage type | ID 0 if present, otherwise first type |
+| Density | Integer 1–255, target cell density | 255 |
+
+Dabs follow pointer travel at `Spacing × Radius`, carrying unused distance between segments. Holding still does not repeatedly apply dabs. Let `d` be distance from the dab centre and `r` the radius. Falloff is zero at or beyond `r`, one inside `Hardness × r`, and `1 - t²(3 - 2t)` between them, where `t = (d/r - Hardness)/(1 - Hardness)`. In the following table, `w = Strength × falloff`, `h` is the current height and `round` rounds to the nearest integer. Heights are quantized to Height Step after each dab.
+
+| Tool | Per-dab behavior |
+|---|---|
+| Raise/Lower | `h + 0.1 × r × w`; hold Shift for `h - 0.1 × r × w` |
+| Smooth | `h + (mean - h) × w`; mean uses existing vertices in the 3×3 neighborhood before the dab |
+| Flatten | `h + (Flatten Height - h) × w`; physical Ctrl+click samples the surface height without painting |
+| Noise | Adds `0.1 × r × w × noise(x/Noise Scale, z/Noise Scale)` using deterministic four-octave value noise in terrain-local X/Z, normalized to [-1, 1] |
+| Paint Layer | Selected weight becomes `round(old + (255 - old) × w)`; other weights are normalized so the sum remains 255 |
+| Paint Foliage | Cell centres receive the selected type with density `round(old + (Density - old) × w)`; old is zero for a different type. Shift temporarily selects Erase Foliage |
+| Erase Foliage | Density becomes `round(old × (1 - w))`, independent of type; zero clears the cell |
+
+Left-click and drag on the terrain to paint. `[` divides radius by 1.1 and `]` multiplies it by 1.1 within its limits, while the pointer is over Scene and a text field is not taking keyboard input. Alt navigation and flying suppress painting. Esc finishes the current stroke and switches to None; use Undo to revert it.
+
+A changed stroke creates one scene Undo entry. Releasing the left button, leaving the Scene painting area, losing window focus, switching tools or selection, saving, starting Play, another scene edit, scene changes or resource reload finish the stroke. A budget error finishes the accepted part of a UI stroke and requires releasing the button before painting again. Autosave waits until the stroke ends. Empty strokes create no history entry.
+
+### Foliage Types and overlay
+
+In the terrain manifest Inspector (also available through the Terrain component), expand **Foliage Types**. **Add Foliage Type** assigns the first unused ID in 0–254 and the name `Foliage <id>`; at most 255 types fit. Edit the name to rename it; blank names are rejected. **Remove** removes the type and clears all its cells. Add, rename and remove support scene Undo/Redo, including restoring cleared cells. These controls are unavailable during Play.
+
+**Overlays → Foliage** defaults to off; Paint Foliage and Erase Foliage also show the overlay automatically. It draws coloured cell-centre points, rather than vegetation meshes, without occlusion. Points farther than 200 metres from the camera are omitted. Every 50 metres the grid stride doubles (1, 2, 4, 8, then 16 at 200 metres); at most 30,000 points are drawn.
+
 ### Collision settings
 
 Select the terrain object in Hierarchy. **Collides** defaults to on and creates static collision for its chunks. **Physics Material** defaults to **Default** (friction 0.5, bounciness 0); choose a `.rvephysmat` asset to use it for every chunk. Both controls support Undo/Redo and are disabled during Play. The material reference is added to scene assets. These are object settings, not layer settings: two objects using one terrain asset may select different collision settings.
 
 ## Examples
+
+### Sculpt a hill
+
+Create Ground with **GameObject → Terrain**, select it and choose **Raise/Lower**. Set Radius to 20 and Strength to 0.5. Drag across its surface, release and Undo once to restore the whole stroke; Redo and save to keep it.
+
+### Paint a meadow
+
+Select Ground, expand **Foliage Types** in Inspector and click **Add Foliage Type**. Rename it Meadow. Choose **Paint Foliage**, select Meadow, set Radius to 15, Strength to 1 and Density to 180. Drag over the hill; hold Shift to erase its edge. Inspect the points with **Overlays → Foliage**, then save. This edits the foliage map; the overlay does not instantiate grass meshes.
 
 ### Configure collision and material
 
@@ -59,8 +105,12 @@ Assets/Island.chunks/c_1_0.rvetchunk
 
 ## Pitfalls
 
-An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits share scene undo history. The editor has no height sculpting or layer painting brush in this version.
+Each stroke is limited to 64 intersected chunks. A dab's grid is limited to 4,096 samples on either axis and 1,048,576 samples total; a path segment cannot exceed 4,096 dab intervals. No chunks are created by painting outside the footprint. Height and layer brushes are disabled above 1,008 chunks because the renderer needs spare upload slots; foliage and Edit Chunks remain available.
+
+A chunk whose height span would exceed 65,535 Height Step quanta, or whose eight-slot layer palette is full, is skipped together with its shared vertices. A warning appears in Terrain Tools and the log; other eligible chunks can still change. Reduce the height range or free a palette slot before retrying. Invalid numbers, unknown layer/type IDs and budget violations reject the operation. Play disables editing and uses unsaved terrain edits when started.
+
+An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits share scene undo history. During an active brush stroke, terrain GPU updates are published at most once every 33 ms. Releasing the stroke publishes pending changes on the next frame without that delay. Undo, Redo, Inspector edits and chunk edits outside a stroke publish once per frame. Updates contain at most 16 chunks; larger updates continue in following frames.
 
 ## See also
 
-[Scene editing](scene-editing.md)
+[Scene editing](scene-editing.md), [Shortcuts](shortcuts.md), [MCP tools](mcp-tools.md#terrain_brush)

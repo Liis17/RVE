@@ -1347,6 +1347,7 @@ impl EditorApp {
         };
         let revision = scene.revision();
         if self.state.is_playing()
+            || scene.terrain_stroke_active()
             || !autosave_due(
                 scene.document_is_dirty(),
                 revision,
@@ -1507,6 +1508,9 @@ impl EditorApp {
     }
 
     fn set_scene(&mut self, scene: EditorScene) {
+        if let Some(scene) = &mut self.state.scene {
+            scene.commit_terrain_stroke();
+        }
         self.acoustic_bake.reset();
         self.state.advance_mcp_generation();
         self.state.scene = Some(scene);
@@ -1931,7 +1935,7 @@ impl EditorApp {
             .assets_dir
             .resolve(target.as_str())
             .map_err(|error| error.to_string())?;
-        scene.terrains_mut().save_dirty(project.assets_dir.root())?;
+        scene.save_terrains(project.assets_dir.root())?;
         scene.save(&file, target.clone())?;
         if !scene.document().is_prefab() {
             self.remember_scene(target.as_str());
@@ -1989,12 +1993,13 @@ impl EditorApp {
             self.state.log.error(message);
             return;
         }
+        if let Some(scene) = &mut self.state.scene {
+            scene.commit_terrain_stroke();
+        }
         self.write_autosave();
         if let (Some(project), Some(scene)) =
             (self.state.project.as_ref(), self.state.scene.as_mut())
-            && let Err(error) = scene
-                .terrains_mut()
-                .save_dirty(&project.root.join("Assets"))
+            && let Err(error) = scene.save_terrains(&project.root.join("Assets"))
         {
             self.state
                 .log
@@ -4612,6 +4617,42 @@ mod tests {
         assert!(!app.state.is_playing());
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn autosave_waits_for_active_terrain_strokes() {
+        for dirty_document in [false, true] {
+            let mut app = EditorApp::new(None, None, None, false);
+            let mut scene = EditorScene::new_untitled().unwrap();
+            if dirty_document {
+                scene
+                    .create_object(&crate::scene_edit::NewObject::Empty, None)
+                    .unwrap();
+            }
+            let slot = scene
+                .terrains_mut()
+                .add_loaded(
+                    "Test.rveterrain".into(),
+                    crate::terrain_brush::tests::fixture(&[engine_terrain::ChunkCoord::new(0, 0)]),
+                )
+                .unwrap();
+            scene.begin_terrain_stroke(slot).unwrap();
+            app.state.scene = Some(scene);
+            app.last_autosave = Instant::now() - AUTOSAVE_INTERVAL - Duration::from_secs(1);
+            for frame in 0..3 {
+                app.state
+                    .scene
+                    .as_mut()
+                    .unwrap()
+                    .update_terrain_stroke(
+                        crate::terrain_brush::tests::brush(crate::terrain_brush::Tool::Raise),
+                        [10.0 + f64::from(frame), 10.0],
+                    )
+                    .unwrap();
+                app.autosave_tick();
+                assert!(app.state.scene.as_ref().unwrap().terrain_stroke_active());
+            }
+        }
     }
 
     #[test]

@@ -24,6 +24,98 @@ fn rect(min_x: i64, min_z: i64, max_x: i64, max_z: i64) -> GridRect {
 }
 
 #[test]
+fn replace_chunks_restores_shared_vertices_atomically() {
+    let coords = [ChunkCoord::new(-1, 0), ChunkCoord::new(0, 0)];
+    let mut edited = terrain(&coords, 2);
+    let before = edited.clone();
+    edited.write_heights_q(rect(0, 10, 1, 11), &[100]).unwrap();
+    let after = edited.clone();
+    let snapshots = before.chunks().map(|(_, chunk)| chunk.clone()).collect();
+    edited.replace_chunks(snapshots).unwrap();
+    assert_eq!(edited, before);
+    edited
+        .replace_chunks(after.chunks().map(|(_, chunk)| chunk.clone()).collect())
+        .unwrap();
+    for coord in coords {
+        assert_eq!(
+            edited.chunk(coord).unwrap().encode().unwrap(),
+            after.chunk(coord).unwrap().encode().unwrap()
+        );
+    }
+}
+
+#[test]
+fn replace_chunks_rejects_invalid_batches_without_partial_changes() {
+    let west = ChunkCoord::new(-1, 0);
+    let east = ChunkCoord::new(0, 0);
+    let mut edited = terrain(&[west, east], 1);
+    let before = edited.clone();
+    let mut valid = edited.chunk(west).unwrap().clone();
+    valid.set_height_q(10, 10, 50).unwrap();
+    let mut seam = edited.chunk(east).unwrap().clone();
+    seam.set_height_q(0, 10, 1).unwrap();
+    let unknown_layer = TerrainChunk::new(east, 9).unwrap();
+    let missing = TerrainChunk::new(ChunkCoord::new(10, 10), 0).unwrap();
+    let mut foliage = edited.chunk(east).unwrap().clone();
+    foliage
+        .set_foliage(
+            1,
+            1,
+            FoliageCell {
+                type_id: 99,
+                density: 10,
+            },
+        )
+        .unwrap();
+    for invalid in [seam, unknown_layer, missing, foliage, valid.clone()] {
+        assert!(edited.replace_chunks(vec![valid.clone(), invalid]).is_err());
+        assert_eq!(edited, before);
+    }
+    edited.replace_chunks(Vec::new()).unwrap();
+    assert_eq!(edited, before);
+}
+
+#[test]
+fn remove_foliage_type_clears_only_its_cells_and_preserves_validity() {
+    let coords = [ChunkCoord::new(-1, 0), ChunkCoord::new(0, 0)];
+    let mut desc = descriptor(&coords, 1);
+    desc.foliage_types.push(TerrainFoliageType::new(8, "Grass"));
+    let mut edited = Terrain::new(desc).unwrap();
+    let reeds = FoliageCell {
+        type_id: 7,
+        density: 200,
+    };
+    let grass = FoliageCell {
+        type_id: 8,
+        density: 100,
+    };
+    edited.set_foliage(-1, 1, reeds).unwrap();
+    edited.set_foliage(0, 1, reeds).unwrap();
+    edited.set_foliage(1, 1, grass).unwrap();
+    let before = edited.clone();
+    assert_eq!(
+        edited.remove_foliage_type(99),
+        Err(TerrainError::UnknownFoliageTypeId(99))
+    );
+    assert_eq!(edited, before);
+    edited.remove_foliage_type(7).unwrap();
+    assert!(edited.desc().foliage_type(7).is_none());
+    assert_eq!(edited.foliage_at(-1, 1), Some(FoliageCell::EMPTY));
+    assert_eq!(edited.foliage_at(0, 1), Some(FoliageCell::EMPTY));
+    assert_eq!(edited.foliage_at(1, 1), Some(grass));
+    assert_eq!(
+        Terrain::from_parts(
+            edited.desc().clone(),
+            edited.chunks().map(|(_, chunk)| chunk.clone()).collect()
+        )
+        .unwrap(),
+        edited
+    );
+    edited.remove_foliage_type(8).unwrap();
+    assert!(edited.desc().foliage_types.is_empty());
+}
+
+#[test]
 fn insert_chunk_restores_saved_data_and_rejects_mismatched_seams_atomically() {
     let west = ChunkCoord::new(-1, 0);
     let east = ChunkCoord::new(0, 0);

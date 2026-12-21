@@ -66,6 +66,20 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
+        "terrain_brush",
+        "Apply one undoable terrain stroke in world X/Z coordinates. Validates the entire work budget before editing.",
+        json!({"type":"object","properties":{
+            "object":{"type":"string"},"tool":{"type":"string","enum":["raise","lower","smooth","flatten","noise","paint_layer","paint_foliage","erase_foliage"]},
+            "points":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},
+            "radius":{"type":"number","minimum":0.1,"maximum":128},"strength":{"type":"number","minimum":0,"maximum":1},
+            "hardness":{"type":"number","minimum":0,"maximum":1},"spacing":{"type":"number","minimum":0.05,"maximum":2},
+            "target_height":{"type":"number"},"noise_scale":{"type":"number","exclusiveMinimum":0},
+            "layer_id":{"type":"integer","minimum":0,"maximum":255},"foliage_type_id":{"type":"integer","minimum":0,"maximum":255},
+            "density":{"type":"integer","minimum":1,"maximum":255}
+        },"required":["object","tool","points","radius","strength"],"additionalProperties":false}),
+        Permission::EditScene,
+    ));
+    tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
         json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
@@ -118,6 +132,7 @@ pub(super) fn call(
         "rename_object" | "change_id" => change_id(arguments, state),
         "set_transform" => set_transform(arguments, state),
         "set_component" => set_component(arguments, state),
+        "terrain_brush" => terrain_brush(arguments, state),
         "remove_component" => remove_component(arguments, state),
         "set_script_param" => set_script_param(arguments, state),
         "set_camera_active" => set_camera_active(arguments, state),
@@ -300,6 +315,89 @@ fn set_component(arguments: &Value, state: &mut EditorState) -> Result<Value, St
         component => scene.set_component(id, component)?,
     }
     Ok(json!({"id": id, "kind": kind_name}))
+}
+
+fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
+    use crate::terrain_brush::{Brush, Tool, prepare_path};
+    scene_mut(state)?.commit_terrain_stroke();
+    let number = |name: &str, default: Option<f64>| -> Result<f64, String> {
+        let value = match arguments.get(name) {
+            Some(value) => value
+                .as_f64()
+                .ok_or_else(|| format!("{name} must be a finite number"))?,
+            None => default.ok_or_else(|| format!("{name} is required"))?,
+        };
+        if !value.is_finite() {
+            return Err(format!("{name} must be finite"));
+        }
+        Ok(value)
+    };
+    let byte = |name: &str| -> Result<u8, String> {
+        arguments[name]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or_else(|| format!("{name} must be an integer in 0..=255"))
+    };
+    // Validate supplied optional fields even when the selected tool does not use them.
+    for name in ["layer_id", "foliage_type_id", "density"] {
+        if arguments.get(name).is_some() {
+            byte(name)?;
+        }
+    }
+    if arguments.get("target_height").is_some() {
+        number("target_height", None)?;
+    }
+    let tool = match required_string(arguments, "tool")? {
+        "raise" => Tool::Raise,
+        "lower" => Tool::Lower,
+        "smooth" => Tool::Smooth,
+        "flatten" => Tool::Flatten(number("target_height", None)?),
+        "noise" => Tool::Noise,
+        "paint_layer" => Tool::PaintLayer(byte("layer_id")?),
+        "paint_foliage" => Tool::PaintFoliage(byte("foliage_type_id")?),
+        "erase_foliage" => Tool::EraseFoliage,
+        _ => return Err("unknown terrain brush tool".into()),
+    };
+    let brush = Brush {
+        tool,
+        radius: number("radius", None)?,
+        strength: number("strength", None)?,
+        hardness: number("hardness", Some(0.5))?,
+        spacing: number("spacing", Some(0.25))?,
+        noise_scale: number("noise_scale", Some(10.0))?,
+        density: if arguments.get("density").is_some() || matches!(tool, Tool::PaintFoliage(_)) {
+            byte("density")?
+        } else {
+            255
+        },
+    };
+    let mut points: Vec<[f64; 2]> = serde_json::from_value(arguments["points"].clone())
+        .map_err(|_| "points must contain world [x, z] number pairs".to_owned())?;
+    let id = required_string(arguments, "object")?;
+    let scene = scene_mut(state)?;
+    scene.commit_terrain_stroke();
+    let entry = scene
+        .terrain_for_object(id)
+        .ok_or("object has no loaded terrain")?;
+    if !matches!(tool, Tool::PaintFoliage(_) | Tool::EraseFoliage)
+        && !entry.supports_surface_brushes()
+    {
+        return Err("Terrain has insufficient GPU chunk capacity for surface brushes".into());
+    }
+    // Terrain components are static roots with translation only.
+    let position = scene
+        .object(id)
+        .ok_or("object was not found")?
+        .transform
+        .position;
+    for point in &mut points {
+        point[0] -= f64::from(position[0]);
+        point[1] -= f64::from(position[2]);
+    }
+    let dabs = prepare_path(entry.terrain(), brush, &points)?;
+    let slot = entry.slot();
+    let changes = scene.apply_terrain_brush_path(slot, brush, dabs)?;
+    Ok(json!({"changed_chunks":changes.coords().len(),"warnings":changes.warnings}))
 }
 
 fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
@@ -574,6 +672,286 @@ mod tests {
     use crate::project::OpenProject;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn brush_fixture() -> (TempProject, String) {
+        let mut fixture = TempProject::new();
+        let terrain =
+            crate::terrain_brush::tests::fixture(&[engine_terrain::ChunkCoord::new(0, 0)]);
+        let id = fixture
+            .state
+            .scene
+            .as_mut()
+            .unwrap()
+            .create_terrain_from_asset(
+                VirtualPath::parse("memory.rveterrain").unwrap(),
+                terrain,
+                [0.0; 3],
+                "Ground",
+            )
+            .unwrap();
+        (fixture, id)
+    }
+
+    fn brush_args(id: &str) -> Value {
+        json!({"object":id,"tool":"raise","points":[[10,10],[12,10]],"radius":4,"strength":1,"hardness":1})
+    }
+
+    fn terrain_bytes(state: &EditorState, id: &str) -> Vec<Vec<u8>> {
+        state
+            .scene
+            .as_ref()
+            .unwrap()
+            .terrain_for_object(id)
+            .unwrap()
+            .terrain()
+            .chunks()
+            .map(|(_, c)| c.encode().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn terrain_brush_rejects_surface_tools_above_capacity_limit() {
+        let mut fixture = TempProject::new();
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0, "Default", "a.png",
+        )]);
+        desc.chunks = (0..1009)
+            .map(|x| engine_terrain::ChunkCoord::new(x, 0))
+            .collect();
+        let id = fixture
+            .state
+            .scene
+            .as_mut()
+            .unwrap()
+            .create_terrain_from_asset(
+                VirtualPath::parse("large.rveterrain").unwrap(),
+                engine_terrain::Terrain::new(desc).unwrap(),
+                [0.0; 3],
+                "Ground",
+            )
+            .unwrap();
+        assert_eq!(
+            call("terrain_brush", &brush_args(&id), &mut fixture.state).unwrap_err(),
+            "Terrain has insufficient GPU chunk capacity for surface brushes"
+        );
+        assert!(
+            !fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .terrain_stroke_active()
+        );
+    }
+
+    #[test]
+    fn noise_scale_defaults_to_ten_metres() {
+        let (mut default, default_id) = brush_fixture();
+        let (mut explicit, explicit_id) = brush_fixture();
+        let mut args = brush_args(&default_id);
+        args["tool"] = json!("noise");
+        call("terrain_brush", &args, &mut default.state).unwrap();
+        args["object"] = json!(explicit_id);
+        args["noise_scale"] = json!(10.0);
+        call("terrain_brush", &args, &mut explicit.state).unwrap();
+        assert_eq!(
+            terrain_bytes(&default.state, &default_id),
+            terrain_bytes(&explicit.state, &explicit_id)
+        );
+    }
+
+    #[test]
+    fn terrain_brush_matches_core_and_is_one_undo_entry() {
+        use crate::terrain_brush::{Tool, *};
+        let (mut fixture, id) = brush_fixture();
+        let before = terrain_bytes(&fixture.state, &id);
+        let mut expected = fixture
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .terrain_for_object(&id)
+            .unwrap()
+            .terrain()
+            .clone();
+        let brush = crate::terrain_brush::tests::brush(Tool::Raise);
+        for point in prepare_path(&expected, brush, &[[10.0, 10.0], [12.0, 10.0]]).unwrap() {
+            dab(&mut expected, brush, point).unwrap();
+        }
+        let result = call("terrain_brush", &brush_args(&id), &mut fixture.state).unwrap();
+        assert_eq!(result["changed_chunks"], 1);
+        let after = terrain_bytes(&fixture.state, &id);
+        assert_eq!(
+            after,
+            expected
+                .chunks()
+                .map(|(_, c)| c.encode().unwrap())
+                .collect::<Vec<_>>()
+        );
+        assert_ne!(before, after);
+        call("undo", &json!({}), &mut fixture.state).unwrap();
+        assert_eq!(terrain_bytes(&fixture.state, &id), before);
+        call("redo", &json!({}), &mut fixture.state).unwrap();
+        assert_eq!(terrain_bytes(&fixture.state, &id), after);
+        call("undo", &json!({}), &mut fixture.state).unwrap();
+        assert!(fixture.state.scene.as_mut().unwrap().undo());
+        assert!(
+            fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .terrain_for_object(&id)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn terrain_brush_world_points_follow_object_translation() {
+        let (mut local, local_id) = brush_fixture();
+        let (mut shifted, shifted_id) = brush_fixture();
+        call(
+            "set_component",
+            &json!({"id":shifted_id,"kind":"transform",
+            "value":{"position":[100.0,7.0,-50.0]}}),
+            &mut shifted.state,
+        )
+        .unwrap();
+        call("terrain_brush", &brush_args(&local_id), &mut local.state).unwrap();
+        let mut args = brush_args(&shifted_id);
+        args["points"] = json!([[110, -40], [112, -40]]);
+        call("terrain_brush", &args, &mut shifted.state).unwrap();
+        assert_eq!(
+            terrain_bytes(&local.state, &local_id),
+            terrain_bytes(&shifted.state, &shifted_id)
+        );
+    }
+
+    #[test]
+    fn terrain_brush_chunk_budget_is_atomic_and_commits_ui_stroke() {
+        use engine_terrain::ChunkCoord;
+        let (mut fixture, id) = brush_fixture();
+        let scene = fixture.state.scene.as_mut().unwrap();
+        let slot = scene.terrain_for_object(&id).unwrap().slot();
+        scene.begin_terrain_stroke(slot).unwrap();
+        scene
+            .update_terrain_stroke(
+                crate::terrain_brush::tests::brush(crate::terrain_brush::Tool::Raise),
+                [20.0, 20.0],
+            )
+            .unwrap();
+        call("terrain_brush", &brush_args(&id), &mut fixture.state).unwrap();
+        assert!(
+            !fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .terrain_stroke_active()
+        );
+        call("undo", &json!({}), &mut fixture.state).unwrap();
+        let terrain = fixture
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .terrain_for_object(&id)
+            .unwrap()
+            .terrain();
+        assert!(terrain.height_at(20.0, 20.0).unwrap() > 0.0);
+        assert_eq!(terrain.height_at(10.0, 10.0).unwrap(), 0.0);
+
+        let terrain = crate::terrain_brush::tests::fixture(
+            &(0..65).map(|x| ChunkCoord::new(x, 0)).collect::<Vec<_>>(),
+        );
+        let large = fixture
+            .state
+            .scene
+            .as_mut()
+            .unwrap()
+            .create_terrain_from_asset(
+                VirtualPath::parse("large.rveterrain").unwrap(),
+                terrain,
+                [0.0; 3],
+                "Large",
+            )
+            .unwrap();
+        let before = terrain_bytes(&fixture.state, &large);
+        let mut args = brush_args(&large);
+        args["radius"] = json!(128);
+        args["spacing"] = json!(2);
+        args["points"] = json!([[128, 128], [16512, 128]]);
+        assert!(
+            call("terrain_brush", &args, &mut fixture.state)
+                .unwrap_err()
+                .contains("64 chunks")
+        );
+        assert_eq!(terrain_bytes(&fixture.state, &large), before);
+    }
+
+    #[test]
+    fn terrain_brush_rejects_invalid_requests_without_mutation() {
+        let (mut fixture, id) = brush_fixture();
+        let before = terrain_bytes(&fixture.state, &id);
+        for (key, value) in [
+            ("object", json!("missing")),
+            ("object", json!("camera")),
+            ("tool", json!("bad")),
+            ("tool", json!("flatten")),
+            ("tool", json!("paint_layer")),
+            ("tool", json!("paint_foliage")),
+            ("radius", json!(0)),
+            ("radius", json!(129)),
+            ("strength", json!(-1)),
+            ("strength", json!(2)),
+            ("hardness", json!(2)),
+            ("spacing", json!(0)),
+            ("spacing", json!(3)),
+            ("noise_scale", json!(0)),
+            ("density", json!(0)),
+            ("density", json!(256)),
+            ("layer_id", json!(-1)),
+            ("foliage_type_id", json!(256)),
+            ("target_height", json!(null)),
+            ("radius", json!(null)),
+            ("points", json!([])),
+            ("points", json!([[0]])),
+            ("points", json!([[0, 0], [100000, 0]])),
+            ("points", json!(vec![[0, 0]; 1025])),
+            ("points", json!([[10, 10], [3010, 10], [10, 10]])),
+            ("points", json!([[null, 0]])),
+        ] {
+            let mut args = brush_args(&id);
+            args[key] = value;
+            assert!(
+                call("terrain_brush", &args, &mut fixture.state).is_err(),
+                "{args}"
+            );
+            assert_eq!(terrain_bytes(&fixture.state, &id), before);
+        }
+        for (tool, extra) in [
+            ("paint_layer", json!({"layer_id":250})),
+            (
+                "paint_foliage",
+                json!({"foliage_type_id":250,"density":200}),
+            ),
+        ] {
+            let mut args = brush_args(&id);
+            args["tool"] = json!(tool);
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(call("terrain_brush", &args, &mut fixture.state).is_err());
+            assert_eq!(terrain_bytes(&fixture.state, &id), before);
+        }
+        let mut args = brush_args(&id);
+        args["points"] = json!([[-100, -100]]);
+        assert_eq!(
+            call("terrain_brush", &args, &mut fixture.state).unwrap()["changed_chunks"],
+            0
+        );
+        assert_eq!(terrain_bytes(&fixture.state, &id), before);
+    }
 
     #[test]
     fn ui_canvas_component_round_trips_through_mcp_and_rejects_invalid_paths() {
@@ -1109,6 +1487,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("during Play"));
+        assert!(
+            call("terrain_brush", &brush_args("camera"), &mut fixture.state)
+                .unwrap_err()
+                .contains("during Play")
+        );
         assert_eq!(
             fixture
                 .state

@@ -317,6 +317,87 @@ fn validate_chunk_parts(
         }
         used[layer] = true;
     }
+    let (min_q, max_q) = chunk
+        .heights_q
+        .iter()
+        .copied()
+        .fold((i32::MAX, i32::MIN), |(min, max), value| {
+            (min.min(value), max.max(value))
+        });
+    if i64::from(max_q) - i64::from(min_q) > u16::MAX as i64 {
+        return Err(invalid_terrain("chunk height span exceeds 65535 quanta"));
+    }
+    if !(min_q as f32 * height_step).is_finite() || !(max_q as f32 * height_step).is_finite() {
+        return Err(invalid_terrain(
+            "quantized chunk height is not finite in f32",
+        ));
+    }
+
+    for (first, second) in chunk.weights[0]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(chunk.weights[1].as_chunks::<4>().0.iter())
+    {
+        let mut sum = 0_u16;
+        for (slot, &value) in first.iter().chain(second).enumerate() {
+            if chunk.palette[slot] == u8::MAX && value != 0 {
+                return Err(invalid_terrain("empty palette slots must have zero weight"));
+            }
+            sum += u16::from(value);
+        }
+        if sum != 255 {
+            return Err(invalid_terrain(
+                "weights at every chunk vertex must sum to 255",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn validate_chunk_parts_reference(
+    layer_count: usize,
+    height_step: f32,
+    coord: [i32; 2],
+    chunk: &TerrainChunkData<'_>,
+) -> Result<(), RenderError> {
+    if coord.into_iter().any(|value| value.unsigned_abs() > 32_767) {
+        return Err(invalid_terrain(
+            "chunk coordinate exceeds the exact 24-bit vertex range",
+        ));
+    }
+    if chunk.heights_q.len() != HEIGHT_VERTEX_COUNT {
+        return Err(invalid_terrain("heights_q must contain 259 * 259 values"));
+    }
+    let expected_weights = WEIGHT_VERTEX_COUNT * 4;
+    if chunk
+        .weights
+        .iter()
+        .any(|map| map.len() != expected_weights)
+    {
+        return Err(invalid_terrain(
+            "each weight map must contain 257 * 257 RGBA8 values",
+        ));
+    }
+    let mut used = [false; MAX_TERRAIN_LAYERS];
+    for layer in chunk
+        .palette
+        .iter()
+        .copied()
+        .filter(|layer| *layer != u8::MAX)
+    {
+        let layer = layer as usize;
+        if layer >= layer_count {
+            return Err(invalid_terrain(
+                "palette references a layer outside the description",
+            ));
+        }
+        if used[layer] {
+            return Err(invalid_terrain("palette contains a repeated layer"));
+        }
+        used[layer] = true;
+    }
     let min_q = *chunk.heights_q.iter().min().expect("length checked");
     let max_q = *chunk.heights_q.iter().max().expect("length checked");
     if i64::from(max_q) - i64::from(min_q) > u16::MAX as i64 {
@@ -1793,6 +1874,11 @@ impl TerrainSlotPool {
         self.free.len()
     }
 
+    pub fn free_after_reclaim(&mut self, frame: u64, upload: u64) -> usize {
+        self.reclaim(frame, upload);
+        self.free_count()
+    }
+
     pub fn reclaim(&mut self, completed_frame_serial: u64, completed_upload_serial: u64) {
         let mut pending = Vec::with_capacity(self.retired.len());
         for retired in self.retired.drain(..) {
@@ -2011,6 +2097,21 @@ mod tests {
     const TEST_ALBEDO: [u8; 4] = [128, 128, 255, 255];
     const TEST_NORMAL: [u8; 4] = [128, 128, 255, 255];
     const TEST_HEIGHT: [u8; 1] = [128];
+
+    #[test]
+    fn free_slot_query_only_reclaims_completed_work() {
+        let mut slots = TerrainSlotPool::new(3);
+        slots.set_group(&[[0, 0]], 1, 1, || Ok(())).unwrap();
+        slots.set_group(&[[0, 0]], 4, 5, || Ok(())).unwrap();
+        let active = slots.active_slot([0, 0]);
+        assert_eq!(slots.free_after_reclaim(4, 0), 1);
+        assert_eq!(slots.free_after_reclaim(3, 5), 1);
+        assert_eq!(slots.free_after_reclaim(4, 5), 2);
+        assert_eq!(slots.active_slot([0, 0]), active);
+        let snapshot = slots.clone();
+        assert_eq!(slots.free_after_reclaim(4, 5), 2);
+        assert_eq!(slots, snapshot);
+    }
 
     #[test]
     fn terrain_frame_validation_checks_ids_and_finite_origins() {
@@ -2308,6 +2409,48 @@ mod tests {
             desc.height_step as f32,
             &[([0, 0], data), ([0, 0], data)],
         ));
+    }
+
+    #[test]
+    fn chunk_validation_matches_reference_with_fixed_seed() {
+        let mut seed = 811_u64;
+        for iteration in 0..40 {
+            let mut next = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 32) as u32
+            };
+            let mut heights = (0..HEIGHT_VERTEX_COUNT)
+                .map(|_| (next() % 5000) as i32 - 2500)
+                .collect::<Vec<_>>();
+            let mut first = vec![0; WEIGHT_VERTEX_COUNT * 4];
+            let second = vec![0; WEIGHT_VERTEX_COUNT * 4];
+            for weights in first.as_chunks_mut::<4>().0 {
+                weights[0] = next() as u8;
+                weights[1] = 255 - weights[0];
+            }
+            let mut palette = [u8::MAX; TERRAIN_PALETTE_SLOTS];
+            palette[0] = 0;
+            palette[1] = 1;
+            match iteration % 5 {
+                0 => heights[7] = i32::MAX,
+                1 => first[4] = 0,
+                2 => palette[1] = u8::MAX,
+                3 => palette[1] = 0,
+                _ => {}
+            }
+            let chunk = TerrainChunkData {
+                heights_q: &heights,
+                palette,
+                weights: [&first, &second],
+            };
+            assert_eq!(
+                format!("{:?}", validate_chunk_parts(2, 0.01, [0, 0], &chunk)),
+                format!(
+                    "{:?}",
+                    validate_chunk_parts_reference(2, 0.01, [0, 0], &chunk)
+                )
+            );
+        }
     }
 
     #[test]

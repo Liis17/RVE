@@ -95,6 +95,10 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     if pressed(Key::F2) {
         rename_selection(state);
     }
+    if pressed(Key::Escape) && (state.terrain_tools.tool != 0 || state.terrain_chunk_editing) {
+        scene_view::terrain_tools::hide(state);
+        return;
+    }
     if pressed(Key::Escape)
         && !state.is_playing()
         && let Some(scene) = &mut state.scene
