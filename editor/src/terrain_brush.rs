@@ -410,7 +410,6 @@ pub fn dab(terrain: &mut Terrain, brush: Brush, center: [f64; 2]) -> Result<Chan
 }
 
 /// Validates a whole request before any CPU mutation. Callers share this path for MCP.
-#[allow(dead_code)] // MCP request validation is connected in phase 6.
 pub fn prepare_path(
     terrain: &Terrain,
     brush: Brush,
@@ -424,6 +423,12 @@ pub fn prepare_path(
     let mut dabs = Vec::new();
     let mut chunks = BTreeSet::new();
     for &point in points {
+        if point
+            .iter()
+            .any(|v| !(v / terrain.desc().cell_size).is_finite())
+        {
+            return Err("invalid terrain brush path".into());
+        }
         dabs.extend(path.append(point, brush.spacing * brush.radius)?);
         if dabs.len() > 4096 {
             return Err("brush request exceeds 4096 dabs".into());
@@ -523,7 +528,7 @@ impl Stroke {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use engine_terrain::{TerrainDesc, TerrainFoliageType, TerrainLayer};
 

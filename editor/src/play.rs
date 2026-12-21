@@ -2241,6 +2241,69 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
     }
 
     #[test]
+    fn play_terrain_uses_unsaved_raise_stroke() {
+        use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
+
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Grass", "/grass.png")]);
+        desc.chunks.push(ChunkCoord::new(0, 0));
+        let mut terrain = Terrain::new(desc).unwrap();
+        for z in 0..=1 {
+            for x in 0..=1 {
+                terrain.set_height_q(x, z, 320).unwrap();
+            }
+        }
+        let original_height = terrain.height_at(0.25, 0.25).unwrap();
+        let mut editor = crate::scene_edit::EditorScene::new_untitled().unwrap();
+        let id = editor
+            .create_terrain_from_asset(
+                VirtualPath::parse("memory.rveterrain").unwrap(),
+                terrain,
+                [0.0; 3],
+                "Ground",
+            )
+            .unwrap();
+        let slot = editor.terrain_for_object(&id).unwrap().slot();
+        editor.begin_terrain_stroke(slot).unwrap();
+        editor
+            .update_terrain_stroke(
+                crate::terrain_brush::tests::brush(crate::terrain_brush::Tool::Raise),
+                [0.25, 0.25],
+            )
+            .unwrap();
+        editor.commit_terrain_stroke();
+        assert!(editor.terrain_for_object(&id).unwrap().is_dirty());
+        let expected = editor
+            .terrain_for_object(&id)
+            .unwrap()
+            .terrain()
+            .height_at(0.25, 0.25)
+            .unwrap();
+        assert!(expected > original_height);
+        let document = editor.view().clone();
+        let world = World::from_document(&document).unwrap();
+        let mut prefabs = PlayPrefabs::default();
+        prefabs
+            .prepare_terrain_physics(&world, editor.terrains())
+            .unwrap();
+        let desc = PhysicsSceneDesc::from_world(&world, &[], glam::Vec3::ZERO, 60, 8).unwrap();
+        let (driver, sync) = desc
+            .build_with_terrains(&world, &mut prefabs.terrain_shapes.clone())
+            .unwrap();
+        let initialization =
+            PhysicsInitialization::from_prebuilt(&driver, sync.bindings().to_vec()).unwrap();
+        let ray =
+            engine_physics::Ray::new(glam::Vec3::new(0.25, 100.0, 0.25), -glam::Vec3::Y, 200.0)
+                .unwrap();
+        let hit = initialization
+            .result
+            .snapshot
+            .raycast(&ray, engine_physics::QueryFilter::default())
+            .unwrap()
+            .unwrap();
+        assert!((f64::from(hit.point.y) - expected).abs() < 1e-5);
+    }
+
+    #[test]
     fn play_terrain_uses_unsaved_editor_height_and_reactivates_chunks() {
         use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
 
