@@ -356,7 +356,7 @@ pub fn primitive_segments(shape: &Shape, placement: &Placement) -> Vec<Segment> 
             segments
         }
         Shape::Capsule { radius, height } => capsule_segments(radius, height / 2.0, placement),
-        Shape::ConvexHull(_) | Shape::TriMesh(_) => Vec::new(),
+        Shape::ConvexHull(_) | Shape::TriMesh(_) | Shape::HeightField(_) => Vec::new(),
     }
 }
 

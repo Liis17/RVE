@@ -213,24 +213,68 @@ distance = 60.0
 
 ### `terrain`
 
-Use an untranslated or translated static root with identity rotation and scale. See [Terrain](terrain.md). See [rendering](../rendering/README.md).
+Use a static root with identity rotation and scale. `parent`, `keep_on_load`, collider, rigid body and character controller are forbidden. Declare the terrain and optional physical material in `[[assets]]`. Invalid paths, undeclared resources or an invalid material reject loading. See [Terrain](terrain.md) and [Terrain collision](../physics/terrain-collision.md) for file formats, queries and limits.
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `terrain` | path | required | .rveterrain grid |
+| `terrain` | path | required | Declared `.rveterrain` grid |
 | `casts_shadow` | bool | true | Include in shadow pass |
+| `collides` | bool | true | One static collision body per chunk of an active object; omitted when true on save |
+| `physics_material` | path | absent | Declared `.rvephysmat`; all chunks use it. Without it: friction 0.5, bounciness 0 |
+
+The scene allows at most 4,096 active terrain chunk bodies in total. Repeated terrain objects each count their chunks. `collides = false` disables collision without hiding the surface. No inline friction or bounciness fields are supported here. Terrain data is frozen for physics until a new scene preparation or Play restart.
+
+Create Ground in the editor to obtain `Assets/Ground.rveterrain`, chunks and its layer texture. Save this minimal noncolliding scene as `Assets/scenes/scenery.rvescene` and register it in the project:
 
 ```toml
+[[assets]]
+path = "/Ground.rveterrain"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "ground"
 static = true
 [objects.terrain]
-terrain = "/terrain/hill.rveterrain"
+terrain = "/Ground.rveterrain"
+collides = false
 ```
 
+For a colliding ground with a material, first save `Assets/ground.rvephysmat`:
+
 ```toml
+static_friction = 0.7
+dynamic_friction = 0.6
+bounciness = 0.0
+```
+
+Save this complete scene as `Assets/scenes/ground.rvescene` and register it. The ball uses the ground's physical material when contacting the surface.
+
+```toml
+[[assets]]
+path = "/Ground.rveterrain"
+[[assets]]
+path = "/ground.rvephysmat"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "ground"
 static = true
 [objects.terrain]
-terrain = "/terrain/hill.rveterrain"
-casts_shadow = false
+terrain = "/Ground.rveterrain"
+collides = true
+physics_material = "/ground.rvephysmat"
+[[objects]]
+id = "ball"
+[objects.transform]
+position = [2.0, 3.0, 2.0]
+[objects.collider]
+shape = "sphere"
+radius = 0.5
+[objects.rigid_body]
+kind = "dynamic"
+mass = 1.0
 ```
 
 ### `animator`

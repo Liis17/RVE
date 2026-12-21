@@ -387,7 +387,18 @@ impl SceneDocument {
                 }
                 validate_screen_shaders(source, &object.id, &asset_paths, &camera.screen_shaders)?;
             }
-            if let Some(material) = object.collider.as_ref().and_then(|c| c.material.as_ref()) {
+            for material in object
+                .collider
+                .as_ref()
+                .and_then(|c| c.material.as_ref())
+                .into_iter()
+                .chain(
+                    object
+                        .terrain
+                        .as_ref()
+                        .and_then(|terrain| terrain.physics_material.as_ref()),
+                )
+            {
                 require_asset_path(
                     source,
                     &object.id,
@@ -1883,6 +1894,12 @@ fn validate_raw_virtual_paths(value: &toml::Value, source: &str) -> Result<(), S
             );
         }
         if let Some(terrain) = object.get("terrain").and_then(toml::Value::as_table) {
+            paths.extend(
+                terrain
+                    .get("physics_material")
+                    .and_then(toml::Value::as_str)
+                    .map(|path| (object_id, "terrain.physics_material", path)),
+            );
             paths.extend(
                 terrain
                     .get("terrain")

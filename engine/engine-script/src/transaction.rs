@@ -1598,16 +1598,15 @@ impl ScriptTransaction {
             .and_then(|object| physics.optional_binding(object))
             .filter(|binding| binding.character_controller.is_some())
             .map(|binding| binding.body);
-        let (ignore, excluded) = match ignore {
+        let excluded = match ignore {
             Some(object) => {
-                let ignore = physics.binding(object)?.body;
-                let excluded = self_controller
-                    .filter(|body| *body != ignore)
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                (Some(ignore), excluded)
+                let bodies = physics.bodies_for_object(object).collect::<Vec<_>>();
+                if bodies.is_empty() {
+                    return Err("object has no physics body".to_owned());
+                }
+                bodies
             }
-            None => (self_controller, Vec::new()),
+            None => Vec::new(),
         };
         let mut overrides = physics.enabled_overrides();
         overrides.extend(
@@ -1620,7 +1619,7 @@ impl ScriptTransaction {
             .raycast_with_enabled_overrides(
                 &ray,
                 QueryFilter {
-                    ignore,
+                    ignore: self_controller,
                     include_triggers,
                     layer_mask: u32::MAX,
                 },
@@ -2202,11 +2201,7 @@ impl ScriptTransaction {
         let excluded = filter
             .ignore
             .iter()
-            .filter_map(|object| {
-                physics
-                    .optional_binding(*object)
-                    .map(|binding| binding.body)
-            })
+            .flat_map(|object| physics.bodies_for_object(*object))
             .collect();
         let mut overrides = physics.enabled_overrides();
         overrides.extend(

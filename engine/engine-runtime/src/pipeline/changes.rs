@@ -20,15 +20,10 @@ pub(crate) fn apply_activity_changes(
         .partition(|&object| world.active_in_hierarchy(object) != Some(true));
     if let Some(sync) = physics {
         spawn_physics.changes.extend(sync.remove_objects(&hidden));
-        let bound: std::collections::HashSet<ObjectHandle> = sync
-            .bindings()
-            .iter()
-            .map(|binding| binding.object)
-            .collect();
-        let unbound: Vec<ObjectHandle> = shown
-            .iter()
-            .copied()
-            .filter(|object| world.is_alive(*object) && !bound.contains(object))
+        let unbound: Vec<ObjectHandle> = sync
+            .unbound_objects(&shown)
+            .into_iter()
+            .filter(|object| world.is_alive(*object))
             .collect();
         if !unbound.is_empty() {
             match sync.insert_objects(
@@ -42,6 +37,9 @@ pub(crate) fn apply_activity_changes(
                     log::warn!("физика не создала тела активированных объектов: {error}");
                 }
             }
+        }
+        for warning in sync.take_warnings() {
+            log::warn!("[physics] {warning}");
         }
     }
     activity_audio_requests(world, &hidden, &shown)
@@ -141,6 +139,9 @@ pub(crate) fn apply_changes(
                 &spawn_physics.geometry,
                 &mut spawn_physics.shapes,
             );
+            for warning in sync.take_warnings() {
+                log::warn!("[physics] {warning}");
+            }
             match inserted {
                 Ok(inserted) => {
                     spawn_physics.changes.extend(inserted);

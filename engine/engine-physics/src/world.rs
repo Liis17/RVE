@@ -128,7 +128,11 @@ impl BodyDesc {
             || self.linear_damping < 0.0
             || self.angular_damping < 0.0
             || (self.kind == BodyKind::Dynamic && self.mass <= 0.0)
-            || (self.kind == BodyKind::Dynamic && matches!(self.collider.shape, Shape::TriMesh(_)))
+            || (self.kind == BodyKind::Dynamic
+                && matches!(
+                    self.collider.shape,
+                    Shape::TriMesh(_) | Shape::HeightField(_)
+                ))
             || (self.character_controller && self.kind != BodyKind::Kinematic)
             || self.layer as usize >= PHYSICS_LAYER_COUNT
         {
@@ -1021,6 +1025,11 @@ impl PhysicsWorld {
             if collider_a.trigger && collider_b.trigger {
                 continue;
             }
+            if matches!(collider_a.shape, Shape::TriMesh(_) | Shape::HeightField(_))
+                && matches!(collider_b.shape, Shape::TriMesh(_) | Shape::HeightField(_))
+            {
+                continue;
+            }
             let pair_kind = if collider_a.trigger || collider_b.trigger {
                 PairKind::Trigger
             } else {
@@ -1348,7 +1357,11 @@ impl PhysicsWorld {
                     || angular_damping < 0.0
                     || (body.character_controller && kind != BodyKind::Kinematic)
                     || (kind == BodyKind::Dynamic
-                        && (mass <= 0.0 || matches!(body.collider.shape, Shape::TriMesh(_))))
+                        && (mass <= 0.0
+                            || matches!(
+                                body.collider.shape,
+                                Shape::TriMesh(_) | Shape::HeightField(_)
+                            )))
                 {
                     return Err(PhysicsWorldError::InvalidBody);
                 }

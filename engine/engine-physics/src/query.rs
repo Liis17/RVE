@@ -7,8 +7,9 @@ use glam::Vec3;
 use crate::broad::MAX_BROADPHASE_ITEMS;
 use crate::narrow::{MAX_MESH_CANDIDATES, collide, convex_triangle_distance};
 use crate::ray::{Ray, RayHit, raycast};
+use crate::triangles::Triangles;
 use crate::world::{BodyHandle, BodyKind, PHYSICS_LAYER_COUNT, layers_collide};
-use crate::{Aabb, DistanceResult, GeometryError, NarrowphaseError, Pose, Shape, TriMesh};
+use crate::{Aabb, DistanceResult, GeometryError, NarrowphaseError, Pose, Shape};
 
 pub const MAX_QUERY_CANDIDATES: usize = MAX_BROADPHASE_ITEMS;
 pub const MAX_SHAPE_CAST_ITERATIONS: usize = 32;
@@ -377,7 +378,7 @@ impl QuerySnapshot {
         filter: QueryFilter,
         overrides: QueryOverrides<'_>,
     ) -> Result<Vec<BodyHandle>, QueryError> {
-        if matches!(shape, Shape::TriMesh(_)) {
+        if matches!(shape, Shape::TriMesh(_) | Shape::HeightField(_)) {
             return Err(QueryError::NonConvexShape);
         }
         let pose = Pose::new(pose.position, pose.rotation)?;
@@ -470,7 +471,7 @@ impl QuerySnapshot {
         if !displacement.is_finite() || !skin.is_finite() || skin < 0.0 {
             return Err(QueryError::InvalidCast);
         }
-        if matches!(shape, Shape::TriMesh(_)) {
+        if matches!(shape, Shape::TriMesh(_) | Shape::HeightField(_)) {
             return Err(QueryError::NonConvexCast);
         }
         let pose = Pose::new(pose.position, pose.rotation)?;
@@ -735,13 +736,22 @@ pub(crate) fn cast_against(
     sweep_bounds: Aabb,
 ) -> Result<Option<(f32, DistanceResult, Option<u32>)>, QueryError> {
     match other {
+        Shape::HeightField(field) => cast_against_mesh(
+            shape,
+            pose,
+            displacement,
+            skin,
+            other_pose,
+            Triangles::HeightField(field),
+            sweep_bounds,
+        ),
         Shape::TriMesh(mesh) => cast_against_mesh(
             shape,
             pose,
             displacement,
             skin,
             other_pose,
-            mesh,
+            Triangles::Mesh(mesh),
             sweep_bounds,
         ),
         other => {
@@ -763,7 +773,7 @@ fn cast_against_mesh(
     displacement: Vec3,
     skin: f32,
     mesh_pose: Pose,
-    mesh: &TriMesh,
+    mesh: Triangles<'_>,
     sweep_bounds: Aabb,
 ) -> Result<Option<(f32, DistanceResult, Option<u32>)>, QueryError> {
     let tolerance = cast_tolerance(pose.position, displacement);
@@ -778,9 +788,9 @@ fn cast_against_mesh(
     }
     let mut closest: Option<(f32, DistanceResult, Option<u32>)> = None;
     for triangle_index in candidates {
-        let indices = mesh.triangles()[triangle_index as usize];
-        let vertices = indices
-            .map(|index| mesh_pose.position + mesh_pose.rotation * mesh.vertices()[index as usize]);
+        let vertices = mesh
+            .triangle(triangle_index)
+            .map(|point| mesh_pose.position + mesh_pose.rotation * point);
         let triangle_normal = (vertices[1] - vertices[0])
             .cross(vertices[2] - vertices[0])
             .try_normalize()
@@ -1583,5 +1593,110 @@ mod tests {
         let mut rng = Rng(0xB0D1E5);
         let handles = [floor, disabled, ball];
         assert_queries_match_linear(&mut rng, &removed, &handles, 20);
+    }
+
+    #[test]
+    fn sphere_overlap_at_heightfield_chunk_seam_and_shared_mesh_vertices() {
+        let field = Arc::new(crate::HeightField::new(256, 256, 1.0, vec![0.0; 257 * 257]).unwrap());
+        let pose = Pose::new(Vec3::new(256.0, 0.1, 10.0), Quat::IDENTITY).unwrap();
+        let sphere = Shape::sphere(0.5).unwrap();
+        let vertex_mesh = Shape::TriMesh(Arc::new(
+            TriMesh::new(
+                vec![
+                    Vec3::new(255., 0., 9.),
+                    Vec3::new(256., 0., 10.),
+                    Vec3::new(256., 0., 9.),
+                    Vec3::new(256., 0., 11.),
+                    Vec3::new(257., 0., 11.),
+                ],
+                vec![[0, 1, 2], [1, 3, 4]],
+            )
+            .unwrap(),
+        ));
+        let edge_mesh = Shape::TriMesh(Arc::new(
+            TriMesh::new(
+                vec![
+                    Vec3::new(255., 0., 9.),
+                    Vec3::new(257., 0., 9.),
+                    Vec3::new(257., 0., 11.),
+                    Vec3::new(255., 0., 11.),
+                ],
+                vec![[0, 2, 1], [0, 3, 2]],
+            )
+            .unwrap(),
+        ));
+        let mut results = Vec::new();
+        for (label, colliders) in [
+            (
+                "heightfield seam",
+                vec![
+                    (Shape::HeightField(field.clone()), Pose::IDENTITY),
+                    (
+                        Shape::HeightField(field.clone()),
+                        Pose::new(Vec3::X * 256., Quat::IDENTITY).unwrap(),
+                    ),
+                ],
+            ),
+            ("TriMesh shared vertex", vec![(vertex_mesh, Pose::IDENTITY)]),
+            ("TriMesh shared edge", vec![(edge_mesh, Pose::IDENTITY)]),
+        ] {
+            let mut world = PhysicsWorld::default();
+            let bodies: Vec<_> = colliders
+                .into_iter()
+                .map(|(shape, pose)| {
+                    world
+                        .insert_body(BodyDesc::static_collider(shape, pose))
+                        .unwrap()
+                })
+                .collect();
+            let result = world.query_snapshot().unwrap().overlap(
+                &sphere,
+                pose,
+                QueryFilter::default(),
+                QueryOverrides::default(),
+            );
+            results.push((label, result, bodies));
+        }
+        for (label, result, bodies) in results {
+            assert_eq!(
+                result.unwrap_or_else(|error| panic!("{label}: {error:?}")),
+                bodies
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_candidate_limits_abort_overlap_and_cast_instead_of_returning_partial_hits() {
+        let mut world = PhysicsWorld::default();
+        world
+            .insert_body(BodyDesc::static_collider(
+                Shape::sphere(0.2).unwrap(),
+                Pose::new(Vec3::new(32., 0.5, 32.), Quat::IDENTITY).unwrap(),
+            ))
+            .unwrap();
+        let field = Shape::HeightField(Arc::new(
+            crate::HeightField::new(256, 256, 0.25, vec![0.; 257 * 257]).unwrap(),
+        ));
+        world
+            .insert_body(BodyDesc::static_collider(field, Pose::IDENTITY))
+            .unwrap();
+        let snapshot = world.query_snapshot().unwrap();
+        let shape = Shape::sphere(25.).unwrap();
+        let pose = Pose::new(Vec3::new(32., 0.5, 32.), Quat::IDENTITY).unwrap();
+        assert!(matches!(
+            snapshot.overlap(
+                &shape,
+                pose,
+                QueryFilter::default(),
+                QueryOverrides::default()
+            ),
+            Err(super::QueryError::Narrowphase(
+                crate::NarrowphaseError::CandidateLimit
+            ))
+        ));
+        assert!(matches!(
+            snapshot.shape_cast(&shape, pose, -Vec3::Y, 0.02, QueryFilter::default()),
+            Err(super::QueryError::CandidateLimit)
+        ));
     }
 }

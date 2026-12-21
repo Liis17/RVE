@@ -60,5 +60,9 @@ enabled = true
 path = "/scenes/draft.rvescene"
 enabled = false
 
+[[scenes]]
+path = "/scenes/terrain.rvescene"
+enabled = true
+
 [layers]
 names = ["Default", "UI"]

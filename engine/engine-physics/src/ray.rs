@@ -81,6 +81,7 @@ pub fn raycast(ray: &Ray, shape: &Shape, pose: Pose) -> Result<Option<RayHit>, G
         Shape::Capsule { radius, height } => ray_capsule(&local_ray, *radius, *height),
         Shape::ConvexHull(hull) => ray_hull(&local_ray, hull),
         Shape::TriMesh(mesh) => ray_mesh(&local_ray, mesh),
+        Shape::HeightField(field) => field.raycast(&local_ray),
     };
     Ok(local_hit.map(|mut hit| {
         hit.point = ray.point_at(hit.distance);

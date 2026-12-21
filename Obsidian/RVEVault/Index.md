@@ -23,7 +23,7 @@ RVE — игровой движок на Rust с рабочим оконным �
 | [[Engine/EnginePak]] | Формат RVEPAK, builder manifest, CLI, межархивный каталог и кеш сжатых блоков |
 | [[Engine/EngineResources]] | Фоновое чтение loose и packed бинарных ресурсов |
 | [[Engine/EngineAssets]] | Пути ресурсов, загрузка моделей FBX, текстур PNG и Radiance HDR environments |
-| [[Engine/EnginePhysics]] | Геометрия, столкновения, solver и fixed-step physics world |
+| [[Engine/EnginePhysics]] | Геометрия, столкновения, тела-чанки тирейна, solver и fixed-step physics world |
 | [[Engine/EngineNav]] | CPU-конвейер запекания навигационной сетки и бюджет его heightfield-стадий |
 | [[Engine/EngineTerrain]] | CPU-модель тирейна, manifest v2 и чанки v1, палитры слоёв, области и выборка поверхности |
 | [[Engine/EngineScene]] | Формат сцен `.rvescene`, runtime-граф `World`, префабы и физические, аудио- и акустические компоненты |

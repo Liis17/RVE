@@ -7,7 +7,8 @@ use engine_assets::{
 };
 use engine_files::VirtualPath;
 use engine_physics::{
-    ModelGeometry, ModelMesh as PhysicsModelMesh, PhysicsSceneBinding, PhysicsSceneDesc, StepDriver,
+    ModelGeometry, ModelMesh as PhysicsModelMesh, PhysicsSceneDesc, PhysicsSceneSync, ShapeCache,
+    StepDriver,
 };
 use engine_project::PhysicsSettings;
 use engine_render::{
@@ -291,6 +292,7 @@ pub(crate) struct PreparedScene {
     pub name: String,
     pub sources: BTreeMap<String, String>,
     pub render_assets: PreparedRenderAssets,
+    pub physics_shapes: ShapeCache,
     pub prefabs: PreparedPrefabs,
     /// Документы `.rveui` сцены и быстрых префабов с их ассетами.
     pub ui: PreparedUi,
@@ -313,20 +315,18 @@ impl PreparedScene {
         &self,
         geometry: &[ModelGeometry],
         settings: &PhysicsSettings,
-    ) -> Result<(StepDriver, Vec<PhysicsSceneBinding>), String> {
-        PhysicsSceneDesc::from_world(
+    ) -> Result<(StepDriver, PhysicsSceneSync), String> {
+        let mut desc = PhysicsSceneDesc::from_world(
             &self.world,
             geometry,
             Vec3::from_array(settings.gravity),
             settings.fixed_hz,
             settings.max_substeps as usize,
         )
-        .map(|mut desc| {
-            desc.collision_matrix = settings.collision_matrix.masks;
-            desc
-        })
-        .and_then(|desc| desc.build())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        desc.collision_matrix = settings.collision_matrix.masks;
+        desc.build_with_terrains(&self.world, &mut self.physics_shapes.clone())
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -806,7 +806,24 @@ fn prepare_scene_with_loaders_interruptible(
         );
     }
 
+    let mut physics_shapes = ShapeCache::default();
+    for (path, terrain) in &terrains {
+        check_scene_interrupted(interrupted)?;
+        if !world.objects().iter().any(|object| {
+            object
+                .terrain
+                .as_ref()
+                .is_some_and(|component| component.collides && component.terrain.as_str() == path)
+        }) {
+            continue;
+        }
+        physics_shapes
+            .insert_terrain(path, &terrain.terrain)
+            .map_err(|error| LoadError::Failed(error.to_string()))?;
+    }
+
     Ok(PreparedScene {
+        physics_shapes,
         world,
         sound_events: SoundEventCatalog::default(),
         name: scene_path.to_owned(),
@@ -3504,13 +3521,61 @@ id = "camera"
             "/scenes/physics.rvescene",
             "/scenes/main.rvescene",
             "/scenes/second.rvescene",
+            "/scenes/terrain.rvescene",
         ] {
             let prepared = load_scene(&handle, &resources.assets, scene, true)
                 .unwrap_or_else(|error| panic!("{scene}: {error}"));
             let geometry = prepared.physics_geometry();
-            prepared
+            let (driver, sync) = prepared
                 .build_physics(&geometry, &PhysicsSettings::default())
                 .unwrap_or_else(|error| panic!("{scene}: {error}"));
+            if scene == "/scenes/terrain.rvescene" {
+                let ground = prepared.world.handle("terrain").unwrap();
+                assert_eq!(sync.terrain_bindings()[&ground].len(), 4);
+                assert_eq!(sync.bindings().len(), 6); // Four crates, ball and player.
+                assert_eq!(
+                    sync.bindings()
+                        .iter()
+                        .filter(|body| body.kind == BodyKind::Dynamic)
+                        .count(),
+                    5
+                );
+                let terrain = &prepared.render_assets.terrains["terrain/hills.rveterrain"].terrain;
+                let controller = prepared
+                    .world
+                    .object_by_id("player")
+                    .unwrap()
+                    .character_controller
+                    .as_ref()
+                    .unwrap();
+                let slope = |x: f64| {
+                    ((terrain.height_at(x, 56.0).unwrap() - terrain.height_at(x, 56.25).unwrap())
+                        / 0.25)
+                        .atan()
+                        .to_degrees()
+                };
+                assert!(slope(58.0) > 15.0 && slope(58.0) < f64::from(controller.max_slope_deg));
+                assert!(slope(70.0) > f64::from(controller.max_slope_deg));
+                assert!(terrain.height_at(84.0, 46.0).unwrap() > 6.9);
+                let snapshot = driver.world().query_snapshot().unwrap();
+                for x in [-0.1_f32, 0.1] {
+                    let ray = engine_physics::Ray::new(
+                        glam::Vec3::new(x, 30.0, -1.0),
+                        -glam::Vec3::Y,
+                        60.0,
+                    )
+                    .unwrap();
+                    let hit = snapshot
+                        .raycast(&ray, engine_physics::QueryFilter::default())
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(sync.object_for_body(hit.body), Some(ground));
+                    let height = terrain.height_at(f64::from(x) + 64.0, 63.0).unwrap();
+                    assert!((f64::from(hit.point.y) - height).abs() < 1e-4);
+                }
+                engine_script::ScriptHost::load(&prepared.world, scene, &prepared.sources, None)
+                    .unwrap();
+            }
         }
 
         let prepared =
@@ -3532,11 +3597,12 @@ id = "camera"
         )
         .unwrap_or_else(|error| panic!("physics scripts: {error}"));
         let geometry = prepared.physics_geometry();
-        let (_, bindings) = prepared
+        let (_, sync) = prepared
             .build_physics(&geometry, &PhysicsSettings::default())
             .unwrap();
         // 11 статических коллайдеров (с ледяной площадкой), 4 монеты-триггера, 4 ящика, ящик на льду,
         // мяч и 1 персонаж.
+        let bindings = sync.bindings();
         assert_eq!(bindings.len(), 22);
         assert_eq!(
             bindings
@@ -3653,12 +3719,11 @@ id = "camera"
         }
         // Контроллер игрока читает физику, поэтому снимок и привязки строятся как при старте runtime.
         let geometry = prepared.physics_geometry();
-        let (driver, bindings) = prepared.build_physics(&geometry, &project.physics).unwrap();
+        let (driver, sync) = prepared.build_physics(&geometry, &project.physics).unwrap();
         let initialization =
-            engine_physics::PhysicsInitialization::from_prebuilt(&driver, bindings).unwrap();
-        let sync = engine_physics::PhysicsSceneSync::new(&prepared.world, initialization.bindings)
-            .unwrap();
-        host.set_physics_snapshot(initialization.result.snapshot, sync.bindings());
+            engine_physics::PhysicsInitialization::from_prebuilt(&driver, sync.bindings().to_vec())
+                .unwrap();
+        host.set_physics_snapshot_with_sync(initialization.result.snapshot, &sync);
         let errors = |host: &mut ScriptHost| -> Vec<String> {
             host.drain_events()
                 .into_iter()
@@ -5464,6 +5529,118 @@ distance = 10.0
         assert!(prepared.render_assets.clips.is_empty());
         let levels = &prepared.render_assets.prefabs[prefab_path];
         assert!(!levels[0].as_ref().unwrap().animated);
+    }
+    #[test]
+    fn terrain_load_scene_builds_headless_bodies_at_sampled_surface_height() {
+        use engine_terrain::{ChunkCoord, TerrainChunk, TerrainDesc, TerrainLayer};
+        use glam::Vec3;
+        let project = TempProject::new();
+        let mut descriptor = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/ground.png")]);
+        descriptor.height_step = 0.25;
+        descriptor.chunks = vec![ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+        project.write(
+            "terrain/island.rveterrain",
+            descriptor.to_toml().unwrap().as_bytes(),
+        );
+        project.write("ground.png", PNG_1X1);
+        for &coord in &descriptor.chunks {
+            let mut chunk = TerrainChunk::new(coord, 0).unwrap();
+            let heights: Vec<_> = (0..=256)
+                .flat_map(|z| (0..=256).map(move |x| -100 + 2 * (i64::from(coord.x) * 256 + x) + z))
+                .collect();
+            chunk.replace_heights_q(&heights).unwrap();
+            project.write(
+                &format!("terrain/island.chunks/c_{}_0.rvetchunk", coord.x),
+                &chunk.encode().unwrap(),
+            );
+        }
+        let source = format!(
+            "{CAMERA_SCENE}\n[[assets]]\npath='/terrain/island.rveterrain'\n[[objects]]\nid='ground'\nstatic=true\n[objects.transform]\nposition=[4,5,6]\n[objects.terrain]\nterrain='/terrain/island.rveterrain'\n"
+        );
+        project.write("terrain.rvescene", source.as_bytes());
+        let resources = LooseResources::new(project.root());
+        let prepared = load_scene(
+            &resources.system.handle(),
+            &resources.assets,
+            "terrain.rvescene",
+            false,
+        )
+        .unwrap();
+        let (driver, sync) = prepared
+            .build_physics(&prepared.physics_geometry(), &PhysicsSettings::default())
+            .unwrap();
+        let ground = prepared.world.handle("ground").unwrap();
+        assert_eq!(sync.terrain_bindings()[&ground].len(), 2);
+        let snapshot = driver.world().query_snapshot().unwrap();
+        let terrain = &prepared.render_assets.terrains["terrain/island.rveterrain"].terrain;
+        for x in [0.25, 255.75, 256.25, 511.5] {
+            let ray =
+                engine_physics::Ray::new(Vec3::new(x as f32 + 4., 500., 16.25), -Vec3::Y, 1000.)
+                    .unwrap();
+            let hit = snapshot
+                .raycast(&ray, engine_physics::QueryFilter::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(sync.object_for_body(hit.body), Some(ground));
+            let expected = terrain.height_at(x, 10.25).unwrap() + 5.;
+            assert!(
+                (f64::from(hit.point.y) - expected).abs() < 1e-3,
+                "{hit:?} expected {expected}"
+            );
+        }
+        project.write(
+            "disabled.rvescene",
+            source
+                .replace("[objects.terrain]", "[objects.terrain]\ncollides=false")
+                .as_bytes(),
+        );
+        let disabled = load_scene(
+            &resources.system.handle(),
+            &resources.assets,
+            "disabled.rvescene",
+            false,
+        )
+        .unwrap();
+        assert!(
+            disabled
+                .build_physics(&disabled.physics_geometry(), &PhysicsSettings::default())
+                .unwrap()
+                .1
+                .terrain_bindings()
+                .is_empty()
+        );
+        assert!(
+            prepared
+                .build_physics(&prepared.physics_geometry(), &PhysicsSettings::default())
+                .is_ok()
+        );
+        let desc = engine_physics::PhysicsSceneDesc::from_world(
+            &prepared.world,
+            &[],
+            glam::Vec3::ZERO,
+            60,
+            8,
+        )
+        .unwrap();
+        assert!(
+            desc.build_with_terrains(&prepared.world, &mut disabled.physics_shapes.clone())
+                .is_err()
+        );
+        project.write("ground.rvephysmat", b"bounciness=-1\n");
+        let bad = source.replace(
+            "[objects.terrain]",
+            "[[assets]]\npath='/ground.rvephysmat'\n[objects.terrain]",
+        ) + "physics_material='/ground.rvephysmat'\n";
+        project.write("bad.rvescene", bad.as_bytes());
+        let error = load_scene(
+            &resources.system.handle(),
+            &resources.assets,
+            "bad.rvescene",
+            false,
+        )
+        .err()
+        .expect("invalid terrain material must fail loading");
+        assert!(error.contains("bounciness"), "{error}");
     }
 }
 

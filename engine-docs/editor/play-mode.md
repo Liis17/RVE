@@ -12,6 +12,8 @@ Play uses the current scene including unsaved scene edits. With no scene or a pr
 
 **Process off** (default). Press Play and focus Game. Use Escape to release a captured cursor. Pause toggles simulation and Stop ends the session. Game quit requests end Play.
 
+Terrain collision for the starting scene uses the editor's current CPU terrain data. Scenes requested later with `rve.scene.load` read terrain assets from disk. Preparation and insertion use the same terrain snapshot; failed preparation retains the current scene. Activation restores chunk collision from that snapshot, and chunk-body-limit warnings appear in Console. Changes to terrain during Play do not rebuild collision: Stop and restart to test them. See [Terrain collision](../physics/terrain-collision.md).
+
 ### Process on
 
 **Process on**. Keep the matching SDK player installed. Press Play to start a separate player. The editor saves dirty terrain before launch and uses temporary snapshots for scene edits and pending prefab registrations. Watch the toolbar for loading, running, stopping, forced termination or exit. Check Console for launch errors, player messages and final status. Stop requests shutdown. A nonresponsive player can be terminated. Embedded Pause, live world queries and editor console commands are unavailable for that process.
@@ -59,6 +61,20 @@ For the starter game, check this top-level field in Orbit/project.rveproject. A 
 
 ```toml
 start_scene = "/scenes/main.rvescene"
+```
+
+### Test terrain in both Play modes
+
+**Minimal embedded test.** Create Ground with **GameObject → Terrain**. Add a Sphere collider and a Dynamic rigid body to an object at position `[2,3,2]`. Leave Process off and press Play: the body falls onto Ground. Stop, clear Ground's Collides checkbox and start Play again: the body falls through. Undo the checkbox edit after stopping. A mesh renderer is optional for physics; add a model if you want to watch the body.
+
+**Saved scene transition.** Save a terrain scene as `Assets/scenes/terrain.rvescene`, register it as an enabled `[[scenes]]` entry, and save its terrain assets. In another scene attach `Assets/scripts/load-terrain.lua` below, declared in `[[assets]]`, to an object with a Lite Script component. With Process off, start Play and check the transition and terrain collision. Stop, switch Process on and repeat with the matching player installed. The separate player receives saved terrain files; unsaved scene edits use the editor's temporary snapshot.
+
+```lua
+local LoadTerrain = {}
+function LoadTerrain:on_start()
+  rve.scene.load("/scenes/terrain.rvescene")
+end
+return LoadTerrain
 ```
 
 ## Pitfalls

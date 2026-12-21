@@ -87,6 +87,7 @@ pub(crate) fn scripts_thread(
         command_catalog,
         physics_client,
         physics_initialization,
+        mut prebuilt_physics,
         audio,
         prefabs,
         physics_geometry,
@@ -181,7 +182,14 @@ pub(crate) fn scripts_thread(
     let mut physics_sync = None;
     match (physics_client.as_mut(), physics_initialization) {
         (Some(_), Some(initialization)) => {
-            let sync = match PhysicsSceneSync::new(&world, initialization.bindings) {
+            let prepared = match prebuilt_physics.take() {
+                Some((sync, shapes)) => {
+                    spawn_physics.shapes = shapes;
+                    Ok(sync)
+                }
+                None => PhysicsSceneSync::new(&world, initialization.bindings),
+            };
+            let sync = match prepared {
                 Ok(sync) => sync,
                 Err(error) => {
                     if let Some(ready_tx) = ready_tx.take() {
@@ -190,7 +198,7 @@ pub(crate) fn scripts_thread(
                     return;
                 }
             };
-            scripts.set_physics_snapshot(initialization.result.snapshot, sync.bindings());
+            scripts.set_physics_snapshot_with_sync(initialization.result.snapshot, &sync);
             physics_sync = Some(sync);
         }
         (None, None) => {}

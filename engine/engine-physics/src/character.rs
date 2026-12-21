@@ -307,7 +307,7 @@ impl CharacterController {
                     Err(error) if is_numeric_query_limit(&error) => return Ok((position, true)),
                     Err(error) => return Err(error.into()),
                 };
-            if depth <= DEPENETRATION_SLOP {
+            if depth <= 0.0 {
                 break;
             }
             position -= normal * (depth + DEPENETRATION_SLOP);

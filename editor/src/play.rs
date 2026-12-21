@@ -133,6 +133,7 @@ fn watch(shared: &WatchdogShared, fire: &dyn Fn(), limit: Duration) {
 /// фоновым потоком по заявке хоста.
 #[derive(Default)]
 pub struct PlayPrefabs {
+    terrain_shapes: ShapeCache,
     templates: BTreeMap<String, Arc<PrefabTemplate>>,
     catalog: PrefabCatalog,
     /// Исходники lite-скриптов шаблонов; без них `register_prefab` не скомпилирует класс.
@@ -147,6 +148,32 @@ pub struct PlayPrefabs {
 }
 
 impl PlayPrefabs {
+    /// Freeze the same CPU terrain data the editor currently renders.
+    pub fn prepare_terrain_physics(
+        &mut self,
+        world: &World,
+        terrains: &crate::terrain_edit::EditorTerrains,
+    ) -> Result<(), String> {
+        let mut shapes = ShapeCache::default();
+        for object in world.objects() {
+            let Some(component) = &object.terrain else {
+                continue;
+            };
+            if !component.collides {
+                continue;
+            }
+            let path = component.terrain.as_str();
+            let terrain = terrains
+                .by_path(path)
+                .ok_or_else(|| format!("terrain {path:?} is not loaded in the editor"))?;
+            shapes
+                .insert_terrain(path, terrain.terrain())
+                .map_err(|error| error.to_string())?;
+        }
+        self.terrain_shapes = shapes;
+        Ok(())
+    }
+
     fn load_sound_events(&self, world: &World) -> Result<SoundEventCatalog, String> {
         let paths = world
             .asset_paths()
@@ -942,6 +969,7 @@ impl PlaySession {
     ) -> Result<Self, String> {
         let sound_events = prefabs.load_sound_events(&world)?;
         let PlayPrefabs {
+            mut terrain_shapes,
             templates,
             catalog,
             mut sources,
@@ -1000,10 +1028,12 @@ impl PlaySession {
         )
         .map_err(|error| error.to_string())?;
         desc.collision_matrix = physics_settings.collision_matrix.masks;
-        let (driver, bindings) = desc.build().map_err(|error| error.to_string())?;
+        let (driver, sync) = desc
+            .build_with_terrains(&world, &mut terrain_shapes)
+            .map_err(|error| error.to_string())?;
         let (physics, initial_snapshot) =
-            PlayPhysics::start(&world, driver, bindings, model_geometry)?;
-        host.set_physics_snapshot(initial_snapshot, physics.sync.bindings());
+            PlayPhysics::start(driver, sync, model_geometry, terrain_shapes)?;
+        host.set_physics_snapshot_with_sync(initial_snapshot, &physics.sync);
         host.set_audio_spatializer(match audio.spatializer {
             engine_audio::Spatializer::Hrtf => engine_scene::AudioSpatializer::Hrtf,
             engine_audio::Spatializer::Panning => engine_scene::AudioSpatializer::Panning,
@@ -1397,16 +1427,11 @@ impl PlaySession {
             .partition(|&object| self.world.active_in_hierarchy(object) != Some(true));
         if let Some(physics) = &mut self.physics {
             physics.changes.extend(physics.sync.remove_objects(&hidden));
-            let bound: std::collections::HashSet<ObjectHandle> = physics
+            let unbound: Vec<ObjectHandle> = physics
                 .sync
-                .bindings()
-                .iter()
-                .map(|binding| binding.object)
-                .collect();
-            let unbound: Vec<ObjectHandle> = shown
-                .iter()
-                .copied()
-                .filter(|object| self.world.is_alive(*object) && !bound.contains(object))
+                .unbound_objects(&shown)
+                .into_iter()
+                .filter(|object| self.world.is_alive(*object))
                 .collect();
             if !unbound.is_empty() {
                 match physics.sync.insert_objects(
@@ -1421,6 +1446,13 @@ impl PlaySession {
                     ))),
                 }
             }
+            physics.warnings.extend(
+                physics
+                    .sync
+                    .take_warnings()
+                    .into_iter()
+                    .map(|error| error.to_string()),
+            );
         }
         activity_audio_requests(&self.world, &hidden, &shown)
     }
@@ -1453,6 +1485,13 @@ impl PlaySession {
                     &fresh,
                     &physics.geometry,
                     &mut physics.shapes,
+                );
+                physics.warnings.extend(
+                    physics
+                        .sync
+                        .take_warnings()
+                        .into_iter()
+                        .map(|error| error.to_string()),
                 );
                 match inserted {
                     Ok(inserted) => {
@@ -1540,8 +1579,50 @@ impl PlaySession {
         } = scene;
         // Тела новой сцены должны строиться, как при старте: иначе замена отвергается до изменений.
         PhysicsSceneDesc::from_world(&world, &model_geometry, glam::Vec3::ZERO, 60, 8)
-            .and_then(|desc| desc.build())
+            .map_err(|error| error.to_string())?
+            .build_with_terrains(&world, &mut prefabs.terrain_shapes.clone())
             .map_err(|error| error.to_string())?;
+        let mut staged_added = None;
+        let staged_physics = if let Some(physics) = &self.physics {
+            let mut trial = self.world.clone();
+            let replacement = trial
+                .replace_nonpersistent(world.clone())
+                .map_err(|error| error.to_string())?;
+            let mut sync = physics.sync.clone();
+            let mut warnings = physics.warnings.clone();
+            warnings.extend(
+                sync.take_warnings()
+                    .into_iter()
+                    .map(|error| error.to_string()),
+            );
+            let mut changes = sync.remove_objects(&replacement.removed);
+            let mut shapes = prefabs.terrain_shapes.clone();
+            let mut geometry = physics.geometry.clone();
+            for model in &model_geometry {
+                if !geometry.iter().any(|known| known.path == model.path) {
+                    geometry.push(model.clone());
+                }
+            }
+            changes.extend(
+                sync.insert_objects(&trial, &replacement.added, &geometry, &mut shapes)
+                    .map_err(|error| error.to_string())?,
+            );
+            for warning in sync.take_warnings() {
+                if matches!(
+                    &warning,
+                    engine_physics::PhysicsSceneSyncError::Scene(
+                        engine_physics::PhysicsSceneError::TerrainBodyLimit { .. }
+                    )
+                ) {
+                    return Err(warning.to_string());
+                }
+                warnings.push(warning.to_string());
+            }
+            staged_added = Some(replacement.added);
+            Some((sync, shapes, geometry, changes, warnings))
+        } else {
+            None
+        };
         // Префабы и UI проверяются до любых изменений и применяются только после замены мира.
         let scene_prefabs = self
             .host
@@ -1552,6 +1633,9 @@ impl PlaySession {
         let replacement = self
             .host
             .replace_scene(&mut self.world, world, &sources, &path, time)?;
+        if let Some(added) = staged_added {
+            debug_assert_eq!(added, replacement.added);
+        }
         self.ui_registry.commit(&mut self.host, ui_registration);
         self.host.apply_scene_prefabs(scene_prefabs);
         self.animation.replace_objects(
@@ -1571,25 +1655,14 @@ impl PlaySession {
                     .unwrap_or_else(|| Err(format!("клип {} не загружен", clip.as_str())))
             },
         );
-        if let Some(physics) = &mut self.physics {
-            // Тела удалённых объектов снимаются сразу: результат шага, отправленного до замены,
-            // может прийти с их позами, а привязок у них уже нет.
-            physics
-                .changes
-                .extend(physics.sync.remove_objects(&replacement.removed));
-            physics.add_scene_geometry(model_geometry);
-            // Тела новых объектов привязываются при замене, как в рантайме: пробная сборка физики
-            // выше вызывает ту же вставку для тех же объектов, поэтому отказа здесь нет.
-            let inserted = physics
-                .sync
-                .insert_objects(
-                    &self.world,
-                    &replacement.added,
-                    &physics.geometry,
-                    &mut physics.shapes,
-                )
-                .expect("scene bodies were validated by the trial physics build");
-            physics.changes.extend(inserted);
+        if let (Some(physics), Some((sync, shapes, geometry, changes, warnings))) =
+            (&mut self.physics, staged_physics)
+        {
+            physics.sync = sync;
+            physics.shapes = shapes;
+            physics.geometry = geometry;
+            physics.changes.extend(changes);
+            physics.warnings = warnings;
         }
         self.pending_ui_images
             .push((format!("play:scene:{path}"), prefabs.ui_images().clone()));
@@ -1863,17 +1936,15 @@ struct PlayPhysics {
 
 impl PlayPhysics {
     fn start(
-        world: &World,
         driver: engine_physics::StepDriver,
-        bindings: Vec<engine_physics::PhysicsSceneBinding>,
+        sync: PhysicsSceneSync,
         geometry: Vec<ModelGeometry>,
+        shapes: ShapeCache,
     ) -> Result<(Self, Arc<engine_physics::QuerySnapshot>), String> {
         let initialization =
-            PhysicsInitialization::from_prebuilt(&driver, bindings).map_err(|error| {
-                format!("не удалось создать начальный snapshot физики Play: {error}")
-            })?;
-        let sync = PhysicsSceneSync::new(world, initialization.bindings.clone())
-            .map_err(|error| format!("не удалось синхронизировать физику Play: {error}"))?;
+            PhysicsInitialization::from_prebuilt(&driver, sync.bindings().to_vec()).map_err(
+                |error| format!("не удалось создать начальный snapshot физики Play: {error}"),
+            )?;
         let snapshot = Arc::clone(&initialization.result.snapshot);
         let (request_tx, request_rx) = flume::unbounded();
         let (reply_tx, reply_rx) = flume::unbounded();
@@ -1888,7 +1959,7 @@ impl PlayPhysics {
                 sync,
                 geometry,
                 heavy_users: BTreeMap::new(),
-                shapes: ShapeCache::default(),
+                shapes,
                 changes: Vec::new(),
                 velocities: Vec::new(),
                 warnings: Vec::new(),
@@ -1898,17 +1969,6 @@ impl PlayPhysics {
             },
             snapshot,
         ))
-    }
-
-    /// Добавляет геометрию тяжёлого префаба. Модель, которая уже есть в `geometry`, не
-    /// дублируется: её ссылки считаются, но выгрузка удаляет только модели тяжёлых префабов.
-    /// Геометрия моделей замены сцены. Без счётчика ссылок: её не выгружают тяжёлые префабы.
-    fn add_scene_geometry(&mut self, models: Vec<ModelGeometry>) {
-        for model in models {
-            if !self.geometry.iter().any(|known| known.path == model.path) {
-                self.geometry.push(model);
-            }
-        }
     }
 
     fn add_heavy_geometry(&mut self, models: Vec<ModelGeometry>) {
@@ -1958,7 +2018,7 @@ impl PlayPhysics {
                 self.sync
                     .apply_physics_poses(world, &result.poses)
                     .map_err(|error| error.to_string())?;
-                host.set_physics_snapshot(result.snapshot, self.sync.bindings());
+                host.set_physics_snapshot_with_sync(result.snapshot, &self.sync);
                 host.queue_physics_events(result.events);
                 Ok(())
             }
@@ -2166,6 +2226,251 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
 
     fn start(script: &str) -> Result<PlaySession, String> {
         PlaySession::start(&document(SCENE), None, |_| Ok(script.to_owned()))
+    }
+
+    #[test]
+    fn disabled_terrain_does_not_build_heightfields() {
+        let document = document(
+            "[[assets]]\npath='/missing.rveterrain'\n[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='ground'\nstatic=true\n[objects.terrain]\nterrain='/missing.rveterrain'\ncollides=false\n",
+        );
+        let world = World::from_document(&document).unwrap();
+        let mut prefabs = PlayPrefabs::default();
+        prefabs
+            .prepare_terrain_physics(&world, &crate::terrain_edit::EditorTerrains::default())
+            .unwrap();
+    }
+
+    #[test]
+    fn play_terrain_uses_unsaved_editor_height_and_reactivates_chunks() {
+        use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
+
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Grass", "/grass.png")]);
+        desc.chunks.push(ChunkCoord::new(0, 0));
+        let mut terrain = Terrain::new(desc).unwrap();
+        for z in 0..=1 {
+            for x in 0..=1 {
+                terrain.set_height_q(x, z, 320).unwrap();
+            }
+        }
+        let original_height = terrain.height_at(0.25, 0.25).unwrap();
+        let mut editor = crate::scene_edit::EditorScene::new_untitled().unwrap();
+        let id = editor
+            .create_terrain_from_asset(
+                VirtualPath::parse("memory.rveterrain").unwrap(),
+                terrain,
+                [0.0; 3],
+                "Ground",
+            )
+            .unwrap();
+        let mut changed = editor
+            .terrain_for_object(&id)
+            .unwrap()
+            .terrain()
+            .desc()
+            .clone();
+        changed.height_step *= 2.0;
+        editor
+            .set_terrain_manifest_by_path("memory.rveterrain", changed, None)
+            .unwrap();
+        assert!(editor.terrain_for_object(&id).unwrap().is_dirty());
+        let expected = editor
+            .terrain_for_object(&id)
+            .unwrap()
+            .terrain()
+            .height_at(0.25, 0.25)
+            .unwrap();
+        assert!((expected - original_height * 2.0).abs() < 1e-6);
+        let document = editor.view().clone();
+        let world = World::from_document(&document).unwrap();
+        let mut prefabs = PlayPrefabs::default();
+        prefabs
+            .prepare_terrain_physics(&world, editor.terrains())
+            .unwrap();
+        let desc = PhysicsSceneDesc::from_world(&world, &[], glam::Vec3::ZERO, 60, 8).unwrap();
+        let (driver, sync) = desc
+            .build_with_terrains(&world, &mut prefabs.terrain_shapes.clone())
+            .unwrap();
+        let initialization =
+            PhysicsInitialization::from_prebuilt(&driver, sync.bindings().to_vec()).unwrap();
+        let ray =
+            engine_physics::Ray::new(glam::Vec3::new(0.25, 100.0, 0.25), -glam::Vec3::Y, 200.0)
+                .unwrap();
+        let hit = initialization
+            .result
+            .snapshot
+            .raycast(&ray, engine_physics::QueryFilter::default())
+            .unwrap()
+            .unwrap();
+        assert!((f64::from(hit.point.y) - expected).abs() < 1e-5);
+
+        let mut session = PlaySession::start_with_world_and_physics(
+            &document,
+            world,
+            None,
+            &InputSettings::default(),
+            |_| Ok(String::new()),
+            prefabs,
+            Vec::new(),
+            &PhysicsSettings::default(),
+            AudioConfig {
+                output: false,
+                mono_output: false,
+                ..AudioConfig::default()
+            },
+            AnimationBridge::default(),
+        )
+        .unwrap();
+        let object = session.world.handle(&id).unwrap();
+        assert_eq!(
+            session.physics.as_ref().unwrap().sync.terrain_bindings()[&object].len(),
+            1
+        );
+        session.world.set_active(object, false).unwrap();
+        session.apply_activity_changes();
+        assert!(
+            !session
+                .physics
+                .as_ref()
+                .unwrap()
+                .sync
+                .terrain_bindings()
+                .contains_key(&object)
+        );
+        session.world.set_active(object, true).unwrap();
+        session.apply_activity_changes();
+        assert_eq!(
+            session.physics.as_ref().unwrap().sync.terrain_bindings()[&object].len(),
+            1
+        );
+        let candidate = |world, prefabs| PlayScene {
+            path: "next.rvescene".to_owned(),
+            world,
+            prefabs,
+            sources: BTreeMap::new(),
+            sound_events: SoundEventCatalog::default(),
+            model_geometry: Vec::new(),
+            animation_models: Default::default(),
+            animation_clips: Default::default(),
+        };
+        // A missing source must reject preparation before removing the current bodies.
+        let before = session
+            .physics
+            .as_ref()
+            .unwrap()
+            .sync
+            .terrain_bindings()
+            .clone();
+        assert!(
+            session
+                .replace_scene(candidate(
+                    World::from_document(&document).unwrap(),
+                    PlayPrefabs::default()
+                ))
+                .is_err()
+        );
+        assert_eq!(
+            session.physics.as_ref().unwrap().sync.terrain_bindings(),
+            &before
+        );
+        assert!(session.world.is_alive(object));
+        let mut next_desc = editor
+            .terrain_for_object(&id)
+            .unwrap()
+            .terrain()
+            .desc()
+            .clone();
+        next_desc.height_step *= 2.0;
+        editor
+            .set_terrain_manifest_by_path("memory.rveterrain", next_desc, None)
+            .unwrap();
+        let next_world = World::from_document(&document).unwrap();
+        let mut next_prefabs = PlayPrefabs::default();
+        next_prefabs
+            .prepare_terrain_physics(&next_world, editor.terrains())
+            .unwrap();
+        session
+            .replace_scene(candidate(next_world, next_prefabs))
+            .unwrap();
+        let physics = session.physics.as_ref().unwrap();
+        let body = physics
+            .changes
+            .iter()
+            .rev()
+            .find_map(|change| match change {
+                BodyChange::Insert { desc, .. } => Some(desc),
+                BodyChange::Remove { .. } => None,
+            })
+            .unwrap();
+        let hit = engine_physics::raycast(&ray, &body.collider.shape, body.pose)
+            .unwrap()
+            .unwrap();
+        assert!((f64::from(hit.point.y) - expected * 2.0).abs() < 1e-5);
+        session.stop();
+    }
+
+    #[test]
+    fn play_terrain_switch_3000_to_3000_counts_the_final_body_set() {
+        use engine_terrain::{ChunkCoord, Terrain, TerrainDesc, TerrainLayer};
+
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Grass", "/grass.png")]);
+        desc.chunks.push(ChunkCoord::new(0, 0));
+        let mut terrains = crate::terrain_edit::EditorTerrains::default();
+        terrains
+            .add_loaded("ground.rveterrain".to_owned(), Terrain::new(desc).unwrap())
+            .unwrap();
+        let mut text = "[[assets]]\npath = \"/ground.rveterrain\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n".to_owned();
+        for index in 0..3000 {
+            text.push_str(&format!("[[objects]]\nid = \"terrain{index}\"\nstatic = true\n[objects.terrain]\nterrain = \"/ground.rveterrain\"\n"));
+        }
+        let document = document(&text);
+        let world = World::from_document(&document).unwrap();
+        let mut prefabs = PlayPrefabs::default();
+        prefabs.prepare_terrain_physics(&world, &terrains).unwrap();
+        let mut session = PlaySession::start_with_world_and_physics(
+            &document,
+            world,
+            None,
+            &InputSettings::default(),
+            |_| Ok(String::new()),
+            prefabs,
+            Vec::new(),
+            &PhysicsSettings::default(),
+            AudioConfig {
+                output: false,
+                mono_output: false,
+                ..AudioConfig::default()
+            },
+            AnimationBridge::default(),
+        )
+        .unwrap();
+        let world = World::from_document(&document).unwrap();
+        let mut prefabs = PlayPrefabs::default();
+        prefabs.prepare_terrain_physics(&world, &terrains).unwrap();
+        session
+            .replace_scene(PlayScene {
+                path: "next.rvescene".to_owned(),
+                world,
+                prefabs,
+                sources: BTreeMap::new(),
+                sound_events: SoundEventCatalog::default(),
+                model_geometry: Vec::new(),
+                animation_models: Default::default(),
+                animation_clips: Default::default(),
+            })
+            .unwrap();
+        assert_eq!(
+            session
+                .physics
+                .as_ref()
+                .unwrap()
+                .sync
+                .terrain_bindings()
+                .len(),
+            3000
+        );
+        assert!(session.physics.as_ref().unwrap().sync.bindings().is_empty());
+        session.step(0.0).unwrap();
+        session.stop();
     }
 
     fn start_with_input_settings(
