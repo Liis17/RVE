@@ -39,6 +39,7 @@ impl Drop for UiTexture {
 
 /// Ресурс, ожидающий кадры и связанный upload serial; освобождается своим `Drop`.
 pub(crate) enum RetiredResource {
+    Scatter(#[allow(dead_code)] Box<terrain_foliage::gpu::ScatterBuffers>),
     Mesh(#[allow(dead_code)] Box<MeshBuffers>),
     Texture(#[allow(dead_code)] Arc<Texture>),
     Image(#[allow(dead_code)] Box<DeviceImage>),

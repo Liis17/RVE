@@ -202,6 +202,7 @@ pub(crate) struct TerrainChunk {
 }
 
 pub(crate) struct TerrainResource {
+    scatter: BTreeMap<(usize, usize), terrain_foliage::gpu::ScatterBuffers>,
     // Descriptor sets must be freed before the images, samplers or buffers they reference.
     _descriptor_pool: OwnedDescriptorPool,
     pub(crate) descriptor_sets: Vec<vk::DescriptorSet>,
@@ -210,12 +211,12 @@ pub(crate) struct TerrainResource {
     pub(crate) chunk_weights_0: DeviceImage,
     pub(crate) chunk_weights_1: DeviceImage,
     pub(crate) chunk_foliage: DeviceImage,
-    foliage_types: Vec<terrain_foliage::FoliageType>,
+    pub(crate) foliage_types: Vec<terrain_foliage::FoliageType>,
     _layer_albedo: DeviceImage,
     _layer_normals: DeviceImage,
     _layer_heights: DeviceImage,
     _material_sampler: OwnedTerrainSampler,
-    _chunk_sampler: OwnedTerrainSampler,
+    pub(crate) _chunk_sampler: OwnedTerrainSampler,
     _layer_params: HostBuffer,
     pub(crate) chunk_tables: Vec<HostBuffer>,
     pub(crate) patch_tables: Vec<GrowingBuffer>,
@@ -501,11 +502,72 @@ fn write_terrain_patch_table_descriptor(
 }
 
 impl Renderer {
+    fn prepare_scatter_resources(
+        &mut self,
+        sources: &[TerrainFrameSource<'_, '_>],
+        slot: usize,
+    ) -> Result<(), RenderError> {
+        use terrain_foliage::gpu::{ResourceAction, ScatterBuffers, resource_action};
+        for index in 0..self.terrains.resources.len() {
+            let Some(resource) = self.terrains.resources[index].as_ref() else {
+                continue;
+            };
+            let mut views: Vec<_> = resource
+                .scatter
+                .keys()
+                .filter(|key| key.0 == slot)
+                .map(|key| key.1)
+                .collect();
+            views.extend(0..sources.len());
+            views.sort_unstable();
+            views.dedup();
+            for view in views {
+                let resource = self.terrains.resources[index]
+                    .as_ref()
+                    .expect("live terrain");
+                let drawable = sources
+                    .get(view)
+                    .is_some_and(|source| source.frame.terrains.iter().any(|t| t.id.0 == index))
+                    && !resource.chunks.is_empty()
+                    && resource
+                        .foliage_types
+                        .iter()
+                        .any(|t| t.kind.is_some() && t.density > 0.);
+                match resource_action(drawable, resource.scatter.contains_key(&(slot, view))) {
+                    ResourceAction::Create => {
+                        let buffers = ScatterBuffers::new(self, resource)?;
+                        self.terrains.resources[index]
+                            .as_mut()
+                            .expect("live terrain")
+                            .scatter
+                            .insert((slot, view), buffers);
+                    }
+                    ResourceAction::Retire => {
+                        let buffers = self.terrains.resources[index]
+                            .as_mut()
+                            .expect("live terrain")
+                            .scatter
+                            .remove(&(slot, view))
+                            .expect("existing scatter");
+                        self.retired
+                            .retire(RetiredResource::Scatter(Box::new(buffers)), 0);
+                    }
+                    ResourceAction::Reuse => {
+                        let _ = resource.scatter[&(slot, view)].set;
+                    }
+                    ResourceAction::None => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_terrain_views(
         &mut self,
         sources: &[TerrainFrameSource<'_, '_>],
         frame_slot: usize,
     ) -> Result<Vec<TerrainViewDraws>, RenderError> {
+        self.prepare_scatter_resources(sources, frame_slot)?;
         let resource_count = self.terrains.resources.len();
         self.terrains
             .patch_records
@@ -1072,6 +1134,7 @@ impl Renderer {
             chunk_weights_1,
             chunk_foliage,
             foliage_types: desc.foliage_types.clone(),
+            scatter: BTreeMap::new(),
             _layer_albedo: layer_albedo,
             _layer_normals: layer_normals,
             _layer_heights: layer_heights,

@@ -1,4 +1,5 @@
-//! Deterministic CPU reference and scatter shader ABI (no GPU allocation).
+//! Deterministic CPU reference, scatter ABI and Vulkan resource ownership.
+pub(crate) mod gpu;
 pub mod scatter;
 use crate::{Frustum, RenderError, TerrainChunkData};
 
