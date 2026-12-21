@@ -1,5 +1,6 @@
 //! Deterministic CPU reference, scatter ABI and Vulkan resource ownership.
 pub mod card;
+pub(crate) mod card_gpu;
 pub mod cull;
 pub(crate) mod cull_gpu;
 pub(crate) mod gpu;
@@ -36,6 +37,8 @@ pub enum FoliageKind {
 /// must be replaced with the loaded model bounds before enabling its draw pipeline.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoliageType {
+    /// Card albedo/alpha texture; None uses the renderer white texture.
+    pub texture: Option<crate::TextureId>,
     pub id: u8,
     pub kind: Option<FoliageKind>,
     pub density: f32,
@@ -552,6 +555,7 @@ mod tests {
     use super::*;
     fn ty(id: u8) -> FoliageType {
         FoliageType {
+            texture: None,
             id,
             kind: Some(FoliageKind::Card),
             density: 1.,

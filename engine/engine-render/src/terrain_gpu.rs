@@ -124,6 +124,7 @@ pub(crate) struct TerrainPipelines {
 }
 
 pub(crate) struct TerrainSystem {
+    pub(crate) cards: terrain_foliage::card_gpu::CardPipelines,
     pub(crate) resources: Vec<Option<TerrainResource>>,
     pub(crate) set_layout: Option<vk::DescriptorSetLayout>,
     pub(crate) pipeline_layout: Option<vk::PipelineLayout>,
@@ -140,6 +141,7 @@ pub(crate) struct TerrainSystem {
 
 impl TerrainSystem {
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
+        self.cards.destroy(device);
         self.pipelines.take().inspect(|pipelines| {
             for pipeline in [
                 pipelines.prepass,
@@ -169,6 +171,7 @@ impl TerrainSystem {
 impl Default for TerrainSystem {
     fn default() -> Self {
         Self {
+            cards: Default::default(),
             resources: Vec::new(),
             set_layout: None,
             pipeline_layout: None,
@@ -207,6 +210,7 @@ pub(crate) struct TerrainChunk {
 }
 
 pub(crate) struct TerrainResource {
+    _card_materials: Vec<(u8, GpuMaterial)>,
     scatter: BTreeMap<(usize, usize), terrain_foliage::gpu::ScatterBuffers>,
     // Descriptor sets must be freed before the images, samplers or buffers they reference.
     _descriptor_pool: OwnedDescriptorPool,
@@ -1215,6 +1219,7 @@ impl Renderer {
             )?;
         }
         let resource = TerrainResource {
+            _card_materials: terrain_foliage::card_gpu::materials(self, &desc.foliage_types)?,
             _descriptor_pool: descriptor_pool,
             descriptor_sets,
             chunk_heights,

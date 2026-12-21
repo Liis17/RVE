@@ -83,7 +83,7 @@ impl CullPipelines {
 pub(crate) struct CullBuffers {
     _pool: OwnedDescriptorPool,
     set: vk::DescriptorSet,
-    buffers: Vec<DeviceBuffer>,
+    pub(super) buffers: Vec<DeviceBuffer>,
     counters: HostBuffer,
 }
 impl CullBuffers {
@@ -361,6 +361,7 @@ mod dispatch_tests {
         assert_eq!(dispatch_groups(1, 0), None);
         assert_eq!(dispatch_groups(1, 5), Some([20, 1, 20]));
         let mut ty = super::super::FoliageType {
+            texture: None,
             id: 0,
             kind: Some(super::super::FoliageKind::Card),
             density: 1.,

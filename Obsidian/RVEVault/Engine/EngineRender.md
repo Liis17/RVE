@@ -341,7 +341,7 @@ Renderer рисует тирейн из чанков, которые получ�
 
 ### CPU-контракт растительности
 
-`terrain_foliage.rs` — чистый Rust-эталон будущего compute-конвейера. `TerrainDesc.foliage_types` хранит постоянный id, необязательный kind (Card/Mesh), density, scale, random_yaw, align_to_normal, max/fade_distance, casts_shadow, wind_bend, width/height, alpha_cutoff и local_bounds. Привязка PNG/мешей/материалов выполняется загрузчиком на шаге ресурсов: пока отсутствует, mesh bounds равны нулю и должны быть заменены до включения отрисовки. Renderer не зависит от engine-terrain.
+`terrain_foliage.rs` — детерминированный CPU-эталон compute-конвейера. `TerrainDesc.foliage_types` хранит постоянный id, необязательный kind (Card/Mesh), density, scale, random_yaw, align_to_normal, max/fade_distance, casts_shadow, wind_bend, width/height, alpha_cutoff и local_bounds. Renderer `FoliageType.texture` accepts an optional TextureId (None uses white); asset loader bindings remain unresolved, mesh bounds равны нулю и должны быть заменены до включения отрисовки. Renderer не зависит от engine-terrain.
 
 Карта RG8_UINT публикуется с высотами и весами той же группой и slot/serial; неизвестный id отклоняет группу до выделения слотов, 0xFF всегда загружается с плотностью 0. CPU-маски 255 типов хранятся на каждый из 64 тайлов слоя и пересчитываются при публикации.
 
@@ -367,4 +367,4 @@ Cull-шейдеры count/prefix/emit компилируются naga: общи�
 
 ### Card draw shaders
 
-`foliage_card.vert/.frag` compile main-view, depth-only and cascade/local shadow vertex variants. Set 3 contains candidates, pass indices and card types. The 12-byte push constants contain shadow matrix index, type id and list offset. `terrain_foliage/card.rs` defines the host ABI and two crossed quads. Shared `foliage_card.glsl` tests alpha cutoff and an instance-stable hash against distance fade from the main camera. The main variant reuses standard Lit lighting and computes static velocity using current/previous view matrices. Graphics pipelines and draw recording are not connected yet: foliage still does not draw in the frame.
+`foliage_card.vert/.frag` compile main-view, depth-only and cascade/local shadow vertex variants. Set 3 contains candidates, pass indices and card types. The 12-byte push constants contain shadow matrix index, type id and list offset. `terrain_foliage/card.rs` defines the host ABI and two crossed quads. Shared `foliage_card.glsl` tests alpha cutoff and an instance-stable hash against distance fade from the main camera. The main variant reuses standard Lit lighting and computes static velocity using current/previous view matrices. Card graphics pipelines (depth, opaque EQUAL/LESS_OR_EQUAL, sun/local shadows), static GPU geometry and per-type material sets are allocated; per-slot/view set 3 shares scatter/cull retirement. Draw recording is not connected yet: foliage still does not draw in the frame.
