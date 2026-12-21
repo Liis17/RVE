@@ -371,7 +371,7 @@ fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, St
             255
         },
     };
-    let points: Vec<[f64; 2]> = serde_json::from_value(arguments["points"].clone())
+    let mut points: Vec<[f64; 2]> = serde_json::from_value(arguments["points"].clone())
         .map_err(|_| "points must contain world [x, z] number pairs".to_owned())?;
     let id = required_string(arguments, "object")?;
     let scene = scene_mut(state)?;
@@ -379,6 +379,16 @@ fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, St
     let entry = scene
         .terrain_for_object(id)
         .ok_or("object has no loaded terrain")?;
+    // Terrain components are static roots with translation only.
+    let position = scene
+        .object(id)
+        .ok_or("object was not found")?
+        .transform
+        .position;
+    for point in &mut points {
+        point[0] -= f64::from(position[0]);
+        point[1] -= f64::from(position[2]);
+    }
     let dabs = prepare_path(entry.terrain(), brush, &points)?;
     let slot = entry.slot();
     scene.begin_terrain_stroke(slot)?;
@@ -742,6 +752,27 @@ mod tests {
                 .unwrap()
                 .terrain_for_object(&id)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn terrain_brush_world_points_follow_object_translation() {
+        let (mut local, local_id) = brush_fixture();
+        let (mut shifted, shifted_id) = brush_fixture();
+        call(
+            "set_component",
+            &json!({"id":shifted_id,"kind":"transform",
+            "value":{"position":[100.0,7.0,-50.0]}}),
+            &mut shifted.state,
+        )
+        .unwrap();
+        call("terrain_brush", &brush_args(&local_id), &mut local.state).unwrap();
+        let mut args = brush_args(&shifted_id);
+        args["points"] = json!([[110, -40], [112, -40]]);
+        call("terrain_brush", &args, &mut shifted.state).unwrap();
+        assert_eq!(
+            terrain_bytes(&local.state, &local_id),
+            terrain_bytes(&shifted.state, &shifted_id)
         );
     }
 
