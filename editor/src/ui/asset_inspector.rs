@@ -215,7 +215,7 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
             match state
                 .scene
                 .as_mut()
-                .map(|scene| scene.terrains_mut().save_dirty(&assets_root))
+                .map(|scene| scene.save_terrains(&assets_root))
             {
                 Some(Ok(())) => state.log.info(format!("Сохранён тирейн {path}")),
                 Some(Err(error)) => state.log.error(error),

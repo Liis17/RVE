@@ -42,6 +42,7 @@ mod project_tags;
 mod scene_edit;
 mod settings;
 mod state;
+mod terrain_brush;
 mod terrain_edit;
 mod toml_preserve;
 mod ui;

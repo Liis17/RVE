@@ -1348,7 +1348,7 @@ impl EditorApp {
         let revision = scene.revision();
         if self.state.is_playing()
             || !autosave_due(
-                scene.document_is_dirty(),
+                scene.is_dirty(),
                 revision,
                 self.autosaved_revision,
                 self.last_autosave.elapsed(),
@@ -1362,6 +1362,9 @@ impl EditorApp {
     /// Сразу записывает копию изменённой сцены, если последняя копия устарела. Вызывается и перед
     /// Play: зависший Rust-скрипт останавливает главный поток, и правки иначе потерялись бы.
     fn write_autosave(&mut self) {
+        if let Some(scene) = &mut self.state.scene {
+            scene.commit_terrain_stroke();
+        }
         let Some(scene) = &self.state.scene else {
             return;
         };
@@ -1507,6 +1510,9 @@ impl EditorApp {
     }
 
     fn set_scene(&mut self, scene: EditorScene) {
+        if let Some(scene) = &mut self.state.scene {
+            scene.commit_terrain_stroke();
+        }
         self.acoustic_bake.reset();
         self.state.advance_mcp_generation();
         self.state.scene = Some(scene);
@@ -1931,7 +1937,7 @@ impl EditorApp {
             .assets_dir
             .resolve(target.as_str())
             .map_err(|error| error.to_string())?;
-        scene.terrains_mut().save_dirty(project.assets_dir.root())?;
+        scene.save_terrains(project.assets_dir.root())?;
         scene.save(&file, target.clone())?;
         if !scene.document().is_prefab() {
             self.remember_scene(target.as_str());
@@ -1992,9 +1998,7 @@ impl EditorApp {
         self.write_autosave();
         if let (Some(project), Some(scene)) =
             (self.state.project.as_ref(), self.state.scene.as_mut())
-            && let Err(error) = scene
-                .terrains_mut()
-                .save_dirty(&project.root.join("Assets"))
+            && let Err(error) = scene.save_terrains(&project.root.join("Assets"))
         {
             self.state
                 .log
