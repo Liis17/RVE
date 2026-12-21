@@ -7,6 +7,7 @@ pub(crate) mod gpu;
 pub(crate) mod mesh;
 pub(crate) mod mesh_gpu;
 pub mod scatter;
+pub mod wind;
 use crate::{Frustum, RenderError, TerrainChunkData};
 
 pub const CANDIDATE_BUDGET: u32 = 1_048_576;

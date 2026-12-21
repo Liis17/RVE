@@ -47,6 +47,7 @@ void main() {
     float c=cos(inst.yaw), s=sin(inst.yaw);
     vec3 rotated=vec3(c*local.x+s*local.z,local.y,-s*local.x+c*local.z);
     vec4 world=vec4(inst.position + right*rotated.x + up*rotated.y + forward*rotated.z,1.0);
+    world.xyz += foliage_wind(ty, inst.position, in_position.y);
     out_current_clip=frame.view_projection*world;
     out_previous_clip=frame.previous_view_projection*world;
 #ifdef SHADOW

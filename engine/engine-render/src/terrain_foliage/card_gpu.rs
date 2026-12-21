@@ -310,6 +310,29 @@ pub(crate) struct CardSet {
     _types: HostBuffer,
 }
 impl CardSet {
+    pub(crate) fn update_wind(
+        &self,
+        types: &[super::FoliageType],
+        wind: super::Wind,
+        time: f32,
+    ) -> Result<(), RenderError> {
+        let angle = wind.direction.to_radians();
+        for ty in types {
+            let data = [
+                angle.sin(),
+                angle.cos(),
+                wind.strength,
+                wind.gust_strength,
+                time,
+                wind.gust_frequency,
+            ];
+            let bytes: Vec<u8> = data.into_iter().flat_map(f32::to_ne_bytes).collect();
+            self._types
+                .write_at(ty.id as usize * size_of::<card::TypeGpu>() + 32, &bytes)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(
         renderer: &Renderer,
         terrain: &TerrainResource,
@@ -322,11 +345,18 @@ impl CardSet {
         for ty in &terrain.foliage_types {
             let value = card::TypeGpu::from(ty);
             let offset = ty.id as usize * size_of::<card::TypeGpu>();
-            for (dst, value) in bytes[offset..offset + 32]
+            for (dst, value) in bytes[offset..offset + size_of::<card::TypeGpu>()]
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
-                .zip(value.shape.into_iter().chain(value.distance_cutoff))
+                .zip(
+                    value
+                        .shape
+                        .into_iter()
+                        .chain(value.distance_cutoff)
+                        .chain(value.wind)
+                        .chain(value.wind_shape),
+                )
             {
                 dst.copy_from_slice(&value.to_ne_bytes());
             }

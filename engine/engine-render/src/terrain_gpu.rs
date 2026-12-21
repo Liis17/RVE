@@ -625,6 +625,11 @@ impl Renderer {
                     })?;
                 used_resources[resource_index] = true;
                 if let Some(buffers) = resource.scatter.get(&(frame_slot, view_index)) {
+                    buffers._card.update_wind(
+                        &resource.foliage_types,
+                        source.frame.wind,
+                        source.frame.scene_time as f32,
+                    )?;
                     let chunks: Vec<_> = resource
                         .chunks
                         .iter()

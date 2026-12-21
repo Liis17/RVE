@@ -14,15 +14,30 @@ pub struct PushConstants {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TypeGpu {
-    /// Width, height, align_to_normal, reserved.
+    /// Width, height, align_to_normal, wind_bend.
     pub shape: [f32; 4],
     /// Max distance, fade distance, alpha cutoff, reserved.
     pub distance_cutoff: [f32; 4],
+    /// Direction x/z, strength, gust amplitude.
+    pub wind: [f32; 4],
+    /// Scene time, gust frequency, local minimum y, inverse local height.
+    pub wind_shape: [f32; 4],
 }
 impl From<&FoliageType> for TypeGpu {
     fn from(t: &FoliageType) -> Self {
         Self {
-            shape: [t.width, t.height, t.align_to_normal, 0.0],
+            shape: [t.width, t.height, t.align_to_normal, t.wind_bend],
+            wind: [0.; 4],
+            wind_shape: [
+                0.,
+                0.,
+                t.local_bounds[0][1],
+                if t.local_bounds[1][1] > t.local_bounds[0][1] {
+                    1. / (t.local_bounds[1][1] - t.local_bounds[0][1])
+                } else {
+                    0.
+                },
+            ],
             distance_cutoff: [
                 t.max_distance,
                 t.fade_distance,
@@ -58,7 +73,7 @@ mod tests {
         assert_eq!(size_of::<PushConstants>(), 12);
         assert_eq!(offset_of!(PushConstants, type_id), 4);
         assert_eq!(offset_of!(PushConstants, list_offset), 8);
-        assert_eq!(size_of::<TypeGpu>(), 32);
+        assert_eq!(size_of::<TypeGpu>(), 64);
         assert_eq!(offset_of!(TypeGpu, distance_cutoff), 16);
         assert_eq!(size_of::<[f32; 5]>(), 20);
     }
