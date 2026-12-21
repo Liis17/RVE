@@ -17,7 +17,7 @@ void main() {
         for (uint part=0u; part<push.counts.y; part++) {
             uvec4 src=parts.values[part];
             uvec4 range=cull_counts.values[p*CULL_TYPES+src.w];
-            commands.values[p*push.counts.y+part]=Indirect(src.x,range.z,src.y,int(src.z),range.y);
+            commands.values[p*push.counts.y+part]=Indirect(src.x,range.z,src.y,int(src.z),0u);
         }
     }
 }

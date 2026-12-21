@@ -7,7 +7,7 @@ pub const ARENA_BYTES: usize = LIST_BUDGET as usize * INDEX_BYTES;
 pub const INDIRECT_BYTES: usize = 20;
 
 /// Vulkan's five-word DrawIndexedIndirectCommand layout. All parts of a type
-/// reference the same arena range through first_instance.
+/// start at instance zero; the arena range offset is supplied in draw push constants.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IndirectCommand {
@@ -56,7 +56,7 @@ pub fn indirect_commands(
                     instance_count: range.count,
                     first_index: part.first_index,
                     vertex_offset: part.vertex_offset,
-                    first_instance: range.offset,
+                    first_instance: 0,
                 };
         }
     }
@@ -135,8 +135,8 @@ mod tests {
         let commands = indirect_commands(2, &ranges, &parts);
         assert_eq!(commands.len(), 6);
         assert_eq!(indirect_index(1, 200, 1, &parts), 5);
-        assert_eq!(commands[1].first_instance, 9);
-        assert_eq!(commands[2].first_instance, 9);
+        assert_eq!(commands[1].first_instance, 0);
+        assert_eq!(commands[2].first_instance, 0);
         assert_eq!(commands[1].instance_count, 7);
         assert_eq!(commands[2].instance_count, 7);
         assert_eq!(commands[2].index_count, 30);

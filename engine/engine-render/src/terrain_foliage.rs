@@ -1,4 +1,5 @@
 //! Deterministic CPU reference, scatter ABI and Vulkan resource ownership.
+pub mod card;
 pub mod cull;
 pub(crate) mod cull_gpu;
 pub(crate) mod gpu;
