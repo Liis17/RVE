@@ -1,5 +1,6 @@
 //! Deterministic CPU reference, scatter ABI and Vulkan resource ownership.
 pub mod cull;
+pub(crate) mod cull_gpu;
 pub(crate) mod gpu;
 pub mod scatter;
 use crate::{Frustum, RenderError, TerrainChunkData};

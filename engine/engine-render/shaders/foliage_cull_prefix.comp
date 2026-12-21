@@ -1,0 +1,23 @@
+#version 450
+// FOLIAGE_CULL_SHARED
+layout(local_size_x=1) in;
+void main() {
+    uint total=0u, dropped=0u;
+    uint pass_count=min(push.counts.x,CULL_PASSES);
+    for (uint pair=0u; pair<pass_count*CULL_TYPES; pair++) {
+        uint requested=cull_counts.values[pair].x;
+        uint admitted=min(requested,CULL_BUDGET-total);
+        cull_counts.values[pair].y=total;
+        cull_counts.values[pair].z=admitted;
+        total+=admitted;
+        dropped+=min(requested-admitted,0xffffffffu-dropped);
+    }
+    cull_counts.values[CULL_PASSES*CULL_TYPES]=uvec4(total,dropped,0u,0u);
+    for (uint p=0u; p<pass_count; p++) {
+        for (uint part=0u; part<push.counts.y; part++) {
+            uvec4 src=parts.values[part];
+            uvec4 range=cull_counts.values[p*CULL_TYPES+src.w];
+            commands.values[p*push.counts.y+part]=Indirect(src.x,range.z,src.y,int(src.z),range.y);
+        }
+    }
+}

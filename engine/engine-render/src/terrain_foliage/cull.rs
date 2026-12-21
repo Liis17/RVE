@@ -183,3 +183,81 @@ mod tests {
         assert_eq!(select_pass_tiles(&[], &[], &passes).offsets, [0, 0, 0, 0]);
     }
 }
+
+/// Main view, four sun cascades, and 32 local shadow layers.
+pub const MAX_PASSES: usize = 37;
+pub const LOCAL_SIZE: u32 = 64;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PassGpu {
+    pub planes: [[f32; 4]; 6],
+    pub light: [f32; 4],
+    /// shadow, light enabled, frustum enabled, first packed tile index.
+    /// A terminal pass entry carries the final tile offset.
+    pub flags: [u32; 4],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TypeGpu {
+    /// Conservative radius from radius(type, frame.wind), max distance, reserved.
+    pub sphere_distance: [f32; 4],
+    pub flags: [u32; 4],
+}
+impl TypeGpu {
+    pub fn new(ty: &FoliageType, wind: super::Wind) -> Self {
+        Self {
+            sphere_distance: [super::radius(ty, wind), ty.max_distance, 0., 0.],
+            flags: [
+                u32::from(ty.kind.is_some()),
+                u32::from(ty.casts_shadow),
+                0,
+                0,
+            ],
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PushConstants {
+    pub eye: [f32; 4],
+    /// pass count, parts per pass, reserved, reserved.
+    pub counts: [u32; 4],
+}
+/// Owned bindings 2..8; bindings 0 and 1 borrow scatter candidates and ranges.
+pub fn buffer_sizes(part_count: usize) -> [usize; 7] {
+    [
+        MAX_PASSES * super::scatter::MAX_TILES as usize * INDEX_BYTES,
+        (MAX_PASSES + 1) * size_of::<PassGpu>(),
+        TYPE_COUNT * size_of::<TypeGpu>(),
+        (MAX_PASSES * TYPE_COUNT + 1) * 16,
+        ARENA_BYTES,
+        MAX_PASSES * part_count.max(1) * INDIRECT_BYTES,
+        part_count.max(1) * 16,
+    ]
+}
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    #[test]
+    fn cull_abi_and_buffer_sizes() {
+        assert_eq!(size_of::<PassGpu>(), 128);
+        assert_eq!(std::mem::offset_of!(PassGpu, flags), 112);
+        assert_eq!(size_of::<TypeGpu>(), 32);
+        assert_eq!(size_of::<PushConstants>(), 32);
+        let sizes = buffer_sizes(256);
+        assert_eq!(sizes, [9699328, 4864, 8192, 151568, 16777216, 189440, 4096]);
+        assert_eq!(buffer_sizes(0)[5], MAX_PASSES * INDIRECT_BYTES);
+        let shared = include_str!("../../shaders/foliage_cull.glsl");
+        for (name, value) in [
+            ("CULL_TYPES", TYPE_COUNT as u32),
+            ("CULL_PASSES", MAX_PASSES as u32),
+            ("CULL_BUDGET", super::super::LIST_BUDGET),
+            ("CULL_LOCAL_SIZE", LOCAL_SIZE),
+        ] {
+            assert!(shared.contains(&format!("const uint {name} = {value}u;")));
+        }
+        for binding in 0..9 {
+            assert!(shared.contains(&format!("layout(set=0,binding={binding},std430)")));
+        }
+    }
+}

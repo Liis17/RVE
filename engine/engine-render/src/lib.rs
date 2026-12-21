@@ -391,6 +391,7 @@ pub struct Renderer {
     captures: Vec<CaptureRecord>,
     next_capture_ticket: u64,
     particles: ParticleSystem,
+    cull_pipelines: terrain_foliage::cull_gpu::CullPipelines,
     scatter_pipelines: terrain_foliage::gpu::ScatterPipelines,
     terrains: TerrainSystem,
     frame_slot: usize,

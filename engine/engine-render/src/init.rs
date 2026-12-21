@@ -116,6 +116,7 @@ impl Renderer {
             viewports: Vec::new(),
             screen_temporal: TemporalView::default(),
             particles: ParticleSystem::default(),
+            cull_pipelines: terrain_foliage::cull_gpu::CullPipelines::default(),
             scatter_pipelines: terrain_foliage::gpu::ScatterPipelines::default(),
             retired: RetireQueue::new(FRAMES_IN_FLIGHT),
             retired_swapchains: RetiredSwapchains::new(FRAMES_IN_FLIGHT),
