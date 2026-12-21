@@ -56,7 +56,7 @@ pub(crate) struct TerrainDrawBatch {
 }
 
 pub(crate) struct TerrainViewDraws {
-    pub(crate) cards: Vec<terrain_foliage::card_gpu::Draw>,
+    pub(crate) foliage: Vec<terrain_foliage::card_gpu::Draw>,
     pub(crate) scatter: Vec<terrain_foliage::gpu::ScatterPass>,
     pub(crate) cull: Vec<terrain_foliage::cull_gpu::CullPass>,
     pub(crate) scene: Vec<TerrainDrawBatch>,
@@ -78,7 +78,7 @@ pub(crate) struct TerrainFrameSource<'frame, 'data> {
 impl TerrainViewDraws {
     fn new(renderer: &Renderer) -> Result<Self, RenderError> {
         Ok(Self {
-            cards: Vec::new(),
+            foliage: Vec::new(),
             scatter: Vec::new(),
             cull: Vec::new(),
             scene: Vec::new(),
@@ -611,6 +611,7 @@ impl Renderer {
                     visible_chunks,
                     visible_patches,
                     cards,
+                    meshes,
                     ..
                 } = &mut self.terrains;
                 let resource_index = terrain_frame.id.0;
@@ -705,7 +706,7 @@ impl Renderer {
                             else {
                                 continue;
                             };
-                            view_draws.cards.push(terrain_foliage::card_gpu::Draw {
+                            view_draws.foliage.push(terrain_foliage::card_gpu::Draw {
                                 type_id: ty.id,
                                 casts_shadow: ty.casts_shadow,
                                 sun_count: source.frame.shadow_cascades.len(),
@@ -714,11 +715,40 @@ impl Renderer {
                                 material: material.set,
                                 indirect: buffers.cull.buffers[5].buffer,
                                 part_count: resource.foliage_parts.len(),
+                                command_index: ty.id as usize,
                                 layout: cards.layout.unwrap(),
                                 pipelines: cards.pipelines.as_slice().try_into().unwrap(),
                                 vertices: cards.geometry[0].buffer,
                                 indices: cards.geometry[1].buffer,
                             });
+                        }
+                        let mut command_index = 256;
+                        for ty in &resource.foliage_types {
+                            if ty.kind != Some(terrain_foliage::FoliageKind::Mesh) {
+                                continue;
+                            }
+                            for (mesh, material) in &ty.mesh_parts {
+                                // resolve() validated all parts atomically before GPU preparation.
+                                let mesh = self.meshes[mesh.unwrap().0].as_ref().unwrap();
+                                let material =
+                                    self.materials[material.unwrap().0].as_ref().unwrap();
+                                view_draws.foliage.push(terrain_foliage::card_gpu::Draw {
+                                    type_id: ty.id,
+                                    casts_shadow: ty.casts_shadow,
+                                    sun_count: source.frame.shadow_cascades.len(),
+                                    local_count: source.local_shadow_matrices.len(),
+                                    set: buffers._card._set,
+                                    material: material.set,
+                                    indirect: buffers.cull.buffers[5].buffer,
+                                    part_count: resource.foliage_parts.len(),
+                                    command_index,
+                                    layout: meshes.layout.unwrap(),
+                                    pipelines: meshes.pipelines.as_slice().try_into().unwrap(),
+                                    vertices: mesh.vertex_buffer.buffer,
+                                    indices: mesh.index_buffer.buffer,
+                                });
+                                command_index += 1;
+                            }
                         }
                         view_draws.cull.push(self.cull_pipelines.pass(
                             &buffers.cull,

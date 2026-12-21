@@ -499,7 +499,7 @@ pub(crate) fn record_scene(
         device,
         command_buffer,
         scene.timestamps,
-        if scene.terrain.cards.is_empty() {
+        if scene.terrain.foliage.is_empty() {
             GpuPass::Opaque
         } else {
             GpuPass::FoliageDraw

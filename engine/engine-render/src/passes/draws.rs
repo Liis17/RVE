@@ -22,7 +22,7 @@ pub(crate) fn record_draws(
             _ => None,
         };
         if let Some(pass) = card_pass {
-            record_card_draws(
+            record_foliage_draws(
                 device,
                 command_buffer,
                 render_extent,
@@ -593,7 +593,7 @@ pub(crate) fn record_shadow_draws(
         width: extent,
         height: extent,
     };
-    record_card_draws(
+    record_foliage_draws(
         device,
         command_buffer,
         vk::Extent2D {
@@ -812,7 +812,7 @@ pub(crate) fn pack_instances<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_card_draws(
+fn record_foliage_draws(
     device: &ash::Device,
     command: vk::CommandBuffer,
     extent: vk::Extent2D,
@@ -836,7 +836,7 @@ fn record_card_draws(
         Variant::Sun => 3,
         Variant::Local => 4,
     };
-    for draw in &terrain.cards {
+    for draw in &terrain.foliage {
         let Some((list, shadow_layer)) = draw_route(
             pass,
             true,
@@ -893,7 +893,7 @@ fn record_card_draws(
             device.cmd_draw_indexed_indirect(
                 command,
                 draw.indirect,
-                ((list * draw.part_count + draw.type_id as usize) * 20) as u64,
+                ((list * draw.part_count + draw.command_index) * 20) as u64,
                 1,
                 20,
             );

@@ -113,3 +113,41 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod draw_tests {
+    use super::*;
+    use crate::terrain_foliage::card_gpu::{Pass, draw_route};
+    #[test]
+    fn mesh_parts_share_main_list_and_only_casters_enter_shadow_lists() {
+        for count in [0, 1, 3] {
+            for caster in [false, true] {
+                let mut ty = crate::terrain_foliage::tests::ty(7);
+                ty.kind = Some(crate::terrain_foliage::FoliageKind::Mesh);
+                ty.mesh_parts = vec![(Some(MeshId(0)), Some(MaterialId(0))); count];
+                let parts = resolve_with(&mut [ty], |_, _| {
+                    Some((
+                        36,
+                        LocalBounds {
+                            min: [-1.; 3],
+                            max: [1.; 3],
+                        },
+                    ))
+                });
+                for (pass, early, expected) in [
+                    (Pass::Prepass, true, count),
+                    (Pass::Prepass, false, 0),
+                    (Pass::Opaque, false, count),
+                    (Pass::Sun, true, if caster { count } else { 0 }),
+                    (Pass::Local, true, if caster { count } else { 0 }),
+                ] {
+                    let commands = parts[256..]
+                        .iter()
+                        .filter(|_| draw_route(pass, early, caster, 0, 4, 8).is_some())
+                        .count();
+                    assert_eq!(commands, expected);
+                }
+            }
+        }
+    }
+}
