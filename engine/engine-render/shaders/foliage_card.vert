@@ -47,9 +47,14 @@ void main() {
     float c=cos(inst.yaw), s=sin(inst.yaw);
     vec3 rotated=vec3(c*local.x+s*local.z,local.y,-s*local.x+c*local.z);
     vec4 world=vec4(inst.position + right*rotated.x + up*rotated.y + forward*rotated.z,1.0);
+    vec4 previous_world = world;
+    CardType previous_type = ty;
+    previous_type.wind = ty.previous_wind;
+    previous_type.wind_shape.xy = ty.previous_time.xy;
+    previous_world.xyz += foliage_wind(previous_type, inst.position, in_position.y);
     world.xyz += foliage_wind(ty, inst.position, in_position.y);
     out_current_clip=frame.view_projection*world;
-    out_previous_clip=frame.previous_view_projection*world;
+    out_previous_clip=frame.previous_view_projection*previous_world;
 #ifdef SHADOW
 #ifdef LOCAL_SHADOW
     gl_Position=local_matrices.matrices[card_push.pass_index]*world;

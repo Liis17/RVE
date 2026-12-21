@@ -1,6 +1,6 @@
 // Shared draw ABI and instance-stable coverage for every card pass.
 struct FoliageInstance { vec3 position; float yaw; float scale; uint normal; uint type_id; uint stable_id; };
-struct CardType { vec4 shape; vec4 distance_cutoff; vec4 wind; vec4 wind_shape; };
+struct CardType { vec4 shape; vec4 distance_cutoff; vec4 wind; vec4 wind_shape; vec4 previous_wind; vec4 previous_time; };
 layout(set=3,binding=0,std430) readonly buffer CardCandidates { FoliageInstance values[]; } card_candidates;
 layout(set=3,binding=1,std430) readonly buffer CardList { uint values[]; } card_list;
 layout(set=3,binding=2,std430) readonly buffer CardTypes { CardType values[]; } card_types;

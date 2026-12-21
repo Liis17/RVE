@@ -105,6 +105,7 @@ impl Renderer {
                 }
             };
             temporal.state.submitted(submission.plan);
+            temporal.foliage.submitted(submission.foliage);
             temporal.last_submitted_at = Some(submission.submitted_at);
             temporal.exposure.submitted(submission.exposure);
             if let (Some(history), Some(layouts)) = (&mut temporal.history, submission.layouts) {

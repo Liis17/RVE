@@ -114,7 +114,12 @@ impl Renderer {
             ..RenderCpuTimings::default()
         };
         let draw_stats = Cell::new(DrawStats::default());
+        let foliage = self.foliage_snapshot(frame);
         let terrain_sources = [TerrainFrameSource {
+            previous_foliage: self
+                .screen_temporal
+                .foliage
+                .previous(foliage, temporal_plan.reset_history),
             frame,
             local_shadow_matrices: &prepared.local_shadow_matrices,
             local_shadow_spheres: &prepared.local_shadow_spheres,
@@ -868,6 +873,7 @@ impl Renderer {
         }
         let temporal_submissions = [TemporalSubmission {
             view: TemporalViewId::Screen,
+            foliage,
             plan: temporal_plan,
             exposure: view_exposure.adaptation,
             layouts: view

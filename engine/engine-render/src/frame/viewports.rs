@@ -661,11 +661,21 @@ impl Renderer {
             .iter()
             .map(|entry| TerrainFrameSource {
                 frame: entry.1,
+                previous_foliage: self.viewports[entry.0.0]
+                    .as_ref()
+                    .unwrap()
+                    .temporal
+                    .foliage
+                    .previous(self.foliage_snapshot(entry.1), entry.2.reset_history),
                 local_shadow_matrices: entry.9,
                 local_shadow_spheres: entry.13,
                 culling_padding: [entry.2.jitter_ndc[0].abs(), entry.2.jitter_ndc[1].abs()],
             })
             .collect::<Vec<_>>();
+        let foliage_snapshots: Vec<_> = rendered
+            .iter()
+            .map(|entry| (entry.0, self.foliage_snapshot(entry.1)))
+            .collect();
         let terrain_draws = self.prepare_terrain_views(&terrain_sources, frame_slot)?;
 
         let acquire_started = Instant::now();
@@ -1230,6 +1240,11 @@ impl Renderer {
                 }
                 temporal_submissions.push(TemporalSubmission {
                     view: TemporalViewId::Viewport(*viewport),
+                    foliage: foliage_snapshots
+                        .iter()
+                        .find(|(id, _)| id == viewport)
+                        .unwrap()
+                        .1,
                     plan: pass.temporal_plan,
                     exposure: view_exposure.adaptation,
                     layouts: temporal_outcome

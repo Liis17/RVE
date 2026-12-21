@@ -69,6 +69,7 @@ pub(crate) struct TerrainViewDraws {
 }
 
 pub(crate) struct TerrainFrameSource<'frame, 'data> {
+    pub(crate) previous_foliage: FoliageSnapshot,
     pub(crate) frame: &'frame Frame<'data>,
     pub(crate) local_shadow_matrices: &'frame [[[f32; 4]; 4]],
     pub(crate) local_shadow_spheres: &'frame [([f32; 3], f32)],
@@ -243,6 +244,7 @@ pub(crate) struct TerrainResource {
     pub(crate) chunks: BTreeMap<[i32; 2], TerrainChunk>,
     pub(crate) slots: terrain::TerrainSlotPool,
     pub(crate) max_upload_serial: u64,
+    pub(crate) foliage_revision: u64,
     pub(crate) last_read_frame_serial: u64,
 }
 
@@ -629,6 +631,7 @@ impl Renderer {
                         &resource.foliage_types,
                         source.frame.wind,
                         source.frame.scene_time as f32,
+                        source.previous_foliage,
                     )?;
                     let chunks: Vec<_> = resource
                         .chunks
@@ -1318,6 +1321,7 @@ impl Renderer {
             chunks: BTreeMap::new(),
             slots: terrain::TerrainSlotPool::new(desc.chunk_capacity),
             max_upload_serial: 0,
+            foliage_revision: 0,
             last_read_frame_serial: 0,
         };
         self.terrains.resources.push(Some(resource));
@@ -1535,6 +1539,7 @@ impl Renderer {
                 Ok(())
             },
         )?;
+        resource.foliage_revision = resource.foliage_revision.wrapping_add(1);
         batch.cursor = end;
         resource.max_upload_serial = resource.max_upload_serial.max(serial);
         for coord in removals {
@@ -1555,6 +1560,7 @@ impl Renderer {
         terrain
             .slots
             .remove_group(removals, terrain.last_read_frame_serial)?;
+        terrain.foliage_revision = terrain.foliage_revision.wrapping_add(1);
         for coord in removals {
             terrain.chunks.remove(coord);
         }

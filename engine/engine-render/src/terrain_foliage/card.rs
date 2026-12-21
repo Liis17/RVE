@@ -22,12 +22,16 @@ pub struct TypeGpu {
     pub wind: [f32; 4],
     /// Scene time, gust frequency, local minimum y, inverse local height.
     pub wind_shape: [f32; 4],
+    pub previous_wind: [f32; 4],
+    pub previous_time: [f32; 4],
 }
 impl From<&FoliageType> for TypeGpu {
     fn from(t: &FoliageType) -> Self {
         Self {
             shape: [t.width, t.height, t.align_to_normal, t.wind_bend],
             wind: [0.; 4],
+            previous_wind: [0.; 4],
+            previous_time: [0.; 4],
             wind_shape: [
                 0.,
                 0.,
@@ -73,7 +77,10 @@ mod tests {
         assert_eq!(size_of::<PushConstants>(), 12);
         assert_eq!(offset_of!(PushConstants, type_id), 4);
         assert_eq!(offset_of!(PushConstants, list_offset), 8);
-        assert_eq!(size_of::<TypeGpu>(), 64);
+        assert_eq!(size_of::<TypeGpu>(), 96);
+        assert_eq!(offset_of!(TypeGpu, wind_shape), 48);
+        assert_eq!(offset_of!(TypeGpu, previous_wind), 64);
+        assert_eq!(offset_of!(TypeGpu, previous_time), 80);
         assert_eq!(offset_of!(TypeGpu, distance_cutoff), 16);
         assert_eq!(size_of::<[f32; 5]>(), 20);
     }
