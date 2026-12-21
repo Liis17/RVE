@@ -24,7 +24,7 @@ Apply one undoable terrain stroke. Requires `edit_scene`, an open editable scene
 | `hardness` | Optional finite number, 0–1 | 0.5 |
 | `spacing` | Optional finite number, 0.05–2, fraction of radius between dabs | 0.25 |
 | `target_height` | Finite number required for `flatten`; terrain-local metres, subject to quantization and height-span limits | None |
-| `noise_scale` | Optional finite number greater than zero, metres | 1 (the UI initially uses 10) |
+| `noise_scale` | Optional finite number greater than zero, metres | 10 |
 | `layer_id` | Integer required for `paint_layer`, 0–255 syntactically; must identify an existing layer (valid manifest IDs are 0–254) | None |
 | `foliage_type_id` | Integer required for `paint_foliage`, 0–255 syntactically; must identify an existing type (valid manifest IDs are 0–254) | None |
 | `density` | Integer 1–255 required for `paint_foliage`; optional for other tools | 255 for other tools |
@@ -33,7 +33,7 @@ Supplied numeric options are validated even when unused by the tool. No addition
 
 The whole path is checked before painting: at most 4,096 dabs and 64 intersected chunks. A segment cannot exceed 4,096 dab intervals. A dab grid is limited to 4,096 samples per axis and 1,048,576 samples total. Points outside the footprint produce no edits when their brush footprint does not overlap terrain. The Scene panel and MCP reject height and layer brushes above 1,008 terrain chunks. Foliage brushes remain available.
 
-Failures set `result.isError`: Play active, no scene, missing permission, object without loaded terrain, unknown tool/layer/type, missing required argument, wrong JSON type, nonfinite or out-of-range numbers, invalid path or work budget. Budget/path preflight rejection leaves this request unapplied. Height-span or layer-palette overflow instead skips affected chunks and shared vertices and returns a warning. `target_height` is local even though path points are world coordinates.
+Failures set `result.isError`: Play active, no scene, missing permission, object without loaded terrain, unknown tool/layer/type, missing required argument, wrong JSON type, nonfinite or out-of-range numbers, invalid path or work budget. Budget/path preflight rejection leaves this request unapplied. If a dab fails after painting starts, the entire request is rolled back without an Undo entry. Height-span or layer-palette overflow instead skips affected chunks and shared vertices and returns a warning. `target_height` is local even though path points are world coordinates.
 
 Minimal raise: create a terrain object with ID `ground`, stop Play and target a point on its surface.
 

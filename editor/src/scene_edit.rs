@@ -563,7 +563,6 @@ impl EditorScene {
         self.terrains
             .by_slot(slot)
             .ok_or("terrain slot is not loaded")?;
-        self.redo.clear();
         self.coalesce = None;
         self.stroke = Some((slot, crate::terrain_brush::Stroke::default()));
         Ok(())
@@ -583,6 +582,37 @@ impl EditorScene {
             self.commit_terrain_stroke();
         }
         result
+    }
+
+    pub fn apply_terrain_brush_path(
+        &mut self,
+        slot: u64,
+        brush: crate::terrain_brush::Brush,
+        points: impl IntoIterator<Item = [f64; 2]>,
+    ) -> Result<crate::terrain_brush::Changes, String> {
+        self.begin_terrain_stroke(slot)?;
+        for point in points {
+            let (_, stroke) = self.stroke.as_mut().expect("stroke started above");
+            if let Err(error) = self.terrains.update_stroke(slot, stroke, brush, point) {
+                let (_, stroke) = self.stroke.take().unwrap();
+                let terrain = self.terrains.by_slot(slot).unwrap().terrain();
+                let (before, after) = stroke.snapshots(terrain)?;
+                self.terrains.apply_edit(
+                    &TerrainEdit::Stroke {
+                        slot,
+                        before,
+                        after,
+                        changes: stroke.changes,
+                    },
+                    false,
+                )?;
+                return Err(error);
+            }
+            self.revision += 1;
+        }
+        let changes = self.stroke.as_ref().unwrap().1.changes.clone();
+        self.commit_terrain_stroke();
+        Ok(changes)
     }
 
     pub fn terrain_stroke_active(&self) -> bool {
@@ -619,10 +649,10 @@ impl EditorScene {
         if self.undo.len() > MAX_UNDO_DEPTH {
             self.undo.remove(0);
         }
+        self.redo.clear();
         self.coalesce = None;
     }
 
-    #[allow(dead_code)]
     pub fn remove_terrain_foliage_type_by_path(
         &mut self,
         path: &str,
@@ -4700,6 +4730,83 @@ mod tests {
         scene
             .update_terrain_stroke(stroke_brush(tool), [256.0, 256.0])
             .unwrap();
+    }
+
+    #[test]
+    fn palette_only_compaction_is_recorded_and_undo_is_byte_exact() {
+        use engine_terrain::{CHUNK_HEADER_LEN, CHUNK_UNCOMPRESSED_LEN, TerrainChunk};
+        let coord = ChunkCoord::new(0, 0);
+        let mut terrain = crate::terrain_brush::tests::fixture(&[coord]);
+        // A valid loaded chunk may contain an unused palette id. Store it in a
+        // raw Zstandard frame so this fixture needs no compression dependency.
+        let mut payload = vec![0; CHUNK_UNCOMPRESSED_LEN];
+        payload[..8].fill(255);
+        payload[0] = 0;
+        payload[1] = 1;
+        let vertices = 257 * 257;
+        for i in 0..vertices {
+            payload[8 + vertices * 2 + i * 4] = 255;
+        }
+        for i in 0..256 * 256 {
+            payload[8 + vertices * 10 + i * 2] = 255;
+        }
+        let mut encoded =
+            terrain.chunk(coord).unwrap().encode().unwrap()[..CHUNK_HEADER_LEN].to_vec();
+        encoded.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0xa0]);
+        encoded.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let blocks = payload.chunks(128 * 1024);
+        let count = blocks.len();
+        for (i, block) in blocks.enumerate() {
+            let header = ((block.len() as u32) << 3) | u32::from(i + 1 == count);
+            encoded.extend_from_slice(&header.to_le_bytes()[..3]);
+            encoded.extend_from_slice(block);
+        }
+        terrain
+            .replace_chunks(vec![TerrainChunk::decode(&encoded, coord).unwrap()])
+            .unwrap();
+        let mut scene = scene();
+        let slot = scene
+            .terrains
+            .add_loaded("Terrain.rveterrain".into(), terrain)
+            .unwrap();
+        let before = stroke_bytes(&scene, slot);
+        scene.begin_terrain_stroke(slot).unwrap();
+        let mut brush = stroke_brush(crate::terrain_brush::Tool::PaintLayer(0));
+        brush.strength = 0.0;
+        scene.update_terrain_stroke(brush, [10.0, 10.0]).unwrap();
+        scene.commit_terrain_stroke();
+        assert_ne!(stroke_bytes(&scene, slot), before);
+        assert!(scene.undo());
+        assert_eq!(stroke_bytes(&scene, slot), before);
+    }
+
+    #[test]
+    fn empty_stroke_preserves_redo() {
+        let (mut scene, slot) = stroke_fixture();
+        paint_stroke(&mut scene, slot, crate::terrain_brush::Tool::Raise);
+        scene.commit_terrain_stroke();
+        let after = stroke_bytes(&scene, slot);
+        assert!(scene.undo());
+        scene.begin_terrain_stroke(slot).unwrap();
+        scene.commit_terrain_stroke();
+        assert!(scene.redo());
+        assert_eq!(stroke_bytes(&scene, slot), after);
+    }
+
+    #[test]
+    fn failed_mcp_path_rolls_back_earlier_dabs_without_history() {
+        let (mut scene, slot) = stroke_fixture();
+        let before = stroke_bytes(&scene, slot);
+        let undo = scene.undo.len();
+        let result = scene.apply_terrain_brush_path(
+            slot,
+            stroke_brush(crate::terrain_brush::Tool::Raise),
+            [[10.0, 10.0], [f64::INFINITY, 10.0]],
+        );
+        assert!(result.is_err());
+        assert!(!scene.terrain_stroke_active());
+        assert_eq!(scene.undo.len(), undo);
+        assert_eq!(stroke_bytes(&scene, slot), before);
     }
 
     #[test]

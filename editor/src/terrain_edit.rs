@@ -104,7 +104,34 @@ pub struct EditorTerrain {
     created_files: BTreeMap<String, Vec<u8>>,
     manifest_render_dirty: bool,
     changed_chunks: BTreeSet<ChunkCoord>,
-    brush_changes: crate::terrain_brush::Changes,
+    brush_changes: SurfaceChanges,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SurfaceChanges {
+    pub heights: BTreeMap<ChunkCoord, engine_terrain::GridRect>,
+    pub weights: BTreeMap<ChunkCoord, engine_terrain::GridRect>,
+}
+
+impl SurfaceChanges {
+    fn merge(&mut self, changes: &crate::terrain_brush::Changes) {
+        for (target, source) in [
+            (&mut self.heights, &changes.heights),
+            (&mut self.weights, &changes.weights),
+        ] {
+            for (&coord, &rect) in source {
+                target
+                    .entry(coord)
+                    .and_modify(|r| {
+                        r.min_x = r.min_x.min(rect.min_x);
+                        r.min_z = r.min_z.min(rect.min_z);
+                        r.max_x = r.max_x.max(rect.max_x);
+                        r.max_z = r.max_z.max(rect.max_z);
+                    })
+                    .or_insert(rect);
+            }
+        }
+    }
 }
 
 pub(crate) fn surface_brushes_available(chunk_count: usize) -> bool {
@@ -141,7 +168,7 @@ impl EditorTerrain {
         self.manifest_render_dirty
     }
 
-    pub fn brush_changes(&self) -> &crate::terrain_brush::Changes {
+    pub fn brush_changes(&self) -> &SurfaceChanges {
         &self.brush_changes
     }
 
@@ -460,24 +487,7 @@ impl EditorTerrains {
                         .copied(),
                 );
             }
-            TerrainEdit::RemoveFoliageType {
-                chunks, type_id, ..
-            } => {
-                for chunk in chunks {
-                    if (0..256).any(|z| {
-                        (0..256).any(|x| {
-                            chunk
-                                .foliage_at(x, z)
-                                .is_some_and(|c| c.type_id == *type_id)
-                        })
-                    }) {
-                        entry
-                            .brush_changes
-                            .foliage
-                            .insert(chunk.coord(), engine_terrain::GridRect::new(0, 0, 256, 256));
-                    }
-                }
-            }
+            TerrainEdit::RemoveFoliageType { .. } => {}
             TerrainEdit::AddChunk { coord, .. } => {
                 entry.changed_chunks.insert(*coord);
                 // Topology replaces the whole heightfield, including any pending brush region.

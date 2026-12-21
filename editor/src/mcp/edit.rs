@@ -318,7 +318,7 @@ fn set_component(arguments: &Value, state: &mut EditorState) -> Result<Value, St
 }
 
 fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, String> {
-    use crate::terrain_brush::{Brush, Changes, Tool, prepare_path};
+    use crate::terrain_brush::{Brush, Tool, prepare_path};
     scene_mut(state)?.commit_terrain_stroke();
     let number = |name: &str, default: Option<f64>| -> Result<f64, String> {
         let value = match arguments.get(name) {
@@ -364,7 +364,7 @@ fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, St
         strength: number("strength", None)?,
         hardness: number("hardness", Some(0.5))?,
         spacing: number("spacing", Some(0.25))?,
-        noise_scale: number("noise_scale", Some(1.0))?,
+        noise_scale: number("noise_scale", Some(10.0))?,
         density: if arguments.get("density").is_some() || matches!(tool, Tool::PaintFoliage(_)) {
             byte("density")?
         } else {
@@ -396,12 +396,7 @@ fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, St
     }
     let dabs = prepare_path(entry.terrain(), brush, &points)?;
     let slot = entry.slot();
-    scene.begin_terrain_stroke(slot)?;
-    let mut changes = Changes::default();
-    for point in dabs {
-        changes.merge(&scene.update_terrain_stroke(brush, point)?);
-    }
-    scene.commit_terrain_stroke();
+    let changes = scene.apply_terrain_brush_path(slot, brush, dabs)?;
     Ok(json!({"changed_chunks":changes.coords().len(),"warnings":changes.warnings}))
 }
 
@@ -746,6 +741,22 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .terrain_stroke_active()
+        );
+    }
+
+    #[test]
+    fn noise_scale_defaults_to_ten_metres() {
+        let (mut default, default_id) = brush_fixture();
+        let (mut explicit, explicit_id) = brush_fixture();
+        let mut args = brush_args(&default_id);
+        args["tool"] = json!("noise");
+        call("terrain_brush", &args, &mut default.state).unwrap();
+        args["object"] = json!(explicit_id);
+        args["noise_scale"] = json!(10.0);
+        call("terrain_brush", &args, &mut explicit.state).unwrap();
+        assert_eq!(
+            terrain_bytes(&default.state, &default_id),
+            terrain_bytes(&explicit.state, &explicit_id)
         );
     }
 

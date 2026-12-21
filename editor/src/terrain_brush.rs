@@ -415,9 +415,8 @@ fn dab_impl<const LEGACY: bool>(
                     }
                 }
             }
-            if let Some(bounds) = bounds {
-                map.insert(coord, bounds);
-            }
+            // Palette compaction can change encoded bytes without changing weights.
+            map.insert(coord, bounds.unwrap_or(GridRect::new(0, 0, side, side)));
         }
     }
     Ok(changes)
