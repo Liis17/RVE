@@ -1,6 +1,6 @@
 [package]
 name = "rve-editor"
-version = "0.86.4"
+version = "0.86.5"
 edition.workspace = true
 license.workspace = true
 

@@ -1347,8 +1347,9 @@ impl EditorApp {
         };
         let revision = scene.revision();
         if self.state.is_playing()
+            || scene.terrain_stroke_active()
             || !autosave_due(
-                scene.is_dirty(),
+                scene.document_is_dirty(),
                 revision,
                 self.autosaved_revision,
                 self.last_autosave.elapsed(),
@@ -1362,9 +1363,6 @@ impl EditorApp {
     /// Сразу записывает копию изменённой сцены, если последняя копия устарела. Вызывается и перед
     /// Play: зависший Rust-скрипт останавливает главный поток, и правки иначе потерялись бы.
     fn write_autosave(&mut self) {
-        if let Some(scene) = &mut self.state.scene {
-            scene.commit_terrain_stroke();
-        }
         let Some(scene) = &self.state.scene else {
             return;
         };
@@ -1994,6 +1992,9 @@ impl EditorApp {
         if let Some(message) = self.acoustic_bake_play_block_reason() {
             self.state.log.error(message);
             return;
+        }
+        if let Some(scene) = &mut self.state.scene {
+            scene.commit_terrain_stroke();
         }
         self.write_autosave();
         if let (Some(project), Some(scene)) =
@@ -4616,6 +4617,42 @@ mod tests {
         assert!(!app.state.is_playing());
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn autosave_waits_for_active_terrain_strokes() {
+        for dirty_document in [false, true] {
+            let mut app = EditorApp::new(None, None, None, false);
+            let mut scene = EditorScene::new_untitled().unwrap();
+            if dirty_document {
+                scene
+                    .create_object(&crate::scene_edit::NewObject::Empty, None)
+                    .unwrap();
+            }
+            let slot = scene
+                .terrains_mut()
+                .add_loaded(
+                    "Test.rveterrain".into(),
+                    crate::terrain_brush::tests::fixture(&[engine_terrain::ChunkCoord::new(0, 0)]),
+                )
+                .unwrap();
+            scene.begin_terrain_stroke(slot).unwrap();
+            app.state.scene = Some(scene);
+            app.last_autosave = Instant::now() - AUTOSAVE_INTERVAL - Duration::from_secs(1);
+            for frame in 0..3 {
+                app.state
+                    .scene
+                    .as_mut()
+                    .unwrap()
+                    .update_terrain_stroke(
+                        crate::terrain_brush::tests::brush(crate::terrain_brush::Tool::Raise),
+                        [10.0 + f64::from(frame), 10.0],
+                    )
+                    .unwrap();
+                app.autosave_tick();
+                assert!(app.state.scene.as_ref().unwrap().terrain_stroke_active());
+            }
+        }
     }
 
     #[test]

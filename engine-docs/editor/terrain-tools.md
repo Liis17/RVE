@@ -42,7 +42,7 @@ Dabs follow pointer travel at `Spacing × Radius`, carrying unused distance betw
 
 Left-click and drag on the terrain to paint. `[` divides radius by 1.1 and `]` multiplies it by 1.1 within its limits, while the pointer is over Scene and a text field is not taking keyboard input. Alt navigation and flying suppress painting. Esc finishes the current stroke and switches to None; use Undo to revert it.
 
-A changed stroke creates one scene Undo entry. Releasing the left button, leaving the Scene painting area, losing window focus, switching tools or selection, saving (including autosave), starting Play, another scene edit, scene changes or resource reload finish the stroke. A budget error finishes the accepted part of a UI stroke and requires releasing the button before painting again. Empty strokes create no history entry.
+A changed stroke creates one scene Undo entry. Releasing the left button, leaving the Scene painting area, losing window focus, switching tools or selection, saving, starting Play, another scene edit, scene changes or resource reload finish the stroke. A budget error finishes the accepted part of a UI stroke and requires releasing the button before painting again. Autosave waits until the stroke ends. Empty strokes create no history entry.
 
 ### Foliage Types and overlay
 
