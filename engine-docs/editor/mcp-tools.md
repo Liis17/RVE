@@ -31,7 +31,7 @@ Apply one undoable terrain stroke. Requires `edit_scene`, an open editable scene
 
 Supplied numeric options are validated even when unused by the tool. No additional arguments are advertised. Returns `{"changed_chunks": integer, "warnings": [string, ...]}`: the number of distinct changed chunks and any skipped-chunk warning. A no-op returns zero and adds no Undo entry. A changed request adds one entry.
 
-The whole path is checked before painting: at most 4,096 dabs and 64 intersected chunks. A segment cannot exceed 4,096 dab intervals. A dab grid is limited to 4,096 samples per axis and 1,048,576 samples total. Points outside the footprint produce no edits when their brush footprint does not overlap terrain. The Scene panel disables surface brushes above 1,008 terrain chunks; this UI restriction is not checked by the MCP handler.
+The whole path is checked before painting: at most 4,096 dabs and 64 intersected chunks. A segment cannot exceed 4,096 dab intervals. A dab grid is limited to 4,096 samples per axis and 1,048,576 samples total. Points outside the footprint produce no edits when their brush footprint does not overlap terrain. The Scene panel and MCP reject height and layer brushes above 1,008 terrain chunks. Foliage brushes remain available.
 
 Failures set `result.isError`: Play active, no scene, missing permission, object without loaded terrain, unknown tool/layer/type, missing required argument, wrong JSON type, nonfinite or out-of-range numbers, invalid path or work budget. Budget/path preflight rejection leaves this request unapplied. Height-span or layer-palette overflow instead skips affected chunks and shared vertices and returns a warning. `target_height` is local even though path points are world coordinates.
 

@@ -86,4 +86,4 @@ Parent: [[Index]]
 
 `terrain_brush` (EditScene) применяет мировой путь `[x, z]` общим ядром кистей и транзакцией begin/update/commit: одна запись Undo на мазок. Поддерживает raise, lower, smooth, flatten, noise, paint_layer, paint_foliage и erase_foliage. До изменений проверяет параметры, 1–1024 точки, максимум 4096 отпечатков и 64 чанка. Во время Play недоступен; точки вне тирейна ничего не меняют. Возвращает `changed_chunks` и `warnings`. Незавершённый UI-мазок сначала фиксируется.
 
-Путь `terrain_brush` переводится из мировых X/Z вычитанием позиции объекта; `target_height` остаётся локальным. Необязательные hardness/spacing/noise_scale равны 0.5/0.25/1; в UI начальный Noise Scale равен 10. Обработчик MCP не проверяет UI-гейт `supports_surface_brushes` (число чанков + 16 ≤ 1024).
+Путь `terrain_brush` переводится из мировых X/Z вычитанием позиции объекта; `target_height` остаётся локальным. Необязательные hardness/spacing/noise_scale равны 0.5/0.25/1; в UI начальный Noise Scale равен 10. Обработчик MCP проверяет `supports_surface_brushes` (число чанков + 16 ≤ 1024) для высот и слоёв тем же сообщением, что UI; растительность не ограничивается.

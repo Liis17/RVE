@@ -379,6 +379,11 @@ fn terrain_brush(arguments: &Value, state: &mut EditorState) -> Result<Value, St
     let entry = scene
         .terrain_for_object(id)
         .ok_or("object has no loaded terrain")?;
+    if !matches!(tool, Tool::PaintFoliage(_) | Tool::EraseFoliage)
+        && !entry.supports_surface_brushes()
+    {
+        return Err("Terrain has insufficient GPU chunk capacity for surface brushes".into());
+    }
     // Terrain components are static roots with translation only.
     let position = scene
         .object(id)
@@ -707,6 +712,41 @@ mod tests {
             .chunks()
             .map(|(_, c)| c.encode().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn terrain_brush_rejects_surface_tools_above_capacity_limit() {
+        let mut fixture = TempProject::new();
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0, "Default", "a.png",
+        )]);
+        desc.chunks = (0..1009)
+            .map(|x| engine_terrain::ChunkCoord::new(x, 0))
+            .collect();
+        let id = fixture
+            .state
+            .scene
+            .as_mut()
+            .unwrap()
+            .create_terrain_from_asset(
+                VirtualPath::parse("large.rveterrain").unwrap(),
+                engine_terrain::Terrain::new(desc).unwrap(),
+                [0.0; 3],
+                "Ground",
+            )
+            .unwrap();
+        assert_eq!(
+            call("terrain_brush", &brush_args(&id), &mut fixture.state).unwrap_err(),
+            "Terrain has insufficient GPU chunk capacity for surface brushes"
+        );
+        assert!(
+            !fixture
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .terrain_stroke_active()
+        );
     }
 
     #[test]

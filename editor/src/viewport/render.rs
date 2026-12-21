@@ -335,18 +335,13 @@ fn publish_terrain<P: TerrainResourcePublisher>(
             ));
         }
         group.retain(|coord| chunks.contains(coord));
-        let batch = group.iter().copied().take(16).collect::<Vec<_>>();
-        // Topology edits remain available even when a copy-on-write group cannot
-        // ever fit beside the live chunks. Retired slots alone only defer below.
-        if old.chunks != chunks && chunks.len().saturating_add(batch.len()) > old.capacity as usize
-        {
-            return recreate_terrain(publisher, entry, previous, log, chunks, capacity).map(
-                |resource| TerrainPublication::Published {
-                    resource,
-                    complete: true,
-                },
-            );
+        let batch_limit = terrain_batch_limit(old.capacity, chunks.len());
+        if !group.is_empty() && batch_limit == 0 {
+            return Err(RenderError::InvalidTerrain(
+                "Terrain has no GPU chunk capacity for incremental publication; reduce its chunk count".into(),
+            ));
         }
+        let batch = group.iter().copied().take(batch_limit).collect::<Vec<_>>();
         if publisher.free_slots(old.id)? < batch.len() {
             return Ok(TerrainPublication::Deferred);
         }
@@ -390,6 +385,10 @@ fn publish_terrain<P: TerrainResourcePublisher>(
             )),
             None => error,
         })
+}
+
+fn terrain_batch_limit(capacity: u32, live: usize) -> usize {
+    (capacity as usize).saturating_sub(live).min(16)
 }
 
 fn recreate_terrain<P: TerrainResourcePublisher>(
@@ -6003,6 +6002,84 @@ range = 10
             1
         );
         assert!(test.publisher.destroyed.is_empty());
+    }
+
+    #[test]
+    fn permanent_spare_capacity_splits_publication_across_frames() {
+        let mut test = TerrainTest::new();
+        for x in 1..8 {
+            test.terrains
+                .apply_edit(
+                    &crate::terrain_edit::TerrainEdit::AddChunk {
+                        slot: 0,
+                        coord: ChunkCoord::new(x, 0),
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+        test.sync();
+        let mut changes = crate::terrain_brush::Changes::default();
+        for x in 0..8 {
+            changes.heights.insert(
+                ChunkCoord::new(x, 0),
+                engine_terrain::GridRect::new(0, 0, 257, 257),
+            );
+        }
+        test.terrains
+            .apply_edit(
+                &crate::terrain_edit::TerrainEdit::Stroke {
+                    slot: 0,
+                    before: vec![],
+                    after: vec![],
+                    changes,
+                },
+                true,
+            )
+            .unwrap();
+        test.publisher.groups.clear();
+        test.resources
+            .get_mut(&(test.terrains.registry_id, 0))
+            .unwrap()
+            .capacity = 12;
+        for _ in 0..3 {
+            test.publisher.free = 4;
+            test.sync();
+        }
+        let gpu = &test.resources[&(test.terrains.registry_id, 0)];
+        assert!(gpu.pending.is_empty());
+        assert_eq!(gpu.revision, test.terrains.by_slot(0).unwrap().revision());
+        assert!(test.terrains.by_slot(0).unwrap().render_error().is_none());
+        assert!(test.publisher.groups.iter().all(|size| *size <= 4));
+        assert_eq!(test.publisher.capacities.len(), 1);
+    }
+
+    #[test]
+    fn publication_above_1008_chunks_makes_finite_progress() {
+        let mut remaining = 16;
+        for _frame in 0..4 {
+            remaining -= terrain_batch_limit(1024, 1020).min(remaining);
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(terrain_batch_limit(1024, 1024), 0);
+    }
+
+    #[test]
+    fn no_permanent_spare_capacity_reports_render_error() {
+        let mut test = TerrainTest::new();
+        test.resources
+            .get_mut(&(test.terrains.registry_id, 0))
+            .unwrap()
+            .capacity = 1;
+        test.replace_chunk();
+        assert!(
+            test.terrains
+                .by_slot(0)
+                .unwrap()
+                .render_error()
+                .unwrap()
+                .contains("no GPU chunk capacity")
+        );
     }
 
     #[test]
