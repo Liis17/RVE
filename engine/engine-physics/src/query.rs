@@ -1655,7 +1655,6 @@ mod tests {
                 QueryFilter::default(),
                 QueryOverrides::default(),
             );
-            eprintln!("{label}: {result:?}");
             results.push((label, result, bodies));
         }
         for (label, result, bodies) in results {

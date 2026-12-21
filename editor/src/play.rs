@@ -159,6 +159,9 @@ impl PlayPrefabs {
             let Some(component) = &object.terrain else {
                 continue;
             };
+            if !component.collides {
+                continue;
+            }
             let path = component.terrain.as_str();
             let terrain = terrains
                 .by_path(path)
@@ -1579,6 +1582,7 @@ impl PlaySession {
             .map_err(|error| error.to_string())?
             .build_with_terrains(&world, &mut prefabs.terrain_shapes.clone())
             .map_err(|error| error.to_string())?;
+        let mut staged_added = None;
         let staged_physics = if let Some(physics) = &self.physics {
             let mut trial = self.world.clone();
             let replacement = trial
@@ -1614,6 +1618,7 @@ impl PlaySession {
                 }
                 warnings.push(warning.to_string());
             }
+            staged_added = Some(replacement.added);
             Some((sync, shapes, geometry, changes, warnings))
         } else {
             None
@@ -1628,6 +1633,9 @@ impl PlaySession {
         let replacement = self
             .host
             .replace_scene(&mut self.world, world, &sources, &path, time)?;
+        if let Some(added) = staged_added {
+            debug_assert_eq!(added, replacement.added);
+        }
         self.ui_registry.commit(&mut self.host, ui_registration);
         self.host.apply_scene_prefabs(scene_prefabs);
         self.animation.replace_objects(
@@ -2218,6 +2226,18 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
 
     fn start(script: &str) -> Result<PlaySession, String> {
         PlaySession::start(&document(SCENE), None, |_| Ok(script.to_owned()))
+    }
+
+    #[test]
+    fn disabled_terrain_does_not_build_heightfields() {
+        let document = document(
+            "[[assets]]\npath='/missing.rveterrain'\n[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='ground'\nstatic=true\n[objects.terrain]\nterrain='/missing.rveterrain'\ncollides=false\n",
+        );
+        let world = World::from_document(&document).unwrap();
+        let mut prefabs = PlayPrefabs::default();
+        prefabs
+            .prepare_terrain_physics(&world, &crate::terrain_edit::EditorTerrains::default())
+            .unwrap();
     }
 
     #[test]

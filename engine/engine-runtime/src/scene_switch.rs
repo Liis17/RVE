@@ -696,6 +696,7 @@ impl SceneSwitch {
         ctx.world
             .check_scene_replacement(&pending.world)
             .map_err(|error| error.to_string())?;
+        let mut staged_added = None;
         let staged_physics = if let Some(sync) = ctx.physics.as_deref() {
             let mut trial_world = ctx.world.clone();
             let replacement = trial_world
@@ -711,6 +712,7 @@ impl SceneSwitch {
             trial_spawn
                 .insert_scene_bodies(&mut trial_sync, &trial_world, &replacement.added)
                 .map_err(|error| error.to_string())?;
+            staged_added = Some(replacement.added);
             Some((trial_sync, trial_spawn))
         } else {
             None
@@ -730,6 +732,9 @@ impl SceneSwitch {
             &pending.path,
             ctx.time,
         )?;
+        if let Some(added) = staged_added {
+            debug_assert_eq!(added, replacement.added);
+        }
         ctx.ui_registry.commit(ctx.scripts, ui_registration);
         ctx.scripts.apply_scene_prefabs(scene_prefabs);
 

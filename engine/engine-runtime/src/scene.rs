@@ -809,6 +809,14 @@ fn prepare_scene_with_loaders_interruptible(
     let mut physics_shapes = ShapeCache::default();
     for (path, terrain) in &terrains {
         check_scene_interrupted(interrupted)?;
+        if !world.objects().iter().any(|object| {
+            object
+                .terrain
+                .as_ref()
+                .is_some_and(|component| component.collides && component.terrain.as_str() == path)
+        }) {
+            continue;
+        }
         physics_shapes
             .insert_terrain(path, &terrain.terrain)
             .map_err(|error| LoadError::Failed(error.to_string()))?;
@@ -5580,6 +5588,44 @@ distance = 10.0
                 "{hit:?} expected {expected}"
             );
         }
+        project.write(
+            "disabled.rvescene",
+            source
+                .replace("[objects.terrain]", "[objects.terrain]\ncollides=false")
+                .as_bytes(),
+        );
+        let disabled = load_scene(
+            &resources.system.handle(),
+            &resources.assets,
+            "disabled.rvescene",
+            false,
+        )
+        .unwrap();
+        assert!(
+            disabled
+                .build_physics(&disabled.physics_geometry(), &PhysicsSettings::default())
+                .unwrap()
+                .1
+                .terrain_bindings()
+                .is_empty()
+        );
+        assert!(
+            prepared
+                .build_physics(&prepared.physics_geometry(), &PhysicsSettings::default())
+                .is_ok()
+        );
+        let desc = engine_physics::PhysicsSceneDesc::from_world(
+            &prepared.world,
+            &[],
+            glam::Vec3::ZERO,
+            60,
+            8,
+        )
+        .unwrap();
+        assert!(
+            desc.build_with_terrains(&prepared.world, &mut disabled.physics_shapes.clone())
+                .is_err()
+        );
         project.write("ground.rvephysmat", b"bounciness=-1\n");
         let bad = source.replace(
             "[objects.terrain]",
