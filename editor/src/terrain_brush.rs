@@ -182,6 +182,15 @@ fn contains(coord: ChunkCoord, x: i64, z: i64, cells: bool) -> bool {
 }
 
 pub fn dab(terrain: &mut Terrain, brush: Brush, center: [f64; 2]) -> Result<Changes, String> {
+    dab_impl::<false>(terrain, brush, center)
+}
+
+// The test-only legacy instantiation retains the original probe and comparison paths.
+fn dab_impl<const LEGACY: bool>(
+    terrain: &mut Terrain,
+    brush: Brush,
+    center: [f64; 2],
+) -> Result<Changes, String> {
     brush.validate(terrain)?;
     if center.iter().any(|v| !v.is_finite()) {
         return Err("invalid brush center".into());
@@ -316,6 +325,13 @@ pub fn dab(terrain: &mut Terrain, brush: Brush, center: [f64; 2]) -> Result<Chan
     loop {
         let previous_count = blocked.len();
         for &coord in &coords {
+            // An existing target slot cannot overflow, even after seam copies are excluded.
+            if !LEGACY
+                && let Tool::PaintLayer(id) = brush.tool
+                && terrain.chunk(coord).unwrap().palette().contains(&id)
+            {
+                continue;
+            }
             let mut desc = terrain.desc().clone();
             desc.chunks = vec![coord];
             let mut probe = Terrain::from_parts(desc, vec![terrain.chunk(coord).unwrap().clone()])
@@ -370,6 +386,10 @@ pub fn dab(terrain: &mut Terrain, brush: Brush, center: [f64; 2]) -> Result<Chan
                 for x in (rect.min_x - ox).max(0)..(rect.max_x - ox).min(side) {
                     let (lx, lz) = (x as usize, z as usize);
                     let changed = match brush.tool {
+                        Tool::PaintLayer(_) if !LEGACY && old.palette() == current.palette() => {
+                            old.vertex_weights()[lz * 257 + lx]
+                                != current.vertex_weights()[lz * 257 + lx]
+                        }
                         Tool::PaintLayer(_) => old
                             .palette()
                             .iter()
@@ -549,6 +569,45 @@ pub(crate) mod tests {
     }
     fn bytes(terrain: &Terrain) -> Vec<Vec<u8>> {
         terrain.chunks().map(|(_, c)| c.encode().unwrap()).collect()
+    }
+
+    #[test]
+    fn paint_layer_matches_reference_bytes_on_seeded_data() {
+        let mut seed = 0x7a51_913du64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut terrain = fixture(&[
+            ChunkCoord::new(-1, -1),
+            ChunkCoord::new(0, -1),
+            ChunkCoord::new(-1, 0),
+            ChunkCoord::new(0, 0),
+        ]);
+        // Randomized sparse and full palettes, including independent interiors and shared seams.
+        for id in 1..8 {
+            for _ in 0..16 {
+                let x = (random() % 80) as i64 - 40;
+                let z = (random() % 80) as i64 - 40;
+                terrain
+                    .set_layer_weight(x, z, id, (random() % 256) as u8)
+                    .unwrap();
+            }
+        }
+        let mut reference = terrain.clone();
+        for i in 0..32 {
+            let mut b = brush(Tool::PaintLayer((random() % 10) as u8));
+            b.radius = 2.0 + (random() % 12) as f64;
+            b.strength = (random() % 101) as f64 / 100.0;
+            b.hardness = (random() % 101) as f64 / 100.0;
+            let point = [(random() % 24) as f64 - 12.0, (random() % 24) as f64 - 12.0];
+            let actual = dab(&mut terrain, b, point).unwrap();
+            let expected = dab_impl::<true>(&mut reference, b, point).unwrap();
+            assert_eq!(actual, expected, "dab {i}");
+            assert_eq!(bytes(&terrain), bytes(&reference), "dab {i}");
+        }
     }
 
     #[test]
