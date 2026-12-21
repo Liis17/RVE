@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.32.9"
+version = "0.32.10"
 dependencies = [
  "ash",
  "engine-platform",

@@ -529,6 +529,7 @@ fn render_foliage_type(
     use engine_render::terrain_foliage::{FoliageKind, FoliageType};
     FoliageType {
         texture: None,
+        mesh_parts: Vec::new(),
         id: t.id,
         kind: t.kind.map(|k| match k {
             engine_terrain::TerrainFoliageKind::Card => FoliageKind::Card,

@@ -4,6 +4,8 @@ pub(crate) mod card_gpu;
 pub mod cull;
 pub(crate) mod cull_gpu;
 pub(crate) mod gpu;
+pub(crate) mod mesh;
+pub(crate) mod mesh_gpu;
 pub mod scatter;
 use crate::{Frustum, RenderError, TerrainChunkData};
 
@@ -39,6 +41,8 @@ pub enum FoliageKind {
 pub struct FoliageType {
     /// Card albedo/alpha texture; None uses the renderer white texture.
     pub texture: Option<crate::TextureId>,
+    /// One static renderer mesh and standard material per model part.
+    pub mesh_parts: Vec<(Option<crate::MeshId>, Option<crate::MaterialId>)>,
     pub id: u8,
     pub kind: Option<FoliageKind>,
     pub density: f32,
@@ -553,9 +557,10 @@ pub fn tile_masks(map: &[[u8; 2]]) -> [[u64; 4]; 64] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn ty(id: u8) -> FoliageType {
+    pub(super) fn ty(id: u8) -> FoliageType {
         FoliageType {
             texture: None,
+            mesh_parts: Vec::new(),
             id,
             kind: Some(FoliageKind::Card),
             density: 1.,

@@ -890,7 +890,13 @@ fn record_card_draws(
                 0,
                 bytes,
             );
-            device.cmd_draw_indexed_indirect(command, draw.indirect, (pair * 20) as u64, 1, 20);
+            device.cmd_draw_indexed_indirect(
+                command,
+                draw.indirect,
+                ((list * draw.part_count + draw.type_id as usize) * 20) as u64,
+                1,
+                20,
+            );
         }
         update_stats(stats, |s| s.foliage_draw_calls += 1);
     }

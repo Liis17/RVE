@@ -485,6 +485,7 @@ pub(crate) struct Draw {
     pub(crate) set: vk::DescriptorSet,
     pub(crate) material: vk::DescriptorSet,
     pub(crate) indirect: vk::Buffer,
+    pub(crate) part_count: usize,
     pub(crate) layout: vk::PipelineLayout,
     pub(crate) pipelines: [vk::Pipeline; 5],
     pub(crate) vertices: vk::Buffer,

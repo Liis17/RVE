@@ -212,6 +212,7 @@ impl CullPipelines {
         buffers: &CullBuffers,
         tiles: &[super::Tile],
         types: &[super::FoliageType],
+        parts: &[[u32; 4]],
         passes: &[super::Pass],
         wind: super::Wind,
         eye: [f32; 3],
@@ -241,15 +242,6 @@ impl CullPipelines {
         for ty in types {
             type_params[ty.id as usize] = TypeGpu::new(ty, wind);
         }
-        // Cards share crossed-quad geometry; mesh parts remain unresolved.
-        let parts: Vec<[u32; 4]> = (0..TYPE_COUNT as u32)
-            .map(|id| {
-                let card = types
-                    .iter()
-                    .any(|ty| ty.id as u32 == id && ty.kind == Some(super::FoliageKind::Card));
-                [if card { 12 } else { 0 }, 0, 0, id]
-            })
-            .collect();
         let counts = buffers.counters.read_bytes(buffer_sizes(TYPE_COUNT)[3])?;
         let total_offset = MAX_PASSES * TYPE_COUNT * 16;
         let completed =
@@ -261,13 +253,13 @@ impl CullPipelines {
                 (buffers.buffers[0].buffer, bytes(&selected.indices)),
                 (buffers.buffers[1].buffer, bytes(&params)),
                 (buffers.buffers[2].buffer, bytes(&type_params)),
-                (buffers.buffers[6].buffer, bytes(&parts)),
+                (buffers.buffers[6].buffer, bytes(parts)),
             ],
             counts: buffers.buffers[3].buffer,
             readback: buffers.counters.buffer,
             push: PushConstants {
                 eye: [eye[0], eye[1], eye[2], 0.],
-                counts: [passes.len() as u32, TYPE_COUNT as u32, 0, 0],
+                counts: [passes.len() as u32, parts.len() as u32, 0, 0],
             },
             layout: self
                 .layout
@@ -369,6 +361,7 @@ mod dispatch_tests {
         assert_eq!(dispatch_groups(1, 5), Some([20, 1, 20]));
         let mut ty = super::super::FoliageType {
             texture: None,
+            mesh_parts: Vec::new(),
             id: 0,
             kind: Some(super::super::FoliageKind::Card),
             density: 1.,

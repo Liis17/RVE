@@ -127,6 +127,7 @@ pub(crate) struct TerrainPipelines {
 
 pub(crate) struct TerrainSystem {
     pub(crate) cards: terrain_foliage::card_gpu::CardPipelines,
+    pub(crate) meshes: terrain_foliage::mesh_gpu::MeshPipelines,
     pub(crate) resources: Vec<Option<TerrainResource>>,
     pub(crate) set_layout: Option<vk::DescriptorSetLayout>,
     pub(crate) pipeline_layout: Option<vk::PipelineLayout>,
@@ -144,6 +145,7 @@ pub(crate) struct TerrainSystem {
 impl TerrainSystem {
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
         self.cards.destroy(device);
+        self.meshes.destroy(device);
         self.pipelines.take().inspect(|pipelines| {
             for pipeline in [
                 pipelines.prepass,
@@ -174,6 +176,7 @@ impl Default for TerrainSystem {
     fn default() -> Self {
         Self {
             cards: Default::default(),
+            meshes: Default::default(),
             resources: Vec::new(),
             set_layout: None,
             pipeline_layout: None,
@@ -223,6 +226,7 @@ pub(crate) struct TerrainResource {
     pub(crate) chunk_weights_1: DeviceImage,
     pub(crate) chunk_foliage: DeviceImage,
     pub(crate) foliage_types: Vec<terrain_foliage::FoliageType>,
+    pub(crate) foliage_parts: Vec<[u32; 4]>,
     _layer_albedo: DeviceImage,
     _layer_normals: DeviceImage,
     _layer_heights: DeviceImage,
@@ -709,6 +713,7 @@ impl Renderer {
                                 set: buffers._card._set,
                                 material: material.set,
                                 indirect: buffers.cull.buffers[5].buffer,
+                                part_count: resource.foliage_parts.len(),
                                 layout: cards.layout.unwrap(),
                                 pipelines: cards.pipelines.as_slice().try_into().unwrap(),
                                 vertices: cards.geometry[0].buffer,
@@ -719,6 +724,7 @@ impl Renderer {
                             &buffers.cull,
                             &tiles,
                             &resource.foliage_types,
+                            &resource.foliage_parts,
                             &passes,
                             source.frame.wind,
                             eye,
@@ -1244,6 +1250,8 @@ impl Renderer {
                     .expect("patch table initialized"),
             )?;
         }
+        let mut foliage_types = desc.foliage_types.clone();
+        let foliage_parts = terrain_foliage::mesh::resolve(self, &mut foliage_types);
         let resource = TerrainResource {
             _card_materials: terrain_foliage::card_gpu::materials(self, &desc.foliage_types)?,
             _descriptor_pool: descriptor_pool,
@@ -1253,7 +1261,8 @@ impl Renderer {
             chunk_weights_0,
             chunk_weights_1,
             chunk_foliage,
-            foliage_types: desc.foliage_types.clone(),
+            foliage_types,
+            foliage_parts,
             scatter: BTreeMap::new(),
             _layer_albedo: layer_albedo,
             _layer_normals: layer_normals,

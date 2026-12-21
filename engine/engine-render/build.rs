@@ -57,6 +57,36 @@ const SHADERS: &[ShaderBuild] = &[
         "foliage_card.depth.frag.spv",
     ),
     (
+        "foliage_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[],
+        "foliage_mesh.vert.spv",
+    ),
+    (
+        "foliage_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("SHADOW", "1")],
+        "foliage_mesh.shadow.vert.spv",
+    ),
+    (
+        "foliage_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("SHADOW", "1"), ("LOCAL_SHADOW", "1")],
+        "foliage_mesh.shadow.local.vert.spv",
+    ),
+    (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[],
+        "foliage_mesh.frag.spv",
+    ),
+    (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("DEPTH_ONLY", "1")],
+        "foliage_mesh.depth.frag.spv",
+    ),
+    (
         "foliage_cull_count.comp",
         naga::ShaderStage::Compute,
         &[],
@@ -407,7 +437,7 @@ fn main() {
         println!("cargo::rerun-if-changed={}", path.display());
         let source = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("не удалось прочитать {}: {error}", path.display()));
-        let source = if name.starts_with("foliage_card") {
+        let source = if name.starts_with("foliage_card") || name.starts_with("foliage_mesh") {
             println!("cargo::rerun-if-changed=shaders/foliage_card.glsl");
             println!("cargo::rerun-if-changed=shaders/mesh.frag");
             source
@@ -445,7 +475,11 @@ fn main() {
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
         );
-        if name == "mesh.frag" || name == "foliage_card.frag" || name == "cluster.comp" {
+        if name == "mesh.frag"
+            || name == "foliage_card.frag"
+            || name == "foliage_mesh.frag"
+            || name == "cluster.comp"
+        {
             shader_options.defines.extend([
                 ("CLUSTER_GRID_X".to_owned(), CLUSTER_GRID_X.to_string()),
                 ("CLUSTER_GRID_Y".to_owned(), CLUSTER_GRID_Y.to_string()),
@@ -456,7 +490,7 @@ fn main() {
                 ),
             ]);
         }
-        if name == "mesh.frag" || name == "foliage_card.frag" {
+        if name == "mesh.frag" || name == "foliage_card.frag" || name == "foliage_mesh.frag" {
             shader_options.defines.extend([
                 (
                     "MAX_LOCAL_SHADOW_LAYERS".to_owned(),
@@ -468,7 +502,10 @@ fn main() {
                 ),
             ]);
         }
-        if (name == "shadow.vert" || name == "terrain.vert" || name == "foliage_card.vert")
+        if (name == "shadow.vert"
+            || name == "terrain.vert"
+            || name == "foliage_card.vert"
+            || name == "foliage_mesh.vert")
             && shader_options.defines.contains_key("LOCAL_SHADOW")
         {
             shader_options.defines.insert(

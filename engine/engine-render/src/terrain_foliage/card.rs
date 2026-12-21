@@ -23,7 +23,16 @@ impl From<&FoliageType> for TypeGpu {
     fn from(t: &FoliageType) -> Self {
         Self {
             shape: [t.width, t.height, t.align_to_normal, 0.0],
-            distance_cutoff: [t.max_distance, t.fade_distance, t.alpha_cutoff, 0.0],
+            distance_cutoff: [
+                t.max_distance,
+                t.fade_distance,
+                if t.kind == Some(super::FoliageKind::Mesh) {
+                    0.0
+                } else {
+                    t.alpha_cutoff
+                },
+                0.0,
+            ],
         }
     }
 }

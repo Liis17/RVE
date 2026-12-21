@@ -1027,6 +1027,9 @@ void surface(inout Surface s) { }
 // CUSTOM_SURFACE_INSERTION_POINT
 
 void main() {
+#ifdef FOLIAGE_MESH
+    if (!foliage_coverage(1.0, in_foliage_distance, in_foliage_stable_id, in_foliage_type)) discard;
+#endif
 #ifdef FOLIAGE_CARD
     if (!foliage_coverage(in_foliage_alpha, in_foliage_distance, in_foliage_stable_id, in_foliage_type)) discard;
 #endif
@@ -1048,6 +1051,9 @@ void main() {
     surface_data.geometric_normal = surface_data.normal;
 #endif
     float surface_alpha = surface_data.opacity;
+#ifdef FOLIAGE_MESH
+    if (material.alpha_parameters.z > 0.5 && material.alpha_parameters.z < 1.5 && surface_alpha < material.alpha_parameters.y) discard;
+#endif
 #ifdef ALPHA_MASK
     if (surface_alpha < material.alpha_parameters.y) {
         discard;

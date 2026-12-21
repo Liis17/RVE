@@ -239,8 +239,12 @@ impl ScatterBuffers {
                 )
             };
         }
-        let cull =
-            super::cull_gpu::CullBuffers::new(renderer, buffers[2].buffer, buffers[1].buffer, 256)?;
+        let cull = super::cull_gpu::CullBuffers::new(
+            renderer,
+            buffers[2].buffer,
+            buffers[1].buffer,
+            terrain.foliage_parts.len(),
+        )?;
         let card = super::card_gpu::CardSet::new(
             renderer,
             terrain,
