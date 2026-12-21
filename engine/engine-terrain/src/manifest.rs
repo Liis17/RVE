@@ -1,4 +1,4 @@
-use crate::{ChunkCoord, TerrainError};
+use crate::{ChunkCoord, TerrainError, TerrainFoliageType};
 use engine_files::VirtualPath;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -135,22 +135,6 @@ impl TerrainRenderSettings {
             && self.height_blend_depth.is_none()
             && self.triplanar_threshold.is_none()
             && self.variation_projections.is_none()
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TerrainFoliageType {
-    pub id: u8,
-    pub name: String,
-}
-
-impl TerrainFoliageType {
-    pub fn new(id: u8, name: impl Into<String>) -> Self {
-        Self {
-            id,
-            name: name.into(),
-        }
     }
 }
 
@@ -320,6 +304,7 @@ impl TerrainDesc {
 
         let mut foliage_ids = BTreeSet::new();
         for foliage in &self.foliage_types {
+            foliage.validate()?;
             if foliage.id == u8::MAX || !foliage_ids.insert(foliage.id) {
                 return Err(TerrainError::InvalidManifest(format!(
                     "foliage type id {} is reserved or duplicated",

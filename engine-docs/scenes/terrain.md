@@ -39,6 +39,22 @@ Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so ne
 |---|---|---|---|
 | `id` | integer | required | Unique 0–254 cell type |
 | `name` | string | required | Nonblank type label |
+| `kind` | string | absent | card or mesh; absent types are not rendered |
+| `density` | number | 1 | Finite 0-64 instances per square metre at density byte 255 |
+| `scale` | number pair | [1, 1] | Finite 0.01-100; min <= max |
+| `random_yaw` | bool | true | Random Y rotation |
+| `align_to_normal` | number | 0 | Finite 0-1 |
+| `max_distance` | number | card: 80, mesh: 300 | Finite 1-2000 metres |
+| `fade_distance` | number | 10% of max_distance | Finite 0-max_distance metres |
+| `casts_shadow` | bool | card: false, mesh: true | Shadow participation |
+| `wind_bend` | number | card: 1, mesh: 0.3 | Finite 0-4 |
+| `texture` | path | required for card | Card only; PNG with sRGB color and alpha |
+| `alpha_cutoff` | number | 0.5 | Card only; finite 0-1 |
+| `width, height` | number | 1 | Card only; finite 0.01-20 metres |
+| `model` | path | required for mesh | Mesh only; FBX |
+| `materials` | path array | [] | Mesh only; .rvemat overrides per model part |
+
+Paths are validated as virtual paths without loading resources. Unknown fields, incompatible fields, missing required paths and invalid ranges reject the manifest with a type and field error. Default values are omitted when saving. Foliage rendering and resource loading are not yet implemented.
 
 ### `[render]`
 
@@ -150,7 +166,60 @@ Save the second as `c_1_0.rvetchunk`.
 UlZUQwEAAQAAAAAAAAAAAAAAEhQMACi1L/2gEhQMAGwAABgA/wACAPT/IAsMYAFsAAAQAP8CAPL7u1wM+MEVTAAACAABAPz/ORACZAAACAACAO/zIAcF+uAKAgAQAGwAABAA/wIA6uu5XByoB1dFAAAI/wEADtQDIQ==
 ```
 
+### Minimal card palette
+
+Save as `Assets/terrain/cards.rveterrain`; provide both PNGs under `Assets/textures/`. This empty grid declares a palette without placing cells.
+
+```toml
+version = 2
+[[layers]]
+id = 0
+name = "Ground"
+albedo = "textures/ground.png"
+[[foliage_types]]
+id = 0
+name = "Grass"
+kind = "card"
+texture = "textures/grass.png"
+```
+
+### Card and mesh palette
+
+Save as `Assets/terrain/meadow.rveterrain`. Supply the referenced files under `Assets/`, then add chunks in the terrain editor to paint the palette.
+
+```toml
+version = 2
+cell_size = 0.5
+[[layers]]
+id = 0
+name = "Ground"
+albedo = "textures/ground.png"
+[[foliage_types]]
+id = 0
+name = "Flowers"
+kind = "card"
+texture = "textures/flowers.png"
+density = 4.0
+scale = [0.8, 1.2]
+width = 0.5
+height = 0.7
+max_distance = 100.0
+fade_distance = 15.0
+[[foliage_types]]
+id = 1
+name = "Bush"
+kind = "mesh"
+model = "models/bush.fbx"
+materials = ["materials/bush.rvemat"]
+density = 0.1
+scale = [0.9, 1.4]
+wind_bend = 0.2
+```
+
 ## Pitfalls
+
+Format version remains 2. Older SDKs reject new fields because unknown fields are forbidden. Files with only foliage id and name remain readable with unchanged output. Types without kind are not rendered.
+
 
 Terrain cannot be parented, placed inside a prefab or retained with `keep_on_load`. Translation is allowed. Rotation must stay zero and scale must stay one. Listing a coordinate requires its corresponding binary file.
 
