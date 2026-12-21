@@ -589,6 +589,10 @@ impl EditorScene {
         self.stroke.is_some()
     }
 
+    pub(crate) fn terrain_stroke_slot(&self) -> Option<u64> {
+        self.stroke.as_ref().map(|(slot, _)| *slot)
+    }
+
     pub fn commit_terrain_stroke(&mut self) {
         let Some((slot, stroke)) = self.stroke.take() else {
             return;

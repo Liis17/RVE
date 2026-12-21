@@ -55,7 +55,7 @@ use glam::{Mat3, Mat4, Vec3};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const GRID_HALF_CELLS: f32 = 2000.0;
 const GRID_FADE_END: f32 = 100.0;
@@ -113,6 +113,7 @@ struct GpuTerrain<Id> {
     capacity: u32,
     target_revision: u64,
     pending: BTreeSet<ChunkCoord>,
+    last_publication: Option<Duration>,
 }
 
 trait TerrainResourcePublisher {
@@ -371,6 +372,7 @@ fn publish_terrain<P: TerrainResourcePublisher>(
                     capacity: old.capacity,
                     target_revision: revision,
                     pending: group,
+                    last_publication: old.last_publication,
                 },
                 complete,
             });
@@ -419,6 +421,7 @@ fn recreate_terrain<P: TerrainResourcePublisher>(
         capacity,
         target_revision: entry.revision(),
         pending: BTreeSet::new(),
+        last_publication: None,
     })
 }
 
@@ -427,6 +430,8 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
     resources: &mut TerrainResources<P::Id>,
     terrains: &mut EditorTerrains,
     log: &mut ConsoleLog,
+    active_stroke: Option<u64>,
+    frame_time: Duration,
 ) -> Result<(), RenderError> {
     let registry = terrains.registry_id;
     let stale = resources
@@ -441,11 +446,19 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
     for entry in terrains.iter_mut() {
         let key = (registry, entry.slot());
         let previous = resources.get(&key);
+        if active_stroke == Some(entry.slot())
+            && previous
+                .and_then(|gpu| gpu.last_publication)
+                .is_some_and(|last| frame_time.saturating_sub(last) < Duration::from_millis(33))
+        {
+            continue;
+        }
         let result = entry.sync_render(previous.map(|gpu| gpu.revision), |entry| {
             publish_terrain(publisher, entry, previous, log)
         });
         match result {
-            Ok(Some(gpu)) => {
+            Ok(Some(mut gpu)) => {
+                gpu.last_publication = Some(frame_time);
                 resources.insert(key, gpu);
             }
             Ok(None) => {}
@@ -1057,11 +1070,15 @@ impl SceneRenderer {
         instances: &[TerrainInstance],
         log: &mut ConsoleLog,
     ) -> Result<Vec<TerrainFrame>, RenderError> {
+        let active_stroke = scene.terrain_stroke_slot();
+        let frame_time = self.screen_shader_started.elapsed();
         sync_terrain_resources(
             &mut RendererTerrainPublisher { renderer, project },
             &mut self.terrains,
             scene.terrains_mut(),
             log,
+            active_stroke,
+            frame_time,
         )?;
         Ok(terrain_draws(&self.terrains, scene.terrains(), instances)
             .map(|(id, instance)| TerrainFrame {
@@ -5659,11 +5676,17 @@ range = 10
         }
 
         fn sync(&mut self) {
+            self.sync_at(None, 0);
+        }
+
+        fn sync_at(&mut self, stroke: Option<u64>, millis: u64) {
             sync_terrain_resources(
                 &mut self.publisher,
                 &mut self.resources,
                 &mut self.terrains,
                 &mut ConsoleLog::default(),
+                stroke,
+                Duration::from_millis(millis),
             )
             .unwrap();
         }
@@ -5769,6 +5792,38 @@ range = 10
         }
         assert_eq!(test.publisher.capacities, [49]);
         assert!(test.publisher.destroyed.is_empty());
+    }
+
+    #[test]
+    fn stroke_publication_clock_preserves_deferred_work_and_commit_bypasses_delay() {
+        let mut test = TerrainTest::new();
+        let edit = crate::terrain_edit::TerrainEdit::AddChunk {
+            slot: 0,
+            coord: ChunkCoord::new(1, 0),
+        };
+        test.terrains.apply_edit(&edit, true).unwrap();
+        let initial = test.publisher.groups.len();
+        test.sync_at(Some(0), 32);
+        assert_eq!(test.publisher.groups.len(), initial);
+        test.publisher.free = 0;
+        test.sync_at(Some(0), 33);
+        assert_eq!(test.publisher.groups.len(), initial);
+        test.publisher.free = 16;
+        test.sync_at(Some(0), 34);
+        assert_eq!(test.publisher.groups.len(), initial + 1);
+        test.terrains.apply_edit(&edit, false).unwrap();
+        test.sync_at(Some(0), 66);
+        assert_eq!(test.publisher.groups.len(), initial + 1);
+        test.sync_at(Some(0), 67);
+        assert_eq!(test.publisher.groups.len(), initial + 2);
+        test.terrains.apply_edit(&edit, true).unwrap();
+        test.sync_at(None, 68); // Commit flushes the pending revision on the next frame.
+        assert_eq!(test.publisher.groups.len(), initial + 3);
+        test.terrains.apply_edit(&edit, false).unwrap();
+        test.sync_at(None, 69);
+        assert_eq!(test.publisher.groups.len(), initial + 4);
+        assert!(test.publisher.groups.iter().all(|&n| n <= 16));
+        assert_eq!(test.publisher.capacities, [49]);
     }
 
     #[test]
@@ -5880,6 +5935,43 @@ range = 10
         );
         test.sync();
         assert_eq!(test.publisher.groups, [1, 16, 5]);
+        assert_eq!(test.publisher.capacities, [49]);
+    }
+
+    #[test]
+    fn large_stroke_groups_obey_clock_and_commit_drains_remaining_work() {
+        let mut test = TerrainTest::new();
+        test.resources
+            .get_mut(&(test.terrains.registry_id, 0))
+            .unwrap()
+            .capacity = 100;
+        test.publisher.free = 100;
+        for x in 1..=36 {
+            test.terrains
+                .apply_edit(
+                    &crate::terrain_edit::TerrainEdit::AddChunk {
+                        slot: 0,
+                        coord: ChunkCoord::new(x, 0),
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+        test.sync_at(Some(0), 33);
+        assert_eq!(test.publisher.groups, [1, 16]);
+        test.sync_at(Some(0), 65);
+        assert_eq!(test.publisher.groups, [1, 16]);
+        test.sync_at(Some(0), 66);
+        assert_eq!(test.publisher.groups, [1, 16, 16]);
+        test.sync_at(None, 67);
+        assert_eq!(test.publisher.groups, [1, 16, 16, 5]);
+        assert!(
+            test.terrains
+                .by_slot(0)
+                .unwrap()
+                .changed_chunks()
+                .is_empty()
+        );
         assert_eq!(test.publisher.capacities, [49]);
     }
 

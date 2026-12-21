@@ -59,7 +59,7 @@ Assets/Island.chunks/c_1_0.rvetchunk
 
 ## Pitfalls
 
-An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits share scene undo history. The editor has no height sculpting or layer painting brush in this version.
+An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits share scene undo history. During an active brush stroke, terrain GPU updates are published at most once every 33 ms. Releasing the stroke publishes pending changes on the next frame without that delay. Undo, Redo, Inspector edits and chunk edits outside a stroke publish once per frame. Updates contain at most 16 chunks; larger updates continue in following frames.
 
 ## See also
 
