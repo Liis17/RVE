@@ -185,7 +185,8 @@ impl TerrainChunk {
         reweighted_values(&current, &self.palette, target_id, target_weight)
     }
 
-    pub(crate) fn updated_layer_values(
+    #[cfg(test)]
+    fn updated_layer_values_reference(
         &self,
         updated_values: &BTreeMap<usize, BTreeMap<u8, u8>>,
     ) -> Result<Self, TerrainError> {
@@ -218,6 +219,95 @@ impl TerrainChunk {
                 }));
             }
         }
+        if used_ids.len() > TERRAIN_PALETTE_SIZE {
+            return Err(TerrainError::LayerPaletteFull);
+        }
+
+        let mut palette = self.palette;
+        for id in &mut palette {
+            if *id != u8::MAX && !used_ids.contains(&*id) {
+                *id = u8::MAX;
+            }
+        }
+        for id in used_ids {
+            if !palette.contains(&id) {
+                let Some(slot) = palette.iter().position(|slot| *slot == u8::MAX) else {
+                    return Err(TerrainError::LayerPaletteFull);
+                };
+                palette[slot] = id;
+            }
+        }
+
+        let mut weights = self.weights.clone();
+        for (index, values) in updated_values {
+            let mut vertex = [0; TERRAIN_PALETTE_SIZE];
+            for (id, value) in values {
+                if *value != 0 {
+                    let slot = palette
+                        .iter()
+                        .position(|slot_id| *slot_id == *id)
+                        .ok_or(TerrainError::LayerPaletteFull)?;
+                    vertex[slot] = *value;
+                }
+            }
+            weights[*index] = vertex;
+        }
+
+        Ok(Self {
+            coord: self.coord,
+            base: self.base,
+            heights: self.heights.clone(),
+            palette,
+            weights,
+            foliage: self.foliage.clone(),
+        })
+    }
+
+    pub(crate) fn updated_layer_values(
+        &self,
+        updated_values: &BTreeMap<usize, BTreeMap<u8, u8>>,
+    ) -> Result<Self, TerrainError> {
+        if updated_values.iter().any(|(index, values)| {
+            *index >= VERTEX_COUNT
+                || values.contains_key(&u8::MAX)
+                || values
+                    .values()
+                    .map(|weight| u16::from(*weight))
+                    .sum::<u16>()
+                    != u16::from(u8::MAX)
+        }) {
+            return Err(TerrainError::InvalidRegion);
+        }
+        if updated_values.is_empty() {
+            return Ok(self.clone());
+        }
+
+        let mut used = [false; 255];
+        let mut changes = updated_values.iter().peekable();
+        for (index, weights) in self.weights.iter().enumerate() {
+            if changes
+                .peek()
+                .is_some_and(|(changed, _)| **changed == index)
+            {
+                let (_, values) = changes.next().expect("peeked change exists");
+                for (&id, &value) in values {
+                    if value != 0 {
+                        used[id as usize] = true;
+                    }
+                }
+            } else {
+                for (slot, &id) in self.palette.iter().enumerate() {
+                    if id != u8::MAX && weights[slot] != 0 {
+                        used[id as usize] = true;
+                    }
+                }
+            }
+        }
+        let used_ids: BTreeSet<_> = used
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &used)| used.then_some(id as u8))
+            .collect();
         if used_ids.len() > TERRAIN_PALETTE_SIZE {
             return Err(TerrainError::LayerPaletteFull);
         }
@@ -497,5 +587,30 @@ mod tests {
         let weights = chunk.weights.as_ptr();
         chunk.set_layer_weight(1, 1, 1, 64).unwrap();
         assert_eq!(chunk.weights.as_ptr(), weights);
+    }
+    #[test]
+    fn layer_updates_match_reference_with_fixed_seed() {
+        let mut chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 0).unwrap();
+        let mut seed = 73_u64;
+        for iteration in 0..16 {
+            let mut changes = std::collections::BTreeMap::new();
+            for _ in 0..1000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let index = (seed >> 32) as usize % VERTEX_COUNT;
+                let id = (seed % if iteration % 3 == 0 { 12 } else { 6 }) as u8;
+                changes.insert(
+                    index,
+                    chunk
+                        .reweighted_layer_values(index, id, (seed >> 16) as u8)
+                        .unwrap(),
+                );
+            }
+            let actual = chunk.updated_layer_values(&changes);
+            let expected = chunk.updated_layer_values_reference(&changes);
+            assert_eq!(actual, expected);
+            if let Ok(updated) = actual {
+                chunk = updated;
+            }
+        }
     }
 }

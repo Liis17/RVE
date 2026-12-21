@@ -4,7 +4,7 @@ Parent: [[Index]]
 
 ## Назначение
 
-`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; потребители — `engine-physics` (форма heightfield, см. [[Engine/EnginePhysics]]), `sandbox` (сцена `--scene terrain`), `engine-scene-render` (перевод чанков и материалов в renderer types), `engine-runtime` (загрузка сцены и подготовка физики), `rve-editor` (CPU-registry и снимок для Play) и `rve-build` (проверка и упаковка ресурсов). Версию `0.3.0` публикует `engine_terrain::VERSION`.
+`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; потребители — `engine-physics` (форма heightfield, см. [[Engine/EnginePhysics]]), `sandbox` (сцена `--scene terrain`), `engine-scene-render` (перевод чанков и материалов в renderer types), `engine-runtime` (загрузка сцены и подготовка физики), `rve-editor` (CPU-registry и снимок для Play) и `rve-build` (проверка и упаковка ресурсов). Версию `0.3.1` публикует `engine_terrain::VERSION`.
 
 ## Источники
 
