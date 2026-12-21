@@ -101,7 +101,7 @@ pub(crate) fn resource_action(drawable: bool, exists: bool) -> ResourceAction {
 
 // Pool drops before all buffers referenced by its sets.
 pub(crate) struct ScatterBuffers {
-    _card: super::card_gpu::CardSet,
+    pub(crate) _card: super::card_gpu::CardSet,
     pub(crate) cull: super::cull_gpu::CullBuffers,
     _pool: OwnedDescriptorPool,
     pub(crate) set: vk::DescriptorSet,
@@ -246,6 +246,7 @@ impl ScatterBuffers {
             terrain,
             buffers[2].buffer,
             cull.buffers[4].buffer,
+            cull.buffers[3].buffer,
         )?;
         Ok(Self {
             _card: card,

@@ -495,7 +495,16 @@ pub(crate) fn record_scene(
     );
     // SAFETY: this matches the preceding cmd_begin_rendering call.
     unsafe { device.cmd_end_rendering(command_buffer) };
-    mark_pass(device, command_buffer, scene.timestamps, GpuPass::Opaque);
+    mark_pass(
+        device,
+        command_buffer,
+        scene.timestamps,
+        if scene.terrain.cards.is_empty() {
+            GpuPass::Opaque
+        } else {
+            GpuPass::FoliageDraw
+        },
+    );
     if scene.skybox && scene.debug_view != DebugView::Overdraw {
         pipeline_barrier(
             device,

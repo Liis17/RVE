@@ -56,6 +56,7 @@ pub(crate) struct TerrainDrawBatch {
 }
 
 pub(crate) struct TerrainViewDraws {
+    pub(crate) cards: Vec<terrain_foliage::card_gpu::Draw>,
     pub(crate) scatter: Vec<terrain_foliage::gpu::ScatterPass>,
     pub(crate) cull: Vec<terrain_foliage::cull_gpu::CullPass>,
     pub(crate) scene: Vec<TerrainDrawBatch>,
@@ -77,6 +78,7 @@ pub(crate) struct TerrainFrameSource<'frame, 'data> {
 impl TerrainViewDraws {
     fn new(renderer: &Renderer) -> Result<Self, RenderError> {
         Ok(Self {
+            cards: Vec::new(),
             scatter: Vec::new(),
             cull: Vec::new(),
             scene: Vec::new(),
@@ -604,6 +606,7 @@ impl Renderer {
                     selected_patches,
                     visible_chunks,
                     visible_patches,
+                    cards,
                     ..
                 } = &mut self.terrains;
                 let resource_index = terrain_frame.id.0;
@@ -687,6 +690,29 @@ impl Renderer {
                                 view_projection: *matrix,
                                 shadow: true,
                                 light: Some(*sphere),
+                            });
+                        }
+                        for ty in &resource.foliage_types {
+                            if ty.kind != Some(terrain_foliage::FoliageKind::Card) {
+                                continue;
+                            }
+                            let Some((_, material)) =
+                                resource._card_materials.iter().find(|(id, _)| *id == ty.id)
+                            else {
+                                continue;
+                            };
+                            view_draws.cards.push(terrain_foliage::card_gpu::Draw {
+                                type_id: ty.id,
+                                casts_shadow: ty.casts_shadow,
+                                sun_count: source.frame.shadow_cascades.len(),
+                                local_count: source.local_shadow_matrices.len(),
+                                set: buffers._card._set,
+                                material: material.set,
+                                indirect: buffers.cull.buffers[5].buffer,
+                                layout: cards.layout.unwrap(),
+                                pipelines: cards.pipelines.as_slice().try_into().unwrap(),
+                                vertices: cards.geometry[0].buffer,
+                                indices: cards.geometry[1].buffer,
                             });
                         }
                         view_draws.cull.push(self.cull_pipelines.pass(

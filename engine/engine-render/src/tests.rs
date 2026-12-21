@@ -4111,6 +4111,7 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
         Some(145),
         Some(150),
         Some(160),
+        None,
         Some(165),
         Some(175),
         Some(180),
@@ -4139,6 +4140,7 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
             Some(ns(5)),
             Some(ns(5)),
             Some(ns(10)),
+            None,
             Some(ns(5)),
             Some(ns(10)),
             Some(ns(5)),
@@ -4405,7 +4407,7 @@ fn particle_stages_follow_wireframe_in_profile_order() {
 
 #[test]
 fn query_ranges_of_views_and_output_cover_pool_without_overlap() {
-    assert_eq!(TIMESTAMP_QUERY_COUNT, 90);
+    assert_eq!(TIMESTAMP_QUERY_COUNT, 94);
     let mut owner = [None::<usize>; TIMESTAMP_QUERY_COUNT as usize];
     let mut layout = GpuProfileLayout::default();
     for index in 0..MAX_PROFILED_VIEWS {

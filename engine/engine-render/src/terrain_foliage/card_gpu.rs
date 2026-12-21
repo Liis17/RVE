@@ -36,9 +36,9 @@ pub fn depth_compare(variant: Variant) -> vk::CompareOp {
 #[derive(Default)]
 pub(crate) struct CardPipelines {
     pub(crate) set_layout: Option<vk::DescriptorSetLayout>,
-    layout: Option<vk::PipelineLayout>,
-    pipelines: Vec<vk::Pipeline>,
-    geometry: Vec<DeviceBuffer>,
+    pub(crate) layout: Option<vk::PipelineLayout>,
+    pub(crate) pipelines: Vec<vk::Pipeline>,
+    pub(crate) geometry: Vec<DeviceBuffer>,
 }
 impl CardPipelines {
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
@@ -315,6 +315,7 @@ impl CardSet {
         terrain: &TerrainResource,
         candidates: vk::Buffer,
         list: vk::Buffer,
+        ranges: vk::Buffer,
     ) -> Result<Self, RenderError> {
         let device = renderer.device()?;
         let mut bytes = vec![0; 256 * size_of::<card::TypeGpu>()];
@@ -339,7 +340,7 @@ impl CardSet {
         )?;
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(3)];
+            .descriptor_count(4)];
         let pool = OwnedDescriptorPool::new(
             device,
             &vk::DescriptorPoolCreateInfo::default()
@@ -363,6 +364,7 @@ impl CardSet {
             (candidates, super::scatter::CANDIDATE_BYTES),
             (list, super::cull::ARENA_BYTES),
             (types.buffer, bytes.len()),
+            (ranges, super::cull::buffer_sizes(256)[3]),
         ]
         .into_iter()
         .enumerate()
@@ -456,5 +458,67 @@ mod tests {
         }
         assert_eq!(depth_compare(Variant::Opaque), vk::CompareOp::LESS_OR_EQUAL);
         assert_eq!(depth_compare(Variant::Equal), vk::CompareOp::EQUAL);
+    }
+}
+
+/// Pure routing: main list is shared by early depth and opaque; late depth has no cards.
+pub(crate) fn draw_route(
+    pass: Pass,
+    early: bool,
+    casts_shadow: bool,
+    layer: usize,
+    sun: usize,
+    local: usize,
+) -> Option<(usize, usize)> {
+    match pass {
+        Pass::Prepass => early.then_some((0, 0)),
+        Pass::Opaque => Some((0, 0)),
+        Pass::Sun => (casts_shadow && layer < sun).then_some((1 + layer, layer)),
+        Pass::Local => (casts_shadow && layer < local).then_some((1 + sun + layer, layer)),
+    }
+}
+pub(crate) struct Draw {
+    pub(crate) type_id: u8,
+    pub(crate) casts_shadow: bool,
+    pub(crate) sun_count: usize,
+    pub(crate) local_count: usize,
+    pub(crate) set: vk::DescriptorSet,
+    pub(crate) material: vk::DescriptorSet,
+    pub(crate) indirect: vk::Buffer,
+    pub(crate) layout: vk::PipelineLayout,
+    pub(crate) pipelines: [vk::Pipeline; 5],
+    pub(crate) vertices: vk::Buffer,
+    pub(crate) indices: vk::Buffer,
+}
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    #[test]
+    fn main_early_only_and_shadow_casters() {
+        for caster in [false, true] {
+            assert_eq!(
+                draw_route(Pass::Prepass, true, caster, 0, 4, 8),
+                Some((0, 0))
+            );
+            assert_eq!(draw_route(Pass::Prepass, false, caster, 0, 4, 8), None);
+            assert_eq!(
+                draw_route(Pass::Opaque, false, caster, 0, 4, 8),
+                Some((0, 0))
+            );
+            for layer in 0..4 {
+                assert_eq!(
+                    draw_route(Pass::Sun, true, caster, layer, 4, 8),
+                    caster.then_some((1 + layer, layer))
+                );
+            }
+            for layer in 0..8 {
+                assert_eq!(
+                    draw_route(Pass::Local, true, caster, layer, 4, 8),
+                    caster.then_some((5 + layer, layer))
+                );
+            }
+        }
+        assert_eq!(draw_route(Pass::Sun, true, true, 4, 4, 8), None);
+        assert_eq!(draw_route(Pass::Local, true, true, 8, 4, 8), None);
     }
 }

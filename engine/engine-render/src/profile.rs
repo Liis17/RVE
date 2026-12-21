@@ -22,6 +22,8 @@ pub enum GpuPass {
     AmbientOcclusion,
     /// Непрозрачные и маскированные меши.
     Opaque,
+    /// Inclusive opaque rendering time when cards share the pass; outside rendering.
+    FoliageDraw,
     /// Skybox.
     Skybox,
     /// Полупрозрачные меши.
@@ -53,7 +55,7 @@ pub enum GpuPass {
 
 impl GpuPass {
     /// Число проходов, для которых записываются границы.
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 22;
     /// Все проходы в порядке выполнения.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Clusters,
@@ -64,6 +66,7 @@ impl GpuPass {
         Self::DepthPrepass,
         Self::AmbientOcclusion,
         Self::Opaque,
+        Self::FoliageDraw,
         Self::Skybox,
         Self::Transparent,
         Self::Wireframe,
@@ -90,6 +93,7 @@ impl GpuPass {
             Self::DepthPrepass => "Depth prepass",
             Self::AmbientOcclusion => "Ambient occlusion",
             Self::Opaque => "Opaque",
+            Self::FoliageDraw => "FoliageDraw",
             Self::Skybox => "Skybox",
             Self::Transparent => "Transparent",
             Self::Wireframe => "Wireframe",
@@ -191,11 +195,13 @@ pub struct DrawStats {
     pub foliage_dropped: u32,
     /// Admitted instances across passes from the previous completed slot/view.
     pub foliage_instances: u32,
+    /// Recorded card indirect calls across scene and shadow passes.
+    pub foliage_draw_calls: u32,
 }
 
 impl DrawStats {
     /// Подписи значений [`DrawStats::values`] для профайлеров.
-    pub const LABELS: [&'static str; 9] = [
+    pub const LABELS: [&'static str; 10] = [
         "scene draw calls",
         "scene culled",
         "shadow draw calls",
@@ -205,10 +211,11 @@ impl DrawStats {
         "foliage candidates",
         "foliage dropped",
         "foliage instances",
+        "foliage draw calls",
     ];
 
     /// Значения в порядке [`DrawStats::LABELS`].
-    pub fn values(&self) -> [u32; 9] {
+    pub fn values(&self) -> [u32; 10] {
         [
             self.scene_draw_calls,
             self.scene_culled,
@@ -219,6 +226,7 @@ impl DrawStats {
             self.foliage_candidates,
             self.foliage_dropped,
             self.foliage_instances,
+            self.foliage_draw_calls,
         ]
     }
 
@@ -240,7 +248,7 @@ mod draw_stats_tests {
         stats.record_terrain_draw(2);
         assert_eq!(stats.terrain_draw_calls, 2);
         assert_eq!(stats.terrain_patches, 5);
-        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5, 0, 0, 0]);
+        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5, 0, 0, 0, 0]);
         assert_eq!(DrawStats::LABELS.len(), stats.values().len());
     }
 }

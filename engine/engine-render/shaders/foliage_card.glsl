@@ -4,6 +4,7 @@ struct CardType { vec4 shape; vec4 distance_cutoff; };
 layout(set=3,binding=0,std430) readonly buffer CardCandidates { FoliageInstance values[]; } card_candidates;
 layout(set=3,binding=1,std430) readonly buffer CardList { uint values[]; } card_list;
 layout(set=3,binding=2,std430) readonly buffer CardTypes { CardType values[]; } card_types;
+layout(set=3,binding=3,std430) readonly buffer CardRanges { uvec4 values[]; } card_ranges;
 layout(push_constant) uniform CardPush { uint pass_index; uint type_id; uint list_offset; } card_push;
 uint foliage_hash(uint x) {
     x ^= x >> 16u; x *= 0x7feb352du;

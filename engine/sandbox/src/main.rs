@@ -1770,6 +1770,7 @@ mod tests {
                     foliage_candidates: 0,
                     foliage_dropped: 0,
                     foliage_instances: 0,
+                    foliage_draw_calls: 0,
                 },
                 ..FrameProfile::default()
             };

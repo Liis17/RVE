@@ -83,7 +83,7 @@ impl CullPipelines {
 pub(crate) struct CullBuffers {
     _pool: OwnedDescriptorPool,
     set: vk::DescriptorSet,
-    pub(super) buffers: Vec<DeviceBuffer>,
+    pub(crate) buffers: Vec<DeviceBuffer>,
     counters: HostBuffer,
 }
 impl CullBuffers {
@@ -241,8 +241,15 @@ impl CullPipelines {
         for ty in types {
             type_params[ty.id as usize] = TypeGpu::new(ty, wind);
         }
-        // Placeholder geometry until model parts are resolved; one command per type.
-        let parts: Vec<[u32; 4]> = (0..TYPE_COUNT as u32).map(|id| [0, 0, 0, id]).collect();
+        // Cards share crossed-quad geometry; mesh parts remain unresolved.
+        let parts: Vec<[u32; 4]> = (0..TYPE_COUNT as u32)
+            .map(|id| {
+                let card = types
+                    .iter()
+                    .any(|ty| ty.id as u32 == id && ty.kind == Some(super::FoliageKind::Card));
+                [if card { 12 } else { 0 }, 0, 0, id]
+            })
+            .collect();
         let counts = buffers.counters.read_bytes(buffer_sizes(TYPE_COUNT)[3])?;
         let total_offset = MAX_PASSES * TYPE_COUNT * 16;
         let completed =

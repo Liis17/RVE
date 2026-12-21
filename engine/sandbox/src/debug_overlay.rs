@@ -21,6 +21,8 @@ const FPS_GRAPH_FLOOR: f32 = 60.0;
 const GLYPH_SIZE: f32 = 8.0;
 const LARGE_SCALE: f32 = 4.0;
 const TEXT_SCALE: f32 = 2.0;
+// Keep the draw counters within the default 720px window.
+const DRAW_TEXT_SCALE: f32 = 1.75;
 const MARGIN: f32 = 8.0;
 const PADDING: f32 = 8.0;
 const LINE_GAP: f32 = 4.0;
@@ -415,7 +417,7 @@ fn build_panel(out: &mut Vec<OverlayVertex>, metrics: &Metrics, cpu_name: &str, 
     for (index, label) in DrawStats::LABELS.iter().enumerate() {
         cpu.text(
             &count_text(label, draws.map(|values| values[index])),
-            TEXT_SCALE,
+            DRAW_TEXT_SCALE,
         );
     }
     let gpu_left = cpu.right + PROFILE_COLUMN_GAP;

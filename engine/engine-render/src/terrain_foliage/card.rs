@@ -1,14 +1,14 @@
-//! Card draw shader ABI. Graphics recording is connected separately.
+//! Card draw shader ABI shared by scene and shadow recording.
 use super::FoliageType;
-/// Set 3: candidates, pass list, card types (indexed by type id).
-pub const STORAGE_BINDINGS: [u32; 3] = [0, 1, 2];
+/// Set 3: candidates, pass list, card types and GPU cull ranges.
+pub const STORAGE_BINDINGS: [u32; 4] = [0, 1, 2, 3];
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PushConstants {
     /// Cascade/local layer for shadow variants; zero for the main view.
     pub pass_index: u32,
     pub type_id: u32,
-    /// Offset in u32 elements; indirect first_instance must be zero.
+    /// Index of the GPU cull range; indirect first_instance must be zero.
     pub list_offset: u32,
 }
 #[repr(C)]
@@ -45,7 +45,7 @@ mod tests {
     use std::mem::offset_of;
     #[test]
     fn draw_shader_layout() {
-        assert_eq!(STORAGE_BINDINGS, [0, 1, 2]);
+        assert_eq!(STORAGE_BINDINGS, [0, 1, 2, 3]);
         assert_eq!(size_of::<PushConstants>(), 12);
         assert_eq!(offset_of!(PushConstants, type_id), 4);
         assert_eq!(offset_of!(PushConstants, list_offset), 8);

@@ -36,7 +36,7 @@ layout(location=13) flat out uint out_stable_id;
 layout(location=14) flat out uint out_type;
 invariant gl_Position;
 void main() {
-    FoliageInstance inst = card_candidates.values[card_list.values[card_push.list_offset + uint(gl_InstanceIndex)]];
+    FoliageInstance inst = card_candidates.values[card_list.values[card_ranges.values[card_push.list_offset].y + uint(gl_InstanceIndex)]];
     CardType ty = card_types.values[card_push.type_id];
     vec2 xz = unpackSnorm2x16(inst.normal);
     vec3 normal = normalize(vec3(xz.x, sqrt(max(0.0, 1.0-dot(xz,xz))), xz.y));
