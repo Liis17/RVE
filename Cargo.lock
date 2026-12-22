@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.40.0"
+version = "0.40.1"
 dependencies = [
  "engine-console",
  "engine-files",
@@ -4059,7 +4059,7 @@ dependencies = [
 
 [[package]]
 name = "rve-sdk"
-version = "0.32.0"
+version = "0.33.0"
 
 [[package]]
 name = "rve-server"

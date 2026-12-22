@@ -461,6 +461,8 @@ impl<'a> AbiCallContext<'a> {
             gamepad_set_trigger_effect: Some(host_gamepad_set_trigger_effect),
             gamepad_play_preset: Some(host_gamepad_play_preset),
             gamepad_stop_preset: Some(host_gamepad_stop_preset),
+            scene_wind: Some(host_scene_wind),
+            scene_set_wind: Some(host_scene_set_wind),
         }
     }
 
@@ -5215,6 +5217,59 @@ impl OwnedAbiParams {
 
 #[cfg(test)]
 mod component_tests;
+
+unsafe extern "C" fn host_scene_wind(ctx: *mut c_void, out: *mut rve_sdk::abi::RveWind) -> bool {
+    guarded(ctx, false, |context| {
+        if out.is_null() {
+            return false;
+        }
+        let Ok(wind) = context.transaction.wind() else {
+            return false;
+        };
+        // SAFETY: the guest provides a writable output for this synchronous call.
+        unsafe {
+            *out = rve_sdk::abi::RveWind {
+                direction: wind.direction,
+                strength: wind.strength,
+                gust_strength: wind.gust_strength,
+                gust_frequency: wind.gust_frequency,
+            };
+        }
+        true
+    })
+}
+unsafe extern "C" fn host_scene_set_wind(
+    ctx: *mut c_void,
+    mask: u32,
+    update: *const rve_sdk::abi::RveWind,
+) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        if update.is_null() || mask & !15 != 0 {
+            return RveStatus::Error as u32;
+        }
+        // SAFETY: the guest provides a readable update for this synchronous call.
+        let update = unsafe { *update };
+        let Ok(mut wind) = context.transaction.wind() else {
+            return RveStatus::Error as u32;
+        };
+        if mask & 1 != 0 {
+            wind.direction = update.direction;
+        }
+        if mask & 2 != 0 {
+            wind.strength = update.strength;
+        }
+        if mask & 4 != 0 {
+            wind.gust_strength = update.gust_strength;
+        }
+        if mask & 8 != 0 {
+            wind.gust_frequency = update.gust_frequency;
+        }
+        match context.transaction.stage_wind(wind) {
+            Ok(()) => RveStatus::Ok as u32,
+            Err(_) => RveStatus::Error as u32,
+        }
+    })
+}
 
 #[cfg(test)]
 mod tests {

@@ -8,6 +8,45 @@ Object IDs locate scene objects. Handles refer to particular instances. The loca
 
 ## Reference
 
+### Scene wind
+
+Access runtime wind through `Context::scene(&self) -> scene::Scene<'_>`.
+Types live in `rve_sdk::scene`.
+
+```rust
+pub struct Wind {
+    pub direction: f32,
+    pub strength: f32,
+    pub gust_strength: f32,
+    pub gust_frequency: f32,
+}
+pub struct WindUpdate {
+    pub direction: Option<f32>,
+    pub strength: Option<f32>,
+    pub gust_strength: Option<f32>,
+    pub gust_frequency: Option<f32>,
+}
+impl scene::Scene<'_> {
+    pub fn wind(&self) -> Wind;
+    pub fn set_wind(&self, update: WindUpdate) -> Result<(), scene::Error>;
+}
+```
+
+`wind()` reads the current scene including changes staged by this callback.
+`direction` is clockwise from +Z in degrees, accepts any finite value and wraps
+into `[0, 360)`. `strength` is metres per second in `0..=50`.
+`gust_strength` is a fraction in `0..=1`; `gust_frequency` is Hz in `0..=4`.
+All values must be finite. Scene defaults are `0`, `0`, `0`, `0.5` respectively;
+scene settings may override these. `WindUpdate::default()` has all fields `None`:
+omitted fields keep their current values, and an empty update is a no-op.
+
+`set_wind` returns `Ok(())` after staging the entire validated update.
+`Error::Rejected` means invalid values, no active world, or a phase that disallows
+writes. No fields change on rejection. `Error::Unavailable` means the host callback
+is absent. Both errors implement `Display` and `std::error::Error`.
+A later callback failure rolls back the staged change. `wind()` panics if its host
+callback or active world is unavailable. Scene access is valid only during a script callback.
+
 ### Transform
 
 Local transform exposed to a guest script. Rotation is in degrees.
@@ -1086,6 +1125,59 @@ pub fn enabled(&self) -> bool;
 
 ## Examples
 
+### Minimal wind script
+
+Put this in `Scripts/src/lib.rs` of the script crate described in
+[Getting started](getting-started.md), build the scripts and attach `WindStarter`
+as a heavy script to an object in the scene.
+
+```rust
+use rve_sdk::{Context, Params, Script};
+use rve_sdk::scene::WindUpdate;
+struct WindStarter;
+impl Script for WindStarter {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        ctx.scene().set_wind(WindUpdate {
+            strength: Some(5.0), ..Default::default()
+        }).expect("valid wind update");
+        ctx.log_info(format!("Wind: {:?}", ctx.scene().wind()));
+    }
+}
+fn create(_: &Params) -> Result<Box<dyn Script>, String> { Ok(Box::new(WindStarter)) }
+rve_sdk::export_scripts! { "WindStarter" => create }
+```
+
+### Timed gusts
+
+Use this alternative `Scripts/src/lib.rs`, build and attach `TimedGusts` as a heavy
+script. A repeating timer alternates gust intensity every three seconds while
+preserving the scene's direction and frequency.
+
+```rust
+use rve_sdk::{Context, Params, Script};
+use rve_sdk::scene::WindUpdate;
+struct TimedGusts { strong: bool }
+impl Script for TimedGusts {
+    fn on_start(&mut self, ctx: &mut Context<'_>) {
+        ctx.schedule(3.0, Some(3.0), "gust").expect("valid timer");
+    }
+    fn on_timer(&mut self, ctx: &mut Context<'_>, tag: &str) {
+        if tag != "gust" { return; }
+        self.strong = !self.strong;
+        if let Err(error) = ctx.scene().set_wind(WindUpdate {
+            strength: Some(if self.strong { 12.0 } else { 3.0 }),
+            gust_strength: Some(if self.strong { 0.8 } else { 0.1 }),
+            ..Default::default()
+        }) { ctx.log_info(error.to_string()); }
+    }
+}
+fn create(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(TimedGusts { strong: false }))
+}
+rve_sdk::export_scripts! { "TimedGusts" => create }
+```
+
+
 Use the [Probe crate](getting-started.md) and replace its entire `impl Script for Probe` in `Scripts/src/lib.rs` with either implementation. Keep the factory, imports and export.
 
 ```rust
@@ -1166,6 +1258,11 @@ impl Script for Probe {
 ```
 
 ## Pitfalls
+
+Runtime wind changes are not saved, reset when the scene changes and are not
+synchronized over the network. Guests built with ABI 34 require a new host:
+older hosts reject them during loading. The new host still accepts guests with
+ABI 3 through 33.
 
 After destruction, reacquire the object by ID. Copying a world position into a local transform requires an untransformed parent or conversion to parent space.
 

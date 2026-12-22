@@ -1193,6 +1193,8 @@ fn sdk_module() -> &'static RveModule {
         "StaleScriptRefProbe" => stale_script_ref_factory,
         "ScriptRefProbe" => script_ref_probe_factory,
         "PlatformProbe" => platform_probe_factory,
+        "WindProbe" => wind_probe_factory,
+        "WindRollbackProbe" => wind_rollback_probe_factory,
         "QuitProbe" => quit_probe_factory {
             fail_after_quit: bool = false,
         },
@@ -7121,5 +7123,115 @@ fn abi_v30_acoustic_callbacks_match_lua_behavior() {
         host.drain_events()
             .iter()
             .all(|event| event.level != ScriptEventLevel::Warn)
+    );
+}
+
+struct WindProbe;
+fn wind_probe_factory(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(WindProbe))
+}
+impl Script for WindProbe {
+    fn on_update(&mut self, ctx: &mut Context<'_>, _: f32) {
+        use rve_sdk::scene::{Error, WindUpdate};
+        let scene = ctx.scene();
+        assert_eq!(scene.wind().gust_frequency, 0.5);
+        scene
+            .set_wind(WindUpdate {
+                direction: Some(-90.0),
+                strength: Some(5.0),
+                ..Default::default()
+            })
+            .unwrap();
+        scene
+            .set_wind(WindUpdate {
+                gust_strength: Some(1.0),
+                gust_frequency: Some(4.0),
+                ..Default::default()
+            })
+            .unwrap();
+        let before = scene.wind();
+        assert_eq!(before.direction, 270.0);
+        assert_eq!(before.strength, 5.0);
+        assert_eq!(before.gust_strength, 1.0);
+        assert_eq!(before.gust_frequency, 4.0);
+        for field in 0..4 {
+            let mut invalid = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+            if field != 0 {
+                invalid.extend([-1.0, [0.0, 50.01, 1.01, 4.01][field]]);
+            }
+            for value in invalid {
+                let mut patch = WindUpdate {
+                    direction: Some(180.0),
+                    ..Default::default()
+                };
+                match field {
+                    0 => patch.direction = Some(value),
+                    1 => patch.strength = Some(value),
+                    2 => patch.gust_strength = Some(value),
+                    _ => patch.gust_frequency = Some(value),
+                }
+                assert_eq!(scene.set_wind(patch), Err(Error::Rejected));
+                assert_eq!(scene.wind(), before);
+            }
+        }
+        scene.set_wind(WindUpdate::default()).unwrap();
+        assert_eq!(scene.wind(), before);
+    }
+}
+#[test]
+fn abi34_wind_read_partial_update_and_atomic_validation() {
+    let _guard = test_lock();
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+    let mut world = world("[[objects]]\nid='wind'\n[[objects.heavy_scripts]]\nname='WindProbe'");
+    let library = library();
+    let mut host = load_host(&world, &library);
+    host.update(&mut world, 0.1, ScriptTime::default());
+    let events = host.drain_events();
+    assert!(
+        events
+            .iter()
+            .all(|event| event.level != ScriptEventLevel::Error),
+        "{events:?}"
+    );
+    assert_eq!(
+        world.wind(),
+        engine_scene::SceneWind {
+            direction: 270.0,
+            strength: 5.0,
+            gust_strength: 1.0,
+            gust_frequency: 4.0
+        }
+    );
+}
+
+struct WindRollbackProbe;
+fn wind_rollback_probe_factory(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(WindRollbackProbe))
+}
+impl Script for WindRollbackProbe {
+    fn on_update(&mut self, ctx: &mut Context<'_>, _: f32) {
+        ctx.scene()
+            .set_wind(rve_sdk::scene::WindUpdate {
+                strength: Some(25.0),
+                ..Default::default()
+            })
+            .unwrap();
+        panic!("wind rollback probe");
+    }
+}
+#[test]
+fn abi34_wind_callback_failure_rolls_back() {
+    let _guard = test_lock();
+    let mut world =
+        world("[[objects]]\nid='wind'\n[[objects.heavy_scripts]]\nname='WindRollbackProbe'");
+    let before = world.wind();
+    let library = library();
+    let mut host = load_host(&world, &library);
+    host.update(&mut world, 0.1, ScriptTime::default());
+    assert_eq!(world.wind(), before);
+    assert!(
+        message_list(&mut host)
+            .iter()
+            .any(|message| message.contains("wind rollback probe"))
     );
 }
