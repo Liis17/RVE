@@ -3560,7 +3560,7 @@ fn show_volumetric_fog(
                         " m",
                     ));
                     ui.label("Noise strength")
-                        .on_hover_text("0 — однородный туман без видимого движения");
+                        .on_hover_text("0 — без клубов и видимого движения");
                     responses.push(slider(
                         ui,
                         egui::Slider::new(&mut value.noise_strength, 0.0..=1.0),

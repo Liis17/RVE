@@ -394,7 +394,7 @@ fn main() {
                 MAX_LOCAL_SHADOW_LAYERS.to_string(),
             );
         }
-        if name == "fog.frag" {
+        if matches!(name, "fog.frag" | "fog_resolve.frag") {
             shader_options.defines.extend([
                 ("MAX_FOG_VOLUMES".to_owned(), MAX_FOG_VOLUMES.to_string()),
                 (

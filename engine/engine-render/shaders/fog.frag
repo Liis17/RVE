@@ -1,7 +1,7 @@
 #version 450
 
 // Raymarching одного объёма тумана в уменьшенном разрешении. Луч идёт от near-плоскости камеры через
-// бокс до ближайшей непрозрачной поверхности. Выход: rgb — рассеянный свет, a — пропускание фона.
+// бокс до ближайшей непрозрачной поверхности или дальней плоскости. Выход: rgb — рассеянный свет, a — пропускание фона.
 
 layout(location = 0) out vec4 out_color;
 
@@ -282,9 +282,8 @@ void main() {
     float start = max(max(near_planes.x, max(near_planes.y, near_planes.z)), 0.0);
     float end = min(far_planes.x, min(far_planes.y, far_planes.z));
     float depth = texelFetch(depth_image, pixel, 0).r;
-    if (depth < 1.0) {
-        end = min(end, dot(unproject(ndc, depth) - origin, direction));
-    }
+    // Без геометрии глубина равна единице: луч кончается на дальней плоскости, как и сама сцена.
+    end = min(end, dot(unproject(ndc, depth) - origin, direction));
     out_color = vec4(0.0, 0.0, 0.0, 1.0);
     if (end <= start) {
         return;

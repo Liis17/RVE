@@ -377,7 +377,7 @@ Fills a box centered on the object. The object's rotation and scale affect the b
 | `density` | number | 0.15 | Nonnegative light extinction per meter |
 | `opacity` | number | 1 | Largest share of the background the fog can cover, 0–1 |
 | `noise_scale` | number | 3 | Billow size in meters, at least 0.01 |
-| `noise_strength` | number | 0.6 | Noise contrast 0–1. Zero gives uniform fog |
+| `noise_strength` | number | 0.6 | Noise contrast 0–1. Zero removes the billows |
 | `wind` | vec3 | [0.3,0,0.1] | Billow velocity along world axes in meters per second |
 | `turbulence` | number | 0.1 | Nonnegative speed of shape changes in meters per second |
 | `scattering` | number | 0.5 | Nonnegative brightness of sun and local light inside the fog |

@@ -8,7 +8,7 @@ Add a `volumetric_fog` [component](../scenes/components.md#volumetric_fog) to an
 
 `density` and `opacity` are different controls. Density is the light extinction per meter. The background seen through `d` meters of uniform fog keeps `exp(-density * d)` of its light, so 0.15 hides about 78% behind 10 meters. Opacity limits the final coverage. At 0.6 even an endless fog layer leaves at least 40% of the background visible.
 
-Animation comes from noise. `wind` moves the billows in world axes, `turbulence` changes their shape and `noise_strength` sets their contrast. With `noise_strength = 0` the fog is uniform and movement is invisible. Fog follows scene time, so it stops when the time scale is 0.
+Animation comes from noise. `wind` moves the billows in world axes, `turbulence` changes their shape and `noise_strength` sets their contrast. With `noise_strength = 0` there are no billows and movement is invisible. `edge_softness` and `height_falloff` still shape the density. Fog follows scene time, so it stops when the time scale is 0.
 
 Fog receives environment light at every quality level. The directional light reaches all levels, its shadows require Medium or High. Point and spot lights illuminate fog only at High.
 
@@ -22,7 +22,9 @@ All component fields, defaults and limits are listed in the [component catalog](
 |---|---|---|---|---|---|
 | Low | Quarter width and height | 12 | One layer | No | No |
 | Medium | Half width and height | 24 | Two layers | Yes | No |
-| High | Half width and height | 48 | Two layers | Yes | Yes, with their shadows |
+| High | Half width and height | 48 | Two layers | Yes | Up to 16 per screen region, with their shadows |
+
+When more than 16 local lights reach one screen region and depth range, fog uses those that contribute most at the camera position. Meshes can still receive the others.
 
 Resolution is relative to the camera's rendered image, after `render_scale`. All visible volumes of a view share one resolution. It is chosen by the best level among them, so one visible High volume makes Low volumes render at half resolution too. `receive_shadows = false` disables shadows of all lights inside that volume.
 
@@ -196,6 +198,7 @@ impl Script for Probe {
 
 - Cost grows with the screen area covered by fog and with the number of overlapping volumes. A camera inside a volume pays for the whole image. Prefer one large volume to several overlapping ones.
 - One view draws at most 16 volumes. When more are visible, the nearest ones are kept.
+- Fog ends at the camera's far plane together with the scene. Raise `far` in the [camera settings](cameras.md) if a distant volume is cut off.
 - Transparent meshes do not hide fog. Glass in front of a volume is fogged as if it stood behind it. Particles are drawn over fog.
 - Fog has no motion vectors. Fast billows can leave trails with `taa`, `fsr` or `dlss`.
 - Thin boxes and very dense fog need more ray steps. If banding appears, raise the quality, increase `edge_softness` or lower `density`.

@@ -11,7 +11,7 @@ const FOG_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fog.frag.spv
 const FOG_BLUR_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fog_blur.frag.spv"));
 const FOG_COMPOSITE_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/fog_composite.frag.spv"));
-/// `uvec4`: индекс объёма, делитель и размер уменьшенной цели.
+/// `uvec4`: индекс объёма (у увеличения — их число), делитель и размер уменьшенной цели.
 const FOG_PUSH_CONSTANTS_SIZE: usize = 16;
 /// Делитель выделенной цели: наибольшее разрешение среди уровней качества.
 const FOG_TARGET_DIVISOR: u32 = 2;
@@ -394,7 +394,7 @@ pub(crate) fn record_fog(
         vk::AttachmentLoadOp::LOAD,
     );
     bind(fog.blurred_set);
-    draw(pipelines.composite, 0, composite);
+    draw(pipelines.composite, plan.rects.len(), composite);
     // SAFETY: this matches the composite cmd_begin_rendering call.
     unsafe { device.cmd_end_rendering(command_buffer) };
     mark_pass(
