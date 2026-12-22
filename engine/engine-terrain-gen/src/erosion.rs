@@ -872,3 +872,7 @@ mod tests {
         assert!(quantize_height(f64::NAN, 0.01).is_err());
     }
 }
+
+#[path = "generate.rs"]
+mod generate;
+pub use generate::Progress;

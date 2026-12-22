@@ -12,3 +12,7 @@ pub(crate) use settings::{image_size, range};
 
 mod erosion;
 pub use erosion::{Coarse, Draft, ITERATION_RADIUS, Plan, Tile, prepare};
+
+mod rules;
+pub use erosion::Progress;
+pub use rules::{apply_foliage, apply_layers};

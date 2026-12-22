@@ -4,6 +4,9 @@ use engine_terrain_gen::{BaseSettings, GeneratorSettings, Grid, Heightmap, prepa
 use std::{fs, io::BufWriter, sync::atomic::AtomicBool, time::Instant};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--full") {
+        return full(&args[1..]);
+    }
     if !(2..=4).contains(&args.len()) {
         return Err("usage: preview <grid-side> [settings-file] <output.png>".into());
     }
@@ -114,6 +117,134 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         BufWriter::new(fs::File::create(
             &args[if args.len() >= 3 { 2 } else { 1 }],
         )?),
+        n as u32,
+        n as u32,
+    );
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(&pixels)?;
+    Ok(())
+}
+
+// Full production path, measured externally for peak resident memory.
+fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use engine_terrain::{TerrainFoliageType, TerrainLayer};
+    use engine_terrain_gen::{FoliageRule, LayerRule};
+    if args.len() != 3 {
+        return Err("usage: preview --full <side> <default|mountains> <layers.png>".into());
+    }
+    let side: u32 = args[0].parse()?;
+    let mut settings = GeneratorSettings {
+        grid: Some(Grid {
+            origin: [0, 0],
+            size: [side, side],
+        }),
+        ..Default::default()
+    };
+    if args[1] == "mountains" {
+        if let BaseSettings::Noise(n) = &mut settings.base {
+            n.ridges = 0.6;
+        }
+    } else if args[1] != "default" {
+        return Err("unknown preset".into());
+    }
+    settings.layers = vec![
+        LayerRule::default(),
+        LayerRule {
+            layer: 1,
+            slope: [20.0, 90.0],
+            slope_falloff: 8.0,
+            ..Default::default()
+        },
+        LayerRule {
+            layer: 2,
+            height: [80.0, 1000000.0],
+            height_falloff: 30.0,
+            ..Default::default()
+        },
+        LayerRule {
+            layer: 3,
+            slope: [45.0, 90.0],
+            slope_falloff: 10.0,
+            ..Default::default()
+        },
+    ];
+    settings.foliage = vec![
+        FoliageRule {
+            r#type: 0,
+            slope: [0.0, 25.0],
+            coverage: 0.5,
+            patch_size: 12.0,
+            ..Default::default()
+        },
+        FoliageRule {
+            r#type: 1,
+            height: [-1000000.0, 40.0],
+            slope: [0.0, 15.0],
+            coverage: 0.3,
+            patch_size: 20.0,
+            ..Default::default()
+        },
+    ];
+    let mut desc = TerrainDesc::new(
+        (0..4)
+            .map(|id| TerrainLayer::new(id, format!("layer{id}"), "ground.png"))
+            .collect(),
+    );
+    desc.foliage_types = vec![
+        TerrainFoliageType::new(0, "grass"),
+        TerrainFoliageType::new(1, "flowers"),
+    ];
+    let p = prepare(settings, desc, None)?;
+    let start = Instant::now();
+    let mut stage = "draft";
+    let mut mark = start;
+    let terrain = p.generate(
+        std::thread::available_parallelism()?.get(),
+        |v| {
+            if v.stage != stage {
+                eprintln!("{stage}: {:.3}s", mark.elapsed().as_secs_f64());
+                stage = v.stage;
+                mark = Instant::now();
+            }
+        },
+        &AtomicBool::new(false),
+    )?;
+    eprintln!(
+        "{stage}: {:.3}s; total: {:.3}s",
+        mark.elapsed().as_secs_f64(),
+        start.elapsed().as_secs_f64()
+    );
+    let mut bytes = 0usize;
+    for (_, c) in terrain.chunks() {
+        bytes += c.encode()?.len();
+    }
+    eprintln!(
+        "encoded total: {bytes}; mean: {:.1}",
+        bytes as f64 / terrain.chunks().len() as f64
+    );
+    let n = side as usize * 256 + 1;
+    let colors = [
+        [80.0, 135.0, 55.0],
+        [125.0, 112.0, 87.0],
+        [225.0, 225.0, 220.0],
+        [70.0, 70.0, 80.0],
+    ];
+    let mut pixels = Vec::with_capacity(n * n * 3);
+    for z in 0..n {
+        for x in 0..n {
+            let weights = terrain.layer_weights_at(x as i64, z as i64).unwrap();
+            let rgb: [u8; 3] = std::array::from_fn(|channel| {
+                weights
+                    .iter()
+                    .map(|w| colors[w.layer_id as usize][channel] * f64::from(w.weight) / 255.0)
+                    .sum::<f64>() as u8
+            });
+            pixels.extend_from_slice(&rgb);
+        }
+    }
+    let mut encoder = png::Encoder::new(
+        BufWriter::new(fs::File::create(&args[2])?),
         n as u32,
         n as u32,
     );

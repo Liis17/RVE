@@ -2,7 +2,7 @@
 
 Parent: [[Index]]
 
-`engine/engine-terrain-gen` 0.1.0 — CPU-вычисления без сцены, GPU и окна. Потребителей пока нет; эрозия реализована; применение правил пока отсутствует.
+`engine/engine-terrain-gen` 0.1.0 — CPU-вычисления без сцены, GPU и окна. Потребителей пока нет; эрозия, применение правил и сборка Terrain реализованы.
 Зависимости: engine-terrain, engine-files, serde, toml, png. Версия доступна как `VERSION`.
 
 ## Контракты
@@ -32,3 +32,15 @@ Step one uses internal 8x8-chunk windows with 256-vertex halos and ceil(coarse_i
 Cubic B-spline level transitions add the previous height delta to the new base. The step-four delta receives a separable [1,4,1]/6 filter before sampling to suppress modulation of diagonal one-cell channels. Linear continuation at field edges preserves affine deltas through filtering and interpolation. The delta filter leaves coarse heights unchanged; erosion coefficients are unchanged. Ridge noise rounds abs(n) with sqrt(n*n+epsilon*epsilon)-epsilon; epsilon scales with octave frequency, cell size and warp to cover at least six full-step vertices. Initialization computes independent heights in scoped threads. Scoped threads divide rows; each output cell has one writer. Local passes have no window-wide reductions. Talus tangent uses a rational continued fraction, tested for relative error below 2e-6 over 5..85 degrees. Final quantization uses `engine_terrain::quantize_height`, rejecting nonfinite heights and overflow. AtomicBool cancellation returns an error. Progress is monotonic within each call.
 
 `cargo run --release -p engine-terrain-gen --example preview -- <side> [settings-file] <output.png>` writes height-tinted hillshade and prints the step-four fraction of interior vertices below 0.2 degrees, coarse/fine stage durations and an array memory estimate. The example also prints the step-sixteen draft duration. The library does not read environment variables or print timings. With a settings file, an optional final output path writes a logarithmic step-four drainage-area map. Heightmap paths in the example are relative to its working directory.
+
+## Rules and assembly
+
+`Plan::generate(threads, progress, cancel)` returns a validated Terrain declaring the prepared grid. `Progress` reports draft, coarse and chunks with a monotonic fraction. `generate_with_chunks` consumes exact previews from the same plan: cached windows skip fine generation, cached chunks skip assembly inside partially cached windows. Callers invalidate previews when inputs change. Generation keeps one eight-by-eight fine window and its quantized halo at a time, not a second full-resolution height grid.
+
+`Plan::chunks(coarse, rect, threads, progress, cancel)` produces an exact full-resolution preview with layers and foliage. Assembly uses scoped threads in deterministic coordinate order. `draft_chunks` and `draft_chunks_rect` return step-sixteen chunks in a local reduced coordinate grid starting at zero; position them at the source rectangle origin with sixteen times the source cell spacing. Padding continues the actual terrain edge; foliage is empty. Reduced cell spacing exceeds the regular manifest limit, so these previews return chunk vectors rather than Terrain.
+
+Rules are validated against the descriptor before generation or repainting. Layers use central differences of quantized heights and tangent comparisons (90 degrees has no upper bound), smooth inward falloffs, seed-based boundary erosion and strength. Later rules overlay earlier ones; uncovered weight belongs to the first rule. Without rules the lowest layer id is used. Stable largest-remainder rounding produces exactly 255 total weight with at most eight palette entries. Foliage uses the mean and gradient of the four cell corners; the last matching rule wins. Coverage zero/one is exact, intermediate coverage thresholds smooth seed-based patch noise.
+
+`apply_layers` and `apply_foliage` accept current Terrain heights, settings and cancellation and return a new validated Terrain. Heights and the other component remain unchanged. Sparse terrain uses canonical global samples and continues the nearest available boundary when a neighbor is absent; coordinate order resolves distance ties. Shared vertices receive identical results.
+
+`preview --full <side> <default|mountains> <layers.png>` runs full generation with four layer and two foliage rules, prints stage durations and total/mean encoded sizes, and writes layer colors. Mountains selects ridges 0.6; other relief settings are unchanged. Measure peak resident memory from the parent process.
