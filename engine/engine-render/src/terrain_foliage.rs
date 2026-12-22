@@ -8,6 +8,7 @@ pub(crate) mod mesh;
 pub(crate) mod mesh_gpu;
 pub mod scatter;
 pub mod wind;
+use crate::terrain::{TerrainHeightRange, terrain_height_pyramid};
 use crate::{Frustum, RenderError, TerrainChunkData};
 
 pub const CANDIDATE_BUDGET: u32 = 1_048_576;
@@ -154,12 +155,12 @@ pub fn radius(ty: &FoliageType, wind: Wind) -> f32 {
         + ty.wind_bend * wind.strength * (1. + wind.gust_strength)
 }
 /// Published chunk input for tile selection. The foliage map stays on the GPU;
-/// only its 64 type masks and the existing bordered heights are needed here.
+/// only its 64 type masks and the height range of each tile are needed here.
 #[derive(Clone, Copy)]
-pub struct TileSource<'a> {
+pub(crate) struct TileSource<'a> {
     pub coord: [i32; 2],
     pub masks: &'a [[u64; 4]; 64],
-    pub heights_q: &'a [i32],
+    pub height_ranges: &'a [TerrainHeightRange],
 }
 
 /// CPU reference convenience wrapper for callers holding complete chunk data.
@@ -174,23 +175,28 @@ pub fn select_tiles(
     wind: Wind,
 ) -> Vec<Tile> {
     let masks: Vec<_> = chunks.iter().map(|(_, c)| tile_masks(c.foliage)).collect();
+    let pyramids: Vec<_> = chunks
+        .iter()
+        .map(|(_, c)| terrain_height_pyramid(c.heights_q).expect("bordered chunk heights"))
+        .collect();
     let sources: Vec<_> = chunks
         .iter()
         .zip(&masks)
-        .map(|((coord, c), masks)| TileSource {
+        .zip(&pyramids)
+        .map(|(((coord, _), masks), pyramid)| TileSource {
             coord: *coord,
             masks,
-            heights_q: c.heights_q,
+            height_ranges: pyramid.tile_ranges(),
         })
         .collect();
     select_tiles_from_masks(&sources, types, cell_size, height_step, origin, eye, wind)
 }
 
 /// Selects published tiles without reading or retaining the CPU foliage map.
-/// Sorting never depends on input chunk iteration order. Heights are sampled only
-/// for tiles whose drawable types intersect the camera distance circle.
+/// Sorting never depends on input chunk iteration order. Heights come from the
+/// ranges computed once at publication, so per-frame work never scans vertices.
 #[allow(clippy::too_many_arguments)]
-pub fn select_tiles_from_masks(
+pub(crate) fn select_tiles_from_masks(
     chunks: &[TileSource<'_>],
     types: &[FoliageType],
     cell_size: f32,
@@ -240,15 +246,9 @@ pub fn select_tiles_from_masks(
             if d > distance * distance {
                 continue;
             }
-            bounds[0][1] = f32::INFINITY;
-            bounds[1][1] = f32::NEG_INFINITY;
-            for z in z0..=z0 + 32 {
-                for x in x0..=x0 + 32 {
-                    let h = origin[1] + chunk.heights_q[(z + 1) * 259 + x + 1] as f32 * height_step;
-                    bounds[0][1] = bounds[0][1].min(h);
-                    bounds[1][1] = bounds[1][1].max(h);
-                }
-            }
+            let range = chunk.height_ranges[index];
+            bounds[0][1] = origin[1] + range.min_q as f32 * height_step;
+            bounds[1][1] = origin[1] + range.max_q as f32 * height_step;
             bounds[0] = bounds[0].map(|v| v - r);
             bounds[1] = bounds[1].map(|v| v + r);
             out.push(Tile {
@@ -588,7 +588,7 @@ mod tests {
     }
     #[test]
     fn published_masks_select_without_map() {
-        let heights = vec![7; 259 * 259];
+        let heights = [TerrainHeightRange { min_q: 7, max_q: 7 }; 64];
         let mut masks = [[0; 4]; 64];
         masks[0][0] = 1;
         masks[1][1] = 1;
@@ -598,12 +598,12 @@ mod tests {
             TileSource {
                 coord: [1, 0],
                 masks: &masks,
-                heights_q: &heights,
+                height_ranges: &heights,
             },
             TileSource {
                 coord: [0, 0],
                 masks: &masks,
-                heights_q: &heights,
+                height_ranges: &heights,
             },
         ];
         let types = [ty(0), disabled];
@@ -625,13 +625,54 @@ mod tests {
     }
 
     #[test]
+    fn published_ranges_match_per_vertex_bounds() {
+        // Rough heights with spikes on an edge shared by two tiles and in the
+        // neighbour-only border, which belongs to no tile.
+        let mut heights: Vec<i32> = (0..259 * 259)
+            .map(|i| (hash(i as u32) % 4001) as i32 - 2000)
+            .collect();
+        heights[6 * 259 + 33] = 90_000;
+        heights[40] = -90_000;
+        let map = vec![[0, 255]; 256 * 256];
+        let origin = [-3.7, 11.3, 5.1];
+        let mut t = ty(0);
+        t.max_distance = 60.;
+        t.density = 4.;
+        let types = [t];
+        let (cell, step) = (0.25, 0.013);
+        let r = radius(&types[0], Wind::default());
+        let tiles = select_tiles(
+            &[([-1, 2], chunk(&heights, &map))],
+            &types,
+            cell,
+            step,
+            origin,
+            [-40., 0., 150.],
+            Wind::default(),
+        );
+        assert_eq!(tiles.len(), 64);
+        for tile in &tiles {
+            let (x0, z0) = (tile.index as usize % 8 * 32, tile.index as usize / 8 * 32);
+            let mut expected = [f32::INFINITY, f32::NEG_INFINITY];
+            for z in z0..=z0 + 32 {
+                for x in x0..=x0 + 32 {
+                    let h = origin[1] + heights[(z + 1) * 259 + x + 1] as f32 * step;
+                    expected = [expected[0].min(h), expected[1].max(h)];
+                }
+            }
+            assert_eq!(tile.bounds[0][1].to_bits(), (expected[0] - r).to_bits());
+            assert_eq!(tile.bounds[1][1].to_bits(), (expected[1] + r).to_bits());
+        }
+    }
+
+    #[test]
     fn rejected_masks_do_not_read_heights() {
         let mut masks = [[0; 4]; 64];
         masks[0][0] = 1;
         let sources = [TileSource {
             coord: [10, 10],
             masks: &masks,
-            heights_q: &[],
+            height_ranges: &[],
         }];
         let mut t = ty(0);
         t.max_distance = 1.;

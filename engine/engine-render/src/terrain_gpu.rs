@@ -639,7 +639,7 @@ impl Renderer {
                         .map(|(coord, chunk)| terrain_foliage::TileSource {
                             coord: *coord,
                             masks: &chunk._foliage_masks,
-                            heights_q: &chunk.heights_q,
+                            height_ranges: chunk.height_ranges.tile_ranges(),
                         })
                         .collect();
                     let tiles = terrain_foliage::select_tiles_from_masks(

@@ -514,6 +514,11 @@ pub(crate) fn terrain_height_pyramid(heights_q: &[i32]) -> Option<TerrainHeightP
 }
 
 impl TerrainHeightPyramid {
+    /// Row-major ranges of the 8x8 tiles of 32 cells, shared edges included.
+    pub(crate) fn tile_ranges(&self) -> &[TerrainHeightRange] {
+        &self.levels[2]
+    }
+
     fn node_range(&self, coord: [i32; 2], patch: TerrainPatch) -> Option<TerrainHeightRange> {
         if patch.side < 8
             || patch.side > TERRAIN_CHUNK_CELLS as u32
