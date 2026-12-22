@@ -43,6 +43,7 @@ fn hash(mut x: u64) -> u64 {
     x.wrapping_mul(0x94d049bb133111eb) ^ (x >> 31)
 }
 pub(super) fn route(f: &Field) -> Drainage {
+    let start = std::time::Instant::now();
     let n = f.h.len();
     let w = f.size[0];
     let mut d = Drainage {
@@ -57,10 +58,11 @@ pub(super) fn route(f: &Field) -> Drainage {
     for (i, seen) in seen.iter_mut().enumerate() {
         if i < w || i + w >= n || i % w == 0 || i % w + 1 == w {
             *seen = true;
-            heap.push(Reverse((key(f.h[i]), i)));
+            heap.push(Reverse((key(f.h[i]), key(f.h[i]), i)));
         }
     }
-    while let Some(Reverse((_, i))) = heap.pop() {
+    let flood = std::time::Instant::now();
+    while let Some(Reverse((_, _, i))) = heap.pop() {
         rank[i] = d.order.len();
         d.order.push(i);
         neighbors(i, f.size, |j, _| {
@@ -68,10 +70,11 @@ pub(super) fn route(f: &Field) -> Drainage {
                 seen[j] = true;
                 d.receiver[j] = i;
                 d.filled[j] = f.h[j].max(d.filled[i]);
-                heap.push(Reverse((key(d.filled[j]), j)));
+                heap.push(Reverse((key(d.filled[j]), key(f.h[j]), j)));
             }
         });
     }
+    let heap_time = flood.elapsed();
     for &i in &d.order {
         if d.receiver[i] == i {
             continue;
@@ -96,11 +99,31 @@ pub(super) fn route(f: &Field) -> Drainage {
             d.area[j] += d.area[i];
         }
     }
+    if std::env::var_os("RVE_EROSION_PROFILE").is_some() {
+        eprintln!(
+            "route step={} heap={:?} total={:?}",
+            f.step,
+            heap_time,
+            start.elapsed()
+        );
+    }
     d
 }
-pub(super) fn erode(f: &mut Field, s: &ErosionSettings, cell: f32) {
-    let d = route(f);
+pub(super) fn erode(f: &mut Field, s: &ErosionSettings, cell: f32, d: &Drainage) -> [f64; 2] {
+    let incision = std::time::Instant::now();
     let distance = cell * f.step as f32;
+    // Cut spill barriers along the acyclic receiver graph, never fill a basin
+    // with material that has not actually arrived from upstream.
+    let mut target = f.h.clone();
+    for &i in d.order.iter().rev() {
+        let j = d.receiver[i];
+        if i != j && d.filled[i] > f.h[i] {
+            target[j] = target[j]
+                .min(target[i] - distance * 0.005)
+                .max(f.h[j] - distance * 0.03 * s.strength as f32);
+        }
+    }
+    let mut removed = vec![0.0_f32; f.h.len()];
     for &i in &d.order {
         let j = d.receiver[i];
         if i == j {
@@ -108,18 +131,70 @@ pub(super) fn erode(f: &mut Field, s: &ErosionSettings, cell: f32) {
         }
         let diagonal = i % f.size[0] != j % f.size[0] && i / f.size[0] != j / f.size[0];
         let length = distance * if diagonal { 2.0_f32.sqrt() } else { 1.0 };
-        let a = (d.area[i] * distance * distance).sqrt();
-        let k = s.strength as f32 * s.rain as f32 * 0.09 * a / length;
-        let old = f.h[i];
-        // Implicit n=1 solve, downstream elevations already updated.
-        let cut = (old + k * f.h[j]) / (1.0 + k);
-        // Trapped sediment partly fills depressions; never raise above spill height.
-        f.h[i] = if old < f.h[j] {
-            old + (d.filled[i] - old).max(0.0) * 0.15 * s.strength as f32
-        } else {
-            cut
-        };
+        let slope = ((target[i] - target[j]) / length).max(0.0);
+        let a = d.area[i].sqrt();
+        let k = s.strength as f32 * s.rain as f32 * 0.09 * a * slope / (slope + 0.002);
+        let cut = ((target[i] + k * target[j]) / (1.0 + k)).min(target[i]);
+        removed[i] = (f.h[i] - cut).max(0.0);
+        target[i] = cut;
     }
+    // A normalized footprint widens incision with sqrt(catchment area).
+    // Scatter is deliberately serial: accumulation order is independent of threads.
+    let mut cuts: Vec<f32> = removed.iter().map(|v| v * 0.8).collect();
+    for (i, &cut) in removed.iter().enumerate() {
+        if cut == 0.0 {
+            continue;
+        }
+        let radius = (1.0 + d.area[i].sqrt() * 0.04).min(3.0);
+        let x = (i % f.size[0]) as isize;
+        let z = (i / f.size[0]) as isize;
+        let mut weight = 0.0;
+        for dz in -1_isize..=1 {
+            for dx in -1_isize..=1 {
+                if x + dx >= 0
+                    && z + dz >= 0
+                    && x + dx < f.size[0] as isize
+                    && z + dz < f.size[1] as isize
+                {
+                    weight += (radius + 1.0 - ((dx * dx + dz * dz) as f32).sqrt()).max(0.0);
+                }
+            }
+        }
+        for dz in -1_isize..=1 {
+            for dx in -1_isize..=1 {
+                if x + dx >= 0
+                    && z + dz >= 0
+                    && x + dx < f.size[0] as isize
+                    && z + dz < f.size[1] as isize
+                {
+                    let j = (z + dz) as usize * f.size[0] + (x + dx) as usize;
+                    cuts[j] +=
+                        cut * 0.2 * (radius + 1.0 - ((dx * dx + dz * dz) as f32).sqrt()).max(0.0)
+                            / weight;
+                }
+            }
+        }
+    }
+    let mut sediment = cuts.clone();
+    let mut budget = [0.0_f64; 2];
+    for (h, &cut) in f.h.iter_mut().zip(&cuts) {
+        budget[0] += cut as f64;
+        *h -= cut;
+    }
+    for &i in d.order.iter().rev() {
+        let j = d.receiver[i];
+        if i == j {
+            continue;
+        }
+        let slope = ((f.h[i] - f.h[j]) / distance).max(0.0);
+        let fraction = 0.01 / (1.0 + slope * 20.0);
+        let deposit = (sediment[i] * fraction).min((d.filled[i] - f.h[i]).max(0.0) * 0.02);
+        budget[1] += deposit as f64;
+        f.h[i] += deposit;
+        sediment[j] += sediment[i] - deposit;
+    }
+    let cut_time = incision.elapsed();
+    let hillslope = std::time::Instant::now();
     let talus = tan_degrees(s.talus_angle as f32) * distance;
     for i in 0..f.h.len() {
         let mut change = 0.0;
@@ -133,10 +208,45 @@ pub(super) fn erode(f: &mut Field, s: &ErosionSettings, cell: f32) {
         f.b[i] = f.h[i] + change;
     }
     std::mem::swap(&mut f.h, &mut f.b);
+    if std::env::var_os("RVE_EROSION_PROFILE").is_some() {
+        eprintln!(
+            "profile step={} erode={:?} hillslope={:?}",
+            f.step,
+            cut_time,
+            hillslope.elapsed()
+        );
+    }
+    budget
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flat_stays_flat_and_sediment_does_not_create_material() {
+        let mut f = Field::new([0, 0], [16, 16], 1);
+        f.h.fill(12.0);
+        let s = ErosionSettings::default();
+        let d = route(&f);
+        erode(&mut f, &s, 1.0, &d);
+        assert!(f.h.iter().all(|&h| h == 12.0));
+        for z in 0..17 {
+            for x in 0..17 {
+                f.h[z * 17 + x] = (x + z) as f32;
+            }
+        }
+        f.h[8 * 17 + 8] = -10.0;
+        for _ in 0..8 {
+            let before: f64 = f.h.iter().map(|&h| h as f64).sum();
+            let d = route(&f);
+            let [cut, deposited] = erode(&mut f, &s, 1.0, &d);
+            assert!(deposited <= cut + 0.001);
+            let after: f64 = f.h.iter().map(|&h| h as f64).sum();
+            assert!(
+                after <= before + 0.001,
+                "sediment created material: {before} -> {after}"
+            );
+        }
+    }
     #[test]
     fn drainage_conserves_area_and_escapes_depressions() {
         let mut f = Field::new([0, 0], [32, 32], 1);

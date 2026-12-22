@@ -104,6 +104,7 @@ impl Plan {
         [k, k, k.div_ceil(8)]
     }
     fn initialize(&self, lo: [i64; 2], hi: [i64; 2], step: i64, parent: Option<&Field>) -> Field {
+        let start = std::time::Instant::now();
         let mut f = Field::new(lo, hi, step);
         let width = f.size[0];
         rows(
@@ -116,6 +117,9 @@ impl Plan {
                 self.base(gx, gz) + parent.map_or(0.0, |p| p.sample(gx, gz, |j| p.a[j]))
             },
         );
+        if std::env::var_os("RVE_EROSION_PROFILE").is_some() {
+            eprintln!("initialize step={step} total={:?}", start.elapsed());
+        }
         f
     }
     fn run(
@@ -126,13 +130,22 @@ impl Plan {
         progress: &mut impl FnMut(f32),
         cancel: &AtomicBool,
     ) -> Result<(), Error> {
+        let mut drainage = None;
         for i in 0..k {
             check(cancel)?;
             if f.step > 1 {
-                drainage::erode(f, &self.settings.erosion, self.desc.cell_size as f32);
+                if i % 4 == 0 {
+                    drainage = Some(drainage::route(f));
+                }
+                drainage::erode(
+                    f,
+                    &self.settings.erosion,
+                    self.desc.cell_size as f32,
+                    drainage.as_ref().unwrap(),
+                );
             } else {
                 let mut settings = self.settings.erosion.clone();
-                settings.strength *= 0.08;
+                settings.strength *= 0.005;
                 f.iterate(&settings, self.desc.cell_size as f32, threads);
             }
             progress((i + 1) as f32 / k as f32);
@@ -590,6 +603,8 @@ mod tests {
         let p = prepare(settings, desc, None).unwrap();
         let cancel = AtomicBool::new(false);
         let coarse = p.coarse(2, |_| {}, &cancel).unwrap();
+        let single = p.coarse(1, |_| {}, &cancel).unwrap();
+        assert_eq!(coarse.heights(), single.heights());
         let whole = p
             .tile_windows(&coarse, grid, 8, 1, &mut |_| {}, &cancel)
             .unwrap();

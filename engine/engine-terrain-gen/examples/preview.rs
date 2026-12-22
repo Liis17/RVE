@@ -39,6 +39,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let threads = std::thread::available_parallelism()?.get();
     let start = Instant::now();
     let coarse = p.coarse(threads, |_| {}, &cancel)?;
+    let size = coarse.size();
+    let mut flat = 0;
+    for z in 1..size[1] - 1 {
+        for x in 1..size[0] - 1 {
+            let i = z * size[0] + x;
+            let dx = (coarse.heights()[i + 1] - coarse.heights()[i - 1]) as f64 / (8.0 * cell);
+            let dz = (coarse.heights()[i + size[0]] - coarse.heights()[i - size[0]]) as f64
+                / (8.0 * cell);
+            if dx * dx + dz * dz < 0.0034906727 * 0.0034906727 {
+                flat += 1;
+            }
+        }
+    }
+    eprintln!(
+        "flat <0.2 degrees: {:.3}%",
+        100.0 * flat as f64 / ((size[0] - 2) * (size[1] - 2)) as f64
+    );
     eprintln!("coarse: {:.3}s", start.elapsed().as_secs_f64());
     if args.len() == 4 {
         let area = coarse.drainage_area();
