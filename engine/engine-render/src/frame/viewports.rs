@@ -674,6 +674,7 @@ impl Renderer {
         let terrain_sources = rendered
             .iter()
             .map(|entry| TerrainFrameSource {
+                view: TemporalViewId::Viewport(entry.0),
                 frame: entry.1,
                 previous_foliage: self.viewports[entry.0.0]
                     .as_ref()

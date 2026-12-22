@@ -217,7 +217,7 @@ impl TemporalHistory {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum TemporalViewId {
     Screen,
     Viewport(ViewportId),

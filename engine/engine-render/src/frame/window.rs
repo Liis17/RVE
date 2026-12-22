@@ -116,6 +116,7 @@ impl Renderer {
         let draw_stats = Cell::new(DrawStats::default());
         let foliage = self.foliage_snapshot(frame);
         let terrain_sources = [TerrainFrameSource {
+            view: TemporalViewId::Screen,
             previous_foliage: self
                 .screen_temporal
                 .foliage

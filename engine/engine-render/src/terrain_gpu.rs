@@ -69,6 +69,7 @@ pub(crate) struct TerrainViewDraws {
 }
 
 pub(crate) struct TerrainFrameSource<'frame, 'data> {
+    pub(crate) view: TemporalViewId,
     pub(crate) previous_foliage: FoliageSnapshot,
     pub(crate) frame: &'frame Frame<'data>,
     pub(crate) local_shadow_matrices: &'frame [[[f32; 4]; 4]],
@@ -217,7 +218,7 @@ pub(crate) struct TerrainChunk {
 
 pub(crate) struct TerrainResource {
     _card_materials: Vec<(u8, GpuMaterial)>,
-    scatter: BTreeMap<(usize, usize), terrain_foliage::gpu::ScatterBuffers>,
+    scatter: BTreeMap<(usize, TemporalViewId), terrain_foliage::gpu::ScatterBuffers>,
     // Descriptor sets must be freed before the images, samplers or buffers they reference.
     _descriptor_pool: OwnedDescriptorPool,
     pub(crate) descriptor_sets: Vec<vk::DescriptorSet>,
@@ -518,39 +519,60 @@ fn write_terrain_patch_table_descriptor(
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }
 
+// Plan against stable view identities, including missing views so their buffers retire.
+fn scatter_resource_actions<T>(
+    buffers: &BTreeMap<(usize, TemporalViewId), T>,
+    slot: usize,
+    active: impl IntoIterator<Item = (TemporalViewId, bool)>,
+) -> Vec<(TemporalViewId, terrain_foliage::gpu::ResourceAction)> {
+    let mut views: BTreeMap<_, _> = buffers
+        .keys()
+        .filter(|key| key.0 == slot)
+        .map(|key| (key.1, false))
+        .collect();
+    views.extend(active);
+    views
+        .into_iter()
+        .map(|(view, drawable)| {
+            (
+                view,
+                terrain_foliage::gpu::resource_action(
+                    drawable,
+                    buffers.contains_key(&(slot, view)),
+                ),
+            )
+        })
+        .collect()
+}
+
 impl Renderer {
     fn prepare_scatter_resources(
         &mut self,
         sources: &[TerrainFrameSource<'_, '_>],
         slot: usize,
     ) -> Result<(), RenderError> {
-        use terrain_foliage::gpu::{ResourceAction, ScatterBuffers, resource_action};
+        use terrain_foliage::gpu::{ResourceAction, ScatterBuffers};
         for index in 0..self.terrains.resources.len() {
             let Some(resource) = self.terrains.resources[index].as_ref() else {
                 continue;
             };
-            let mut views: Vec<_> = resource
-                .scatter
-                .keys()
-                .filter(|key| key.0 == slot)
-                .map(|key| key.1)
-                .collect();
-            views.extend(0..sources.len());
-            views.sort_unstable();
-            views.dedup();
-            for view in views {
+            let active = sources.iter().map(|source| {
+                (
+                    source.view,
+                    source.frame.terrains.iter().any(|t| t.id.0 == index)
+                        && !resource.chunks.is_empty()
+                        && resource
+                            .foliage_types
+                            .iter()
+                            .any(|t| t.kind.is_some() && t.density > 0.),
+                )
+            });
+            let actions = scatter_resource_actions(&resource.scatter, slot, active);
+            for (view, action) in actions {
                 let resource = self.terrains.resources[index]
                     .as_ref()
                     .expect("live terrain");
-                let drawable = sources
-                    .get(view)
-                    .is_some_and(|source| source.frame.terrains.iter().any(|t| t.id.0 == index))
-                    && !resource.chunks.is_empty()
-                    && resource
-                        .foliage_types
-                        .iter()
-                        .any(|t| t.kind.is_some() && t.density > 0.);
-                match resource_action(drawable, resource.scatter.contains_key(&(slot, view))) {
+                match action {
                     ResourceAction::Create => {
                         let buffers = ScatterBuffers::new(self, resource)?;
                         self.terrains.resources[index]
@@ -596,7 +618,7 @@ impl Renderer {
         self.terrains.used_resources.fill(false);
         let index_ranges = self.terrains.index_ranges;
         let mut output = Vec::with_capacity(sources.len());
-        for (view_index, source) in sources.iter().enumerate() {
+        for source in sources {
             let mut view_draws = TerrainViewDraws::new(self)?;
             view_draws
                 .directional_shadows
@@ -626,7 +648,7 @@ impl Renderer {
                         )
                     })?;
                 used_resources[resource_index] = true;
-                if let Some(buffers) = resource.scatter.get(&(frame_slot, view_index)) {
+                if let Some(buffers) = resource.scatter.get(&(frame_slot, source.view)) {
                     buffers._card.update_wind(
                         &resource.foliage_types,
                         source.frame.wind,
@@ -2239,6 +2261,40 @@ impl UploadBatch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scatter_reordering_preserves_allocations_and_view_statistics() {
+        use super::*;
+        use std::rc::Rc;
+        use terrain_foliage::gpu::ResourceAction;
+        let scene = TemporalViewId::Viewport(ViewportId(7));
+        let preview = TemporalViewId::Viewport(ViewportId(9));
+        let allocation = Rc::new([123, 45, 67]); // delayed GPU counts
+        let mut buffers = BTreeMap::from([
+            ((0, scene), allocation.clone()),
+            ((0, preview), Rc::new([8, 9, 10])),
+            ((1, scene), Rc::new([99, 0, 0])),
+        ]);
+        for active in [
+            vec![(scene, true), (preview, true)],
+            vec![(preview, true), (scene, true)],
+            vec![(scene, true)],
+        ] {
+            for (view, action) in scatter_resource_actions(&buffers, 0, active) {
+                match action {
+                    ResourceAction::Reuse => {}
+                    ResourceAction::Retire => {
+                        buffers.remove(&(0, view));
+                    }
+                    _ => panic!("unexpected allocation for an existing view"),
+                }
+            }
+            assert!(Rc::ptr_eq(&buffers[&(0, scene)], &allocation));
+            assert_eq!(*buffers[&(0, scene)], [123, 45, 67]);
+            assert_eq!(*buffers[&(1, scene)], [99, 0, 0]);
+        }
+        assert!(!buffers.contains_key(&(0, preview)));
+    }
+
     use super::*;
 
     #[test]
