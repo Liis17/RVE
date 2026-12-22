@@ -3,6 +3,26 @@ use crate::*;
 pub(crate) fn supported(skinned: bool, alpha: AlphaMode, custom: bool) -> bool {
     !skinned && alpha != AlphaMode::Blend && !custom
 }
+/// A terrain may outlive resources which were valid when its parts were resolved.
+pub(crate) fn draw_part<'a, M, T>(
+    meshes: &'a [Option<M>],
+    materials: &'a [Option<T>],
+    mesh: Option<MeshId>,
+    material: Option<MaterialId>,
+) -> Result<(&'a M, &'a T), RenderError> {
+    let mesh = mesh
+        .and_then(|id| meshes.get(id.0))
+        .and_then(Option::as_ref)
+        .ok_or(RenderError::InvalidState("foliage mesh no longer exists"))?;
+    let material = material
+        .and_then(|id| materials.get(id.0))
+        .and_then(Option::as_ref)
+        .ok_or(RenderError::InvalidState(
+            "foliage material no longer exists",
+        ))?;
+    Ok((mesh, material))
+}
+
 pub(crate) fn resolve(renderer: &Renderer, types: &mut [super::FoliageType]) -> Vec<[u32; 4]> {
     resolve_with(types, |mesh, material| {
         let mesh = renderer.meshes.get(mesh.0)?.as_ref()?;
@@ -61,6 +81,30 @@ fn bounds(values: impl Iterator<Item = LocalBounds>) -> [[f32; 3]; 2] {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drawing_resolved_parts_rejects_deleted_resources_without_panicking() {
+        let mut meshes = vec![Some(12)];
+        let mut materials = vec![Some(34)];
+        assert_eq!(
+            draw_part(&meshes, &materials, Some(MeshId(0)), Some(MaterialId(0))).unwrap(),
+            (&12, &34)
+        );
+        meshes[0] = None;
+        assert!(matches!(
+            draw_part(&meshes, &materials, Some(MeshId(0)), Some(MaterialId(0))),
+            Err(RenderError::InvalidState(_))
+        ));
+        meshes[0] = Some(12);
+        materials[0] = None;
+        assert!(matches!(
+            draw_part(&meshes, &materials, Some(MeshId(0)), Some(MaterialId(0))),
+            Err(RenderError::InvalidState(_))
+        ));
+        assert!(draw_part(&meshes, &materials, Some(MeshId(99)), Some(MaterialId(0))).is_err());
+        assert!(draw_part(&meshes, &materials, Some(MeshId(0)), Some(MaterialId(99))).is_err());
+        assert!(draw_part(&meshes, &materials, None, None).is_err());
+    }
+
     use super::*;
     #[test]
     fn rejects_unsupported_mesh_materials() {

@@ -758,10 +758,12 @@ impl Renderer {
                                 continue;
                             }
                             for (mesh, material) in &ty.mesh_parts {
-                                // resolve() validated all parts atomically before GPU preparation.
-                                let mesh = self.meshes[mesh.unwrap().0].as_ref().unwrap();
-                                let material =
-                                    self.materials[material.unwrap().0].as_ref().unwrap();
+                                let (mesh, material) = terrain_foliage::mesh::draw_part(
+                                    &self.meshes,
+                                    &self.materials,
+                                    *mesh,
+                                    *material,
+                                )?;
                                 view_draws.foliage.push(terrain_foliage::card_gpu::Draw {
                                     type_id: ty.id,
                                     casts_shadow: ty.casts_shadow,
