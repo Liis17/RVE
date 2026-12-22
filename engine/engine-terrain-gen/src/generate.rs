@@ -1,5 +1,5 @@
 use super::*;
-use crate::rules::{check, chunk};
+use crate::rules::{Prepared, check, chunk_selected};
 use engine_terrain::{ChunkCoord, Terrain, TerrainChunk};
 use std::collections::BTreeMap;
 
@@ -26,6 +26,7 @@ impl Plan {
             &mut progress,
             cancel,
             &BTreeMap::new(),
+            &Prepared::new(&self.settings),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -37,6 +38,7 @@ impl Plan {
         mut progress: impl FnMut(f32),
         cancel: &AtomicBool,
         cached: &BTreeMap<ChunkCoord, TerrainChunk>,
+        prepared: &Prepared,
     ) -> Result<Vec<TerrainChunk>, Error> {
         self.settings.validate_rules(&self.desc)?;
         let tile = self.tile(coarse, rect, threads, |p| progress(p * 0.8), cancel)?;
@@ -57,7 +59,18 @@ impl Plan {
                     .map(|coord| {
                         let sample = &sample;
                         scope.spawn(move || {
-                            chunk(*coord, &self.desc, &self.settings, sample, 1, true, cancel)
+                            chunk_selected(
+                                *coord,
+                                &self.desc,
+                                &self.settings,
+                                sample,
+                                1,
+                                true,
+                                [0; 2],
+                                cancel,
+                                true,
+                                prepared,
+                            )
                         })
                     })
                     .collect::<Vec<_>>();
@@ -80,12 +93,13 @@ impl Plan {
         progress: impl FnMut(Progress),
         cancel: &AtomicBool,
     ) -> Result<Terrain, Error> {
-        self.generate_with_chunks(Vec::new(), threads, progress, cancel)
+        self.generate_with_chunks(Vec::new(), None, threads, progress, cancel)
     }
     /// Reuse exact previews produced by this plan. Inputs must have matching settings.
     pub fn generate_with_chunks(
         &self,
         ready: Vec<TerrainChunk>,
+        coarse: Option<&Coarse>,
         threads: usize,
         mut progress: impl FnMut(Progress),
         cancel: &AtomicBool,
@@ -94,45 +108,65 @@ impl Plan {
         check(cancel)?;
         let mut cached = BTreeMap::new();
         let coords = coordinates(self.grid);
+        let allowed: std::collections::BTreeSet<_> = coords.iter().copied().collect();
         for c in ready {
-            if !coords.contains(&c.coord()) || cached.insert(c.coord(), c).is_some() {
+            if !allowed.contains(&c.coord()) || cached.insert(c.coord(), c).is_some() {
                 return Err("ready chunks: duplicate or outside grid".into());
             }
         }
-        progress(Progress {
-            stage: "draft",
-            fraction: 0.0,
-        });
-        let draft = self.draft(
-            threads,
-            |p| {
-                progress(Progress {
-                    stage: "draft",
-                    fraction: p * 0.1,
-                })
-            },
-            cancel,
-        )?;
-        progress(Progress {
-            stage: "coarse",
-            fraction: 0.1,
-        });
-        let coarse = self.continue_coarse(
-            draft,
-            threads,
-            |p| {
-                progress(Progress {
-                    stage: "coarse",
-                    fraction: 0.1 + p * 0.2,
-                })
-            },
-            cancel,
-        )?;
+        if cached.len() == coords.len() {
+            check(cancel)?;
+            progress(Progress {
+                stage: "chunks",
+                fraction: 1.0,
+            });
+            check(cancel)?;
+            let mut desc = self.desc.clone();
+            desc.chunks = coords;
+            return Terrain::from_parts(desc, cached.into_values().collect())
+                .map_err(|e| e.to_string());
+        }
+        let computed;
+        let coarse = if let Some(coarse) = coarse {
+            coarse
+        } else {
+            progress(Progress {
+                stage: "draft",
+                fraction: 0.0,
+            });
+            let draft = self.draft(
+                threads,
+                |p| {
+                    progress(Progress {
+                        stage: "draft",
+                        fraction: p * 0.1,
+                    })
+                },
+                cancel,
+            )?;
+            progress(Progress {
+                stage: "coarse",
+                fraction: 0.1,
+            });
+            computed = self.continue_coarse(
+                draft,
+                threads,
+                |p| {
+                    progress(Progress {
+                        stage: "coarse",
+                        fraction: 0.1 + p * 0.2,
+                    })
+                },
+                cancel,
+            )?;
+            &computed
+        };
         progress(Progress {
             stage: "chunks",
             fraction: 0.3,
         });
         let mut result = Vec::with_capacity(coords.len());
+        let prepared = &Prepared::new(&self.settings);
         // One step-one window and its quantized halo are live at a time.
         for z in (0..self.grid.size[1]).step_by(8) {
             for x in (0..self.grid.size[0]).step_by(8) {
@@ -151,7 +185,7 @@ impl Plan {
                     let offset = result.len() as f32;
                     let count = window.len() as f32;
                     let fresh = self.chunks_except(
-                        &coarse,
+                        coarse,
                         rect,
                         threads,
                         |p| {
@@ -162,6 +196,7 @@ impl Plan {
                         },
                         cancel,
                         &cached,
+                        prepared,
                     )?;
                     result.extend(fresh);
                     result.extend(window.iter().filter_map(|c| cached.remove(c)));
@@ -261,6 +296,7 @@ fn coordinates(grid: Grid) -> Vec<ChunkCoord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{FoliageRule, LayerRule};
     #[test]
     fn preview_threads_cache_negative_origin_and_cancellation() {
         for width in [2, 3] {
@@ -272,16 +308,26 @@ mod tests {
                 ..Default::default()
             };
             s.erosion.enabled = false;
-            let p = prepare(
-                s,
-                TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
-                    0,
-                    "ground",
-                    "ground.png",
-                )]),
-                None,
-            )
-            .unwrap();
+            s.layers = vec![
+                LayerRule::default(),
+                LayerRule {
+                    layer: 1,
+                    height: [0.0, 100.0],
+                    noise: 0.3,
+                    ..Default::default()
+                },
+            ];
+            s.foliage = vec![FoliageRule {
+                coverage: 0.5,
+                patch_size: 8.0,
+                ..Default::default()
+            }];
+            let mut desc = TerrainDesc::new(vec![
+                engine_terrain::TerrainLayer::new(0, "ground", "ground.png"),
+                engine_terrain::TerrainLayer::new(1, "sand", "sand.png"),
+            ]);
+            desc.foliage_types = vec![engine_terrain::TerrainFoliageType::new(0, "grass")];
+            let p = prepare(s, desc, None).unwrap();
             let cancel = AtomicBool::new(false);
             let draft = p.draft(2, |_| {}, &cancel).unwrap();
             let reduced = p.draft_chunks(&draft, &cancel).unwrap();
@@ -320,8 +366,31 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(t.chunk(ChunkCoord::new(-1, -1)).unwrap(), &preview[0]);
-            let reused = p.generate_with_chunks(preview, 3, |_| {}, &cancel).unwrap();
+            let reused = p
+                .generate_with_chunks(preview, Some(&coarse), 3, |_| {}, &cancel)
+                .unwrap();
             assert_eq!(t, reused);
+            let complete: Vec<_> = t.chunks().map(|(_, c)| c.clone()).collect();
+            let mut stages = Vec::new();
+            assert_eq!(
+                t,
+                p.generate_with_chunks(complete, None, 2, |v| stages.push(v.stage), &cancel)
+                    .unwrap()
+            );
+            assert_eq!(stages, ["chunks"]);
+            assert_eq!(
+                t,
+                p.generate_with_chunks(Vec::new(), Some(&coarse), 2, |_| {}, &cancel)
+                    .unwrap()
+            );
+            assert_eq!(
+                t,
+                crate::apply_layers(&t, &p.settings, 1, |_| {}, &cancel).unwrap()
+            );
+            assert_eq!(
+                t,
+                crate::apply_foliage(&t, &p.settings, 3, |_| {}, &cancel).unwrap()
+            );
             let parallel = p.generate(3, |_| {}, &cancel).unwrap();
             assert_eq!(t, parallel);
             for stage in ["draft", "coarse", "chunks"] {

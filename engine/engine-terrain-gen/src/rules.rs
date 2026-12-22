@@ -23,27 +23,82 @@ fn edge(v: f64, range: [f64; 2], falloff: f64) -> f64 {
     let t = ((v - range[0]).min(range[1] - v) / falloff).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
+struct SlopeMask {
+    low: f64,
+    high: f64,
+    low_width: f64,
+    high_width: f64,
+    falloff: f64,
+}
+impl SlopeMask {
+    fn new(range: [f64; 2], falloff: f64) -> Self {
+        Self {
+            low: tangent(range[0]),
+            high: tangent(range[1]),
+            low_width: if range[0] == 0.0 {
+                f64::INFINITY
+            } else {
+                tangent((range[0] + falloff).min(89.999)) - tangent(range[0])
+            },
+            high_width: if range[1] == 90.0 {
+                f64::INFINITY
+            } else {
+                tangent(range[1]) - tangent((range[1] - falloff).max(0.0))
+            },
+            falloff,
+        }
+    }
+    fn mask(&self, v: f64) -> f64 {
+        if v < self.low || v > self.high {
+            return 0.0;
+        }
+        if self.falloff == 0.0 {
+            return 1.0;
+        }
+        let low = if self.low_width.is_infinite() {
+            1.0
+        } else {
+            ((v - self.low) / self.low_width).clamp(0.0, 1.0)
+        };
+        let high = if self.high_width.is_infinite() {
+            1.0
+        } else {
+            ((self.high - v) / self.high_width).clamp(0.0, 1.0)
+        };
+        let t = low.min(high);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+#[cfg(test)]
 fn slope_mask(v: f64, range: [f64; 2], falloff: f64) -> f64 {
-    if v < tangent(range[0]) || v > tangent(range[1]) {
-        return 0.0;
+    SlopeMask::new(range, falloff).mask(v)
+}
+pub(crate) struct Prepared {
+    layers: Vec<SlopeMask>,
+    foliage: Vec<SlopeMask>,
+    seeds: Vec<u32>,
+}
+impl Prepared {
+    pub(crate) fn new(settings: &GeneratorSettings) -> Self {
+        Self {
+            seeds: (0..settings.layers.len().max(settings.foliage.len()))
+                .map(|i| rule_seed(settings.seed, i))
+                .collect(),
+            layers: settings
+                .layers
+                .iter()
+                .map(|r| SlopeMask::new(r.slope, r.slope_falloff))
+                .collect(),
+            foliage: settings
+                .foliage
+                .iter()
+                .map(|r| SlopeMask::new(r.slope, 0.0))
+                .collect(),
+        }
     }
-    if falloff == 0.0 {
-        return 1.0;
-    }
-    let low = if range[0] == 0.0 {
-        1.0
-    } else {
-        ((v - tangent(range[0])) / (tangent((range[0] + falloff).min(89.999)) - tangent(range[0])))
-            .clamp(0.0, 1.0)
-    };
-    let high = if range[1] == 90.0 {
-        1.0
-    } else {
-        ((tangent(range[1]) - v) / (tangent(range[1]) - tangent((range[1] - falloff).max(0.0))))
-            .clamp(0.0, 1.0)
-    };
-    let t = low.min(high);
-    t * t * (3.0 - 2.0 * t)
+}
+fn rule_seed(seed: u32, index: usize) -> u32 {
+    (random(seed, index as i64, 7381) * f64::from(u32::MAX)) as u32
 }
 fn random(seed: u32, x: i64, z: i64) -> f64 {
     let mut h = (x as u64).wrapping_mul(0x9e3779b97f4a7c15)
@@ -70,6 +125,7 @@ pub(crate) fn check(cancel: &AtomicBool) -> Result<(), Error> {
         Ok(())
     }
 }
+#[cfg(test)]
 pub(crate) fn chunk(
     coord: ChunkCoord,
     desc: &TerrainDesc,
@@ -91,6 +147,32 @@ pub(crate) fn chunk_at(
     foliage: bool,
     origin: [i64; 2],
     cancel: &AtomicBool,
+) -> Result<TerrainChunk, Error> {
+    chunk_selected(
+        coord,
+        desc,
+        settings,
+        sample,
+        step,
+        foliage,
+        origin,
+        cancel,
+        true,
+        &Prepared::new(settings),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chunk_selected(
+    coord: ChunkCoord,
+    desc: &TerrainDesc,
+    settings: &GeneratorSettings,
+    sample: &(impl Fn(i64, i64) -> i64 + Sync),
+    step: i64,
+    foliage: bool,
+    origin: [i64; 2],
+    cancel: &AtomicBool,
+    layers: bool,
+    prepared: &Prepared,
 ) -> Result<TerrainChunk, Error> {
     let mut palette = [255; 8];
     if settings.layers.is_empty() {
@@ -117,47 +199,58 @@ pub(crate) fn chunk_at(
             let gz = origin[1] + (i64::from(coord.z) * 256 + z as i64) * step;
             let q = sample(gx, gz);
             heights.push(q);
-            let dx = (sample(gx + step, gz) as f64 - sample(gx - step, gz) as f64) * meters
-                / (2.0 * distance);
-            let dz = (sample(gx, gz + step) as f64 - sample(gx, gz - step) as f64) * meters
-                / (2.0 * distance);
-            let slope = (dx * dx + dz * dz).sqrt();
-            let mut w = [0.0; 8];
-            w[0] = 1.0;
-            for (i, r) in settings.layers.iter().enumerate() {
-                let mask = edge(q as f64 * meters, r.height, r.height_falloff)
-                    * slope_mask(slope, r.slope, r.slope_falloff);
-                let alpha = (mask
-                    - r.noise
-                        * random(settings.seed.wrapping_add(i as u32), gx, gz)
-                        * (1.0 - mask))
-                    .clamp(0.0, 1.0)
-                    * r.strength;
-                for value in &mut w {
-                    *value *= 1.0 - alpha;
-                }
-                w[i] += alpha;
-            }
-            let mut bytes = [0u8; 8];
-            let mut rem = [0.0; 8];
-            let mut total = 0;
-            for i in 0..8 {
-                let value = w[i] * 255.0;
-                bytes[i] = value.floor() as u8;
-                rem[i] = value - f64::from(bytes[i]);
-                total += u32::from(bytes[i]);
-            }
-            for _ in total..255 {
-                let mut best = 0;
-                for i in 1..8 {
-                    if rem[i] > rem[best] {
-                        best = i;
+            if layers {
+                let dx = (sample(gx + step, gz) as f64 - sample(gx - step, gz) as f64) * meters
+                    / (2.0 * distance);
+                let dz = (sample(gx, gz + step) as f64 - sample(gx, gz - step) as f64) * meters
+                    / (2.0 * distance);
+                let slope = (dx * dx + dz * dz).sqrt();
+                let mut w = [0.0; 8];
+                w[0] = 1.0;
+                for (i, r) in settings.layers.iter().enumerate() {
+                    // Eight-metre coherent patches perturb both range boundaries.
+                    let jitter = if r.noise == 0.0 {
+                        0.0
+                    } else {
+                        (patch(
+                            prepared.seeds[i],
+                            gx as f64 * desc.cell_size / 8.0,
+                            gz as f64 * desc.cell_size / 8.0,
+                        ) * 2.0
+                            - 1.0)
+                            * r.noise
+                    };
+                    let mask = edge(q as f64 * meters + jitter * 8.0, r.height, r.height_falloff)
+                        * prepared.layers[i].mask((slope + jitter * 0.25).max(0.0));
+                    let alpha = mask * r.strength;
+                    for value in &mut w {
+                        *value *= 1.0 - alpha;
                     }
+                    w[i] += alpha;
                 }
-                bytes[best] += 1;
-                rem[best] = -1.0;
+                let mut bytes = [0u8; 8];
+                let mut rem = [0.0; 8];
+                let mut total = 0;
+                for i in 0..8 {
+                    let value = w[i] * 255.0;
+                    bytes[i] = value.floor() as u8;
+                    rem[i] = value - f64::from(bytes[i]);
+                    total += u32::from(bytes[i]);
+                }
+                for _ in total..255 {
+                    let mut best = 0;
+                    for i in 1..8 {
+                        if rem[i] > rem[best] {
+                            best = i;
+                        }
+                    }
+                    bytes[best] += 1;
+                    rem[best] = -1.0;
+                }
+                weights.push(bytes);
+            } else {
+                weights.push([255, 0, 0, 0, 0, 0, 0, 0]);
             }
-            weights.push(bytes);
             if x < 256 && z < 256 {
                 let mut cell = FoliageCell::EMPTY;
                 if foliage {
@@ -172,12 +265,12 @@ pub(crate) fn chunk_at(
                     for (i, r) in settings.foliage.iter().enumerate() {
                         if height >= r.height[0]
                             && height <= r.height[1]
-                            && slope >= tangent(r.slope[0])
-                            && slope <= tangent(r.slope[1])
+                            && slope >= prepared.foliage[i].low
+                            && slope <= prepared.foliage[i].high
                             && r.coverage > 0.0
                             && (r.coverage == 1.0
                                 || patch(
-                                    settings.seed.wrapping_add(i as u32),
+                                    prepared.seeds[i],
                                     gx as f64 * desc.cell_size / r.patch_size,
                                     gz as f64 * desc.cell_size / r.patch_size,
                                 ) < r.coverage)
@@ -200,82 +293,150 @@ pub(crate) fn chunk_at(
 pub fn apply_layers(
     terrain: &Terrain,
     settings: &GeneratorSettings,
+    threads: usize,
+    progress: impl FnMut(crate::Progress),
     cancel: &AtomicBool,
 ) -> Result<Terrain, Error> {
-    apply(terrain, settings, cancel, true)
+    apply(terrain, settings, threads, progress, cancel, true)
 }
 /// Replace foliage from current heights; layers remain byte-identical.
 pub fn apply_foliage(
     terrain: &Terrain,
     settings: &GeneratorSettings,
+    threads: usize,
+    progress: impl FnMut(crate::Progress),
     cancel: &AtomicBool,
 ) -> Result<Terrain, Error> {
-    apply(terrain, settings, cancel, false)
+    apply(terrain, settings, threads, progress, cancel, false)
 }
 fn apply(
     terrain: &Terrain,
     settings: &GeneratorSettings,
+    threads: usize,
+    mut progress: impl FnMut(crate::Progress),
     cancel: &AtomicBool,
     layers: bool,
 ) -> Result<Terrain, Error> {
     settings.validate()?;
     settings.validate_rules(terrain.desc())?;
     check(cancel)?;
-    // A canonical sample is independent of the chunk being repainted. Missing neighbors
-    // continue the nearest available boundary, with coordinate order breaking ties.
-    let sample = |x: i64, z: i64| {
-        terrain.height_q_at(x, z).unwrap_or_else(|| {
-            let mut best = None;
-            for (coord, c) in terrain.chunks() {
-                let lx = (x - i64::from(coord.x) * 256).clamp(0, 256);
-                let lz = (z - i64::from(coord.z) * 256).clamp(0, 256);
-                let dx = x - (i64::from(coord.x) * 256 + lx);
-                let dz = z - (i64::from(coord.z) * 256 + lz);
-                let distance = i128::from(dx) * i128::from(dx) + i128::from(dz) * i128::from(dz);
-                if best.is_none_or(|(d, _)| distance < d) {
-                    best = Some((distance, c.height_q(lx as usize, lz as usize).unwrap()));
-                }
-            }
-            best.unwrap().1
-        })
-    };
+    let stage = if layers { "layers" } else { "foliage" };
+    progress(crate::Progress {
+        stage,
+        fraction: 0.0,
+    });
+    let prepared = &Prepared::new(settings);
+    let entries: Vec<_> = terrain.chunks().collect();
     let mut chunks = Vec::new();
-    for (coord, old) in terrain.chunks() {
-        let fresh = chunk(*coord, terrain.desc(), settings, &sample, 1, true, cancel)?;
-        let heights = (0..257)
-            .flat_map(|z| (0..257).map(move |x| old.height_q(x, z).unwrap()))
-            .collect();
-        let fresh_ref = &fresh;
-        let cells = (0..256)
-            .flat_map(|z| {
-                (0..256).map(move |x| {
-                    if layers {
-                        old.foliage_at(x, z).unwrap()
-                    } else {
-                        fresh_ref.foliage_at(x, z).unwrap()
-                    }
+    for batch in entries.chunks(threads.max(1)) {
+        check(cancel)?;
+        let built = std::thread::scope(|scope| {
+            let jobs: Vec<_> = batch
+                .iter()
+                .map(|&(coord, old)| {
+                    scope.spawn(move || {
+                        // Only a one-vertex halo can leave this chunk. Any closest boundary
+                        // is in the surrounding 3x3 chunks (the current edge is at most 1 away).
+                        let neighbors: Vec<_> = terrain
+                            .chunks()
+                            .filter(|(c, _)| {
+                                (i64::from(c.x) - i64::from(coord.x)).abs() <= 1
+                                    && (i64::from(c.z) - i64::from(coord.z)).abs() <= 1
+                            })
+                            .collect();
+                        let ox = i64::from(coord.x) * 256;
+                        let oz = i64::from(coord.z) * 256;
+                        let mut halo = vec![0; 259 * 259];
+                        for z in -1..=257i64 {
+                            check(cancel)?;
+                            for x in -1..=257i64 {
+                                let gx = ox + x;
+                                let gz = oz + z;
+                                halo[((z + 1) * 259 + x + 1) as usize] =
+                                    if (0..=256).contains(&x) && (0..=256).contains(&z) {
+                                        old.height_q(x as usize, z as usize).unwrap()
+                                    } else {
+                                        terrain.height_q_at(gx, gz).unwrap_or_else(|| {
+                                            let mut best = None;
+                                            for (c, chunk) in &neighbors {
+                                                let lx = (gx - i64::from(c.x) * 256).clamp(0, 256);
+                                                let lz = (gz - i64::from(c.z) * 256).clamp(0, 256);
+                                                let dx = gx - (i64::from(c.x) * 256 + lx);
+                                                let dz = gz - (i64::from(c.z) * 256 + lz);
+                                                let d = dx * dx + dz * dz;
+                                                if best.is_none_or(|(distance, _)| d < distance) {
+                                                    best = Some((
+                                                        d,
+                                                        chunk
+                                                            .height_q(lx as usize, lz as usize)
+                                                            .unwrap(),
+                                                    ));
+                                                }
+                                            }
+                                            best.unwrap().1
+                                        })
+                                    };
+                            }
+                        }
+                        let sample =
+                            |x: i64, z: i64| halo[((z - oz + 1) * 259 + x - ox + 1) as usize];
+                        let fresh = chunk_selected(
+                            *coord,
+                            terrain.desc(),
+                            settings,
+                            &sample,
+                            1,
+                            !layers,
+                            [0; 2],
+                            cancel,
+                            layers,
+                            prepared,
+                        )?;
+                        let heights = (0..257)
+                            .flat_map(|z| (0..257).map(move |x| old.height_q(x, z).unwrap()))
+                            .collect();
+                        let fresh_ref = &fresh;
+                        let cells = (0..256)
+                            .flat_map(|z| {
+                                (0..256).map(move |x| {
+                                    if layers {
+                                        old.foliage_at(x, z).unwrap()
+                                    } else {
+                                        fresh_ref.foliage_at(x, z).unwrap()
+                                    }
+                                })
+                            })
+                            .collect();
+                        TerrainChunk::from_parts(
+                            *coord,
+                            heights,
+                            if layers {
+                                *fresh.palette()
+                            } else {
+                                *old.palette()
+                            },
+                            if layers {
+                                fresh.vertex_weights().to_vec()
+                            } else {
+                                old.vertex_weights().to_vec()
+                            },
+                            cells,
+                        )
+                        .map_err(|e| e.to_string())
+                    })
                 })
-            })
-            .collect();
-        chunks.push(
-            TerrainChunk::from_parts(
-                *coord,
-                heights,
-                if layers {
-                    *fresh.palette()
-                } else {
-                    *old.palette()
-                },
-                if layers {
-                    fresh.vertex_weights().to_vec()
-                } else {
-                    old.vertex_weights().to_vec()
-                },
-                cells,
-            )
-            .map_err(|e| e.to_string())?,
-        );
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().map_err(|_| "rule worker panicked".to_string())?)
+                .collect::<Result<Vec<_>, Error>>()
+        })?;
+        chunks.extend(built);
+        progress(crate::Progress {
+            stage,
+            fraction: chunks.len() as f32 / entries.len() as f32,
+        });
     }
+    check(cancel)?;
     Terrain::from_parts(terrain.desc().clone(), chunks).map_err(|e| e.to_string())
 }
 
@@ -347,6 +508,92 @@ mod tests {
         assert_eq!(c.vertex_weights()[100][1], 255);
     }
     #[test]
+    fn coherent_noise_hard_boundaries_threads_progress_and_cancel() {
+        let mut d = desc();
+        d.chunks = vec![
+            ChunkCoord::new(-1, 0),
+            ChunkCoord::new(0, 0),
+            ChunkCoord::new(0, 1),
+        ];
+        let t = Terrain::new(d).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut s = GeneratorSettings {
+            layers: vec![
+                LayerRule::default(),
+                LayerRule {
+                    layer: 1,
+                    height: [0.0, 100.0],
+                    noise: 1.0,
+                    ..Default::default()
+                },
+            ],
+            foliage: vec![FoliageRule {
+                coverage: 0.5,
+                patch_size: 8.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let one = apply_layers(&t, &s, 1, |_| {}, &cancel).unwrap();
+        let mut previous = 0.0;
+        assert_eq!(
+            one,
+            apply_layers(
+                &t,
+                &s,
+                3,
+                |p| {
+                    assert!(p.fraction >= previous);
+                    previous = p.fraction;
+                },
+                &cancel
+            )
+            .unwrap()
+        );
+        assert_eq!(previous, 1.0);
+        assert_eq!(
+            apply_foliage(&t, &s, 1, |_| {}, &cancel).unwrap(),
+            apply_foliage(&t, &s, 3, |_| {}, &cancel).unwrap()
+        );
+        let c = one.chunk(ChunkCoord::new(0, 0)).unwrap();
+        let value = |x, z| c.layer_weight(x, z, 1).unwrap();
+        assert!(c.vertex_weights().iter().any(|w| w[1] == 0));
+        assert!(c.vertex_weights().iter().any(|w| w[1] == 255));
+        for z in 1..256 {
+            for x in 1..256 {
+                let v = value(x, z);
+                assert!(
+                    [
+                        value(x - 1, z),
+                        value(x + 1, z),
+                        value(x, z - 1),
+                        value(x, z + 1)
+                    ]
+                    .contains(&v)
+                );
+            }
+        }
+        s.layers[1].noise = 0.0;
+        assert_ne!(one, apply_layers(&t, &s, 1, |_| {}, &cancel).unwrap());
+        for i in 0..8 {
+            assert_ne!(rule_seed(10, i + 1), rule_seed(11, i));
+        }
+        for layers in [true, false] {
+            cancel.store(false, Ordering::Relaxed);
+            assert!(
+                apply(
+                    &t,
+                    &s,
+                    2,
+                    |_| cancel.store(true, Ordering::Relaxed),
+                    &cancel,
+                    layers
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
     fn foliage_coverage_order_and_repainting_sparse_terrain() {
         let mut d = desc();
         let cancel = AtomicBool::new(false);
@@ -365,10 +612,10 @@ mod tests {
             ..Default::default()
         };
         let t = Terrain::new(d).unwrap();
-        let empty = apply_foliage(&t, &s, &cancel).unwrap();
+        let empty = apply_foliage(&t, &s, 2, |_| {}, &cancel).unwrap();
         assert_eq!(empty, t);
         s.foliage[0].coverage = 0.5;
-        let half = apply_foliage(&t, &s, &cancel).unwrap();
+        let half = apply_foliage(&t, &s, 2, |_| {}, &cancel).unwrap();
         let count = half
             .chunks()
             .flat_map(|(_, c)| {
@@ -382,7 +629,7 @@ mod tests {
             r#type: 1,
             ..Default::default()
         });
-        let full = apply_foliage(&t, &s, &cancel).unwrap();
+        let full = apply_foliage(&t, &s, 2, |_| {}, &cancel).unwrap();
         assert!(
             full.chunks()
                 .all(|(_, c)| c.foliage_at(10, 10).unwrap().type_id == 1)
@@ -391,7 +638,7 @@ mod tests {
             layer: 2,
             ..Default::default()
         }];
-        let painted = apply_layers(&full, &s, &cancel).unwrap();
+        let painted = apply_layers(&full, &s, 2, |_| {}, &cancel).unwrap();
         for (coord, c) in painted.chunks() {
             let old = full.chunk(*coord).unwrap();
             assert_eq!(c.height_offsets(), old.height_offsets());
@@ -399,8 +646,8 @@ mod tests {
             assert_eq!(c.layer_weight(0, 0, 2), Some(255));
         }
         s.foliage[0].r#type = 200;
-        assert!(apply_layers(&t, &s, &cancel).is_err());
+        assert!(apply_layers(&t, &s, 2, |_| {}, &cancel).is_err());
         cancel.store(true, Ordering::Relaxed);
-        assert!(apply_foliage(&t, &GeneratorSettings::default(), &cancel).is_err());
+        assert!(apply_foliage(&t, &GeneratorSettings::default(), 2, |_| {}, &cancel).is_err());
     }
 }

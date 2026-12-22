@@ -131,7 +131,7 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use engine_terrain::{TerrainFoliageType, TerrainLayer};
     use engine_terrain_gen::{FoliageRule, LayerRule};
     if args.len() != 3 {
-        return Err("usage: preview --full <side> <default|mountains> <layers.png>".into());
+        return Err("usage: preview --full <side> <default|mountains|hills> <layers.png>".into());
     }
     let side: u32 = args[0].parse()?;
     let mut settings = GeneratorSettings {
@@ -145,30 +145,14 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if let BaseSettings::Noise(n) = &mut settings.base {
             n.ridges = 0.6;
         }
+    } else if args[1] == "hills" {
+        if let BaseSettings::Noise(n) = &mut settings.base {
+            n.amplitude = 60.0;
+            n.feature_size = 500.0;
+        }
     } else if args[1] != "default" {
         return Err("unknown preset".into());
     }
-    settings.layers = vec![
-        LayerRule::default(),
-        LayerRule {
-            layer: 1,
-            slope: [20.0, 90.0],
-            slope_falloff: 8.0,
-            ..Default::default()
-        },
-        LayerRule {
-            layer: 2,
-            height: [80.0, 1000000.0],
-            height_falloff: 30.0,
-            ..Default::default()
-        },
-        LayerRule {
-            layer: 3,
-            slope: [45.0, 90.0],
-            slope_falloff: 10.0,
-            ..Default::default()
-        },
-    ];
     settings.foliage = vec![
         FoliageRule {
             r#type: 0,
@@ -195,11 +179,56 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         TerrainFoliageType::new(0, "grass"),
         TerrainFoliageType::new(1, "flowers"),
     ];
-    let p = prepare(settings, desc, None)?;
+    let threads = std::thread::available_parallelism()?.get();
+    let cancel = AtomicBool::new(false);
+    let generation_start = Instant::now();
+    let initial = prepare(settings.clone(), desc.clone(), None)?;
+    let coarse = initial.coarse(threads, |_| {}, &cancel)?;
+    let min = coarse
+        .heights()
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min) as f64
+        + initial.height_offset();
+    let max = coarse
+        .heights()
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max) as f64
+        + initial.height_offset();
+    let span = max - min;
+    eprintln!("height range: {min:.2}..{max:.2}");
+    settings.layers = vec![
+        LayerRule::default(),
+        LayerRule {
+            layer: 1,
+            height: [-1000000.0, min + span * 0.22],
+            height_falloff: span * 0.04,
+            noise: 0.12,
+            ..Default::default()
+        },
+        LayerRule {
+            layer: 2,
+            height: [min + span * 0.72, 1000000.0],
+            height_falloff: span * 0.04,
+            noise: 0.12,
+            ..Default::default()
+        },
+        LayerRule {
+            layer: 3,
+            slope: [25.0, 90.0],
+            slope_falloff: 4.0,
+            noise: 0.12,
+            ..Default::default()
+        },
+    ];
+    let p = prepare(settings.clone(), desc, None)?;
     let start = Instant::now();
-    let mut stage = "draft";
+    let mut stage = "chunks";
     let mut mark = start;
-    let terrain = p.generate(
+    let terrain = p.generate_with_chunks(
+        Vec::new(),
+        Some(&coarse),
         std::thread::available_parallelism()?.get(),
         |v| {
             if v.stage != stage {
@@ -215,6 +244,27 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         mark.elapsed().as_secs_f64(),
         start.elapsed().as_secs_f64()
     );
+    eprintln!(
+        "generate including coarse: {:.3}s",
+        generation_start.elapsed().as_secs_f64()
+    );
+    for layers in [true, false] {
+        let mark = Instant::now();
+        let painted = if layers {
+            engine_terrain_gen::apply_layers(&terrain, &settings, threads, |_| {}, &cancel)?
+        } else {
+            engine_terrain_gen::apply_foliage(&terrain, &settings, threads, |_| {}, &cancel)?
+        };
+        eprintln!(
+            "apply_{}: {:.3}s",
+            if layers { "layers" } else { "foliage" },
+            mark.elapsed().as_secs_f64()
+        );
+        drop(painted);
+    }
+    if args[2] == "-" {
+        return Ok(());
+    }
     let mut bytes = 0usize;
     for (_, c) in terrain.chunks() {
         bytes += c.encode()?.len();
@@ -226,7 +276,7 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let n = side as usize * 256 + 1;
     let colors = [
         [80.0, 135.0, 55.0],
-        [125.0, 112.0, 87.0],
+        [210.0, 180.0, 110.0],
         [225.0, 225.0, 220.0],
         [70.0, 70.0, 80.0],
     ];
@@ -234,11 +284,24 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     for z in 0..n {
         for x in 0..n {
             let weights = terrain.layer_weights_at(x as i64, z as i64).unwrap();
+            let h = |x: i64, z: i64| {
+                terrain
+                    .height_q_at(x.clamp(0, n as i64 - 1), z.clamp(0, n as i64 - 1))
+                    .unwrap() as f64
+                    * terrain.desc().height_step
+            };
+            let dx = (h(x as i64 + 1, z as i64) - h(x as i64 - 1, z as i64))
+                / (2.0 * terrain.desc().cell_size);
+            let dz = (h(x as i64, z as i64 + 1) - h(x as i64, z as i64 - 1))
+                / (2.0 * terrain.desc().cell_size);
+            let shade = 0.25
+                + 0.75 * ((0.7 - 0.5 * dx - 0.5 * dz) / (1.0 + dx * dx + dz * dz).sqrt()).max(0.0);
             let rgb: [u8; 3] = std::array::from_fn(|channel| {
-                weights
+                (weights
                     .iter()
                     .map(|w| colors[w.layer_id as usize][channel] * f64::from(w.weight) / 255.0)
-                    .sum::<f64>() as u8
+                    .sum::<f64>()
+                    * shade) as u8
             });
             pixels.extend_from_slice(&rgb);
         }
