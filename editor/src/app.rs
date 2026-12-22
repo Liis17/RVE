@@ -272,6 +272,8 @@ fn apply_play_scene_request(state: &mut EditorState) {
 pub struct EditorApp {
     state: EditorState,
     acoustic_bake: AcousticBakeManager,
+    terrain_generate: crate::terrain_generate::TerrainGenerateManager,
+    terrain_clock: Instant,
     control_click: bool,
     /// Окно в фокусе по событиям winit; без фокуса Play не захватывает курсор.
     window_focused: bool,
@@ -333,6 +335,8 @@ impl EditorApp {
         Self {
             state,
             acoustic_bake: AcousticBakeManager::default(),
+            terrain_generate: crate::terrain_generate::TerrainGenerateManager::default(),
+            terrain_clock: Instant::now(),
             control_click: false,
             window_focused: false,
             modifiers: ModifiersState::empty(),
@@ -413,6 +417,8 @@ impl EditorApp {
         Self {
             state,
             acoustic_bake: AcousticBakeManager::default(),
+            terrain_generate: crate::terrain_generate::TerrainGenerateManager::default(),
+            terrain_clock: Instant::now(),
             control_click: false,
             window_focused: false,
             modifiers: ModifiersState::empty(),
@@ -910,6 +916,7 @@ impl EditorApp {
 
     fn cancel_project_jobs(&mut self) {
         self.state.build_settings = None;
+        self.terrain_generate.reset();
         self.acoustic_bake.reset();
         if let Some(job) = self.state.build.take() {
             job.kill();
@@ -1197,6 +1204,7 @@ impl EditorApp {
         let Some(scene) = self.state.scene.as_mut() else {
             return;
         };
+        self.terrain_generate.reset();
         for warning in scene.reload_terrain_generators(changes, &root) {
             self.state.log.push(LogLevel::Warn, warning);
         }
@@ -1514,6 +1522,7 @@ impl EditorApp {
         if let Some(scene) = &mut self.state.scene {
             scene.commit_terrain_stroke();
         }
+        self.terrain_generate.reset();
         self.acoustic_bake.reset();
         self.state.advance_mcp_generation();
         self.state.scene = Some(scene);
@@ -1988,6 +1997,7 @@ impl EditorApp {
     }
 
     fn start_play_now(&mut self) {
+        self.terrain_generate.reset();
         self.state.stop_pad_preset_test();
         if self.state.project.is_none() {
             return;
@@ -4055,6 +4065,12 @@ impl WindowHandler for EditorApp {
         let scripts_output = self.poll_scripts_build();
         let repair_pending = self.project_repair_tick();
         let play_output = self.poll_play_process(now);
+        for message in self
+            .terrain_generate
+            .poll(self.state.scene.as_mut(), self.terrain_clock.elapsed())
+        {
+            self.state.log.push(LogLevel::Warn, message);
+        }
         let acoustic_bake_changed = self.acoustic_bake.poll();
         self.sync_acoustic_bake_state();
         let background_pending = self.background_pending();
@@ -4077,8 +4093,7 @@ impl WindowHandler for EditorApp {
     }
 
     fn next_wakeup(&mut self) -> Option<Instant> {
-        let preview = self
-            .background_pending()
+        let preview = (self.background_pending() || self.terrain_generate.needs_poll())
             .then(|| Instant::now() + PREVIEW_POLL);
         let build = self
             .state

@@ -46,3 +46,5 @@ Rules are validated against the descriptor before generation or repainting. Laye
 `preview --full <side> <default|mountains|hills> <layers.png>` runs full generation with four layer and two foliage rules, prints stage durations and total/mean encoded sizes, and writes layer colors over hillshade. Thresholds follow the actual coarse height range: grass base, sand lowlands, snow peaks and rock above 25 degrees. It also times both repaint operations; output `-` skips image encoding for benchmarks. The hills preset uses amplitude 60 and feature_size 500. Mountains selects ridges 0.6; other relief settings are unchanged. Measure peak resident memory from the parent process.
 
 Хранение настроек `.rveterraingen`, Undo/Redo и Save редактора описаны в [[Engine/RveEditor#Terrain generator settings in the editor]]. Runtime и rve-build от engine-terrain-gen не зависят.
+
+Инициализация полей, как и итерации, соблюдает переданное число потоков; редактор передаёт число доступных процессоров минус один (минимум один worker).

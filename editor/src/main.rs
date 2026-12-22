@@ -44,6 +44,7 @@ mod settings;
 mod state;
 mod terrain_brush;
 mod terrain_edit;
+mod terrain_generate;
 mod toml_preserve;
 mod ui;
 mod ui_editor;

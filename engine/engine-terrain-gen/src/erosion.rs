@@ -119,19 +119,21 @@ impl Plan {
         let k = 1 + (self.settings.erosion.duration * 49.0).round() as usize;
         [k, k, k.div_ceil(8)]
     }
-    fn initialize(&self, lo: [i64; 2], hi: [i64; 2], step: i64, parent: Option<&Field>) -> Field {
+    fn initialize(
+        &self,
+        lo: [i64; 2],
+        hi: [i64; 2],
+        step: i64,
+        parent: Option<&Field>,
+        threads: usize,
+    ) -> Field {
         let mut f = Field::new(lo, hi, step);
         let width = f.size[0];
-        rows(
-            &mut f.h,
-            width,
-            std::thread::available_parallelism().map_or(1, |n| n.get()),
-            |i| {
-                let gx = lo[0] + (i % width) as i64 * step;
-                let gz = lo[1] + (i / width) as i64 * step;
-                self.base(gx, gz) + parent.map_or(0.0, |p| p.sample(gx, gz, |j| p.a[j]))
-            },
-        );
+        rows(&mut f.h, width, threads, |i| {
+            let gx = lo[0] + (i % width) as i64 * step;
+            let gz = lo[1] + (i / width) as i64 * step;
+            self.base(gx, gz) + parent.map_or(0.0, |p| p.sample(gx, gz, |j| p.a[j]))
+        });
         f
     }
     fn run(
@@ -198,7 +200,7 @@ impl Plan {
     ) -> Result<Draft, Error> {
         check(cancel)?;
         let (lo, hi) = self.bounds();
-        let mut field = self.initialize(lo, hi, 16, None);
+        let mut field = self.initialize(lo, hi, 16, None, threads);
         self.run(
             &mut field,
             self.iterations()[0],
@@ -219,7 +221,7 @@ impl Plan {
     ) -> Result<Coarse, Error> {
         check(cancel)?;
         let (lo, hi) = self.bounds();
-        let mut field = self.initialize(lo, hi, 4, Some(&draft.field));
+        let mut field = self.initialize(lo, hi, 4, Some(&draft.field), threads);
         drop(draft);
         self.run(
             &mut field,
@@ -282,7 +284,7 @@ impl Plan {
                     (end_x + HALO).min(bound_hi[0]),
                     (end_z + HALO).min(bound_hi[1]),
                 ];
-                let mut f = self.initialize(a, b, 1, Some(&coarse.field));
+                let mut f = self.initialize(a, b, 1, Some(&coarse.field), threads);
                 self.run(&mut f, self.iterations()[2], threads, &mut |_| {}, cancel)?;
                 for gz in z - 1..=end_z + 1 {
                     for gx in x - 1..=end_x + 1 {
