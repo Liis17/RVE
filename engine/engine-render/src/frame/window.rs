@@ -716,8 +716,13 @@ impl Renderer {
                 ao_pipelines,
                 opaque_equal_pipeline,
                 prepass_pipeline,
-                depth_prepass: (post_frame.plan.depth_prepass || occlusion_pipelines.is_some())
-                    && prepass_pipeline.is_some(),
+                depth_prepass: prepass_pipeline.is_some()
+                    && depth_prepass_enabled(
+                        post_frame.plan.depth_prepass,
+                        occlusion_pipelines.is_some(),
+                        !terrain_draws.foliage.is_empty(),
+                        frame.debug_view,
+                    ),
                 occlusion: occlusion_pipelines,
                 projection_scale: [frame.camera.projection[0][0], frame.camera.projection[1][1]],
                 particles: particle_pass,

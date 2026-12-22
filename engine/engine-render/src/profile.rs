@@ -15,8 +15,8 @@ pub enum GpuPass {
     ShadowDirectional,
     /// Локальные теневые слои.
     ShadowLocal,
-    /// Depth prepass непрозрачных мешей вместе с Hi-Z и тестом occlusion culling;
-    /// отсутствует, если выключены и AO, и occlusion culling.
+    /// Depth prepass непрозрачных мешей, тирейна и растительности вместе с Hi-Z и тестом
+    /// occlusion culling; отсутствует без AO, occlusion culling и растительности.
     DepthPrepass,
     /// GTAO и denoise; отсутствует, если AO выключен.
     AmbientOcclusion,

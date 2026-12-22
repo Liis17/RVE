@@ -2816,6 +2816,20 @@ fn indirect_batches_address_per_draw_commands_within_the_draw_count_limit() {
 }
 
 #[test]
+fn foliage_requests_the_depth_prepass_except_in_overdraw_view() {
+    use super::depth_prepass_enabled;
+    for debug_view in [DebugView::Lit, DebugView::Wireframe, DebugView::Overdraw] {
+        assert!(!depth_prepass_enabled(false, false, false, debug_view));
+        assert!(depth_prepass_enabled(true, false, false, debug_view));
+        assert!(depth_prepass_enabled(false, true, false, debug_view));
+        assert_eq!(
+            depth_prepass_enabled(false, false, true, debug_view),
+            debug_view != DebugView::Overdraw
+        );
+    }
+}
+
+#[test]
 fn occlusion_culling_skips_empty_frames_and_overdraw_view() {
     use super::occlusion_culling_enabled;
     let draw = DrawCommand {

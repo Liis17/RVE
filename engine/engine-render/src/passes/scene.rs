@@ -939,6 +939,17 @@ pub(crate) fn occlusion_culling_enabled(debug_view: DebugView, draws: &[DrawComm
     !draws.is_empty() && debug_view != DebugView::Overdraw
 }
 
+/// Depth prepass вида: его требуют AO (`planned`), occlusion culling и растительность.
+/// Alpha-test карточек дешевле пройти один раз в depth, чем освещать их overdraw.
+pub(crate) fn depth_prepass_enabled(
+    planned: bool,
+    occlusion: bool,
+    foliage: bool,
+    debug_view: DebugView,
+) -> bool {
+    planned || occlusion || (foliage && debug_view != DebugView::Overdraw)
+}
+
 /// Создаёт ресурсы occlusion culling цели при первом использовании и пишет входы кадра.
 /// Вызывается после ожидания fence слота цели.
 #[allow(clippy::too_many_arguments)]
