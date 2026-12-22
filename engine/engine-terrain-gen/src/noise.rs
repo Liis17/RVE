@@ -23,13 +23,18 @@ impl Noise {
         let s = &self.settings;
         let mut x = x as f64 * self.cell_size / s.feature_size;
         let mut z = z as f64 * self.cell_size / s.feature_size;
-        x += gradient(self.seed.wrapping_add(1), x, z) * s.warp;
-        z += gradient(self.seed.wrapping_add(2), x, z) * s.warp;
+        let wx = gradient(self.seed ^ 0x8a71b39d, x + 17.31, z + 29.73);
+        let wz = gradient(self.seed ^ 0x37c9e251, x + 43.19, z + 11.47);
+        x += wx * s.warp;
+        z += wz * s.warp;
         let mut sum = 0.0;
         let mut total = 0.0;
         let mut weight = 1.0;
         for i in 0..s.octaves {
-            let n = gradient(self.seed.wrapping_add(u32::from(i)), x, z);
+            let seed = self.seed.wrapping_add(u32::from(i));
+            let ox = (hash(seed, 71, 19) & 65535) as f64 / 1024.0;
+            let oz = (hash(seed, 23, 97) & 65535) as f64 / 1024.0;
+            let n = gradient(seed, x + ox, z + oz);
             let ridge = 1.0 - 2.0 * n.abs();
             sum += (n + (ridge - n) * s.ridges) * weight;
             total += weight;
@@ -38,7 +43,10 @@ impl Noise {
             z *= 2.0;
         }
         let n = sum / total;
-        let plateau = n * n * (if n < 0.0 { -1.0 } else { 1.0 });
+        let level = n * 4.0;
+        let step = level.floor();
+        let t = ((level - step - 0.25) * 2.0).clamp(0.0, 1.0);
+        let plateau = (step + t * t * (3.0 - 2.0 * t)) / 4.0;
         s.base_height + s.amplitude * (n + (plateau - n) * s.plateaus)
     }
 }
@@ -50,6 +58,38 @@ fn hash(seed: u32, x: i64, z: i64) -> u64 {
     h = (h ^ (h >> 27)).wrapping_mul(0x94d049bb133111eb);
     h ^ (h >> 31)
 }
+// Equally spaced unit directions (22.5 degrees); no runtime trigonometry.
+const DIRECTIONS: [(f64, f64); 16] = [
+    (1.0, 0.0),
+    (0.9238795325112867, 0.3826834323650898),
+    (
+        std::f64::consts::FRAC_1_SQRT_2,
+        std::f64::consts::FRAC_1_SQRT_2,
+    ),
+    (0.3826834323650898, 0.9238795325112867),
+    (0.0, 1.0),
+    (-0.3826834323650898, 0.9238795325112867),
+    (
+        -std::f64::consts::FRAC_1_SQRT_2,
+        std::f64::consts::FRAC_1_SQRT_2,
+    ),
+    (-0.9238795325112867, 0.3826834323650898),
+    (-1.0, 0.0),
+    (-0.9238795325112867, -0.3826834323650898),
+    (
+        -std::f64::consts::FRAC_1_SQRT_2,
+        -std::f64::consts::FRAC_1_SQRT_2,
+    ),
+    (-0.3826834323650898, -0.9238795325112867),
+    (0.0, -1.0),
+    (0.3826834323650898, -0.9238795325112867),
+    (
+        std::f64::consts::FRAC_1_SQRT_2,
+        -std::f64::consts::FRAC_1_SQRT_2,
+    ),
+    (0.9238795325112867, -0.3826834323650898),
+];
+
 fn gradient(seed: u32, x: f64, z: f64) -> f64 {
     let ix = x.floor() as i64;
     let iz = z.floor() as i64;
@@ -57,9 +97,8 @@ fn gradient(seed: u32, x: f64, z: f64) -> f64 {
     let z = z - iz as f64;
     let dot = |dx: i64, dz: i64| {
         let h = hash(seed, ix + dx, iz + dz);
-        let a = if h & 1 == 0 { 1.0 } else { -1.0 };
-        let b = if h & 2 == 0 { 1.0 } else { -1.0 };
-        (a * (x - dx as f64) + b * (z - dz as f64)) / 2.0_f64.sqrt()
+        let (a, b) = DIRECTIONS[(h & 15) as usize];
+        a * (x - dx as f64) + b * (z - dz as f64)
     };
     let fade = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
     let u = fade(x);
@@ -71,4 +110,46 @@ fn gradient(seed: u32, x: f64, z: f64) -> f64 {
     let low = a + (b - a) * u;
     let high = c + (d - c) * u;
     low + (high - low) * v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::*;
+    #[test]
+    fn feature_grid_is_not_constant() {
+        let settings = NoiseSettings {
+            warp: 0.0,
+            ..Default::default()
+        };
+        let n = Noise::new(settings, 42, 1.0).unwrap();
+        let values: Vec<_> = (-4..=4).map(|x| n.height(x * 800, 0).to_bits()).collect();
+        assert!(values.iter().any(|v| *v != values[0]));
+    }
+
+    #[test]
+    fn noise_shared_vertices_and_seed() {
+        let n = Noise::new(NoiseSettings::default(), 42, 1.0).unwrap();
+        let other = Noise::new(NoiseSettings::default(), 43, 1.0).unwrap();
+        assert_ne!(n.height(-15, 70), other.height(-15, 70));
+        let mut hash = 0u64;
+        for x in -2i64..=2 {
+            for z in -2i64..=2 {
+                for edge in 0..=256 {
+                    assert_eq!(
+                        n.height(x * 256 + 256, z * 256 + edge),
+                        n.height((x + 1) * 256, z * 256 + edge)
+                    );
+                    assert_eq!(
+                        n.height(x * 256 + edge, z * 256 + 256),
+                        n.height(x * 256 + edge, (z + 1) * 256)
+                    );
+                }
+                hash = hash
+                    .wrapping_mul(31)
+                    .wrapping_add(n.height(x * 137, z * 191).to_bits());
+            }
+        }
+        assert_eq!(hash, 12081779205760813051);
+    }
 }

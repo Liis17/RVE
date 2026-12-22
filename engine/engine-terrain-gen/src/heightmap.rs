@@ -99,3 +99,89 @@ fn cubic(p: [f64; 4], t: f64) -> f64 {
             + t * (2.0 * p[0] - 5.0 * p[1] + 4.0 * p[2] - p[3]
                 + t * (3.0 * (p[1] - p[2]) + p[3] - p[0])))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::*;
+    #[test]
+    fn raw_orientation_and_validation() {
+        let grid = Grid {
+            origin: [-1, -1],
+            size: [1, 1],
+        };
+        let values = [0u16, 65535, 32768, 16384];
+        let le: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let be: Vec<_> = values.iter().flat_map(|v| v.to_be_bytes()).collect();
+        for h in [
+            Heightmap::from_raw(&le, [2, 2], RawEndian::Little).unwrap(),
+            Heightmap::from_raw(&be, [2, 2], RawEndian::Big).unwrap(),
+        ] {
+            assert_eq!(h.sample(grid, -256, -256).unwrap(), 0.0);
+            assert_eq!(h.sample(grid, 0, -256).unwrap(), 1.0);
+            assert_eq!(h.sample(grid, -256, 0).unwrap(), 32768.0 / 65535.0);
+            assert_eq!(h.sample(grid, 0, 0).unwrap(), 16384.0 / 65535.0);
+        }
+        for size in [[1, 2], [16385, 2], [2, 2]] {
+            assert!(Heightmap::from_raw(&[], size, RawEndian::Little).is_err());
+        }
+        assert!(Heightmap::from_png(b"broken").is_err());
+    }
+    #[test]
+    fn png_depths_and_color() {
+        for depth in [png::BitDepth::Eight, png::BitDepth::Sixteen] {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+                encoder.set_color(png::ColorType::Grayscale);
+                encoder.set_depth(depth);
+                let mut w = encoder.write_header().unwrap();
+                let data = if depth == png::BitDepth::Eight {
+                    vec![0, 255, 128, 64]
+                } else {
+                    vec![0, 0, 255, 255, 128, 128, 64, 64]
+                };
+                w.write_image_data(&data).unwrap();
+            }
+            let h = Heightmap::from_png(&bytes).unwrap();
+            let grid = Grid {
+                origin: [0, 0],
+                size: [1, 1],
+            };
+            assert_eq!(h.sample(grid, 256, 0).unwrap(), 1.0);
+            assert_eq!(h.sample(grid, 0, 256).unwrap(), 128.0 / 255.0);
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut e = png::Encoder::new(&mut bytes, 2, 2);
+            e.set_color(png::ColorType::Rgb);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header()
+                .unwrap()
+                .write_image_data(&[0; 12])
+                .unwrap();
+        }
+        assert!(Heightmap::from_png(&bytes).is_err());
+    }
+}
+
+#[cfg(test)]
+mod image_limits_tests {
+    use super::*;
+    #[test]
+    fn png_header_limits_precede_image_allocation() {
+        for side in [1, 16385, u32::MAX] {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, side, 2);
+                encoder.set_color(png::ColorType::Grayscale);
+                encoder.set_depth(png::BitDepth::Sixteen);
+                let _writer = encoder.write_header().unwrap();
+            }
+            assert!(Heightmap::from_png(&bytes).is_err());
+        }
+        for len in [7, 9] {
+            assert!(Heightmap::from_raw(&vec![0; len], [2, 2], RawEndian::Little).is_err());
+        }
+    }
+}

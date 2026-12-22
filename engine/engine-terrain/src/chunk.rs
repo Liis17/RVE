@@ -55,10 +55,15 @@ impl TerrainChunk {
         heights_q: Vec<i64>,
         palette: [u8; TERRAIN_PALETTE_SIZE],
         weights: Vec<[u8; TERRAIN_PALETTE_SIZE]>,
-        foliage: Vec<FoliageCell>,
+        mut foliage: Vec<FoliageCell>,
     ) -> Result<Self, TerrainError> {
         if heights_q.len() != VERTEX_COUNT {
             return Err(TerrainError::RegionBufferLength);
+        }
+        for cell in &mut foliage {
+            if cell.type_id == u8::MAX {
+                *cell = FoliageCell::EMPTY;
+            }
         }
         let (base, heights) = encode_quantized_heights(&heights_q)?;
         let chunk = Self {
@@ -742,7 +747,11 @@ mod parts_tests {
         let c = TerrainChunk::new(ChunkCoord::new(0, 0), 3).unwrap();
         let mut bad = c.clone();
         bad.foliage[0].density = 1;
-        assert!(parts(&bad).is_err());
+        assert_eq!(parts(&bad).unwrap(), c);
+        assert_eq!(
+            TerrainChunk::decode(&bad.encode().unwrap(), bad.coord).unwrap(),
+            bad
+        );
         let mut bad = c.clone();
         bad.weights.pop();
         assert!(parts(&bad).is_err());

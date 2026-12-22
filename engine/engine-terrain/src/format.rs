@@ -178,14 +178,5 @@ pub(crate) fn validate_storage(chunk: &TerrainChunk) -> Result<(), TerrainError>
             ));
         }
     }
-    if chunk
-        .foliage
-        .iter()
-        .any(|cell| cell.type_id == u8::MAX && cell.density != 0)
-    {
-        return Err(TerrainError::InvalidChunkFile(
-            "empty foliage cell has nonzero density".into(),
-        ));
-    }
     Ok(())
 }
