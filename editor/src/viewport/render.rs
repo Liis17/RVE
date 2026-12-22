@@ -143,9 +143,30 @@ fn terrain_capacity(chunk_count: usize) -> u32 {
         .min(MAX_TERRAIN_CHUNKS) as u32
 }
 
+#[derive(Default)]
+struct FoliageGpuResources {
+    models: Vec<GpuModel>,
+    textures: Vec<TextureId>,
+    materials: Vec<MaterialId>,
+}
+impl FoliageGpuResources {
+    fn destroy(self, renderer: &mut Renderer) -> Result<(), RenderError> {
+        for model in self.models {
+            destroy_model(renderer, model)?;
+        }
+        for material in self.materials {
+            renderer.destroy_material(material)?;
+        }
+        for texture in self.textures {
+            renderer.destroy_texture(texture)?;
+        }
+        Ok(())
+    }
+}
 struct RendererTerrainPublisher<'a> {
     renderer: &'a mut Renderer,
     project: &'a OpenProject,
+    foliage: &'a mut HashMap<TerrainId, FoliageGpuResources>,
 }
 
 impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
@@ -163,9 +184,101 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
             log.warn(format!("{}: {warning}", entry.path()));
         }
         let mut layer_descs = Vec::with_capacity(desc.layers.len());
-        let render_desc = terrain_render_desc(desc, &maps, capacity, &mut layer_descs)
+        let mut render_desc = terrain_render_desc(desc, &maps, capacity, &mut layer_descs)
             .map_err(RenderError::InvalidTerrain)?;
-        self.renderer.create_terrain(&render_desc)
+        let mut resources = FoliageGpuResources::default();
+        let result = (|| {
+            for (source, target) in desc
+                .foliage_types
+                .iter()
+                .zip(&mut render_desc.foliage_types)
+            {
+                let Some(assets) = prepare_foliage_type(self.project, entry.path(), source, log)
+                else {
+                    target.kind = None;
+                    continue;
+                };
+                match source.kind {
+                    Some(engine_terrain::TerrainFoliageKind::Card) => {
+                        let path = VirtualPath::parse(source.texture.as_ref().unwrap()).unwrap();
+                        let image = &assets.textures[path.as_str()];
+                        let texture = self.renderer.create_texture_with_color_space(
+                            image.width,
+                            image.height,
+                            &image.rgba,
+                            TextureColorSpace::Srgb,
+                        )?;
+                        resources.textures.push(texture);
+                        target.texture = Some(texture);
+                    }
+                    Some(engine_terrain::TerrainFoliageKind::Mesh) => {
+                        let path = VirtualPath::parse(source.model.as_ref().unwrap()).unwrap();
+                        let model = &assets.models[path.as_str()];
+                        let gpu = upload_model(self.renderer, model, &HashMap::new())?;
+                        target.local_bounds = model.bounds().map(|(min, max)| [min, max]).unwrap();
+                        target.mesh_parts = gpu
+                            .meshes
+                            .iter()
+                            .map(|(mesh, _, material)| (Some(*mesh), Some(*material)))
+                            .collect();
+                        resources.models.push(gpu);
+                        let schema = engine_scene::ShaderSchema::lit();
+                        for (index, path) in source
+                            .materials
+                            .iter()
+                            .take(target.mesh_parts.len())
+                            .enumerate()
+                        {
+                            let path = VirtualPath::parse(path).unwrap();
+                            let resolved = assets.material_assets[path.as_str()]
+                                .as_ref()
+                                .unwrap()
+                                .resolve(&schema);
+                            let mut material = resolved_asset_material(&resolved, None);
+                            for property in &schema.properties {
+                                if property.property.kind != ShaderPropertyKind::Texture {
+                                    continue;
+                                }
+                                if let Some((path, space)) = &resolved.textures[property.slot] {
+                                    let image = &assets.textures[path.as_str()];
+                                    let space = match space {
+                                        ShaderColorSpace::Srgb => TextureColorSpace::Srgb,
+                                        _ => TextureColorSpace::Linear,
+                                    };
+                                    let texture = self.renderer.create_texture_with_color_space(
+                                        image.width,
+                                        image.height,
+                                        &image.rgba,
+                                        space,
+                                    )?;
+                                    resources.textures.push(texture);
+                                    set_lit_texture(
+                                        &mut material,
+                                        &property.property.name,
+                                        Some(texture),
+                                    );
+                                }
+                            }
+                            let id = self.renderer.create_material(&material)?;
+                            resources.materials.push(id);
+                            target.mesh_parts[index].1 = Some(id);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            self.renderer.create_terrain(&render_desc)
+        })();
+        match result {
+            Ok(id) => {
+                self.foliage.insert(id, resources);
+                Ok(id)
+            }
+            Err(error) => {
+                resources.destroy(self.renderer)?;
+                Err(error)
+            }
+        }
     }
 
     fn publish(
@@ -187,7 +300,36 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
     }
 
     fn destroy(&mut self, id: TerrainId) -> Result<(), RenderError> {
-        self.renderer.destroy_terrain(id)
+        self.renderer.destroy_terrain(id)?;
+        if let Some(resources) = self.foliage.remove(&id) {
+            resources.destroy(self.renderer)?;
+        }
+        Ok(())
+    }
+}
+
+fn prepare_foliage_type(
+    project: &OpenProject,
+    terrain_path: &str,
+    source: &engine_terrain::TerrainFoliageType,
+    log: &mut ConsoleLog,
+) -> Option<engine_scene_render::foliage::FoliageAssets> {
+    let mut assets = engine_scene_render::foliage::FoliageAssets::default();
+    match engine_scene_render::foliage::prepare_type(
+        source,
+        &mut assets,
+        &mut |path| project.read_text(path),
+        &mut |path| project.assets.load_model(path).map_err(|e| e.to_string()),
+        &mut |path| project.assets.load_texture(path).map_err(|e| e.to_string()),
+    ) {
+        Ok(()) => Some(assets),
+        Err(error) => {
+            log.warn(format!(
+                "{terrain_path}: foliage type {} ({}): {error}; skipped",
+                source.id, source.name
+            ));
+            None
+        }
     }
 }
 
@@ -540,6 +682,7 @@ pub struct SceneRenderer {
     model_versions: HashMap<String, u64>,
     textures: HashMap<EditorTextureKey, Option<TextureId>>,
     terrains: TerrainResources<TerrainId>,
+    foliage_resources: HashMap<TerrainId, FoliageGpuResources>,
     texture_revisions: HashMap<EditorTextureKey, u64>,
     next_texture_revision: u64,
     asset_materials: HashMap<String, GpuAssetMaterial>,
@@ -710,6 +853,7 @@ impl SceneRenderer {
             model_versions: HashMap::new(),
             textures: HashMap::new(),
             terrains: HashMap::new(),
+            foliage_resources: HashMap::new(),
             images: ImageLoader::default(),
             images_root: None,
             texture_wants: HashMap::new(),
@@ -840,6 +984,9 @@ impl SceneRenderer {
         }
         for mesh in self.preview_meshes.drain().map(|(_, mesh)| mesh) {
             renderer.destroy_mesh(mesh)?;
+        }
+        for (_, resources) in self.foliage_resources.drain() {
+            resources.destroy(renderer)?;
         }
         self.texture_revisions.clear();
         self.reported_material_errors.clear();
@@ -1078,7 +1225,11 @@ impl SceneRenderer {
         let active_stroke = scene.terrain_stroke_slot();
         let frame_time = self.screen_shader_started.elapsed();
         sync_terrain_resources(
-            &mut RendererTerrainPublisher { renderer, project },
+            &mut RendererTerrainPublisher {
+                renderer,
+                project,
+                foliage: &mut self.foliage_resources,
+            },
             &mut self.terrains,
             scene.terrains_mut(),
             log,
@@ -1217,6 +1368,21 @@ impl SceneRenderer {
         log: &mut ConsoleLog,
         screen_errors: &mut HashMap<String, String>,
     ) -> Result<(), RenderError> {
+        if changes.rescan
+            || !changes.directory_paths.is_empty()
+            || changes.png_paths().next().is_some()
+            || changes.fbx_paths().next().is_some()
+            || changes.material_paths().next().is_some()
+        {
+            let mut publisher = RendererTerrainPublisher {
+                renderer,
+                project,
+                foliage: &mut self.foliage_resources,
+            };
+            for (_, terrain) in self.terrains.drain() {
+                publisher.destroy(terrain.id)?;
+            }
+        }
         if changes.rescan || changes.tree_changed || changes.prefab_paths().next().is_some() {
             self.placement = PlacementCache::default();
         }
@@ -4412,6 +4578,37 @@ mod tests {
     use engine_files::VirtualPath;
 
     #[test]
+    fn foliage_load_failure_warns_once_and_skips_only_the_bad_type() {
+        let project = OpenProject::open(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../examples/demo-game"
+        )))
+        .unwrap();
+        let mut log = ConsoleLog::default();
+        let mut ty = engine_terrain::TerrainFoliageType::new(0, "Grass");
+        ty.kind = Some(engine_terrain::TerrainFoliageKind::Card);
+        ty.texture = Some("/missing-foliage.png".into());
+        assert!(prepare_foliage_type(&project, "ground.rveterrain", &ty, &mut log).is_none());
+        assert_eq!(log.entries().count(), 1);
+        assert_eq!(
+            log.entries().next().unwrap().level,
+            crate::console::LogLevel::Warn
+        );
+        assert!(
+            log.entries()
+                .next()
+                .unwrap()
+                .message
+                .contains("foliage type 0")
+        );
+        ty.id = 1;
+        ty.texture = Some("/textures/shared.png".into());
+        let loaded = prepare_foliage_type(&project, "ground.rveterrain", &ty, &mut log).unwrap();
+        assert!(loaded.textures.contains_key("textures/shared.png"));
+        assert_eq!(log.entries().count(), 1);
+    }
+
+    #[test]
     fn scene_drag_uses_the_real_asset_only_for_the_hit_object_and_part() {
         let drag = SceneMaterialDrag {
             path: VirtualPath::parse("/materials/red.rvemat").unwrap(),
@@ -5897,6 +6094,8 @@ range = 10
         let before = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
         let mut after = before.clone();
         after.foliage_types[0].density = 2.;
+        after.foliage_types[0].kind = Some(engine_terrain::TerrainFoliageKind::Card);
+        after.foliage_types[0].texture = Some("/textures/changed-grass.png".into());
         test.terrains
             .apply_edit(
                 &TerrainEdit::SetManifest {

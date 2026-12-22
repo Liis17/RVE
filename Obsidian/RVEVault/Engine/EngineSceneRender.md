@@ -11,7 +11,7 @@ Parent: [[Index]]
 | Файл | Значимый символ | Роль |
 |---|---|---|
 | `engine/engine-scene-render/src/lib.rs` | реэкспорты публичного API | Общие функции-конвертеры между компонентами сцены и renderer |
-| `engine/engine-scene-render/src/scene.rs` | `particle_emitter_desc` | Перевод эмиттера сцены в renderer descriptor |
+| `engine/engine-scene-render/src/lib.rs` | `particle_emitter_desc` | Перевод эмиттера сцены в renderer descriptor |
 | `engine/engine-scene-render/src/terrain.rs` | `terrain_chunk_data`, `terrain_publish_group`, `terrain_layer_maps`, `terrain_render_desc` | Подготовка чанков, групп публикации, карт слоёв и descriptor тирейна |
 | `engine/engine-scene-render/Cargo.toml` | зависимости `engine-scene`, `engine-render`, `engine-terrain` | CPU-мост между описаниями сцены, тирейна и renderer |
 
@@ -27,3 +27,5 @@ Parent: [[Index]]
 Потребители моста сами читают manifest, загружают PNG, выделяют GPU-ресурс, публикуют чанки и управляют освобождением ресурса. Renderer не зависит от `engine-terrain`; подробности GPU-контракта — в [[Engine/EngineRender]].
 
 `particle_emitter_desc` forwards `wind_influence` unchanged; `scene_wind` translates runtime scene wind into the renderer frame contract.
+
+`foliage::prepare_type` выполняет общую CPU-проверку и подготовку PNG, статических FBX и Lit-материалов растительности для runtime и редактора через переданные загрузчики. `FoliageAssets` хранит модели, текстуры, материалы и пути normal maps; GPU upload и освобождение остаются у потребителей. Крейт также зависит от `engine-assets` (без FBX по умолчанию) и `engine-files`.

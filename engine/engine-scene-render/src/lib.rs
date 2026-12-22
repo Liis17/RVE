@@ -10,6 +10,7 @@ use engine_render::{
 };
 use engine_scene::{ParticleBlendMode, ParticleEmitterComponent, ParticleShapeComponent};
 
+pub mod foliage;
 mod terrain;
 
 pub use terrain::{

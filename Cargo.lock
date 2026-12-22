@@ -1387,6 +1387,8 @@ dependencies = [
 name = "engine-scene-render"
 version = "0.5.0"
 dependencies = [
+ "engine-assets",
+ "engine-files",
  "engine-render",
  "engine-scene",
  "engine-terrain",
@@ -3994,7 +3996,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "base64",
  "blake3",

@@ -11,3 +11,5 @@ path = "src/lib.rs"
 engine-render = { path = "../engine-render" }
 engine-scene = { path = "../engine-scene" }
 engine-terrain = { path = "../engine-terrain" }
+engine-assets = { path = "../engine-assets", default-features = false }
+engine-files = { path = "../engine-files" }
