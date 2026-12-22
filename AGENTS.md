@@ -136,7 +136,8 @@ Squash merge в этом репозитории не используется: P
   - engine-scene-render (потребители engine-runtime, rve-editor и sandbox): engine-scene, engine-render, engine-terrain.
   - engine-pak (потребители engine-resources, rve-build и утилита rvepak): engine-files.
   - engine-physics (потребители sandbox, engine-script, engine-runtime и rve-editor): engine-scene, engine-terrain, glam, flume, log.
-  - engine-terrain (потребители engine-physics, sandbox, engine-scene-render, engine-runtime и rve-build): glam, zstd, serde, toml, engine-files.
+  - engine-terrain-gen (потребителей пока нет): engine-terrain, engine-files, serde, toml, png; CPU-настройки, базовый шум и импорт карты высот.
+  - engine-terrain (потребители engine-terrain-gen, engine-physics, sandbox, engine-scene-render, engine-runtime и rve-build): glam, zstd, serde, toml, engine-files.
   - rve-player: engine-runtime (feature `crash-dumps` включена по умолчанию).
   - rve-crash-monitor (потребители: engine-runtime как библиотека без зависимостей с именами и хранением файлов `crash-*`, rve-build как сборка бинарника): бинарник за feature `server`, зависит от minidumper, на Windows — от windows-sys, на macOS — от libc; только на Windows x86_64 и macOS.
   - rve-server: engine-runtime (headless-путь без окна и renderer; feature `crash-dumps` включена по умолчанию).
