@@ -2476,12 +2476,13 @@ impl SceneRenderer {
         debug_view: DebugView,
         terrains: &'a [TerrainFrame],
         scene_time: f64,
+        wind: engine_scene::SceneWind,
     ) -> Frame<'a> {
         let light = frame_light(light, scene_has_light);
         let environment = self.frame_environment(environment_state);
         Frame {
             scene_time,
-            wind: Default::default(),
+            wind: engine_scene_render::scene_wind(wind),
             joint_palettes,
             clear_color: [
                 settings.render.clear_color[0],

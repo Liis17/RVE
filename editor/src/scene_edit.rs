@@ -984,6 +984,25 @@ impl EditorScene {
         Ok(())
     }
 
+    /// Changes scene wind through the same validated history as object edits.
+    pub fn set_wind(
+        &mut self,
+        wind: Option<engine_scene::SceneWind>,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
+        let wind = wind
+            .map(|value| value.validated("editor"))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        if self.document.wind == wind {
+            return Ok(());
+        }
+        self.edit(coalesce, |document| {
+            document.wind = wind;
+            Ok(())
+        })
+    }
+
     /// Изменяет один объект; подходит для всех правок полей в Inspector.
     ///
     /// У корня экземпляра `name`, `transform` и `parent` пишутся в сам экземпляр.

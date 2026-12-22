@@ -37,6 +37,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         .and_then(|scene| scene.selected_object())
         .cloned()
     else {
+        show_scene_wind(ui, state);
         ui.label("Объект не выбран");
         return;
     };
@@ -57,6 +58,51 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         .show(ui, |ui| {
             ui.add_enabled_ui(enabled, |ui| show_object(ui, state, &object));
         });
+}
+
+fn show_scene_wind(ui: &mut egui::Ui, state: &mut EditorState) {
+    let Some(scene) = state.scene.as_ref() else {
+        return;
+    };
+    if scene.document().is_prefab() {
+        return;
+    }
+    let wind = scene.document().wind;
+    ui.add_enabled_ui(!state.is_playing(), |ui| {
+        ui.heading("Scene → Wind");
+        let Some(mut value) = wind else {
+            if ui.button("Add Wind").clicked() {
+                state.edit_scene(|scene| scene.set_wind(Some(Default::default()), None));
+            }
+            return;
+        };
+        if ui.button("Remove Wind").clicked() {
+            state.edit_scene(|scene| scene.set_wind(None, None));
+            return;
+        }
+        let mut changed = false;
+        let mut finished = false;
+        egui::Grid::new("scene_wind").num_columns(2).show(ui, |ui| {
+            for (label, field, maximum) in [
+                ("Direction", &mut value.direction, 360.0),
+                ("Strength", &mut value.strength, 50.0),
+                ("Gust Strength", &mut value.gust_strength, 1.0),
+                ("Gust Frequency", &mut value.gust_frequency, 4.0),
+            ] {
+                ui.label(label);
+                let response = ui.add(egui::DragValue::new(field).range(0.0..=maximum).speed(0.01));
+                changed |= response.changed();
+                finished |= response.drag_stopped() || response.lost_focus();
+                ui.end_row();
+            }
+        });
+        if changed {
+            state.edit_scene(|scene| scene.set_wind(Some(value), Some("scene/wind")));
+        }
+        if finished && let Some(scene) = &mut state.scene {
+            scene.end_continuous_edit();
+        }
+    });
 }
 
 /// Завершает непрерывную правку, когда пользователь отпустил значение.

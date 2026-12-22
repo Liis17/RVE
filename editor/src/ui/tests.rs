@@ -5544,3 +5544,74 @@ fn terrain_mouse_stroke_is_one_undo_record() {
         after
     );
 }
+
+#[test]
+fn scene_wind_inspector_add_drag_remove_undo_redo() {
+    let mut h = Harness::new();
+    h.scene_mut().select(None);
+    let labels = h.labels(Vec::new(), inspector::show);
+    let add = labels
+        .iter()
+        .find(|(t, _)| t == "Add Wind")
+        .unwrap()
+        .1
+        .center();
+    h.click(add, inspector::show);
+    assert_eq!(h.scene().document().wind, Some(Default::default()));
+    assert!(h.scene_mut().undo());
+    assert_eq!(h.scene().document().wind, None);
+    assert!(h.scene_mut().redo());
+    let labels = h.labels(Vec::new(), inspector::show);
+    let row = labels.iter().find(|(t, _)| t == "Strength").unwrap().1;
+    let control = labels
+        .iter()
+        .find(|(_, r)| (r.center().y - row.center().y).abs() < 3.0 && r.left() > row.right())
+        .unwrap()
+        .1
+        .center();
+    h.drag(
+        control,
+        control + vec2(40.0, 0.0),
+        PointerButton::Primary,
+        inspector::show,
+    );
+    let edited = h.scene().document().wind.unwrap();
+    assert!(edited.strength > 0.0);
+    assert!(h.scene_mut().undo());
+    assert_eq!(h.scene().document().wind.unwrap().strength, 0.0);
+    assert!(h.scene_mut().redo());
+    assert_eq!(h.scene().document().wind, Some(edited));
+    let labels = h.labels(Vec::new(), inspector::show);
+    let remove = labels
+        .iter()
+        .find(|(t, _)| t == "Remove Wind")
+        .unwrap()
+        .1
+        .center();
+    h.click(remove, inspector::show);
+    assert_eq!(h.scene().document().wind, None);
+    assert!(h.scene_mut().undo());
+    assert_eq!(h.scene().document().wind, Some(edited));
+    assert!(h.scene_mut().redo());
+    assert_eq!(h.scene().document().wind, None);
+}
+
+#[test]
+fn invalid_scene_wind_does_not_change_history() {
+    let mut h = Harness::new();
+    let revision = h.scene().revision();
+    assert!(
+        h.scene_mut()
+            .set_wind(
+                Some(engine_scene::SceneWind {
+                    strength: 51.0,
+                    ..Default::default()
+                }),
+                None
+            )
+            .is_err()
+    );
+    assert_eq!(h.scene().revision(), revision);
+    assert_eq!(h.scene().document().wind, None);
+    assert!(!h.scene().can_undo());
+}

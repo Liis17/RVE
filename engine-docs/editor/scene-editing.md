@@ -33,6 +33,20 @@ Use **Add Component** for supported components. Existing sections expose fields,
 | UI Canvas | Choose a saved UI document and check visibility and layer |
 | Lua Script / Rust Script | Select a Lua asset or enter the registered Rust script name and click Add. Set declared parameters on the object. Numeric sliders require two distinct finite bounds |
 
+### Scene wind
+
+Clear the object and Project asset selection to show **Scene → Wind** in Inspector.
+**Add Wind** adds scene-wide wind; **Remove Wind** removes it. The controls are disabled during Play and are unavailable in prefabs.
+
+| Control | Range | Default |
+|---|---|---|
+| Direction | 0–360 degrees clockwise from +Z; 360 wraps to 0 | 0 |
+| Strength | 0–50 metres per second | 0 |
+| Gust Strength | 0–1 | 0 |
+| Gust Frequency | 0–4 Hz | 0.5 |
+
+Each completed drag occupies one Undo entry. Add, remove and field edits support Undo/Redo. Save stores `[wind]` in the scene; Play snapshots include unsaved wind settings. Scene and Game frames use the current world's wind, including changes made by scripts during Play. Wind affects vegetation and particle emitters with nonzero `wind_influence`.
+
 ## Examples
 
 ### Move the starter cube
@@ -62,6 +76,14 @@ params = { height = 2.0, duration = 0.8 }
 
 1. Select cube. Choose Add Component → Lua Script → `/scripts/jump.lua` from `Assets/scripts`. Set height to 2 and duration to 0.8.
 2. Select camera. Choose Add Component → Rust Script, type `Orbit` and click Add. Set radius to 6, height to 2.2 and speed to 20. Save, allow the starter project's scripts to build and run Play.
+
+### Add a steady breeze
+
+Open your scene, clear the selection, click **Add Wind**, set Strength to 3 and save. Run Play to preview wind-responsive vegetation.
+
+### Compare gusts
+
+In the same scene set Direction to 90, Strength to 7, Gust Strength to 0.6 and Gust Frequency to 1.2. Run Play, stop, and undo each completed edit to compare with the previous breeze. Save to keep the chosen settings.
 
 ## Pitfalls
 
