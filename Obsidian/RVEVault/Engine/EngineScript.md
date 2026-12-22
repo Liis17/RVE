@@ -229,7 +229,7 @@ Runtime error Lua, panic ABI-скрипта или не конечная тра�
 
 `PhysicsScriptState` (`engine/engine-script/src/physics.rs`) включает каждый чанк в карту тело → объект, но не в обычные command bindings. Общий путь запросов в `transaction.rs` возвращает объект тирейна для Lua и Rust ABI; `ignore` объекта разворачивается во все его тела-чанки, в том числе для простого raycast. Автоматическое исключение собственного character controller в raycast сохраняется. Overlap остаётся списком попаданий по телам: на шве один объект тирейна может встретиться несколько раз. `get_collider`, `set_collider` и команды rigid body не получают доступ к чанкам и ведут себя как для объекта без соответствующего компонента/обычного тела.
 
-`rve.scene.wind()` читает ветер сцены из `World` с учётом pending-записи; `set_wind(table)` частично обновляет четыре поля `SceneWind`. Неизвестные ключи, типы и диапазоны отклоняются до записи. Ветер входит в транзакцию callback, работает без renderer и сбрасывается заменой мира.
+`rve.scene.wind()` читает ветер сцены из `World` с учётом pending-записи; `set_wind(table)` частично обновляет четыре поля `SceneWind`. Неизвестные ключи, типы и диапазоны отклоняются до записи. Пустая Lua-таблица и нулевая маска Rust guest завершаются без записи и проверки writable-фазы. Ветер входит в транзакцию callback, работает без renderer и сбрасывается заменой мира.
 
 Rust guest API ветра (`Context::scene()`, ABI 35) описан в [[Engine/RveSdk]].
 `abi_host.rs` использует те же `ScriptTransaction::wind/stage_wind`, что Lua,

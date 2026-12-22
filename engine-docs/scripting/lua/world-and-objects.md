@@ -419,7 +419,7 @@ Read the current scene wind or update only supplied fields. Reads include earlie
 | `gust_strength` | number | 0 | finite 0–1 |
 | `gust_frequency` | number | 0.5 | finite 0–4 Hz |
 
-The initial values come from the scene's wind section; absent fields use these defaults. Unknown keys, nonnumeric values, nonfinite numbers and out-of-range values raise Lua errors without changing wind. An empty patch does nothing. Writes commit with the callback; a failed callback discards them.
+The initial values come from the scene's wind section; absent fields use these defaults. Unknown keys, nonnumeric values, nonfinite numbers and out-of-range values raise Lua errors without changing wind. An empty patch does nothing, including during read-only script creation; it does not check write permissions. Writes commit with the callback; a failed callback discards them.
 
 ## Examples
 

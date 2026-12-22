@@ -5251,6 +5251,9 @@ unsafe extern "C" fn host_scene_set_wind(
         if update.is_null() || mask & !15 != 0 {
             return RveStatus::Error as u32;
         }
+        if mask == 0 {
+            return RveStatus::Ok as u32;
+        }
         // SAFETY: the guest provides a readable update for this synchronous call.
         let update = unsafe { *update };
         let Ok(mut wind) = context.transaction.wind() else {
@@ -5281,6 +5284,23 @@ mod tests {
     use crate::types::{ScriptCursor, ScriptEventLevel, ScriptInput};
     use engine_scene::{SceneDocument, World};
     use rve_sdk::abi::RveCameraSettings;
+
+    #[test]
+    fn empty_wind_mask_is_a_noop_during_read_only_creation() {
+        let events = EventQueue::default();
+        let mut transaction = ScriptTransaction::default();
+        let before = transaction.wind();
+        let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene");
+        let host = context.host(ScriptTime::default());
+        let update = rve_sdk::abi::RveWind::default();
+        // SAFETY: host context and update remain live for this synchronous call.
+        assert_eq!(
+            unsafe { host.scene_set_wind.unwrap()(host.ctx, 0, &update) },
+            RveStatus::Ok as u32
+        );
+        assert_eq!(transaction.wind(), before);
+        assert!(events.borrow().is_empty());
+    }
 
     #[test]
     fn gamepad_state_refuses_null_output_and_unknown_slots_with_zeroed_output() {

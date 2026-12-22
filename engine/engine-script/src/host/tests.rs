@@ -5979,3 +5979,28 @@ fn lua_scene_wind_callback_error_rolls_back() {
             .any(|event| event.level == ScriptEventLevel::Error)
     );
 }
+
+#[test]
+fn lua_empty_wind_patch_is_a_noop_during_read_only_creation() {
+    let world = world(
+        "[[assets]]\npath='/wind.lua'\n[[objects]]\nid='wind'\n[[objects.lite_scripts]]\npath='/wind.lua'",
+    );
+    let before = world.wind();
+    let source = r#"
+local before = rve.scene.wind()
+rve.scene.set_wind({})
+assert(not pcall(rve.scene.set_wind, {strength=5}))
+local after = rve.scene.wind()
+for key, value in pairs(before) do assert(after[key] == value) end
+return {}
+"#;
+    let mut host =
+        ScriptHost::load(&world, "scene", &sources(&[("wind.lua", source)]), None).unwrap();
+    let errors: Vec<_> = host
+        .drain_events()
+        .into_iter()
+        .filter(|event| event.level == ScriptEventLevel::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(world.wind(), before);
+}

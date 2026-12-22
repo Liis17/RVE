@@ -39,7 +39,7 @@ into `[0, 360)`. `strength` is metres per second in `0..=50`.
 `gust_strength` is a fraction in `0..=1`; `gust_frequency` is Hz in `0..=4`.
 All values must be finite. Scene defaults are `0`, `0`, `0`, `0.5` respectively;
 scene settings may override these. `WindUpdate::default()` has all fields `None`:
-omitted fields keep their current values, and an empty update is a no-op.
+omitted fields keep their current values, and an empty update is a no-op even during read-only script creation (no write permission check).
 
 `set_wind` returns `Ok(())` after staging the entire validated update.
 `Error::Rejected` means invalid values, no active world, or a phase that disallows

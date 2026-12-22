@@ -5897,6 +5897,9 @@ fn scene_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
         "set_wind",
         lua.create_function(move |_, table: Table| {
             with_active_call(&wind_call, |transaction| {
+                if table.pairs::<Value, Value>().next().is_none() {
+                    return Ok(());
+                }
                 let mut wind = transaction.wind().map_err(LuaError::runtime)?;
                 for pair in table.pairs::<Value, Value>() {
                     let (key, value) = pair?;
