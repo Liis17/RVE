@@ -542,7 +542,7 @@ mod tests {
                         .unwrap()
                         .file_name()
                         .to_string_lossy()
-                        .ends_with(".tmp")
+                        .ends_with("tmp")
                 })
         );
     }

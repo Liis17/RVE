@@ -1,5 +1,6 @@
 //! Наблюдение за файлами ресурсов и объединение изменений.
 
+use crate::scene_edit::ATOMIC_TEMP_SUFFIX;
 use engine_files::VirtualPath;
 use engine_window::WindowProxy;
 use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind};
@@ -271,6 +272,13 @@ fn classify(
         let Some(components) = components else {
             continue;
         };
+        // Временный файл атомарной записи редактора живёт до переименования в целевой файл.
+        if components
+            .last()
+            .is_some_and(|name| name.ends_with(ATOMIC_TEMP_SUFFIX))
+        {
+            continue;
+        }
         if let Ok(virtual_path) = VirtualPath::parse(&components.join("/")) {
             inside_assets = true;
             let is_directory = match event.kind {
@@ -441,6 +449,33 @@ mod tests {
             result
                 .paths
                 .contains(&VirtualPath::parse("models/ship.fbx").unwrap())
+        );
+    }
+
+    #[test]
+    fn temporary_files_of_atomic_writes_are_not_reported() {
+        let root = TempRoot::new();
+        let roots = root.roots();
+        let temporary = root.0.join("ui/menu.rveui.rve-tmp");
+        for kind in [
+            EventKind::Create(CreateKind::Any),
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+            EventKind::Remove(RemoveKind::Any),
+        ] {
+            assert!(changes(event(kind, &[&temporary]), &roots).is_empty());
+        }
+
+        let replaced = changes(
+            event(
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                &[&temporary, &root.0.join("ui/menu.rveui")],
+            ),
+            &roots,
+        );
+        assert_eq!(
+            replaced.paths,
+            HashSet::from([VirtualPath::parse("ui/menu.rveui").unwrap()])
         );
     }
 
