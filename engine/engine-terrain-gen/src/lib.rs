@@ -9,3 +9,6 @@ pub use heightmap::Heightmap;
 pub use noise::Noise;
 pub use settings::*;
 pub(crate) use settings::{image_size, range};
+
+mod erosion;
+pub use erosion::{Coarse, ITERATION_RADIUS, Plan, Tile, prepare};

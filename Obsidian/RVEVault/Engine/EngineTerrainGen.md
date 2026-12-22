@@ -2,7 +2,7 @@
 
 Parent: [[Index]]
 
-`engine/engine-terrain-gen` 0.1.0 — CPU-вычисления без сцены, GPU и окна. Потребителей пока нет; эрозия и применение правил ещё не реализованы.
+`engine/engine-terrain-gen` 0.1.0 — CPU-вычисления без сцены, GPU и окна. Потребителей пока нет; эрозия реализована; применение правил пока отсутствует.
 Зависимости: engine-terrain, engine-files, serde, toml, png. Версия доступна как `VERSION`.
 
 ## Контракты
@@ -18,3 +18,15 @@ Parent: [[Index]]
 `sample(grid,x,z)` бикубически растягивает карту на всю сетку и возвращает значение 0..1 с ограничением выбросов и продолжением края. Перевод в min_height..max_height выполняет вызывающая сторона.
 
 Шум использует 16 равномерных направлений, сдвиг решётки каждой октавы от seed и отдельные seed warp. Plateaus смешивает шум со ступенями с плоскими площадками и плавными склонами. Настройки находятся в settings.rs.
+
+## Erosion
+
+`prepare(settings, desc, source) -> Plan` validates settings, the terrain manifest and the required heightmap source. The caller resolves grid bounds before preparation. Plan owns all inputs; f32 heights are relative to its constant `height_offset()`.
+
+`Plan::coarse(threads, progress, cancel)` computes the entire grid at steps 16 and 4. `Coarse::heights()` and `size()` expose the step-four draft relative to the offset. `Plan::tile(coarse, chunks, threads, progress, cancel)` returns a Tile with global origin, dimensions and row-major i64 height quanta, including one extra vertex on every side. Use Coarse only with its originating Plan.
+
+Each level runs 1..50 iterations according to duration (default 26); disabled erosion or zero strength runs none. Step one uses internal 8x8-chunk windows with 256-vertex halos. The accumulated dependency radius per iteration is bounded by 4, so 4*50+1 < 254. The interior is independent of artificial window edges. Virtual-pipe outflows are limited by available water, followed by water update, erosion/deposition, conservative nearest-neighbor sediment transport and symmetric thermal exchange. Real edges continue terrain height and allow water and sediment to leave. Pipes are recomputed from hydraulic head each iteration (no inertia).
+
+Bicubic level transitions add the previous height delta to the new base, inherit water and sediment, and rescale interpolated pipe flows by the cell-size ratio. Scoped threads divide rows; a pass reads immutable inputs and each output cell has one writer. There are no window-wide reductions. Talus tangent uses a rational continued fraction, tested for relative error below 2e-6 over 5..85 degrees. Final quantization uses `engine_terrain::quantize_height`, rejecting nonfinite heights and overflow. AtomicBool cancellation returns an error. Progress is monotonic within each call.
+
+`cargo run --release -p engine-terrain-gen --example preview -- <side> [settings-file] <output.png>` writes grayscale hillshade and prints coarse/fine stage durations. Heightmap paths in the example are relative to its working directory.
