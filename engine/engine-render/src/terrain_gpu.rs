@@ -652,7 +652,7 @@ impl Renderer {
                     buffers._card.update_wind(
                         &resource.foliage_types,
                         source.frame.wind,
-                        source.frame.scene_time as f32,
+                        source.frame.scene_time,
                         source.previous_foliage,
                     )?;
                     let chunks: Vec<_> = resource

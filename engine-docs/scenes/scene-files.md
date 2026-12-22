@@ -32,6 +32,8 @@ Scene wind is a scene-wide visual parameter. It has no network synchronization o
 
 Unknown fields, nonfinite values and values outside these ranges fail scene loading with the field name. `[wind]` is forbidden in prefabs, including an empty table. Prefab expansion preserves the containing scene's wind.
 
+Gust noise repeats every 256 noise cells along each world axis. Wind phases are computed at high precision before GPU upload, preserving smooth foliage and particle motion during long sessions and across phase wraps.
+
 ### `[[assets]]`
 
 | Field | Type | Default | Limits and meaning |

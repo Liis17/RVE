@@ -314,32 +314,38 @@ impl CardSet {
         &self,
         types: &[super::FoliageType],
         wind: super::Wind,
-        time: f32,
+        time: f64,
         previous: crate::temporal_views::FoliageSnapshot,
     ) -> Result<(), RenderError> {
         let angle = wind.direction.to_radians();
         let old_angle = previous.wind.direction.to_radians();
+        let phase = super::wind::phase(wind, time);
+        let old_phase = super::wind::phase(previous.wind, previous.time);
         for ty in types {
             let data = [
                 angle.sin(),
                 angle.cos(),
                 wind.strength,
                 wind.gust_strength,
-                time,
-                wind.gust_frequency,
+                phase[0],
+                phase[1],
             ];
             let bytes: Vec<u8> = data.into_iter().flat_map(f32::to_ne_bytes).collect();
             self._types
                 .write_at(ty.id as usize * size_of::<card::TypeGpu>() + 32, &bytes)?;
+            self._types.write_at(
+                ty.id as usize * size_of::<card::TypeGpu>() + 28,
+                &wind.gust_frequency.to_ne_bytes(),
+            )?;
         }
         let old = [
             old_angle.sin(),
             old_angle.cos(),
             previous.wind.strength,
             previous.wind.gust_strength,
-            previous.time,
+            old_phase[0],
+            old_phase[1],
             previous.wind.gust_frequency,
-            0.,
             0.,
         ];
         let bytes: Vec<u8> = old.into_iter().flat_map(f32::to_ne_bytes).collect();

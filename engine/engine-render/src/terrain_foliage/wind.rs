@@ -1,22 +1,31 @@
 //! CPU mirror of the shared foliage wind shader.
 use super::Wind;
+/// Advected noise coordinates, reduced before converting to GPU precision.
+/// The shader wraps both lattice coordinates at the same period.
+pub(crate) fn phase(wind: Wind, time: f64) -> [f32; 2] {
+    let angle = wind.direction.to_radians();
+    [angle.sin(), angle.cos()].map(|direction| {
+        (f64::from(direction) * time * f64::from(wind.gust_frequency)).rem_euclid(256.) as f32
+    })
+}
 /// CPU mirror of scene_wind.glsl, also used by particle acceleration.
-pub fn velocity(wind: Wind, time: f32, position: [f32; 3]) -> [f32; 3] {
+pub fn velocity(wind: Wind, time: f64, position: [f32; 3]) -> [f32; 3] {
     if wind.strength == 0. {
         return [0.; 3];
     }
     let angle = wind.direction.to_radians();
     let direction = [angle.sin(), angle.cos()];
+    let phase = phase(wind, time);
     let q = [
-        position[0] * wind.gust_frequency - direction[0] * time * wind.gust_frequency,
-        position[2] * wind.gust_frequency - direction[1] * time * wind.gust_frequency,
+        position[0] * wind.gust_frequency - phase[0],
+        position[2] * wind.gust_frequency - phase[1],
     ];
     let cell = [q[0].floor() as i32, q[1].floor() as i32];
     let f = q.map(|v| {
         let f = v - v.floor();
         f * f * (3. - 2. * f)
     });
-    let value = |x: i32, z: i32| super::unit(x as u32 ^ super::hash(z as u32));
+    let value = |x: i32, z: i32| super::unit((x as u32 & 255) ^ super::hash(z as u32 & 255));
     let mix = |a: f32, b: f32, t: f32| a * (1. - t) + b * t;
     let noise = mix(
         mix(
@@ -36,7 +45,7 @@ pub fn velocity(wind: Wind, time: f32, position: [f32; 3]) -> [f32; 3] {
 }
 pub fn displacement(
     wind: Wind,
-    time: f32,
+    time: f64,
     position: [f32; 3],
     bend: f32,
     height: f32,
@@ -50,6 +59,48 @@ pub fn displacement(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_running_phase_keeps_frame_steps_and_periodic_displacement_smooth() {
+        let wind = Wind {
+            direction: 0.,
+            strength: 8.,
+            gust_strength: 1.,
+            gust_frequency: 1.,
+        };
+        let step = 1. / 60.;
+        for time in [1., 100_000.] {
+            let a = phase(wind, time)[1];
+            let b = phase(wind, time + step)[1];
+            assert!((f64::from(b - a) - step).abs() < 1e-4);
+        }
+        let sample = |time| displacement(wind, time, [0.3, 0., 0.7], 1., 1., 1.);
+        for (small, large) in [(1., 100_097.), (160., 100_000.)] {
+            for offset in [0., step, 2. * step] {
+                assert_eq!(sample(small + offset), sample(large + offset));
+            }
+        }
+        for offset in [-step, 0., step] {
+            let a = sample(256. + offset);
+            let b = sample(512. + offset);
+            assert_eq!(a, b);
+        }
+        for direction in [0., 37., 90., 215.] {
+            let wind = Wind { direction, ..wind };
+            for component in [direction.to_radians().sin(), direction.to_radians().cos()] {
+                if component.abs() < 0.01 {
+                    continue;
+                }
+                let wrap = 256. / f64::from(component.abs());
+                let a = displacement(wind, wrap - 1e-4, [0.3, 0., 0.7], 1., 1., 1.);
+                let b = displacement(wind, wrap + 1e-4, [0.3, 0., 0.7], 1., 1., 1.);
+                assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4));
+            }
+        }
+        let before = sample(256. - 1e-4);
+        let after = sample(256. + 1e-4);
+        assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-4));
+    }
+
     use super::*;
     #[test]
     fn maximum_wind_keeps_card_upright() {
@@ -61,7 +112,7 @@ mod tests {
         for instance_height in [0.01, 0.6, 1., 100.] {
             for time in 0..100 {
                 for h in [0., 0.25, 0.5, 1.] {
-                    let d = displacement(wind, time as f32, [3., 0., 7.], 4., h, instance_height);
+                    let d = displacement(wind, time as f64, [3., 0., 7.], 4., h, instance_height);
                     let y = h * instance_height + d[1];
                     let length = (y * y + d[0] * d[0] + d[2] * d[2]).sqrt();
                     assert!(y >= h * instance_height);
@@ -91,7 +142,7 @@ mod tests {
             for time in 0..100 {
                 let d = displacement(
                     wind,
-                    time as f32,
+                    time as f64,
                     [3., 0., 7.],
                     ty.wind_bend,
                     1.,
@@ -143,8 +194,8 @@ mod tests {
         );
         for i in -100..100 {
             let pos = [i as f32 * 0.7, 0., i as f32 * -0.3];
-            let d = displacement(wind, i as f32, pos, 4., 1., 1.);
-            assert_eq!(d, displacement(wind, i as f32, pos, 4., 1., 1.));
+            let d = displacement(wind, i as f64, pos, 4., 1., 1.);
+            assert_eq!(d, displacement(wind, i as f64, pos, 4., 1., 1.));
             assert!(d.iter().map(|v| v * v).sum::<f32>().sqrt() <= bound + 1e-5);
             assert!(d[0] > 0. && d[2].abs() < 1e-4);
         }

@@ -873,6 +873,7 @@ pub(crate) fn record_particles(
     compute_barrier(device, command_buffer);
     for work in pass.works.iter().filter(|work| simulates(work)) {
         let angle = pass.wind.direction.to_radians();
+        let phase = crate::terrain_foliage::wind::phase(pass.wind, pass.scene_time);
         let push = SimPushGpu {
             wind: [
                 angle.sin(),
@@ -880,7 +881,7 @@ pub(crate) fn record_particles(
                 pass.wind.strength,
                 pass.wind.gust_strength,
             ],
-            wind_time: [pass.scene_time as f32, pass.wind.gust_frequency, 0.0, 0.0],
+            wind_time: [phase[0], phase[1], pass.wind.gust_frequency, 0.0],
             step: work.sim_step,
             draw_first: work.sim_first,
             draw_count: work.sim_count,

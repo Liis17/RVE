@@ -166,7 +166,7 @@ void main() {
     velocity += emitter.gravity.xyz * step;
     vec3 wind_acceleration = vec3(0.0);
     if (emitter.gravity.w > 0.0) {
-        wind_acceleration = scene_wind(push.wind, push.wind_time.xy, particle.position_age.xyz) * emitter.gravity.w;
+        wind_acceleration = scene_wind(push.wind, push.wind_time.xyz, particle.position_age.xyz) * emitter.gravity.w;
         velocity += wind_acceleration * step;
     }
     velocity *= max(0.0, 1.0 - emitter.angular_drag.z * step);

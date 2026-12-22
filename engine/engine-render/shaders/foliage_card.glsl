@@ -16,7 +16,7 @@ bool foliage_coverage(float alpha, float distance_to_eye, uint stable_id, uint t
 
 vec3 foliage_wind(CardType ty, vec3 position, float height, float instance_height) {
     float h = clamp(height, 0.0, 1.0);
-    vec3 wind = scene_wind(ty.wind, ty.wind_shape.xy, position) * ty.shape.w;
+    vec3 wind = scene_wind(ty.wind, vec3(ty.wind_shape.xy, ty.distance_cutoff.w), position) * ty.shape.w;
     // Saturating response: at most half the instance height, even at format limits.
     return wind * (0.5 * instance_height / (1.0 + length(wind))) * h*h;
 }

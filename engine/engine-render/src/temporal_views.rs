@@ -482,7 +482,7 @@ pub(crate) fn validate_debug_view(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FoliageSnapshot {
     pub(crate) wind: terrain_foliage::Wind,
-    pub(crate) time: f32,
+    pub(crate) time: f64,
     pub(crate) key: u64,
 }
 #[derive(Default)]
@@ -515,7 +515,7 @@ impl Renderer {
         }
         FoliageSnapshot {
             wind: frame.wind,
-            time: frame.scene_time as f32,
+            time: frame.scene_time,
             key,
         }
     }

@@ -468,7 +468,7 @@ pub struct ParticleEmitterState {
 pub fn particle_motion_step(
     desc: &ParticleEmitterDesc,
     wind: crate::terrain_foliage::Wind,
-    time: f32,
+    time: f64,
     position: [f32; 3],
     velocity: [f32; 3],
     step: f32,

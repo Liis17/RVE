@@ -51,6 +51,7 @@ void main() {
     CardType previous_type = ty;
     previous_type.wind = ty.previous_wind;
     previous_type.wind_shape.xy = ty.previous_time.xy;
+    previous_type.distance_cutoff.w = ty.previous_time.z;
     previous_world.xyz += foliage_wind(previous_type, inst.position, in_position.y, ty.shape.y * inst.scale);
     world.xyz += foliage_wind(ty, inst.position, in_position.y, ty.shape.y * inst.scale);
     out_current_clip=frame.view_projection*world;

@@ -16,13 +16,14 @@ pub struct PushConstants {
 pub struct TypeGpu {
     /// Width, height, align_to_normal, wind_bend.
     pub shape: [f32; 4],
-    /// Max distance, fade distance, alpha cutoff, reserved.
+    /// Max distance, fade distance, alpha cutoff, gust frequency.
     pub distance_cutoff: [f32; 4],
     /// Direction x/z, strength, gust amplitude.
     pub wind: [f32; 4],
-    /// Scene time, gust frequency, local minimum y, inverse local height.
+    /// Advected noise phase x/z, local minimum y, inverse local height.
     pub wind_shape: [f32; 4],
     pub previous_wind: [f32; 4],
+    /// Previous phase x/z, gust frequency, reserved.
     pub previous_time: [f32; 4],
 }
 impl From<&FoliageType> for TypeGpu {
