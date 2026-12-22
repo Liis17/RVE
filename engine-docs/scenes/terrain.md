@@ -17,7 +17,7 @@ Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so ne
 | `height_step` | number | 0.015625 | Positive vertical increment representable as finite f32 |
 | `chunks` | pairs | [] | Unique signed 32-bit [x,z] coordinates including negatives |
 | `layers` | tables | required | 1–32 terrain surfaces |
-| `foliage_types` | tables | [] | Available foliage IDs |
+| `foliage_types` | tables | [] | Up to 255 types with unique IDs 0–254 |
 | `render` | table | absent | Rendering overrides |
 
 ### `[[layers]]`
@@ -44,10 +44,10 @@ Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so ne
 | `scale` | number pair | [1, 1] | Finite 0.01-100; min <= max |
 | `random_yaw` | bool | true | Random Y rotation |
 | `align_to_normal` | number | 0 | Finite 0-1 |
-| `max_distance` | number | card: 80, mesh: 300 | Finite 1-2000 metres |
+| `max_distance` | number | card/unset: 80, mesh: 300 | Finite 1-2000 metres |
 | `fade_distance` | number | 10% of max_distance | Finite 0-max_distance metres |
-| `casts_shadow` | bool | card: false, mesh: true | Shadow participation |
-| `wind_bend` | number | card: 1, mesh: 0.3 | Finite 0-4; dimensionless wind response (see below) |
+| `casts_shadow` | bool | card/unset: false, mesh: true | Shadow participation |
+| `wind_bend` | number | card/unset: 1, mesh: 0.3 | Finite 0-4; dimensionless wind response (see below) |
 | `texture` | path | required for card | Card only; PNG with sRGB color and alpha |
 | `alpha_cutoff` | number | 0.5 | Card only; finite 0-1 |
 | `width, height` | number | 1 | Card only; finite 0.01-20 metres |
@@ -229,6 +229,8 @@ wind_bend = 0.2
 ```
 
 ## Pitfalls
+
+Wind displacement is limited to half the scaled card or mesh bounding-box height. Increasing `wind_bend` approaches that limit; it does not increase the height or move the base.
 
 The player skips an individual foliage type if its PNG, FBX, or material cannot be loaded. Skinned models, Blend materials, and custom surface shaders are unsupported for foliage. One warning identifies the terrain resource and type; other types and the terrain surface remain available.
 
