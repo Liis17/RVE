@@ -26,6 +26,14 @@ In project-root `bootstrap.rves` use one case-sensitive key=value per line. Dupl
 
 `Off` (default), `On` for driver-paced low latency, `Boost` to also request higher clocks with potential extra power use. Requires NVIDIA support for `VK_NV_low_latency2` and `VK_KHR_present_id`. Rendering can continue without Reflex.
 
+### `FogQuality`
+
+| Field | Type | Default | Limits and purpose |
+|---|---|---|---|
+| `FogQuality` | enum | Medium | Off, Low, Medium or High. Select volumetric fog quality |
+
+`Off` hides all fog. The other values apply to volumes whose component quality is `global`. Scripts can change the level while the game runs. See [volumetric fog](volumetric-fog.md#quality-levels) for the cost of each level.
+
 ### `render_scale`
 
 | Field | Type | Default | Limits and purpose |

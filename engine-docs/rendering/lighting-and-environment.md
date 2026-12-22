@@ -6,6 +6,8 @@ Use a directional light for sunlight, point lights for bulbs and spots for focus
 
 A scene allows at most one directional light and one environment. Declare any HDR path in `[[assets]]`. Add the following tables under scene objects. Use finite nonnegative linear RGB triples and finite numbers. Invalid ranges fail validation.
 
+[Volumetric fog](volumetric-fog.md) scatters this light inside a box.
+
 Up to 1024 local lights are selected for rendering. Local shadows share 32 layers. Requests that cannot fit can leave a light unshadowed. A range below 0.001 scene units also disables local shadows.
 
 ## Reference

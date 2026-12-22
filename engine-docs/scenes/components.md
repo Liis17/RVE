@@ -364,6 +364,40 @@ bursts = [{time=0.0,count=40}]
 speed = [1.0,3.0]
 ```
 
+### `volumetric_fog`
+
+Fills a box centered on the object. The object's rotation and scale affect the box. See [volumetric fog](../rendering/volumetric-fog.md).
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `size` | vec3 | [10,4,10] | Full box dimensions in meters, each 0.01–10000. Y is the height |
+| `edge_softness` | number | 1 | Nonnegative distance in meters over which density rises from the faces |
+| `height_falloff` | number | 0 | Nonnegative exponential thinning per meter above the bottom face. Zero keeps density equal at all heights |
+| `color` | RGB | [1,1,1] | Linear fog color, channels 0–1 |
+| `density` | number | 0.15 | Nonnegative light extinction per meter |
+| `opacity` | number | 1 | Largest share of the background the fog can cover, 0–1 |
+| `noise_scale` | number | 3 | Billow size in meters, at least 0.01 |
+| `noise_strength` | number | 0.6 | Noise contrast 0–1. Zero gives uniform fog |
+| `wind` | vec3 | [0.3,0,0.1] | Billow velocity along world axes in meters per second |
+| `turbulence` | number | 0.1 | Nonnegative speed of shape changes in meters per second |
+| `scattering` | number | 0.5 | Nonnegative brightness of sun and local light inside the fog |
+| `anisotropy` | number | 0.3 | Scattering direction −0.9 to 0.9. Positive values glow toward the light |
+| `receive_shadows` | bool | true | Apply light shadows inside the fog at Medium and High quality |
+| `quality` | string | global | global, low, medium or high. global uses `FogQuality` from [startup settings](../project/startup.md#fogquality) |
+
+```toml
+[objects.volumetric_fog]
+```
+
+```toml
+[objects.volumetric_fog]
+size = [40.0, 6.0, 40.0]
+height_falloff = 0.5
+density = 0.1
+opacity = 0.8
+quality = "low"
+```
+
 ### `collider`
 
 Mesh shapes require a mesh renderer. See [physics](../physics/README.md).

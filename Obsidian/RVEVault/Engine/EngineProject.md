@@ -38,6 +38,7 @@ Parent: [[Index]]
 | `AppIcon` | Необязательный virtual path в `Assets`; bootstrap проверяет только корректность пути |
 | `PresentMode` | Необязательный `Fifo`, `Mailbox` или `Immediate`; при отсутствии используется FIFO |
 | `Reflex` | Необязательный `Off`, `On` или `Boost` (`BootstrapReflexMode`); при отсутствии равен `Off`. Передаётся в `RendererConfig::low_latency` игрока, редактора и sandbox; на устройствах без поддержки Reflex работает как `Off` (см. [[Engine/EngineRender]]) |
+| `FogQuality` | Необязательный `Off`, `Low`, `Medium` или `High` (`BootstrapFogQuality`); при отсутствии равен `Medium`. Общее качество объёмного тумана в player и редакторе ([[Engine/EngineScene#Объёмный туман]]); sandbox его не читает |
 
 `BootstrapConfig::load` трактует отсутствующий файл как настройки по умолчанию.
 Пути bootstrap и применение `WindowTitle`/`AppIcon` в player, а также его коды

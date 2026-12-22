@@ -1,6 +1,6 @@
 # Rendering components
 
-Control meshes, particles, lights, environments and cameras through object methods.
+Control meshes, particles, lights, environments, volumetric fog and cameras through object methods.
 
 ## Concepts
 
@@ -15,6 +15,8 @@ Component getters return a snapshot or nil. Setters take partial tables unless s
 - `object:particles_play()`, `object:particles_stop()`, `object:particles_restart()`, `object:particles_emit(count)` control emission (integer count). `object:particles_is_playing() → boolean?` reads playback.
 - `object:get_light()`, `object:set_light(fields)` expose `enabled`, `shadows` (booleans), `color` (vector) and read-only `kind`. Directional (`directional`) adds `ambient` vector, `shadow_distance`, `shadow_cascades`. `point` and `spot` add `intensity`, `range`. Spot adds `inner_angle`, `outer_angle` in degrees.
 - `object:get_environment()`, `object:set_environment(fields)` expose numeric `intensity` and optional `sky` with vectors `zenith_color`, `horizon_color`, `ground_color` and numbers `sun_size_deg`, `sun_intensity`.
+- `object:get_fog()`, `object:set_fog(fields)` expose volumetric fog. Vectors `size`, `color`, `wind`, numbers `edge_softness`, `height_falloff`, `density`, `opacity`, `noise_scale`, `noise_strength`, `turbulence`, `scattering`, `anisotropy`, boolean `receive_shadows` and string `quality` (`global`, `low`, `medium`, `high`) have the limits of the [component](../../scenes/components.md#volumetric_fog).
+- `rve.graphics.get_fog_quality() → string`, `rve.graphics.set_fog_quality(quality)` control the device-wide fog level.
 
 ### Camera
 
@@ -107,6 +109,43 @@ function S:on_start()
     local s = e.sky
     rve.log(s.zenith_color.x,s.horizon_color.y,s.ground_color.z,s.sun_size_deg,s.sun_intensity)
   end
+end
+return S
+```
+
+### object:get_fog
+
+`self.object:get_fog()`
+
+No parameters.
+
+Returns every volumetric fog field. Returns nil for a dead object or missing component.
+
+```lua
+local S = {}
+function S:on_start()
+  local f = self.object:get_fog()
+  if f then
+    rve.log(f.size.x,f.size.y,f.size.z,f.edge_softness,f.height_falloff)
+    rve.log(f.color.x,f.density,f.opacity,f.quality,f.receive_shadows)
+    rve.log(f.wind.x,f.turbulence,f.noise_scale,f.noise_strength,f.scattering,f.anisotropy)
+  end
+end
+return S
+```
+
+### rve.graphics.get_fog_quality
+
+`rve.graphics.get_fog_quality()`
+
+No parameters.
+
+Returns the device-wide fog level, `"off"`, `"low"`, `"medium"` or `"high"`. A change made earlier in the same callback is visible.
+
+```lua
+local S = {}
+function S:on_start()
+  rve.log(rve.graphics.get_fog_quality())
 end
 return S
 ```
@@ -317,6 +356,42 @@ Returns true after updating environment or sky settings. Dead objects return fal
 local S = {}
 function S:on_start()
   self.object:set_environment({intensity=2,sky={sun_size_deg=2}})
+end
+return S
+```
+
+### object:set_fog
+
+`self.object:set_fog(fields)`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| fields | table | Required | Partial update using the fields above |
+
+Returns true after updating volumetric fog. Dead objects return false. Missing components, unknown fields or invalid settings raise errors and change nothing.
+
+```lua
+local S = {}
+function S:on_start()
+  self.object:set_fog({density=0.3,wind={x=1.5,y=0,z=0},quality="low"})
+end
+return S
+```
+
+### rve.graphics.set_fog_quality
+
+`rve.graphics.set_fog_quality(quality)`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| quality | string | Required | off, low, medium or high |
+
+Changes the device-wide fog level until the player exits or editor Play stops. Off hides every volume. Returns no value. Other names raise errors. See [volumetric fog](../../rendering/volumetric-fog.md#fogquality).
+
+```lua
+local S = {}
+function S:on_start()
+  rve.graphics.set_fog_quality("low")
 end
 return S
 ```

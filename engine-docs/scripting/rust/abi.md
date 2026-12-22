@@ -4,7 +4,7 @@ Use the SDK export macros to expose a heavy script library to the player, editor
 
 ## Concepts
 
-The package version identifies a release. The ABI version identifies the binary contract used to load a dynamic library. This SDK emits script ABI 33. The loader accepts versions 3 through 33 inclusive. Save migration uses a separate ABI, version 1.
+The package version identifies a release. The ABI version identifies the binary contract used to load a dynamic library. This SDK emits script ABI 34. The loader accepts versions 3 through 34 inclusive. Save migration uses a separate ABI, version 1.
 
 ## Reference
 

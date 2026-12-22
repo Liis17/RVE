@@ -224,6 +224,14 @@ Parent: [[Index]]
 
 Перевод компонента в `ParticleEmitterDesc` — единственная функция `engine_scene_render::particle_emitter_desc` (крейт `engine/engine-scene-render`), её вызывают runtime и viewport редактора. Она копирует поля без проверки диапазонов и принимает уже созданный `TextureId`: PNG читает и загружает в GPU вызывающая сторона.
 
+## Объёмный туман
+
+Компонент `[objects.volumetric_fog]` описан в `engine-scene/src/fog.rs` (`VolumetricFogComponent`, `Copy`). Бокс задаётся полными размерами `size` с центром в объекте; поворот и масштаб объекта действуют на него. Все поля необязательны, неизвестные отклоняются. Границы проверяет `volumetric_fog_problem`, её же вызывают скрипты: размеры — `MIN_FOG_EXTENT..=MAX_FOG_EXTENT` (0.01–10000 м), анизотропия — до `MAX_FOG_ANISOTROPY` (0.9) по модулю.
+
+Качество разделено на два типа. `FogQualityMode` хранится в компоненте: `global` (по умолчанию), `low`, `medium`, `high`. `FogQuality` — общая настройка устройства с дополнительным `Off`; в сцене её нет. `Off` скрывает все объёмы, в том числе с собственным уровнем; остальные значения действуют на объёмы с `global`. Так выбрал пользователь: автор задаёт общий уровень или отдельный для конкретного объекта.
+
+Контракты: `SceneObject.volumetric_fog`, accessor `World::volumetric_fog`, запись `World::set_volumetric_fog`; `PrefabOverride.volumetric_fog` заменяет компонент целиком; `SceneFrame.fog_volumes: Vec<FogVolumeInstance>` содержит активные объёмы в порядке объектов. Перевод в renderer — [[Engine/EngineSceneRender]].
+
 ## Игровой UI canvas
 
 Объект может содержать `ui_canvas` с объявленным в `[[assets]]` документом `.rveui`, `visible` и необязательным layer override. Сцена проверяет только ссылку и расширение; формат и содержимое документа проверяет [[Engine/EngineGui]]. Полная схема — `engine/engine-scene/src/ui_canvas.rs`; компонент входит в prefab override целиком.
