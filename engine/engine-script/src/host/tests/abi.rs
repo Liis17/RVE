@@ -7134,7 +7134,7 @@ impl Script for WindProbe {
     fn on_update(&mut self, ctx: &mut Context<'_>, _: f32) {
         use rve_sdk::scene::{Error, WindUpdate};
         let scene = ctx.scene();
-        assert_eq!(scene.wind().gust_frequency, 0.5);
+        assert_eq!(scene.wind().unwrap().gust_frequency, 0.5);
         scene
             .set_wind(WindUpdate {
                 direction: Some(-90.0),
@@ -7149,7 +7149,7 @@ impl Script for WindProbe {
                 ..Default::default()
             })
             .unwrap();
-        let before = scene.wind();
+        let before = scene.wind().unwrap();
         assert_eq!(before.direction, 270.0);
         assert_eq!(before.strength, 5.0);
         assert_eq!(before.gust_strength, 1.0);
@@ -7171,11 +7171,11 @@ impl Script for WindProbe {
                     _ => patch.gust_frequency = Some(value),
                 }
                 assert_eq!(scene.set_wind(patch), Err(Error::Rejected));
-                assert_eq!(scene.wind(), before);
+                assert_eq!(scene.wind(), Some(before));
             }
         }
         scene.set_wind(WindUpdate::default()).unwrap();
-        assert_eq!(scene.wind(), before);
+        assert_eq!(scene.wind(), Some(before));
     }
 }
 #[test]

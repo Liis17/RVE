@@ -27,12 +27,13 @@ pub struct WindUpdate {
     pub gust_frequency: Option<f32>,
 }
 impl scene::Scene<'_> {
-    pub fn wind(&self) -> Wind;
+    pub fn wind(&self) -> Option<Wind>;
     pub fn set_wind(&self, update: WindUpdate) -> Result<(), scene::Error>;
 }
 ```
 
-`wind()` reads the current scene including changes staged by this callback.
+`wind()` returns `Some(Wind)` for the current scene including changes staged by this callback,
+or `None` if the host callback or active world is unavailable.
 `direction` is clockwise from +Z in degrees, accepts any finite value and wraps
 into `[0, 360)`. `strength` is metres per second in `0..=50`.
 `gust_strength` is a fraction in `0..=1`; `gust_frequency` is Hz in `0..=4`.
@@ -44,7 +45,7 @@ omitted fields keep their current values, and an empty update is a no-op.
 `Error::Rejected` means invalid values, no active world, or a phase that disallows
 writes. No fields change on rejection. `Error::Unavailable` means the host callback
 is absent. Both errors implement `Display` and `std::error::Error`.
-A later callback failure rolls back the staged change. `wind()` panics if its host
+A later callback failure rolls back the staged change. `wind()` returns `None` if its host
 callback or active world is unavailable. Scene access is valid only during a script callback.
 
 ### Transform
@@ -1140,7 +1141,9 @@ impl Script for WindStarter {
         ctx.scene().set_wind(WindUpdate {
             strength: Some(5.0), ..Default::default()
         }).expect("valid wind update");
-        ctx.log_info(format!("Wind: {:?}", ctx.scene().wind()));
+        if let Some(wind) = ctx.scene().wind() {
+            ctx.log_info(format!("Wind: {wind:?}"));
+        }
     }
 }
 fn create(_: &Params) -> Result<Box<dyn Script>, String> { Ok(Box::new(WindStarter)) }
@@ -1163,6 +1166,8 @@ impl Script for TimedGusts {
     }
     fn on_timer(&mut self, ctx: &mut Context<'_>, tag: &str) {
         if tag != "gust" { return; }
+        let Some(wind) = ctx.scene().wind() else { return; };
+        ctx.log_info(format!("Previous strength: {}", wind.strength));
         self.strong = !self.strong;
         if let Err(error) = ctx.scene().set_wind(WindUpdate {
             strength: Some(if self.strong { 12.0 } else { 3.0 }),
@@ -1259,6 +1264,7 @@ impl Script for Probe {
 
 ## Pitfalls
 
+Handle `None` from `wind()` when the host callback or active world is unavailable.
 Runtime wind changes are not saved, reset when the scene changes and are not
 synchronized over the network. Guests built with ABI 35 require a new host:
 older hosts reject them during loading. The new host still accepts guests with

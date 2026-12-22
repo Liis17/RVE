@@ -27,16 +27,12 @@ pub struct Scene<'a> {
     pub(crate) host: &'a RveHost,
 }
 impl Scene<'_> {
-    /// Reads staged wind. Panics without a supporting active host.
-    pub fn wind(&self) -> Wind {
-        let callback = self.host.scene_wind.expect("scene wind requires ABI 35");
+    /// Reads staged wind, or returns None without a supporting active host.
+    pub fn wind(&self) -> Option<Wind> {
+        let callback = self.host.scene_wind?;
         let mut wind = Wind::default();
         // SAFETY: the context and output live for this synchronous call.
-        assert!(
-            unsafe { callback(self.host.call_ctx(), &mut wind) },
-            "scene wind requires an active world"
-        );
-        wind
+        unsafe { callback(self.host.call_ctx(), &mut wind) }.then_some(wind)
     }
     /// Atomically stages selected fields. Empty updates preserve all values.
     pub fn set_wind(&self, update: WindUpdate) -> Result<(), Error> {

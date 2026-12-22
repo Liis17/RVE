@@ -187,8 +187,9 @@ ABI v33 дописывает в хвост `RveHost` nullable callbacks `gamepad
 
 ## Rust scene wind (ABI 35)
 
-`Context::scene()` предоставляет `scene::Scene` с `wind() -> Wind` и
+`Context::scene()` предоставляет `scene::Scene` с `wind() -> Option<Wind>` и
 `set_wind(WindUpdate) -> Result<(), scene::Error>` (`engine/rve-sdk/src/scene.rs`).
+`wind()` возвращает `None` без callback хоста или активного мира, как `current_scene`.
 Четыре Option-поля задают частичное атомарное обновление. Host callbacks добавлены
 в конец `RveHost` после fog callbacks ABI 34; старые гости ABI 3..=34 остаются совместимы, новый гость требует
 host ABI 35. Предварительные wind-модули рабочей ветки с номером ABI 34 требуют пересборки: опубликованный префикс ABI 34 принадлежит fog callbacks. `abi_host.rs` использует `ScriptTransaction::wind/stage_wind`, как Lua:

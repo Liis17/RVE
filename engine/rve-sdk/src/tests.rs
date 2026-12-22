@@ -4649,3 +4649,15 @@ fn sdk_window_api_reports_hosts_without_platform_callbacks() {
             .is_none()
     );
 }
+
+#[test]
+fn scene_wind_is_none_without_callback_or_active_world() {
+    let mut state = HostState::default();
+    let mut abi_host = host(&mut state);
+    assert!(crate::scene::Scene { host: &abi_host }.wind().is_none());
+    unsafe extern "C" fn no_world(_: *mut c_void, _: *mut crate::abi::RveWind) -> bool {
+        false
+    }
+    abi_host.scene_wind = Some(no_world);
+    assert!(crate::scene::Scene { host: &abi_host }.wind().is_none());
+}
