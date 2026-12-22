@@ -417,6 +417,7 @@ pub(crate) fn inspect_device(
     .optimal_tiling_features;
     let mut reasons = evaluation.reasons;
     reasons.extend(cluster_device_limit_reasons(&properties.limits));
+    reasons.extend(foliage_device_limit_reasons(&properties.limits));
     reasons.extend(vertex_input_attribute_reasons(&properties.limits));
     reasons.extend(particle_gpu::particle_device_limit_reasons(
         &properties.limits,
@@ -443,6 +444,71 @@ pub(crate) fn inspect_device(
         queue_families,
         graphics_queue_family_indices: evaluation.graphics_queue_family_indices,
     })
+}
+
+/// Cull compute has nine SSBOs. Graphics has four foliage SSBOs plus set 0:
+/// one in vertex, three in fragment, and four across the complete frame layout.
+pub(crate) fn foliage_device_limit_reasons(limits: &vk::PhysicalDeviceLimits) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let range = crate::terrain_foliage::scatter::CANDIDATE_BYTES as u32;
+    if limits.max_storage_buffer_range < range {
+        reasons.push(format!(
+            "foliage requires maxStorageBufferRange >= {range} bytes"
+        ));
+    }
+    if limits.max_per_stage_descriptor_storage_buffers < 9 {
+        reasons.push("foliage requires maxPerStageDescriptorStorageBuffers >= 9 (compute cull; graphics requires 5 vertex / 7 fragment including set 0)".to_owned());
+    }
+    if limits.max_descriptor_set_storage_buffers < 9 {
+        reasons.push("foliage requires maxDescriptorSetStorageBuffers >= 9 (compute cull; graphics layout requires 8 including set 0)".to_owned());
+    }
+    reasons
+}
+
+#[cfg(test)]
+mod foliage_limits_tests {
+    use super::*;
+    #[test]
+    fn rejects_each_insufficient_foliage_limit_and_accepts_exact_minimum() {
+        let minimum = vk::PhysicalDeviceLimits {
+            max_storage_buffer_range: crate::terrain_foliage::scatter::CANDIDATE_BYTES as u32,
+            max_per_stage_descriptor_storage_buffers: 9,
+            max_descriptor_set_storage_buffers: 9,
+            ..Default::default()
+        };
+        assert!(foliage_device_limit_reasons(&minimum).is_empty());
+        for (limits, name) in [
+            (
+                vk::PhysicalDeviceLimits {
+                    max_storage_buffer_range: minimum.max_storage_buffer_range - 1,
+                    ..minimum
+                },
+                "maxStorageBufferRange",
+            ),
+            (
+                vk::PhysicalDeviceLimits {
+                    max_per_stage_descriptor_storage_buffers: 8,
+                    ..minimum
+                },
+                "maxPerStageDescriptorStorageBuffers",
+            ),
+            (
+                vk::PhysicalDeviceLimits {
+                    max_descriptor_set_storage_buffers: 8,
+                    ..minimum
+                },
+                "maxDescriptorSetStorageBuffers",
+            ),
+        ] {
+            let reasons = foliage_device_limit_reasons(&limits);
+            assert_eq!(reasons.len(), 1);
+            assert!(reasons[0].contains(name));
+        }
+        assert_eq!(
+            foliage_device_limit_reasons(&vk::PhysicalDeviceLimits::default()).len(),
+            3
+        );
+    }
 }
 
 pub(crate) fn cluster_device_limit_reasons(limits: &vk::PhysicalDeviceLimits) -> Vec<String> {

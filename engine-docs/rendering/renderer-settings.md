@@ -4,7 +4,7 @@ Startup options control frame presentation. Each camera independently requests a
 
 ## Concepts
 
-Windows needs a working Vulkan driver. macOS needs the Vulkan loader and MoltenVK. The device must provide Vulkan 1.3, dynamic rendering, synchronization2 and a presentable swapchain. An incompatible driver can prevent windowed startup. The headless server does not render.
+Windows needs a working Vulkan driver. macOS needs the Vulkan loader and MoltenVK. The device must provide Vulkan 1.3, dynamic rendering, synchronization2 and a presentable swapchain. An incompatible driver can prevent windowed startup. The headless server does not render. Foliage requires `maxStorageBufferRange` of at least 33,554,432 bytes, `maxPerStageDescriptorStorageBuffers` of at least 9 and `maxDescriptorSetStorageBuffers` of at least 9. Devices below these limits are rejected at startup with the failing requirement.
 
 ## Reference
 

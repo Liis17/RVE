@@ -397,3 +397,5 @@ Velocity карточек и мешей использует текущую и �
 GPU particles share `shaders/scene_wind.glsl` with foliage. `ParticleEmitterDesc.wind_influence` (finite 0..4, default 0) is packed in gravity.w. SimPushGpu is 64 bytes and carries frame wind/time. Wind adds acceleration before drag with trapezoidal displacement; zero influence preserves the legacy step. Bounds reserve `0.5 * influence * 100 * lifetime_max^2`. CPU reference: `particles::particle_motion_step`.
 
 Если MeshId или MaterialId части растительности удалён после создания тирейна, подготовка draw возвращает `RenderError::InvalidState`; ранее отклонённые неподдерживаемые типы по-прежнему пропускаются при resolve.
+
+`probe_devices` проверяет требования растительности через `foliage_device_limit_reasons`: maxStorageBufferRange ≥ 32 MiB (candidates), maxPerStageDescriptorStorageBuffers ≥ 9 и maxDescriptorSetStorageBuffers ≥ 9 (compute cull). Graphics требует соответственно 5 VERTEX / 7 FRAGMENT и 8 суммарно с учётом set 0; несоответствие отклоняет устройство с именем лимита.
