@@ -303,6 +303,9 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 - [`rve.console.write`](time-and-console.md)
 - [`rve.fs.write`](platform.md)
 
+- [`rve.scene.wind`](world-and-objects.md)
+- [`rve.scene.set_wind`](world-and-objects.md)
+
 ## Examples
 
 Save either class in `Assets/scripts/probe.lua` and [attach it](lifecycle.md) as `/scripts/probe.lua`. First confirm startup, then inspect the owner.
