@@ -3603,6 +3603,10 @@ id = "camera"
                     5
                 );
                 let terrain = &prepared.render_assets.terrains["terrain/hills.rveterrain"].terrain;
+                assert_eq!(terrain.desc().foliage_types.len(), 2);
+                assert_eq!(terrain.desc().foliage_types[0].name, "Grass");
+                assert_eq!(terrain.desc().foliage_types[1].name, "Bush");
+                assert_eq!(prepared.world.wind().strength, 3.0);
                 let controller = prepared
                     .world
                     .object_by_id("player")

@@ -1,7 +1,6 @@
 version = 2
 cell_size = 0.25
 height_step = 0.015625
-foliage_types = []
 chunks = [[0, 0], [1, 0], [0, 1], [1, 1]]
 
 [[layers]]
@@ -9,3 +8,26 @@ id = 0
 name = "Ground"
 albedo = "/terrain/hills.layers/ground.png"
 tiling = 2.0
+
+[[foliage_types]]
+id = 0
+name = "Grass"
+kind = "card"
+texture = "/terrain/hills.layers/grass.png"
+density = 4.0
+scale = [0.7, 1.2]
+width = 0.55
+height = 0.6
+max_distance = 80.0
+casts_shadow = true
+wind_bend = 0.8
+
+[[foliage_types]]
+id = 1
+name = "Bush"
+kind = "mesh"
+model = "/models/bush.fbx"
+density = 0.5
+scale = [0.6, 1.1]
+max_distance = 120.0
+wind_bend = 0.25
