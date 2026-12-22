@@ -68,6 +68,7 @@ pub(crate) fn scripts_thread(
         sound_events,
         input_settings,
         spatializer,
+        fog_quality,
         scripts_library,
         #[cfg(test)]
         script_module,
@@ -136,6 +137,7 @@ pub(crate) fn scripts_thread(
         }
     };
     scripts.set_audio_spatializer(spatializer);
+    scripts.set_fog_quality(fog_quality);
     if let Some(path) = save_path
         && let Err(error) = scripts.load_save_file(&path, &save_schema)
     {
@@ -762,6 +764,7 @@ pub(crate) fn scripts_thread(
             &gpu_scene,
             &animation,
             &mut lod_selector,
+            scripts.fog_quality(),
         )
         .map(|mut snapshot| {
             snapshot.sim_time = sim_time;

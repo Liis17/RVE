@@ -298,6 +298,40 @@ pub(crate) fn create_post_pipeline(
     fragment_shader: &[u8],
     additive: bool,
 ) -> Result<vk::Pipeline, RenderError> {
+    // Аддитивное смешивание нужно только upsample bloom: цель уже содержит уровень.
+    let blend_attachment = if additive {
+        vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD)
+    } else {
+        vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    };
+    create_fullscreen_pipeline(
+        device,
+        cache,
+        layout,
+        color_format,
+        fragment_shader,
+        blend_attachment,
+    )
+}
+
+/// Полноэкранный пайплайн без глубины с заданным смешиванием.
+pub(crate) fn create_fullscreen_pipeline(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    color_format: vk::Format,
+    fragment_shader: &[u8],
+    blend_attachment: vk::PipelineColorBlendAttachmentState,
+) -> Result<vk::Pipeline, RenderError> {
     let vertex_module = ShaderModule::new(device, FULLSCREEN_VERTEX_SHADER)?;
     let fragment_module = ShaderModule::new(device, fragment_shader)?;
     let stages = [
@@ -323,21 +357,6 @@ pub(crate) fn create_post_pipeline(
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    // Аддитивное смешивание нужно только upsample bloom: цель уже содержит уровень.
-    let blend_attachment = if additive {
-        vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(vk::BlendFactor::ONE)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
-            .alpha_blend_op(vk::BlendOp::ADD)
-    } else {
-        vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-    };
     let blend_attachments = [blend_attachment];
     let color_blend =
         vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);

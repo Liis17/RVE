@@ -7,7 +7,9 @@ use crate::scene_edit::{
 use crate::state::EditorState;
 use engine_files::VirtualPath;
 use engine_mcp::Permissions;
-use engine_project::{BootstrapConfig, BootstrapPresentMode, BootstrapReflexMode};
+use engine_project::{
+    BootstrapConfig, BootstrapFogQuality, BootstrapPresentMode, BootstrapReflexMode,
+};
 use engine_scene::ParamSchema;
 use engine_scene::{
     AnimatorComponent, AudioSourceComponent, AudioZoneComponent, CharacterControllerComponent,
@@ -236,6 +238,12 @@ fn bootstrap_value(config: &BootstrapConfig) -> Value {
             BootstrapReflexMode::On => "On",
             BootstrapReflexMode::Boost => "Boost",
         }),
+        "fog_quality": config.fog_quality.map(|quality| match quality {
+            BootstrapFogQuality::Off => "Off",
+            BootstrapFogQuality::Low => "Low",
+            BootstrapFogQuality::Medium => "Medium",
+            BootstrapFogQuality::High => "High",
+        }),
     })
 }
 
@@ -366,6 +374,7 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
             (object.acoustic_probes.is_some(), "acoustic_probes"),
             (object.animator.is_some(), "animator"),
             (object.particle_emitter.is_some(), "particle_emitter"),
+            (object.volumetric_fog.is_some(), "volumetric_fog"),
             (object.network_identity.is_some(), "network_identity"),
             (object.network_transform.is_some(), "network_transform"),
             (object.ui_canvas.is_some(), "ui_canvas"),
@@ -405,6 +414,7 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "acoustic_probes": object.acoustic_probes,
         "animator": object.animator,
         "particle_emitter": object.particle_emitter,
+        "volumetric_fog": object.volumetric_fog,
         "network_identity": object.network_identity,
         "network_transform": object.network_transform,
         "ui_canvas": object.ui_canvas,
@@ -480,6 +490,7 @@ fn component_sample() -> SceneObject {
         }),
         animator: Some(AnimatorComponent::new()),
         particle_emitter: Some(ParticleEmitterComponent::default()),
+        volumetric_fog: Some(engine_scene::VolumetricFogComponent::default()),
         network_identity: Some(NetworkIdentityComponent::default()),
         network_transform: Some(NetworkTransformComponent::default()),
         ui_canvas: Some(engine_scene::UiCanvasComponent {
@@ -498,7 +509,7 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 21] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 22] {
     [
         (ComponentKind::Transform, "transform"),
         (ComponentKind::Terrain, "terrain"),
@@ -518,6 +529,7 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 21] {
         (ComponentKind::AcousticProbes, "acoustic_probes"),
         (ComponentKind::Animator, "animator"),
         (ComponentKind::ParticleEmitter, "particle_emitter"),
+        (ComponentKind::VolumetricFog, "volumetric_fog"),
         (ComponentKind::NetworkIdentity, "network_identity"),
         (ComponentKind::NetworkTransform, "network_transform"),
         (ComponentKind::UiCanvas, "ui_canvas"),
@@ -544,6 +556,7 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::AcousticProbes(value) => serde_json::to_value(value),
         Component::Animator(value) => serde_json::to_value(value),
         Component::ParticleEmitter(value) => serde_json::to_value(value),
+        Component::VolumetricFog(value) => serde_json::to_value(value),
         Component::NetworkIdentity(value) => serde_json::to_value(value),
         Component::NetworkTransform(value) => serde_json::to_value(value),
         Component::UiCanvas(value) => serde_json::to_value(value),
@@ -980,8 +993,8 @@ mod tests {
 
         let described = call("describe_components", &json!({}), &mut state, permissions).unwrap();
         let described_components = described["components"].as_array().unwrap();
-        assert_eq!(described_components.len(), 21);
-        for kind in ["acoustic_shape", "acoustic_probes"] {
+        assert_eq!(described_components.len(), 22);
+        for kind in ["acoustic_shape", "acoustic_probes", "volumetric_fog"] {
             assert!(
                 described_components
                     .iter()

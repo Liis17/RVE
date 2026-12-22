@@ -58,6 +58,8 @@ impl Renderer {
             filter_pipelines: None,
             ao_pipelines: None,
             occlusion_pipelines: None,
+            fog_pipelines: None,
+            fog_noise: None,
             opaque_equal_pipeline: None,
             prepass_pipeline: None,
             taa_set_layout: None,

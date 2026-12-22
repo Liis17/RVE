@@ -68,6 +68,15 @@ impl Renderer {
         self.exposure_pipelines = Some(ExposurePipelines::new(&device, cache)?);
         self.filter_pipelines = Some(FilterPipelines::new(&device, cache)?);
         self.ao_pipelines = Some(AoPipelines::new(&device, cache)?);
+        self.fog_pipelines = Some(FogPipelines::new(
+            &device,
+            cache,
+            self.frame_set_layout()?,
+            self.environment_set_layout
+                .ok_or(RenderError::InvalidState(
+                    "environment set layout отсутствует",
+                ))?,
+        )?);
         if self.indirect_instancing {
             self.occlusion_pipelines = Some(OcclusionPipelines::new(&device, cache)?);
         }

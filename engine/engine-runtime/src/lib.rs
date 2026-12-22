@@ -50,7 +50,7 @@ use engine_physics::{
     PhysicsClient, PhysicsInitialization, PhysicsRequest, PhysicsServer, StepDriver,
 };
 use engine_platform::{Acquire, ActivationError, InstanceLock, activate_running_instance};
-use engine_project::{BootstrapConfig, PrefabCatalogFile, ProjectSettings};
+use engine_project::{BootstrapConfig, BootstrapFogQuality, PrefabCatalogFile, ProjectSettings};
 use engine_render::{DebugView, probe_devices};
 use engine_resources::{ResourceConfig, ResourceHandle, ResourceSystem};
 use engine_script::{PrefabCatalog, PrefabKind, PrefabSpec, ScriptInterruptHandle};
@@ -699,6 +699,12 @@ fn run_from_args(
                         engine_project::AudioSpatializer::Panning => {
                             engine_scene::AudioSpatializer::Panning
                         }
+                    },
+                    fog_quality: match bootstrap.fog_quality.unwrap_or_default() {
+                        BootstrapFogQuality::Off => engine_scene::FogQuality::Off,
+                        BootstrapFogQuality::Low => engine_scene::FogQuality::Low,
+                        BootstrapFogQuality::Medium => engine_scene::FogQuality::Medium,
+                        BootstrapFogQuality::High => engine_scene::FogQuality::High,
                     },
                     scripts_library,
                     #[cfg(test)]

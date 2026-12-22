@@ -17,11 +17,12 @@ use engine_files::VirtualPath;
 use engine_project::{BootstrapConfig, BootstrapPresentMode, BootstrapReflexMode};
 use engine_render::{
     AlphaMode, AntiAliasing as RenderAntiAliasing, ColorLutId, DebugView, DrawCommand, DrawStats,
-    EnvironmentId, EnvironmentSource, Exposure, Frame, FrameCamera, FrameEnvironment, FrameProfile,
-    FrameStatus, LatencyHandle, LatencyMarker, LowLatencyMode, Material, MaterialId, MeshId,
-    ParticleBlend, ParticleCollision, ParticleEmitterDesc, ParticleEmitterFrame, ParticleShape,
-    PostProcess, ProceduralSky, Renderer, RendererConfig, TerrainVariationProjections,
-    TextureColorSpace, TextureId, TextureRole, Tonemapper as RenderTonemapper, ViewSettings,
+    EnvironmentId, EnvironmentSource, Exposure, FogQuality, FogVolume, Frame, FrameCamera,
+    FrameEnvironment, FrameProfile, FrameStatus, LatencyHandle, LatencyMarker, LowLatencyMode,
+    Material, MaterialId, MeshId, ParticleBlend, ParticleCollision, ParticleEmitterDesc,
+    ParticleEmitterFrame, ParticleShape, PostProcess, ProceduralSky, Renderer, RendererConfig,
+    TerrainVariationProjections, TextureColorSpace, TextureId, TextureRole,
+    Tonemapper as RenderTonemapper, ViewSettings,
 };
 use engine_resources::{ResourceConfig, ResourceHandle, ResourceSystem};
 use engine_scene::{
@@ -43,7 +44,7 @@ use terrain_scene::{TerrainShowcase, TerrainTiling};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--capture /путь.png] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
+const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
 const RESIZE_SIZE: PhysicalSize<u32> = PhysicalSize::new(960, 540);
 const RESTORE_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 720);
 
@@ -66,6 +67,8 @@ struct Options {
     terrain_tiling: TerrainTiling,
     terrain_variation_projections: TerrainVariationProjections,
     terrain_camera: TerrainCameraMode,
+    /// Объём тумана поверх сцены с этим качеством.
+    fog: Option<FogQuality>,
     capture_path: Option<PathBuf>,
     benchmark: Option<BenchmarkOptions>,
 }
@@ -96,6 +99,7 @@ where
     let mut terrain_tiling = None;
     let mut terrain_variation_projections = None;
     let mut terrain_camera = None;
+    let mut fog = None;
     let mut capture_path = None;
     let mut benchmark_json = None;
     let mut warmup_frames = None;
@@ -227,6 +231,20 @@ where
                             "неизвестный режим --terrain-variation-projections: {value}"
                         ));
                     }
+                });
+            }
+            "--fog" => {
+                if fog.is_some() {
+                    return Err("флаг --fog указан повторно".to_owned());
+                }
+                let value = args
+                    .next()
+                    .ok_or_else(|| "после --fog требуется low, medium или high".to_owned())?;
+                fog = Some(match value.as_str() {
+                    "low" => FogQuality::Low,
+                    "medium" => FogQuality::Medium,
+                    "high" => FogQuality::High,
+                    _ => return Err(format!("неизвестное качество --fog: {value}")),
                 });
             }
             "--terrain-camera" => {
@@ -394,9 +412,27 @@ where
         terrain_tiling: terrain_tiling.unwrap_or_default(),
         terrain_variation_projections: terrain_variation_projections.unwrap_or_default(),
         terrain_camera: terrain_camera.unwrap_or_default(),
+        fog,
         capture_path,
         benchmark,
     })
+}
+
+/// Объём тумана вокруг сцены для `--fog`; камера `terrain` летит внутри большого объёма.
+fn fog_volume(scene: Scene, quality: FogQuality) -> FogVolume {
+    let (size, density, edge_softness, noise_scale) = if scene == Scene::Terrain {
+        ([256.0, 40.0, 256.0], 0.02, 8.0, 16.0)
+    } else {
+        ([10.0, 3.0, 10.0], 0.25, 1.0, 1.5)
+    };
+    FogVolume {
+        size,
+        density,
+        edge_softness,
+        noise_scale,
+        quality,
+        ..FogVolume::default()
+    }
 }
 
 /// Загружает `.postprocess` из `--post-process`; без флага постобработка берётся из камеры.
@@ -1298,6 +1334,10 @@ impl WindowHandler for Sandbox {
             .and_then(TerrainShowcase::frame)
             .into_iter()
             .collect::<Vec<_>>();
+        let fog_volumes = self
+            .options
+            .fog
+            .map(|quality| fog_volume(self.content.motion, quality));
         let particle_step = self
             .previous_elapsed
             .map_or(0.0, |previous| (elapsed - previous).max(0.0));
@@ -1347,6 +1387,7 @@ impl WindowHandler for Sandbox {
             reset_history: false,
             particles: &self.particle_emitters,
             terrains: &terrain_frames,
+            fog_volumes: fog_volumes.as_slice(),
             particle_step,
         };
         renderer.set_latency_frame(frame_id);
@@ -1729,8 +1770,8 @@ fn physics_advances<E>(status: &Result<FrameStatus, E>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CameraSettings, Content, DebugView, EnvironmentMode, Options, ProfileSummary, RESIZE_SIZE,
-        RESTORE_SIZE, Sandbox, Scene, StepStats, TerrainCameraMode, TerrainTiling,
+        CameraSettings, Content, DebugView, EnvironmentMode, FogQuality, Options, ProfileSummary,
+        RESIZE_SIZE, RESTORE_SIZE, Sandbox, Scene, StepStats, TerrainCameraMode, TerrainTiling,
         TerrainVariationProjections, parse_args, physics_advances, validate_capture_path,
         with_executable_directory,
     };
@@ -1965,6 +2006,7 @@ mod tests {
             terrain_tiling: TerrainTiling::default(),
             terrain_variation_projections: TerrainVariationProjections::default(),
             terrain_camera: TerrainCameraMode::default(),
+            fog: None,
             capture_path: None,
             benchmark: None,
         });
@@ -2063,6 +2105,8 @@ mod tests {
             "top",
             "--terrain-camera",
             "slope",
+            "--fog",
+            "high",
             "--capture",
             "terrain.png",
         ])
@@ -2075,6 +2119,7 @@ mod tests {
             TerrainVariationProjections::TopOnly
         );
         assert_eq!(terrain.terrain_camera, TerrainCameraMode::Slope);
+        assert_eq!(terrain.fog, Some(FogQuality::High));
         assert_eq!(
             terrain.capture_path.as_deref(),
             Some(Path::new("terrain.png"))
@@ -2115,6 +2160,9 @@ mod tests {
     fn rejects_invalid_or_repeated_flags() {
         for arguments in [
             vec!["--unknown"],
+            vec!["--fog"],
+            vec!["--fog", "off"],
+            vec!["--fog", "low", "--fog", "low"],
             vec!["--frames"],
             vec!["--frames", "abc"],
             vec!["--frames", "0"],

@@ -3,7 +3,7 @@
 //! Каждый метод использует тот же метод транзакции, что и ABI v18, поэтому результат совпадает.
 
 use super::physics_api::{
-    bool_field, number_field, reject_unknown_fields, table_argument, vector_field,
+    bool_field, number_field, reject_unknown_fields, string_field, table_argument, vector_field,
 };
 use super::{
     ActiveCall, method_argument, object_alive, object_handle_of, read_vector, vector_table,
@@ -14,8 +14,9 @@ use engine_files::VirtualPath;
 use engine_scene::audio::{AudioRolloff, AudioSourceComponent};
 use engine_scene::world::{MAX_PARTICLE_BURST, MeshMaterialParams, ParticleCommand};
 use engine_scene::{
-    AudioGroup, DirectionalLightComponent, MAX_SOUND_EVENT_PARAMETERS, ObjectHandle,
-    PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
+    AudioGroup, DirectionalLightComponent, FogQuality, FogQualityMode, MAX_SOUND_EVENT_PARAMETERS,
+    ObjectHandle, PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
+    VolumetricFogComponent,
 };
 use mlua::{Error as LuaError, Lua, MultiValue, Table, Value};
 use std::collections::BTreeMap;
@@ -39,6 +40,7 @@ pub(super) fn add_component_methods(
     add_mesh_methods(lua, object, handle, &active_call)?;
     add_particle_methods(lua, object, handle, &active_call)?;
     add_environment_methods(lua, object, handle, &active_call)?;
+    add_fog_methods(lua, object, handle, &active_call)?;
     add_lod_methods(lua, object, handle, &active_call)?;
     add_audio_source_methods(lua, object, handle, &active_call)?;
     Ok(())
@@ -356,6 +358,83 @@ fn add_environment_methods(
     Ok(())
 }
 
+fn add_fog_methods(
+    lua: &Lua,
+    object: &Table,
+    handle: ObjectHandle,
+    active_call: &ActiveCall,
+) -> mlua::Result<()> {
+    let get_active = active_call.clone();
+    object.set(
+        "get_fog",
+        lua.create_function(move |lua, _arguments: MultiValue| {
+            if !object_alive(&get_active, handle)? {
+                return Ok(Value::Nil);
+            }
+            let fog = with_active_call(&get_active, |transaction| {
+                Ok(transaction.volumetric_fog(handle))
+            })?;
+            fog.map_or(Ok(Value::Nil), |fog| fog_table(lua, fog).map(Value::Table))
+        })?,
+    )?;
+
+    let set_active = active_call.clone();
+    object.set(
+        "set_fog",
+        lua.create_function(move |_, arguments: MultiValue| {
+            let table = table_argument(arguments, "object.set_fog")?;
+            if !object_alive(&set_active, handle)? {
+                return Ok(false);
+            }
+            with_active_call(&set_active, |transaction| {
+                let current = transaction
+                    .volumetric_fog(handle)
+                    .ok_or_else(|| LuaError::runtime("object.set_fog requires a volumetric_fog"))?;
+                let fog = fog_from_table(&table, current)?;
+                transaction
+                    .stage_volumetric_fog(handle, fog)
+                    .map_err(LuaError::runtime)?;
+                Ok(true)
+            })
+        })?,
+    )?;
+    Ok(())
+}
+
+/// Таблица `rve.graphics`: общие настройки графики устройства.
+pub(super) fn graphics_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
+    let graphics = lua.create_table()?;
+    let get_active = active_call.clone();
+    graphics.set(
+        "get_fog_quality",
+        lua.create_function(move |_, ()| {
+            with_active_call(&get_active, |transaction| {
+                Ok(transaction.fog_quality().as_str())
+            })
+        })?,
+    )?;
+    graphics.set(
+        "set_fog_quality",
+        lua.create_function(move |_, quality: Value| {
+            let quality = match &quality {
+                Value::String(name) => FogQuality::parse(&name.to_str()?),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                LuaError::runtime(
+                    "rve.graphics.set_fog_quality expects \"off\", \"low\", \"medium\" or \"high\"",
+                )
+            })?;
+            with_active_call(&active_call, |transaction| {
+                transaction
+                    .stage_fog_quality(quality)
+                    .map_err(LuaError::runtime)
+            })
+        })?,
+    )?;
+    Ok(graphics)
+}
+
 fn add_lod_methods(
     lua: &Lua,
     object: &Table,
@@ -614,6 +693,88 @@ fn sky_table(lua: &Lua, sky: ProceduralSkyComponent) -> mlua::Result<Table> {
     table.set("sun_size_deg", sky.sun_size_deg)?;
     table.set("sun_intensity", sky.sun_intensity)?;
     Ok(table)
+}
+
+fn fog_table(lua: &Lua, fog: VolumetricFogComponent) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("size", vector_table(lua, fog.size)?)?;
+    table.set("edge_softness", fog.edge_softness)?;
+    table.set("height_falloff", fog.height_falloff)?;
+    table.set("color", vector_table(lua, fog.color)?)?;
+    table.set("density", fog.density)?;
+    table.set("opacity", fog.opacity)?;
+    table.set("noise_scale", fog.noise_scale)?;
+    table.set("noise_strength", fog.noise_strength)?;
+    table.set("wind", vector_table(lua, fog.wind)?)?;
+    table.set("turbulence", fog.turbulence)?;
+    table.set("scattering", fog.scattering)?;
+    table.set("anisotropy", fog.anisotropy)?;
+    table.set("receive_shadows", fog.receive_shadows)?;
+    table.set("quality", fog.quality.as_str())?;
+    Ok(table)
+}
+
+/// Применяет заданные поля Lua-таблицы к туману; неизвестные поля отклоняются.
+fn fog_from_table(
+    table: &Table,
+    current: VolumetricFogComponent,
+) -> mlua::Result<VolumetricFogComponent> {
+    reject_unknown_fields(
+        table,
+        &[
+            "size",
+            "edge_softness",
+            "height_falloff",
+            "color",
+            "density",
+            "opacity",
+            "noise_scale",
+            "noise_strength",
+            "wind",
+            "turbulence",
+            "scattering",
+            "anisotropy",
+            "receive_shadows",
+            "quality",
+        ],
+        "fog",
+    )?;
+    let mut fog = current;
+    for (name, target) in [
+        ("size", &mut fog.size),
+        ("color", &mut fog.color),
+        ("wind", &mut fog.wind),
+    ] {
+        if let Some(value) = vector_field(table, name)? {
+            *target = value;
+        }
+    }
+    for (name, target) in [
+        ("edge_softness", &mut fog.edge_softness),
+        ("height_falloff", &mut fog.height_falloff),
+        ("density", &mut fog.density),
+        ("opacity", &mut fog.opacity),
+        ("noise_scale", &mut fog.noise_scale),
+        ("noise_strength", &mut fog.noise_strength),
+        ("turbulence", &mut fog.turbulence),
+        ("scattering", &mut fog.scattering),
+        ("anisotropy", &mut fog.anisotropy),
+    ] {
+        if let Some(value) = number_field(table, name)? {
+            *target = value;
+        }
+    }
+    if let Some(receive_shadows) = bool_field(table, "receive_shadows")? {
+        fog.receive_shadows = receive_shadows;
+    }
+    if let Some(quality) = string_field(table, "quality")? {
+        fog.quality = FogQualityMode::parse(&quality).ok_or_else(|| {
+            LuaError::runtime(format!(
+                "fog.quality must be global, low, medium or high, got {quality:?}"
+            ))
+        })?;
+    }
+    Ok(fog)
 }
 
 fn sky_from_table(

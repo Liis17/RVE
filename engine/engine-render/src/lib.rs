@@ -45,6 +45,8 @@ mod color_lut;
 mod culling;
 mod exposure;
 mod filters;
+mod fog;
+mod fog_gpu;
 mod occlusion;
 mod particle_gpu;
 mod particles;
@@ -70,6 +72,8 @@ use exposure::{
     write_composite_exposure,
 };
 use filters::{FilterPipelines, FilterRecord, FilterScratch, record_filters};
+pub use fog::{FogQuality, FogVolume};
+use fog_gpu::{FogPipelines, FogTarget, prepare_fog, record_fog};
 use occlusion::{OcclusionPipelines, OcclusionTarget};
 use particle_gpu::{
     ParticleEmitter, ParticlePass, ParticleSystem, particle_depth_source_masks, record_particles,
@@ -308,6 +312,9 @@ pub struct Renderer {
     ao_pipelines: Option<AoPipelines>,
     /// Hi-Z и тест видимости для occlusion culling видов.
     occlusion_pipelines: Option<OcclusionPipelines>,
+    fog_pipelines: Option<FogPipelines>,
+    /// 3D-шум тумана; создаётся при первом кадре с объёмами.
+    fog_noise: Option<DeviceImage>,
     /// Вариант непрозрачного пайплайна с LESS_OR_EQUAL для прохода после prepass.
     opaque_equal_pipeline: Option<vk::Pipeline>,
     /// Depth-only пайплайн непрозрачных мешей для prepass.

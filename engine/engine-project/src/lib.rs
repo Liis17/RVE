@@ -7,7 +7,9 @@ mod project_settings;
 mod release_layout;
 mod splash;
 
-pub use bootstrap::{BootstrapConfig, BootstrapPresentMode, BootstrapReflexMode};
+pub use bootstrap::{
+    BootstrapConfig, BootstrapFogQuality, BootstrapPresentMode, BootstrapReflexMode,
+};
 pub use input_settings::{GamepadSettings, InputAction, InputActionKind, InputSettings};
 pub use prefab_catalog::{
     PREFAB_CATALOG_FILE_NAME, PREFAB_CATALOG_RELEASE_PATH, PrefabCatalogEntry, PrefabCatalogFile,

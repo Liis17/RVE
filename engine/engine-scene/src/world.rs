@@ -14,6 +14,7 @@ use crate::document::{
     SceneDocument, SceneError, SceneObject, ScreenShaderRef, SpotLightComponent,
     camera_from_matrix, light_direction_from_matrix, valid_ascii_name,
 };
+use crate::fog::VolumetricFogComponent;
 use crate::light::ShadowSettings;
 use crate::network::{NetworkIdentityComponent, NetworkTransformComponent};
 use crate::particles::ParticleEmitterComponent;
@@ -277,6 +278,7 @@ pub struct WorldObject {
     pub acoustic_probes: Option<AcousticProbesComponent>,
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
+    pub volumetric_fog: Option<VolumetricFogComponent>,
     pub network_identity: Option<NetworkIdentityComponent>,
     pub network_transform: Option<NetworkTransformComponent>,
     pub ui_canvas: Option<UiCanvasComponent>,
@@ -353,6 +355,14 @@ pub struct MeshInstance {
     pub model: Mat4,
 }
 
+/// Объёмный туман объекта с мировой матрицей на текущий кадр.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogVolumeInstance {
+    pub object: ObjectHandle,
+    pub model: Mat4,
+    pub fog: VolumetricFogComponent,
+}
+
 /// Эмиттер частиц объекта с мировой матрицей на текущий кадр.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParticleEmitterInstance {
@@ -377,6 +387,8 @@ pub struct SceneFrame {
     pub meshes: Vec<MeshInstance>,
     /// Эмиттеры частиц в порядке объектов сцены.
     pub particle_emitters: Vec<ParticleEmitterInstance>,
+    /// Объёмы тумана активных объектов в порядке сцены.
+    pub fog_volumes: Vec<FogVolumeInstance>,
     /// Active terrain objects in scene order.
     pub terrains: Vec<TerrainInstance>,
 }
@@ -1097,6 +1109,11 @@ impl World {
         self.object(handle)?.particle_emitter.as_ref()
     }
 
+    /// Объёмный туман объекта, если у него есть `volumetric_fog`.
+    pub fn volumetric_fog(&self, handle: ObjectHandle) -> Option<&VolumetricFogComponent> {
+        self.object(handle)?.volumetric_fog.as_ref()
+    }
+
     /// Сетевой идентификатор объекта, если у него есть `network_identity`.
     pub fn network_identity(&self, handle: ObjectHandle) -> Option<&NetworkIdentityComponent> {
         self.object(handle)?.network_identity.as_ref()
@@ -1629,6 +1646,19 @@ impl World {
                 model: self.world_matrices[index],
             })
             .collect();
+        let fog_volumes = self
+            .objects
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| active[*index])
+            .filter_map(|(index, object)| {
+                Some(FogVolumeInstance {
+                    object: object.handle,
+                    model: self.world_matrices[index],
+                    fog: object.volumetric_fog?,
+                })
+            })
+            .collect();
         let terrains = self
             .objects
             .iter()
@@ -1687,6 +1717,7 @@ impl World {
                 environment,
                 meshes,
                 particle_emitters,
+                fog_volumes,
                 terrains,
             },
             warnings,
@@ -2201,6 +2232,7 @@ fn world_object(
         acoustic_probes: object.acoustic_probes,
         animator: object.animator.clone(),
         particle_emitter: object.particle_emitter.clone(),
+        volumetric_fog: object.volumetric_fog,
         network_identity: object.network_identity,
         network_transform: object.network_transform,
         ui_canvas: object.ui_canvas.clone(),

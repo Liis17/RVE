@@ -20,6 +20,17 @@ pub enum BootstrapReflexMode {
     Boost,
 }
 
+/// Device-wide volumetric fog quality requested by a player, editor or sandbox at startup.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BootstrapFogQuality {
+    /// Volumetric fog is not rendered.
+    Off,
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
 /// Startup settings read from a `bootstrap.rves` file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BootstrapConfig {
@@ -30,6 +41,7 @@ pub struct BootstrapConfig {
     pub app_icon: Option<String>,
     pub present_mode: Option<BootstrapPresentMode>,
     pub reflex: Option<BootstrapReflexMode>,
+    pub fog_quality: Option<BootstrapFogQuality>,
 }
 
 impl Default for BootstrapConfig {
@@ -42,6 +54,7 @@ impl Default for BootstrapConfig {
             app_icon: None,
             present_mode: None,
             reflex: None,
+            fog_quality: None,
         }
     }
 }
@@ -68,7 +81,7 @@ impl BootstrapConfig {
 
     fn parse_with_path(contents: &str, path: &str) -> Result<Self, String> {
         let mut config = Self::default();
-        let mut seen = [false; 7];
+        let mut seen = [false; 8];
 
         for (line_index, raw_line) in contents.lines().enumerate() {
             let line_number = line_index + 1;
@@ -90,6 +103,7 @@ impl BootstrapConfig {
                 "AppIcon" => 4,
                 "PresentMode" => 5,
                 "Reflex" => 6,
+                "FogQuality" => 7,
                 _ => return Err(error(&format!("неизвестный параметр {name}"))),
             };
             if seen[seen_index] {
@@ -160,6 +174,17 @@ impl BootstrapConfig {
                         _ => return Err(error("Reflex должен быть Off, On или Boost")),
                     });
                 }
+                "FogQuality" => {
+                    config.fog_quality = Some(match raw_value.trim() {
+                        "Off" => BootstrapFogQuality::Off,
+                        "Low" => BootstrapFogQuality::Low,
+                        "Medium" => BootstrapFogQuality::Medium,
+                        "High" => BootstrapFogQuality::High,
+                        _ => {
+                            return Err(error("FogQuality должен быть Off, Low, Medium или High"));
+                        }
+                    });
+                }
                 _ => unreachable!("known bootstrap field"),
             }
 
@@ -172,7 +197,7 @@ impl BootstrapConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{BootstrapConfig, BootstrapPresentMode, BootstrapReflexMode};
+    use super::{BootstrapConfig, BootstrapFogQuality, BootstrapPresentMode, BootstrapReflexMode};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -218,6 +243,25 @@ mod tests {
             BootstrapConfig::parse("WindowSizeX=800").unwrap().reflex,
             None
         );
+    }
+
+    #[test]
+    fn parses_fog_quality_and_rejects_unknown_or_repeated_values() {
+        for (value, expected) in [
+            ("Off", BootstrapFogQuality::Off),
+            ("Low", BootstrapFogQuality::Low),
+            ("Medium", BootstrapFogQuality::Medium),
+            ("High", BootstrapFogQuality::High),
+        ] {
+            let config = BootstrapConfig::parse(&format!(" FogQuality = {value} ")).unwrap();
+            assert_eq!(config.fog_quality, Some(expected));
+        }
+        assert_eq!(BootstrapConfig::parse("").unwrap().fog_quality, None);
+        for source in ["\nFogQuality=high", "FogQuality=Low\nFogQuality=Low"] {
+            let error = BootstrapConfig::parse(source).unwrap_err();
+            assert!(error.contains("строка 2"), "{error}");
+            assert!(error.contains("FogQuality"), "{error}");
+        }
     }
 
     #[test]

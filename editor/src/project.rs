@@ -21,6 +21,8 @@ pub struct OpenProject {
     /// Абсолютный путь каталога проекта.
     pub root: PathBuf,
     pub settings: ProjectSettings,
+    /// `FogQuality` из `bootstrap.rves`: общее качество тумана в редакторе и Play.
+    pub fog_quality: engine_scene::FogQuality,
     pub assets_dir: AssetsDir,
     pub assets: Assets,
     prefabs: Rc<PrefabCache>,
@@ -121,9 +123,12 @@ impl OpenProject {
             handle: resources.handle(),
             documents: RefCell::default(),
         });
+        // Ошибки bootstrap показывает Project Settings; сцену можно открыть и с ними.
+        let fog_quality = Self::bootstrap(&dir).unwrap_or_default().fog_quality;
         Ok(Self {
             root: dir,
             settings,
+            fog_quality: scene_fog_quality(fog_quality.unwrap_or_default()),
             assets_dir: AssetsDir::new(root),
             assets,
             prefabs,
@@ -620,6 +625,20 @@ impl OpenProject {
         } else {
             Ok(BootstrapConfig::default())
         }
+    }
+}
+
+/// Общее качество тумана сцены из настройки `bootstrap.rves`.
+pub(crate) fn scene_fog_quality(
+    quality: engine_project::BootstrapFogQuality,
+) -> engine_scene::FogQuality {
+    use engine_project::BootstrapFogQuality as Bootstrap;
+    use engine_scene::FogQuality;
+    match quality {
+        Bootstrap::Off => FogQuality::Off,
+        Bootstrap::Low => FogQuality::Low,
+        Bootstrap::Medium => FogQuality::Medium,
+        Bootstrap::High => FogQuality::High,
     }
 }
 
