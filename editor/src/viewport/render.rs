@@ -145,6 +145,7 @@ fn terrain_capacity(chunk_count: usize) -> u32 {
 
 #[derive(Default)]
 struct FoliageGpuResources {
+    dependencies: std::collections::HashSet<String>,
     models: Vec<GpuModel>,
     textures: Vec<TextureId>,
     materials: Vec<MaterialId>,
@@ -193,8 +194,13 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
                 .iter()
                 .zip(&mut render_desc.foliage_types)
             {
-                let Some(assets) = prepare_foliage_type(self.project, entry.path(), source, log)
-                else {
+                let Some(assets) = prepare_foliage_type(
+                    self.project,
+                    entry.path(),
+                    source,
+                    log,
+                    &mut resources.dependencies,
+                ) else {
                     target.kind = None;
                     continue;
                 };
@@ -313,14 +319,25 @@ fn prepare_foliage_type(
     terrain_path: &str,
     source: &engine_terrain::TerrainFoliageType,
     log: &mut ConsoleLog,
+    dependencies: &mut std::collections::HashSet<String>,
 ) -> Option<engine_scene_render::foliage::FoliageAssets> {
     let mut assets = engine_scene_render::foliage::FoliageAssets::default();
+    let dependencies = std::cell::RefCell::new(dependencies);
     match engine_scene_render::foliage::prepare_type(
         source,
         &mut assets,
-        &mut |path| project.read_text(path),
-        &mut |path| project.assets.load_model(path).map_err(|e| e.to_string()),
-        &mut |path| project.assets.load_texture(path).map_err(|e| e.to_string()),
+        &mut |path| {
+            dependencies.borrow_mut().insert(path.to_owned());
+            project.read_text(path)
+        },
+        &mut |path| {
+            dependencies.borrow_mut().insert(path.to_owned());
+            project.assets.load_model(path).map_err(|e| e.to_string())
+        },
+        &mut |path| {
+            dependencies.borrow_mut().insert(path.to_owned());
+            project.assets.load_texture(path).map_err(|e| e.to_string())
+        },
     ) {
         Ok(()) => Some(assets),
         Err(error) => {
@@ -1358,7 +1375,8 @@ impl SceneRenderer {
         Ok(())
     }
 
-    /// Перезагружает только ресурсы, совпавшие с изменёнными путями или зависимостями.
+    /// Перезагружает ресурсы по изменённым зависимостям. Тирейны пересоздаются
+    /// только при изменении зависимостей растительности, включая каталоги и rescan.
     pub fn reload_changed(
         &mut self,
         renderer: &mut Renderer,
@@ -1368,20 +1386,24 @@ impl SceneRenderer {
         log: &mut ConsoleLog,
         screen_errors: &mut HashMap<String, String>,
     ) -> Result<(), RenderError> {
-        if changes.rescan
-            || !changes.directory_paths.is_empty()
-            || changes.png_paths().next().is_some()
-            || changes.fbx_paths().next().is_some()
-            || changes.material_paths().next().is_some()
-        {
-            let mut publisher = RendererTerrainPublisher {
-                renderer,
-                project,
-                foliage: &mut self.foliage_resources,
-            };
-            for (_, terrain) in self.terrains.drain() {
-                publisher.destroy(terrain.id)?;
-            }
+        let changed_terrains = self
+            .terrains
+            .iter()
+            .filter_map(|(key, terrain)| {
+                self.foliage_resources
+                    .get(&terrain.id)
+                    .filter(|resources| foliage_matches_changes(&resources.dependencies, changes))
+                    .map(|_| (*key, terrain.id))
+            })
+            .collect::<Vec<_>>();
+        let mut publisher = RendererTerrainPublisher {
+            renderer,
+            project,
+            foliage: &mut self.foliage_resources,
+        };
+        for (key, id) in changed_terrains {
+            publisher.destroy(id)?;
+            self.terrains.remove(&key);
         }
         if changes.rescan || changes.tree_changed || changes.prefab_paths().next().is_some() {
             self.placement = PlacementCache::default();
@@ -3807,6 +3829,18 @@ fn texture_reload_requests(keys: &[EditorTextureKey]) -> Vec<(ImageKind, String)
     requests
 }
 
+fn foliage_matches_changes(
+    dependencies: &std::collections::HashSet<String>,
+    changes: &AssetChanges,
+) -> bool {
+    dependencies.iter().any(|path| {
+        key_matches_changes(changes, path)
+            || changes.directory_paths.iter().any(|directory| {
+                VirtualPath::parse(path).is_ok_and(|path| path_is_parent(directory, &path))
+            })
+    })
+}
+
 fn key_matches_changes(changes: &AssetChanges, key: &str) -> bool {
     if changes.rescan {
         return true;
@@ -4580,6 +4614,55 @@ mod tests {
     use engine_files::VirtualPath;
 
     #[test]
+    fn foliage_reload_only_invalidates_dependent_terrains() {
+        let grass = ["textures/grass.png".to_owned()].into_iter().collect();
+        let trees = [
+            "materials/tree.rvemat".to_owned(),
+            "textures/tree.png".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        let empty = Default::default();
+        for path in ["textures/unrelated.png", "materials/unrelated.rvemat"] {
+            let changes = AssetChanges {
+                paths: [VirtualPath::parse(path).unwrap()].into_iter().collect(),
+                ..Default::default()
+            };
+            for dependencies in [&grass, &trees, &empty] {
+                assert!(!foliage_matches_changes(dependencies, &changes));
+            }
+        }
+        for changes in [
+            AssetChanges {
+                paths: [VirtualPath::parse("textures/grass.png").unwrap()]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            AssetChanges {
+                directory_paths: [VirtualPath::parse("textures").unwrap()]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            AssetChanges {
+                rescan: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(foliage_matches_changes(&grass, &changes));
+            assert!(!foliage_matches_changes(&empty, &changes));
+        }
+        let changes = AssetChanges {
+            paths: [VirtualPath::parse("textures/grass.png").unwrap()]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        assert!(!foliage_matches_changes(&trees, &changes));
+    }
+
+    #[test]
     fn foliage_load_failure_warns_once_and_skips_only_the_bad_type() {
         let project = OpenProject::open(std::path::Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4590,7 +4673,16 @@ mod tests {
         let mut ty = engine_terrain::TerrainFoliageType::new(0, "Grass");
         ty.kind = Some(engine_terrain::TerrainFoliageKind::Card);
         ty.texture = Some("/missing-foliage.png".into());
-        assert!(prepare_foliage_type(&project, "ground.rveterrain", &ty, &mut log).is_none());
+        assert!(
+            prepare_foliage_type(
+                &project,
+                "ground.rveterrain",
+                &ty,
+                &mut log,
+                &mut Default::default()
+            )
+            .is_none()
+        );
         assert_eq!(log.entries().count(), 1);
         assert_eq!(
             log.entries().next().unwrap().level,
@@ -4605,7 +4697,14 @@ mod tests {
         );
         ty.id = 1;
         ty.texture = Some("/textures/shared.png".into());
-        let loaded = prepare_foliage_type(&project, "ground.rveterrain", &ty, &mut log).unwrap();
+        let loaded = prepare_foliage_type(
+            &project,
+            "ground.rveterrain",
+            &ty,
+            &mut log,
+            &mut Default::default(),
+        )
+        .unwrap();
         assert!(loaded.textures.contains_key("textures/shared.png"));
         assert_eq!(log.entries().count(), 1);
     }
