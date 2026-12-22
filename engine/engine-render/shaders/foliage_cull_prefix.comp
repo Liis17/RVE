@@ -1,23 +1,62 @@
 #version 450
 // FOLIAGE_CULL_SHARED
-layout(local_size_x=1) in;
+layout(local_size_x=256) in;
+shared uint scan[256];
+shared uint total;
+shared uint dropped;
 void main() {
-    uint total=0u, dropped=0u;
-    uint pass_count=min(push.counts.x,CULL_PASSES);
-    for (uint pair=0u; pair<pass_count*CULL_TYPES; pair++) {
-        uint requested=cull_counts.values[pair].x;
-        uint admitted=min(requested,CULL_BUDGET-total);
-        cull_counts.values[pair].y=total;
-        cull_counts.values[pair].z=admitted;
-        total+=admitted;
-        dropped+=min(requested-admitted,0xffffffffu-dropped);
-    }
-    cull_counts.values[CULL_PASSES*CULL_TYPES]=uvec4(total,dropped,0u,0u);
-    for (uint p=0u; p<pass_count; p++) {
-        for (uint part=0u; part<push.counts.y; part++) {
-            uvec4 src=parts.values[part];
-            uvec4 range=cull_counts.values[p*CULL_TYPES+src.w];
-            commands.values[p*push.counts.y+part]=Indirect(src.x,range.z,src.y,int(src.z),0u);
+    uint lane=gl_LocalInvocationID.x;
+    if (push.counts.w==0u) {
+        uint pair_index=gl_WorkGroupID.x;
+        uint pair=(pair_index/push.counts.z)*CULL_TYPES+pair_index%push.counts.z;
+        uint base=CULL_PASSES*CULL_TYPES+1u+pair*64u;
+        uint count=0u;
+        if (lane<64u) count=cull_counts.values[base+lane].x;
+        scan[lane]=count;
+        barrier();
+        for (uint stride=1u; stride<64u; stride*=2u) {
+            uint add=0u;
+            if (lane>=stride) add=scan[lane-stride];
+            barrier();
+            scan[lane]+=add;
+            barrier();
         }
+        if (lane<64u) cull_counts.values[base+lane].y=scan[lane]-count;
+        if (lane==0u) cull_counts.values[pair]=uvec4(scan[63],0u,0u,0u);
+        return;
+    }
+    if (lane==0u) { total=0u; dropped=0u; }
+    barrier();
+    for (uint p=0u; p<push.counts.x; p++) {
+        uint pair=p*CULL_TYPES+lane;
+        uint count=0u;
+        if (lane<push.counts.z) count=cull_counts.values[pair].x;
+        scan[lane]=count;
+        barrier();
+        for (uint stride=1u; stride<256u; stride*=2u) {
+            uint add=0u;
+            if (lane>=stride) add=scan[lane-stride];
+            barrier();
+            scan[lane]+=add;
+            barrier();
+        }
+        uint offset=min(CULL_BUDGET,total+scan[lane]-count);
+        uint admitted=min(count,CULL_BUDGET-offset);
+        cull_counts.values[pair]=uvec4(count,offset,admitted,0u);
+        barrier();
+        if (lane==0u) {
+            uint requested=scan[255];
+            uint accepted=min(requested,CULL_BUDGET-total);
+            total+=accepted;
+            dropped+=min(requested-accepted,0xffffffffu-dropped);
+        }
+        barrier();
+    }
+    if (lane==0u) cull_counts.values[CULL_PASSES*CULL_TYPES]=uvec4(total,dropped,0u,0u);
+    for (uint index=lane; index<push.counts.x*push.counts.y; index+=256u) {
+        uint p=index/push.counts.y;
+        uvec4 src=parts.values[index%push.counts.y];
+        uvec4 range=cull_counts.values[p*CULL_TYPES+src.w];
+        commands.values[index]=Indirect(src.x,range.z,src.y,int(src.z),0u);
     }
 }

@@ -1,24 +1,42 @@
 #version 450
 // FOLIAGE_CULL_SHARED
 layout(local_size_x=64) in;
+shared uint scan[64];
 void main() {
-    uint pair = gl_GlobalInvocationID.x;
-    if (pair >= min(push.counts.x, CULL_PASSES)*CULL_TYPES) return;
-    uint p = pair / CULL_TYPES, t = pair % CULL_TYPES;
-    CullPass pass = passes.values[p];
-    CullType ty = types.values[t];
-    if (ty.flags.x == 0u || (pass.flags.x != 0u && ty.flags.y == 0u)) {
-        return;
-    }
-    uint local = 0u;
-    for (uint tile=pass.flags.w; tile<passes.values[p+1u].flags.w; tile++) {
-        uvec4 range = tiles.values[tile_indices.values[tile]];
-        for (uint i=0u; i<range.y; i++) {
-            uint index = range.x+i;
-            if (visible(index,p,t)) {
-                if (local < cull_counts.values[pair].z) arena.values[cull_counts.values[pair].y+local] = index;
-                local++;
+    uint lane=gl_LocalInvocationID.x;
+    uint block=gl_WorkGroupID.x;
+    uint pair_index=gl_WorkGroupID.y;
+    uint p=pair_index/push.counts.z, t=pair_index%push.counts.z;
+    uint pair=p*CULL_TYPES+t;
+    CullPass pass=passes.values[p];
+    CullType ty=types.values[t];
+    uint scratch=CULL_PASSES*CULL_TYPES+1u+pair*64u+block;
+    uint tile_count=passes.values[p+1u].flags.w-pass.flags.w;
+    uint begin=pass.flags.w+(tile_count*block)/64u;
+    uint end=pass.flags.w+(tile_count*(block+1u))/64u;
+    if (ty.flags.x == 0u || (pass.flags.x != 0u && ty.flags.y == 0u)) return;
+    uint local=0u;
+    uint offset=cull_counts.values[scratch].y;
+    uvec4 output_range=cull_counts.values[pair];
+    for (uint tile=begin; tile<end; tile++) {
+        uvec4 range=tiles.values[tile_indices.values[tile]];
+        for (uint i=0u; i<range.y; i+=64u) {
+            uint index=range.x+i+lane;
+            bool keep=false;
+            if (i+lane<range.y) keep=visible(index,p,t);
+            scan[lane]=keep ? 1u : 0u;
+            barrier();
+            for (uint stride=1u; stride<64u; stride*=2u) {
+                uint add=0u;
+                if (lane>=stride) add=scan[lane-stride];
+                barrier();
+                scan[lane]+=add;
+                barrier();
             }
+            uint rank=offset+local+scan[lane]-1u;
+            if (keep && rank<output_range.z) arena.values[output_range.y+rank]=index;
+            local+=scan[63];
+            barrier();
         }
     }
 }

@@ -93,6 +93,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blocked_lists_preserve_sequential_order_and_indirect() {
+        // Fixed mixed types, 67 tiles (unevenly partitioned over 64 blocks),
+        // 97 candidates per tile (an incomplete final shared-memory batch).
+        let candidates: Vec<u32> = (0..67 * 97).collect();
+        let mut parts = vec![Vec::new(); TYPE_COUNT];
+        parts[2] = vec![Part {
+            index_count: 12,
+            ..Part::default()
+        }];
+        parts[7] = vec![
+            Part {
+                index_count: 36,
+                ..Part::default()
+            };
+            2
+        ];
+        for budget in [0, 1, 63, 64, 65, 4000, 20000] {
+            let mut sequential = Vec::new();
+            let mut blocked = Vec::new();
+            let mut old_ranges = Vec::new();
+            let mut new_ranges = Vec::new();
+            for pass in 0..3 {
+                for type_id in [2, 7] {
+                    let visible = |index: u32| {
+                        (if index.is_multiple_of(3) { 7 } else { 2 }) == type_id
+                            && (pass != 2 || index % 19 < 4)
+                    };
+                    let old_offset = sequential.len() as u32;
+                    sequential.extend(
+                        candidates
+                            .iter()
+                            .copied()
+                            .filter(|&i| visible(i))
+                            .take(budget - old_offset as usize),
+                    );
+                    let offset = blocked.len() as u32;
+                    let blocks: Vec<Vec<u32>> = (0..64)
+                        .map(|block| {
+                            candidates[(67 * block / 64) * 97..(67 * (block + 1) / 64) * 97]
+                                .iter()
+                                .copied()
+                                .filter(|&i| visible(i))
+                                .collect()
+                        })
+                        .collect();
+                    let mut prefix = offset as usize;
+                    for block in blocks {
+                        let admitted = block.len().min(budget - prefix);
+                        blocked.extend_from_slice(&block[..admitted]);
+                        prefix += admitted;
+                    }
+                    old_ranges.push(PassRange {
+                        pass,
+                        type_id,
+                        offset: old_offset,
+                        count: sequential.len() as u32 - old_offset,
+                    });
+                    new_ranges.push(PassRange {
+                        pass,
+                        type_id,
+                        offset,
+                        count: blocked.len() as u32 - offset,
+                    });
+                }
+            }
+            assert_eq!(blocked, sequential);
+            assert_eq!(new_ranges, old_ranges);
+            assert_eq!(
+                indirect_commands(3, &new_ranges, &parts),
+                indirect_commands(3, &old_ranges, &parts)
+            );
+        }
+    }
+
+    #[test]
     fn arena_and_indirect_layout() {
         assert_eq!(ARENA_BYTES, 16 * 1024 * 1024);
         assert_eq!(size_of::<IndirectCommand>(), INDIRECT_BYTES);
@@ -229,7 +304,7 @@ pub fn buffer_sizes(part_count: usize) -> [usize; 7] {
         MAX_PASSES * super::scatter::MAX_TILES as usize * INDEX_BYTES,
         (MAX_PASSES + 1) * size_of::<PassGpu>(),
         TYPE_COUNT * size_of::<TypeGpu>(),
-        (MAX_PASSES * TYPE_COUNT + 1) * 16,
+        (MAX_PASSES * TYPE_COUNT * 65 + 1) * 16,
         ARENA_BYTES,
         MAX_PASSES * part_count.max(1) * INDIRECT_BYTES,
         part_count.max(1) * 16,
@@ -245,7 +320,10 @@ mod gpu_tests {
         assert_eq!(size_of::<TypeGpu>(), 32);
         assert_eq!(size_of::<PushConstants>(), 32);
         let sizes = buffer_sizes(256);
-        assert_eq!(sizes, [9699328, 4864, 8192, 151568, 16777216, 189440, 4096]);
+        assert_eq!(
+            sizes,
+            [9699328, 4864, 8192, 9850896, 16777216, 189440, 4096]
+        );
         assert_eq!(buffer_sizes(0)[5], MAX_PASSES * INDIRECT_BYTES);
         let shared = include_str!("../../shaders/foliage_cull.glsl");
         for (name, value) in [

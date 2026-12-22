@@ -188,7 +188,7 @@ pub(crate) struct CullPass {
     uploads: Vec<(vk::Buffer, Vec<u8>)>,
     counts: vk::Buffer,
     readback: vk::Buffer,
-    groups: Option<[u32; 3]>,
+    groups: Option<[u32; 4]>,
     push: PushConstants,
     layout: vk::PipelineLayout,
     pipelines: [vk::Pipeline; 3],
@@ -199,10 +199,14 @@ fn bytes<T: Copy>(values: &[T]) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)).to_vec() }
 }
 /// Main remains first; non-casters have no shadow tile ranges or shader work.
-pub(crate) fn dispatch_groups(tile_count: usize, pass_count: usize) -> Option<[u32; 3]> {
+pub(crate) fn dispatch_groups(
+    tile_count: usize,
+    pass_count: usize,
+    type_count: usize,
+) -> Option<[u32; 4]> {
     (tile_count > 0 && pass_count > 0).then(|| {
-        let groups = (pass_count as u32 * TYPE_COUNT as u32).div_ceil(LOCAL_SIZE);
-        [groups, 1, groups]
+        let pairs = (pass_count * type_count) as u32;
+        [pairs * 64, pairs, 1, pairs * 64]
     })
 }
 impl CullPipelines {
@@ -219,6 +223,11 @@ impl CullPipelines {
     ) -> Result<CullPass, RenderError> {
         assert!(passes.len() <= MAX_PASSES);
         let selected = select_pass_tiles(tiles, types, passes);
+        let type_count = types
+            .iter()
+            .map(|ty| usize::from(ty.id) + 1)
+            .max()
+            .unwrap_or(1);
         let mut params = Vec::new();
         for (index, pass) in passes.iter().enumerate() {
             let planes = Frustum::from_view_projection(pass.view_projection).planes;
@@ -248,7 +257,7 @@ impl CullPipelines {
             u32::from_ne_bytes(counts[total_offset..total_offset + 4].try_into().unwrap());
         Ok(CullPass {
             set: buffers.set,
-            groups: dispatch_groups(tiles.len(), passes.len()),
+            groups: dispatch_groups(tiles.len(), passes.len(), type_count),
             uploads: vec![
                 (buffers.buffers[0].buffer, bytes(&selected.indices)),
                 (buffers.buffers[1].buffer, bytes(&params)),
@@ -259,7 +268,12 @@ impl CullPipelines {
             readback: buffers.counters.buffer,
             push: PushConstants {
                 eye: [eye[0], eye[1], eye[2], 0.],
-                counts: [passes.len() as u32, parts.len() as u32, 0, 0],
+                counts: [
+                    passes.len() as u32,
+                    parts.len() as u32,
+                    type_count as u32,
+                    0,
+                ],
             },
             layout: self
                 .layout
@@ -310,10 +324,22 @@ pub(crate) fn record(device: &ash::Device, command: vk::CommandBuffer, pass: &Cu
             device.cmd_bind_pipeline(
                 command,
                 vk::PipelineBindPoint::COMPUTE,
-                pass.pipelines[index],
+                pass.pipelines[[0, 1, 1, 2][index]],
             );
-            device.cmd_dispatch(command, groups, 1, 1);
-            let last = index == 2;
+            let mode = u32::from(index == 2);
+            device.cmd_push_constants(
+                command,
+                pass.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                28,
+                &mode.to_ne_bytes(),
+            );
+            if index == 0 || index == 3 {
+                device.cmd_dispatch(command, 64, groups / 64, 1);
+            } else {
+                device.cmd_dispatch(command, groups, 1, 1);
+            }
+            let last = index == 3;
             let barriers = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -356,9 +382,9 @@ mod dispatch_tests {
     use super::*;
     #[test]
     fn stages_and_shadow_pass_tiles() {
-        assert_eq!(dispatch_groups(0, 5), None);
-        assert_eq!(dispatch_groups(1, 0), None);
-        assert_eq!(dispatch_groups(1, 5), Some([20, 1, 20]));
+        assert_eq!(dispatch_groups(0, 5, 256), None);
+        assert_eq!(dispatch_groups(1, 0, 256), None);
+        assert_eq!(dispatch_groups(1, 5, 2), Some([640, 10, 1, 640]));
         let mut ty = super::super::FoliageType {
             texture: None,
             mesh_parts: Vec::new(),

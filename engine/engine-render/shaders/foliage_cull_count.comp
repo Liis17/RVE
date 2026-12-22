@@ -1,25 +1,33 @@
 #version 450
 // FOLIAGE_CULL_SHARED
 layout(local_size_x=64) in;
+shared uint scan[64];
 void main() {
-    uint pair = gl_GlobalInvocationID.x;
-    if (pair >= min(push.counts.x, CULL_PASSES)*CULL_TYPES) return;
-    uint p = pair / CULL_TYPES, t = pair % CULL_TYPES;
-    CullPass pass = passes.values[p];
-    CullType ty = types.values[t];
-    if (ty.flags.x == 0u || (pass.flags.x != 0u && ty.flags.y == 0u)) {
-        cull_counts.values[pair] = uvec4(0u);
-        return;
-    }
-    uint local = 0u;
-    for (uint tile=pass.flags.w; tile<passes.values[p+1u].flags.w; tile++) {
-        uvec4 range = tiles.values[tile_indices.values[tile]];
-        for (uint i=0u; i<range.y; i++) {
-            uint index = range.x+i;
-            if (visible(index,p,t)) {
-                local++;
+    uint lane=gl_LocalInvocationID.x;
+    uint block=gl_WorkGroupID.x;
+    uint pair_index=gl_WorkGroupID.y;
+    uint p=pair_index/push.counts.z, t=pair_index%push.counts.z;
+    uint pair=p*CULL_TYPES+t;
+    CullPass pass=passes.values[p];
+    CullType ty=types.values[t];
+    uint scratch=CULL_PASSES*CULL_TYPES+1u+pair*64u+block;
+    uint tile_count=passes.values[p+1u].flags.w-pass.flags.w;
+    uint begin=pass.flags.w+(tile_count*block)/64u;
+    uint end=pass.flags.w+(tile_count*(block+1u))/64u;
+    uint count=0u;
+    if (ty.flags.x != 0u && (pass.flags.x == 0u || ty.flags.y != 0u)) {
+        for (uint tile=begin; tile<end; tile++) {
+            uvec4 range=tiles.values[tile_indices.values[tile]];
+            for (uint i=lane; i<range.y; i+=64u) {
+                if (visible(range.x+i,p,t)) count++;
             }
         }
     }
-    cull_counts.values[pair] = uvec4(local,0u,0u,0u);
+    scan[lane]=count;
+    barrier();
+    for (uint stride=32u; stride>0u; stride/=2u) {
+        if (lane<stride) scan[lane]+=scan[lane+stride];
+        barrier();
+    }
+    if (lane==0u) cull_counts.values[scratch]=uvec4(scan[0],0u,0u,0u);
 }
