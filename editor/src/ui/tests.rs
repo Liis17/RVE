@@ -5610,3 +5610,157 @@ fn invalid_scene_wind_does_not_change_history() {
     assert_eq!(h.scene().document().wind, None);
     assert!(!h.scene().can_undo());
 }
+
+#[test]
+fn foliage_manifest_edits_validate_rebuild_and_group_history() {
+    let mut h = terrain_brush_harness();
+    let path = "Terrain.rveterrain";
+    let mut desc = h
+        .scene()
+        .terrains()
+        .by_path(path)
+        .unwrap()
+        .terrain()
+        .desc()
+        .clone();
+    desc.foliage_types
+        .push(engine_terrain::TerrainFoliageType::new(0, "Grass"));
+    h.scene_mut()
+        .set_terrain_manifest_by_path(path, desc.clone(), None)
+        .unwrap();
+    let revision = h.scene().terrains().by_path(path).unwrap().revision();
+    for density in [2.0, 3.0, 4.0] {
+        desc.foliage_types[0].density = density;
+        h.scene_mut()
+            .set_terrain_manifest_by_path(path, desc.clone(), Some("foliage-drag"))
+            .unwrap();
+    }
+    h.scene_mut().end_continuous_edit();
+    assert!(h.scene().terrains().by_path(path).unwrap().revision() > revision);
+    assert!(h.scene_mut().undo());
+    assert_eq!(
+        h.scene()
+            .terrains()
+            .by_path(path)
+            .unwrap()
+            .terrain()
+            .desc()
+            .foliage_types[0]
+            .density,
+        1.0
+    );
+    assert!(h.scene_mut().redo());
+    let revision = h.scene().terrains().by_path(path).unwrap().revision();
+    desc.foliage_types[0].density = f32::NAN;
+    assert!(
+        h.scene_mut()
+            .set_terrain_manifest_by_path(path, desc.clone(), None)
+            .is_err()
+    );
+    assert_eq!(
+        h.scene().terrains().by_path(path).unwrap().revision(),
+        revision
+    );
+    let value = &mut desc.foliage_types[0];
+    value.density = 1.0;
+    value.texture = Some("grass.png".into());
+    value.width = 2.0;
+    asset_inspector::set_foliage_kind(value, Some(engine_terrain::TerrainFoliageKind::Mesh));
+    assert!(value.texture.is_none());
+    assert_eq!(value.width, 1.0);
+    value.model = Some("tree.fbx".into());
+    value.materials.push("bark.rvemat".into());
+    h.scene_mut()
+        .set_terrain_manifest_by_path(path, desc.clone(), None)
+        .unwrap();
+    asset_inspector::set_foliage_kind(&mut desc.foliage_types[0], None);
+    assert!(desc.foliage_types[0].model.is_none());
+    assert!(desc.foliage_types[0].materials.is_empty());
+    h.scene_mut()
+        .set_terrain_manifest_by_path(path, desc, None)
+        .unwrap();
+    assert!(h.scene_mut().undo());
+    assert_eq!(
+        h.scene()
+            .terrains()
+            .by_path(path)
+            .unwrap()
+            .terrain()
+            .desc()
+            .foliage_types[0]
+            .kind,
+        Some(engine_terrain::TerrainFoliageKind::Mesh)
+    );
+}
+
+#[test]
+fn foliage_inspector_density_drag_is_one_undo_step() {
+    let fixture = ProjectFixture::new("");
+    let mut h = terrain_brush_harness();
+    h.state.project = Some(OpenProject::open(&fixture.0).unwrap());
+    let path = "Terrain.rveterrain";
+    let mut desc = h
+        .scene()
+        .terrains()
+        .by_path(path)
+        .unwrap()
+        .terrain()
+        .desc()
+        .clone();
+    desc.foliage_types
+        .push(engine_terrain::TerrainFoliageType::new(0, "Grass"));
+    h.scene_mut()
+        .set_terrain_manifest_by_path(path, desc, None)
+        .unwrap();
+    let labels = h.labels(Vec::new(), terrain_manifest_panel);
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Foliage Types")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, terrain_manifest_panel);
+    let labels = h.labels(Vec::new(), terrain_manifest_panel);
+    let label = labels.iter().find(|(t, _)| t == "Density").unwrap().1;
+    // Grid's second column starts after the longest label.
+    let field = labels
+        .iter()
+        .find(|(t, r)| t.parse::<f32>() == Ok(1.0) && (r.center().y - label.center().y).abs() < 2.0)
+        .unwrap()
+        .1
+        .center();
+    let revision = h.scene().terrains().by_path(path).unwrap().revision();
+    h.drag(
+        field,
+        field + vec2(40.0, 0.0),
+        PointerButton::Primary,
+        terrain_manifest_panel,
+    );
+    let terrain = h.scene().terrains().by_path(path).unwrap();
+    assert!(terrain.terrain().desc().foliage_types[0].density > 1.0);
+    assert!(terrain.revision() > revision);
+    assert!(terrain.manifest_render_dirty());
+    assert!(h.scene_mut().undo());
+    assert_eq!(
+        h.scene()
+            .terrains()
+            .by_path(path)
+            .unwrap()
+            .terrain()
+            .desc()
+            .foliage_types[0]
+            .density,
+        1.0
+    );
+    assert!(h.scene_mut().undo());
+    assert!(
+        h.scene()
+            .terrains()
+            .by_path(path)
+            .unwrap()
+            .terrain()
+            .desc()
+            .foliage_types
+            .is_empty()
+    );
+}

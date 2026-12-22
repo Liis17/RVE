@@ -1045,7 +1045,7 @@ pub(super) const fn anti_aliasing_label(value: AntiAliasing) -> &'static str {
 }
 
 /// Выбор ресурса из выпадающего списка или перетаскиванием из Project.
-fn asset_picker(
+pub(super) fn asset_picker(
     ui: &mut egui::Ui,
     salt: &str,
     current: &str,
