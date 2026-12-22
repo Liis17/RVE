@@ -100,7 +100,7 @@ impl CullBuffers {
             device,
             renderer.physical_device,
             vk::BufferUsageFlags::TRANSFER_DST,
-            &vec![0; sizes[3]],
+            &[0; 16],
         )?;
         let buffers = sizes
             .into_iter()
@@ -251,10 +251,8 @@ impl CullPipelines {
         for ty in types {
             type_params[ty.id as usize] = TypeGpu::new(ty, wind);
         }
-        let counts = buffers.counters.read_bytes(buffer_sizes(TYPE_COUNT)[3])?;
-        let total_offset = MAX_PASSES * TYPE_COUNT * 16;
-        let completed =
-            u32::from_ne_bytes(counts[total_offset..total_offset + 4].try_into().unwrap());
+        let counts = buffers.counters.read_bytes(16)?;
+        let completed = u32::from_ne_bytes(counts[..4].try_into().unwrap());
         Ok(CullPass {
             set: buffers.set,
             groups: dispatch_groups(tiles.len(), passes.len(), type_count),
@@ -363,7 +361,9 @@ pub(crate) fn record(device: &ash::Device, command: vk::CommandBuffer, pass: &Cu
                 &vk::DependencyInfo::default().memory_barriers(&barriers),
             );
         }
-        let copy = [vk::BufferCopy::default().size(buffer_sizes(TYPE_COUNT)[3] as u64)];
+        let copy = [vk::BufferCopy::default()
+            .src_offset((MAX_PASSES * TYPE_COUNT * 16) as u64)
+            .size(16)];
         device.cmd_copy_buffer(command, pass.counts, pass.readback, &copy);
         let host = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)

@@ -1,5 +1,5 @@
 //! CPU preparation and byte layout for foliage pass lists and indirect draws.
-use super::{FoliageType, LIST_BUDGET, Pass, PassRange, Tile, tile_visible};
+use super::{FoliageType, LIST_BUDGET, Pass, PassRange, Tile};
 
 pub const TYPE_COUNT: usize = 256;
 pub const INDEX_BYTES: usize = size_of::<u32>();
@@ -73,13 +73,40 @@ pub struct PassTiles {
 }
 
 pub fn select_pass_tiles(tiles: &[Tile], types: &[FoliageType], passes: &[Pass]) -> PassTiles {
+    let mut caster_mask = [0u64; 4];
+    for ty in types.iter().filter(|ty| ty.casts_shadow) {
+        caster_mask[ty.id as usize / 64] |= 1u64 << (ty.id % 64);
+    }
+    let bounds: Vec<_> = tiles
+        .iter()
+        .map(|tile| {
+            let center: [f32; 3] =
+                std::array::from_fn(|i| (tile.bounds[0][i] + tile.bounds[1][i]) * 0.5);
+            let radius = (0..3)
+                .map(|i| ((tile.bounds[1][i] - tile.bounds[0][i]) * 0.5).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            let caster = (0..4).any(|i| tile.types[i] & caster_mask[i] != 0);
+            (center, radius, caster)
+        })
+        .collect();
     let mut result = PassTiles {
-        offsets: vec![0],
-        indices: Vec::new(),
+        offsets: Vec::with_capacity(passes.len() + 1),
+        indices: Vec::with_capacity(tiles.len() * passes.len()),
     };
+    result.offsets.push(0);
     for &pass in passes {
-        for (index, tile) in tiles.iter().enumerate() {
-            if tile_visible(tile, types, pass) {
+        let frustum = crate::Frustum::from_view_projection(pass.view_projection);
+        for (index, &(center, radius, caster)) in bounds.iter().enumerate() {
+            if (!pass.shadow || caster)
+                && frustum.intersects_sphere(center, radius)
+                && pass.light.is_none_or(|(position, range)| {
+                    (0..3)
+                        .map(|i| (center[i] - position[i]).powi(2))
+                        .sum::<f32>()
+                        <= (range + radius).powi(2)
+                })
+            {
                 result.indices.push(index as u32);
             }
         }
@@ -165,6 +192,68 @@ mod tests {
                 indirect_commands(3, &old_ranges, &parts)
             );
         }
+    }
+
+    #[test]
+    fn prepared_tile_bounds_match_per_tile_reference() {
+        use super::super::{tests::ty, tile_visible};
+        let mut types = [ty(2), ty(200)];
+        types[0].casts_shadow = false;
+        let tiles: Vec<_> = (0..513)
+            .map(|i| {
+                let x = (i % 31) as f32 - 15.;
+                let mut mask = [0; 4];
+                let id = if i % 2 == 0 { 2 } else { 200 };
+                mask[id / 64] = 1u64 << (id % 64);
+                Tile {
+                    coord: [i, 0],
+                    index: 0,
+                    types: mask,
+                    bounds: [[x, 0., 0.], [x + 1., 2., 1.]],
+                    distance_squared: 0.,
+                }
+            })
+            .collect();
+        let main = Pass {
+            view_projection: [[f32::NAN; 4]; 4],
+            shadow: false,
+            light: None,
+        };
+        let passes = [
+            main,
+            Pass {
+                shadow: true,
+                ..main
+            },
+            Pass {
+                light: Some(([0.; 3], 4.)),
+                ..main
+            },
+            Pass {
+                view_projection: [
+                    [1., 0., 0., 0.],
+                    [0., 1., 0., 0.],
+                    [0., 0., 1., 0.],
+                    [0., 0., 0., 1.],
+                ],
+                ..main
+            },
+        ];
+        let mut expected = PassTiles {
+            indices: Vec::new(),
+            offsets: vec![0],
+        };
+        for pass in passes {
+            expected.indices.extend(
+                tiles
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tile)| tile_visible(tile, &types, pass))
+                    .map(|(i, _)| i as u32),
+            );
+            expected.offsets.push(expected.indices.len() as u32);
+        }
+        assert_eq!(select_pass_tiles(&tiles, &types, &passes), expected);
     }
 
     #[test]
