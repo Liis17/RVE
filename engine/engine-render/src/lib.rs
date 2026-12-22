@@ -398,6 +398,8 @@ pub struct Renderer {
     captures: Vec<CaptureRecord>,
     next_capture_ticket: u64,
     particles: ParticleSystem,
+    cull_pipelines: terrain_foliage::cull_gpu::CullPipelines,
+    scatter_pipelines: terrain_foliage::gpu::ScatterPipelines,
     terrains: TerrainSystem,
     frame_slot: usize,
     submission_generation: u64,
@@ -616,3 +618,7 @@ mod fxaa_reference_tests;
 
 #[cfg(test)]
 mod transfer_tests;
+
+/// Deterministic CPU foliage reference.
+pub mod terrain_foliage;
+pub use terrain_foliage::Wind;

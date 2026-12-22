@@ -431,6 +431,15 @@ mod tests {
         let store = AutosaveStore::for_project(&project.0);
         let mut scene = EditorScene::new_untitled().unwrap();
         scene.create_object(&NewObject::Empty, None).unwrap();
+        scene
+            .set_wind(
+                Some(engine_scene::SceneWind {
+                    strength: 6.0,
+                    ..Default::default()
+                }),
+                None,
+            )
+            .unwrap();
         let text = scene.document().to_toml().unwrap();
         let nested = path("/scenes/a.rvescene");
         store.write(Some(&nested), &text).unwrap();
@@ -448,6 +457,7 @@ mod tests {
         assert!(restored.is_dirty());
         assert_eq!(restored.path(), Some(&nested));
         assert_eq!(restored.document().objects.len(), 3);
+        assert_eq!(restored.document().wind.unwrap().strength, 6.0);
 
         store.remove(Some(&nested)).unwrap();
         store.remove(Some(&nested)).unwrap();

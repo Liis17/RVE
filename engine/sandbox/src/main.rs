@@ -1343,6 +1343,7 @@ impl WindowHandler for Sandbox {
             .map_or(0.0, |previous| (elapsed - previous).max(0.0));
         let frame = Frame {
             scene_time: self.time.elapsed().as_secs_f64(),
+            wind: Default::default(),
             joint_palettes: &[],
             clear_color: [
                 self.camera_settings.render.clear_color[0],
@@ -1807,6 +1808,10 @@ mod tests {
                     shadow_culled: 1,
                     terrain_draw_calls: 0,
                     terrain_patches: 0,
+                    foliage_candidates: 0,
+                    foliage_dropped: 0,
+                    foliage_instances: 0,
+                    foliage_draw_calls: 0,
                 },
                 ..FrameProfile::default()
             };

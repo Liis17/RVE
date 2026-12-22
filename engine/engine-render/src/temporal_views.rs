@@ -25,6 +25,7 @@ pub(crate) fn select_temporal_backend(
 
 #[derive(Default)]
 pub(crate) struct TemporalView {
+    pub(crate) foliage: FoliageHistory,
     pub(crate) state: TemporalState,
     pub(crate) history: Option<TemporalHistory>,
     pub(crate) last_submitted_at: Option<Instant>,
@@ -216,7 +217,7 @@ impl TemporalHistory {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum TemporalViewId {
     Screen,
     Viewport(ViewportId),
@@ -226,6 +227,7 @@ pub(crate) enum TemporalViewId {
 pub(crate) struct TemporalSubmission {
     pub(crate) view: TemporalViewId,
     pub(crate) plan: TemporalPlan,
+    pub(crate) foliage: FoliageSnapshot,
     /// Решение адаптации экспозиции кадра вида (`None` — ручной кадр); фиксируется после
     /// успешного submit.
     pub(crate) exposure: Option<ExposureFrame>,
@@ -474,4 +476,116 @@ pub(crate) fn validate_debug_view(
         ));
     }
     Ok(())
+}
+
+/// Last successfully submitted deformation, independently owned by each view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FoliageSnapshot {
+    pub(crate) wind: terrain_foliage::Wind,
+    pub(crate) time: f64,
+    pub(crate) key: u64,
+}
+#[derive(Default)]
+pub(crate) struct FoliageHistory(Option<FoliageSnapshot>);
+impl FoliageHistory {
+    pub(crate) fn previous(&self, current: FoliageSnapshot, reset: bool) -> FoliageSnapshot {
+        self.0
+            .filter(|old| !reset && old.key == current.key)
+            .unwrap_or(current)
+    }
+    pub(crate) fn submitted(&mut self, current: FoliageSnapshot) {
+        self.0 = Some(current);
+    }
+}
+impl Renderer {
+    pub(crate) fn foliage_snapshot(&self, frame: &Frame<'_>) -> FoliageSnapshot {
+        let mut key = 0u64;
+        for terrain in frame.terrains {
+            key = key
+                .wrapping_mul(1099511628211)
+                .wrapping_add(terrain.id.0 as u64 + 1);
+            if let Ok(resource) = self.terrain_resource(terrain.id) {
+                key = key
+                    .wrapping_mul(1099511628211)
+                    .wrapping_add(resource.foliage_revision);
+                key = key
+                    .wrapping_mul(1099511628211)
+                    .wrapping_add(resource.chunks.len() as u64);
+            }
+        }
+        FoliageSnapshot {
+            wind: frame.wind,
+            time: frame.scene_time,
+            key,
+        }
+    }
+}
+#[cfg(test)]
+mod foliage_history_tests {
+    use super::*;
+    #[test]
+    fn views_keep_independent_wind_and_reset_on_resource_or_scene_change() {
+        let first = FoliageSnapshot {
+            wind: terrain_foliage::Wind {
+                strength: 8.,
+                gust_strength: 0.5,
+                ..Default::default()
+            },
+            time: 1.,
+            key: 1,
+        };
+        let mut a = FoliageHistory::default();
+        let b = FoliageHistory::default();
+        a.submitted(first);
+        let current = FoliageSnapshot {
+            time: 2.,
+            wind: terrain_foliage::Wind::default(),
+            ..first
+        };
+        assert_eq!(a.previous(current, false), first);
+        assert_eq!(b.previous(current, false), current);
+        assert_eq!(a.previous(current, true), current);
+        let replaced = FoliageSnapshot { key: 9, ..current };
+        assert_eq!(a.previous(replaced, false), replaced);
+    }
+    #[test]
+    fn zero_strength_has_zero_deformation_velocity() {
+        let wind = terrain_foliage::Wind {
+            gust_strength: 1.,
+            ..Default::default()
+        };
+        let current = terrain_foliage::wind::displacement(wind, 100., [3., 0., -9.], 4., 1., 1.);
+        let previous = terrain_foliage::wind::displacement(wind, 1., [3., 0., -9.], 4., 1., 1.);
+        assert_eq!(
+            std::array::from_fn::<_, 3, _>(|i| current[i] - previous[i]),
+            [0.; 3]
+        );
+    }
+    #[test]
+    fn only_submission_consumes_reset_and_publication() {
+        let mut history = FoliageHistory::default();
+        let first = FoliageSnapshot {
+            wind: terrain_foliage::Wind::default(),
+            time: 1.,
+            key: 1,
+        };
+        assert_eq!(history.previous(first, false), first);
+        history.submitted(first);
+        let next = FoliageSnapshot { time: 2., ..first };
+        assert_eq!(history.previous(next, false), first);
+        assert_eq!(history.previous(next, false), first); // discarded recording
+        assert_eq!(history.previous(next, true), next);
+        let publication = FoliageSnapshot { key: 2, ..next };
+        assert_eq!(history.previous(publication, false), publication);
+        let retry = FoliageSnapshot {
+            time: 3.,
+            ..publication
+        };
+        assert_eq!(history.previous(retry, false), retry);
+        history.submitted(retry);
+        assert_eq!(
+            history.previous(FoliageSnapshot { time: 4., ..retry }, false),
+            retry
+        );
+    }
 }

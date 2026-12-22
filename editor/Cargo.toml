@@ -1,6 +1,6 @@
 [package]
 name = "rve-editor"
-version = "0.87.0"
+version = "0.91.1"
 edition.workspace = true
 license.workspace = true
 
@@ -55,7 +55,7 @@ base64.workspace = true
 
 [build-dependencies]
 toml.workspace = true
-# Растеризация иконок из IconsPack на этапе сборки; в рантайм-бинарь не попадает.
+# Р Р°СЃС‚РµСЂРёР·Р°С†РёСЏ РёРєРѕРЅРѕРє РёР· IconsPack РЅР° СЌС‚Р°РїРµ СЃР±РѕСЂРєРё; РІ СЂР°РЅС‚Р°Р№Рј-Р±РёРЅР°СЂСЊ РЅРµ РїРѕРїР°РґР°РµС‚.
 resvg = { version = "=0.49.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]

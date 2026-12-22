@@ -112,6 +112,8 @@ pub struct ParticleEmitterDesc {
     /// Угловая скорость, радианы в секунду: `[min, max]`.
     pub angular_velocity: [f32; 2],
     pub gravity: [f32; 3],
+    /// Scene wind acceleration multiplier, finite and in 0..=4.
+    pub wind_influence: f32,
     /// Линейное затухание скорости, 1/с.
     pub drag: f32,
     /// Кривая цвета (включая альфу) над жизнью; пусто — белый без изменений.
@@ -144,6 +146,7 @@ impl Default for ParticleEmitterDesc {
             angular_velocity: [0.0, 0.0],
             gravity: [0.0, 0.0, 0.0],
             drag: 0.0,
+            wind_influence: 0.0,
             color_over_life: Vec::new(),
             size_over_life: Vec::new(),
             texture: None,
@@ -232,6 +235,11 @@ pub fn validate_desc(desc: &ParticleEmitterDesc) -> Result<(), RenderError> {
         || desc.drag < 0.0
     {
         return Err(invalid("гравитация или затухание частиц некорректны"));
+    }
+    if !desc.wind_influence.is_finite() || !(0.0..=4.0).contains(&desc.wind_influence) {
+        return Err(invalid(
+            "particle wind_influence must be finite and in 0..=4",
+        ));
     }
     validate_color_keys(&desc.color_over_life)?;
     validate_size_keys(&desc.size_over_life)?;
@@ -421,7 +429,12 @@ pub fn motion_margin(desc: &ParticleEmitterDesc, transform: [[f32; 4]; 4]) -> f3
         .map(|key| key.size)
         .fold(1.0_f32, f32::max);
     let half_diagonal = desc.size[1] * size_scale * std::f32::consts::FRAC_1_SQRT_2;
-    speed * lifetime + 0.5 * gravity * lifetime * lifetime + thickness + half_diagonal
+    let margin = speed * lifetime + 0.5 * gravity * lifetime * lifetime + thickness + half_diagonal;
+    if desc.wind_influence > 0.0 {
+        margin + 0.5 * desc.wind_influence * 100.0 * lifetime * lifetime
+    } else {
+        margin
+    }
 }
 
 /// Batch частиц, рождённых одним спавном. Слоты batch-а не освобождаются до `retire_time`.
@@ -448,6 +461,39 @@ pub struct ParticleEmitterState {
     rate_remainder: f64,
     /// Ручной выброс, ожидающий следующего шага; рождается даже при выключенной эмиссии.
     queued_burst: u32,
+}
+
+#[cfg(test)]
+/// CPU reference of the GPU motion step without depth collisions.
+pub fn particle_motion_step(
+    desc: &ParticleEmitterDesc,
+    wind: crate::terrain_foliage::Wind,
+    time: f64,
+    position: [f32; 3],
+    velocity: [f32; 3],
+    step: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let acceleration = if desc.wind_influence > 0.0 {
+        crate::terrain_foliage::wind::velocity(wind, time, position)
+            .map(|v| v * desc.wind_influence)
+    } else {
+        [0.; 3]
+    };
+    let damping = (1.0 - desc.drag * step).max(0.0);
+    let mut p = position;
+    let mut v = velocity;
+    for axis in 0..3 {
+        v[axis] += desc.gravity[axis] * step;
+        if desc.wind_influence > 0.0 {
+            v[axis] += acceleration[axis] * step;
+        }
+        v[axis] *= damping;
+        p[axis] += v[axis] * step;
+        if desc.wind_influence > 0.0 {
+            p[axis] -= 0.5 * acceleration[axis] * step * step * damping;
+        }
+    }
+    (p, v)
 }
 
 impl ParticleEmitterState {
@@ -821,7 +867,12 @@ pub fn emitter_params(desc: &ParticleEmitterDesc, has_texture: bool) -> EmitterP
             desc.drag,
             desc.soft_distance,
         ],
-        gravity: [desc.gravity[0], desc.gravity[1], desc.gravity[2], 0.0],
+        gravity: [
+            desc.gravity[0],
+            desc.gravity[1],
+            desc.gravity[2],
+            desc.wind_influence,
+        ],
         color_times,
         color_values,
         size_times,
@@ -976,6 +1027,8 @@ pub fn sort_key(view_depth: f32, alive: bool) -> u32 {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SimPushGpu {
+    pub wind: [f32; 4],
+    pub wind_time: [f32; 4],
     pub step: f32,
     pub draw_first: u32,
     pub draw_count: u32,
@@ -1029,6 +1082,90 @@ mod tests {
         }
     }
 
+    #[test]
+    fn particle_wind_validation() {
+        for influence in [f32::NAN, f32::INFINITY, -0.1, 4.1] {
+            let desc = ParticleEmitterDesc {
+                wind_influence: influence,
+                ..Default::default()
+            };
+            assert!(matches!(
+                validate_desc(&desc),
+                Err(RenderError::InvalidConfig(_))
+            ));
+        }
+        for influence in [0., 1.5, 4.] {
+            let desc = ParticleEmitterDesc {
+                wind_influence: influence,
+                ..Default::default()
+            };
+            assert!(validate_desc(&desc).is_ok());
+            assert_eq!(emitter_params(&desc, false).gravity[3], influence);
+        }
+    }
+    #[test]
+    fn particle_wind_motion_and_zero_legacy_bits() {
+        let desc = ParticleEmitterDesc {
+            gravity: [0., -9.8, 0.],
+            drag: 0.25,
+            ..Default::default()
+        };
+        let position = [3., -2., 1.];
+        let velocity = [1., 2., -3.];
+        let wind = crate::terrain_foliage::Wind {
+            strength: 10.,
+            ..Default::default()
+        };
+        let (p, v) = particle_motion_step(&desc, wind, 7., position, velocity, 0.1);
+        for axis in 0..3 {
+            let expected = (velocity[axis] + desc.gravity[axis] * 0.1) * (1. - desc.drag * 0.1);
+            assert_eq!(v[axis].to_bits(), expected.to_bits());
+            assert_eq!(
+                p[axis].to_bits(),
+                (position[axis] + expected * 0.1).to_bits()
+            );
+        }
+        let desc = ParticleEmitterDesc {
+            wind_influence: 2.,
+            ..Default::default()
+        };
+        let (p, v) = particle_motion_step(&desc, wind, 0., [0.; 3], [0.; 3], 0.1);
+        assert!((v[2] - 2.).abs() < 1e-6);
+        assert!((p[2] - 0.1).abs() < 1e-6);
+    }
+    #[test]
+    fn particle_wind_bounds_all_directions() {
+        let identity = [
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ];
+        let desc = ParticleEmitterDesc {
+            wind_influence: 4.,
+            speed: [0.; 2],
+            size: [0.; 2],
+            lifetime: [2.; 2],
+            ..Default::default()
+        };
+        let margin = motion_margin(&desc, identity);
+        assert_eq!(margin, 800.);
+        for direction in 0..360 {
+            let angle = (direction as f32).to_radians();
+            let mut p = [0.; 3];
+            let mut v = [0.; 3];
+            for _ in 0..20 {
+                for (axis, a) in [400. * angle.sin(), 0., 400. * angle.cos()]
+                    .into_iter()
+                    .enumerate()
+                {
+                    p[axis] += v[axis] * 0.1 + 0.5 * a * 0.01;
+                    v[axis] += a * 0.1;
+                    assert!(p[axis].abs() <= margin + 0.001);
+                }
+            }
+        }
+    }
     #[test]
     fn queued_burst_spawns_once_and_ignores_the_emitting_flag() {
         let mut state = ParticleEmitterState::default();
@@ -1680,7 +1817,7 @@ mod tests {
             size_of::<SpawnPushGpu>() <= 128,
             "guaranteed Vulkan push constant minimum"
         );
-        assert_eq!(size_of::<SimPushGpu>(), 32);
+        assert_eq!(size_of::<SimPushGpu>(), 64);
         assert_eq!(size_of::<VertexPushGpu>(), 32);
         assert_eq!(size_of::<EmitterParamsGpu>() % 16, 0);
         assert_eq!(size_of::<EmitterParamsGpu>(), 256);

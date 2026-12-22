@@ -45,7 +45,7 @@ const VORONOI_HASH_MASK: u32 = 255;
 pub struct TerrainId(pub(crate) usize);
 
 /// CPU description used to create a terrain resource.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TerrainDesc<'a> {
     /// Horizontal distance between adjacent terrain vertices, in metres.
     pub cell_size: f32,
@@ -63,6 +63,8 @@ pub struct TerrainDesc<'a> {
     pub variation_projections: TerrainVariationProjections,
     /// Texture dimensions and layer maps. Every layer uses the same dimensions.
     pub layers: &'a [TerrainLayerDesc<'a>],
+    /// Stable-id foliage schema; resource bindings are resolved separately.
+    pub foliage_types: Vec<crate::terrain_foliage::FoliageType>,
 }
 
 impl Default for TerrainDesc<'_> {
@@ -76,6 +78,7 @@ impl Default for TerrainDesc<'_> {
             triplanar_threshold: DEFAULT_TERRAIN_TRIPLANAR_THRESHOLD,
             variation_projections: TerrainVariationProjections::All,
             layers: &[],
+            foliage_types: Vec::new(),
         }
     }
 }
@@ -132,6 +135,8 @@ pub struct TerrainChunkData<'a> {
     pub palette: [u8; TERRAIN_PALETTE_SLOTS],
     /// Two RGBA8 maps, one texel per 257×257 chunk vertex.
     pub weights: [&'a [u8]; 2],
+    /// Row-major RG8 [stable type id, density], 256 squared cells.
+    pub foliage: &'a [[u8; 2]],
 }
 
 /// A terrain instance submitted with a frame.
@@ -201,6 +206,14 @@ pub(crate) fn validate_terrain_desc(desc: &TerrainDesc<'_>) -> Result<(), Render
         return Err(invalid_terrain("terrain must contain 1..=32 layers"));
     }
 
+    let mut ids = [false; 255];
+    for t in &desc.foliage_types {
+        if t.id == 255 || ids[t.id as usize] {
+            return Err(invalid_terrain("invalid or duplicate foliage id"));
+        }
+        ids[t.id as usize] = true;
+        crate::terrain_foliage::validate_type(t)?;
+    }
     let mut common_size = None;
     for layer in desc.layers {
         if layer.size.contains(&0) {
@@ -288,6 +301,11 @@ fn validate_chunk_parts(
     }
     if chunk.heights_q.len() != HEIGHT_VERTEX_COUNT {
         return Err(invalid_terrain("heights_q must contain 259 * 259 values"));
+    }
+    if chunk.foliage.len() != TERRAIN_CHUNK_CELLS * TERRAIN_CHUNK_CELLS {
+        return Err(invalid_terrain(
+            "foliage must contain 256 squared RG8 cells",
+        ));
     }
     let expected_weights = WEIGHT_VERTEX_COUNT * 4;
     if chunk
@@ -496,6 +514,11 @@ pub(crate) fn terrain_height_pyramid(heights_q: &[i32]) -> Option<TerrainHeightP
 }
 
 impl TerrainHeightPyramid {
+    /// Row-major ranges of the 8x8 tiles of 32 cells, shared edges included.
+    pub(crate) fn tile_ranges(&self) -> &[TerrainHeightRange] {
+        &self.levels[2]
+    }
+
     fn node_range(&self, coord: [i32; 2], patch: TerrainPatch) -> Option<TerrainHeightRange> {
         if patch.side < 8
             || patch.side > TERRAIN_CHUNK_CELLS as u32
@@ -1999,13 +2022,14 @@ pub(crate) fn validate_unique_coordinates(coordinates: &[[i32; 2]]) -> Result<()
     Ok(())
 }
 
-/// Byte layout of the four per-chunk image uploads in one staging reservation.
+/// Byte layout of the five per-chunk image uploads in one staging reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TerrainStagingLayout {
     pub heights: usize,
     pub normals: usize,
     pub weights_0: usize,
     pub weights_1: usize,
+    pub foliage: usize,
     pub chunk_stride: usize,
 }
 
@@ -2018,7 +2042,7 @@ pub(crate) struct TerrainStagingReservation {
     pub oversized: bool,
 }
 
-/// Computes aligned offsets for height R16, normal RG8, and two RGBA8 weight planes.
+/// Computes aligned offsets for height R16, normal RG8, two RGBA8 weights and RG8 foliage.
 pub(crate) fn terrain_staging_layout() -> TerrainStagingLayout {
     let texels = WEIGHT_VERTEX_COUNT;
     let height_bytes = texels * 2;
@@ -2028,12 +2052,14 @@ pub(crate) fn terrain_staging_layout() -> TerrainStagingLayout {
     let normals = align_up(height_bytes, 4);
     let weights_0 = align_up(normals + normal_bytes, 4);
     let weights_1 = weights_0 + weight_bytes;
-    let chunk_stride = align_up(weights_1 + weight_bytes, 4);
+    let foliage = align_up(weights_1 + weight_bytes, 4);
+    let chunk_stride = foliage + TERRAIN_CHUNK_CELLS * TERRAIN_CHUNK_CELLS * 2;
     TerrainStagingLayout {
         heights,
         normals,
         weights_0,
         weights_1,
+        foliage,
         chunk_stride,
     }
 }
@@ -2181,6 +2207,7 @@ mod tests {
                 heights_q: &self.heights,
                 palette: self.palette,
                 weights: [&self.weights_0, &self.weights_1],
+                foliage: &[[255, 0]; 256 * 256],
             }
         }
 
@@ -2189,6 +2216,7 @@ mod tests {
                 heights_q: &self.heights,
                 palette: self.palette,
                 weights: [&[], &[]],
+                foliage: &[[255, 0]; 256 * 256],
             }
         }
     }
@@ -2255,103 +2283,103 @@ mod tests {
         let base = desc(&layers);
         validate_terrain_desc(&base).unwrap();
 
-        let mut invalid = base;
+        let mut invalid = base.clone();
         invalid.cell_size = 0.0;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.cell_size = f32::NAN;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.height_step = f64::INFINITY;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.height_step = f64::MIN_POSITIVE / 2.0;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.chunk_capacity = 0;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.chunk_capacity = MAX_TERRAIN_CHUNKS + 1;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.lod_base_distance = 1.0;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.lod_base_distance = f32::INFINITY;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.lod_base_distance = f32::MAX;
         invalid.cell_size = f32::MAX;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.height_blend_depth = 0.0;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.height_blend_depth = f32::NAN;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.height_blend_depth = 1.1;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.triplanar_threshold = -0.1;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.triplanar_threshold = f32::NAN;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.triplanar_threshold = 1.1;
         assert_invalid_terrain(validate_terrain_desc(&invalid));
-        invalid = base;
+        invalid = base.clone();
         invalid.layers = &[];
         assert_invalid_terrain(validate_terrain_desc(&invalid));
         let too_many = [layers[0]; MAX_TERRAIN_LAYERS + 1];
         invalid = TerrainDesc {
             layers: &too_many,
-            ..base
+            ..base.clone()
         };
         assert_invalid_terrain(validate_terrain_desc(&invalid));
 
         let zero_size = [layer([0, 1], &TEST_ALBEDO, None, None)];
         assert_invalid_terrain(validate_terrain_desc(&TerrainDesc {
             layers: &zero_size,
-            ..base
+            ..base.clone()
         }));
         let wrong_albedo = [layer([2, 1], &TEST_ALBEDO, None, None)];
         assert_invalid_terrain(validate_terrain_desc(&TerrainDesc {
             layers: &wrong_albedo,
-            ..base
+            ..base.clone()
         }));
         let wrong_normal = [layer([1, 1], &TEST_ALBEDO, Some(&[]), None)];
         assert_invalid_terrain(validate_terrain_desc(&TerrainDesc {
             layers: &wrong_normal,
-            ..base
+            ..base.clone()
         }));
         let wrong_height = [layer([1, 1], &TEST_ALBEDO, None, Some(&[]))];
         assert_invalid_terrain(validate_terrain_desc(&TerrainDesc {
             layers: &wrong_height,
-            ..base
+            ..base.clone()
         }));
         let mut bad_tiling = layers;
         bad_tiling[0].tiling = 0.0;
         assert_invalid_terrain(validate_terrain_desc(&TerrainDesc {
             layers: &bad_tiling,
-            ..base
+            ..base.clone()
         }));
         bad_tiling[0].tiling = f32::NAN;
         assert_invalid_terrain(validate_terrain_desc(&TerrainDesc {
             layers: &bad_tiling,
-            ..base
+            ..base.clone()
         }));
         let mut bad_roughness = layers;
         bad_roughness[0].roughness = f32::NAN;
         assert_invalid_terrain(validate_terrain_desc(&TerrainDesc {
             layers: &bad_roughness,
-            ..base
+            ..base.clone()
         }));
         bad_roughness[0].roughness = 1.1;
         assert_invalid_terrain(validate_terrain_desc(&TerrainDesc {
             layers: &bad_roughness,
-            ..base
+            ..base.clone()
         }));
 
         let mismatched_sizes = [
@@ -2360,7 +2388,7 @@ mod tests {
         ];
         assert_invalid_terrain(validate_terrain_desc(&TerrainDesc {
             layers: &mismatched_sizes,
-            ..base
+            ..base.clone()
         }));
     }
 
@@ -2399,7 +2427,7 @@ mod tests {
         bad.heights[0] = 65_536;
         assert_invalid_terrain(validate_chunk(&desc, [0, 0], &bad.data()));
         let huge = ChunkBuffers::flat(i32::MAX);
-        let mut large_height_desc = desc;
+        let mut large_height_desc = desc.clone();
         large_height_desc.height_step = 1.0e30;
         assert_invalid_terrain(validate_chunk(&large_height_desc, [0, 0], &huge.data()));
 
@@ -2442,6 +2470,7 @@ mod tests {
                 heights_q: &heights,
                 palette,
                 weights: [&first, &second],
+                foliage: &[[255, 0]; 256 * 256],
             };
             assert_eq!(
                 format!("{:?}", validate_chunk_parts(2, 0.01, [0, 0], &chunk)),
@@ -3993,7 +4022,7 @@ mod tests {
         assert_eq!(layout.normals % 4, 0);
         assert_eq!(layout.weights_0 % 4, 0);
         assert_eq!(layout.weights_1 % 4, 0);
-        assert_eq!(layout.chunk_stride, 792_592);
+        assert_eq!(layout.chunk_stride, 923_664);
         let alignment = 1 << 20;
         let group =
             terrain_staging_reservation(0, DEFAULT_UPLOAD_BATCH_CAPACITY, false, 84, alignment)

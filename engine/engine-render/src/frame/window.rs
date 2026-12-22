@@ -114,9 +114,16 @@ impl Renderer {
             ..RenderCpuTimings::default()
         };
         let draw_stats = Cell::new(DrawStats::default());
+        let foliage = self.foliage_snapshot(frame);
         let terrain_sources = [TerrainFrameSource {
+            view: TemporalViewId::Screen,
+            previous_foliage: self
+                .screen_temporal
+                .foliage
+                .previous(foliage, temporal_plan.reset_history),
             frame,
             local_shadow_matrices: &prepared.local_shadow_matrices,
+            local_shadow_spheres: &prepared.local_shadow_spheres,
             culling_padding: [
                 temporal_plan.jitter_ndc[0].abs(),
                 temporal_plan.jitter_ndc[1].abs(),
@@ -647,6 +654,8 @@ impl Renderer {
             frame.camera.position,
         )?;
         let particle_pass = self.particle_pipelines().map(|pipelines| ParticlePass {
+            wind: frame.wind,
+            scene_time: frame.scene_time,
             works: &particle_works,
             pipelines,
             frame_set,
@@ -722,8 +731,13 @@ impl Renderer {
                 ao_pipelines,
                 opaque_equal_pipeline,
                 prepass_pipeline,
-                depth_prepass: (post_frame.plan.depth_prepass || occlusion_pipelines.is_some())
-                    && prepass_pipeline.is_some(),
+                depth_prepass: prepass_pipeline.is_some()
+                    && depth_prepass_enabled(
+                        post_frame.plan.depth_prepass,
+                        occlusion_pipelines.is_some(),
+                        !terrain_draws.foliage.is_empty(),
+                        frame.debug_view,
+                    ),
                 occlusion: occlusion_pipelines,
                 fog: self.fog_pipelines,
                 projection_scale: [frame.camera.projection[0][0], frame.camera.projection[1][1]],
@@ -880,6 +894,7 @@ impl Renderer {
         }
         let temporal_submissions = [TemporalSubmission {
             view: TemporalViewId::Screen,
+            foliage,
             plan: temporal_plan,
             exposure: view_exposure.adaptation,
             layouts: view

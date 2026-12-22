@@ -404,6 +404,23 @@ Requests scene replacement and returns nothing. Unavailable scenes or calls outs
 
 Requests orderly exit after a successful callback. Returns nothing. Calls outside writable lifecycle callbacks raise errors.
 
+### `rve.scene.wind` and `rve.scene.set_wind`
+
+`rve.scene.wind() -> {direction, strength, gust_strength, gust_frequency}`
+
+`rve.scene.set_wind(patch) -> nil`
+
+Read the current scene wind or update only supplied fields. Reads include earlier writes in the same callback. Both require an active callback; writes require a writable callback. Available on the dedicated server without a renderer.
+
+| Field | Type | Default | Allowed values |
+|---|---|---|---|
+| `direction` | number | 0 | finite degrees clockwise from +Z; normalized to [0, 360) |
+| `strength` | number | 0 | finite 0–50 metres per second |
+| `gust_strength` | number | 0 | finite 0–1 |
+| `gust_frequency` | number | 0.5 | finite 0–4 Hz |
+
+The initial values come from the scene's wind section; absent fields use these defaults. Unknown keys, nonnumeric values, nonfinite numbers and out-of-range values raise Lua errors without changing wind. An empty patch does nothing, including during read-only script creation; it does not check write permissions. Writes commit with the callback; a failed callback discards them.
+
 ## Examples
 
 Save as `Assets/scripts/world-and-objects1.lua` and attach [as a lite script](lifecycle.md). Inspect the owner.
@@ -515,7 +532,42 @@ end
 return S
 ```
 
+### Minimal wind update
+
+Save as `Assets/scripts/wind.lua` and attach as a lite script to a scene object.
+
+```lua
+local Script = {}
+function Script:on_start()
+  rve.scene.set_wind({strength = 3})
+  print(rve.scene.wind().strength)
+end
+return Script
+```
+
+### Timed gust changes
+
+Save as `Assets/scripts/gusts.lua` and attach as a lite script to a scene object.
+
+```lua
+local Script = {}
+function Script:on_start()
+  local strong = false
+  self.timer = rve.timer.every(5, function()
+    strong = not strong
+    rve.scene.set_wind({strength = strong and 12 or 3,
+      gust_strength = strong and 0.8 or 0.2, gust_frequency = 0.5})
+  end)
+end
+function Script:on_destroy()
+  if self.timer then rve.timer.cancel(self.timer) end
+end
+return Script
+```
+
 ## Pitfalls
+
+Scene wind edits are runtime-only: they are not saved to a file or synchronized over the network. Scene replacement resets wind to the incoming scene values, even for persistent script objects.
 
 A successful staging result cannot guarantee a valid hierarchy. Cycles invalidate edits. Check pending status before accessing spawned components. Static objects can reject pose changes.
 

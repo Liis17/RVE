@@ -15,6 +15,26 @@ pub(crate) fn record_draws(
 ) {
     if terrain_pass && !matches!(pass, DrawPass::Blend) {
         record_terrain_scene_draws(device, command_buffer, render_extent, scene, pass);
+        use terrain_foliage::card_gpu::Pass;
+        let card_pass = match pass {
+            DrawPass::Prepass => Some(Pass::Prepass),
+            DrawPass::OpaqueAndMask => Some(Pass::Opaque),
+            _ => None,
+        };
+        if let Some(pass) = card_pass {
+            record_foliage_draws(
+                device,
+                command_buffer,
+                render_extent,
+                scene.terrain,
+                scene.frame_set,
+                scene.environment_set,
+                pass,
+                0,
+                scene.depth_prepass,
+                scene.stats,
+            );
+        }
     }
     if scene.draws.is_empty() {
         return;
@@ -573,6 +593,25 @@ pub(crate) fn record_shadow_draws(
         width: extent,
         height: extent,
     };
+    record_foliage_draws(
+        device,
+        command_buffer,
+        vk::Extent2D {
+            width: extent.width,
+            height: extent.height,
+        },
+        shadow.terrain,
+        shadow.frame_set,
+        shadow.environment_set,
+        if local_shadow {
+            terrain_foliage::card_gpu::Pass::Local
+        } else {
+            terrain_foliage::card_gpu::Pass::Sun
+        },
+        cascade_index as usize,
+        false,
+        shadow.stats,
+    );
     record_terrain_shadow_draws(
         device,
         command_buffer,
@@ -770,4 +809,95 @@ pub(crate) fn pack_instances<'a>(
         }
     }
     (bytes, bases)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_foliage_draws(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    extent: vk::Extent2D,
+    terrain: &TerrainViewDraws,
+    frame: vk::DescriptorSet,
+    environment: vk::DescriptorSet,
+    pass: terrain_foliage::card_gpu::Pass,
+    layer: usize,
+    prepass: bool,
+    stats: &Cell<DrawStats>,
+) {
+    use terrain_foliage::{
+        card,
+        card_gpu::{Variant, draw_route, select},
+    };
+    let variant = select(pass, prepass, false);
+    let pipeline_index = match variant {
+        Variant::Prepass => 0,
+        Variant::Opaque => 1,
+        Variant::Equal => 2,
+        Variant::Sun => 3,
+        Variant::Local => 4,
+    };
+    for draw in &terrain.foliage {
+        let Some((list, shadow_layer)) = draw_route(
+            pass,
+            true,
+            draw.casts_shadow,
+            layer,
+            draw.sun_count,
+            draw.local_count,
+        ) else {
+            continue;
+        };
+        let pair = list * 256 + draw.type_id as usize;
+        let push = card::PushConstants {
+            pass_index: shadow_layer as u32,
+            type_id: draw.type_id as u32,
+            list_offset: pair as u32,
+        };
+        // SAFETY: resources live through the frame fence; cull publishes commands and ranges.
+        unsafe {
+            device.cmd_bind_pipeline(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                draw.pipelines[pipeline_index],
+            );
+            device.cmd_set_viewport(command, 0, &[scene_viewport(extent)]);
+            device.cmd_set_scissor(
+                command,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                }],
+            );
+            device.cmd_bind_vertex_buffers(command, 0, &[draw.vertices], &[0]);
+            device.cmd_bind_index_buffer(command, draw.indices, 0, vk::IndexType::UINT32);
+            device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                draw.layout,
+                0,
+                &[frame, draw.material, environment, draw.set],
+                &[],
+            );
+            let bytes = std::slice::from_raw_parts(
+                (&push as *const card::PushConstants).cast::<u8>(),
+                size_of::<card::PushConstants>(),
+            );
+            device.cmd_push_constants(
+                command,
+                draw.layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytes,
+            );
+            device.cmd_draw_indexed_indirect(
+                command,
+                draw.indirect,
+                ((list * draw.part_count + draw.command_index) * 20) as u64,
+                1,
+                20,
+            );
+        }
+        update_stats(stats, |s| s.foliage_draw_calls += 1);
+    }
 }

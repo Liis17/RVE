@@ -7,17 +7,23 @@ use crate::*;
 pub enum GpuPass {
     /// Compute кластеризации света.
     Clusters,
+    /// Terrain foliage count, prefix and emit, outside rendering.
+    FoliageScatter,
+    /// Terrain foliage per-pass lists and indirect commands.
+    FoliageCull,
     /// Каскады directional shadow.
     ShadowDirectional,
     /// Локальные теневые слои.
     ShadowLocal,
-    /// Depth prepass непрозрачных мешей вместе с Hi-Z и тестом occlusion culling;
-    /// отсутствует, если выключены и AO, и occlusion culling.
+    /// Depth prepass непрозрачных мешей, тирейна и растительности вместе с Hi-Z и тестом
+    /// occlusion culling; отсутствует без AO, occlusion culling и растительности.
     DepthPrepass,
     /// GTAO и denoise; отсутствует, если AO выключен.
     AmbientOcclusion,
     /// Непрозрачные и маскированные меши.
     Opaque,
+    /// Inclusive opaque rendering time when cards share the pass; outside rendering.
+    FoliageDraw,
     /// Skybox.
     Skybox,
     /// Полупрозрачные меши.
@@ -51,15 +57,18 @@ pub enum GpuPass {
 
 impl GpuPass {
     /// Число проходов, для которых записываются границы.
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 23;
     /// Все проходы в порядке выполнения.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Clusters,
+        Self::FoliageScatter,
+        Self::FoliageCull,
         Self::ShadowDirectional,
         Self::ShadowLocal,
         Self::DepthPrepass,
         Self::AmbientOcclusion,
         Self::Opaque,
+        Self::FoliageDraw,
         Self::Skybox,
         Self::Transparent,
         Self::Wireframe,
@@ -80,11 +89,14 @@ impl GpuPass {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Clusters => "Clusters",
+            Self::FoliageScatter => "FoliageScatter",
+            Self::FoliageCull => "FoliageCull",
             Self::ShadowDirectional => "Shadow directional",
             Self::ShadowLocal => "Shadow local",
             Self::DepthPrepass => "Depth prepass",
             Self::AmbientOcclusion => "Ambient occlusion",
             Self::Opaque => "Opaque",
+            Self::FoliageDraw => "FoliageDraw",
             Self::Skybox => "Skybox",
             Self::Transparent => "Transparent",
             Self::Wireframe => "Wireframe",
@@ -181,21 +193,33 @@ pub struct DrawStats {
     pub terrain_draw_calls: u32,
     /// Terrain patch instances recorded in scene and shadow passes.
     pub terrain_patches: u32,
+    /// Candidates from the previous completed submission of each active slot/view.
+    pub foliage_candidates: u32,
+    /// Saturating dropped count from the same delayed GPU readback.
+    pub foliage_dropped: u32,
+    /// Admitted instances across passes from the previous completed slot/view.
+    pub foliage_instances: u32,
+    /// Recorded card indirect calls across scene and shadow passes.
+    pub foliage_draw_calls: u32,
 }
 
 impl DrawStats {
     /// Подписи значений [`DrawStats::values`] для профайлеров.
-    pub const LABELS: [&'static str; 6] = [
+    pub const LABELS: [&'static str; 10] = [
         "scene draw calls",
         "scene culled",
         "shadow draw calls",
         "shadow culled",
         "terrain draw calls",
         "terrain patches",
+        "foliage candidates",
+        "foliage dropped",
+        "foliage instances",
+        "foliage draw calls",
     ];
 
     /// Значения в порядке [`DrawStats::LABELS`].
-    pub fn values(&self) -> [u32; 6] {
+    pub fn values(&self) -> [u32; 10] {
         [
             self.scene_draw_calls,
             self.scene_culled,
@@ -203,6 +227,10 @@ impl DrawStats {
             self.shadow_culled,
             self.terrain_draw_calls,
             self.terrain_patches,
+            self.foliage_candidates,
+            self.foliage_dropped,
+            self.foliage_instances,
+            self.foliage_draw_calls,
         ]
     }
 
@@ -224,7 +252,7 @@ mod draw_stats_tests {
         stats.record_terrain_draw(2);
         assert_eq!(stats.terrain_draw_calls, 2);
         assert_eq!(stats.terrain_patches, 5);
-        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5]);
+        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5, 0, 0, 0, 0]);
         assert_eq!(DrawStats::LABELS.len(), stats.values().len());
     }
 }

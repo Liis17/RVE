@@ -67,6 +67,8 @@ impl Renderer {
         )?);
         self.exposure_pipelines = Some(ExposurePipelines::new(&device, cache)?);
         self.filter_pipelines = Some(FilterPipelines::new(&device, cache)?);
+        self.cull_pipelines = terrain_foliage::cull_gpu::CullPipelines::new(&device, cache)?;
+        self.scatter_pipelines = terrain_foliage::gpu::ScatterPipelines::new(&device, cache)?;
         self.ao_pipelines = Some(AoPipelines::new(&device, cache)?);
         self.fog_pipelines = Some(FogPipelines::new(
             &device,

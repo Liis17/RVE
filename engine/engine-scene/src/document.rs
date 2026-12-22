@@ -62,6 +62,8 @@ impl Error for SceneError {}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneDocument {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind: Option<crate::SceneWind>,
     #[serde(default)]
     pub assets: Vec<SceneAsset>,
     #[serde(default)]
@@ -114,6 +116,9 @@ impl SceneDocument {
             .map_err(|error| SceneError::new(&source_label, None, error.to_string()))?;
         document.source_label = source_label;
         document.kind = kind;
+        if let Some(wind) = document.wind {
+            document.wind = Some(wind.validated(&document.source_label)?);
+        }
         document.validate()?;
         Ok(document)
     }
@@ -160,6 +165,16 @@ impl SceneDocument {
     /// префабов и проверяются на результате [`crate::prefab::expand`].
     pub fn validate(&self) -> Result<(), SceneError> {
         let source = &self.source_label;
+        if let Some(wind) = self.wind {
+            if self.kind == DocumentKind::Prefab {
+                return Err(SceneError::new(
+                    source,
+                    None,
+                    "wind is not allowed in a prefab",
+                ));
+            }
+            wind.validated(source)?;
+        }
         let mut asset_paths = HashSet::with_capacity(self.assets.len());
         for asset in &self.assets {
             if !asset_paths.insert(asset.path.clone()) {

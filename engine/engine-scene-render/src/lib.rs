@@ -14,6 +14,7 @@ use engine_scene::{
     ParticleShapeComponent,
 };
 
+pub mod foliage;
 mod terrain;
 
 pub use terrain::{
@@ -98,6 +99,7 @@ pub fn particle_emitter_desc(
         angular_velocity: component.angular_velocity,
         gravity: component.gravity,
         drag: component.drag,
+        wind_influence: component.wind_influence,
         color_over_life: component
             .color_over_life
             .iter()
@@ -127,6 +129,16 @@ pub fn particle_emitter_desc(
             thickness: collision.thickness,
         }),
         seed: component.seed,
+    }
+}
+
+/// Copies the runtime scene wind into the renderer frame contract.
+pub fn scene_wind(wind: engine_scene::SceneWind) -> engine_render::terrain_foliage::Wind {
+    engine_render::terrain_foliage::Wind {
+        direction: wind.direction,
+        strength: wind.strength,
+        gust_strength: wind.gust_strength,
+        gust_frequency: wind.gust_frequency,
     }
 }
 
@@ -181,6 +193,7 @@ mod tests {
             angular_velocity: [-1.0, 1.0],
             gravity: [0.0, -9.8, 0.0],
             drag: 0.25,
+            wind_influence: 1.5,
             color_over_life: vec![
                 ParticleColorKeyComponent {
                     time: 0.0,
@@ -236,6 +249,7 @@ mod tests {
             angular_velocity: [-1.0, 1.0],
             gravity: [0.0, -9.8, 0.0],
             drag: 0.25,
+            wind_influence: 1.5,
             color_over_life: vec![
                 ParticleColorKey {
                     time: 0.0,

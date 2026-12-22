@@ -323,6 +323,7 @@ Pairs specify ordered minimum and maximum values. See [rendering](../rendering/R
 | `shape.angle` | number | required | Cone half-angle 0–π/2 radians |
 | `shape.half_extents` | vec3 | required | Nonnegative box half sizes |
 | `rate` | number | 10 | Nonnegative particles per second |
+| `wind_influence` | number | 0 | Finite scene wind multiplier, 0–4 inclusive; omitted when zero. Invalid values fail loading with the field name |
 | `duration` | number | 1 | Positive cycle seconds |
 | `looping` | bool | true | Repeat cycle |
 | `bursts` | tables | [] | Scheduled emissions |
@@ -709,6 +710,8 @@ enabled = true
 
 Append either block to the [minimal scene](scene-files.md).
 
+The examples also store `wind_influence`: zero preserves existing motion; nonzero configures the scene wind multiplier. GPU particles receive world-space acceleration from the scene wind direction, strength and spatially varying gusts, multiplied by `wind_influence`, before drag. Wind displacement uses average velocity over the step. Bounds reserve strength 50 and gust strength 1, so changing wind while particles are alive remains safe. See [scene wind](scene-files.md#wind).
+
 ### Steady emission
 
 ```toml
@@ -718,6 +721,7 @@ id = "dust"
 position = [0.0, 0.0, -4.0]
 [objects.particle_emitter]
 rate = 8.0
+wind_influence = 0.0
 ```
 
 ### Flash with a short burst
@@ -733,6 +737,7 @@ range = 4.0
 [objects.particle_emitter]
 looping = false
 rate = 0.0
+wind_influence = 1.5
 bursts = [{ time = 0.0, count = 80 }]
 shape = { kind = "sphere", radius = 0.2 }
 speed = [1.0, 3.0]

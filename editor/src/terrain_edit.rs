@@ -111,6 +111,7 @@ pub struct EditorTerrain {
 pub struct SurfaceChanges {
     pub heights: BTreeMap<ChunkCoord, engine_terrain::GridRect>,
     pub weights: BTreeMap<ChunkCoord, engine_terrain::GridRect>,
+    pub foliage: BTreeMap<ChunkCoord, engine_terrain::GridRect>,
 }
 
 impl SurfaceChanges {
@@ -118,6 +119,7 @@ impl SurfaceChanges {
         for (target, source) in [
             (&mut self.heights, &changes.heights),
             (&mut self.weights, &changes.weights),
+            (&mut self.foliage, &changes.foliage),
         ] {
             for (&coord, &rect) in source {
                 target
@@ -219,6 +221,7 @@ impl EditorTerrain {
         self.changed_chunks.clear();
         self.brush_changes.heights.clear();
         self.brush_changes.weights.clear();
+        self.brush_changes.foliage.clear();
         Ok(Some(resource))
     }
 }
@@ -484,10 +487,13 @@ impl EditorTerrains {
                         .heights
                         .keys()
                         .chain(changes.weights.keys())
+                        .chain(changes.foliage.keys())
                         .copied(),
                 );
             }
-            TerrainEdit::RemoveFoliageType { .. } => {}
+            TerrainEdit::RemoveFoliageType { .. } => {
+                entry.manifest_render_dirty = true;
+            }
             TerrainEdit::AddChunk { coord, .. } => {
                 entry.changed_chunks.insert(*coord);
                 // Topology replaces the whole heightfield, including any pending brush region.
@@ -534,6 +540,7 @@ impl EditorTerrains {
                     .heights
                     .keys()
                     .chain(changes.weights.keys())
+                    .chain(changes.foliage.keys())
                     .copied(),
             );
             entry.dirty = true;

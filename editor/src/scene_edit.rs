@@ -993,6 +993,25 @@ impl EditorScene {
         Ok(())
     }
 
+    /// Changes scene wind through the same validated history as object edits.
+    pub fn set_wind(
+        &mut self,
+        wind: Option<engine_scene::SceneWind>,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
+        let wind = wind
+            .map(|value| value.validated("editor"))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        if self.document.wind == wind {
+            return Ok(());
+        }
+        self.edit(coalesce, |document| {
+            document.wind = wind;
+            Ok(())
+        })
+    }
+
     /// Изменяет один объект; подходит для всех правок полей в Inspector.
     ///
     /// У корня экземпляра `name`, `transform` и `parent` пишутся в сам экземпляр.
@@ -5050,7 +5069,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_foliage_type_history_is_exact_and_cpu_only() {
+    fn remove_foliage_type_history_recreates_renderer_resource() {
         let (mut scene, slot) = stroke_fixture();
         paint_stroke(
             &mut scene,
@@ -5083,16 +5102,18 @@ mod tests {
                 .is_empty()
         );
         let entry = scene.terrains.iter_mut().next().unwrap();
+        assert!(entry.manifest_render_dirty());
         assert!(
             entry
-                .sync_render(Some(revision), |_| Err::<
-                    crate::terrain_edit::TerrainPublication<()>,
-                    _,
-                >(
-                    "foliage must not publish"
-                ))
+                .sync_render(Some(revision), |entry| {
+                    assert!(entry.manifest_render_dirty());
+                    Ok::<_, String>(crate::terrain_edit::TerrainPublication::Published {
+                        resource: (),
+                        complete: true,
+                    })
+                })
                 .unwrap()
-                .is_none()
+                .is_some()
         );
         assert!(scene.undo());
         assert_eq!(stroke_bytes(&scene, slot), before);

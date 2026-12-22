@@ -366,6 +366,7 @@ pub struct FogVolumeInstance {
 /// Эмиттер частиц объекта с мировой матрицей на текущий кадр.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParticleEmitterInstance {
+    pub wind_influence: f32,
     pub object: ObjectHandle,
     pub model: Mat4,
     /// Рождаются ли новые частицы; `false` после `particles:stop()` (симуляция продолжается).
@@ -430,6 +431,7 @@ pub struct SpawnOptions {
 /// новые объекты дописываются в конец.
 #[derive(Clone, Debug)]
 pub struct World {
+    wind: crate::SceneWind,
     source_label: String,
     asset_paths: Vec<VirtualPath>,
     /// Material assets declared by each spawned prefab instance, shared by its objects.
@@ -466,6 +468,17 @@ pub struct World {
 }
 
 impl World {
+    /// Current scene wind; runtime edits do not modify the source document.
+    pub fn wind(&self) -> crate::SceneWind {
+        self.wind
+    }
+
+    /// Replaces wind atomically after validation and direction normalization.
+    pub fn set_wind(&mut self, wind: crate::SceneWind) -> Result<(), SceneError> {
+        self.wind = wind.validated(&self.source_label)?;
+        Ok(())
+    }
+
     /// Создаёт runtime-мир из разобранного и проверенного документа сцены.
     pub fn from_document(document: &SceneDocument) -> Result<Self, SceneError> {
         if !document.instances.is_empty() {
@@ -545,6 +558,10 @@ impl World {
             .or_else(|| (0..object_count).find(|&index| document.objects[index].camera.is_some()))
             .expect("SceneDocument validation requires a camera");
         let mut world = Self {
+            wind: document
+                .wind
+                .unwrap_or_default()
+                .validated(document.source_label())?,
             source_label: document.source_label().to_owned(),
             asset_paths: document
                 .assets
@@ -893,6 +910,7 @@ impl World {
             self.active_camera = added[scene_camera];
         }
         self.source_label = scene.source_label.clone();
+        self.wind = scene.wind;
         Ok(SceneReplacement { removed, added })
     }
 
@@ -1641,6 +1659,7 @@ impl World {
             .enumerate()
             .filter(|(index, object)| active[*index] && object.particle_emitter.is_some())
             .map(|(index, object)| ParticleEmitterInstance {
+                wind_influence: object.particle_emitter.as_ref().unwrap().wind_influence,
                 object: object.handle,
                 emitting: object.particles_playing,
                 model: self.world_matrices[index],

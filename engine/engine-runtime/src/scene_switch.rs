@@ -412,6 +412,7 @@ impl SceneGpuIds {
             .by_object
             .values()
             .chain(table.prefabs.values().flatten())
+            .chain(table.terrain_meshes.values())
         {
             for level in levels {
                 for (mesh, material) in level {
@@ -434,6 +435,8 @@ impl SceneGpuIds {
             .extend(table.terrains.values().map(|(key, _)| key.clone()));
         ids.ui_scene_owners
             .extend(table.ui_scene_owners.iter().copied());
+        ids.cache_owners
+            .extend(table.terrains.values().map(|(key, _)| key.owner));
         ids.cache_owners
             .extend(table.particle_texture_owners.values().copied());
         ids.cache_owners
@@ -806,6 +809,7 @@ impl SceneSwitch {
         // Terrain components cannot survive a scene replacement, so the new table owns exactly
         // the terrain resources referenced by the replacement scene.
         gpu.terrains = table.terrains;
+        gpu.terrain_meshes = table.terrain_meshes;
         gpu.ui_scene_owners.extend(table.ui_scene_owners);
 
         ctx.animation.replace_objects(
@@ -1456,6 +1460,10 @@ return Script
             stale_terrain.path.clone(),
             (stale_terrain.clone(), fake_terrain(2)),
         );
+        uploaded.terrain_meshes.insert(
+            "terrain/stale.rveterrain".into(),
+            vec![vec![(fake_mesh(4), fake_material(9))]],
+        );
         uploaded.prefabs.insert(
             "prefabs/stale.rveprefab".to_owned(),
             vec![
@@ -1482,10 +1490,16 @@ return Script
         );
         assert_eq!(
             releases[0].meshes,
-            HashSet::from([fake_mesh(2), fake_mesh(3)])
+            HashSet::from([fake_mesh(2), fake_mesh(3), fake_mesh(4)])
         );
-        assert_eq!(releases[0].materials, HashSet::from([fake_material(8)]));
-        assert_eq!(releases[0].cache_owners, HashSet::from([99]));
+        assert_eq!(
+            releases[0].materials,
+            HashSet::from([fake_material(8), fake_material(9)])
+        );
+        assert_eq!(
+            releases[0].cache_owners,
+            HashSet::from([99, stale.generation])
+        );
         assert_eq!(releases[0].terrains, HashSet::from([stale_terrain]));
     }
 

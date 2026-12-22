@@ -3555,6 +3555,7 @@ fn render_scene_frame(
             &terrain_frames,
             &fog_volumes,
             scene_time,
+            parts.world.wind(),
         )
     });
     let mut game_view = game_size.map(|[width, height]| {
@@ -3577,6 +3578,7 @@ fn render_scene_frame(
             &terrain_frames,
             &fog_volumes,
             scene_time,
+            parts.world.wind(),
         )
     });
     if let Some(frame) = &mut game_view {
@@ -3610,6 +3612,7 @@ fn render_scene_frame(
                 &terrain_frames,
                 &fog_volumes,
                 scene_time,
+                parts.world.wind(),
             );
             view.draws = scene.capture_draws();
             view.particle_step = 0.0;
@@ -3620,6 +3623,7 @@ fn render_scene_frame(
     };
     let preview_view = preview_draw.as_ref().map(|preview| Frame {
         scene_time: preview_time,
+        wind: Default::default(),
         clear_color: [0.035, 0.04, 0.05, 1.0],
         camera: FrameCamera {
             view: preview.camera.view().to_cols_array_2d(),
@@ -5564,13 +5568,22 @@ return S
             std::env::temp_dir().join(format!("rve-play-scene-snapshot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Assets")).unwrap();
-        let scene = EditorScene::parse(
+        let mut scene = EditorScene::parse(
             VirtualPath::parse("scenes/open.rvescene").unwrap(),
             "[[objects]]\nid = \"unsaved-object\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n",
             crate::scene_edit::no_prefabs(),
         )
         .unwrap();
 
+        scene
+            .set_wind(
+                Some(engine_scene::SceneWind {
+                    strength: 7.0,
+                    ..Default::default()
+                }),
+                None,
+            )
+            .unwrap();
         let (path, virtual_path) = write_play_scene_snapshot(&root, &scene).unwrap();
 
         assert!(virtual_path.starts_with("rve-play-"));
@@ -5580,6 +5593,9 @@ return S
                 .unwrap()
                 .contains("id = \"unsaved-object\"")
         );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let document = engine_scene::SceneDocument::parse("play.rvescene", &text).unwrap();
+        assert_eq!(document.wind.unwrap().strength, 7.0);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }

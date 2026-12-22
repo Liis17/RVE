@@ -17,7 +17,7 @@ Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so ne
 | `height_step` | number | 0.015625 | Positive vertical increment representable as finite f32 |
 | `chunks` | pairs | [] | Unique signed 32-bit [x,z] coordinates including negatives |
 | `layers` | tables | required | 1–32 terrain surfaces |
-| `foliage_types` | tables | [] | Available foliage IDs |
+| `foliage_types` | tables | [] | Up to 255 types with unique IDs 0–254 |
 | `render` | table | absent | Rendering overrides |
 
 ### `[[layers]]`
@@ -39,6 +39,34 @@ Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so ne
 |---|---|---|---|
 | `id` | integer | required | Unique 0–254 cell type |
 | `name` | string | required | Nonblank type label |
+| `kind` | string | absent | card or mesh; absent types are not rendered |
+| `density` | number | 1 | Finite 0-64 instances per square metre at density byte 255 |
+| `scale` | number pair | [1, 1] | Finite 0.01-100; min <= max |
+| `random_yaw` | bool | true | Random Y rotation |
+| `align_to_normal` | number | 0 | Finite 0-1 |
+| `max_distance` | number | card/unset: 80, mesh: 300 | Finite 1-2000 metres |
+| `fade_distance` | number | 10% of max_distance | Finite 0-max_distance metres |
+| `casts_shadow` | bool | card/unset: false, mesh: true | Shadow participation |
+| `wind_bend` | number | card/unset: 1, mesh: 0.3 | Finite 0-4; dimensionless wind response (see below) |
+| `texture` | path | required for card | Card only; PNG with sRGB color and alpha |
+| `alpha_cutoff` | number | 0.5 | Card only; finite 0-1 |
+| `width, height` | number | 1 | Card only; finite 0.01-20 metres |
+| `model` | path | required for mesh | Mesh only; FBX |
+| `materials` | path array | [] | Mesh only; .rvemat overrides per model part |
+
+Paths are validated as virtual paths without loading resources. Unknown fields, incompatible fields, missing required paths and invalid ranges reject the manifest with a type and field error. Default values are omitted when saving.
+
+Wind bends foliage in the scene wind direction. With effective gust strength `S`, the
+horizontal tip offset is `0.5 * H * R / (1 + R)`, where `R = wind_bend * S`
+and `H` is the scaled card height or mesh bounding-box height. Interior vertices
+use squared normalized height. The base stays fixed; vertical coordinates stay
+unchanged. The offset stays below half the instance height even at maximum wind.
+All depth, lighting and shadow passes use the same deformation.
+
+For example, a 1 m card with `wind_bend = 1` in steady 1 m/s wind has a
+0.25 m tip offset. A 0.6 m card with `wind_bend = 0.8` in steady 3 m/s wind
+has about 0.212 m tip offset; instance scale multiplies both height and offset.
+Zero wind or zero bend leaves foliage unchanged.
 
 ### `[render]`
 
@@ -150,7 +178,67 @@ Save the second as `c_1_0.rvetchunk`.
 UlZUQwEAAQAAAAAAAAAAAAAAEhQMACi1L/2gEhQMAGwAABgA/wACAPT/IAsMYAFsAAAQAP8CAPL7u1wM+MEVTAAACAABAPz/ORACZAAACAACAO/zIAcF+uAKAgAQAGwAABAA/wIA6uu5XByoB1dFAAAI/wEADtQDIQ==
 ```
 
+### Minimal card palette
+
+Save as `Assets/terrain/cards.rveterrain`; provide both PNGs under `Assets/textures/`. This empty grid declares a palette without placing cells.
+
+```toml
+version = 2
+[[layers]]
+id = 0
+name = "Ground"
+albedo = "textures/ground.png"
+[[foliage_types]]
+id = 0
+name = "Grass"
+kind = "card"
+texture = "textures/grass.png"
+```
+
+### Card and mesh palette
+
+Save as `Assets/terrain/meadow.rveterrain`. Supply the referenced files under `Assets/`, then add chunks in the terrain editor to paint the palette.
+
+```toml
+version = 2
+cell_size = 0.5
+[[layers]]
+id = 0
+name = "Ground"
+albedo = "textures/ground.png"
+[[foliage_types]]
+id = 0
+name = "Flowers"
+kind = "card"
+texture = "textures/flowers.png"
+density = 4.0
+scale = [0.8, 1.2]
+width = 0.5
+height = 0.7
+max_distance = 100.0
+fade_distance = 15.0
+[[foliage_types]]
+id = 1
+name = "Bush"
+kind = "mesh"
+model = "models/bush.fbx"
+materials = ["materials/bush.rvemat"]
+density = 0.1
+scale = [0.9, 1.4]
+wind_bend = 0.2
+```
+
 ## Pitfalls
+
+Wind displacement is limited to half the scaled card or mesh bounding-box height. Increasing `wind_bend` approaches that limit; it does not increase the height or move the base.
+
+The player skips an individual foliage type if its PNG, FBX, or material cannot be loaded. Skinned models, Blend materials, and custom surface shaders are unsupported for foliage. One warning identifies the terrain resource and type; other types and the terrain surface remain available.
+
+
+The builder validates foliage `texture`, `model` and `materials` dependencies and packages them with the terrain, including textures referenced by models and materials. Missing or invalid dependencies fail the build with exit code 2.
+
+Format version remains 2. Older SDKs reject new fields because unknown fields are forbidden. Files with only foliage id and name remain readable with unchanged output. Types without kind are not rendered.
+
 
 Terrain cannot be parented, placed inside a prefab or retained with `keep_on_load`. Translation is allowed. Rotation must stay zero and scale must stay one. Listing a coordinate requires its corresponding binary file.
 

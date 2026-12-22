@@ -37,7 +37,7 @@ impl LocalBounds {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Frustum {
-    planes: Option<[[f32; 4]; 6]>,
+    pub(crate) planes: Option<[[f32; 4]; 6]>,
 }
 
 impl Frustum {

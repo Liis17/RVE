@@ -5877,6 +5877,50 @@ fn lua_text_key(value: Value, function: &str) -> mlua::Result<String> {
 fn scene_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
     let scene = lua.create_table()?;
     let load_call = active_call.clone();
+    let wind_call = active_call.clone();
+    scene.set(
+        "wind",
+        lua.create_function(move |lua, ()| {
+            let wind = with_active_call(&wind_call, |transaction| {
+                transaction.wind().map_err(LuaError::runtime)
+            })?;
+            let table = lua.create_table()?;
+            table.set("direction", wind.direction)?;
+            table.set("strength", wind.strength)?;
+            table.set("gust_strength", wind.gust_strength)?;
+            table.set("gust_frequency", wind.gust_frequency)?;
+            Ok(table)
+        })?,
+    )?;
+    let wind_call = active_call.clone();
+    scene.set(
+        "set_wind",
+        lua.create_function(move |_, table: Table| {
+            with_active_call(&wind_call, |transaction| {
+                if table.pairs::<Value, Value>().next().is_none() {
+                    return Ok(());
+                }
+                let mut wind = transaction.wind().map_err(LuaError::runtime)?;
+                for pair in table.pairs::<Value, Value>() {
+                    let (key, value) = pair?;
+                    let key = lua_text_key(key, "rve.scene.set_wind")?;
+                    let field = match key.as_str() {
+                        "direction" => &mut wind.direction,
+                        "strength" => &mut wind.strength,
+                        "gust_strength" => &mut wind.gust_strength,
+                        "gust_frequency" => &mut wind.gust_frequency,
+                        _ => return Err(LuaError::runtime(format!("unknown wind field: {key}"))),
+                    };
+                    *field = match value {
+                        Value::Integer(value) => value as f32,
+                        Value::Number(value) => value as f32,
+                        _ => return Err(LuaError::runtime(format!("wind.{key} expects a number"))),
+                    };
+                }
+                transaction.stage_wind(wind).map_err(LuaError::runtime)
+            })
+        })?,
+    )?;
     scene.set(
         "load",
         lua.create_function(move |_, path: LuaString| {

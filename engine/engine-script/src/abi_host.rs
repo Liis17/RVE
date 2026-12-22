@@ -465,6 +465,8 @@ impl<'a> AbiCallContext<'a> {
             fog_set: Some(components::host_fog_set),
             fog_get_quality: Some(components::host_fog_get_quality),
             fog_set_quality: Some(components::host_fog_set_quality),
+            scene_wind: Some(host_scene_wind),
+            scene_set_wind: Some(host_scene_set_wind),
         }
     }
 
@@ -5220,12 +5222,85 @@ impl OwnedAbiParams {
 #[cfg(test)]
 mod component_tests;
 
+unsafe extern "C" fn host_scene_wind(ctx: *mut c_void, out: *mut rve_sdk::abi::RveWind) -> bool {
+    guarded(ctx, false, |context| {
+        if out.is_null() {
+            return false;
+        }
+        let Ok(wind) = context.transaction.wind() else {
+            return false;
+        };
+        // SAFETY: the guest provides a writable output for this synchronous call.
+        unsafe {
+            *out = rve_sdk::abi::RveWind {
+                direction: wind.direction,
+                strength: wind.strength,
+                gust_strength: wind.gust_strength,
+                gust_frequency: wind.gust_frequency,
+            };
+        }
+        true
+    })
+}
+unsafe extern "C" fn host_scene_set_wind(
+    ctx: *mut c_void,
+    mask: u32,
+    update: *const rve_sdk::abi::RveWind,
+) -> u32 {
+    guarded(ctx, RveStatus::Error as u32, |context| {
+        if update.is_null() || mask & !15 != 0 {
+            return RveStatus::Error as u32;
+        }
+        if mask == 0 {
+            return RveStatus::Ok as u32;
+        }
+        // SAFETY: the guest provides a readable update for this synchronous call.
+        let update = unsafe { *update };
+        let Ok(mut wind) = context.transaction.wind() else {
+            return RveStatus::Error as u32;
+        };
+        if mask & 1 != 0 {
+            wind.direction = update.direction;
+        }
+        if mask & 2 != 0 {
+            wind.strength = update.strength;
+        }
+        if mask & 4 != 0 {
+            wind.gust_strength = update.gust_strength;
+        }
+        if mask & 8 != 0 {
+            wind.gust_frequency = update.gust_frequency;
+        }
+        match context.transaction.stage_wind(wind) {
+            Ok(()) => RveStatus::Ok as u32,
+            Err(_) => RveStatus::Error as u32,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{ScriptCursor, ScriptEventLevel, ScriptInput};
     use engine_scene::{SceneDocument, World};
     use rve_sdk::abi::RveCameraSettings;
+
+    #[test]
+    fn empty_wind_mask_is_a_noop_during_read_only_creation() {
+        let events = EventQueue::default();
+        let mut transaction = ScriptTransaction::default();
+        let before = transaction.wind();
+        let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene");
+        let host = context.host(ScriptTime::default());
+        let update = rve_sdk::abi::RveWind::default();
+        // SAFETY: host context and update remain live for this synchronous call.
+        assert_eq!(
+            unsafe { host.scene_set_wind.unwrap()(host.ctx, 0, &update) },
+            RveStatus::Ok as u32
+        );
+        assert_eq!(transaction.wind(), before);
+        assert!(events.borrow().is_empty());
+    }
 
     #[test]
     fn gamepad_state_refuses_null_output_and_unknown_slots_with_zeroed_output() {

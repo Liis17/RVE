@@ -5,6 +5,8 @@ use crate::*;
 
 impl Renderer {
     pub(crate) fn create_terrain_pipelines(&mut self) -> Result<(), RenderError> {
+        self.create_card_pipelines()?;
+        self.create_foliage_mesh_pipelines()?;
         self.create_terrain_patch_buffers()?;
         let device = self.device()?.clone();
         let set_layouts = [

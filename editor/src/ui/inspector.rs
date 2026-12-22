@@ -37,6 +37,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         .and_then(|scene| scene.selected_object())
         .cloned()
     else {
+        show_scene_wind(ui, state);
         ui.label("Объект не выбран");
         return;
     };
@@ -57,6 +58,51 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         .show(ui, |ui| {
             ui.add_enabled_ui(enabled, |ui| show_object(ui, state, &object));
         });
+}
+
+fn show_scene_wind(ui: &mut egui::Ui, state: &mut EditorState) {
+    let Some(scene) = state.scene.as_ref() else {
+        return;
+    };
+    if scene.document().is_prefab() {
+        return;
+    }
+    let wind = scene.document().wind;
+    ui.add_enabled_ui(!state.is_playing(), |ui| {
+        ui.heading("Scene → Wind");
+        let Some(mut value) = wind else {
+            if ui.button("Add Wind").clicked() {
+                state.edit_scene(|scene| scene.set_wind(Some(Default::default()), None));
+            }
+            return;
+        };
+        if ui.button("Remove Wind").clicked() {
+            state.edit_scene(|scene| scene.set_wind(None, None));
+            return;
+        }
+        let mut changed = false;
+        let mut finished = false;
+        egui::Grid::new("scene_wind").num_columns(2).show(ui, |ui| {
+            for (label, field, maximum) in [
+                ("Direction", &mut value.direction, 360.0),
+                ("Strength", &mut value.strength, 50.0),
+                ("Gust Strength", &mut value.gust_strength, 1.0),
+                ("Gust Frequency", &mut value.gust_frequency, 4.0),
+            ] {
+                ui.label(label);
+                let response = ui.add(egui::DragValue::new(field).range(0.0..=maximum).speed(0.01));
+                changed |= response.changed();
+                finished |= response.drag_stopped() || response.lost_focus();
+                ui.end_row();
+            }
+        });
+        if changed {
+            state.edit_scene(|scene| scene.set_wind(Some(value), Some("scene/wind")));
+        }
+        if finished && let Some(scene) = &mut state.scene {
+            scene.end_continuous_edit();
+        }
+    });
 }
 
 /// Завершает непрерывную правку, когда пользователь отпустил значение.
@@ -1002,7 +1048,7 @@ pub(super) const fn anti_aliasing_label(value: AntiAliasing) -> &'static str {
 }
 
 /// Выбор ресурса из выпадающего списка или перетаскиванием из Project.
-fn asset_picker(
+pub(super) fn asset_picker(
     ui: &mut egui::Ui,
     salt: &str,
     current: &str,
@@ -3310,6 +3356,15 @@ fn show_particle_emitter(
                     }
                     section_row(ui, "Motion");
                     responses.push(vec3_row(ui, "Gravity", &mut value.gravity, 0.05, ""));
+                    ui.label("Wind Influence");
+                    responses.push(
+                        ui.add(
+                            egui::DragValue::new(&mut value.wind_influence)
+                                .speed(0.01)
+                                .range(0.0..=4.0),
+                        ),
+                    );
+                    ui.end_row();
                     ui.label("Drag");
                     responses.push(
                         ui.add(
@@ -6578,6 +6633,27 @@ mod particle_emitter_tests {
             "shortening the cycle below a burst is rejected"
         );
         assert_eq!(emitter(&state, &id), shortened);
+    }
+
+    #[test]
+    fn particle_wind_influence_edits_group_and_undo() {
+        let (mut state, id) = state_with_emitter();
+        let initial = emitter(&state, &id);
+        let key = format!("{id}/particle_emitter");
+        for influence in [0.5, 1.0, 4.0] {
+            edit_emitter(&mut state, &id, Some(&key), |value| {
+                value.wind_influence = influence
+            })
+            .unwrap();
+        }
+        state.scene.as_mut().unwrap().end_continuous_edit();
+        assert_eq!(emitter(&state, &id).wind_influence, 4.0);
+        assert!(edit_emitter(&mut state, &id, None, |value| value.wind_influence = 4.1).is_err());
+        assert_eq!(emitter(&state, &id).wind_influence, 4.0);
+        assert!(state.scene.as_mut().unwrap().undo());
+        assert_eq!(emitter(&state, &id), initial);
+        assert!(state.scene.as_mut().unwrap().redo());
+        assert_eq!(emitter(&state, &id).wind_influence, 4.0);
     }
 
     #[test]

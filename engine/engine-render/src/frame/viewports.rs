@@ -639,6 +639,7 @@ impl Renderer {
                 *frame_delta_ms,
                 fallback_reason.clone(),
                 post_frame,
+                prepared.local_shadow_spheres.as_slice(),
             ));
         }
 
@@ -656,7 +657,7 @@ impl Renderer {
                 UiImage::Viewport(viewport) => {
                     if !rendered
                         .iter()
-                        .any(|(drawn, _, _, _, _, _, _, _, _, _, _, _, _)| *drawn == viewport)
+                        .any(|(drawn, _, _, _, _, _, _, _, _, _, _, _, _, _)| *drawn == viewport)
                     {
                         continue;
                     }
@@ -673,11 +674,23 @@ impl Renderer {
         let terrain_sources = rendered
             .iter()
             .map(|entry| TerrainFrameSource {
+                view: TemporalViewId::Viewport(entry.0),
                 frame: entry.1,
+                previous_foliage: self.viewports[entry.0.0]
+                    .as_ref()
+                    .unwrap()
+                    .temporal
+                    .foliage
+                    .previous(self.foliage_snapshot(entry.1), entry.2.reset_history),
                 local_shadow_matrices: entry.9,
+                local_shadow_spheres: entry.13,
                 culling_padding: [entry.2.jitter_ndc[0].abs(), entry.2.jitter_ndc[1].abs()],
             })
             .collect::<Vec<_>>();
+        let foliage_snapshots: Vec<_> = rendered
+            .iter()
+            .map(|entry| (entry.0, self.foliage_snapshot(entry.1)))
+            .collect();
         let terrain_draws = self.prepare_terrain_views(&terrain_sources, frame_slot)?;
 
         let acquire_started = Instant::now();
@@ -802,6 +815,7 @@ impl Renderer {
                         frame_delta_ms,
                         upscaler_fallback_reason,
                         post_frame,
+                        _,
                     ),
                 )| {
                     // Условие совпадает с подготовкой цели вида в prepare_occlusion.
@@ -887,9 +901,13 @@ impl Renderer {
                             ao_pipelines,
                             opaque_equal_pipeline,
                             prepass_pipeline,
-                            depth_prepass: (post_frame.plan.depth_prepass
-                                || occlusion_pipelines.is_some())
-                                && prepass_pipeline.is_some(),
+                            depth_prepass: prepass_pipeline.is_some()
+                                && depth_prepass_enabled(
+                                    post_frame.plan.depth_prepass,
+                                    occlusion_pipelines.is_some(),
+                                    !terrain_draws[index].foliage.is_empty(),
+                                    frame.debug_view,
+                                ),
                             occlusion: occlusion_pipelines,
                             fog: fog_pipelines,
                             projection_scale: [
@@ -898,6 +916,8 @@ impl Renderer {
                             ],
                             terrain: &terrain_draws[index],
                             particles: particle_pipelines.map(|pipelines| ParticlePass {
+                                wind: frame.wind,
+                                scene_time: frame.scene_time,
                                 works: &particle_works[index],
                                 pipelines,
                                 frame_set: *frame_set,
@@ -1243,6 +1263,11 @@ impl Renderer {
                 }
                 temporal_submissions.push(TemporalSubmission {
                     view: TemporalViewId::Viewport(*viewport),
+                    foliage: foliage_snapshots
+                        .iter()
+                        .find(|(id, _)| id == viewport)
+                        .unwrap()
+                        .1,
                     plan: pass.temporal_plan,
                     exposure: view_exposure.adaptation,
                     layouts: temporal_outcome

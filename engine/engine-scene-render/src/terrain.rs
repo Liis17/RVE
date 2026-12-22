@@ -49,6 +49,7 @@ pub struct TerrainChunkBuffers {
     pub heights_q: Vec<i32>,
     pub palette: [u8; TERRAIN_PALETTE_SIZE],
     pub weights: [Vec<u8>; 2],
+    pub foliage: Vec<[u8; 2]>,
 }
 
 impl TerrainChunkBuffers {
@@ -57,6 +58,7 @@ impl TerrainChunkBuffers {
             heights_q: &self.heights_q,
             palette: self.palette,
             weights: [&self.weights[0], &self.weights[1]],
+            foliage: &self.foliage,
         }
     }
 }
@@ -125,6 +127,17 @@ fn terrain_chunk_data_reference(
         heights_q,
         palette,
         weights,
+        foliage: (0..CHUNK_CELLS)
+            .flat_map(|z| {
+                (0..CHUNK_CELLS).map(move |x| {
+                    let cell = chunk.foliage_at(x, z).unwrap();
+                    [
+                        cell.type_id,
+                        if cell.type_id == 255 { 0 } else { cell.density },
+                    ]
+                })
+            })
+            .collect(),
     })
 }
 
@@ -231,6 +244,17 @@ pub fn terrain_chunk_data(
         heights_q,
         palette,
         weights,
+        foliage: (0..CHUNK_CELLS)
+            .flat_map(|z| {
+                (0..CHUNK_CELLS).map(move |x| {
+                    let cell = chunk.foliage_at(x, z).unwrap();
+                    [
+                        cell.type_id,
+                        if cell.type_id == 255 { 0 } else { cell.density },
+                    ]
+                })
+            })
+            .collect(),
     })
 }
 
@@ -256,7 +280,7 @@ pub fn terrain_publish_group(terrain: &Terrain, changed: &[ChunkCoord]) -> Vec<C
 }
 
 /// Selects loaded chunks whose upload data intersects changed height/weight regions.
-/// Rectangles use global grid coordinates and exclusive maxima. Foliage has no GPU data.
+/// Rectangles use global grid coordinates and exclusive maxima. Cell maps use the weights list.
 pub fn terrain_publish_regions(
     terrain: &Terrain,
     heights: impl IntoIterator<Item = engine_terrain::GridRect>,
@@ -379,6 +403,7 @@ pub fn terrain_render_desc<'a>(
         triplanar_threshold: settings.triplanar_threshold,
         variation_projections: render_variation_projections(settings.variation_projections),
         layers: layer_descs,
+        foliage_types: desc.foliage_types.iter().map(render_foliage_type).collect(),
     })
 }
 
@@ -498,6 +523,40 @@ fn normalize_normal_pixel(pixel: &mut [u8]) {
     pixel[2] = ((z * 0.5 + 0.5) * 255.0).round() as u8;
 }
 
+fn render_foliage_type(
+    t: &engine_terrain::TerrainFoliageType,
+) -> engine_render::terrain_foliage::FoliageType {
+    use engine_render::terrain_foliage::{FoliageKind, FoliageType};
+    FoliageType {
+        texture: None,
+        mesh_parts: Vec::new(),
+        id: t.id,
+        kind: t.kind.map(|k| match k {
+            engine_terrain::TerrainFoliageKind::Card => FoliageKind::Card,
+            engine_terrain::TerrainFoliageKind::Mesh => FoliageKind::Mesh,
+        }),
+        density: t.density,
+        scale: t.scale,
+        random_yaw: t.random_yaw,
+        align_to_normal: t.align_to_normal,
+        max_distance: t.max_distance,
+        fade_distance: t.fade_distance,
+        casts_shadow: t.casts_shadow,
+        wind_bend: t.wind_bend,
+        width: t.width,
+        height: t.height,
+        alpha_cutoff: t.alpha_cutoff,
+        local_bounds: if t.kind == Some(engine_terrain::TerrainFoliageKind::Card) {
+            [
+                [-t.width * 0.5, 0., -t.width * 0.5],
+                [t.width * 0.5, t.height, t.width * 0.5],
+            ]
+        } else {
+            [[0.; 3]; 2]
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -518,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn foliage_changes_do_not_change_upload_data() {
+    fn foliage_changes_publish_only_their_chunk() {
         let coord = ChunkCoord::new(-1, 0);
         let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "ground.png")]);
         desc.chunks = vec![coord];
@@ -536,8 +595,40 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(terrain_chunk_data(&terrain, coord).unwrap(), before);
-        assert!(super::terrain_publish_regions(&terrain, [], []).is_empty());
+        let after = terrain_chunk_data(&terrain, coord).unwrap();
+        assert_eq!(after.heights_q, before.heights_q);
+        assert_eq!(after.weights, before.weights);
+        assert_eq!(after.foliage[0], [0, 200]);
+        assert_eq!(
+            super::terrain_publish_regions(&terrain, [], [coord]),
+            [coord]
+        );
+    }
+
+    #[test]
+    fn foliage_surface_matches_terrain_height_at() {
+        let coord = ChunkCoord::new(-1, -1);
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "ground", "ground.png")]);
+        desc.chunks = vec![coord];
+        let mut terrain = Terrain::new(desc).unwrap();
+        for (x, z, h) in [
+            (-256, -256, 0),
+            (-255, -256, 128),
+            (-256, -255, 256),
+            (-255, -255, 576),
+        ] {
+            terrain.set_height_q(x, z, h).unwrap();
+        }
+        for x in [0.01f32, 0.25, 0.5, 0.99] {
+            for z in [0.01f32, 0.25, 0.5, 0.99] {
+                let expected = terrain
+                    .height_at(-256. + f64::from(x), -256. + f64::from(z))
+                    .unwrap();
+                let actual =
+                    engine_render::terrain_foliage::surface([0., 2., 4., 9.], [x, z], 1.).0;
+                assert!((f64::from(actual) - expected).abs() < 0.00001);
+            }
+        }
     }
 
     #[test]

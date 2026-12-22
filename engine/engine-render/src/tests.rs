@@ -1765,6 +1765,7 @@ fn triangle_clip_space_camera_without_local_lights_can_prepare_a_frame() {
         projection[1][1] = if aspect < 1.0 { aspect } else { 1.0 };
         let frame = Frame {
             scene_time: 0.0,
+            wind: Default::default(),
             particles: &[],
             terrains: &[],
             fog_volumes: &[],
@@ -2816,6 +2817,20 @@ fn indirect_batches_address_per_draw_commands_within_the_draw_count_limit() {
 }
 
 #[test]
+fn foliage_requests_the_depth_prepass_except_in_overdraw_view() {
+    use super::depth_prepass_enabled;
+    for debug_view in [DebugView::Lit, DebugView::Wireframe, DebugView::Overdraw] {
+        assert!(!depth_prepass_enabled(false, false, false, debug_view));
+        assert!(depth_prepass_enabled(true, false, false, debug_view));
+        assert!(depth_prepass_enabled(false, true, false, debug_view));
+        assert_eq!(
+            depth_prepass_enabled(false, false, true, debug_view),
+            debug_view != DebugView::Overdraw
+        );
+    }
+}
+
+#[test]
 fn occlusion_culling_skips_empty_frames_and_overdraw_view() {
     use super::occlusion_culling_enabled;
     let draw = DrawCommand {
@@ -3383,6 +3398,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     let cascades = [matrix(17.0), matrix(33.0), matrix(49.0), matrix(65.0)];
     let frame = Frame {
         scene_time: 0.0,
+        wind: Default::default(),
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
@@ -3446,6 +3462,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
     ] {
         let phase_frame = Frame {
             scene_time: seconds,
+            wind: Default::default(),
             ..frame
         };
         let uploaded = floats(&frame_uniform_bytes(&phase_frame).unwrap());
@@ -3490,6 +3507,7 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
     let plan = state.plan(key, current, false);
     let frame = Frame {
         scene_time: 0.0,
+        wind: Default::default(),
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
@@ -3548,6 +3566,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
             matches!(
                 frame_uniform_bytes(&Frame {
                     scene_time: 0.0,
+                    wind: Default::default(),
                     particles: &[],
                     terrains: &[],
                     fog_volumes: &[],
@@ -3583,6 +3602,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
     let invalid_cascades = [invalid];
     let frame = Frame {
         scene_time: 0.0,
+        wind: Default::default(),
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
@@ -3618,6 +3638,7 @@ fn frame_uniforms_reject_more_than_four_shadow_cascades() {
     let too_many = [IDENTITY; 5];
     let frame = Frame {
         scene_time: 0.0,
+        wind: Default::default(),
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
@@ -4103,11 +4124,14 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
     let marks = [
         Some(100),
         Some(110),
+        None,
+        None,
         Some(125),
         Some(140),
         Some(145),
         Some(150),
         Some(160),
+        None,
         Some(165),
         Some(175),
         Some(180),
@@ -4130,11 +4154,14 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
         view.passes,
         [
             Some(ns(10)),
+            None,
+            None,
             Some(ns(15)),
             Some(ns(15)),
             Some(ns(5)),
             Some(ns(5)),
             Some(ns(10)),
+            None,
             Some(ns(5)),
             Some(ns(10)),
             Some(ns(5)),
@@ -4162,6 +4189,7 @@ fn view_timings_skip_unexecuted_passes_and_keep_sum() {
         Some(100),
         Some(110),
         None,
+        None,
         Some(140),
         Some(150),
         Some(160),
@@ -4175,13 +4203,13 @@ fn view_timings_skip_unexecuted_passes_and_keep_sum() {
     assert_eq!(view.passes[0], Some(ns(10)));
     assert_eq!(view.passes[1], None);
     assert_eq!(
-        view.passes[2],
+        view.passes[3],
         Some(ns(30)),
         "ShadowLocal считается от Clusters"
     );
-    assert_eq!(view.passes[6], None);
+    assert_eq!(view.passes[7], None);
     assert_eq!(
-        view.passes[7],
+        view.passes[8],
         Some(ns(25)),
         "TemporalResolve считается от Transparent"
     );
@@ -4402,7 +4430,7 @@ fn fog_and_particle_stages_follow_wireframe_in_profile_order() {
 
 #[test]
 fn query_ranges_of_views_and_output_cover_pool_without_overlap() {
-    assert_eq!(TIMESTAMP_QUERY_COUNT, 86);
+    assert_eq!(TIMESTAMP_QUERY_COUNT, 98);
     let mut owner = [None::<usize>; TIMESTAMP_QUERY_COUNT as usize];
     let mut layout = GpuProfileLayout::default();
     for index in 0..MAX_PROFILED_VIEWS {

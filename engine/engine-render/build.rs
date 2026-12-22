@@ -28,6 +28,102 @@ type ShaderBuild = (
 
 const SHADERS: &[ShaderBuild] = &[
     (
+        "foliage_card.vert",
+        naga::ShaderStage::Vertex,
+        &[],
+        "foliage_card.vert.spv",
+    ),
+    (
+        "foliage_card.vert",
+        naga::ShaderStage::Vertex,
+        &[("SHADOW", "1")],
+        "foliage_card.shadow.vert.spv",
+    ),
+    (
+        "foliage_card.vert",
+        naga::ShaderStage::Vertex,
+        &[("SHADOW", "1"), ("LOCAL_SHADOW", "1")],
+        "foliage_card.shadow.local.vert.spv",
+    ),
+    (
+        "foliage_card.frag",
+        naga::ShaderStage::Fragment,
+        &[],
+        "foliage_card.frag.spv",
+    ),
+    (
+        "foliage_card.frag",
+        naga::ShaderStage::Fragment,
+        &[("DEPTH_ONLY", "1")],
+        "foliage_card.depth.frag.spv",
+    ),
+    (
+        "foliage_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[],
+        "foliage_mesh.vert.spv",
+    ),
+    (
+        "foliage_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("SHADOW", "1")],
+        "foliage_mesh.shadow.vert.spv",
+    ),
+    (
+        "foliage_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("SHADOW", "1"), ("LOCAL_SHADOW", "1")],
+        "foliage_mesh.shadow.local.vert.spv",
+    ),
+    (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[],
+        "foliage_mesh.frag.spv",
+    ),
+    (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("DEPTH_ONLY", "1")],
+        "foliage_mesh.depth.frag.spv",
+    ),
+    (
+        "foliage_cull_count.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "foliage_cull_count.comp.spv",
+    ),
+    (
+        "foliage_cull_prefix.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "foliage_cull_prefix.comp.spv",
+    ),
+    (
+        "foliage_cull_emit.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "foliage_cull_emit.comp.spv",
+    ),
+    (
+        "foliage_count.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "foliage_count.comp.spv",
+    ),
+    (
+        "foliage_prefix.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "foliage_prefix.comp.spv",
+    ),
+    (
+        "foliage_emit.comp",
+        naga::ShaderStage::Compute,
+        &[],
+        "foliage_emit.comp.spv",
+    ),
+    (
         "equirect_to_cube.comp",
         naga::ShaderStage::Compute,
         &[],
@@ -357,13 +453,53 @@ fn main() {
         println!("cargo::rerun-if-changed={}", path.display());
         let source = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("не удалось прочитать {}: {error}", path.display()));
+        let source = if name.starts_with("foliage_card") || name.starts_with("foliage_mesh") {
+            println!("cargo::rerun-if-changed=shaders/foliage_card.glsl");
+            println!("cargo::rerun-if-changed=shaders/mesh.frag");
+            source
+                .replace(
+                    "// FOLIAGE_CARD_SHARED",
+                    &fs::read_to_string("shaders/foliage_card.glsl").expect("card ABI"),
+                )
+                .replace(
+                    "// FOLIAGE_CARD_LIT",
+                    &fs::read_to_string("shaders/mesh.frag")
+                        .expect("Lit shader")
+                        .replacen("#version 450", "", 1),
+                )
+        } else if name.starts_with("foliage_") {
+            let shared_path = if name.starts_with("foliage_cull_") {
+                "shaders/foliage_cull.glsl"
+            } else {
+                "shaders/foliage_scatter.glsl"
+            };
+            println!("cargo::rerun-if-changed={shared_path}");
+            source.replace(
+                if name.starts_with("foliage_cull_") {
+                    "// FOLIAGE_CULL_SHARED"
+                } else {
+                    "// FOLIAGE_SHARED"
+                },
+                &fs::read_to_string(shared_path).expect("foliage scatter ABI"),
+            )
+        } else {
+            source
+        };
+        println!("cargo::rerun-if-changed=shaders/scene_wind.glsl");
+        let source = source.replace(
+            "// SCENE_WIND_SHARED",
+            &fs::read_to_string("shaders/scene_wind.glsl").expect("scene wind"),
+        );
         let mut shader_options = glsl::Options::from(stage);
         shader_options.defines.extend(
             defines
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
         );
-        if matches!(name, "mesh.frag" | "cluster.comp" | "fog.frag") {
+        if matches!(
+            name,
+            "mesh.frag" | "foliage_card.frag" | "foliage_mesh.frag" | "cluster.comp" | "fog.frag"
+        ) {
             shader_options.defines.extend([
                 ("CLUSTER_GRID_X".to_owned(), CLUSTER_GRID_X.to_string()),
                 ("CLUSTER_GRID_Y".to_owned(), CLUSTER_GRID_Y.to_string()),
@@ -374,7 +510,7 @@ fn main() {
                 ),
             ]);
         }
-        if name == "mesh.frag" {
+        if name == "mesh.frag" || name == "foliage_card.frag" || name == "foliage_mesh.frag" {
             shader_options.defines.extend([
                 (
                     "MAX_LOCAL_SHADOW_LAYERS".to_owned(),
@@ -386,7 +522,10 @@ fn main() {
                 ),
             ]);
         }
-        if (name == "shadow.vert" || name == "terrain.vert")
+        if (name == "shadow.vert"
+            || name == "terrain.vert"
+            || name == "foliage_card.vert"
+            || name == "foliage_mesh.vert")
             && shader_options.defines.contains_key("LOCAL_SHADOW")
         {
             shader_options.defines.insert(

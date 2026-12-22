@@ -72,6 +72,8 @@ impl Drop for Renderer {
         // Эмиттеры частиц держат буферы, наборы и текстуры; освобождаем их до мешей и device.
         if let Some(device) = self.device.as_ref() {
             self.particles.destroy(device);
+            self.cull_pipelines.destroy(device);
+            self.scatter_pipelines.destroy(device);
             self.terrains.destroy(device);
         }
         self.meshes.clear();

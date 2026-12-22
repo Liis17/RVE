@@ -480,3 +480,5 @@ Keep host access on the scripts thread. Copy owned values before handing work to
 ## See also
 
 [export_scripts!, script_module! and export_save_migration!](getting-started.md) · [Lua reference](../lua/README.md)
+
+- [`Context::scene`, `Scene::wind`, `Scene::set_wind`, `Wind`, `WindUpdate`, `scene::Error`](world-and-objects.md#scene-wind)

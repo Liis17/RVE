@@ -39,7 +39,8 @@ pub const RVE_SCRIPT_ABI_MIN_VERSION: u32 = 3;
 /// Version 33 appends gamepad device, light, trigger and preset callbacks after the v32 ripple
 /// callback and adds the `Touchpad` gamepad button.
 /// Version 34 appends volumetric fog callbacks after the v33 gamepad callbacks.
-pub const RVE_SCRIPT_ABI_VERSION: u32 = 34;
+/// Version 35 appends runtime scene wind read/write callbacks after the v34 fog tail.
+pub const RVE_SCRIPT_ABI_VERSION: u32 = 35;
 
 /// Validate an external property write before any `Script::set_property` hook runs.
 pub const RVE_PROPERTY_PHASE_VALIDATE: u32 = 0;
@@ -2124,6 +2125,16 @@ pub type RveUiEventFn = unsafe extern "C" fn(
     event: RveUiEvent,
 ) -> RveStatus;
 
+/// Runtime wind: direction in degrees, strength in m/s, gust strength 0..=1, frequency in Hz.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RveWind {
+    pub direction: f32,
+    pub strength: f32,
+    pub gust_strength: f32,
+    pub gust_frequency: f32,
+}
+
 /// Host functions available during one guest call. The value is call-scoped and thread-local.
 #[repr(C)]
 pub struct RveHost {
@@ -2430,6 +2441,10 @@ pub struct RveHost {
     pub fog_set: Option<RveFogSetFn>,
     pub fog_get_quality: Option<RveFogGetQualityFn>,
     pub fog_set_quality: Option<RveFogSetQualityFn>,
+    /// Reads runtime wind into a writable output. Appended in ABI 35.
+    pub scene_wind: Option<unsafe extern "C" fn(*mut c_void, *mut RveWind) -> bool>,
+    /// Updates fields selected by bits 0..3. Returns RveStatus. Appended in ABI 35.
+    pub scene_set_wind: Option<unsafe extern "C" fn(*mut c_void, u32, *const RveWind) -> u32>,
 }
 
 impl RveHost {
@@ -3545,7 +3560,7 @@ mod tests {
 
     #[test]
     fn post_process_settings_are_c_layout_and_appended_to_host_in_v12() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
         assert_eq!(RVE_EXPOSURE_MODE_AUTO, 1);
         assert_eq!(RVE_AO_QUALITY_HIGH, 2);
         assert_eq!(std::mem::align_of::<RvePostProcessSettings>(), 4);
@@ -3599,7 +3614,7 @@ mod tests {
     fn runtime_physics_callbacks_follow_the_hierarchy_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
         assert_eq!(RVE_TRIGGER_STAY, 4);
         assert_eq!(
             offset_of!(RveHost, physics_get_collider),
@@ -3626,7 +3641,7 @@ mod tests {
     fn abi20_clock_and_script_callbacks_append_to_the_v19_prefixes() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(size_of::<super::RveScriptTime>(), 40);
         assert_eq!(align_of::<super::RveScriptTime>(), 8);
@@ -3704,7 +3719,7 @@ mod tests {
     fn abi21_callbacks_append_after_the_abi20_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
         assert_eq!(
             offset_of!(super::RveHost, save_set),
             offset_of!(super::RveHost, save_get) + size_of::<Option<super::RveSaveGetFn>>()
@@ -3775,7 +3790,7 @@ mod tests {
     fn abi23_app_quit_callback_appends_after_the_scene_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(
             offset_of!(super::RveHost, app_quit),
@@ -3792,7 +3807,7 @@ mod tests {
     fn abi24_window_and_dialog_callbacks_append_after_the_abi23_quit_callback() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveWindowFullscreenFn>>(), pointer);
         assert_eq!(
@@ -3821,7 +3836,7 @@ mod tests {
     fn abi25_interrupt_flag_appends_after_the_abi24_dialog_callbacks() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
         let pointer = size_of::<usize>();
         assert_eq!(
             offset_of!(super::RveHost, interrupt),
@@ -3837,7 +3852,7 @@ mod tests {
     fn abi26_audio_callbacks_append_after_the_abi25_interrupt_flag() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_stop_source_fade),
@@ -3862,7 +3877,7 @@ mod tests {
     fn abi27_ui_language_callbacks_append_after_the_abi26_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveUiLanguageFn>>(), pointer);
         assert_eq!(
@@ -3995,11 +4010,39 @@ mod tests {
         for pair in tail.windows(2) {
             assert_eq!(pair[1], pair[0] + pointer);
         }
+        assert_eq!(
+            offset_of!(super::RveHost, scene_wind),
+            tail[7] + 5 * pointer
+        );
+        assert_eq!(
+            offset_of!(super::RveHost, scene_set_wind),
+            tail[7] + 6 * pointer
+        );
+        assert_eq!(size_of::<super::RveHost>(), tail[7] + 7 * pointer);
         assert_eq!(size_of::<super::RveGamepadTouch>(), 12);
         assert_eq!(size_of::<super::RveGamepadDevice>(), 32);
         assert_eq!(offset_of!(super::RveGamepadDevice, touch), 8);
         assert_eq!(size_of::<super::RveTriggerEffect>(), 32);
         assert_eq!(offset_of!(super::RveTriggerEffect, zones), 20);
+    }
+
+    #[test]
+    fn abi35_wind_callbacks_append_after_the_abi34_fog_prefix() {
+        use std::mem::{offset_of, size_of};
+        let pointer = size_of::<usize>();
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 35);
+        assert_eq!(
+            offset_of!(super::RveHost, scene_wind),
+            offset_of!(super::RveHost, fog_set_quality) + pointer
+        );
+        assert_eq!(
+            offset_of!(super::RveHost, scene_set_wind),
+            offset_of!(super::RveHost, scene_wind) + pointer
+        );
+        assert_eq!(
+            size_of::<super::RveHost>(),
+            offset_of!(super::RveHost, scene_set_wind) + pointer
+        );
     }
 
     #[test]
@@ -4016,7 +4059,7 @@ mod tests {
         for pair in tail.windows(2) {
             assert_eq!(pair[1], pair[0] + pointer);
         }
-        assert_eq!(size_of::<super::RveHost>(), tail[4] + pointer);
+        assert_eq!(size_of::<super::RveHost>(), tail[4] + 3 * pointer);
         assert_eq!(size_of::<super::RveFogState>(), 80);
         assert_eq!(offset_of!(super::RveFogState, quality), 72);
         assert_eq!(offset_of!(super::RveFogState, receive_shadows), 76);
@@ -4048,7 +4091,7 @@ mod tests {
     fn abi30_appends_acoustic_callbacks_after_the_abi29_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 34);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 35);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_set_spatializer),

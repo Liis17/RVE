@@ -5902,3 +5902,105 @@ fn lua_rumble_is_unavailable_during_script_creation() {
         matches!(result, Err(ScriptLoadError::Lite { message, .. }) if message.contains("gamepad requests are unavailable during script creation"))
     );
 }
+
+#[test]
+fn lua_scene_wind_headless_partial_errors_and_replacement() {
+    let mut world = world(
+        "[[assets]]\npath='/wind.lua'\n[[objects]]\nid='wind'\n[[objects.lite_scripts]]\npath='/wind.lua'",
+    );
+    let source = r#"
+local Script = {}
+function Script:on_update()
+  local w = rve.scene.wind()
+  assert(w.direction == 0 and w.strength == 0 and w.gust_strength == 0 and w.gust_frequency == 0.5)
+  rve.scene.set_wind({direction=-90, strength=5})
+  rve.scene.set_wind({gust_strength=1, gust_frequency=4})
+  local before = rve.scene.wind()
+  assert(before.direction == 270 and before.strength == 5 and before.gust_strength == 1 and before.gust_frequency == 4)
+  for _, field in ipairs({'direction','strength','gust_strength','gust_frequency'}) do
+    local values = {0/0, math.huge, -math.huge, 'bad', false, {}}
+    if field ~= 'direction' then
+      table.insert(values, -1)
+      table.insert(values, ({strength=51,gust_strength=1.1,gust_frequency=4.1})[field])
+    end
+    for _, value in ipairs(values) do
+      local patch = {strength=2}
+      patch[field] = value
+      assert(not pcall(rve.scene.set_wind, patch))
+      local after = rve.scene.wind()
+      for key, expected in pairs(before) do assert(after[key] == expected) end
+    end
+  end
+  for _, patch in ipairs({{unknown=1}, {[1]=1}, {strength=2,unknown=1}}) do
+    assert(not pcall(rve.scene.set_wind, patch))
+    assert(rve.scene.wind().strength == 5)
+  end
+  assert(not pcall(rve.scene.set_wind, 1))
+  rve.scene.set_wind({})
+end
+return Script
+"#;
+    let mut host =
+        ScriptHost::load(&world, "scene", &sources(&[("wind.lua", source)]), None).unwrap();
+    host.update(&mut world, 0.1, ScriptTime::default());
+    let errors: Vec<_> = host
+        .drain_events()
+        .into_iter()
+        .filter(|event| event.level == ScriptEventLevel::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        world.wind(),
+        engine_scene::SceneWind {
+            direction: 270.0,
+            strength: 5.0,
+            gust_strength: 1.0,
+            gust_frequency: 4.0
+        }
+    );
+    world.replace_nonpersistent(self::world("")).unwrap();
+    assert_eq!(world.wind(), engine_scene::SceneWind::default());
+}
+
+#[test]
+fn lua_scene_wind_callback_error_rolls_back() {
+    let mut world = world(
+        "[[assets]]\npath='/wind.lua'\n[[objects]]\nid='wind'\n[[objects.lite_scripts]]\npath='/wind.lua'",
+    );
+    let source =
+        "return {on_update=function() rve.scene.set_wind({strength=5}); error('rollback') end}";
+    let mut host =
+        ScriptHost::load(&world, "scene", &sources(&[("wind.lua", source)]), None).unwrap();
+    host.update(&mut world, 0.1, ScriptTime::default());
+    assert_eq!(world.wind(), engine_scene::SceneWind::default());
+    assert!(
+        host.drain_events()
+            .iter()
+            .any(|event| event.level == ScriptEventLevel::Error)
+    );
+}
+
+#[test]
+fn lua_empty_wind_patch_is_a_noop_during_read_only_creation() {
+    let world = world(
+        "[[assets]]\npath='/wind.lua'\n[[objects]]\nid='wind'\n[[objects.lite_scripts]]\npath='/wind.lua'",
+    );
+    let before = world.wind();
+    let source = r#"
+local before = rve.scene.wind()
+rve.scene.set_wind({})
+assert(not pcall(rve.scene.set_wind, {strength=5}))
+local after = rve.scene.wind()
+for key, value in pairs(before) do assert(after[key] == value) end
+return {}
+"#;
+    let mut host =
+        ScriptHost::load(&world, "scene", &sources(&[("wind.lua", source)]), None).unwrap();
+    let errors: Vec<_> = host
+        .drain_events()
+        .into_iter()
+        .filter(|event| event.level == ScriptEventLevel::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(world.wind(), before);
+}

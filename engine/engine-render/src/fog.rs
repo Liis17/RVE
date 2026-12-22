@@ -476,6 +476,7 @@ mod tests {
         projection[2][3] = -1.0;
         projection[3][2] = near * far / (near - far);
         Frame {
+            wind: Default::default(),
             scene_time: 0.0,
             clear_color: [0.0; 4],
             camera: FrameCamera {

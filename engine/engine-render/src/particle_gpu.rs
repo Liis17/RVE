@@ -35,7 +35,7 @@ const PARTICLE_SORT_SHADER: &[u8] =
 
 /// Размер одной частицы в SSBO: три vec4.
 const PARTICLE_GPU_SIZE: u64 = 48;
-/// Push constants compute-стадий: максимум из spawn (112 Б) и sim (16 Б).
+/// Push constants compute-стадий: максимум из spawn (112 Б) и sim (64 Б).
 const PARTICLE_COMPUTE_PUSH_SIZE: u32 = 112;
 /// Push constants вершинного шейдера: диапазон слотов и флаг порядка.
 const PARTICLE_VERTEX_PUSH_SIZE: u32 = 32;
@@ -132,6 +132,8 @@ pub(crate) struct ParticlePipelines {
 
 /// Проход частиц в одном виде: работа по эмиттерам и пайплайны.
 pub(crate) struct ParticlePass<'a> {
+    pub(crate) wind: crate::terrain_foliage::Wind,
+    pub(crate) scene_time: f64,
     pub(crate) works: &'a [ParticleWork],
     pub(crate) pipelines: ParticlePipelines,
     pub(crate) frame_set: vk::DescriptorSet,
@@ -870,7 +872,16 @@ pub(crate) fn record_particles(
     }
     compute_barrier(device, command_buffer);
     for work in pass.works.iter().filter(|work| simulates(work)) {
+        let angle = pass.wind.direction.to_radians();
+        let phase = crate::terrain_foliage::wind::phase(pass.wind, pass.scene_time);
         let push = SimPushGpu {
+            wind: [
+                angle.sin(),
+                angle.cos(),
+                pass.wind.strength,
+                pass.wind.gust_strength,
+            ],
+            wind_time: [phase[0], phase[1], pass.wind.gust_frequency, 0.0],
             step: work.sim_step,
             draw_first: work.sim_first,
             draw_count: work.sim_count,

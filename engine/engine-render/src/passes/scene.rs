@@ -100,6 +100,36 @@ pub(crate) fn record_scene(
     // SAFETY: the barrier publishes the just-written cluster SSBO to the fragment shader reads.
     unsafe { device.cmd_pipeline_barrier2(command_buffer, &dependency) };
 
+    if !scene.terrain.scatter.is_empty() {
+        let mut stats = scene.stats.get();
+        for pass in &scene.terrain.scatter {
+            terrain_foliage::gpu::record(device, command_buffer, pass);
+            stats.foliage_candidates = stats.foliage_candidates.saturating_add(pass.completed[0]);
+            stats.foliage_dropped = stats.foliage_dropped.saturating_add(pass.completed[1]);
+        }
+        scene.stats.set(stats);
+        mark_pass(
+            device,
+            command_buffer,
+            scene.timestamps,
+            GpuPass::FoliageScatter,
+        );
+    }
+
+    if !scene.terrain.cull.is_empty() {
+        let mut stats = scene.stats.get();
+        for pass in &scene.terrain.cull {
+            terrain_foliage::cull_gpu::record(device, command_buffer, pass);
+            stats.foliage_instances = stats.foliage_instances.saturating_add(pass.completed);
+        }
+        scene.stats.set(stats);
+        mark_pass(
+            device,
+            command_buffer,
+            scene.timestamps,
+            GpuPass::FoliageCull,
+        );
+    }
     let (previous_stage, previous_access) = offscreen_previous_use(target.layout);
     let scene_barrier = vk::ImageMemoryBarrier2::default()
         .src_stage_mask(previous_stage)
@@ -465,7 +495,16 @@ pub(crate) fn record_scene(
     );
     // SAFETY: this matches the preceding cmd_begin_rendering call.
     unsafe { device.cmd_end_rendering(command_buffer) };
-    mark_pass(device, command_buffer, scene.timestamps, GpuPass::Opaque);
+    mark_pass(
+        device,
+        command_buffer,
+        scene.timestamps,
+        if scene.terrain.foliage.is_empty() {
+            GpuPass::Opaque
+        } else {
+            GpuPass::FoliageDraw
+        },
+    );
     if scene.skybox && scene.debug_view != DebugView::Overdraw {
         pipeline_barrier(
             device,
@@ -899,6 +938,17 @@ pub(crate) fn record_skybox(
 /// растеризуемую геометрию и проверку не использует.
 pub(crate) fn occlusion_culling_enabled(debug_view: DebugView, draws: &[DrawCommand]) -> bool {
     !draws.is_empty() && debug_view != DebugView::Overdraw
+}
+
+/// Depth prepass вида: его требуют AO (`planned`), occlusion culling и растительность.
+/// Alpha-test карточек дешевле пройти один раз в depth, чем освещать их overdraw.
+pub(crate) fn depth_prepass_enabled(
+    planned: bool,
+    occlusion: bool,
+    foliage: bool,
+    debug_view: DebugView,
+) -> bool {
+    planned || occlusion || (foliage && debug_view != DebugView::Overdraw)
 }
 
 /// Создаёт ресурсы occlusion culling цели при первом использовании и пишет входы кадра.

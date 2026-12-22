@@ -209,6 +209,7 @@ fn draw(renderer: &mut Renderer, ui: &[UiPrimitive<'_>]) -> Result<(), String> {
     ];
     let frame = Frame {
         scene_time: 0.0,
+        wind: Default::default(),
         clear_color: [0.0, 0.0, 0.0, 1.0],
         camera: FrameCamera {
             view: IDENTITY,

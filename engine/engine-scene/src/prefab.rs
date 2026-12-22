@@ -228,6 +228,7 @@ fn expand_with(
     };
     let flat = expander.flatten(document, skip_overrides)?;
     let expanded = SceneDocument {
+        wind: document.wind,
         assets: flat.assets,
         objects: flat.objects,
         instances: Vec::new(),
@@ -523,6 +524,7 @@ impl PrefabTemplate {
         read_text: &mut dyn FnMut(&VirtualPath) -> Result<String, String>,
     ) -> Result<Self, SceneError> {
         let document = SceneDocument {
+            wind: None,
             assets: vec![SceneAsset {
                 path: path.clone(),
                 archive: None,
@@ -1033,6 +1035,7 @@ impl Expander<'_, '_> {
         let flat = flat?;
         let flat_instance_roots = flat.instance_roots;
         let checked = SceneDocument {
+            wind: None,
             assets: flat.assets,
             objects: flat.objects,
             instances: Vec::new(),

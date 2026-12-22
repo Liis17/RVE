@@ -56,6 +56,9 @@ pub(crate) struct TerrainDrawBatch {
 }
 
 pub(crate) struct TerrainViewDraws {
+    pub(crate) foliage: Vec<terrain_foliage::card_gpu::Draw>,
+    pub(crate) scatter: Vec<terrain_foliage::gpu::ScatterPass>,
+    pub(crate) cull: Vec<terrain_foliage::cull_gpu::CullPass>,
     pub(crate) scene: Vec<TerrainDrawBatch>,
     pub(crate) directional_shadows: Vec<Vec<TerrainDrawBatch>>,
     pub(crate) local_shadows: Vec<Vec<TerrainDrawBatch>>,
@@ -66,14 +69,20 @@ pub(crate) struct TerrainViewDraws {
 }
 
 pub(crate) struct TerrainFrameSource<'frame, 'data> {
+    pub(crate) view: TemporalViewId,
+    pub(crate) previous_foliage: FoliageSnapshot,
     pub(crate) frame: &'frame Frame<'data>,
     pub(crate) local_shadow_matrices: &'frame [[[f32; 4]; 4]],
+    pub(crate) local_shadow_spheres: &'frame [([f32; 3], f32)],
     pub(crate) culling_padding: [f32; 2],
 }
 
 impl TerrainViewDraws {
     fn new(renderer: &Renderer) -> Result<Self, RenderError> {
         Ok(Self {
+            foliage: Vec::new(),
+            scatter: Vec::new(),
+            cull: Vec::new(),
             scene: Vec::new(),
             directional_shadows: Vec::new(),
             local_shadows: Vec::new(),
@@ -119,6 +128,8 @@ pub(crate) struct TerrainPipelines {
 }
 
 pub(crate) struct TerrainSystem {
+    pub(crate) cards: terrain_foliage::card_gpu::CardPipelines,
+    pub(crate) meshes: terrain_foliage::mesh_gpu::MeshPipelines,
     pub(crate) resources: Vec<Option<TerrainResource>>,
     pub(crate) set_layout: Option<vk::DescriptorSetLayout>,
     pub(crate) pipeline_layout: Option<vk::PipelineLayout>,
@@ -135,6 +146,8 @@ pub(crate) struct TerrainSystem {
 
 impl TerrainSystem {
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
+        self.cards.destroy(device);
+        self.meshes.destroy(device);
         self.pipelines.take().inspect(|pipelines| {
             for pipeline in [
                 pipelines.prepass,
@@ -164,6 +177,8 @@ impl TerrainSystem {
 impl Default for TerrainSystem {
     fn default() -> Self {
         Self {
+            cards: Default::default(),
+            meshes: Default::default(),
             resources: Vec::new(),
             set_layout: None,
             pipeline_layout: None,
@@ -194,6 +209,7 @@ pub(crate) struct TerrainLayerInfo {
 
 pub(crate) struct TerrainChunk {
     heights_q: Vec<i32>,
+    _foliage_masks: [[u64; 4]; 64],
     height_ranges: terrain::TerrainHeightPyramid,
     palette: [u8; TERRAIN_PALETTE_SLOTS],
     base: i32,
@@ -201,6 +217,8 @@ pub(crate) struct TerrainChunk {
 }
 
 pub(crate) struct TerrainResource {
+    _card_materials: Vec<(u8, GpuMaterial)>,
+    scatter: BTreeMap<(usize, TemporalViewId), terrain_foliage::gpu::ScatterBuffers>,
     // Descriptor sets must be freed before the images, samplers or buffers they reference.
     _descriptor_pool: OwnedDescriptorPool,
     pub(crate) descriptor_sets: Vec<vk::DescriptorSet>,
@@ -208,11 +226,14 @@ pub(crate) struct TerrainResource {
     pub(crate) chunk_normals: DeviceImage,
     pub(crate) chunk_weights_0: DeviceImage,
     pub(crate) chunk_weights_1: DeviceImage,
+    pub(crate) chunk_foliage: DeviceImage,
+    pub(crate) foliage_types: Vec<terrain_foliage::FoliageType>,
+    pub(crate) foliage_parts: Vec<[u32; 4]>,
     _layer_albedo: DeviceImage,
     _layer_normals: DeviceImage,
     _layer_heights: DeviceImage,
     _material_sampler: OwnedTerrainSampler,
-    _chunk_sampler: OwnedTerrainSampler,
+    pub(crate) _chunk_sampler: OwnedTerrainSampler,
     _layer_params: HostBuffer,
     pub(crate) chunk_tables: Vec<HostBuffer>,
     pub(crate) patch_tables: Vec<GrowingBuffer>,
@@ -224,6 +245,7 @@ pub(crate) struct TerrainResource {
     pub(crate) chunks: BTreeMap<[i32; 2], TerrainChunk>,
     pub(crate) slots: terrain::TerrainSlotPool,
     pub(crate) max_upload_serial: u64,
+    pub(crate) foliage_revision: u64,
     pub(crate) last_read_frame_serial: u64,
 }
 
@@ -497,12 +519,94 @@ fn write_terrain_patch_table_descriptor(
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }
 
+// Plan against stable view identities, including missing views so their buffers retire.
+fn scatter_resource_actions<T>(
+    buffers: &BTreeMap<(usize, TemporalViewId), T>,
+    slot: usize,
+    active: impl IntoIterator<Item = (TemporalViewId, bool)>,
+) -> Vec<(TemporalViewId, terrain_foliage::gpu::ResourceAction)> {
+    let mut views: BTreeMap<_, _> = buffers
+        .keys()
+        .filter(|key| key.0 == slot)
+        .map(|key| (key.1, false))
+        .collect();
+    views.extend(active);
+    views
+        .into_iter()
+        .map(|(view, drawable)| {
+            (
+                view,
+                terrain_foliage::gpu::resource_action(
+                    drawable,
+                    buffers.contains_key(&(slot, view)),
+                ),
+            )
+        })
+        .collect()
+}
+
 impl Renderer {
+    fn prepare_scatter_resources(
+        &mut self,
+        sources: &[TerrainFrameSource<'_, '_>],
+        slot: usize,
+    ) -> Result<(), RenderError> {
+        use terrain_foliage::gpu::{ResourceAction, ScatterBuffers};
+        for index in 0..self.terrains.resources.len() {
+            let Some(resource) = self.terrains.resources[index].as_ref() else {
+                continue;
+            };
+            let active = sources.iter().map(|source| {
+                (
+                    source.view,
+                    source.frame.terrains.iter().any(|t| t.id.0 == index)
+                        && !resource.chunks.is_empty()
+                        && resource
+                            .foliage_types
+                            .iter()
+                            .any(|t| t.kind.is_some() && t.density > 0.),
+                )
+            });
+            let actions = scatter_resource_actions(&resource.scatter, slot, active);
+            for (view, action) in actions {
+                let resource = self.terrains.resources[index]
+                    .as_ref()
+                    .expect("live terrain");
+                match action {
+                    ResourceAction::Create => {
+                        let buffers = ScatterBuffers::new(self, resource)?;
+                        self.terrains.resources[index]
+                            .as_mut()
+                            .expect("live terrain")
+                            .scatter
+                            .insert((slot, view), buffers);
+                    }
+                    ResourceAction::Retire => {
+                        let buffers = self.terrains.resources[index]
+                            .as_mut()
+                            .expect("live terrain")
+                            .scatter
+                            .remove(&(slot, view))
+                            .expect("existing scatter");
+                        self.retired
+                            .retire(RetiredResource::Scatter(Box::new(buffers)), 0);
+                    }
+                    ResourceAction::Reuse => {
+                        let _ = resource.scatter[&(slot, view)].set;
+                    }
+                    ResourceAction::None => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_terrain_views(
         &mut self,
         sources: &[TerrainFrameSource<'_, '_>],
         frame_slot: usize,
     ) -> Result<Vec<TerrainViewDraws>, RenderError> {
+        self.prepare_scatter_resources(sources, frame_slot)?;
         let resource_count = self.terrains.resources.len();
         self.terrains
             .patch_records
@@ -530,6 +634,8 @@ impl Renderer {
                     selected_patches,
                     visible_chunks,
                     visible_patches,
+                    cards,
+                    meshes,
                     ..
                 } = &mut self.terrains;
                 let resource_index = terrain_frame.id.0;
@@ -542,6 +648,152 @@ impl Renderer {
                         )
                     })?;
                 used_resources[resource_index] = true;
+                if let Some(buffers) = resource.scatter.get(&(frame_slot, source.view)) {
+                    buffers._card.update_wind(
+                        &resource.foliage_types,
+                        source.frame.wind,
+                        source.frame.scene_time,
+                        source.previous_foliage,
+                    )?;
+                    let chunks: Vec<_> = resource
+                        .chunks
+                        .iter()
+                        .map(|(coord, chunk)| terrain_foliage::TileSource {
+                            coord: *coord,
+                            masks: &chunk._foliage_masks,
+                            height_ranges: chunk.height_ranges.tile_ranges(),
+                        })
+                        .collect();
+                    let tiles = terrain_foliage::select_tiles_from_masks(
+                        &chunks,
+                        &resource.foliage_types,
+                        resource.cell_size,
+                        resource.height_step,
+                        terrain_frame.origin,
+                        source.frame.camera.position,
+                        source.frame.wind,
+                    );
+                    if !tiles.is_empty() {
+                        let mut bytes = Vec::with_capacity(tiles.len() * 32);
+                        for tile in &tiles {
+                            let chunk = &resource.chunks[&tile.coord];
+                            for word in [
+                                tile.coord[0] as u32,
+                                tile.coord[1] as u32,
+                                u32::from(tile.index),
+                                resource.record_table(tile.coord, chunk)?.layer,
+                                chunk.base as u32,
+                                0,
+                                0,
+                                0,
+                            ] {
+                                bytes.extend_from_slice(&word.to_ne_bytes());
+                            }
+                        }
+                        let origin = terrain_frame.origin;
+                        let eye = source.frame.camera.position;
+                        let push = terrain_foliage::scatter::PushConstants {
+                            origin_cell: [origin[0], origin[1], origin[2], resource.cell_size],
+                            eye_step: [eye[0], eye[1], eye[2], resource.height_step],
+                            counts: [tiles.len() as u32, 0, 0, 0],
+                        };
+                        view_draws
+                            .scatter
+                            .push(self.scatter_pipelines.pass(buffers, bytes, push)?);
+                        let main = terrain_foliage::Pass {
+                            view_projection: multiply_4x4(
+                                source.frame.camera.projection,
+                                source.frame.camera.view,
+                            ),
+                            shadow: false,
+                            light: None,
+                        };
+                        let mut passes = vec![main];
+                        for matrix in source.frame.shadow_cascades {
+                            passes.push(terrain_foliage::Pass {
+                                view_projection: *matrix,
+                                shadow: true,
+                                light: None,
+                            });
+                        }
+                        for (matrix, sphere) in source
+                            .local_shadow_matrices
+                            .iter()
+                            .zip(source.local_shadow_spheres)
+                        {
+                            passes.push(terrain_foliage::Pass {
+                                view_projection: *matrix,
+                                shadow: true,
+                                light: Some(*sphere),
+                            });
+                        }
+                        for ty in &resource.foliage_types {
+                            if ty.kind != Some(terrain_foliage::FoliageKind::Card) {
+                                continue;
+                            }
+                            let Some((_, material)) =
+                                resource._card_materials.iter().find(|(id, _)| *id == ty.id)
+                            else {
+                                continue;
+                            };
+                            view_draws.foliage.push(terrain_foliage::card_gpu::Draw {
+                                type_id: ty.id,
+                                casts_shadow: ty.casts_shadow,
+                                sun_count: source.frame.shadow_cascades.len(),
+                                local_count: source.local_shadow_matrices.len(),
+                                set: buffers._card._set,
+                                material: material.set,
+                                indirect: buffers.cull.buffers[5].buffer,
+                                part_count: resource.foliage_parts.len(),
+                                command_index: ty.id as usize,
+                                layout: cards.layout.unwrap(),
+                                pipelines: cards.pipelines.as_slice().try_into().unwrap(),
+                                vertices: cards.geometry[0].buffer,
+                                indices: cards.geometry[1].buffer,
+                            });
+                        }
+                        let mut command_index = 256;
+                        for ty in &resource.foliage_types {
+                            if ty.kind != Some(terrain_foliage::FoliageKind::Mesh) {
+                                continue;
+                            }
+                            for (mesh, material) in &ty.mesh_parts {
+                                let (mesh, material) = terrain_foliage::mesh::draw_part(
+                                    &self.meshes,
+                                    &self.materials,
+                                    *mesh,
+                                    *material,
+                                )?;
+                                view_draws.foliage.push(terrain_foliage::card_gpu::Draw {
+                                    type_id: ty.id,
+                                    casts_shadow: ty.casts_shadow,
+                                    sun_count: source.frame.shadow_cascades.len(),
+                                    local_count: source.local_shadow_matrices.len(),
+                                    set: buffers._card._set,
+                                    material: material.set,
+                                    indirect: buffers.cull.buffers[5].buffer,
+                                    part_count: resource.foliage_parts.len(),
+                                    command_index,
+                                    layout: meshes.layout.unwrap(),
+                                    pipelines: meshes.pipelines.as_slice().try_into().unwrap(),
+                                    vertices: mesh.vertex_buffer.buffer,
+                                    indices: mesh.index_buffer.buffer,
+                                });
+                                command_index += 1;
+                            }
+                        }
+                        view_draws.cull.push(self.cull_pipelines.pass(
+                            &buffers.cull,
+                            &tiles,
+                            &resource.foliage_types,
+                            &resource.foliage_parts,
+                            &passes,
+                            source.frame.wind,
+                            eye,
+                        )?);
+                    }
+                }
+
                 if resource.chunks.is_empty() {
                     continue;
                 }
@@ -831,12 +1083,26 @@ impl Renderer {
             chunk_range,
             desc.chunk_capacity,
         )?;
+        let chunk_foliage = DeviceImage::new_array_without_layer_views(
+            &instance,
+            &device,
+            self.physical_device,
+            vk::Extent2D {
+                width: 256,
+                height: 256,
+            },
+            vk::Format::R8G8_UINT,
+            chunk_usage,
+            chunk_range,
+            desc.chunk_capacity,
+        )?;
         self.clear_terrain_chunk_images(
             [
                 chunk_heights.image,
                 chunk_normals.image,
                 chunk_weights_0.image,
                 chunk_weights_1.image,
+                chunk_foliage.image,
             ],
             desc.chunk_capacity,
         )?;
@@ -1046,13 +1312,20 @@ impl Renderer {
                     .expect("patch table initialized"),
             )?;
         }
+        let mut foliage_types = desc.foliage_types.clone();
+        let foliage_parts = terrain_foliage::mesh::resolve(self, &mut foliage_types);
         let resource = TerrainResource {
+            _card_materials: terrain_foliage::card_gpu::materials(self, &desc.foliage_types)?,
             _descriptor_pool: descriptor_pool,
             descriptor_sets,
             chunk_heights,
             chunk_normals,
             chunk_weights_0,
             chunk_weights_1,
+            chunk_foliage,
+            foliage_types,
+            foliage_parts,
+            scatter: BTreeMap::new(),
             _layer_albedo: layer_albedo,
             _layer_normals: layer_normals,
             _layer_heights: layer_heights,
@@ -1072,6 +1345,7 @@ impl Renderer {
             chunks: BTreeMap::new(),
             slots: terrain::TerrainSlotPool::new(desc.chunk_capacity),
             max_upload_serial: 0,
+            foliage_revision: 0,
             last_read_frame_serial: 0,
         };
         self.terrains.resources.push(Some(resource));
@@ -1243,6 +1517,7 @@ impl Renderer {
                 *coord,
                 TerrainChunk {
                     heights_q: chunk.heights_q.to_vec(),
+                    _foliage_masks: terrain_foliage::tile_masks(chunk.foliage),
                     height_ranges,
                     palette: chunk.palette,
                     base,
@@ -1276,6 +1551,7 @@ impl Renderer {
             resource.chunk_normals.image,
             resource.chunk_weights_0.image,
             resource.chunk_weights_1.image,
+            resource.chunk_foliage.image,
         ];
         resource.slots.set_remove_group(
             removals,
@@ -1287,6 +1563,7 @@ impl Renderer {
                 Ok(())
             },
         )?;
+        resource.foliage_revision = resource.foliage_revision.wrapping_add(1);
         batch.cursor = end;
         resource.max_upload_serial = resource.max_upload_serial.max(serial);
         for coord in removals {
@@ -1307,6 +1584,7 @@ impl Renderer {
         terrain
             .slots
             .remove_group(removals, terrain.last_read_frame_serial)?;
+        terrain.foliage_revision = terrain.foliage_revision.wrapping_add(1);
         for coord in removals {
             terrain.chunks.remove(coord);
         }
@@ -1338,7 +1616,7 @@ impl Renderer {
 
     fn clear_terrain_chunk_images(
         &self,
-        images: [vk::Image; 4],
+        images: [vk::Image; 5],
         layers: u32,
     ) -> Result<(), RenderError> {
         let device = self.device()?;
@@ -1636,6 +1914,9 @@ fn validate_terrain_chunk_inputs(
     chunks: &[([i32; 2], TerrainChunkData<'_>)],
 ) -> Result<(), RenderError> {
     terrain::validate_chunk_group_parts(terrain.layers.len(), terrain.height_step, chunks)?;
+    for (_, chunk) in chunks {
+        terrain_foliage::validate_map(chunk.foliage, &terrain.foliage_types)?;
+    }
     let mut coordinates = Vec::with_capacity(chunks.len());
     for (coord, _) in chunks {
         coordinates.push(*coord);
@@ -1649,6 +1930,10 @@ fn validate_terrain_device_support(
     desc: &TerrainDesc<'_>,
 ) -> Result<(), RenderError> {
     let requirements = [
+        (
+            vk::Format::R8G8_UINT,
+            vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST,
+        ),
         (
             vk::Format::R16_UINT,
             vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST,
@@ -1690,6 +1975,12 @@ fn validate_terrain_device_support(
         validate_terrain_format_features(properties.optimal_tiling_features, required, format)?;
     }
     for (format, usage, layers, is_chunk) in [
+        (
+            vk::Format::R8G8_UINT,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            desc.chunk_capacity,
+            true,
+        ),
         (
             vk::Format::R16_UINT,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
@@ -1874,6 +2165,14 @@ fn pack_terrain_chunk(
     }
     target[layout.weights_0..layout.weights_0 + vertices * 4].copy_from_slice(chunk.weights[0]);
     target[layout.weights_1..layout.weights_1 + vertices * 4].copy_from_slice(chunk.weights[1]);
+    for (out, cell) in target[layout.foliage..layout.foliage + 256 * 256 * 2]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(chunk.foliage)
+    {
+        out.copy_from_slice(&[cell[0], if cell[0] == 255 { 0 } else { cell[1] }]);
+    }
 }
 
 fn append_pod<T>(bytes: &mut Vec<u8>, value: &T) {
@@ -1896,7 +2195,7 @@ fn validate_terrain_image_feature_helper_for_test(
 impl UploadBatch {
     fn record_terrain_chunk_copies(
         &self,
-        images: [vk::Image; 4],
+        images: [vk::Image; 5],
         slots: &[u32],
         layout: terrain::TerrainStagingLayout,
         group_offset: usize,
@@ -1908,14 +2207,23 @@ impl UploadBatch {
                 layout.normals,
                 layout.weights_0,
                 layout.weights_1,
+                layout.foliage,
             ];
-            for index in 0..4 {
+            for index in 0..5 {
                 let region = [vk::BufferImageCopy::default()
                     .buffer_offset((offset + offsets[index]) as u64)
                     .image_subresource(color_subresource_layers().base_array_layer(*slot))
                     .image_extent(vk::Extent3D {
-                        width: TERRAIN_CHUNK_EXTENT,
-                        height: TERRAIN_CHUNK_EXTENT,
+                        width: if index == 4 {
+                            256
+                        } else {
+                            TERRAIN_CHUNK_EXTENT
+                        },
+                        height: if index == 4 {
+                            256
+                        } else {
+                            TERRAIN_CHUNK_EXTENT
+                        },
                         depth: 1,
                     })];
                 unsafe {
@@ -1939,7 +2247,8 @@ impl UploadBatch {
                     vk::PipelineStageFlags2::COPY,
                     vk::AccessFlags2::TRANSFER_WRITE,
                     vk::PipelineStageFlags2::VERTEX_SHADER
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_SAMPLED_READ,
                 )
             });
@@ -1954,7 +2263,70 @@ impl UploadBatch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scatter_reordering_preserves_allocations_and_view_statistics() {
+        use super::*;
+        use std::rc::Rc;
+        use terrain_foliage::gpu::ResourceAction;
+        let scene = TemporalViewId::Viewport(ViewportId(7));
+        let preview = TemporalViewId::Viewport(ViewportId(9));
+        let allocation = Rc::new([123, 45, 67]); // delayed GPU counts
+        let mut buffers = BTreeMap::from([
+            ((0, scene), allocation.clone()),
+            ((0, preview), Rc::new([8, 9, 10])),
+            ((1, scene), Rc::new([99, 0, 0])),
+        ]);
+        for active in [
+            vec![(scene, true), (preview, true)],
+            vec![(preview, true), (scene, true)],
+            vec![(scene, true)],
+        ] {
+            for (view, action) in scatter_resource_actions(&buffers, 0, active) {
+                match action {
+                    ResourceAction::Reuse => {}
+                    ResourceAction::Retire => {
+                        buffers.remove(&(0, view));
+                    }
+                    _ => panic!("unexpected allocation for an existing view"),
+                }
+            }
+            assert!(Rc::ptr_eq(&buffers[&(0, scene)], &allocation));
+            assert_eq!(*buffers[&(0, scene)], [123, 45, 67]);
+            assert_eq!(*buffers[&(1, scene)], [99, 0, 0]);
+        }
+        assert!(!buffers.contains_key(&(0, preview)));
+    }
+
     use super::*;
+
+    #[test]
+    fn foliage_upload_normalizes_sentinel_and_keeps_rg8_order() {
+        let heights = vec![0; 259 * 259];
+        let weights = vec![0; 257 * 257 * 4];
+        let normals = vec![[0., 1., 0.]; 257 * 257];
+        let mut map = vec![[255, 200]; 256 * 256];
+        map[0] = [7, 180];
+        map[255] = [3, 99];
+        let data = TerrainChunkData {
+            heights_q: &heights,
+            palette: [255; 8],
+            weights: [&weights, &weights],
+            foliage: &map,
+        };
+        let layout = terrain::terrain_staging_layout();
+        let mut packed = vec![0; layout.chunk_stride];
+        pack_terrain_chunk(&mut packed, layout, &data, 0, &normals);
+        assert_eq!(
+            &packed[layout.foliage..layout.foliage + 4],
+            &[7, 180, 255, 0]
+        );
+        assert_eq!(
+            &packed[layout.foliage + 510..layout.foliage + 512],
+            &[3, 99]
+        );
+        assert_eq!(layout.foliage % 4, 0);
+        assert_eq!(layout.chunk_stride - layout.foliage, 128 * 1024);
+    }
 
     #[test]
     fn terrain_format_feature_check_reports_unsupported_before_gpu_creation() {

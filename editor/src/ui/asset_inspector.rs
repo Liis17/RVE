@@ -485,6 +485,15 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
                             remove_foliage = Some(foliage.id);
                         }
                     });
+                    foliage_fields(
+                        ui,
+                        state,
+                        path,
+                        foliage,
+                        &mut changed,
+                        &mut finished,
+                        &mut discrete_changed,
+                    );
                 });
             }
             if ui.button("Add Foliage Type").clicked()
@@ -536,6 +545,9 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
         }
         return;
     }
+    if let Err(error) = draft.desc.validate() {
+        ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+    }
     if changed {
         let committed = state.edit_scene(|scene| {
             scene.set_terrain_manifest_by_path(path, draft.desc.clone(), Some(&key))
@@ -556,6 +568,240 @@ pub(super) fn show_terrain_manifest(ui: &mut egui::Ui, state: &mut EditorState, 
         scene.end_continuous_edit_for(&key);
     }
     ui.ctx().data_mut(|data| data.insert_temp(draft_id, draft));
+}
+
+pub(super) fn set_foliage_kind(
+    value: &mut engine_terrain::TerrainFoliageType,
+    kind: Option<engine_terrain::TerrainFoliageKind>,
+) {
+    let previous = engine_terrain::TerrainFoliageType::with_kind(value.id, "", value.kind);
+    let defaults = engine_terrain::TerrainFoliageType::with_kind(value.id, "", kind);
+    let default_fade = value.fade_distance == value.max_distance * 0.1;
+    if value.max_distance == previous.max_distance {
+        value.max_distance = defaults.max_distance;
+    }
+    if default_fade {
+        value.fade_distance = value.max_distance * 0.1;
+    }
+    if value.casts_shadow == previous.casts_shadow {
+        value.casts_shadow = defaults.casts_shadow;
+    }
+    if value.wind_bend == previous.wind_bend {
+        value.wind_bend = defaults.wind_bend;
+    }
+    value.kind = kind;
+    value.texture = None;
+    value.model = None;
+    value.materials.clear();
+    value.alpha_cutoff = 0.5;
+    value.width = 1.0;
+    value.height = 1.0;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn foliage_fields(
+    ui: &mut egui::Ui,
+    state: &EditorState,
+    path: &str,
+    value: &mut engine_terrain::TerrainFoliageType,
+    changed: &mut bool,
+    finished: &mut bool,
+    discrete: &mut bool,
+) {
+    use engine_terrain::TerrainFoliageKind::{Card, Mesh};
+    let before = value.kind;
+    egui::ComboBox::from_id_salt("kind")
+        .selected_text(match value.kind {
+            None => "Not set",
+            Some(Card) => "Card",
+            Some(Mesh) => "Mesh",
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut value.kind, None, "Not set");
+            ui.selectable_value(&mut value.kind, Some(Card), "Card");
+            ui.selectable_value(&mut value.kind, Some(Mesh), "Mesh");
+        });
+    if before != value.kind {
+        set_foliage_kind(value, value.kind);
+        *changed = true;
+        *discrete = true;
+    }
+    if value.kind.is_none() {
+        ui.colored_label(ui.visuals().warn_fg_color, "Set kind to render this type");
+    }
+    let prefix = format!("{path}: foliage type {} ({}):", value.id, value.name);
+    if let Some(warning) = state
+        .log
+        .entries()
+        .rev()
+        .find(|e| e.message.starts_with(&prefix))
+    {
+        ui.colored_label(ui.visuals().warn_fg_color, &warning.message);
+    }
+    egui::Grid::new("foliage_fields")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Density");
+            let range = 0.0..=64.0;
+            let r = ui.add(
+                egui::DragValue::new(&mut value.density)
+                    .range(range)
+                    .speed(0.01),
+            );
+            note_terrain_response(&r, changed, finished);
+            ui.end_row();
+            ui.label("Scale Min");
+            let range = 0.01..=value.scale[1];
+            let r = ui.add(
+                egui::DragValue::new(&mut value.scale[0])
+                    .range(range)
+                    .speed(0.01),
+            );
+            note_terrain_response(&r, changed, finished);
+            ui.end_row();
+            ui.label("Scale Max");
+            let range = value.scale[0]..=100.0;
+            let r = ui.add(
+                egui::DragValue::new(&mut value.scale[1])
+                    .range(range)
+                    .speed(0.01),
+            );
+            note_terrain_response(&r, changed, finished);
+            ui.end_row();
+            ui.label("Align to Normal");
+            let range = 0.0..=1.0;
+            let r = ui.add(
+                egui::DragValue::new(&mut value.align_to_normal)
+                    .range(range)
+                    .speed(0.01),
+            );
+            note_terrain_response(&r, changed, finished);
+            ui.end_row();
+            ui.label("Max Distance");
+            let range = 1.0..=2000.0;
+            let r = ui.add(
+                egui::DragValue::new(&mut value.max_distance)
+                    .range(range)
+                    .speed(0.01),
+            );
+            note_terrain_response(&r, changed, finished);
+            ui.end_row();
+            ui.label("Fade Distance");
+            let range = 0.0..=value.max_distance;
+            let r = ui.add(
+                egui::DragValue::new(&mut value.fade_distance)
+                    .range(range)
+                    .speed(0.01),
+            );
+            note_terrain_response(&r, changed, finished);
+            ui.end_row();
+            ui.label("Wind Bend");
+            let range = 0.0..=4.0;
+            let r = ui.add(
+                egui::DragValue::new(&mut value.wind_bend)
+                    .range(range)
+                    .speed(0.01),
+            );
+            note_terrain_response(&r, changed, finished);
+            ui.end_row();
+            ui.label("Random Yaw");
+            if ui.checkbox(&mut value.random_yaw, "").changed() {
+                *changed = true;
+                *discrete = true;
+            }
+            ui.end_row();
+            ui.label("Casts Shadow");
+            if ui.checkbox(&mut value.casts_shadow, "").changed() {
+                *changed = true;
+                *discrete = true;
+            }
+            ui.end_row();
+            if value.kind == Some(Card) {
+                ui.label("Alpha Cutoff");
+                let r = ui.add(
+                    egui::DragValue::new(&mut value.alpha_cutoff)
+                        .range(0.0..=1.0)
+                        .speed(0.01),
+                );
+                note_terrain_response(&r, changed, finished);
+                ui.end_row();
+                ui.label("Width");
+                let r = ui.add(
+                    egui::DragValue::new(&mut value.width)
+                        .range(0.01..=20.0)
+                        .speed(0.01),
+                );
+                note_terrain_response(&r, changed, finished);
+                ui.end_row();
+                ui.label("Height");
+                let r = ui.add(
+                    egui::DragValue::new(&mut value.height)
+                        .range(0.01..=20.0)
+                        .speed(0.01),
+                );
+                note_terrain_response(&r, changed, finished);
+                ui.end_row();
+            }
+            let target = match value.kind {
+                Some(Card) => Some(("Texture", AssetKind::Texture, &mut value.texture)),
+                Some(Mesh) => Some(("Model", AssetKind::Model, &mut value.model)),
+                None => None,
+            };
+            if let Some((label, kind, target)) = target {
+                ui.label(label);
+                if let Some(selected) = super::inspector::asset_picker(
+                    ui,
+                    label,
+                    target.as_deref().unwrap_or("None"),
+                    &state.assets_of_kind(kind),
+                ) {
+                    *target = Some(selected);
+                    *changed = true;
+                    *discrete = true;
+                }
+                ui.end_row();
+            }
+            if value.kind == Some(Mesh) {
+                let options = state.assets_of_kind(AssetKind::Material);
+                let mut remove = None;
+                for (part, material) in value.materials.iter_mut().enumerate() {
+                    ui.label(format!("Material Part {part}"));
+                    ui.horizontal(|ui| {
+                        if let Some(selected) = super::inspector::asset_picker(
+                            ui,
+                            &format!("material_{part}"),
+                            material,
+                            &options,
+                        ) {
+                            *material = selected;
+                            *changed = true;
+                            *discrete = true;
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(part);
+                        }
+                    });
+                    ui.end_row();
+                }
+                if let Some(part) = remove {
+                    value.materials.remove(part);
+                    *changed = true;
+                    *discrete = true;
+                }
+                ui.label("Materials");
+                ui.menu_button("Add Part Material", |ui| {
+                    for option in &options {
+                        if ui.button(option).clicked() {
+                            value.materials.push(option.clone());
+                            *changed = true;
+                            *discrete = true;
+                            ui.close();
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
 }
 
 fn note_terrain_response(response: &egui::Response, changed: &mut bool, finished: &mut bool) {

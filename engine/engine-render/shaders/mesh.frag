@@ -1027,6 +1027,12 @@ void surface(inout Surface s) { }
 // CUSTOM_SURFACE_INSERTION_POINT
 
 void main() {
+#ifdef FOLIAGE_MESH
+    if (!foliage_coverage(1.0, in_foliage_distance, in_foliage_stable_id, in_foliage_type)) discard;
+#endif
+#ifdef FOLIAGE_CARD
+    if (!foliage_coverage(in_foliage_alpha, in_foliage_distance, in_foliage_stable_id, in_foliage_type)) discard;
+#endif
     int debug_view = int(frame.render_params.w + 0.5);
     if (debug_view == 3) {
         out_color = vec4(1.0, 0.0, 0.0, 1.0);
@@ -1040,7 +1046,14 @@ void main() {
 #endif
     Surface surface_data = rve_default_surface();
     surface(surface_data);
+#ifdef FOLIAGE_CARD
+    surface_data.normal = normalize(in_normal);
+    surface_data.geometric_normal = surface_data.normal;
+#endif
     float surface_alpha = surface_data.opacity;
+#ifdef FOLIAGE_MESH
+    if (material.alpha_parameters.z > 0.5 && material.alpha_parameters.z < 1.5 && surface_alpha < material.alpha_parameters.y) discard;
+#endif
 #ifdef ALPHA_MASK
     if (surface_alpha < material.alpha_parameters.y) {
         discard;

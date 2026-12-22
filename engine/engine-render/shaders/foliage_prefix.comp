@@ -1,0 +1,17 @@
+#version 450
+// FOLIAGE_SHARED
+layout(local_size_x=1) in;
+void main() {
+    uint total=0u, dropped=0u, truncated=0u;
+    for (uint t=0u; t<min(push.counts.x,FOLIAGE_MAX_TILES); ++t) {
+        uint n = ranges.values[t].z;
+        uint admitted = 0u;
+        if (truncated == 0u && n <= FOLIAGE_BUDGET-total) admitted=n;
+        else truncated=1u;
+        ranges.values[t].xy = uvec2(total,admitted);
+        total += admitted;
+        uint lost=n-admitted;
+        dropped += min(lost,0xffffffffu-dropped);
+    }
+    counters.value=uvec4(total,dropped,truncated,0u);
+}

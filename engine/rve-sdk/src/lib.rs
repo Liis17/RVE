@@ -7,6 +7,8 @@ pub mod abi;
 mod components;
 mod math;
 mod platform;
+/// Call-scoped runtime scene API (ABI 35).
+pub mod scene;
 
 /// Version of this SDK crate, as declared in its `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -2143,6 +2145,11 @@ impl<'a> Context<'a> {
         };
         // SAFETY: the host context is valid for the duration of this guest callback.
         unsafe { callback(self.host.call_ctx()) }
+    }
+
+    /// Returns call-scoped runtime scene access (ABI 35).
+    pub fn scene(&self) -> scene::Scene<'_> {
+        scene::Scene { host: self.host }
     }
 
     /// Returns the name of the current scene, or `None` if the host does not report one.

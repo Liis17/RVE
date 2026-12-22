@@ -226,6 +226,7 @@ pub(crate) fn make_snapshot(
         terrains,
         particle_commands: Vec::new(),
         sim_time: 0.0,
+        wind: engine_scene_render::scene_wind(world.wind()),
         joint_palettes,
         ui: empty_paint(),
         object_motion,

@@ -1245,6 +1245,59 @@ fn record_terrain_dependencies(
         )?;
     }
 
+    for foliage in &terrain.desc().foliage_types {
+        for (source, extension) in foliage
+            .texture
+            .iter()
+            .map(|p| (p, "png"))
+            .chain(foliage.model.iter().map(|p| (p, "fbx")))
+            .chain(foliage.materials.iter().map(|p| (p, "rvemat")))
+        {
+            let dependency = VirtualPath::parse(source).map_err(|error| {
+                BuildError::input(format!(
+                    "манифест тирейна /{path}, тип растительности {}: {error}",
+                    foliage.id
+                ))
+            })?;
+            if !extension_is(dependency.as_str(), extension) {
+                return Err(BuildError::input(format!(
+                    "манифест тирейна /{path}, тип растительности {}: /{dependency} должен иметь расширение .{extension}",
+                    foliage.id
+                )));
+            }
+            if extension == "png" {
+                sources
+                    .assets
+                    .load_texture(&format!("/{dependency}"))
+                    .map_err(|error| {
+                        asset_error(&format!("растительность /{path}, PNG /{dependency}"), error)
+                    })?;
+            }
+            note_dependency(
+                walk.trace.as_deref_mut(),
+                owner,
+                path,
+                &dependency,
+                "ресурс растительности тирейна",
+            );
+            record_asset_recursive(
+                usages,
+                sources,
+                &dependency,
+                owner,
+                list_archive,
+                visited,
+                walk,
+            )
+            .map_err(|error| {
+                error.context(format!(
+                    "растительность /{path}, тип {} → /{dependency}",
+                    foliage.id
+                ))
+            })?;
+        }
+    }
+
     let mut layer_paths = BTreeSet::new();
     for layer in &terrain.desc().layers {
         for texture in [
@@ -2856,6 +2909,10 @@ mod demo_game_tests {
         let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/demo-game");
         let build = prepare_project(Path::new(demo)).unwrap();
 
+        for resource in ["/terrain/hills.layers/grass.png", "/models/bush.fbx"] {
+            assert!(build.files.contains_key(&path(resource)), "{resource}");
+            assert_eq!(build.assignments[&path(resource)], "scene-terrain");
+        }
         // Быстрые префабы объявлены только в physics.rvescene, поэтому живут в её архиве.
         for prefab in [
             "/prefabs/bullet.rveprefab",

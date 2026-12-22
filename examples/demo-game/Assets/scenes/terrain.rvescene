@@ -1,3 +1,9 @@
+[wind]
+direction = 65.0
+strength = 3.0
+gust_strength = 0.35
+gust_frequency = 0.4
+
 # Four chunks at 0.25 m spacing. Gentle ramp: x=-6, z=-8 (20 degrees).
 # Steep ramp: x=6, z=-8 (60 degrees). Seams: world x=0 and z=0.
 

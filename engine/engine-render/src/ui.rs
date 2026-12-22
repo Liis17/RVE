@@ -22,7 +22,7 @@ pub struct UiVertex {
 pub struct UiTextureId(pub(crate) usize);
 
 /// Идентификатор viewport target; после освобождения значение не используется повторно.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
 pub struct ViewportId(pub(crate) usize);
 
 /// Изображение, которым закрашиваются треугольники примитива.

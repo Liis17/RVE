@@ -424,6 +424,7 @@ pub(crate) struct ScriptTransaction {
     time_scale: Rc<Cell<f32>>,
     pending_timeline: Vec<TimelineOp>,
     pending_time_scale: Option<f32>,
+    pending_wind: Option<engine_scene::SceneWind>,
     frame_time: crate::types::ScriptFrameTime,
     #[cfg(test)]
     peak_pending_bytes: usize,
@@ -551,6 +552,21 @@ impl ScriptTransaction {
 
     pub(crate) fn set_fixed_update_dt(&mut self, dt: Option<f32>) {
         self.physics_fixed_dt = dt;
+    }
+
+    pub(crate) fn wind(&self) -> Result<engine_scene::SceneWind, String> {
+        self.pending_wind
+            .or_else(|| self.world().map(World::wind))
+            .ok_or_else(|| "scene wind requires an active world".to_owned())
+    }
+
+    pub(crate) fn stage_wind(&mut self, wind: engine_scene::SceneWind) -> Result<(), String> {
+        self.require_writable("scene wind changes")?;
+        self.pending_wind = Some(
+            wind.validated("script")
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(())
     }
 
     pub(crate) fn time_scale(&self) -> f32 {
@@ -864,6 +880,7 @@ impl Default for ScriptTransaction {
             time_scale: Rc::new(Cell::new(1.0)),
             pending_timeline: Vec::with_capacity(4),
             pending_time_scale: None,
+            pending_wind: None,
             frame_time: crate::types::ScriptFrameTime::default(),
             #[cfg(test)]
             peak_pending_bytes: 0,
@@ -1145,6 +1162,7 @@ impl ScriptTransaction {
         self.pending_save_flush = false;
         self.pending_timeline.clear();
         self.pending_time_scale = None;
+        self.pending_wind = None;
         self.pending_spawns.clear();
         self.pending_destroys.clear();
         self.pending_prefab_requests.clear();
@@ -3771,6 +3789,9 @@ impl ScriptTransaction {
         }
         self.pending_bytes = 0;
         self.overflowed_messages = 0;
+        if let Some(wind) = self.pending_wind.take() {
+            world.set_wind(wind).expect("staged wind was validated");
+        }
         if let Some(scale) = self.pending_time_scale.take() {
             self.time_scale.set(scale);
         }
@@ -3927,6 +3948,7 @@ impl ScriptTransaction {
         self.pending_save_flush = false;
         self.pending_timeline.clear();
         self.pending_time_scale = None;
+        self.pending_wind = None;
         self.pending_transforms.clear();
         self.pending_camera_settings.clear();
         self.pending_post_process.clear();
