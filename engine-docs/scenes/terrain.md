@@ -47,14 +47,26 @@ Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so ne
 | `max_distance` | number | card: 80, mesh: 300 | Finite 1-2000 metres |
 | `fade_distance` | number | 10% of max_distance | Finite 0-max_distance metres |
 | `casts_shadow` | bool | card: false, mesh: true | Shadow participation |
-| `wind_bend` | number | card: 1, mesh: 0.3 | Finite 0-4 |
+| `wind_bend` | number | card: 1, mesh: 0.3 | Finite 0-4; dimensionless wind response (see below) |
 | `texture` | path | required for card | Card only; PNG with sRGB color and alpha |
 | `alpha_cutoff` | number | 0.5 | Card only; finite 0-1 |
 | `width, height` | number | 1 | Card only; finite 0.01-20 metres |
 | `model` | path | required for mesh | Mesh only; FBX |
 | `materials` | path array | [] | Mesh only; .rvemat overrides per model part |
 
-Paths are validated as virtual paths without loading resources. Unknown fields, incompatible fields, missing required paths and invalid ranges reject the manifest with a type and field error. Default values are omitted when saving. Foliage rendering and resource loading are not yet implemented.
+Paths are validated as virtual paths without loading resources. Unknown fields, incompatible fields, missing required paths and invalid ranges reject the manifest with a type and field error. Default values are omitted when saving.
+
+Wind bends foliage in the scene wind direction. With effective gust strength `S`, the
+horizontal tip offset is `0.5 * H * R / (1 + R)`, where `R = wind_bend * S`
+and `H` is the scaled card height or mesh bounding-box height. Interior vertices
+use squared normalized height. The base stays fixed; vertical coordinates stay
+unchanged. The offset stays below half the instance height even at maximum wind.
+All depth, lighting and shadow passes use the same deformation.
+
+For example, a 1 m card with `wind_bend = 1` in steady 1 m/s wind has a
+0.25 m tip offset. A 0.6 m card with `wind_bend = 0.8` in steady 3 m/s wind
+has about 0.212 m tip offset; instance scale multiplies both height and offset.
+Zero wind or zero bend leaves foliage unchanged.
 
 ### `[render]`
 

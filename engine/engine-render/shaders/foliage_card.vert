@@ -51,8 +51,8 @@ void main() {
     CardType previous_type = ty;
     previous_type.wind = ty.previous_wind;
     previous_type.wind_shape.xy = ty.previous_time.xy;
-    previous_world.xyz += foliage_wind(previous_type, inst.position, in_position.y);
-    world.xyz += foliage_wind(ty, inst.position, in_position.y);
+    previous_world.xyz += foliage_wind(previous_type, inst.position, in_position.y, ty.shape.y * inst.scale);
+    world.xyz += foliage_wind(ty, inst.position, in_position.y, ty.shape.y * inst.scale);
     out_current_clip=frame.view_projection*world;
     out_previous_clip=frame.previous_view_projection*previous_world;
 #ifdef SHADOW

@@ -554,8 +554,8 @@ mod foliage_history_tests {
             gust_strength: 1.,
             ..Default::default()
         };
-        let current = terrain_foliage::wind::displacement(wind, 100., [3., 0., -9.], 4., 1.);
-        let previous = terrain_foliage::wind::displacement(wind, 1., [3., 0., -9.], 4., 1.);
+        let current = terrain_foliage::wind::displacement(wind, 100., [3., 0., -9.], 4., 1., 1.);
+        let previous = terrain_foliage::wind::displacement(wind, 1., [3., 0., -9.], 4., 1., 1.);
         assert_eq!(
             std::array::from_fn::<_, 3, _>(|i| current[i] - previous[i]),
             [0.; 3]

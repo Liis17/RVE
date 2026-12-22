@@ -151,8 +151,14 @@ pub fn radius(ty: &FoliageType, wind: Wind) -> f32 {
                 .powi(2)
         })
         .sum();
+    let response = ty.wind_bend * wind.strength * (1. + wind.gust_strength);
+    let height = if ty.kind == Some(FoliageKind::Mesh) {
+        ty.local_bounds[1][1] - ty.local_bounds[0][1]
+    } else {
+        ty.height
+    };
     extent.sqrt() * ty.scale[1] * (1. + ty.align_to_normal)
-        + ty.wind_bend * wind.strength * (1. + wind.gust_strength)
+        + 0.5 * height * ty.scale[1] * response / (1. + response)
 }
 /// Published chunk input for tile selection. The foliage map stays on the GPU;
 /// only its 64 type masks and the height range of each tile are needed here.

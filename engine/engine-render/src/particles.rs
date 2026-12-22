@@ -474,7 +474,8 @@ pub fn particle_motion_step(
     step: f32,
 ) -> ([f32; 3], [f32; 3]) {
     let acceleration = if desc.wind_influence > 0.0 {
-        crate::terrain_foliage::wind::displacement(wind, time, position, desc.wind_influence, 1.0)
+        crate::terrain_foliage::wind::velocity(wind, time, position)
+            .map(|v| v * desc.wind_influence)
     } else {
         [0.; 3]
     };
