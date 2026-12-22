@@ -11,4 +11,4 @@ pub use settings::*;
 pub(crate) use settings::{image_size, range};
 
 mod erosion;
-pub use erosion::{Coarse, ITERATION_RADIUS, Plan, Tile, prepare};
+pub use erosion::{Coarse, Draft, ITERATION_RADIUS, Plan, Tile, prepare};

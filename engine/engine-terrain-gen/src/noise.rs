@@ -30,15 +30,19 @@ impl Noise {
         let mut sum = 0.0;
         let mut total = 0.0;
         let mut weight = 1.0;
+        let mut frequency = self.cell_size / s.feature_size;
         for i in 0..s.octaves {
             let seed = self.seed.wrapping_add(u32::from(i));
             let ox = (hash(seed, 71, 19) & 65535) as f64 / 1024.0;
             let oz = (hash(seed, 23, 97) & 65535) as f64 / 1024.0;
             let n = gradient(seed, x + ox, z + oz);
-            let ridge = 1.0 - 2.0 * n.abs();
+            // Round the ridge over at least six full-resolution vertices per octave.
+            let epsilon = 6.0 * frequency * (1.0 + s.warp);
+            let ridge = 1.0 - 2.0 * ((n * n + epsilon * epsilon).sqrt() - epsilon);
             sum += (n + (ridge - n) * s.ridges) * weight;
             total += weight;
             weight *= s.roughness;
+            frequency *= 2.0;
             x *= 2.0;
             z *= 2.0;
         }
@@ -116,6 +120,31 @@ fn gradient(seed: u32, x: f64, z: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::*;
+    #[test]
+    fn rounded_ridges_have_bounded_curvature() {
+        let n = Noise::new(
+            NoiseSettings {
+                ridges: 1.0,
+                warp: 0.0,
+                octaves: 1,
+                amplitude: 1.0,
+                feature_size: 800.0,
+                ..Default::default()
+            },
+            42,
+            1.0,
+        )
+        .unwrap();
+        let mut hash = 0u64;
+        for z in (-800..800).step_by(31) {
+            for x in -800..800 {
+                let h = n.height(x, z);
+                assert!((n.height(x - 1, z) - 2.0 * h + n.height(x + 1, z)).abs() < 0.0005);
+                hash = hash.wrapping_mul(31).wrapping_add(h.to_bits());
+            }
+        }
+        assert_eq!(hash, 5674111263076159193);
+    }
     #[test]
     fn feature_grid_is_not_constant() {
         let settings = NoiseSettings {

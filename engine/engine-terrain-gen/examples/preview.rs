@@ -38,7 +38,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel = AtomicBool::new(false);
     let threads = std::thread::available_parallelism()?.get();
     let start = Instant::now();
-    let coarse = p.coarse(threads, |_| {}, &cancel)?;
+    let draft = p.draft(threads, |_| {}, &cancel)?;
+    eprintln!("draft: {:.3}s", start.elapsed().as_secs_f64());
+    let coarse = p.continue_coarse(draft, threads, |_| {}, &cancel)?;
     let size = coarse.size();
     let mut flat = 0;
     for z in 1..size[1] - 1 {

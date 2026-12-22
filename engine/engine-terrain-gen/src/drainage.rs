@@ -43,7 +43,6 @@ fn hash(mut x: u64) -> u64 {
     x.wrapping_mul(0x94d049bb133111eb) ^ (x >> 31)
 }
 pub(super) fn route(f: &Field) -> Drainage {
-    let start = std::time::Instant::now();
     let n = f.h.len();
     let w = f.size[0];
     let mut d = Drainage {
@@ -61,7 +60,6 @@ pub(super) fn route(f: &Field) -> Drainage {
             heap.push(Reverse((key(f.h[i]), key(f.h[i]), i)));
         }
     }
-    let flood = std::time::Instant::now();
     while let Some(Reverse((_, _, i))) = heap.pop() {
         rank[i] = d.order.len();
         d.order.push(i);
@@ -74,7 +72,6 @@ pub(super) fn route(f: &Field) -> Drainage {
             }
         });
     }
-    let heap_time = flood.elapsed();
     for &i in &d.order {
         if d.receiver[i] == i {
             continue;
@@ -99,18 +96,9 @@ pub(super) fn route(f: &Field) -> Drainage {
             d.area[j] += d.area[i];
         }
     }
-    if std::env::var_os("RVE_EROSION_PROFILE").is_some() {
-        eprintln!(
-            "route step={} heap={:?} total={:?}",
-            f.step,
-            heap_time,
-            start.elapsed()
-        );
-    }
     d
 }
 pub(super) fn erode(f: &mut Field, s: &ErosionSettings, cell: f32, d: &Drainage) -> [f64; 2] {
-    let incision = std::time::Instant::now();
     let distance = cell * f.step as f32;
     // Cut spill barriers along the acyclic receiver graph, never fill a basin
     // with material that has not actually arrived from upstream.
@@ -193,8 +181,6 @@ pub(super) fn erode(f: &mut Field, s: &ErosionSettings, cell: f32, d: &Drainage)
         f.h[i] += deposit;
         sediment[j] += sediment[i] - deposit;
     }
-    let cut_time = incision.elapsed();
-    let hillslope = std::time::Instant::now();
     let talus = tan_degrees(s.talus_angle as f32) * distance;
     for i in 0..f.h.len() {
         let mut change = 0.0;
@@ -208,14 +194,6 @@ pub(super) fn erode(f: &mut Field, s: &ErosionSettings, cell: f32, d: &Drainage)
         f.b[i] = f.h[i] + change;
     }
     std::mem::swap(&mut f.h, &mut f.b);
-    if std::env::var_os("RVE_EROSION_PROFILE").is_some() {
-        eprintln!(
-            "profile step={} erode={:?} hillslope={:?}",
-            f.step,
-            cut_time,
-            hillslope.elapsed()
-        );
-    }
     budget
 }
 #[cfg(test)]

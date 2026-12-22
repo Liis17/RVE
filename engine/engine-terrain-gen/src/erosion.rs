@@ -23,6 +23,22 @@ pub struct Plan {
 pub struct Coarse {
     field: Field,
 }
+/// Completed step-sixteen draft. Continue only with the originating Plan.
+pub struct Draft {
+    field: Field,
+}
+impl Draft {
+    pub fn size(&self) -> [usize; 2] {
+        self.field.size
+    }
+    pub fn step(&self) -> i64 {
+        self.field.step
+    }
+    /// Heights relative to Plan::height_offset.
+    pub fn heights(&self) -> &[f32] {
+        &self.field.h
+    }
+}
 /// Row-major quantized vertices, including one vertex around the chunk rectangle.
 pub struct Tile {
     pub origin: [i64; 2],
@@ -104,7 +120,6 @@ impl Plan {
         [k, k, k.div_ceil(8)]
     }
     fn initialize(&self, lo: [i64; 2], hi: [i64; 2], step: i64, parent: Option<&Field>) -> Field {
-        let start = std::time::Instant::now();
         let mut f = Field::new(lo, hi, step);
         let width = f.size[0];
         rows(
@@ -117,9 +132,6 @@ impl Plan {
                 self.base(gx, gz) + parent.map_or(0.0, |p| p.sample(gx, gz, |j| p.a[j]))
             },
         );
-        if std::env::var_os("RVE_EROSION_PROFILE").is_some() {
-            eprintln!("initialize step={step} total={:?}", start.elapsed());
-        }
         f
     }
     fn run(
@@ -163,6 +175,9 @@ impl Plan {
             let (x, z) = f.position(i);
             f.a[i] = f.h[i] - self.base(x, z);
         }
+        if f.step == 4 {
+            f.smooth_delta();
+        }
         Ok(())
     }
     pub fn coarse(
@@ -171,22 +186,50 @@ impl Plan {
         mut progress: impl FnMut(f32),
         cancel: &AtomicBool,
     ) -> Result<Coarse, Error> {
+        let draft = self.draft(threads, |p| progress(p * 0.5), cancel)?;
+        self.continue_coarse(draft, threads, |p| progress(0.5 + p * 0.5), cancel)
+    }
+    /// Compute only step sixteen, with cancellation and per-iteration progress.
+    pub fn draft(
+        &self,
+        threads: usize,
+        mut progress: impl FnMut(f32),
+        cancel: &AtomicBool,
+    ) -> Result<Draft, Error> {
         check(cancel)?;
         let (lo, hi) = self.bounds();
-        let k = self.iterations();
-        let mut a = self.initialize(lo, hi, 16, None);
-        self.run(&mut a, k[0], threads, &mut |p| progress(p * 0.5), cancel)?;
-        let mut b = self.initialize(lo, hi, 4, Some(&a));
-        drop(a);
+        let mut field = self.initialize(lo, hi, 16, None);
         self.run(
-            &mut b,
-            k[1],
+            &mut field,
+            self.iterations()[0],
             threads,
-            &mut |p| progress(0.5 + p * 0.5),
+            &mut progress,
             cancel,
         )?;
         progress(1.0);
-        Ok(Coarse { field: b })
+        Ok(Draft { field })
+    }
+    /// Consume this plan's draft and compute step four without repeating step sixteen.
+    pub fn continue_coarse(
+        &self,
+        draft: Draft,
+        threads: usize,
+        mut progress: impl FnMut(f32),
+        cancel: &AtomicBool,
+    ) -> Result<Coarse, Error> {
+        check(cancel)?;
+        let (lo, hi) = self.bounds();
+        let mut field = self.initialize(lo, hi, 4, Some(&draft.field));
+        drop(draft);
+        self.run(
+            &mut field,
+            self.iterations()[1],
+            threads,
+            &mut progress,
+            cancel,
+        )?;
+        progress(1.0);
+        Ok(Coarse { field })
     }
     /// `chunks` must be contained in the prepared grid. Internally uses eight-chunk windows.
     pub fn tile(
@@ -353,13 +396,47 @@ impl Field {
         for (r, row) in rows.iter_mut().enumerate() {
             let mut v = [0.0; 4];
             for (c, out) in v.iter_mut().enumerate() {
-                let x = (ix + c as i64 - 1).clamp(0, self.size[0] as i64 - 1) as usize;
-                let z = (iz + r as i64 - 1).clamp(0, self.size[1] as i64 - 1) as usize;
-                *out = value(z * self.size[0] + x);
+                *out = self.extended(ix + c as i64 - 1, iz + r as i64 - 1, &value);
             }
             *row = cubic(v, tx);
         }
         cubic(rows, tz)
+    }
+    // Linear edge continuation keeps affine deltas unchanged at level boundaries.
+    fn extended(&self, x: i64, z: i64, value: &impl Fn(usize) -> f32) -> f32 {
+        let w = self.size[0];
+        let h = self.size[1];
+        let row = |z: usize| {
+            if x < 0 {
+                2.0 * value(z * w) - value(z * w + 1)
+            } else if x >= w as i64 {
+                2.0 * value(z * w + w - 1) - value(z * w + w - 2)
+            } else {
+                value(z * w + x as usize)
+            }
+        };
+        if z < 0 {
+            2.0 * row(0) - row(1)
+        } else if z >= h as i64 {
+            2.0 * row(h - 1) - row(h - 2)
+        } else {
+            row(z as usize)
+        }
+    }
+    fn smooth_delta(&mut self) {
+        for i in 0..self.a.len() {
+            let x = i % self.size[0];
+            let z = i / self.size[0];
+            let mut sum = 0.0;
+            for dz in -1i64..=1 {
+                for dx in -1i64..=1 {
+                    let weight = if dx == 0 { 4.0 } else { 1.0 } * if dz == 0 { 4.0 } else { 1.0 };
+                    sum += self.extended(x as i64 + dx, z as i64 + dz, &|i| self.a[i]) * weight;
+                }
+            }
+            self.b[i] = sum / 36.0;
+        }
+        std::mem::swap(&mut self.a, &mut self.b);
     }
     fn iterate(&mut self, s: &ErosionSettings, cell: f32, threads: usize) {
         let rain = s.rain as f32 * 0.04;
@@ -459,11 +536,13 @@ fn rows(out: &mut [f32], width: usize, threads: usize, f: impl Fn(usize) -> f32 
     });
 }
 fn cubic(v: [f32; 4], t: f32) -> f32 {
-    v[1] + 0.5
-        * t
-        * (v[2] - v[0]
-            + t * (2.0 * v[0] - 5.0 * v[1] + 4.0 * v[2] - v[3]
-                + t * (3.0 * (v[1] - v[2]) + v[3] - v[0])))
+    // Cubic B-spline: nonnegative weights suppress unresolved one-cell incisions.
+    let u = 1.0 - t;
+    (u * u * u * v[0]
+        + (4.0 - 6.0 * t * t + 3.0 * t * t * t) * v[1]
+        + (1.0 + 3.0 * t + 3.0 * t * t - 3.0 * t * t * t) * v[2]
+        + t * t * t * v[3])
+        / 6.0
 }
 // Lambert's continued fraction for tan(x), evaluated through x^2/19.
 // On 5..85 degrees its relative error is below 2e-6 (see test).
@@ -494,6 +573,81 @@ mod tests {
             .chain(&f.sediment)
             .flat_map(|x| [x.to_bits()])
             .collect()
+    }
+    #[test]
+    fn spline_preserves_affine_fields_and_smooths_diagonal_channel() {
+        let mut f = Field::new([0, 0], [64, 64], 4);
+        for i in 0..f.a.len() {
+            let (x, z) = f.position(i);
+            f.a[i] = 7.0 + x as f32 * 0.25 - z as f32 * 0.5;
+        }
+        f.smooth_delta();
+        for z in 0..=64 {
+            for x in 0..=64 {
+                let sample = f.sample(x, z, |i| f.a[i]);
+                assert!((sample - (7.0 + x as f32 * 0.25 - z as f32 * 0.5)).abs() < 0.00001);
+            }
+        }
+        let channel = |i: usize| {
+            let (x, z) = (i % 17, i / 17);
+            if x == z { -1.0 } else { 0.0 }
+        };
+        for i in 0..f.a.len() {
+            let value = channel(i);
+            f.a[i] = value;
+        }
+        f.smooth_delta();
+        let samples: Vec<_> = (16..=20).map(|x| f.sample(x, x, |i| f.a[i])).collect();
+        // Catmull-Rom oscillates from -1 to -0.641 at mid-cell (36% beads).
+        let min = samples.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = samples.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!((max - min) / min.abs() < 0.05);
+    }
+    #[test]
+    fn draft_resume_and_cancellation() {
+        let p = prepare(
+            GeneratorSettings {
+                grid: Some(Grid {
+                    origin: [-1, 0],
+                    size: [1, 1],
+                }),
+                ..Default::default()
+            },
+            TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+                0,
+                "ground",
+                "ground.png",
+            )]),
+            None,
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let draft = p.draft(2, |v| progress.push(v), &cancel).unwrap();
+        assert_eq!(draft.size(), [17, 17]);
+        assert_eq!(draft.step(), 16);
+        assert_eq!(draft.heights().len(), 289);
+        assert_eq!(progress.last(), Some(&1.0));
+        assert!(progress.windows(2).all(|p| p[0] <= p[1]));
+        let resumed = p.continue_coarse(draft, 2, |_| {}, &cancel).unwrap();
+        let direct = p.coarse(1, |_| {}, &cancel).unwrap();
+        assert_eq!(
+            resumed
+                .heights()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            direct
+                .heights()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert!(p.draft(1, |_| {}, &AtomicBool::new(true)).is_err());
+        assert!(
+            p.draft(1, |_| cancel.store(true, Ordering::Relaxed), &cancel)
+                .is_err()
+        );
     }
     #[test]
     fn threads_and_locality() {
