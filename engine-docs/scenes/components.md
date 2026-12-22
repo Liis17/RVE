@@ -676,7 +676,7 @@ enabled = true
 
 Append either block to the [minimal scene](scene-files.md).
 
-The examples also store `wind_influence`: zero preserves existing motion; nonzero configures the scene wind multiplier. Simulation support depends on the particle renderer. See [scene wind](scene-files.md#wind).
+The examples also store `wind_influence`: zero preserves existing motion; nonzero configures the scene wind multiplier. GPU particles receive world-space acceleration from the scene wind direction, strength and spatially varying gusts, multiplied by `wind_influence`, before drag. Wind displacement uses average velocity over the step. Bounds reserve strength 50 and gust strength 1, so changing wind while particles are alive remains safe. See [scene wind](scene-files.md#wind).
 
 ### Steady emission
 

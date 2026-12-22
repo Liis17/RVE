@@ -775,6 +775,7 @@ fn empty_snapshot() -> FrameSnapshot {
         terrains: Vec::new(),
         particle_commands: Vec::new(),
         sim_time: 0.0,
+        wind: Default::default(),
         sequence: 0,
         camera: Camera {
             position: Vec3::new(0.0, 0.0, 4.0),
@@ -825,6 +826,7 @@ fn motion_snapshot(
         terrains: Vec::new(),
         particle_commands: Vec::new(),
         sim_time: 0.0,
+        wind: Default::default(),
         sequence: 0,
         camera: Camera {
             position: Vec3::new(0.0, 0.0, 4.0),
@@ -974,6 +976,43 @@ range = 10
         assert_eq!(color_intensity, [f32::MAX, 2.0, 0.0]);
     }
 }
+#[test]
+fn frame_snapshot_uses_runtime_wind_after_authored_values_change() {
+    let document = engine_scene::SceneDocument::parse(
+        "wind.rvescene",
+        "[wind]\nstrength=3\n[[objects]]\nid='camera'\n[objects.camera]\n",
+    )
+    .unwrap();
+    let mut world = engine_scene::World::from_document(&document).unwrap();
+    world
+        .set_wind(engine_scene::SceneWind {
+            direction: 90.,
+            strength: 50.,
+            gust_strength: 1.,
+            gust_frequency: 4.,
+        })
+        .unwrap();
+    let (frame, _) = world.build_frame();
+    let snapshot = make_snapshot(
+        frame,
+        &world,
+        &GpuSceneTable::default(),
+        &AnimationBridge::default(),
+        &mut engine_scene::LodSelector::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot.wind,
+        engine_render::terrain_foliage::Wind {
+            direction: 90.,
+            strength: 50.,
+            gust_strength: 1.,
+            gust_frequency: 4.
+        }
+    );
+    assert_eq!(document.wind.unwrap().strength, 3.);
+}
+
 #[test]
 fn frame_snapshot_preserves_active_camera_view_settings() {
     let document = engine_scene::SceneDocument::parse(

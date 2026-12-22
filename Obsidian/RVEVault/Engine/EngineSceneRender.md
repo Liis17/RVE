@@ -25,3 +25,5 @@ Parent: [[Index]]
 - Уровень LOD задаётся и проверяется в manifest-контракте `engine-terrain`; нижняя граница совпадает с crack-free минимумом renderer.
 
 Потребители моста сами читают manifest, загружают PNG, выделяют GPU-ресурс, публикуют чанки и управляют освобождением ресурса. Renderer не зависит от `engine-terrain`; подробности GPU-контракта — в [[Engine/EngineRender]].
+
+`particle_emitter_desc` forwards `wind_influence` unchanged; `scene_wind` translates runtime scene wind into the renderer frame contract.

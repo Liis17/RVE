@@ -1,5 +1,7 @@
 #version 450
 
+// SCENE_WIND_SHARED
+
 layout(local_size_x = PARTICLE_LOCAL_SIZE) in;
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
@@ -51,8 +53,10 @@ layout(set = 1, binding = 1, std430) buffer ParticleBuffer {
 // Depth буфер вида-владельца в DEPTH_STENCIL_READ_ONLY_OPTIMAL.
 layout(set = 2, binding = 0) uniform texture2D scene_depth;
 
-// Совпадает с SimPushGpu в particles.rs (32 байта).
+// Совпадает с SimPushGpu в particles.rs (64 байта).
 layout(push_constant) uniform SimPush {
+    vec4 wind;
+    vec4 wind_time;
     float step;
     uint draw_first;
     uint draw_count;
@@ -160,9 +164,19 @@ void main() {
     float step = push.step;
     vec3 velocity = particle.velocity_life.xyz;
     velocity += emitter.gravity.xyz * step;
+    vec3 wind_acceleration = vec3(0.0);
+    if (emitter.gravity.w > 0.0) {
+        wind_acceleration = scene_wind(push.wind, push.wind_time.xy, particle.position_age.xyz) * emitter.gravity.w;
+        velocity += wind_acceleration * step;
+    }
     velocity *= max(0.0, 1.0 - emitter.angular_drag.z * step);
     float max_travel = length(velocity) * step;
     vec3 position = particle.position_age.xyz + velocity * step;
+    if (emitter.gravity.w > 0.0) {
+        // Average wind velocity keeps displacement within the lifetime acceleration bound.
+        position -= 0.5 * wind_acceleration * step * step * max(0.0, 1.0 - emitter.angular_drag.z * step);
+        max_travel = length(position - particle.position_age.xyz);
+    }
     if (emitter.collision.w > 0.5) {
         collide(position, velocity, max_travel);
     }

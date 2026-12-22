@@ -641,6 +641,8 @@ impl Renderer {
             frame.camera.position,
         )?;
         let particle_pass = self.particle_pipelines().map(|pipelines| ParticlePass {
+            wind: frame.wind,
+            scene_time: frame.scene_time,
             works: &particle_works,
             pipelines,
             frame_set,

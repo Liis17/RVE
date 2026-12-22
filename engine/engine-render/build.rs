@@ -469,6 +469,11 @@ fn main() {
         } else {
             source
         };
+        println!("cargo::rerun-if-changed=shaders/scene_wind.glsl");
+        let source = source.replace(
+            "// SCENE_WIND_SHARED",
+            &fs::read_to_string("shaders/scene_wind.glsl").expect("scene wind"),
+        );
         let mut shader_options = glsl::Options::from(stage);
         shader_options.defines.extend(
             defines

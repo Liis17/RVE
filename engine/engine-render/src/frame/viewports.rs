@@ -899,6 +899,8 @@ impl Renderer {
                             ],
                             terrain: &terrain_draws[index],
                             particles: particle_pipelines.map(|pipelines| ParticlePass {
+                                wind: frame.wind,
+                                scene_time: frame.scene_time,
                                 works: &particle_works[index],
                                 pipelines,
                                 frame_set: *frame_set,

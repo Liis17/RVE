@@ -139,6 +139,7 @@ pub(crate) struct FrameSnapshot {
     pub particle_commands: Vec<engine_scene::world::ParticleCommand>,
     /// Игровое время скриптового потока на момент снимка; основа шага симуляции частиц.
     pub sim_time: f64,
+    pub wind: engine_render::terrain_foliage::Wind,
     /// Игровой UI кадра: draw list и атлас, как их выдал `engine-gui` на этом тике.
     pub ui: UiPaint,
     /// Экранные шейдеры вида: включённые проходы камеры и время сцены.
