@@ -301,6 +301,7 @@ fn create_menu(
             make(ui, primitive.name(), NewObject::Primitive(primitive));
         }
     });
+    make(ui, "Volumetric Fog", NewObject::VolumetricFog);
     if parent.is_empty() && !has_environment {
         make(ui, "Environment", NewObject::Environment);
     }

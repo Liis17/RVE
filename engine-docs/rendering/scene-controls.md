@@ -1,6 +1,6 @@
 # Runtime control of scene rendering
 
-Change existing components from scripts without editing the source scene. For cameras see [camera controls](cameras.md).
+Change existing components from scripts without editing the source scene. For cameras see [camera controls](cameras.md). For `get_fog`, `set_fog` and device-wide fog quality see [volumetric fog](volumetric-fog.md#get_fog--fog).
 
 ## Concepts
 

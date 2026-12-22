@@ -133,6 +133,7 @@ return Input
             sources: BTreeMap::from([("input.lua".to_owned(), script.to_owned())]),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: InputSettings {
                 gamepad: Default::default(),
                 default_context: Some("game".to_owned()),
@@ -179,6 +180,101 @@ return Input
     script_tx.send(ScriptControl::Go(Box::default())).unwrap();
     let snapshot = frame_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     assert_eq!(snapshot.camera.position.x, 9.0);
+
+    script_tx.send(ScriptControl::Shutdown).unwrap();
+    thread.stopped.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(render_rx.recv().unwrap(), RenderControl::Shutdown);
+    modules.join_named(SCRIPTS_THREAD).unwrap();
+    assert!(modules.shutdown().is_empty());
+}
+
+#[test]
+fn fog_quality_starts_from_the_device_setting_and_follows_scripts() {
+    let document = SceneDocument::parse(
+        "input.rvescene",
+        r#"
+[[assets]]
+path = "/input.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+active = true
+[objects.volumetric_fog]
+[[objects.lite_scripts]]
+path = "/input.lua"
+"#,
+    )
+    .unwrap();
+    let world = World::from_document(&document).unwrap();
+    let script = r#"
+local Input = {}
+function Input:on_update()
+  if rve.graphics.get_fog_quality() == "low" then
+    rve.graphics.set_fog_quality("high")
+  end
+end
+return Input
+"#;
+    let (script_tx, script_rx) = flume::unbounded();
+    let (frame_tx, frame_rx) = flume::bounded(1);
+    let (render_tx, render_rx) = flume::unbounded();
+    let input = test_input();
+    let mut modules = ModuleHost::new();
+    let thread = start_scripts(
+        &mut modules,
+        world,
+        ScriptThreadConfig {
+            scene_loader: None,
+            platform: Default::default(),
+            gpu_render: false,
+            ui: Default::default(),
+            ui_text_focus: Default::default(),
+            scene_name: "input.rvescene".to_owned(),
+            enabled_scenes: Vec::new(),
+            save_path: None,
+            save_schema: engine_script::SaveSchema::default(),
+            cursor: CursorControl::default(),
+            sources: BTreeMap::from([("input.lua".to_owned(), script.to_owned())]),
+            sound_events: Default::default(),
+            spatializer: Default::default(),
+            fog_quality: engine_scene::FogQuality::Low,
+            input_settings: InputSettings::default(),
+            scripts_library: None,
+            prefabs: PreparedPrefabs::default(),
+            physics_geometry: Vec::new(),
+            prefab_loader: flume::unbounded().0,
+            render_resources: flume::unbounded().0,
+            network: None,
+            frame_limit: None,
+            physics_client: None,
+            physics_initialization: None,
+            prebuilt_physics: None,
+            audio: None,
+            script_module: None,
+            interrupt: ScriptInterruptHandle::new(),
+            clock: Arc::new(FakeClock::default()),
+            background_tick_hz: 30,
+            gamepad_devices: false,
+            steam_app_id: None,
+            pad_presets: None,
+            control_tx: script_tx.clone(),
+            control_rx: script_rx,
+            frame_tx,
+            render_tx,
+            status: Arc::new(RuntimeStatus::default()),
+            input,
+            #[cfg(feature = "dev-console")]
+            command_catalog: test_command_catalog(),
+        },
+    )
+    .unwrap();
+    thread.ready.recv().unwrap().unwrap();
+    script_tx.send(ScriptControl::Go(Box::default())).unwrap();
+    let snapshot = frame_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        snapshot.fog_volumes[0].quality,
+        engine_render::FogQuality::High
+    );
 
     script_tx.send(ScriptControl::Shutdown).unwrap();
     thread.stopped.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -247,6 +343,7 @@ return Input
             sources: BTreeMap::from([("input.lua".to_owned(), script.to_owned())]),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: InputSettings::default(),
             scripts_library: None,
             prefabs: PreparedPrefabs::default(),
@@ -772,6 +869,7 @@ fn empty_snapshot() -> FrameSnapshot {
         color_lut: None,
         ui: crate::game_ui::empty_paint(),
         particles: Vec::new(),
+        fog_volumes: Vec::new(),
         terrains: Vec::new(),
         particle_commands: Vec::new(),
         sim_time: 0.0,
@@ -823,6 +921,7 @@ fn motion_snapshot(
         color_lut: None,
         ui: crate::game_ui::empty_paint(),
         particles: Vec::new(),
+        fog_volumes: Vec::new(),
         terrains: Vec::new(),
         particle_commands: Vec::new(),
         sim_time: 0.0,
@@ -999,6 +1098,7 @@ fn frame_snapshot_uses_runtime_wind_after_authored_values_change() {
         &GpuSceneTable::default(),
         &AnimationBridge::default(),
         &mut engine_scene::LodSelector::default(),
+        engine_scene::FogQuality::default(),
     )
     .unwrap();
     assert_eq!(
@@ -1043,9 +1143,44 @@ fn frame_snapshot_preserves_active_camera_view_settings() {
         &GpuSceneTable::default(),
         &AnimationBridge::default(),
         &mut engine_scene::LodSelector::default(),
+        engine_scene::FogQuality::default(),
     )
     .unwrap();
     assert_eq!(snapshot.view, settings);
+}
+
+#[test]
+fn snapshot_resolves_fog_quality_and_drops_fog_when_it_is_off() {
+    let document = SceneDocument::parse(
+        "scene.rvescene",
+        "[[objects]]\nid=\"camera\"\n[objects.camera]\n[[objects]]\nid=\"mist\"\n[objects.volumetric_fog]\n[[objects]]\nid=\"smoke\"\n[objects.volumetric_fog]\nquality=\"high\"\n",
+    )
+    .unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let (frame, _) = world.build_frame();
+    let qualities = |quality| {
+        make_snapshot(
+            frame.clone(),
+            &world,
+            &GpuSceneTable::default(),
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            quality,
+        )
+        .unwrap()
+        .fog_volumes
+        .iter()
+        .map(|fog| fog.quality)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        qualities(engine_scene::FogQuality::Low),
+        [
+            engine_render::FogQuality::Low,
+            engine_render::FogQuality::High
+        ]
+    );
+    assert!(qualities(engine_scene::FogQuality::Off).is_empty());
 }
 
 #[test]
@@ -1065,6 +1200,7 @@ fn hdr_environment_is_resolved_from_prepared_scene_assets() {
             &GpuSceneTable::default(),
             &AnimationBridge::default(),
             &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::default(),
         )
         .is_err()
     );
@@ -1084,6 +1220,7 @@ fn hdr_environment_is_resolved_from_prepared_scene_assets() {
         &scene,
         &AnimationBridge::default(),
         &mut engine_scene::LodSelector::default(),
+        engine_scene::FogQuality::default(),
     )
     .unwrap();
     let environment = snapshot.environment.unwrap();
@@ -1164,6 +1301,7 @@ return Script
         &GpuSceneTable::default(),
         &AnimationBridge::default(),
         &mut engine_scene::LodSelector::default(),
+        engine_scene::FogQuality::default(),
     )
     .unwrap();
     assert_eq!(snapshot.view.color.unwrap_or_default().exposure_ev, 2.5);
@@ -1302,6 +1440,7 @@ return Script
             sources,
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             scripts_library: None,
             prefabs: PreparedPrefabs::default(),
@@ -1707,6 +1846,7 @@ fn snapshot_materials(
         gpu_scene,
         &AnimationBridge::default(),
         &mut engine_scene::LodSelector::default(),
+        engine_scene::FogQuality::default(),
     )
     .unwrap();
     let range = snapshot
@@ -2556,6 +2696,7 @@ fn physics_step_sent_after_host_stopped_physics_is_not_a_failure() {
             cursor: CursorControl::default(),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             sources: BTreeMap::new(),
             scripts_library: None,
@@ -2702,6 +2843,7 @@ return Clock
             sources: BTreeMap::from([("clock.lua".to_owned(), script.to_owned())]),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             scripts_library: None,
             prefabs: PreparedPrefabs::default(),
@@ -2823,6 +2965,7 @@ return Script
             cursor: CursorControl::default(),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             sources: BTreeMap::from([("probe.lua".to_owned(), script.to_owned())]),
             scripts_library: None,
@@ -2957,6 +3100,7 @@ return Move
             cursor: CursorControl::default(),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             sources: BTreeMap::from([("move.lua".to_owned(), script.to_owned())]),
             scripts_library: None,
@@ -3149,6 +3293,7 @@ fn physics_reply_disconnect_sets_runtime_exit_code_one() {
             cursor: CursorControl::default(),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             sources: BTreeMap::new(),
             scripts_library: None,
@@ -3245,6 +3390,7 @@ fn scripts_input_edges_follow_background_transitions() {
             sources: BTreeMap::new(),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             scripts_library: None,
             prefabs: PreparedPrefabs::default(),
@@ -3578,6 +3724,7 @@ fn lua_load_error_is_reported_before_window_and_stops_modules() {
             )]),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             scripts_library: None,
             prefabs: PreparedPrefabs::default(),
@@ -3649,6 +3796,7 @@ fn script_library_load_error_is_reported_before_ready() {
             sources: BTreeMap::new(),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             scripts_library: Some(library),
             prefabs: PreparedPrefabs::default(),
@@ -3719,6 +3867,7 @@ fn graceful_script_shutdown_runs_on_destroy_before_interrupt() {
             sources: BTreeMap::new(),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             scripts_library: None,
             prefabs: PreparedPrefabs::default(),
@@ -3799,6 +3948,7 @@ fn script_quit_stops_the_headless_pipeline_gracefully_with_success_status() {
             sources: BTreeMap::new(),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             scripts_library: None,
             prefabs: PreparedPrefabs::default(),
@@ -3884,6 +4034,7 @@ fn script_thread_panic_after_ready_sets_failure_and_stops_render() {
             sources: BTreeMap::new(),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             scripts_library: None,
             prefabs: PreparedPrefabs::default(),
@@ -4125,6 +4276,7 @@ fn start_test_scripts_wired(
                 .collect(),
             sound_events: Default::default(),
             spatializer: Default::default(),
+            fog_quality: Default::default(),
             input_settings: engine_project::InputSettings::default(),
             scripts_library: None,
             script_module: None,

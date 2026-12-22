@@ -1260,9 +1260,9 @@ impl Script for Probe {
 ## Pitfalls
 
 Runtime wind changes are not saved, reset when the scene changes and are not
-synchronized over the network. Guests built with ABI 34 require a new host:
+synchronized over the network. Guests built with ABI 35 require a new host:
 older hosts reject them during loading. The new host still accepts guests with
-ABI 3 through 33.
+ABI 3 through 34.
 
 After destruction, reacquire the object by ID. Copying a world position into a local transform requires an untransformed parent or conversion to parent space.
 

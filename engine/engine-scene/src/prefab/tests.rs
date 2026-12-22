@@ -1455,6 +1455,26 @@ fn acoustic_components_round_trip_through_prefab_overrides() {
 }
 
 #[test]
+fn fog_override_replaces_the_prefab_component_and_is_validated() {
+    let prefab = "[[objects]]\nid = \"mist\"\n[objects.volumetric_fog]\ndensity = 0.2\n";
+    let library = Library::new(&[("prefabs/mist.rveprefab", prefab)]);
+    let text = format!(
+        "[[assets]]\npath = \"/prefabs/mist.rveprefab\"\n{CAMERA}[[instances]]\nid = \"valley\"\nprefab = \"/prefabs/mist.rveprefab\"\n[[instances.overrides]]\ntarget = \"mist\"\nvolumetric_fog = {{ density = 0.5, quality = \"low\" }}\n"
+    );
+    let expanded = library.expand(&scene(&text)).unwrap().document;
+    assert_eq!(
+        object(&expanded, "valley").volumetric_fog,
+        Some(crate::VolumetricFogComponent {
+            density: 0.5,
+            quality: crate::FogQualityMode::Low,
+            ..crate::VolumetricFogComponent::default()
+        })
+    );
+    let invalid = text.replace("density = 0.5", "density = -0.5");
+    assert!(SceneDocument::parse("scene.rvescene", &invalid).is_err());
+}
+
+#[test]
 fn world_maps_objects_to_their_top_level_prefab_instance_root() {
     let library = Library::new(&[("prefabs/door.rveprefab", DOOR)]);
     let text = format!(

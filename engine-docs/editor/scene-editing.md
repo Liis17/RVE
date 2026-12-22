@@ -4,7 +4,7 @@ Build an object hierarchy in edit mode. The last selected object is active. Insp
 
 ## Concepts
 
-Use **GameObject** to create an empty object, Camera, Directional Light, Point Light, Spot Light, Terrain, Environment or a mesh from an FBX. Only one Environment is available. Hierarchy also offers Cube, Pyramid, Sphere and Capsule primitives. First use creates reusable models under `Assets/RVE Primitives/`.
+Use **GameObject** to create an empty object, Camera, Directional Light, Point Light, Spot Light, Terrain, Environment, Volumetric Fog or a mesh from an FBX. Only one Environment is available. Hierarchy also offers Cube, Pyramid, Sphere and Capsule primitives. First use creates reusable models under `Assets/RVE Primitives/`.
 
 ## Reference
 
@@ -29,6 +29,7 @@ Use **Add Component** for supported components. Existing sections expose fields,
 | Collider, Rigid Body, Character Controller | Check shape, motion and layer assignment together |
 | Audio Source, Audio Zone, Acoustic Shape and Acoustic Probes | Assign the clip or sound event, check attenuation and acoustic geometry. Use Bake acoustics after relevant changes |
 | Animator and Particle Emitter | Configure clips, markers and blend trees or emitter properties |
+| Volumetric Fog | Set the box size, density, opacity, animation and lighting. Keep Quality on Global to follow Project Settings or choose Low, Medium or High for this object. See [volumetric fog](../rendering/volumetric-fog.md) |
 | Network Identity and Network Transform | Review network identity and transform replication on networked objects |
 | UI Canvas | Choose a saved UI document and check visibility and layer |
 | Lua Script / Rust Script | Select a Lua asset or enter the registered Rust script name and click Add. Set declared parameters on the object. Numeric sliders require two distinct finite bounds |

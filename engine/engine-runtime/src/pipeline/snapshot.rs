@@ -112,6 +112,7 @@ pub(crate) fn make_snapshot(
     gpu_scene: &GpuSceneTable,
     animation: &AnimationBridge,
     lod: &mut LodSelector,
+    fog_quality: engine_scene::FogQuality,
 ) -> Result<FrameSnapshot, String> {
     let terrains = map_terrain_frames(
         scene.terrains.iter().map(|instance| {
@@ -201,6 +202,11 @@ pub(crate) fn make_snapshot(
             emitting: instance.emitting,
         })
         .collect();
+    let fog_volumes = scene
+        .fog_volumes
+        .iter()
+        .filter_map(|instance| fog_volume(instance, fog_quality))
+        .collect();
     Ok(FrameSnapshot {
         sequence: 0,
         camera: scene.camera,
@@ -216,6 +222,7 @@ pub(crate) fn make_snapshot(
         environment,
         draws,
         particles,
+        fog_volumes,
         terrains,
         particle_commands: Vec::new(),
         sim_time: 0.0,

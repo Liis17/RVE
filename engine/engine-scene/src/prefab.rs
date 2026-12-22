@@ -19,6 +19,7 @@ use crate::document::{
     require_asset_path, require_extension, valid_ascii_name, validate_environment,
     validate_material_override, validate_screen_shaders, virtual_path_serde,
 };
+use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
 use crate::material_slots_serde;
 use crate::network::{
     NetworkIdentityComponent, NetworkTransformComponent, validate_network_transform,
@@ -98,6 +99,8 @@ pub struct PrefabOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumetric_fog: Option<VolumetricFogComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_identity: Option<NetworkIdentityComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,6 +367,13 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .as_mut()
             .ok_or("override particle_emitter: у объекта нет particle_emitter")?;
         *target = emitter.clone();
+    }
+    if let Some(fog) = change.volumetric_fog {
+        let target = object
+            .volumetric_fog
+            .as_mut()
+            .ok_or("override volumetric_fog: у объекта нет volumetric_fog")?;
+        *target = fog;
     }
     if let Some(identity) = change.network_identity {
         let target = object
@@ -845,6 +855,9 @@ pub(crate) fn validate_instances(
             }
             if let Some(emitter) = &change.particle_emitter {
                 validate_particle_emitter(source, id, assets, emitter)?;
+            }
+            if let Some(fog) = &change.volumetric_fog {
+                validate_volumetric_fog(source, id, fog)?;
             }
             if let Some(transform) = &change.network_transform {
                 validate_network_transform(source, id, transform)?;

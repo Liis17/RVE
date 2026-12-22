@@ -27,9 +27,9 @@ use engine_console::{
 use engine_files::VirtualPath;
 use engine_project::BootstrapReflexMode;
 use engine_render::{
-    DebugView, DirectionalLight, Frame, FrameCamera, FrameStatus, LatencyHandle, LatencyMarker,
-    LowLatencyMode, RenderError, Renderer, RendererConfig, UiImage, UiPrimitive, ViewSettings,
-    ViewportId,
+    DebugView, DirectionalLight, FogVolume, Frame, FrameCamera, FrameStatus, LatencyHandle,
+    LatencyMarker, LowLatencyMode, RenderError, Renderer, RendererConfig, UiImage, UiPrimitive,
+    ViewSettings, ViewportId,
 };
 use engine_scene::{CameraSettings, World};
 use engine_script::ScriptLibrary;
@@ -2133,6 +2133,7 @@ impl EditorApp {
                 },
                 animation,
             )?;
+            session.set_fog_quality(project.fog_quality);
             let loaded = play_save_schema(&project.settings.save, |path| project.read_text(path))
                 .and_then(|schema| session.load_save_file(&player_save_path, &schema));
             if let Err(error) = loaded {
@@ -2834,7 +2835,7 @@ impl EditorApp {
         let GpuState {
             renderer, scene, ..
         } = gpu;
-        let (status, ripples_animating) = render_scene_frame(
+        let (status, shading_animating) = render_scene_frame(
             renderer,
             scene,
             &mut self.state,
@@ -2874,8 +2875,8 @@ impl EditorApp {
             window.request_redraw();
             self.repaint_at = None;
         } else {
-            // Live Lit previews wake on demand, without making dry scenes redraw constantly.
-            let delay = if ripples_animating && window.is_minimized() != Some(true) {
+            // Live Lit previews (water ripples, moving fog) wake on demand; other scenes stay idle.
+            let delay = if shading_animating && window.is_minimized() != Some(true) {
                 repaint_delay.min(PREVIEW_POLL)
             } else {
                 repaint_delay
@@ -3416,6 +3417,16 @@ fn render_scene_frame(
         .as_ref()
         .map_or(preview_time, PlaySession::scene_time);
     let paused = state.play.as_ref().is_some_and(PlaySession::is_paused);
+    let fog_quality = match (&state.play, &state.project) {
+        (Some(play), _) => play.fog_quality(),
+        (None, Some(project)) => project.fog_quality,
+        (None, None) => engine_scene::FogQuality::default(),
+    };
+    let fog_volumes = scene_frame
+        .fog_volumes
+        .iter()
+        .filter_map(|instance| engine_scene_render::fog_volume(instance, fog_quality))
+        .collect::<Vec<_>>();
     let Some(parts) = state.frame_parts() else {
         // Retain particle commands when this frame has no world to consume them.
         if let Some(play) = state.play.as_mut() {
@@ -3542,6 +3553,7 @@ fn render_scene_frame(
             true,
             scene_debug_view,
             &terrain_frames,
+            &fog_volumes,
             scene_time,
             parts.world.wind(),
         )
@@ -3564,6 +3576,7 @@ fn render_scene_frame(
             false,
             game_debug_view,
             &terrain_frames,
+            &fog_volumes,
             scene_time,
             parts.world.wind(),
         )
@@ -3597,6 +3610,7 @@ fn render_scene_frame(
                 camera.scene_like,
                 debug_view,
                 &terrain_frames,
+                &fog_volumes,
                 scene_time,
                 parts.world.wind(),
             );
@@ -3633,6 +3647,7 @@ fn render_scene_frame(
         reset_history: true,
         particles: &[],
         terrains: &[],
+        fog_volumes: &[],
         particle_step: 0.0,
     });
     let mut scenes = Vec::with_capacity(4);
@@ -3657,7 +3672,7 @@ fn render_scene_frame(
         .map(|(viewport, _)| *viewport)
         .collect::<Vec<_>>();
     let primitives = visible_primitives(ui, &drawn);
-    let ripples_animating = preview_view
+    let shading_animating = preview_view
         .iter()
         .chain(
             scene_view
@@ -3666,7 +3681,9 @@ fn render_scene_frame(
                 .filter(|_| !paused),
         )
         .any(|frame| {
-            frame.debug_view == DebugView::Lit && renderer.draws_have_water_ripples(frame.draws)
+            frame.debug_view == DebugView::Lit
+                && (renderer.draws_have_water_ripples(frame.draws)
+                    || frame.fog_volumes.iter().any(FogVolume::is_animated))
         });
     let result = renderer.render_frame_with_ui(&scenes, &primitives, window_clear);
     state.scene_pick_lod = scene_pick_lod;
@@ -3689,7 +3706,7 @@ fn render_scene_frame(
             .profile
             .record_resources(std::time::Instant::now(), project.resource_stats());
     }
-    result.map(|status| (status, ripples_animating))
+    result.map(|status| (status, shading_animating))
 }
 
 /// Примитивы без изображений viewport, которые не рисуются в этом кадре.

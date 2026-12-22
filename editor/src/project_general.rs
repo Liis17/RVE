@@ -1,7 +1,7 @@
 //! Черновик общих параметров проекта и его `bootstrap.rves`.
 
 use engine_files::VirtualPath;
-use engine_project::{BootstrapConfig, ProjectSettings};
+use engine_project::{BootstrapConfig, BootstrapFogQuality, ProjectSettings};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,10 +15,13 @@ pub struct ProjectGeneralDraft {
     developer: String,
     icon: Option<String>,
     start_scene: String,
+    /// `None` — параметра нет в файле, действует значение по умолчанию.
+    fog_quality: Option<BootstrapFogQuality>,
     saved_name: String,
     saved_developer: String,
     saved_icon: Option<String>,
     saved_start_scene: String,
+    saved_fog_quality: Option<BootstrapFogQuality>,
     saved_bootstrap: Option<String>,
     pub error: Option<String>,
 }
@@ -48,10 +51,12 @@ impl ProjectGeneralDraft {
             saved_developer: developer.clone(),
             saved_icon: icon.clone(),
             saved_start_scene: start_scene.clone(),
+            saved_fog_quality: bootstrap.fog_quality,
             name,
             developer,
             icon,
             start_scene,
+            fog_quality: bootstrap.fog_quality,
             saved_bootstrap: bootstrap_text,
             error: None,
         })
@@ -77,6 +82,14 @@ impl ProjectGeneralDraft {
         &mut self.start_scene
     }
 
+    pub fn fog_quality(&self) -> BootstrapFogQuality {
+        self.fog_quality.unwrap_or_default()
+    }
+
+    pub fn set_fog_quality(&mut self, quality: BootstrapFogQuality) {
+        self.fog_quality = Some(quality);
+    }
+
     pub fn icon(&self) -> Option<&str> {
         self.icon.as_deref()
     }
@@ -86,6 +99,7 @@ impl ProjectGeneralDraft {
             || self.developer != self.saved_developer
             || self.icon != self.saved_icon
             || self.start_scene != self.saved_start_scene
+            || self.fog_quality != self.saved_fog_quality
     }
 
     pub fn revert(&mut self) {
@@ -93,6 +107,7 @@ impl ProjectGeneralDraft {
         self.developer.clone_from(&self.saved_developer);
         self.icon.clone_from(&self.saved_icon);
         self.start_scene.clone_from(&self.saved_start_scene);
+        self.fog_quality = self.saved_fog_quality;
         self.error = None;
     }
 
@@ -113,11 +128,14 @@ impl ProjectGeneralDraft {
         next.developer = (!self.developer.is_empty()).then(|| self.developer.clone());
         next.start_scene = Some(self.start_scene.clone());
         let project_text = next.to_toml().map_err(|error| self.set_error(error))?;
-        let bootstrap_text = replace_bootstrap_values(
+        let mut bootstrap_text = replace_bootstrap_values(
             self.saved_bootstrap.as_deref().unwrap_or_default(),
             &self.name,
             self.icon.as_deref(),
         );
+        if self.fog_quality != self.saved_fog_quality {
+            bootstrap_text = replace_fog_quality(&bootstrap_text, self.fog_quality());
+        }
         BootstrapConfig::parse(&bootstrap_text).map_err(|error| self.set_error(error))?;
 
         let project_path = self.root.join(PROJECT_FILE);
@@ -144,6 +162,7 @@ impl ProjectGeneralDraft {
         self.saved_developer.clone_from(&self.developer);
         self.saved_icon.clone_from(&self.icon);
         self.saved_start_scene.clone_from(&self.start_scene);
+        self.saved_fog_quality = self.fog_quality;
         self.saved_bootstrap = Some(bootstrap_text);
         self.error = None;
         Ok(next)
@@ -213,6 +232,41 @@ fn replace_bootstrap_values(source: &str, title: &str, icon: Option<&str>) -> St
     }
     if !icon_written && let Some(icon) = icon {
         append_bootstrap_line(&mut output, line_ending, "AppIcon", icon);
+    }
+    output
+}
+
+/// Меняет значение `FogQuality` на месте или добавляет параметр в конец.
+fn replace_fog_quality(source: &str, quality: BootstrapFogQuality) -> String {
+    let value = match quality {
+        BootstrapFogQuality::Off => "Off",
+        BootstrapFogQuality::Low => "Low",
+        BootstrapFogQuality::Medium => "Medium",
+        BootstrapFogQuality::High => "High",
+    };
+    let mut output = String::with_capacity(source.len() + 24);
+    let mut written = false;
+    for line in source.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        if content
+            .split_once('=')
+            .is_some_and(|(name, _)| name.trim() == "FogQuality")
+        {
+            output.push_str("FogQuality=");
+            output.push_str(value);
+            output.push_str(&line[content.len()..]);
+            written = true;
+        } else {
+            output.push_str(line);
+        }
+    }
+    if !written {
+        let line_ending = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        append_bootstrap_line(&mut output, line_ending, "FogQuality", value);
     }
     output
 }
@@ -306,6 +360,39 @@ mod tests {
         );
         let reloaded = ProjectSettings::load(temp.0.join("project.rveproject")).unwrap();
         assert_eq!(reloaded, saved);
+    }
+
+    #[test]
+    fn fog_quality_is_written_only_when_changed_and_replaced_in_place() {
+        use engine_project::BootstrapFogQuality;
+        let temp = TempProject::new();
+        let bootstrap = temp.0.join("bootstrap.rves");
+        std::fs::write(temp.0.join("project.rveproject"), PROJECT).unwrap();
+        std::fs::write(&bootstrap, "WindowTitle=Demo\r\nReflex=On\r\n").unwrap();
+        let settings = ProjectSettings::parse(PROJECT).unwrap();
+        let mut draft = ProjectGeneralDraft::open(&temp.0, &settings).unwrap();
+        assert_eq!(draft.fog_quality(), BootstrapFogQuality::Medium);
+        let settings = draft.save(&settings).unwrap();
+        let text = || std::fs::read_to_string(&bootstrap).unwrap();
+        assert!(!text().contains("FogQuality"));
+
+        draft.set_fog_quality(BootstrapFogQuality::Low);
+        assert!(draft.is_dirty());
+        draft.revert();
+        assert!(!draft.is_dirty());
+        draft.set_fog_quality(BootstrapFogQuality::Low);
+        draft.save(&settings).unwrap();
+        assert_eq!(
+            text(),
+            "WindowTitle=Demo\r\nReflex=On\r\nFogQuality=Low\r\n"
+        );
+
+        std::fs::write(&bootstrap, "FogQuality = Low\nWindowTitle=Demo\n").unwrap();
+        let mut draft = ProjectGeneralDraft::open(&temp.0, &settings).unwrap();
+        draft.set_fog_quality(BootstrapFogQuality::Off);
+        draft.save(&settings).unwrap();
+        assert!(!draft.is_dirty());
+        assert_eq!(text(), "FogQuality=Off\nWindowTitle=Demo\n");
     }
 
     #[test]

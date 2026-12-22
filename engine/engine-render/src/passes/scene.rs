@@ -677,6 +677,7 @@ pub(crate) fn record_scene(
         record_wireframe(device, command_buffer, target, render_extent, scene);
         mark_pass(device, command_buffer, scene.timestamps, GpuPass::Wireframe);
     }
+    record_fog(device, command_buffer, target, render_extent, scene);
     if let Some(particles) = &scene.particles {
         record_particles(
             device,

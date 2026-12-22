@@ -19,7 +19,7 @@ use engine_files::VirtualPath;
 use engine_render::AlphaMode;
 use engine_render::{
     AntiAliasing as RenderAntiAliasing, DebugView, DirectionalLight, DrawCommand, EnvironmentId,
-    EnvironmentSource, Exposure, Frame, FrameCamera, FrameEnvironment, LocalLight,
+    EnvironmentSource, Exposure, FogVolume, Frame, FrameCamera, FrameEnvironment, LocalLight,
     LocalLightShadow, LocalLightShadowMatrices, Material, MaterialId, MeshId, NormalMipChain,
     ParticleEmitterFrame, ParticleEmitterId, PostProcess, ProceduralSky, RenderError, Renderer,
     SHADOW_MAP_RESOLUTION, ShaderId, SkinBinding, SkinId, SkinVertex, SurfaceLighting,
@@ -2641,6 +2641,7 @@ impl SceneRenderer {
         with_grid: bool,
         debug_view: DebugView,
         terrains: &'a [TerrainFrame],
+        fog_volumes: &'a [FogVolume],
         scene_time: f64,
         wind: engine_scene::SceneWind,
     ) -> Frame<'a> {
@@ -2679,6 +2680,7 @@ impl SceneRenderer {
             // Симулирует вид, который показывает игру: Scene в редактировании, Game во время Play.
             particles: &self.particle_frames,
             terrains,
+            fog_volumes,
             particle_step: if with_grid != self.playing {
                 self.particle_step
             } else {

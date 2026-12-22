@@ -17,6 +17,7 @@ const LOCAL_SHADOW_MAP_RESOLUTION: u32 = 1024;
 const CLUSTER_COMPUTE_LOCAL_SIZE: u32 = 64;
 const SKIN_COMPUTE_LOCAL_SIZE: u32 = 64;
 const PARTICLE_COMPUTE_LOCAL_SIZE: u32 = 64;
+const MAX_FOG_VOLUMES: usize = 16;
 
 type ShaderBuild = (
     &'static str,
@@ -332,6 +333,19 @@ const SHADERS: &[ShaderBuild] = &[
         &[],
         "bloom_upsample.frag.spv",
     ),
+    ("fog.frag", naga::ShaderStage::Fragment, &[], "fog.frag.spv"),
+    (
+        "fog_resolve.frag",
+        naga::ShaderStage::Fragment,
+        &[("FOG_BLUR", "1")],
+        "fog_blur.frag.spv",
+    ),
+    (
+        "fog_resolve.frag",
+        naga::ShaderStage::Fragment,
+        &[],
+        "fog_composite.frag.spv",
+    ),
     (
         "motion_blur.frag",
         naga::ShaderStage::Fragment,
@@ -427,7 +441,9 @@ fn main() {
              pub const CLUSTER_COMPUTE_LOCAL_SIZE: u32 = {CLUSTER_COMPUTE_LOCAL_SIZE};\n\
              pub const CLUSTER_COUNT: usize = {cluster_count};\n\
              /// Размер workgroup compute-шейдеров частиц (spawn и sim).\n\
-             pub const PARTICLE_COMPUTE_LOCAL_SIZE: u32 = {PARTICLE_COMPUTE_LOCAL_SIZE};\n"
+             pub const PARTICLE_COMPUTE_LOCAL_SIZE: u32 = {PARTICLE_COMPUTE_LOCAL_SIZE};\n\
+             /// Наибольшее число объёмов тумана, которые рисует один вид.\n\
+             pub const MAX_FOG_VOLUMES: usize = {MAX_FOG_VOLUMES};\n"
         ),
     )
     .expect("не удалось записать constants renderer");
@@ -480,11 +496,10 @@ fn main() {
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
         );
-        if name == "mesh.frag"
-            || name == "foliage_card.frag"
-            || name == "foliage_mesh.frag"
-            || name == "cluster.comp"
-        {
+        if matches!(
+            name,
+            "mesh.frag" | "foliage_card.frag" | "foliage_mesh.frag" | "cluster.comp" | "fog.frag"
+        ) {
             shader_options.defines.extend([
                 ("CLUSTER_GRID_X".to_owned(), CLUSTER_GRID_X.to_string()),
                 ("CLUSTER_GRID_Y".to_owned(), CLUSTER_GRID_Y.to_string()),
@@ -517,6 +532,15 @@ fn main() {
                 "MAX_LOCAL_SHADOW_LAYERS".to_owned(),
                 MAX_LOCAL_SHADOW_LAYERS.to_string(),
             );
+        }
+        if matches!(name, "fog.frag" | "fog_resolve.frag") {
+            shader_options.defines.extend([
+                ("MAX_FOG_VOLUMES".to_owned(), MAX_FOG_VOLUMES.to_string()),
+                (
+                    "MAX_LOCAL_SHADOW_LAYERS".to_owned(),
+                    MAX_LOCAL_SHADOW_LAYERS.to_string(),
+                ),
+            ]);
         }
         if name == "skin.comp" {
             shader_options.defines.insert(

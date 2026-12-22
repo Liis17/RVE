@@ -77,6 +77,7 @@ pub enum NewObject {
     PointLight,
     SpotLight,
     Environment,
+    VolumetricFog,
     Terrain,
     Primitive(crate::primitive_assets::Primitive),
     /// Модель и локальная позиция нового объекта.
@@ -106,6 +107,7 @@ pub enum ComponentKind {
     AcousticProbes,
     Animator,
     ParticleEmitter,
+    VolumetricFog,
     NetworkIdentity,
     NetworkTransform,
     UiCanvas,
@@ -132,6 +134,7 @@ pub enum Component {
     AcousticProbes(AcousticProbesComponent),
     Animator(AnimatorComponent),
     ParticleEmitter(ParticleEmitterComponent),
+    VolumetricFog(engine_scene::VolumetricFogComponent),
     NetworkIdentity(NetworkIdentityComponent),
     NetworkTransform(NetworkTransformComponent),
     UiCanvas(engine_scene::UiCanvasComponent),
@@ -158,6 +161,7 @@ impl Component {
             Self::AcousticProbes(_) => ComponentKind::AcousticProbes,
             Self::Animator(_) => ComponentKind::Animator,
             Self::ParticleEmitter(_) => ComponentKind::ParticleEmitter,
+            Self::VolumetricFog(_) => ComponentKind::VolumetricFog,
             Self::NetworkIdentity(_) => ComponentKind::NetworkIdentity,
             Self::NetworkTransform(_) => ComponentKind::NetworkTransform,
             Self::UiCanvas(_) => ComponentKind::UiCanvas,
@@ -189,6 +193,7 @@ impl Component {
             ComponentKind::ParticleEmitter => {
                 Self::ParticleEmitter(object.particle_emitter.clone()?)
             }
+            ComponentKind::VolumetricFog => Self::VolumetricFog(object.volumetric_fog?),
             ComponentKind::NetworkIdentity => Self::NetworkIdentity(object.network_identity?),
             ComponentKind::NetworkTransform => Self::NetworkTransform(object.network_transform?),
             ComponentKind::UiCanvas => Self::UiCanvas(object.ui_canvas.clone()?),
@@ -225,6 +230,9 @@ impl Component {
             ComponentKind::AudioZone => Self::AudioZone(AudioZoneComponent::default()),
             ComponentKind::AcousticShape => Self::AcousticShape(AcousticShapeComponent::default()),
             ComponentKind::AcousticProbes => Self::AcousticProbes(default_acoustic_probes()),
+            ComponentKind::VolumetricFog => {
+                Self::VolumetricFog(engine_scene::VolumetricFogComponent::default())
+            }
             // Клипы сохраняются, как у источника звука: без них аниматор пустой.
             ComponentKind::Animator => {
                 let clips = object.animator.as_ref()?.clips.clone();
@@ -272,6 +280,7 @@ impl Component {
             Self::AcousticProbes(value) => object.acoustic_probes = Some(value),
             Self::Animator(value) => object.animator = Some(value),
             Self::ParticleEmitter(value) => object.particle_emitter = Some(value),
+            Self::VolumetricFog(value) => object.volumetric_fog = Some(value),
             Self::NetworkIdentity(value) => object.network_identity = Some(value),
             Self::NetworkTransform(value) => object.network_transform = Some(value),
             Self::UiCanvas(value) => object.ui_canvas = Some(value),
@@ -1101,6 +1110,7 @@ impl EditorScene {
             NewObject::PointLight => ("point_light".to_owned(), "Point Light".to_owned()),
             NewObject::SpotLight => ("spot_light".to_owned(), "Spot Light".to_owned()),
             NewObject::Environment => ("environment".to_owned(), "Environment".to_owned()),
+            NewObject::VolumetricFog => ("fog".to_owned(), "Volumetric Fog".to_owned()),
             NewObject::Terrain | NewObject::Primitive(_) => unreachable!("project asset required"),
             NewObject::Mesh(path, _) | NewObject::Prefab(path, _) => {
                 let stem = file_stem(path);
@@ -1141,6 +1151,12 @@ impl EditorScene {
                 NewObject::PointLight => object.point_light = Some(PointLightComponent::default()),
                 NewObject::SpotLight => object.spot_light = Some(SpotLightComponent::default()),
                 NewObject::Environment => object.environment = Some(default_environment()),
+                NewObject::VolumetricFog => {
+                    let fog = engine_scene::VolumetricFogComponent::default();
+                    // Нижняя грань нового объёма лежит на уровне родителя.
+                    object.transform.position = [0.0, fog.size[1] * 0.5, 0.0];
+                    object.volumetric_fog = Some(fog);
+                }
                 NewObject::Mesh(path, position) => {
                     object.transform.position = *position;
                     ensure_asset(document, path);
@@ -2269,6 +2285,14 @@ impl EditorScene {
     pub fn remove_particle_emitter(&mut self, id: &str) -> Result<(), String> {
         self.edit_object(id, None, |object| {
             object.particle_emitter = None;
+            Ok(())
+        })
+    }
+
+    /// Удаляет объёмный туман объекта.
+    pub fn remove_volumetric_fog(&mut self, id: &str) -> Result<(), String> {
+        self.edit_object(id, None, |object| {
+            object.volumetric_fog = None;
             Ok(())
         })
     }
@@ -4547,6 +4571,47 @@ mod tests {
                 .map(|value| value.capacity),
             Some(kept.capacity)
         );
+    }
+
+    #[test]
+    fn volumetric_fog_is_created_reset_removed_and_undone() {
+        let mut scene = scene();
+        let id = scene
+            .create_object(&NewObject::VolumetricFog, None)
+            .unwrap();
+        let default = engine_scene::VolumetricFogComponent::default();
+        let object = scene.object(&id).unwrap();
+        assert_eq!(object.name.as_deref(), Some("Volumetric Fog"));
+        assert_eq!(object.volumetric_fog, Some(default));
+        assert_eq!(object.transform.position, [0.0, 2.0, 0.0]);
+
+        let edited = engine_scene::VolumetricFogComponent {
+            density: 0.8,
+            quality: engine_scene::FogQualityMode::High,
+            ..default
+        };
+        scene
+            .set_component(&id, Component::VolumetricFog(edited))
+            .unwrap();
+        let invalid = engine_scene::VolumetricFogComponent {
+            opacity: 2.0,
+            ..edited
+        };
+        assert!(
+            scene
+                .set_component(&id, Component::VolumetricFog(invalid))
+                .is_err()
+        );
+        assert_eq!(scene.object(&id).unwrap().volumetric_fog, Some(edited));
+
+        let reset =
+            Component::reset(scene.object(&id).unwrap(), ComponentKind::VolumetricFog).unwrap();
+        scene.set_component(&id, reset).unwrap();
+        assert_eq!(scene.object(&id).unwrap().volumetric_fog, Some(default));
+        scene.remove_volumetric_fog(&id).unwrap();
+        assert!(scene.object(&id).unwrap().volumetric_fog.is_none());
+        assert!(scene.undo());
+        assert_eq!(scene.object(&id).unwrap().volumetric_fog, Some(default));
     }
 
     #[test]

@@ -155,6 +155,7 @@ impl Renderer {
                 &mut self.retired,
             )?;
         }
+        let fog_shared = self.fog_shared(!frame.fog_volumes.is_empty())?;
         let submitted_at = Instant::now();
         #[cfg(windows)]
         let frame_time_delta_ms =
@@ -480,6 +481,17 @@ impl Renderer {
                 ao_layout,
             )?;
         }
+        if let Some(target) = frame_resources.target.as_mut() {
+            prepare_fog(
+                &instance,
+                &device,
+                self.physical_device,
+                &mut target.scene,
+                target.render_extent,
+                frame,
+                fog_shared,
+            )?;
+        }
         let occlusion_pipelines = self.occlusion_pipelines.filter(|_| {
             prepass_pipeline.is_some() && occlusion_culling_enabled(frame.debug_view, frame.draws)
         });
@@ -726,6 +738,7 @@ impl Renderer {
                         frame.debug_view,
                     ),
                 occlusion: occlusion_pipelines,
+                fog: self.fog_pipelines,
                 projection_scale: [frame.camera.projection[0][0], frame.camera.projection[1][1]],
                 particles: particle_pass,
                 terrain: terrain_draws,

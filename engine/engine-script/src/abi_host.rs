@@ -461,6 +461,10 @@ impl<'a> AbiCallContext<'a> {
             gamepad_set_trigger_effect: Some(host_gamepad_set_trigger_effect),
             gamepad_play_preset: Some(host_gamepad_play_preset),
             gamepad_stop_preset: Some(host_gamepad_stop_preset),
+            fog_get: Some(components::host_fog_get),
+            fog_set: Some(components::host_fog_set),
+            fog_get_quality: Some(components::host_fog_get_quality),
+            fog_set_quality: Some(components::host_fog_set_quality),
             scene_wind: Some(host_scene_wind),
             scene_set_wind: Some(host_scene_set_wind),
         }

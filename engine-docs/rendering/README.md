@@ -11,6 +11,7 @@ The renderer selects visible geometry and levels of detail, prepares shadows and
 - [Renderer settings](renderer-settings.md) covers GPU requirements, presentation, Reflex, render scale, AA, FSR and DLSS.
 - [Cameras](cameras.md) covers projection, asset selection, cursor flags and runtime effects.
 - [Lighting and environment](lighting-and-environment.md) covers light types, shadow budgets, sky and HDR lighting.
+- [Volumetric fog](volumetric-fog.md) covers fog volumes, their animation and lighting, and quality levels for different devices.
 - [Materials](materials.md) covers mesh slots, Lit, wetness, textures and custom surface shaders.
 - [Post-processing](post-processing.md) covers exposure, GTAO, bloom, composite effects and 3D LUTs.
 - [Screen shaders](screen-shaders.md) covers GLSL, the sampling interface and both camera stages.

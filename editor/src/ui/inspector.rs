@@ -309,6 +309,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     if let Some(emitter) = &object.particle_emitter {
         show_particle_emitter(ui, state, id, emitter);
     }
+    if let Some(fog) = object.volumetric_fog {
+        show_volumetric_fog(ui, state, id, fog);
+    }
     if let Some(environment) = &object.environment {
         show_environment(ui, state, id, environment);
     }
@@ -3502,6 +3505,227 @@ fn show_particle_emitter(
     run_menu_action(state, id, ComponentKind::ParticleEmitter, action);
 }
 
+fn show_volumetric_fog(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    fog: engine_scene::VolumetricFogComponent,
+) {
+    let field = OverrideField::VolumetricFog;
+    let global_quality = state
+        .project
+        .as_ref()
+        .map(|project| project.fog_quality)
+        .unwrap_or_default();
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Volumetric Fog",
+            icon: component_icon(state, ComponentKind::VolumetricFog),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(component_menu(state, id, ComponentKind::VolumetricFog)),
+        true,
+        |ui| {
+            egui::Grid::new("volumetric_fog")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    let mut value = fog;
+                    let mut responses = Vec::new();
+                    let drag = |ui: &mut egui::Ui,
+                                label: &str,
+                                hover: &str,
+                                value: &mut f32,
+                                min: f32,
+                                suffix: &str| {
+                        ui.label(label).on_hover_text(hover);
+                        let response = ui.add(
+                            egui::DragValue::new(value)
+                                .speed(0.01)
+                                .range(min..=f32::MAX)
+                                .suffix(suffix),
+                        );
+                        ui.end_row();
+                        response
+                    };
+
+                    section_row(ui, "Volume");
+                    ui.label("Size").on_hover_text(
+                        "Полный размер объёма; Y — высота. Центр — в позиции объекта",
+                    );
+                    responses.push(axis_fields(
+                        ui,
+                        &mut value.size,
+                        0.05,
+                        engine_scene::MIN_FOG_EXTENT..=engine_scene::MAX_FOG_EXTENT,
+                        " m",
+                    ));
+                    ui.end_row();
+                    responses.push(drag(
+                        ui,
+                        "Edge softness",
+                        "Расстояние от граней, на котором туман сходит на нет",
+                        &mut value.edge_softness,
+                        0.0,
+                        " m",
+                    ));
+                    responses.push(drag(
+                        ui,
+                        "Height falloff",
+                        "Насколько быстро туман редеет вверх; 0 — одинаковая плотность по высоте",
+                        &mut value.height_falloff,
+                        0.0,
+                        " 1/m",
+                    ));
+
+                    section_row(ui, "Appearance");
+                    ui.label("Color");
+                    let mut picked = false;
+                    let color = ui
+                        .horizontal(|ui| {
+                            picked = ui.color_edit_button_rgb(&mut value.color).changed();
+                            let mut combined = None;
+                            channel_fields(ui, &mut value.color, 0.0..=1.0, &mut combined);
+                            combined.expect("цвет содержит три компонента")
+                        })
+                        .inner;
+                    responses.push(color);
+                    ui.end_row();
+                    responses.push(drag(
+                        ui,
+                        "Density",
+                        "Ослабление света на метр: как быстро туман скрывает то, что за ним",
+                        &mut value.density,
+                        0.0,
+                        " 1/m",
+                    ));
+                    ui.label("Opacity")
+                        .on_hover_text("Наибольшая доля фона, которую может закрыть туман");
+                    responses.push(slider(ui, egui::Slider::new(&mut value.opacity, 0.0..=1.0)));
+                    ui.end_row();
+
+                    section_row(ui, "Animation");
+                    responses.push(drag(
+                        ui,
+                        "Noise scale",
+                        "Размер клубов",
+                        &mut value.noise_scale,
+                        engine_scene::MIN_FOG_EXTENT,
+                        " m",
+                    ));
+                    ui.label("Noise strength")
+                        .on_hover_text("0 — без клубов и видимого движения");
+                    responses.push(slider(
+                        ui,
+                        egui::Slider::new(&mut value.noise_strength, 0.0..=1.0),
+                    ));
+                    ui.end_row();
+                    responses.push(vec3_row(ui, "Wind", &mut value.wind, 0.01, " m/s"));
+                    responses.push(drag(
+                        ui,
+                        "Turbulence",
+                        "Скорость изменения формы клубов",
+                        &mut value.turbulence,
+                        0.0,
+                        " m/s",
+                    ));
+
+                    section_row(ui, "Lighting");
+                    responses.push(drag(
+                        ui,
+                        "Scattering",
+                        "Яркость света солнца и ламп внутри тумана",
+                        &mut value.scattering,
+                        0.0,
+                        "",
+                    ));
+                    let limit = engine_scene::MAX_FOG_ANISOTROPY;
+                    ui.label("Anisotropy")
+                        .on_hover_text("Больше нуля — туман светится в сторону источника");
+                    responses.push(slider(
+                        ui,
+                        egui::Slider::new(&mut value.anisotropy, -limit..=limit),
+                    ));
+                    ui.end_row();
+                    ui.label("Receive shadows")
+                        .on_hover_text("Лучи солнца в тумане; не действует при качестве Low");
+                    responses.push(ui.checkbox(&mut value.receive_shadows, ""));
+                    ui.end_row();
+
+                    section_row(ui, "Performance");
+                    ui.label("Quality").on_hover_text(
+                        "Global берёт Fog quality из Project Settings > General; остальные значения действуют только на этот объект",
+                    );
+                    let mut selected = false;
+                    egui::ComboBox::from_id_salt("fog_quality")
+                        .selected_text(fog_quality_mode_label(value.quality, global_quality))
+                        .show_ui(ui, |ui| {
+                            for option in [
+                                engine_scene::FogQualityMode::Global,
+                                engine_scene::FogQualityMode::Low,
+                                engine_scene::FogQualityMode::Medium,
+                                engine_scene::FogQualityMode::High,
+                            ] {
+                                selected |= ui
+                                    .selectable_value(
+                                        &mut value.quality,
+                                        option,
+                                        fog_quality_mode_label(option, global_quality),
+                                    )
+                                    .changed();
+                            }
+                        });
+                    ui.end_row();
+
+                    let response = responses
+                        .into_iter()
+                        .reduce(|left, right| left | right)
+                        .expect("volumetric fog has fields");
+                    let apply = |object: &mut SceneObject| object.volumetric_fog = Some(value);
+                    if selected {
+                        commit_list_change(state, id, apply);
+                    } else {
+                        commit_picker(state, ui, id, "volumetric_fog", picked, apply);
+                        if !picked {
+                            commit(state, id, "volumetric_fog", &response, apply);
+                        }
+                    }
+                });
+            if global_quality == engine_scene::FogQuality::Off {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Fog quality is Off in Project Settings > General: no fog is rendered",
+                );
+            }
+        },
+    );
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_volumetric_fog(id));
+    }
+    run_menu_action(state, id, ComponentKind::VolumetricFog, action);
+}
+
+fn fog_quality_mode_label(
+    mode: engine_scene::FogQualityMode,
+    global: engine_scene::FogQuality,
+) -> &'static str {
+    use engine_scene::{FogQuality, FogQualityMode};
+    match (mode, global) {
+        (FogQualityMode::Low, _) => "Low",
+        (FogQualityMode::Medium, _) => "Medium",
+        (FogQualityMode::High, _) => "High",
+        (FogQualityMode::Global, FogQuality::Off) => "Global (Off)",
+        (FogQualityMode::Global, FogQuality::Low) => "Global (Low)",
+        (FogQualityMode::Global, FogQuality::Medium) => "Global (Medium)",
+        (FogQualityMode::Global, FogQuality::High) => "Global (High)",
+    }
+}
+
 /// Применяет добавление или удаление элемента отдельной записью истории: правка без ключа
 /// объединения не сливается с предыдущим перетаскиванием и завершает его.
 fn commit_list_change(state: &mut EditorState, id: &str, change: impl FnOnce(&mut SceneObject)) {
@@ -5122,6 +5346,7 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
         ScriptComponentKind::Animator => object.animator.is_some(),
         ScriptComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
+        ScriptComponentKind::VolumetricFog => object.volumetric_fog.is_some(),
         ScriptComponentKind::NetworkIdentity => object.network_identity.is_some(),
         ScriptComponentKind::NetworkTransform => object.network_transform.is_some(),
         ScriptComponentKind::UiCanvas => object.ui_canvas.is_some(),
@@ -5243,6 +5468,14 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                 scene.set_component(
                     id,
                     Component::ParticleEmitter(engine_scene::ParticleEmitterComponent::default()),
+                )
+            });
+        }
+        if object.volumetric_fog.is_none() && ui.button("Volumetric Fog").clicked() {
+            state.edit_scene(|scene| {
+                scene.set_component(
+                    id,
+                    Component::VolumetricFog(engine_scene::VolumetricFogComponent::default()),
                 )
             });
         }
@@ -6143,6 +6376,63 @@ fn drag_rgb(
     ui.label(label);
     ui.horizontal(|ui| channel_fields(ui, value, range, &mut None));
     ui.end_row();
+}
+
+#[cfg(test)]
+mod volumetric_fog_tests {
+    use super::*;
+    use crate::scene_edit::{EditorScene, NewObject};
+
+    #[test]
+    fn drawing_the_fog_section_does_not_edit_the_scene() {
+        let mut state = EditorState::new(None);
+        state.scene = Some(EditorScene::new_untitled().unwrap());
+        let id = state
+            .edit_scene(|scene| scene.create_object(&NewObject::VolumetricFog, None))
+            .unwrap();
+        let fog = |state: &EditorState| {
+            state
+                .scene
+                .as_ref()
+                .unwrap()
+                .object(&id)
+                .unwrap()
+                .volumetric_fog
+                .unwrap()
+        };
+        // Крайние допустимые значения не подрезаются отрисовкой.
+        let before = engine_scene::VolumetricFogComponent {
+            size: [
+                engine_scene::MIN_FOG_EXTENT,
+                3.0,
+                engine_scene::MAX_FOG_EXTENT,
+            ],
+            noise_scale: engine_scene::MIN_FOG_EXTENT,
+            anisotropy: -engine_scene::MAX_FOG_ANISOTROPY,
+            wind: [250.0, 0.0, -250.0],
+            ..fog(&state)
+        };
+        state
+            .edit_scene(|scene| scene.set_component(&id, Component::VolumetricFog(before)))
+            .unwrap();
+        let revision = state.scene.as_ref().unwrap().revision();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 1200.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                show_volumetric_fog(ui, &mut state, &id, before);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(fog(&state), before);
+        assert_eq!(state.scene.as_ref().unwrap().revision(), revision);
+    }
 }
 
 #[cfg(test)]

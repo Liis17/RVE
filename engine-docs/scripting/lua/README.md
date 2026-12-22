@@ -13,7 +13,7 @@ Use dot calls for global tables and colon calls for methods. In signatures, ? ma
 - [World and objects](world-and-objects.md) — Find objects, edit hierarchy and transforms, and request scene transitions.
 - [Vector and quaternion math](math.md) — Compute directions and rotations with immutable userdata.
 - [Mesh visibility](components.md) — Inspect or toggle a mesh renderer.
-- [Rendering](rendering.md) — Control lights, cameras, environment, post-processing, screen shaders, LOD, particles and materials.
+- [Rendering](rendering.md) — Control lights, cameras, environment, volumetric fog, post-processing, screen shaders, LOD, particles and materials.
 - [Physics](physics.md) — Move bodies and character controllers, inspect overlaps and cast shapes.
 - [UI canvases and elements](ui.md) — Find controls, change their state and receive UI events.
 - [Input and gamepads](input.md) — Read one input snapshot and request bindings, cursor changes or device feedback.
@@ -103,6 +103,8 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 - [`object:get_controller`](physics.md)
 - [`object:get_environment`](rendering.md)
 - [`element:get_interactable`](ui.md)
+- [`object:get_fog`](rendering.md)
+- [`rve.graphics.get_fog_quality`](rendering.md)
 - [`object:get_light`](rendering.md)
 - [`object:get_lod`](rendering.md)
 - [`object:get_overlaps`](physics.md)
@@ -243,6 +245,8 @@ Removed Lua globals `require`, `dofile` and `loadfile` are covered in [sandbox a
 - [`self.script:set_enabled`](lifecycle.md)
 - [`ref:set_enabled`](lifecycle.md)
 - [`object:set_environment`](rendering.md)
+- [`object:set_fog`](rendering.md)
+- [`rve.graphics.set_fog_quality`](rendering.md)
 - [`object:set_foot_ik`](animation.md)
 - [`rve.window.set_fullscreen`](platform.md)
 - [`rve.audio.set_group_effects`](audio.md)

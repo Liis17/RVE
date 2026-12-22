@@ -30,6 +30,8 @@ pub enum GpuPass {
     Transparent,
     /// Отладочный wireframe.
     Wireframe,
+    /// Объёмный туман; отсутствует, если видимых объёмов нет.
+    VolumetricFog,
     /// Частицы: spawn и симуляция владельца; отсутствует, если вид не записал ни clear, ни spawn, ни шаг.
     ParticleSimulation,
     /// Сортировка alpha-эмиттеров вида; отсутствует, если alpha-частиц нет.
@@ -55,7 +57,7 @@ pub enum GpuPass {
 
 impl GpuPass {
     /// Число проходов, для которых записываются границы.
-    pub const COUNT: usize = 22;
+    pub const COUNT: usize = 23;
     /// Все проходы в порядке выполнения.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Clusters,
@@ -70,6 +72,7 @@ impl GpuPass {
         Self::Skybox,
         Self::Transparent,
         Self::Wireframe,
+        Self::VolumetricFog,
         Self::ParticleSimulation,
         Self::ParticleSort,
         Self::ParticleDraw,
@@ -97,6 +100,7 @@ impl GpuPass {
             Self::Skybox => "Skybox",
             Self::Transparent => "Transparent",
             Self::Wireframe => "Wireframe",
+            Self::VolumetricFog => "Volumetric fog",
             Self::ParticleSimulation => "Particles spawn+sim",
             Self::ParticleSort => "Particles sort",
             Self::ParticleDraw => "Particles draw",

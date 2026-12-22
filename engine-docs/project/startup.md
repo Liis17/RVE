@@ -110,6 +110,20 @@ Reflex=Off
 Reflex=Boost
 ```
 
+### `FogQuality`
+
+| Key | Type | Default | Meaning and validation (invalid values reject the file) |
+|---|---|---|---|
+| `FogQuality` | enum | Medium | Off, Low, Medium or High. Device-wide [volumetric fog quality](../rendering/volumetric-fog.md#fogquality) |
+
+```text
+FogQuality=Low
+```
+
+```text
+FogQuality=High
+```
+
 ### `[splash]`
 
 | Key | Type | Default | Meaning and validation (invalid values reject the file) |

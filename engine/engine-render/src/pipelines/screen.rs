@@ -70,6 +70,15 @@ impl Renderer {
         self.cull_pipelines = terrain_foliage::cull_gpu::CullPipelines::new(&device, cache)?;
         self.scatter_pipelines = terrain_foliage::gpu::ScatterPipelines::new(&device, cache)?;
         self.ao_pipelines = Some(AoPipelines::new(&device, cache)?);
+        self.fog_pipelines = Some(FogPipelines::new(
+            &device,
+            cache,
+            self.frame_set_layout()?,
+            self.environment_set_layout
+                .ok_or(RenderError::InvalidState(
+                    "environment set layout отсутствует",
+                ))?,
+        )?);
         if self.indirect_instancing {
             self.occlusion_pipelines = Some(OcclusionPipelines::new(&device, cache)?);
         }

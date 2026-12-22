@@ -907,6 +907,10 @@ fn host(state: &mut HostState) -> RveHost {
         gamepad_set_trigger_effect: None,
         gamepad_play_preset: None,
         gamepad_stop_preset: None,
+        fog_get: None,
+        fog_set: None,
+        fog_get_quality: None,
+        fog_set_quality: None,
         scene_wind: None,
         scene_set_wind: None,
     }
@@ -1748,6 +1752,11 @@ fn sdk_audio_v26_api_is_unavailable_on_an_older_host() {
         Err(crate::AudioError::Unavailable)
     );
     assert_eq!(context.spatializer(), None);
+    assert_eq!(
+        context.set_fog_quality(crate::FogQuality::Low),
+        Err(crate::ComponentError::Unavailable)
+    );
+    assert_eq!(context.fog_quality(), None);
     assert_eq!(
         context.set_acoustic_group("hall", crate::AcousticGroupMode::Proxy),
         Err(crate::AudioError::Unavailable)
@@ -2877,7 +2886,7 @@ fn param_descriptor_layout_is_c_compatible() {
         offset_of!(RveScriptDesc, collision),
         size_of::<RveScriptDescV4>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
     assert_eq!(RVE_SCRIPT_ABI_MIN_VERSION, 3);
     assert_eq!(crate::abi::RVE_INPUT_MAX_BINDINGS, 16);
     assert_eq!(
@@ -3152,7 +3161,7 @@ fn animation_callbacks_and_params_keep_the_v9_layout() {
         offset_of!(RveHost, animation_set_speed)
             + size_of::<Option<crate::abi::RveAnimationSetSpeedFn>>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
 }
 
 #[test]
@@ -3174,7 +3183,7 @@ fn screen_shader_callbacks_are_appended_in_v14() {
     );
     assert_eq!(size_of::<crate::abi::RveScreenShaderState>(), 68);
     assert_eq!(offset_of!(crate::abi::RveScreenShaderState, params), 4);
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
 }
 
 #[test]
@@ -3198,7 +3207,7 @@ fn network_callbacks_and_v13_descriptor_layout_remain_compatible() {
         size_of::<crate::abi::RveScriptDescV15>(),
         size_of::<crate::abi::RveScriptDescV13>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
 }
 
 #[test]
@@ -3234,7 +3243,7 @@ fn ui_callbacks_are_appended_in_abi_v16_and_lifecycle_callbacks_in_v17() {
         offset_of!(crate::abi::RveScriptDesc, on_enable)
             + size_of::<Option<crate::abi::RveStartFn>>()
     );
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
 }
 
 #[test]
@@ -3267,15 +3276,15 @@ fn hierarchy_callbacks_are_appended_after_the_abi_v16_ui_tail() {
     use std::mem::{offset_of, size_of};
     assert_eq!(
         crate::abi::RVE_COMPONENT_NAMES.last(),
-        Some(&"acoustic_probes")
+        Some(&"volumetric_fog")
     );
     assert_eq!(
         crate::abi::RVE_COMPONENT_NAMES[crate::abi::RVE_COMPONENT_NAMES.len() - 2],
-        "acoustic_shape"
+        "acoustic_probes"
     );
     assert_eq!(
         crate::abi::RVE_COMPONENT_NAMES[crate::abi::RVE_COMPONENT_NAMES.len() - 3],
-        "audio_zone"
+        "acoustic_shape"
     );
     assert_eq!(
         offset_of!(RveHost, object_set_active),
@@ -3291,7 +3300,7 @@ fn hierarchy_callbacks_are_appended_after_the_abi_v16_ui_tail() {
 fn runtime_physics_callbacks_append_after_the_hierarchy_tail_in_v18() {
     use std::mem::{offset_of, size_of};
 
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
     assert_eq!(RVE_TRIGGER_STAY, 4);
     assert_eq!(
         offset_of!(RveHost, physics_get_collider),
@@ -3308,7 +3317,7 @@ fn runtime_physics_callbacks_append_after_the_hierarchy_tail_in_v18() {
 fn component_callbacks_follow_the_v18_physics_tail_in_abi_v19() {
     use std::mem::{offset_of, size_of};
 
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
     assert_eq!(
         offset_of!(RveHost, light_get),
         offset_of!(RveHost, physics_shape_cast)
@@ -3344,7 +3353,7 @@ fn runtime_physics_value_types_are_c_layout_in_v18() {
         RveColliderValue, RveControllerValue, RveQueryOptions, RveQueryShape, RveRigidBodyValue,
     };
     use std::mem::{offset_of, size_of};
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 34);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
     assert_eq!(size_of::<RveColliderValue>(), 40);
     assert_eq!(offset_of!(RveColliderValue, size), 8);
     assert_eq!(offset_of!(RveColliderValue, offset), 28);

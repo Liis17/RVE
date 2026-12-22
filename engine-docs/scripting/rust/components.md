@@ -557,6 +557,78 @@ pub fn set_environment(&self, ctx: &mut Context<'_>, state: &abi::RveEnvironment
 | `ctx` | `&mut Context<'_>` | Current callback only |
 | `state` | `&abi::RveEnvironmentState` | Required |
 
+### FogQuality
+
+Device-wide volumetric fog level. A component with its own quality keeps it unless the level is `Off`.
+
+```rust
+pub enum FogQuality {
+    /// No fog is rendered, including volumes with their own quality.
+    Off,
+    Low,
+    Medium,
+    High,
+}
+```
+
+### Context::fog_quality
+
+Reads the device-wide fog level, including a change made earlier in the same callback. Returns `None` on hosts older than ABI v34.
+
+```rust
+pub fn fog_quality(&self) -> Option<FogQuality>;
+```
+
+No parameters.
+
+### Context::set_fog_quality
+
+Changes the device-wide fog level until the player exits or editor Play stops.
+
+```rust
+pub fn set_fog_quality(&mut self, quality: FogQuality) -> Result<(), ComponentError>;
+```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `quality` | `FogQuality` | Required |
+
+### Object::fog
+
+Reads the volumetric fog; `None` without a `volumetric_fog` component or on hosts older than ABI v34.
+
+```rust
+pub fn fog(&self, ctx: &Context<'_>) -> Option<abi::RveFogState>;
+```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&Context<'_>` | Current callback only |
+
+`abi::RveFogState` has the fields, units, limits and defaults of the [`volumetric_fog` component](../../scenes/components.md#volumetric_fog). `size`, `color` and `wind` are `[f32; 3]`, `receive_shadows` is `bool`, the other settings are `f32`. `quality` is a `u32` code from the table below. `RveFogState::default()` matches a new component.
+
+| `quality` constant in `abi` | Value | Meaning |
+|---|---|---|
+| `RVE_FOG_QUALITY_GLOBAL` | 0 | Use the device-wide level |
+| `RVE_FOG_QUALITY_LOW` | 1 | Low |
+| `RVE_FOG_QUALITY_MEDIUM` | 2 | Medium |
+| `RVE_FOG_QUALITY_HIGH` | 3 | High |
+
+`RVE_FOG_QUALITY_OFF` (4) belongs to the device-wide level. The component write rejects it.
+
+### Object::set_fog
+
+Replaces every volumetric fog setting. Read them with `Object::fog` first to change only some. The host rejects a missing component and values outside the component limits.
+
+```rust
+pub fn set_fog(&self, ctx: &mut Context<'_>, state: &abi::RveFogState) -> Result<(), ComponentError>;
+```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `ctx` | `&mut Context<'_>` | Current callback only |
+| `state` | `&abi::RveFogState` | Required |
+
 ### Object::lod
 
 Reads LOD distances (at most `MAX_LOD_READ` levels) and the cull distance.
@@ -633,6 +705,28 @@ impl Script for Probe {
             None => return,
         };
         if let Err(e) = change { ctx.log_warn(e.to_string()); }
+    }
+}
+```
+
+### Thin fog on demand
+
+Attach Probe to an object with volumetric fog. Space halves its density. See [volumetric fog](../../rendering/volumetric-fog.md) for quality control.
+
+```rust
+use rve_sdk::{Context, Key, Script};
+
+struct Probe;
+
+impl Script for Probe {
+    fn on_update(&mut self, ctx: &mut Context<'_>, _: f32) {
+        if !ctx.input().key_pressed(Key::Space) { return; }
+        let object = ctx.object();
+        let Some(mut fog) = object.fog(ctx) else { return };
+        fog.density *= 0.5;
+        if let Err(error) = object.set_fog(ctx, &fog) {
+            ctx.log_warn(error.to_string());
+        }
     }
 }
 ```

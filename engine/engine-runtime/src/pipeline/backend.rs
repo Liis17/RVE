@@ -604,6 +604,7 @@ impl RenderBackend for VulkanBackend {
             reset_history: snapshot.reset_history,
             particles: &particles,
             terrains: &snapshot.terrains,
+            fog_volumes: &snapshot.fog_volumes,
             particle_step,
         };
         let outcome = self
@@ -749,6 +750,7 @@ impl RenderBackend for VulkanBackend {
             reset_history: snapshot.reset_history,
             particles: &[],
             terrains: &snapshot.terrains,
+            fog_volumes: &snapshot.fog_volumes,
             particle_step: 0.0,
         };
         let vertices = [

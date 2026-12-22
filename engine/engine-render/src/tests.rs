@@ -1768,6 +1768,7 @@ fn triangle_clip_space_camera_without_local_lights_can_prepare_a_frame() {
             wind: Default::default(),
             particles: &[],
             terrains: &[],
+            fog_volumes: &[],
             particle_step: 0.0,
             clear_color: [0.0; 4],
             camera: FrameCamera {
@@ -3400,6 +3401,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
         wind: Default::default(),
         particles: &[],
         terrains: &[],
+        fog_volumes: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {
@@ -3508,6 +3510,7 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
         wind: Default::default(),
         particles: &[],
         terrains: &[],
+        fog_volumes: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {
@@ -3566,6 +3569,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
                     wind: Default::default(),
                     particles: &[],
                     terrains: &[],
+                    fog_volumes: &[],
                     particle_step: 0.0,
                     clear_color: [0.0; 4],
                     camera: FrameCamera {
@@ -3601,6 +3605,7 @@ fn frame_uniforms_reject_zero_light_or_non_finite_shadow_matrix() {
         wind: Default::default(),
         particles: &[],
         terrains: &[],
+        fog_volumes: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {
@@ -3636,6 +3641,7 @@ fn frame_uniforms_reject_more_than_four_shadow_cascades() {
         wind: Default::default(),
         particles: &[],
         terrains: &[],
+        fog_volumes: &[],
         particle_step: 0.0,
         clear_color: [0.0; 4],
         camera: FrameCamera {
@@ -4113,7 +4119,7 @@ fn passes_sum(view: &GpuViewTimings) -> Duration {
 
 #[test]
 fn view_timings_split_ticks_between_recorded_boundaries() {
-    // Начало, затем граница после каждого из девятнадцати проходов в порядке выполнения;
+    // Начало, затем граница после каждого из двадцати проходов в порядке выполнения;
     // сортировка частиц не записана, экранные шейдеры и temporal resolve отдают пустую границу.
     let marks = [
         Some(100),
@@ -4129,6 +4135,7 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
         Some(165),
         Some(175),
         Some(180),
+        Some(183),
         Some(185),
         None,
         Some(195),
@@ -4158,7 +4165,8 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
             Some(ns(5)),
             Some(ns(10)),
             Some(ns(5)),
-            Some(ns(5)),
+            Some(ns(3)),
+            Some(ns(2)),
             None,
             Some(ns(10)),
             Some(ns(5)),
@@ -4398,7 +4406,7 @@ fn skipped_sort_mark_moves_its_time_into_particle_draw() {
 }
 
 #[test]
-fn particle_stages_follow_wireframe_in_profile_order() {
+fn fog_and_particle_stages_follow_wireframe_in_profile_order() {
     let position = |pass: GpuPass| {
         GpuPass::ALL
             .iter()
@@ -4406,10 +4414,11 @@ fn particle_stages_follow_wireframe_in_profile_order() {
             .unwrap()
     };
     let wireframe = position(GpuPass::Wireframe);
-    assert_eq!(position(GpuPass::ParticleSimulation), wireframe + 1);
-    assert_eq!(position(GpuPass::ParticleSort), wireframe + 2);
-    assert_eq!(position(GpuPass::ParticleDraw), wireframe + 3);
-    assert_eq!(position(GpuPass::Exposure), wireframe + 4);
+    assert_eq!(position(GpuPass::VolumetricFog), wireframe + 1);
+    assert_eq!(position(GpuPass::ParticleSimulation), wireframe + 2);
+    assert_eq!(position(GpuPass::ParticleSort), wireframe + 3);
+    assert_eq!(position(GpuPass::ParticleDraw), wireframe + 4);
+    assert_eq!(position(GpuPass::Exposure), wireframe + 5);
     for (index, pass) in GpuPass::ALL.iter().enumerate() {
         assert_eq!(*pass as usize, index);
     }
@@ -4421,7 +4430,7 @@ fn particle_stages_follow_wireframe_in_profile_order() {
 
 #[test]
 fn query_ranges_of_views_and_output_cover_pool_without_overlap() {
-    assert_eq!(TIMESTAMP_QUERY_COUNT, 94);
+    assert_eq!(TIMESTAMP_QUERY_COUNT, 98);
     let mut owner = [None::<usize>; TIMESTAMP_QUERY_COUNT as usize];
     let mut layout = GpuProfileLayout::default();
     for index in 0..MAX_PROFILED_VIEWS {

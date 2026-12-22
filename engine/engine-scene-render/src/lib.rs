@@ -5,10 +5,14 @@
 //! Загрузка файлов и создание GPU-ресурсов остаются у вызывающей стороны.
 
 use engine_render::{
-    ParticleBlend, ParticleBurst, ParticleCollision, ParticleColorKey, ParticleEmitterDesc,
-    ParticleFlipbook, ParticleShape, ParticleSizeKey, TextureId,
+    FogQuality as RenderFogQuality, FogVolume, ParticleBlend, ParticleBurst, ParticleCollision,
+    ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook, ParticleShape, ParticleSizeKey,
+    TextureId,
 };
-use engine_scene::{ParticleBlendMode, ParticleEmitterComponent, ParticleShapeComponent};
+use engine_scene::{
+    FogQuality, FogQualityMode, FogVolumeInstance, ParticleBlendMode, ParticleEmitterComponent,
+    ParticleShapeComponent,
+};
 
 pub mod foliage;
 mod terrain;
@@ -21,6 +25,41 @@ pub use terrain::{
 
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Переводит объёмный туман сцены в объём renderer. `None` — туман выключен общей настройкой.
+///
+/// Собственное качество объёма важнее общего уровня, но не включает туман при `FogQuality::Off`.
+pub fn fog_volume(instance: &FogVolumeInstance, global: FogQuality) -> Option<FogVolume> {
+    let global = match global {
+        FogQuality::Off => return None,
+        FogQuality::Low => RenderFogQuality::Low,
+        FogQuality::Medium => RenderFogQuality::Medium,
+        FogQuality::High => RenderFogQuality::High,
+    };
+    let fog = &instance.fog;
+    Some(FogVolume {
+        transform: instance.model.to_cols_array_2d(),
+        size: fog.size,
+        edge_softness: fog.edge_softness,
+        height_falloff: fog.height_falloff,
+        color: fog.color,
+        density: fog.density,
+        opacity: fog.opacity,
+        noise_scale: fog.noise_scale,
+        noise_strength: fog.noise_strength,
+        wind: fog.wind,
+        turbulence: fog.turbulence,
+        scattering: fog.scattering,
+        anisotropy: fog.anisotropy,
+        receive_shadows: fog.receive_shadows,
+        quality: match fog.quality {
+            FogQualityMode::Global => global,
+            FogQualityMode::Low => RenderFogQuality::Low,
+            FogQualityMode::Medium => RenderFogQuality::Medium,
+            FogQualityMode::High => RenderFogQuality::High,
+        },
+    })
+}
 
 /// Переводит эмиттер сцены в описание эмиттера renderer.
 ///
@@ -105,15 +144,15 @@ pub fn scene_wind(wind: engine_scene::SceneWind) -> engine_render::terrain_folia
 
 #[cfg(test)]
 mod tests {
-    use super::particle_emitter_desc;
+    use super::{RenderFogQuality, fog_volume, particle_emitter_desc};
     use engine_render::{
-        MAX_ADDITIVE_PARTICLE_CAPACITY as RENDER_ADDITIVE,
+        FogVolume, MAX_ADDITIVE_PARTICLE_CAPACITY as RENDER_ADDITIVE,
         MAX_ALPHA_PARTICLE_CAPACITY as RENDER_ALPHA, ParticleBlend, ParticleBurst,
         ParticleCollision, ParticleColorKey, ParticleEmitterDesc, ParticleFlipbook, ParticleShape,
         ParticleSizeKey,
     };
     use engine_scene::{
-        MAX_ADDITIVE_PARTICLE_CAPACITY as SCENE_ADDITIVE,
+        FogQuality, FogVolumeInstance, MAX_ADDITIVE_PARTICLE_CAPACITY as SCENE_ADDITIVE,
         MAX_ALPHA_PARTICLE_CAPACITY as SCENE_ALPHA, ParticleBlendMode, ParticleBurstComponent,
         ParticleCollisionComponent, ParticleColorKeyComponent, ParticleEmitterComponent,
         ParticleFlipbookComponent, ParticleShapeComponent, ParticleSizeKeyComponent,
@@ -276,6 +315,69 @@ mod tests {
             };
             assert_eq!(particle_emitter_desc(&component, None).shape, expected);
         }
+    }
+
+    fn fog_instance(fields: &str) -> FogVolumeInstance {
+        let source = format!(
+            "[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"fog\"\n[objects.volumetric_fog]\n{fields}"
+        );
+        let document = engine_scene::SceneDocument::parse("fog.rvescene", &source).unwrap();
+        let mut world = engine_scene::World::from_document(&document).unwrap();
+        world.build_frame().0.fog_volumes[0]
+    }
+
+    #[test]
+    fn default_fog_maps_to_render_default() {
+        assert_eq!(
+            fog_volume(&fog_instance(""), FogQuality::Medium),
+            Some(FogVolume::default())
+        );
+    }
+
+    #[test]
+    fn fog_component_maps_every_field() {
+        let mut instance = fog_instance(
+            "size = [1.0, 2.0, 3.0]\nedge_softness = 0.4\nheight_falloff = 0.5\ncolor = [0.1, 0.2, 0.3]\ndensity = 0.6\nopacity = 0.7\nnoise_scale = 8.0\nnoise_strength = 0.9\nwind = [1.1, 1.2, 1.3]\nturbulence = 1.4\nscattering = 1.5\nanisotropy = -0.6\nreceive_shadows = false\nquality = \"high\"\n",
+        );
+        instance.model.w_axis.x = 5.0;
+        let volume = fog_volume(&instance, FogQuality::Low).unwrap();
+        assert_eq!(
+            volume,
+            FogVolume {
+                transform: instance.model.to_cols_array_2d(),
+                size: [1.0, 2.0, 3.0],
+                edge_softness: 0.4,
+                height_falloff: 0.5,
+                color: [0.1, 0.2, 0.3],
+                density: 0.6,
+                opacity: 0.7,
+                noise_scale: 8.0,
+                noise_strength: 0.9,
+                wind: [1.1, 1.2, 1.3],
+                turbulence: 1.4,
+                scattering: 1.5,
+                anisotropy: -0.6,
+                receive_shadows: false,
+                quality: RenderFogQuality::High,
+            }
+        );
+    }
+
+    #[test]
+    fn global_fog_quality_applies_only_to_volumes_that_use_it_and_off_hides_all() {
+        let global = fog_instance("");
+        let own = fog_instance("quality = \"high\"\n");
+        let quality = |instance, setting| fog_volume(instance, setting).map(|fog| fog.quality);
+        for (setting, expected) in [
+            (FogQuality::Low, RenderFogQuality::Low),
+            (FogQuality::Medium, RenderFogQuality::Medium),
+            (FogQuality::High, RenderFogQuality::High),
+        ] {
+            assert_eq!(quality(&global, setting), Some(expected));
+            assert_eq!(quality(&own, setting), Some(RenderFogQuality::High));
+        }
+        assert_eq!(quality(&global, FogQuality::Off), None);
+        assert_eq!(quality(&own, FogQuality::Off), None);
     }
 
     #[test]

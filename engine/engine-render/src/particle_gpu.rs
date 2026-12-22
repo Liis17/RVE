@@ -744,6 +744,38 @@ fn create_particle_graphics_pipeline(
         .ok_or(RenderError::InvalidState("particle pipeline не создан"))
 }
 
+/// Переводит depth вида в read-only layout, общий для частиц и тумана; повторный вызов ничего не пишет.
+pub(crate) fn transition_depth_read_only(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    image: vk::Image,
+    layout: &mut vk::ImageLayout,
+) {
+    let Some(new_layout) = particle_depth_transition(*layout, true) else {
+        return;
+    };
+    pipeline_barrier(
+        device,
+        command_buffer,
+        image_layout_barrier(
+            image,
+            *layout,
+            new_layout,
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+            depth_subresource_range(),
+        ),
+    );
+    *layout = new_layout;
+}
+
 /// Записывает частицы вида: spawn и sim владельца, сортировка alpha, затем billboards.
 ///
 /// Вызывается после wireframe, когда HDR color в `COLOR_ATTACHMENT_OPTIMAL`.
@@ -759,28 +791,13 @@ pub(crate) fn record_particles(
         return;
     }
     let consumers = pass.works.iter().any(|work| work.owner || work.visible);
-    if let Some(new_layout) = particle_depth_transition(target.depth_layout, consumers) {
-        pipeline_barrier(
+    if consumers {
+        transition_depth_read_only(
             device,
             command_buffer,
-            image_layout_barrier(
-                target.depth.image,
-                target.depth_layout,
-                new_layout,
-                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER
-                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags2::SHADER_SAMPLED_READ
-                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
-                depth_subresource_range(),
-            ),
+            target.depth.image,
+            &mut target.depth_layout,
         );
-        target.depth_layout = new_layout;
     }
     let needs_compute = pass.works.iter().any(|work| {
         work.owner || (work.visible && work.draw_count > 0 && work.blend == ParticleBlend::Alpha)

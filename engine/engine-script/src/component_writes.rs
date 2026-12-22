@@ -1,5 +1,5 @@
 //! Заявки скриптов на изменение компонентов сцены во время игры: свет, видимость и материал
-//! меш-рендерера, эмиттеры частиц, окружение, LOD и звуковой источник.
+//! меш-рендерера, эмиттеры частиц, окружение, объёмный туман, LOD и звуковой источник.
 //!
 //! Заявки накапливаются в транзакции вызова, проверяются при вызове и применяются `World` при
 //! коммите. Команды эмиттеров частиц (перезапуск, выброс) уходят в очередь хоста: их
@@ -8,8 +8,8 @@
 use engine_files::VirtualPath;
 use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
-    AudioSourceComponent, DirectionalLightComponent, ObjectHandle, PointLightComponent,
-    ProceduralSkyComponent, SpotLightComponent,
+    AudioSourceComponent, DirectionalLightComponent, FogQuality, ObjectHandle, PointLightComponent,
+    ProceduralSkyComponent, SpotLightComponent, VolumetricFogComponent,
 };
 use std::collections::HashMap;
 
@@ -30,6 +30,9 @@ pub(crate) struct ComponentWrites {
     pub(crate) particles_playing: HashMap<ObjectHandle, bool>,
     pub(crate) environment_intensity: HashMap<ObjectHandle, f32>,
     pub(crate) sky: HashMap<ObjectHandle, ProceduralSkyComponent>,
+    pub(crate) fog: HashMap<ObjectHandle, VolumetricFogComponent>,
+    /// Общее качество тумана: состояние хоста, а не мира.
+    pub(crate) fog_quality: Option<FogQuality>,
     pub(crate) lod: HashMap<ObjectHandle, (Vec<f32>, Option<f32>)>,
     pub(crate) audio_sources: HashMap<ObjectHandle, AudioSourceComponent>,
     pub(crate) particle_commands: Vec<ParticleCommand>,
@@ -47,6 +50,8 @@ impl ComponentWrites {
         self.particles_playing.clear();
         self.environment_intensity.clear();
         self.sky.clear();
+        self.fog.clear();
+        self.fog_quality = None;
         self.lod.clear();
         self.audio_sources.clear();
         self.particle_commands.clear();

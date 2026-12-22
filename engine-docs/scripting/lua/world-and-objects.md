@@ -10,7 +10,7 @@ Object tables have a string `name` and optional string `id`. Keep the original t
 
 ### Component keys
 
-Unknown keys return false. Use `script:<path>` or `transform`, `camera`, `mesh_renderer`, `lod_group`, `directional_light`, `point_light`, `spot_light`, `environment`, `collider`, `rigid_body`, `character_controller`, `audio_source`, `animator`, `particle_emitter`, `network_identity`, `network_transform`, `ui_canvas`, `audio_zone`, `acoustic_shape`, `acoustic_probes`.
+Unknown keys return false. Use `script:<path>` or `transform`, `camera`, `mesh_renderer`, `lod_group`, `directional_light`, `point_light`, `spot_light`, `environment`, `collider`, `rigid_body`, `character_controller`, `audio_source`, `animator`, `particle_emitter`, `volumetric_fog`, `network_identity`, `network_transform`, `ui_canvas`, `audio_zone`, `acoustic_shape`, `acoustic_probes`.
 
 ### Spawn overrides
 

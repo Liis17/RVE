@@ -277,6 +277,11 @@ impl Renderer {
             .set_layout();
         let taa_set_layout = self.taa_set_layout()?;
         let frame_set_layout = self.frame_set_layout()?;
+        let fog_shared = self.fog_shared(
+            scenes
+                .iter()
+                .any(|(_, frame)| !frame.fog_volumes.is_empty()),
+        )?;
         let frame_resources = self
             .frames
             .get_mut(frame_slot)
@@ -526,6 +531,15 @@ impl Renderer {
                     ao_set_layout,
                 )?;
             }
+            prepare_fog(
+                &instance,
+                &device,
+                physical_device,
+                &mut target.scene,
+                target.render_extent,
+                frame,
+                fog_shared,
+            )?;
             if let Some(pipelines) = self.occlusion_pipelines.filter(|_| {
                 self.prepass_pipeline.is_some()
                     && occlusion_culling_enabled(frame.debug_view, frame.draws)
@@ -770,6 +784,7 @@ impl Renderer {
         let opaque_equal_pipeline = self.opaque_equal_pipeline;
         let prepass_pipeline = self.prepass_pipeline;
         let occlusion_pipelines = self.occlusion_pipelines;
+        let fog_pipelines = self.fog_pipelines;
         // Только viewport с запросами: без захвата внешний список остаётся пустым и не выделяет память.
         let capture_tickets_by_viewport = rendered
             .iter()
@@ -893,6 +908,7 @@ impl Renderer {
                                     frame.debug_view,
                                 ),
                             occlusion: occlusion_pipelines,
+                            fog: fog_pipelines,
                             projection_scale: [
                                 frame.camera.projection[0][0],
                                 frame.camera.projection[1][1],

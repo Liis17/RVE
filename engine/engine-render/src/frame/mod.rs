@@ -547,6 +547,7 @@ pub(crate) fn prepare_frame_with_temporal(
     render_extent: vk::Extent2D,
     temporal: Option<TemporalPlan>,
 ) -> Result<PreparedFrame, RenderError> {
+    fog::validate_fog_volumes(frame.fog_volumes)?;
     let shadow_requests = index_local_light_shadows(frame.lights, frame.local_light_shadows)?;
     let culling_padding = temporal.map_or([0.0; 2], |plan| {
         [plan.jitter_ndc[0].abs(), plan.jitter_ndc[1].abs()]

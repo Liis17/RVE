@@ -17,7 +17,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Unavailable => "scene wind requires an ABI 34 host",
+            Self::Unavailable => "scene wind requires an ABI 35 host",
             Self::Rejected => "wind update rejected: direction must be finite, strength 0..=50, gust_strength 0..=1, gust_frequency 0..=4; all fields must be finite and the phase must allow writes",
         })
     }
@@ -29,7 +29,7 @@ pub struct Scene<'a> {
 impl Scene<'_> {
     /// Reads staged wind. Panics without a supporting active host.
     pub fn wind(&self) -> Wind {
-        let callback = self.host.scene_wind.expect("scene wind requires ABI 34");
+        let callback = self.host.scene_wind.expect("scene wind requires ABI 35");
         let mut wind = Wind::default();
         // SAFETY: the context and output live for this synchronous call.
         assert!(

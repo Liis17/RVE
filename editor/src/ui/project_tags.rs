@@ -188,11 +188,34 @@ fn show_general(ui: &mut egui::Ui, state: &mut EditorState) {
             });
     });
 
+    ui.horizontal(|ui| {
+        use engine_project::BootstrapFogQuality as Quality;
+        ui.label("Fog quality");
+        let mut selected = draft.fog_quality();
+        egui::ComboBox::from_id_salt("project_fog_quality")
+            .selected_text(format!("{selected:?}"))
+            .show_ui(ui, |ui| {
+                for quality in [Quality::Off, Quality::Low, Quality::Medium, Quality::High] {
+                    ui.selectable_value(&mut selected, quality, format!("{quality:?}"));
+                }
+            });
+        if selected != draft.fog_quality() {
+            draft.set_fog_quality(selected);
+        }
+    });
+    ui.label(
+        "Used by volumetric fog with quality Global. Off hides all fog. Scripts can change it at run time.",
+    );
+
     match command {
         Some(GeneralCommand::Save) => {
             if let Some(project) = state.project.as_mut() {
                 match draft.save(&project.settings) {
-                    Ok(settings) => project.settings = settings,
+                    Ok(settings) => {
+                        project.settings = settings;
+                        project.fog_quality =
+                            crate::project::scene_fog_quality(draft.fog_quality());
+                    }
                     Err(error) => state.log.error(error),
                 }
             }

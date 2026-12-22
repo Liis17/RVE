@@ -244,6 +244,8 @@ pub(crate) struct OffscreenTarget {
     pub(crate) ao: Option<AoTarget>,
     /// Hi-Z и indirect-аргументы occlusion culling; создаются для первого вида с тестом.
     pub(crate) occlusion: Option<OcclusionTarget>,
+    /// Уменьшенная цель тумана; создаётся при первом видимом объёме.
+    pub(crate) fog: Option<FogTarget>,
 }
 
 impl OffscreenTarget {
@@ -291,6 +293,7 @@ impl OffscreenTarget {
             depth_set,
             ao: None,
             occlusion: None,
+            fog: None,
         })
     }
 }

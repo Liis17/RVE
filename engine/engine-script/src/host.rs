@@ -1437,6 +1437,16 @@ impl ScriptHost {
         self.transaction.set_committed_spatializer(spatializer);
     }
 
+    /// Начальное общее качество объёмного тумана (`FogQuality` в `bootstrap.rves`).
+    pub fn set_fog_quality(&mut self, quality: engine_scene::FogQuality) {
+        self.transaction.set_committed_fog_quality(quality);
+    }
+
+    /// Общее качество объёмного тумана: начальное или выбранное скриптами.
+    pub fn fog_quality(&self) -> engine_scene::FogQuality {
+        self.transaction.fog_quality()
+    }
+
     /// Изменения мира с прошлого вызова: созданные и удалённые объекты, запросы загрузки.
     pub fn drain_world_changes(&mut self) -> WorldChanges {
         std::mem::take(&mut self.lifecycle.borrow_mut().changes)
@@ -4644,6 +4654,7 @@ fn has_component(object: &engine_scene::WorldObject, component: &ComponentKind) 
         ComponentKind::AcousticProbes => object.acoustic_probes.is_some(),
         ComponentKind::Animator => object.animator.is_some(),
         ComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
+        ComponentKind::VolumetricFog => object.volumetric_fog.is_some(),
         ComponentKind::NetworkIdentity => object.network_identity.is_some(),
         ComponentKind::NetworkTransform => object.network_transform.is_some(),
         ComponentKind::UiCanvas => object.ui_canvas.is_some(),

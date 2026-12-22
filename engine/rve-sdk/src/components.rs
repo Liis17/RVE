@@ -56,6 +56,60 @@ fn component_status(ok: bool) -> Result<(), ComponentError> {
 /// Most LOD levels a script can read in one call; a scene with more levels reports `Rejected`.
 pub const MAX_LOD_READ: usize = 16;
 
+/// Device-wide volumetric fog quality for [`Context::set_fog_quality`]. Needs ABI v34.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FogQuality {
+    /// No fog is rendered, including volumes with their own quality.
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl FogQuality {
+    fn code(self) -> u32 {
+        match self {
+            Self::Off => abi::RVE_FOG_QUALITY_OFF,
+            Self::Low => abi::RVE_FOG_QUALITY_LOW,
+            Self::Medium => abi::RVE_FOG_QUALITY_MEDIUM,
+            Self::High => abi::RVE_FOG_QUALITY_HIGH,
+        }
+    }
+
+    fn from_code(code: u32) -> Option<Self> {
+        match code {
+            abi::RVE_FOG_QUALITY_OFF => Some(Self::Off),
+            abi::RVE_FOG_QUALITY_LOW => Some(Self::Low),
+            abi::RVE_FOG_QUALITY_MEDIUM => Some(Self::Medium),
+            abi::RVE_FOG_QUALITY_HIGH => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+impl Context<'_> {
+    /// Device-wide fog quality visible to this call, including a change made earlier in it.
+    /// Needs ABI v34.
+    pub fn fog_quality(&self) -> Option<FogQuality> {
+        let callback = self.host.fog_get_quality?;
+        let mut code = 0;
+        // SAFETY: the output slot is valid during this synchronous callback.
+        unsafe { callback(self.host.call_ctx(), &mut code) }
+            .then(|| FogQuality::from_code(code))
+            .flatten()
+    }
+
+    /// Selects the device-wide fog quality until the player exits. Needs ABI v34.
+    pub fn set_fog_quality(&mut self, quality: FogQuality) -> Result<(), ComponentError> {
+        let callback = self
+            .host
+            .fog_set_quality
+            .ok_or(ComponentError::Unavailable)?;
+        // SAFETY: host callback is valid during this script call.
+        component_status(unsafe { callback(self.host.call_ctx(), quality.code()) })
+    }
+}
+
 impl Object {
     /// Reads one light of the given kind, or `None` when the object has no such light.
     pub fn light(&self, ctx: &Context<'_>, kind: LightKind) -> Option<abi::RveLightState> {
@@ -228,6 +282,26 @@ impl Object {
             .host
             .environment_set
             .ok_or(ComponentError::Unavailable)?;
+        // SAFETY: the state points to a live value for this synchronous callback.
+        component_status(unsafe { callback(ctx.host.call_ctx(), self.handle, state) })
+    }
+
+    /// Reads the volumetric fog; `None` without a `volumetric_fog` component. Needs ABI v34.
+    pub fn fog(&self, ctx: &Context<'_>) -> Option<abi::RveFogState> {
+        let callback = ctx.host.fog_get?;
+        let mut out = abi::RveFogState::default();
+        // SAFETY: the output points to a live stack value for this synchronous callback.
+        unsafe { callback(ctx.host.call_ctx(), self.handle, &mut out) }.then_some(out)
+    }
+
+    /// Replaces the parameters of the volumetric fog. Read them with [`Object::fog`] first to
+    /// change only some. Needs ABI v34.
+    pub fn set_fog(
+        &self,
+        ctx: &mut Context<'_>,
+        state: &abi::RveFogState,
+    ) -> Result<(), ComponentError> {
+        let callback = ctx.host.fog_set.ok_or(ComponentError::Unavailable)?;
         // SAFETY: the state points to a live value for this synchronous callback.
         component_status(unsafe { callback(ctx.host.call_ctx(), self.handle, state) })
     }

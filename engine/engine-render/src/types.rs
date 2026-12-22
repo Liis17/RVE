@@ -355,6 +355,8 @@ pub struct Frame<'a> {
     pub particle_step: f32,
     /// Terrain instances rendered by this view.
     pub terrains: &'a [TerrainFrame],
+    /// Объёмы тумана вида; рисуются только при `DebugView::Lit`, ближайшие `MAX_FOG_VOLUMES`.
+    pub fog_volumes: &'a [FogVolume],
 }
 
 /// Настройки масштабирования и обработки цвета одного вида.

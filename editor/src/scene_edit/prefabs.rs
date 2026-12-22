@@ -575,6 +575,9 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     if outer.particle_emitter.is_some() {
         base.particle_emitter = outer.particle_emitter.clone();
     }
+    if outer.volumetric_fog.is_some() {
+        base.volumetric_fog = outer.volumetric_fog;
+    }
     if outer.network_identity.is_some() {
         base.network_identity = outer.network_identity;
     }
@@ -624,6 +627,7 @@ fn is_empty(change: &PrefabOverride) -> bool {
         && change.acoustic_probes.is_none()
         && change.animator.is_none()
         && change.particle_emitter.is_none()
+        && change.volumetric_fog.is_none()
         && change.network_identity.is_none()
         && change.network_transform.is_none()
         && change.ui_canvas.is_none()
@@ -760,6 +764,11 @@ pub(crate) fn object_override(
         (Some(from), Some(to)) => {
             change.particle_emitter = (to != from).then(|| to.clone());
         }
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (base.volumetric_fog, edited.volumetric_fog) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.volumetric_fog = (to != from).then_some(to),
         _ => return Err(COMPONENTS.to_owned()),
     }
     match (base.network_identity, edited.network_identity) {
@@ -931,6 +940,7 @@ pub enum OverrideField {
     AcousticProbes,
     Animator,
     ParticleEmitter,
+    VolumetricFog,
     NetworkIdentity,
     NetworkTransform,
     UiCanvas,
@@ -970,6 +980,7 @@ impl EditorScene {
             OverrideField::AcousticProbes => change.acoustic_probes.is_some(),
             OverrideField::Animator => change.animator.is_some(),
             OverrideField::ParticleEmitter => change.particle_emitter.is_some(),
+            OverrideField::VolumetricFog => change.volumetric_fog.is_some(),
             OverrideField::NetworkIdentity => change.network_identity.is_some(),
             OverrideField::NetworkTransform => change.network_transform.is_some(),
             OverrideField::UiCanvas => change.ui_canvas.is_some(),
@@ -1021,6 +1032,7 @@ impl EditorScene {
                     OverrideField::AcousticProbes => change.acoustic_probes = None,
                     OverrideField::Animator => change.animator = None,
                     OverrideField::ParticleEmitter => change.particle_emitter = None,
+                    OverrideField::VolumetricFog => change.volumetric_fog = None,
                     OverrideField::NetworkIdentity => change.network_identity = None,
                     OverrideField::NetworkTransform => change.network_transform = None,
                     OverrideField::UiCanvas => change.ui_canvas = None,
@@ -2699,6 +2711,43 @@ params = { model = { asset = "/models/base-b.fbx" } }
             .unwrap();
         assert_eq!(emitter.rate, 20.0);
         assert_eq!(emitter.capacity, 128);
+    }
+
+    #[test]
+    fn fog_override_diffs_the_whole_component_and_reverts() {
+        let prefab = "[[objects]]\nid = \"mist\"\n[objects.volumetric_fog]\ndensity = 0.2\n";
+        let files = Files::with(&[("prefabs/mist.rveprefab", prefab)]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/mist.rveprefab"), [0.0; 3]),
+                None,
+            )
+            .unwrap();
+        scene
+            .edit_object("mist", None, |object| {
+                object.volumetric_fog.as_mut().unwrap().density = 0.6;
+                Ok(())
+            })
+            .unwrap();
+        assert!(scene.is_overridden("mist", &OverrideField::VolumetricFog));
+        assert_eq!(
+            scene.object_override("mist").unwrap().volumetric_fog,
+            scene.object("mist").unwrap().volumetric_fog
+        );
+        scene
+            .revert_field("mist", &OverrideField::VolumetricFog)
+            .unwrap();
+        assert!(!scene.is_overridden("mist", &OverrideField::VolumetricFog));
+        assert_eq!(
+            scene
+                .object("mist")
+                .unwrap()
+                .volumetric_fog
+                .unwrap()
+                .density,
+            0.2
+        );
     }
 
     #[test]
