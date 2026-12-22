@@ -142,6 +142,7 @@ mod tests {
             angular_velocity: [-1.0, 1.0],
             gravity: [0.0, -9.8, 0.0],
             drag: 0.25,
+            wind_influence: 0.0,
             color_over_life: vec![
                 ParticleColorKeyComponent {
                     time: 0.0,

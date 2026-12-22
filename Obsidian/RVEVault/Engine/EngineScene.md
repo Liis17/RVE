@@ -227,3 +227,9 @@ Parent: [[Index]]
 ## Игровой UI canvas
 
 Объект может содержать `ui_canvas` с объявленным в `[[assets]]` документом `.rveui`, `visible` и необязательным layer override. Сцена проверяет только ссылку и расширение; формат и содержимое документа проверяет [[Engine/EngineGui]]. Полная схема — `engine/engine-scene/src/ui_canvas.rs`; компонент входит в prefab override целиком.
+
+## Ветер сцены
+
+`engine/engine-scene/src/wind.rs` содержит `SceneWind`: direction — конечные градусы по часовой от +Z с нормализацией [0,360), strength — 0..50 м/с, gust_strength — 0..1, gust_frequency — 0..4 Гц. Defaults: 0, 0, 0, 0.5; значения по умолчанию не записываются. Неизвестные поля запрещены. `SceneDocument.wind` опционален; отсутствие секции сохраняется. В префабе секция запрещена; `prefab::expand` переносит ветер корневого документа.
+
+`World::wind` читает отдельное runtime-состояние, `set_wind` атомарно проверяет и нормализует его. Создание мира и `replace_nonpersistent` инициализируют ветер из новой сцены; runtime-правки не меняют документ. Состояние доступно без renderer, не влияет на физику и не синхронизируется по сети. `ParticleEmitterComponent.wind_influence` — конечный множитель 0..4, default 0 (не сериализуется); переносится в компонент мира и `ParticleEmitterInstance`. Подключение к симуляции и кадру renderer выполняется потребителями отдельно.

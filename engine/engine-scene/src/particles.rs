@@ -144,6 +144,9 @@ pub struct ParticleEmitterComponent {
     pub gravity: [f32; 3],
     /// Линейное затухание скорости, 1/с.
     pub drag: f32,
+    /// Scene wind multiplier, 0..=4.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub wind_influence: f32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub color_over_life: Vec<ParticleColorKeyComponent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -180,6 +183,7 @@ impl Default for ParticleEmitterComponent {
             angular_velocity: [0.0, 0.0],
             gravity: [0.0, 0.0, 0.0],
             drag: 0.0,
+            wind_influence: 0.0,
             color_over_life: Vec::new(),
             size_over_life: Vec::new(),
             texture: None,
@@ -189,6 +193,10 @@ impl Default for ParticleEmitterComponent {
             seed: 1,
         }
     }
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 fn finite_pair(range: [f32; 2]) -> bool {
@@ -219,6 +227,9 @@ pub(crate) fn validate_particle_emitter(
     emitter: &ParticleEmitterComponent,
 ) -> Result<(), SceneError> {
     let fail = |message: &str| Err(SceneError::new(source, Some(object_id), message));
+    if !emitter.wind_influence.is_finite() || !(0.0..=4.0).contains(&emitter.wind_influence) {
+        return fail("particle_emitter.wind_influence must be finite and in 0..=4");
+    }
     if let Some(texture) = &emitter.texture {
         require_asset_path(source, object_id, assets, texture, "текстура частиц")?;
         require_extension(source, object_id, texture, "png", "текстура частиц")?;
@@ -586,5 +597,55 @@ mod tests {
         assert!(
             validate_particle_emitter("s", "fx", &texture_asset("fx/smoke.jpg"), &jpeg).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod wind_tests {
+    use super::*;
+    use crate::{SceneDocument, World};
+    #[test]
+    fn influence_roundtrip_validation_and_world_data() {
+        let source = "[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='fx'\n[objects.particle_emitter]\n";
+        let original = SceneDocument::parse("particles", source).unwrap();
+        assert!(!original.to_toml().unwrap().contains("wind_influence"));
+        for value in [0.0, 1.5, 4.0] {
+            let document =
+                SceneDocument::parse("particles", &format!("{source}wind_influence={value}"))
+                    .unwrap();
+            let saved = document.to_toml().unwrap();
+            let reparsed = SceneDocument::parse("saved", &saved).unwrap();
+            let mut world = World::from_document(&reparsed).unwrap();
+            assert_eq!(
+                world.build_frame().0.particle_emitters[0].wind_influence,
+                value
+            );
+            let handle = world.handle("fx").unwrap();
+            assert_eq!(
+                world.particle_emitter(handle).unwrap().wind_influence,
+                value
+            );
+        }
+        for value in [-1.0, 4.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let error = validate_particle_emitter(
+                "particles",
+                "fx",
+                &HashSet::new(),
+                &ParticleEmitterComponent {
+                    wind_influence: value,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(error.message.contains("wind_influence"));
+        }
+        for value in ["-1", "4.1", "nan", "inf", "-inf"] {
+            assert!(
+                SceneDocument::parse("particles", &format!("{source}wind_influence={value}"))
+                    .unwrap_err()
+                    .message
+                    .contains("wind_influence")
+            );
+        }
     }
 }

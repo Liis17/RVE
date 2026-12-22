@@ -25,7 +25,9 @@ pub mod sound_asset;
 pub mod terrain;
 pub mod transform;
 pub mod ui_canvas;
+pub mod wind;
 pub mod world;
+pub use wind::SceneWind;
 
 /// Версия крейта, заданная в `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

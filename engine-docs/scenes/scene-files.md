@@ -17,6 +17,20 @@ All three top-level arrays default to empty. Unknown fields, duplicate IDs, miss
 | `assets` | tables | [] | Unique resource declarations |
 | `objects` | tables | [] | Scene hierarchy and components |
 | `instances` | tables | [] | Placed prefabs expanded before validation |
+| `wind` | table | absent | Scene wind; defaults below |
+
+### `[wind]`
+
+Scene wind is a scene-wide visual parameter. It has no network synchronization or physics effect. An absent section means calm wind. Default fields are omitted when saving; an absent section stays absent. Runtime changes belong to the current scene and do not modify the file; loading another scene initializes its own wind.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `direction` | number | 0 | Any finite angle in degrees clockwise from +Z; normalized into [0, 360) |
+| `strength` | number | 0 | Finite speed in metres per second, 0–50 inclusive |
+| `gust_strength` | number | 0 | Finite gust amount, 0–1 inclusive |
+| `gust_frequency` | number | 0.5 | Finite frequency in Hz, 0–4 inclusive |
+
+Unknown fields, nonfinite values and values outside these ranges fail scene loading with the field name. `[wind]` is forbidden in prefabs, including an empty table. Prefab expansion preserves the containing scene's wind.
 
 ### `[[assets]]`
 
@@ -169,7 +183,37 @@ fn create(_: &Params) -> Result<Box<dyn Script>, String> {
 rve_sdk::export_scripts! { "Next" => create, }
 ```
 
+### Calm scene wind
+
+Replace `Assets/scenes/main.rvescene` in a project starting at `/scenes/main.rvescene`:
+
+```toml
+[wind]
+
+[[objects]]
+id = "camera"
+[objects.camera]
+```
+
+### Wind parameters for an outdoor scene
+
+Use the same file and startup configuration. This stores a 6 m/s direction toward +X with gust parameters:
+
+```toml
+[wind]
+direction = 90
+strength = 6
+gust_strength = 0.4
+gust_frequency = 0.8
+
+[[objects]]
+id = "camera"
+[objects.camera]
+```
+
 ## Pitfalls
+
+Wind is a visual effect without network synchronization. This format stores parameters; rendering support depends on the consuming subsystem. Do not put `[wind]` in a `.rveprefab`.
 
 Request a scene change during an update callback. The loader checks the enabled project scenes and runs after the frame. Only a successful load changes the current scene. Invalid paths and requests outside update callbacks are refused. See [Lua](../scripting/lua/README.md) and [Rust](../scripting/rust/README.md) for lifecycle details.
 
