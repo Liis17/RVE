@@ -49,6 +49,30 @@ impl TerrainChunk {
         })
     }
 
+    /// Builds a chunk using the same storage checks as the chunk decoder.
+    pub fn from_parts(
+        coord: ChunkCoord,
+        heights_q: Vec<i64>,
+        palette: [u8; TERRAIN_PALETTE_SIZE],
+        weights: Vec<[u8; TERRAIN_PALETTE_SIZE]>,
+        foliage: Vec<FoliageCell>,
+    ) -> Result<Self, TerrainError> {
+        if heights_q.len() != VERTEX_COUNT {
+            return Err(TerrainError::RegionBufferLength);
+        }
+        let (base, heights) = encode_quantized_heights(&heights_q)?;
+        let chunk = Self {
+            coord,
+            base,
+            heights,
+            palette,
+            weights,
+            foliage,
+        };
+        crate::format::validate_storage(&chunk)?;
+        Ok(chunk)
+    }
+
     pub fn coord(&self) -> ChunkCoord {
         self.coord
     }
@@ -682,5 +706,71 @@ mod tests {
                 chunk = updated;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod parts_tests {
+    use super::*;
+    fn parts(c: &TerrainChunk) -> Result<TerrainChunk, TerrainError> {
+        TerrainChunk::from_parts(
+            c.coord,
+            c.quantized_heights(),
+            c.palette,
+            c.weights.clone(),
+            c.foliage.clone(),
+        )
+    }
+    #[test]
+    fn parts_equal_setters() {
+        let mut c = TerrainChunk::new(ChunkCoord::new(-1, 2), 3).unwrap();
+        c.set_height_q(2, 4, -100).unwrap();
+        c.set_layer_weight(1, 2, 4, 90).unwrap();
+        c.set_foliage(
+            3,
+            4,
+            FoliageCell {
+                type_id: 2,
+                density: 45,
+            },
+        )
+        .unwrap();
+        assert_eq!(parts(&c).unwrap(), c);
+    }
+    #[test]
+    fn parts_reject_invalid_storage() {
+        let c = TerrainChunk::new(ChunkCoord::new(0, 0), 3).unwrap();
+        let mut bad = c.clone();
+        bad.foliage[0].density = 1;
+        assert!(parts(&bad).is_err());
+        let mut bad = c.clone();
+        bad.weights.pop();
+        assert!(parts(&bad).is_err());
+        let mut bad = c.clone();
+        bad.foliage.pop();
+        assert!(parts(&bad).is_err());
+        let mut bad = c.clone();
+        bad.palette[1] = 3;
+        assert!(parts(&bad).is_err());
+        let mut bad = c.clone();
+        bad.palette.fill(255);
+        assert!(parts(&bad).is_err());
+        let mut bad = c.clone();
+        bad.weights[0][0] = 254;
+        assert!(parts(&bad).is_err());
+        let mut bad = c.clone();
+        bad.weights[0] = [0, 255, 0, 0, 0, 0, 0, 0];
+        assert!(parts(&bad).is_err());
+        let build = |h| {
+            TerrainChunk::from_parts(c.coord, h, c.palette, c.weights.clone(), c.foliage.clone())
+        };
+        assert_eq!(build(vec![]), Err(TerrainError::RegionBufferLength));
+        assert_eq!(
+            build(vec![i64::MAX; VERTEX_COUNT]),
+            Err(TerrainError::HeightOutOfRange)
+        );
+        let mut h = vec![0; VERTEX_COUNT];
+        h[0] = 65536;
+        assert_eq!(build(h), Err(TerrainError::HeightSpanExceeded));
     }
 }
