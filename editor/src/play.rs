@@ -1095,6 +1095,16 @@ impl PlaySession {
         self.host.load_save_file(path, schema)
     }
 
+    /// Общее качество тумана до первого шага сессии.
+    pub fn set_fog_quality(&mut self, quality: engine_scene::FogQuality) {
+        self.host.set_fog_quality(quality);
+    }
+
+    /// Общее качество тумана: начальное или выбранное скриптами.
+    pub fn fog_quality(&self) -> engine_scene::FogQuality {
+        self.host.fog_quality()
+    }
+
     /// Мир и мост анимации для кадра: палитры берутся из моста, а скиннинг — из мира.
     pub fn world_and_animation(&mut self) -> (&mut World, &AnimationBridge) {
         (&mut self.world, &self.animation)

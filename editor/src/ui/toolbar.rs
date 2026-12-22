@@ -332,6 +332,7 @@ fn show_menus(
                 ("Directional Light", NewObject::DirectionalLight),
                 ("Point Light", NewObject::PointLight),
                 ("Spot Light", NewObject::SpotLight),
+                ("Volumetric Fog", NewObject::VolumetricFog),
                 ("Terrain", NewObject::Terrain),
             ];
             for (label, kind) in items {

@@ -166,9 +166,34 @@ pub fn spot(world: Mat4, range: f32, inner: f32, outer: f32, selected: bool) -> 
     out
 }
 
+/// Границы объёма тумана; поворот и масштаб объекта действуют на бокс.
+pub fn fog(world: Mat4, size: [f32; 3]) -> Vec<Segment> {
+    let half = Vec3::from(size) * 0.5;
+    let corner = |x: f32, y: f32, z: f32| world.transform_point3(half * Vec3::new(x, y, z));
+    let ring =
+        |y| [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, z)| corner(x, y, z));
+    let (bottom, top) = (ring(-1.0), ring(1.0));
+    let mut out = Vec::new();
+    loop_edges(&bottom, &mut out);
+    loop_edges(&top, &mut out);
+    out.extend(bottom.into_iter().zip(top).map(|(a, b)| [a, b]));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fog_box_has_twelve_edges_that_follow_scale_and_position() {
+        let world = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0))
+            * Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0));
+        let edges = fog(world, [2.0, 4.0, 6.0]);
+        assert_eq!(edges.len(), 12);
+        let points = || edges.iter().flatten().copied();
+        assert_eq!(points().reduce(Vec3::min), Some(Vec3::new(-1.0, 0.0, 0.0)));
+        assert_eq!(points().reduce(Vec3::max), Some(Vec3::new(3.0, 4.0, 6.0)));
+    }
 
     #[test]
     fn wire_shapes_follow_projection_range_and_forward() {

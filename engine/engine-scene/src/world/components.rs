@@ -10,6 +10,7 @@ use crate::audio::{AudioSourceComponent, audio_source_problem};
 use crate::document::{
     DirectionalLightComponent, PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
 };
+use crate::fog::{VolumetricFogComponent, volumetric_fog_problem};
 use crate::{SceneError, light::MAX_SHADOW_CASCADES};
 use engine_files::VirtualPath;
 
@@ -410,6 +411,23 @@ impl World {
             return Err(self.handle_error(handle, "у объекта нет particle_emitter"));
         }
         object.particles_playing = playing;
+        Ok(())
+    }
+
+    /// Заменяет параметры объёмного тумана.
+    pub fn set_volumetric_fog(
+        &mut self,
+        handle: ObjectHandle,
+        fog: VolumetricFogComponent,
+    ) -> Result<(), SceneError> {
+        if let Some(problem) = volumetric_fog_problem(&fog) {
+            return Err(self.handle_error(handle, problem));
+        }
+        let index = self.live_index_or_error(handle)?;
+        let Some(current) = self.objects[index].volumetric_fog.as_mut() else {
+            return Err(self.handle_error(handle, "у объекта нет volumetric_fog"));
+        };
+        *current = fog;
         Ok(())
     }
 

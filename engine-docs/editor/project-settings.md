@@ -4,7 +4,7 @@ Open **Window → Project Settings** to edit game-wide settings. Save the releva
 
 ## Concepts
 
-Game identity and the start scene belong to project.rveproject. The game window title lives in bootstrap.rves. Controller presets are independent assets.
+Game identity and the start scene belong to project.rveproject. The game window title and fog quality live in bootstrap.rves. Controller presets are independent assets.
 
 ## Reference
 
@@ -12,7 +12,7 @@ Game identity and the start scene belong to project.rveproject. The game window 
 
 | Tab | Fields and effects |
 |---|---|
-| General | Game name also updates the game window title on save. Optional Developer starts the user data folder path. Choose a PNG App icon or No icon and a Start scene |
+| General | Game name also updates the game window title on save. Optional Developer starts the user data folder path. Choose a PNG App icon or No icon and a Start scene. Fog quality sets `FogQuality` in bootstrap.rves for [volumetric fog](../rendering/volumetric-fog.md#fogquality) |
 | Tags & Layers | Add Tag and Add Layer make choices available in Inspector. An empty tag means Untagged. Default and UI are built in. Clearing a layer name retains its numeric index |
 | Physics | Collision Matrix shows each named pair once. Both masks must permit the pair. Shares pending layer edits with Tags & Layers |
 | Steam | Enter a positive 32-bit Steam App ID or leave blank to disable Steamworks. Save and restart Play |

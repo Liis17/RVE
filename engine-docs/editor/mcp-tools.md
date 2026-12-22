@@ -200,14 +200,14 @@ Returns `object,origin,source`. **Possible failure** — Unknown ID.
 
 ### get_component
 
-`get_component(id: string, kind: "transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform")`
+`get_component(id: string, kind: "transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform")`
 
 Get one component from an expanded scene object. Requires `read`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"` | required |
+| `kind` | `"transform"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"` | required |
 
 Returns `id,kind,value`. **Possible failure** — Component absent.
 
@@ -359,13 +359,13 @@ Returns `selection`. **Possible failure** — Unknown ID.
 
 ### create_object
 
-`create_object(kind: "empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"environment"/"mesh"/"prefab", parent?: string/null, position?: [number] ×3, model?: string, prefab?: string)`
+`create_object(kind: "empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"environment"/"volumetric_fog"/"mesh"/"prefab", parent?: string/null, position?: [number] ×3, model?: string, prefab?: string)`
 
 Create one scene object. Mesh and prefab kinds require their respective asset path. Requires `edit_scene`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
-| `kind` | `"empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"environment"/"mesh"/"prefab"` | required |
+| `kind` | `"empty"/"camera"/"directional_light"/"point_light"/"spot_light"/"environment"/"volumetric_fog"/"mesh"/"prefab"` | required |
 | `parent` | `string/null` | root |
 | `position` | `[number] ×3` | [0,0,0] |
 | `model` | `string` | required for mesh |
@@ -507,14 +507,14 @@ Returns `id`. **Possible failure** — Malformed vector.
 
 ### set_component
 
-`set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas", value: object, merge?: boolean)`
+`set_component(id: string, kind: "transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas", value: object, merge?: boolean)`
 
 Merge component JSON over its current value by default, validate, and store one undoable edit. Requires `edit_scene`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas"` | required |
+| `kind` | `"transform"/"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"` | required |
 | `value` | `object` | required |
 | `merge` | `boolean` | true |
 
@@ -566,14 +566,14 @@ Send the assignment, then read it back. To return to the default material, repla
 
 ### remove_component
 
-`remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas")`
+`remove_component(id: string, kind: "terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas")`
 
 Remove a component using its scene command and validation rules. Requires `edit_scene`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|
 | `id` | `string` | required |
-| `kind` | `"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"network_identity"/"network_transform"/"ui_canvas"` | required |
+| `kind` | `"terrain"/"camera"/"mesh_renderer"/"lod_group"/"directional_light"/"point_light"/"spot_light"/"environment"/"collider"/"rigid_body"/"character_controller"/"audio_source"/"audio_zone"/"acoustic_shape"/"acoustic_probes"/"animator"/"particle_emitter"/"volumetric_fog"/"network_identity"/"network_transform"/"ui_canvas"` | required |
 
 Returns `id,removed`. **Possible failure** — Protected component.
 

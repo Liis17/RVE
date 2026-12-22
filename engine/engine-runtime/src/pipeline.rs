@@ -60,7 +60,7 @@ use engine_scene::{
     LodSelector, ObjectHandle, PostProcessSettings, PrefabTemplate, Tonemapper, VoiceId, World,
     activity_audio_requests,
 };
-use engine_scene_render::particle_emitter_desc;
+use engine_scene_render::{fog_volume, particle_emitter_desc};
 #[cfg(feature = "dev-console")]
 use engine_script::CommandError;
 use engine_script::{
@@ -133,6 +133,8 @@ pub(crate) struct FrameSnapshot {
     /// Палитры skinning кадра; draw ссылается на них по индексу в `SkinBinding::palette`.
     pub joint_palettes: Vec<Vec<[[f32; 4]; 4]>>,
     pub particles: Vec<ParticleSnapshot>,
+    /// Объёмы тумана кадра с уже выбранным качеством; пусто, если туман выключен.
+    pub fog_volumes: Vec<engine_render::FogVolume>,
     /// Активные экземпляры тирейна кадра.
     pub terrains: Vec<TerrainFrame>,
     /// Команды эмиттеров, поставленные скриптами за кадр: перезапуск и выброс.
@@ -520,6 +522,8 @@ pub(crate) struct ScriptThreadConfig {
     pub input_settings: engine_project::InputSettings,
     /// `[audio] spatializer` проекта: начальное значение `rve.audio.get_spatializer()`.
     pub spatializer: engine_scene::AudioSpatializer,
+    /// `FogQuality` из `bootstrap.rves`: начальное значение `rve.graphics.get_fog_quality()`.
+    pub fog_quality: engine_scene::FogQuality,
     pub scripts_library: Option<PathBuf>,
     #[cfg(test)]
     pub script_module: Option<&'static rve_sdk::abi::RveModule>,

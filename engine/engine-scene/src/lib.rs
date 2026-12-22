@@ -10,6 +10,7 @@ pub mod camera;
 pub mod camera_settings;
 pub mod color_lut;
 pub mod document;
+pub mod fog;
 pub mod light;
 pub mod material_asset;
 pub(crate) mod material_slots_serde;
@@ -55,6 +56,10 @@ pub use audio_zone::{
     AudioZoneComponent, AudioZoneRule, AudioZoneShape, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT,
     MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE,
     MAX_AUDIO_ZONE_RULES, audio_zone_problem,
+};
+pub use fog::{
+    FogQuality, FogQualityMode, MAX_FOG_ANISOTROPY, MAX_FOG_EXTENT, MIN_FOG_EXTENT,
+    VolumetricFogComponent, volumetric_fog_problem,
 };
 pub use light::ShadowSettings;
 pub use material_asset::{
@@ -118,8 +123,8 @@ pub use prefab::{
     expand_without_overrides,
 };
 pub use world::{
-    EnvironmentState, LOD_REFERENCE_FOV, LightState, LocalLightState, LocalTransform, LodSelector,
-    MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance, ObjectEdit, ObjectHandle,
-    ParticleEmitterInstance, SceneFrame, SceneReplacement, SceneWarning, SpawnOptions, World,
-    WorldObject, quat_from_yxz_degrees, yxz_degrees_from_quat,
+    EnvironmentState, FogVolumeInstance, LOD_REFERENCE_FOV, LightState, LocalLightState,
+    LocalTransform, LodSelector, MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance, ObjectEdit,
+    ObjectHandle, ParticleEmitterInstance, SceneFrame, SceneReplacement, SceneWarning,
+    SpawnOptions, World, WorldObject, quat_from_yxz_degrees, yxz_degrees_from_quat,
 };

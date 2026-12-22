@@ -24,7 +24,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "create_object",
         "Create one scene object. Mesh and prefab kinds require their respective asset path.",
-        json!({"type":"object","properties":{"kind":{"type":"string","enum":["empty","camera","directional_light","point_light","spot_light","environment","mesh","prefab"]},"parent":{"type":["string","null"]},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"model":{"type":"string"},"prefab":{"type":"string"}},"required":["kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"kind":{"type":"string","enum":["empty","camera","directional_light","point_light","spot_light","environment","volumetric_fog","mesh","prefab"]},"parent":{"type":["string","null"]},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"model":{"type":"string"},"prefab":{"type":"string"}},"required":["kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -62,7 +62,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "set_component",
         "Merge component JSON over its current value by default, validate, and store one undoable edit.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -82,7 +82,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -181,6 +181,7 @@ fn create_object(arguments: &Value, state: &mut EditorState) -> Result<Value, St
         "point_light" => NewObject::PointLight,
         "spot_light" => NewObject::SpotLight,
         "environment" => NewObject::Environment,
+        "volumetric_fog" => NewObject::VolumetricFog,
         "mesh" => NewObject::Mesh(
             VirtualPath::parse(required_string(arguments, "model")?)
                 .map_err(|_| "model must be an Assets virtual path".to_owned())?,
@@ -434,6 +435,7 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
         ComponentKind::AcousticProbes => scene.remove_acoustic_probes(id)?,
         ComponentKind::Animator => scene.remove_animator(id)?,
         ComponentKind::ParticleEmitter => scene.remove_particle_emitter(id)?,
+        ComponentKind::VolumetricFog => scene.remove_volumetric_fog(id)?,
         ComponentKind::NetworkIdentity => scene.remove_network_identity(id)?,
         ComponentKind::NetworkTransform => scene.remove_network_transform(id)?,
         ComponentKind::UiCanvas => scene.edit_object(id, None, |o| {
@@ -622,6 +624,9 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
         ComponentKind::AcousticProbes => parse!(AcousticProbesComponent, AcousticProbes),
         ComponentKind::Animator => parse!(AnimatorComponent, Animator),
         ComponentKind::ParticleEmitter => parse!(ParticleEmitterComponent, ParticleEmitter),
+        ComponentKind::VolumetricFog => {
+            parse!(engine_scene::VolumetricFogComponent, VolumetricFog)
+        }
         ComponentKind::NetworkIdentity => parse!(NetworkIdentityComponent, NetworkIdentity),
         ComponentKind::NetworkTransform => parse!(NetworkTransformComponent, NetworkTransform),
         ComponentKind::UiCanvas => parse!(engine_scene::UiCanvasComponent, UiCanvas),
@@ -742,6 +747,50 @@ mod tests {
                 .unwrap()
                 .terrain_stroke_active()
         );
+    }
+
+    #[test]
+    fn volumetric_fog_is_created_merged_validated_and_removed() {
+        let mut fixture = TempProject::new();
+        let created = call(
+            "create_object",
+            &json!({"kind": "volumetric_fog"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        let fog = |fixture: &TempProject| {
+            let scene = fixture.state.scene.as_ref().unwrap();
+            scene.object(&id).unwrap().volumetric_fog
+        };
+        let initial = fog(&fixture).unwrap();
+        call(
+            "set_component",
+            &json!({"id": id, "kind": "volumetric_fog", "merge": true,
+                "value": {"density": 0.4, "quality": "low"}}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let edited = engine_scene::VolumetricFogComponent {
+            density: 0.4,
+            quality: engine_scene::FogQualityMode::Low,
+            ..initial
+        };
+        assert_eq!(fog(&fixture), Some(edited));
+        call(
+            "set_component",
+            &json!({"id": id, "kind": "volumetric_fog", "merge": true, "value": {"opacity": 2.0}}),
+            &mut fixture.state,
+        )
+        .unwrap_err();
+        assert_eq!(fog(&fixture), Some(edited));
+        call(
+            "remove_component",
+            &json!({"id": id, "kind": "volumetric_fog"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        assert_eq!(fog(&fixture), None);
     }
 
     #[test]

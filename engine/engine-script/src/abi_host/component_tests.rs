@@ -78,6 +78,102 @@ fn writable_transaction(world: &World) -> ScriptTransaction {
 }
 
 #[test]
+fn fog_callbacks_round_trip_every_field_and_refuse_bad_values() {
+    use rve_sdk::abi::{
+        RVE_FOG_QUALITY_GLOBAL, RVE_FOG_QUALITY_HIGH, RVE_FOG_QUALITY_LOW, RVE_FOG_QUALITY_MEDIUM,
+        RVE_FOG_QUALITY_OFF, RveFogState,
+    };
+    let world = world(
+        "[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"mist\"\n[objects.volumetric_fog]\n",
+    );
+    let mist = world.handle("mist").unwrap().to_abi().unwrap();
+    let camera = world.handle("camera").unwrap().to_abi().unwrap();
+    let events = EventQueue::default();
+    let mut transaction = writable_transaction(&world);
+    let mut context = AbiCallContext::new(1, &mut transaction, &events, "scene/camera/Probe");
+    let host = context.host(ScriptTime::default());
+    let (get, set) = (host.fog_get.unwrap(), host.fog_set.unwrap());
+    let get_quality = host.fog_get_quality.unwrap();
+    let set_quality = host.fog_set_quality.unwrap();
+    // SAFETY: state pointers are null or valid for each synchronous callback.
+    unsafe {
+        let mut state = RveFogState {
+            density: 9.0,
+            ..RveFogState::default()
+        };
+        assert!(get(host.ctx, mist, &mut state));
+        assert_eq!(
+            state,
+            RveFogState::default(),
+            "SDK defaults match the scene"
+        );
+
+        let mut written = RveFogState {
+            size: [1.0, 2.0, 3.0],
+            edge_softness: 0.4,
+            height_falloff: 0.5,
+            color: [0.1, 0.2, 0.3],
+            density: 0.6,
+            opacity: 0.7,
+            noise_scale: 8.0,
+            noise_strength: 0.9,
+            wind: [1.1, 1.2, 1.3],
+            turbulence: 1.4,
+            scattering: 1.5,
+            anisotropy: -0.6,
+            quality: RVE_FOG_QUALITY_GLOBAL,
+            receive_shadows: false,
+        };
+        for quality in [
+            RVE_FOG_QUALITY_GLOBAL,
+            RVE_FOG_QUALITY_LOW,
+            RVE_FOG_QUALITY_MEDIUM,
+            RVE_FOG_QUALITY_HIGH,
+        ] {
+            written.quality = quality;
+            assert!(set(host.ctx, mist, &written));
+            assert!(get(host.ctx, mist, &mut state));
+            assert_eq!(state, written);
+        }
+        for invalid in [
+            RveFogState {
+                density: -1.0,
+                ..written
+            },
+            RveFogState {
+                quality: RVE_FOG_QUALITY_OFF,
+                ..written
+            },
+        ] {
+            assert!(!set(host.ctx, mist, &invalid));
+        }
+        assert!(!set(host.ctx, camera, &written));
+        assert!(!set(host.ctx, mist, std::ptr::null()));
+        assert!(!get(host.ctx, camera, &mut state));
+        assert!(!get(host.ctx, mist, std::ptr::null_mut()));
+        assert!(get(host.ctx, mist, &mut state));
+        assert_eq!(state, written, "refused writes keep the staged value");
+
+        let mut code = u32::MAX;
+        assert!(get_quality(host.ctx, &mut code));
+        assert_eq!(code, RVE_FOG_QUALITY_MEDIUM);
+        for quality in [
+            RVE_FOG_QUALITY_OFF,
+            RVE_FOG_QUALITY_LOW,
+            RVE_FOG_QUALITY_MEDIUM,
+            RVE_FOG_QUALITY_HIGH,
+        ] {
+            assert!(set_quality(host.ctx, quality));
+            assert!(get_quality(host.ctx, &mut code));
+            assert_eq!(code, quality);
+        }
+        assert!(!set_quality(host.ctx, RVE_FOG_QUALITY_GLOBAL));
+        assert!(!set_quality(host.ctx, 99));
+        assert!(!get_quality(host.ctx, std::ptr::null_mut()));
+    }
+}
+
+#[test]
 fn environment_set_with_an_invalid_sky_stages_nothing_even_with_a_valid_intensity() {
     let world = world(SKY_SCENE);
     let sky = world.handle("sky").unwrap().to_abi().unwrap();

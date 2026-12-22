@@ -887,6 +887,7 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             || object.directional_light.is_some()
             || object.point_light.is_some()
             || object.spot_light.is_some()
+            || object.volumetric_fog.is_some()
     }) {
         if world.active_in_hierarchy(object.handle) != Some(true) {
             continue;
@@ -914,6 +915,12 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             draw(
                 wires::camera(matrix, settings.projection, aspect, is_selected),
                 Color32::from_rgb(107, 221, 255),
+            );
+        }
+        if let Some(fog) = object.volumetric_fog {
+            draw(
+                wires::fog(matrix, fog.size),
+                Color32::from_rgb(176, 196, 222),
             );
         }
         let light_color = Color32::from_rgb(255, 221, 126);

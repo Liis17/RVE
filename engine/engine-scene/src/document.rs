@@ -8,6 +8,7 @@ use crate::acoustics::{
 use crate::animation::{AnimatorComponent, validate_animator};
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
+use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
 use crate::material_slots_serde;
 use crate::network::{
     NetworkIdentityComponent, NetworkTransformComponent, validate_network_object,
@@ -449,6 +450,9 @@ impl SceneDocument {
             if let Some(emitter) = &object.particle_emitter {
                 validate_particle_emitter(source, &object.id, &asset_paths, emitter)?;
             }
+            if let Some(fog) = &object.volumetric_fog {
+                validate_volumetric_fog(source, &object.id, fog)?;
+            }
             if let Some(mesh) = &object.mesh_renderer {
                 require_asset_path(source, &object.id, &asset_paths, &mesh.model, "модель")?;
                 require_extension(source, &object.id, &mesh.model, "fbx", "модель")?;
@@ -787,6 +791,8 @@ pub struct SceneObject {
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumetric_fog: Option<VolumetricFogComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_identity: Option<NetworkIdentityComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_transform: Option<NetworkTransformComponent>,
@@ -828,6 +834,7 @@ impl Default for SceneObject {
             acoustic_probes: None,
             animator: None,
             particle_emitter: None,
+            volumetric_fog: None,
             network_identity: None,
             network_transform: None,
             ui_canvas: None,

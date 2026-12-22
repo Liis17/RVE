@@ -576,6 +576,10 @@ pub(crate) fn create_lua(
     rve.set("send", send_function(&lua, active_call.clone())?)?;
     rve.set("broadcast", broadcast_function(&lua, active_call.clone())?)?;
     rve.set("audio", audio_table(&lua, active_call.clone())?)?;
+    rve.set(
+        "graphics",
+        component_api::graphics_table(&lua, active_call.clone())?,
+    )?;
     rve.set("net", net_table(&lua, active_call.clone())?)?;
     rve.set("ui", ui_lua::ui_table(&lua, active_call.clone())?)?;
     rve.set("fs", crate::platform_lua::fs_table(&lua)?)?;

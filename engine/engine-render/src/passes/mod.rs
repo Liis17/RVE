@@ -274,6 +274,8 @@ pub(crate) struct ScenePass<'a> {
     /// Пайплайны occlusion culling, если тест включён для вида; требует `depth_prepass`
     /// и подготовленный `OffscreenTarget::occlusion`.
     pub(crate) occlusion: Option<OcclusionPipelines>,
+    /// Пайплайны тумана; план и цель вида лежат в `OffscreenTarget::fog`.
+    pub(crate) fog: Option<FogPipelines>,
     /// (proj[0][0], proj[1][1]) камеры для восстановления позиции по глубине в AO.
     pub(crate) projection_scale: [f32; 2],
     pub(crate) particles: Option<ParticlePass<'a>>,

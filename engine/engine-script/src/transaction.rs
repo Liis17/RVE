@@ -362,6 +362,8 @@ pub(crate) struct ScriptTransaction {
     voice_spatial: BTreeMap<u64, bool>,
     /// Режим пространственного звука после зафиксированных вызовов; живёт весь сеанс.
     spatializer: engine_scene::AudioSpatializer,
+    /// Общее качество объёмного тумана, зафиксированное последним успешным вызовом.
+    fog_quality: engine_scene::FogQuality,
     /// Результаты проверки и выданные предупреждения; результаты проверки сбрасываются при смене форм.
     acoustic_group_cache: AcousticGroupCache,
     /// Группы, предупреждение о которых выдано в текущем вызове; фиксируются на commit.
@@ -821,6 +823,7 @@ impl Default for ScriptTransaction {
             pending_audio: Vec::new(),
             voice_spatial: BTreeMap::new(),
             spatializer: engine_scene::AudioSpatializer::default(),
+            fog_quality: engine_scene::FogQuality::default(),
             acoustic_group_cache: AcousticGroupCache::default(),
             pending_acoustic_warned: Vec::new(),
             pending_rumble: Vec::new(),
@@ -2730,6 +2733,11 @@ impl ScriptTransaction {
                 .set_procedural_sky(*handle, *sky)
                 .map_err(|error| error.to_string())?;
         }
+        for (handle, fog) in &writes.fog {
+            world
+                .set_volumetric_fog(*handle, *fog)
+                .map_err(|error| error.to_string())?;
+        }
         for (handle, (distances, cull)) in &writes.lod {
             world
                 .set_lod_distances(*handle, distances, *cull)
@@ -2794,6 +2802,10 @@ impl ScriptTransaction {
                         .is_some_and(|environment| environment.procedural.is_some())
                 })
             })
+            && writes
+                .fog
+                .keys()
+                .all(|handle| has(handle, |object| object.volumetric_fog.is_some()))
             && writes
                 .lod
                 .keys()
@@ -3699,6 +3711,9 @@ impl ScriptTransaction {
         self.pending_active_camera = None;
         self.pending_edits.clear();
         particle_commands.append(&mut self.component_writes.particle_commands);
+        if let Some(quality) = self.component_writes.fog_quality {
+            self.fog_quality = quality;
+        }
         self.component_writes.clear();
 
         if let Some(visible) = self.pending_cursor_visible.take() {
@@ -4337,6 +4352,58 @@ impl ScriptTransaction {
         }
         self.component_writes.particle_commands.push(command);
         Ok(())
+    }
+
+    /// Объёмный туман с учётом заявок; `None` без `volumetric_fog`.
+    pub(crate) fn volumetric_fog(
+        &self,
+        handle: ObjectHandle,
+    ) -> Option<engine_scene::VolumetricFogComponent> {
+        let fog = self.stored_object(handle)?.volumetric_fog?;
+        Some(
+            self.component_writes
+                .fog
+                .get(&handle)
+                .copied()
+                .unwrap_or(fog),
+        )
+    }
+
+    pub(crate) fn stage_volumetric_fog(
+        &mut self,
+        handle: ObjectHandle,
+        fog: engine_scene::VolumetricFogComponent,
+    ) -> Result<(), String> {
+        self.require_writable("volumetric fog changes")?;
+        if self.volumetric_fog(handle).is_none() {
+            return Err("object has no volumetric_fog".to_owned());
+        }
+        if let Some(problem) = engine_scene::volumetric_fog_problem(&fog) {
+            return Err(problem.to_owned());
+        }
+        self.component_writes.fog.insert(handle, fog);
+        Ok(())
+    }
+
+    /// Общее качество тумана с учётом заявки этого вызова.
+    pub(crate) fn fog_quality(&self) -> engine_scene::FogQuality {
+        self.component_writes
+            .fog_quality
+            .unwrap_or(self.fog_quality)
+    }
+
+    pub(crate) fn stage_fog_quality(
+        &mut self,
+        quality: engine_scene::FogQuality,
+    ) -> Result<(), String> {
+        self.require_writable("fog quality changes")?;
+        self.component_writes.fog_quality = Some(quality);
+        Ok(())
+    }
+
+    /// Начальное общее качество тумана из настроек устройства.
+    pub(crate) fn set_committed_fog_quality(&mut self, quality: engine_scene::FogQuality) {
+        self.fog_quality = quality;
     }
 
     pub(crate) fn stage_environment_intensity(

@@ -50,6 +50,11 @@ sun_size_deg = 1.0
 sun_intensity = 3.0
 
 [[objects]]
+id = "mist"
+[objects.volumetric_fog]
+density = 0.2
+
+[[objects]]
 id = "tower"
 [objects.mesh_renderer]
 model = "/models/crate.fbx"
@@ -296,6 +301,12 @@ fn missing_components_and_bad_ranges_are_refused_at_the_call() {
         r#"rve.find("fire"):particles_emit(0)"#,
         r#"rve.find("tower"):set_lod_distances({ 30.0, 20.0 }, nil)"#,
         r#"rve.find("sky"):set_environment({ intensity = -1.0 })"#,
+        r#"rve.find("mist"):set_fog({ density = -1.0 })"#,
+        r#"rve.find("mist"):set_fog({ quality = "off" })"#,
+        r#"rve.find("mist"):set_fog({ thickness = 1.0 })"#,
+        r#"rve.find("lamp"):set_fog({ density = 1.0 })"#,
+        r#"rve.graphics.set_fog_quality("global")"#,
+        r#"rve.graphics.set_fog_quality(1)"#,
         r#"rve.find("speaker"):set_audio_source({ pitch = 0.0 })"#,
         r#"rve.find("speaker"):set_audio_source({ fade_in = -1.0 })"#,
         r#"rve.audio.play("/audio/hum.wav", { spatial_blend = 2.0, position = {x=0, y=0, z=0} })"#,
@@ -311,6 +322,66 @@ fn missing_components_and_bad_ranges_are_refused_at_the_call() {
         assert!(host.drain_particle_commands().is_empty(), "{body}");
         assert!(host.drain_audio_requests().is_empty(), "{body}");
     }
+}
+
+#[test]
+fn fog_changes_are_visible_in_the_call_and_reach_the_world_and_host() {
+    use engine_scene::{FogQuality, FogQualityMode, VolumetricFogComponent};
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+function Script:on_update()
+  assert(rve.graphics.get_fog_quality() == "low")
+  local mist = rve.find("mist")
+  mist:set_fog({ size = {x = 20.0, y = 5.0, z = 30.0}, opacity = 0.5, receive_shadows = false, quality = "high" })
+  mist:set_fog({ wind = {x = 1.0, y = 0.0, z = -1.0} })
+  local fog = mist:get_fog()
+  assert(fog.size.z == 30.0 and fog.wind.z == -1.0 and fog.quality == "high")
+  assert(rve.find("lamp"):get_fog() == nil)
+  rve.graphics.set_fog_quality("off")
+  assert(rve.graphics.get_fog_quality() == "off")
+end
+return Script
+"#,
+    );
+    assert_eq!(host.fog_quality(), FogQuality::Medium);
+    host.set_fog_quality(FogQuality::Low);
+    run_once(&mut world, &mut host);
+    let errs = errors(&mut host);
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(
+        world.volumetric_fog(world.handle("mist").unwrap()),
+        Some(&VolumetricFogComponent {
+            size: [20.0, 5.0, 30.0],
+            density: 0.2,
+            opacity: 0.5,
+            wind: [1.0, 0.0, -1.0],
+            receive_shadows: false,
+            quality: FogQualityMode::High,
+            ..VolumetricFogComponent::default()
+        })
+    );
+    assert_eq!(host.fog_quality(), FogQuality::Off);
+}
+
+#[test]
+fn a_failed_call_discards_fog_and_fog_quality_changes() {
+    let (mut world, mut host) = load(
+        r#"
+local Script = {}
+function Script:on_update()
+  rve.find("mist"):set_fog({ density = 0.9 })
+  rve.graphics.set_fog_quality("high")
+  error("stop")
+end
+return Script
+"#,
+    );
+    run_once(&mut world, &mut host);
+    assert!(!errors(&mut host).is_empty());
+    let mist = world.handle("mist").unwrap();
+    assert_eq!(world.volumetric_fog(mist).unwrap().density, 0.2);
+    assert_eq!(host.fog_quality(), engine_scene::FogQuality::Medium);
 }
 
 #[test]

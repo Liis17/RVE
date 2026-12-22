@@ -26,6 +26,7 @@ pub enum ComponentKind {
     AudioSource,
     Animator,
     ParticleEmitter,
+    VolumetricFog,
     NetworkIdentity,
     NetworkTransform,
     UiCanvas,
@@ -55,6 +56,7 @@ impl ComponentKind {
             "audio_source" => Self::AudioSource,
             "animator" => Self::Animator,
             "particle_emitter" => Self::ParticleEmitter,
+            "volumetric_fog" => Self::VolumetricFog,
             "network_identity" => Self::NetworkIdentity,
             "network_transform" => Self::NetworkTransform,
             "ui_canvas" => Self::UiCanvas,
@@ -81,6 +83,7 @@ impl ComponentKind {
             Self::AudioSource => "audio_source".to_owned(),
             Self::Animator => "animator".to_owned(),
             Self::ParticleEmitter => "particle_emitter".to_owned(),
+            Self::VolumetricFog => "volumetric_fog".to_owned(),
             Self::NetworkIdentity => "network_identity".to_owned(),
             Self::NetworkTransform => "network_transform".to_owned(),
             Self::UiCanvas => "ui_canvas".to_owned(),
@@ -559,6 +562,7 @@ mod tests {
         for (name, kind) in [
             ("acoustic_shape", ComponentKind::AcousticShape),
             ("acoustic_probes", ComponentKind::AcousticProbes),
+            ("volumetric_fog", ComponentKind::VolumetricFog),
         ] {
             assert_eq!(ComponentKind::parse(name), Some(kind.clone()));
             assert_eq!(kind.name(), name);

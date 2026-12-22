@@ -312,6 +312,40 @@ fn lod_distances_replace_levels_and_must_match_their_count() {
 }
 
 #[test]
+fn fog_edits_reach_the_frame_and_inactive_fog_leaves_it() {
+    use crate::VolumetricFogComponent;
+    let source = "[[objects]]\nid = \"camera\"\n[objects.camera]\n\
+[[objects]]\nid = \"mist\"\n[objects.transform]\nposition = [0.0, 2.0, 0.0]\n[objects.volumetric_fog]\ndensity = 0.4\n";
+    let mut world =
+        World::from_document(&SceneDocument::parse("fog.rvescene", source).unwrap()).unwrap();
+    let mist = handle(&world, "mist");
+    let volume = world.build_frame().0.fog_volumes[0];
+    assert_eq!(volume.object, mist);
+    assert_eq!(volume.fog.density, 0.4);
+    assert_eq!(volume.model.w_axis.y, 2.0);
+
+    let edited = VolumetricFogComponent {
+        opacity: 0.25,
+        ..volume.fog
+    };
+    world.set_volumetric_fog(mist, edited).unwrap();
+    let invalid = VolumetricFogComponent {
+        density: -1.0,
+        ..edited
+    };
+    assert!(world.set_volumetric_fog(mist, invalid).is_err());
+    assert!(
+        world
+            .set_volumetric_fog(handle(&world, "camera"), edited)
+            .is_err()
+    );
+    assert_eq!(world.build_frame().0.fog_volumes[0].fog, edited);
+
+    world.set_active(mist, false).unwrap();
+    assert!(world.build_frame().0.fog_volumes.is_empty());
+}
+
+#[test]
 fn particle_playing_flag_reaches_the_frame_and_commands_are_checked() {
     use super::ParticleCommand;
     let mut world = runtime_world();

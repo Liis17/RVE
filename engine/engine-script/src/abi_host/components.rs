@@ -6,16 +6,19 @@ use super::*;
 use engine_scene::audio::{AudioRolloff, AudioSourceComponent};
 use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
-    AcousticGroupMode, AudioSpatializer, DirectionalLightComponent, MAX_SOUND_EVENT_PARAMETERS,
-    PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
+    AcousticGroupMode, AudioSpatializer, DirectionalLightComponent, FogQuality, FogQualityMode,
+    MAX_SOUND_EVENT_PARAMETERS, PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
+    VolumetricFogComponent,
 };
 use rve_sdk::abi::{
     RVE_ACOUSTIC_GROUP_AUTO, RVE_ACOUSTIC_GROUP_DETAIL, RVE_ACOUSTIC_GROUP_OFF,
     RVE_ACOUSTIC_GROUP_PROXY, RVE_AUDIO_ROLLOFF_INVERSE, RVE_AUDIO_ROLLOFF_LINEAR,
-    RVE_LIGHT_DIRECTIONAL, RVE_LIGHT_POINT, RVE_LIGHT_SPOT, RVE_PARTICLE_BURST,
-    RVE_PARTICLE_RESTART, RVE_SPATIALIZER_HRTF, RVE_SPATIALIZER_PANNING, RveAudioEventParam,
-    RveAudioGroupEffects, RveAudioPlayExParams, RveAudioPlayback, RveAudioSourceState,
-    RveEnvironmentState, RveLightState, RveMeshMaterialParams, RveProceduralSky, RveStr,
+    RVE_FOG_QUALITY_GLOBAL, RVE_FOG_QUALITY_HIGH, RVE_FOG_QUALITY_LOW, RVE_FOG_QUALITY_MEDIUM,
+    RVE_FOG_QUALITY_OFF, RVE_LIGHT_DIRECTIONAL, RVE_LIGHT_POINT, RVE_LIGHT_SPOT,
+    RVE_PARTICLE_BURST, RVE_PARTICLE_RESTART, RVE_SPATIALIZER_HRTF, RVE_SPATIALIZER_PANNING,
+    RveAudioEventParam, RveAudioGroupEffects, RveAudioPlayExParams, RveAudioPlayback,
+    RveAudioSourceState, RveEnvironmentState, RveFogState, RveLightState, RveMeshMaterialParams,
+    RveProceduralSky, RveStr,
 };
 use std::collections::BTreeMap;
 
@@ -351,6 +354,128 @@ pub(super) unsafe extern "C" fn host_environment_set(
             .transaction
             .stage_environment(handle, Some(value.intensity), sky);
         component_result(context, staged)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_fog_get(
+    ctx: *mut c_void,
+    object: u64,
+    out: *mut RveFogState,
+) -> bool {
+    guarded(ctx, false, |context| {
+        if out.is_null() {
+            return false;
+        }
+        let Some(handle) = context.transaction.object_from_abi_handle(object) else {
+            return false;
+        };
+        let Some(fog) = context.transaction.volumetric_fog(handle) else {
+            return false;
+        };
+        // SAFETY: the output was checked non-null and points to the guest's writable stack slot.
+        unsafe { *out = fog_to_abi(fog) };
+        true
+    })
+}
+
+pub(super) unsafe extern "C" fn host_fog_set(
+    ctx: *mut c_void,
+    object: u64,
+    value: *const RveFogState,
+) -> bool {
+    guarded(ctx, false, |context| {
+        if value.is_null() {
+            context.error = Some("fog_set received a null value pointer".to_owned());
+            return false;
+        }
+        // SAFETY: the value was checked non-null and is readable for this synchronous callback.
+        let value = unsafe { *value };
+        let Some(handle) = live_object(context, object, "fog_set") else {
+            return false;
+        };
+        let staged = fog_from_abi(value)
+            .and_then(|fog| context.transaction.stage_volumetric_fog(handle, fog));
+        component_result(context, staged)
+    })
+}
+
+pub(super) unsafe extern "C" fn host_fog_get_quality(ctx: *mut c_void, out: *mut u32) -> bool {
+    guarded(ctx, false, |context| {
+        if out.is_null() {
+            return false;
+        }
+        let code = match context.transaction.fog_quality() {
+            FogQuality::Off => RVE_FOG_QUALITY_OFF,
+            FogQuality::Low => RVE_FOG_QUALITY_LOW,
+            FogQuality::Medium => RVE_FOG_QUALITY_MEDIUM,
+            FogQuality::High => RVE_FOG_QUALITY_HIGH,
+        };
+        // SAFETY: the output was checked non-null and is writable for this callback.
+        unsafe { *out = code };
+        true
+    })
+}
+
+pub(super) unsafe extern "C" fn host_fog_set_quality(ctx: *mut c_void, code: u32) -> bool {
+    guarded(ctx, false, |context| {
+        let staged = match code {
+            RVE_FOG_QUALITY_OFF => Ok(FogQuality::Off),
+            RVE_FOG_QUALITY_LOW => Ok(FogQuality::Low),
+            RVE_FOG_QUALITY_MEDIUM => Ok(FogQuality::Medium),
+            RVE_FOG_QUALITY_HIGH => Ok(FogQuality::High),
+            _ => Err(format!("unknown fog quality code {code}")),
+        }
+        .and_then(|quality| context.transaction.stage_fog_quality(quality));
+        component_result(context, staged)
+    })
+}
+
+fn fog_to_abi(fog: VolumetricFogComponent) -> RveFogState {
+    RveFogState {
+        size: fog.size,
+        edge_softness: fog.edge_softness,
+        height_falloff: fog.height_falloff,
+        color: fog.color,
+        density: fog.density,
+        opacity: fog.opacity,
+        noise_scale: fog.noise_scale,
+        noise_strength: fog.noise_strength,
+        wind: fog.wind,
+        turbulence: fog.turbulence,
+        scattering: fog.scattering,
+        anisotropy: fog.anisotropy,
+        quality: match fog.quality {
+            FogQualityMode::Global => RVE_FOG_QUALITY_GLOBAL,
+            FogQualityMode::Low => RVE_FOG_QUALITY_LOW,
+            FogQualityMode::Medium => RVE_FOG_QUALITY_MEDIUM,
+            FogQualityMode::High => RVE_FOG_QUALITY_HIGH,
+        },
+        receive_shadows: fog.receive_shadows,
+    }
+}
+
+fn fog_from_abi(state: RveFogState) -> Result<VolumetricFogComponent, String> {
+    Ok(VolumetricFogComponent {
+        size: state.size,
+        edge_softness: state.edge_softness,
+        height_falloff: state.height_falloff,
+        color: state.color,
+        density: state.density,
+        opacity: state.opacity,
+        noise_scale: state.noise_scale,
+        noise_strength: state.noise_strength,
+        wind: state.wind,
+        turbulence: state.turbulence,
+        scattering: state.scattering,
+        anisotropy: state.anisotropy,
+        receive_shadows: state.receive_shadows,
+        quality: match state.quality {
+            RVE_FOG_QUALITY_GLOBAL => FogQualityMode::Global,
+            RVE_FOG_QUALITY_LOW => FogQualityMode::Low,
+            RVE_FOG_QUALITY_MEDIUM => FogQualityMode::Medium,
+            RVE_FOG_QUALITY_HIGH => FogQualityMode::High,
+            code => return Err(format!("unknown fog quality code {code}")),
+        },
     })
 }
 

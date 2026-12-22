@@ -38,7 +38,7 @@ use abi::{
     RVE_UI_VALUE_INDEX, RVE_UI_VALUE_INTEGER, RVE_UI_VALUE_NONE, RVE_UI_VALUE_NUMBER,
     RVE_UI_VALUE_TEXT, RveUiRect, RveUiValue,
 };
-pub use components::{ComponentError, LightKind, MAX_LOD_READ};
+pub use components::{ComponentError, FogQuality, LightKind, MAX_LOD_READ};
 pub use math::{Quat, Vec3};
 pub use platform::{FileDialog, FileDialogFilter, FileDialogId, FileDialogKind, FileDialogPoll};
 use std::collections::BTreeMap;
