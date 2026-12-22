@@ -105,6 +105,54 @@ pub fn rewrite_text(text: &str, remap: &PathRemap) -> Result<Option<String>, Str
     }))
 }
 
+fn generator_references(
+    text: &str,
+    remap: &PathRemap,
+    replace: bool,
+) -> Result<(String, usize), String> {
+    let mut document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| error.to_string())?;
+    let mut count = 0;
+    if document
+        .get("base")
+        .and_then(|base| base.get("kind"))
+        .and_then(toml_edit::Item::as_str)
+        == Some("heightmap")
+        && let Some(value) = document
+            .get_mut("base")
+            .and_then(|base| base.get_mut("path"))
+            .and_then(toml_edit::Item::as_value_mut)
+        && let Some(path) = value.as_str()
+        && let Some(mapped) = if path.starts_with('/') {
+            remap.map(path)
+        } else {
+            remap.map_asset_path(path)
+        }
+    {
+        count = 1;
+        if replace {
+            let decor = value.decor().clone();
+            *value = mapped.into();
+            *value.decor_mut() = decor;
+        }
+    }
+    let text_out = document.to_string();
+    Ok((
+        if text.contains("\r\n") {
+            text_out.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            text_out
+        },
+        count,
+    ))
+}
+
+pub(crate) fn is_generator(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("rveterraingen"))
+}
+
 fn count_terrain_layer_references(text: &str, remap: &PathRemap) -> Result<usize, String> {
     let mut document = text
         .parse::<toml_edit::DocumentMut>()
@@ -220,6 +268,9 @@ pub fn scan(project_root: &Path, assets: &AssetsDir, remap: &PathRemap) -> ScanR
                     let (_, count) = rewrite_material(&text, remap, false)?;
                     Ok(count)
                 }
+                ReferenceSource::Asset(path) if is_generator(path) => {
+                    generator_references(&text, remap, false).map(|(_, count)| count)
+                }
                 _ => count_in_text(&text, remap),
             });
         match counted {
@@ -244,7 +295,8 @@ fn collect_documents(entries: &[AssetEntry], files: &mut Vec<String>) {
         } else if matches!(
             AssetKind::of(&entry.path),
             AssetKind::Scene | AssetKind::Prefab | AssetKind::Terrain | AssetKind::Material
-        ) {
+        ) || is_generator(&entry.path)
+        {
             files.push(entry.path.clone());
         }
     }
@@ -557,6 +609,10 @@ fn rewrite_source(
             let (text, count) = rewrite_material(original, remap, true)?;
             (count > 0).then_some(text)
         }
+        ReferenceSource::Asset(path) if is_generator(path) => {
+            let (text, count) = generator_references(original, remap, true)?;
+            (count > 0).then_some(text)
+        }
         _ => rewrite_text(original, remap)?,
     })
 }
@@ -589,6 +645,11 @@ fn validate(source: &ReferenceSource, text: &str) -> Result<(), String> {
                 .map(drop)
                 .map_err(|error| error.to_string())
         }
+        ReferenceSource::Asset(path) if is_generator(path) => {
+            engine_terrain_gen::GeneratorSettings::from_toml(text)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        }
         ReferenceSource::Asset(path) => SceneDocument::parse(path, text)
             .map(drop)
             .map_err(|error| error.to_string()),
@@ -602,6 +663,63 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn generator_heightmap_scan_rewrite_and_rollback_preserve_comments() {
+        for prefix in ["", "/"] {
+            let project = TempProject::new();
+            project.write("Assets/old.png", "image");
+            let text = format!(
+                "# settings\n[base] # base\nkind = \"heightmap\"\npath = \"{prefix}old.png\" # source\nmin_height=0.0\nmax_height=10.0\ndetail=0.0\n"
+            );
+            project.write("Assets/Island.rveterraingen", &text);
+            project.write("Assets/broken.rveterraingen", "[");
+            let assets = project.assets();
+            let remap = PathRemap::new("old.png", "new.png");
+            let found = scan(&project.0, &assets, &remap);
+            assert_eq!(found.errors.len(), 1);
+            assert_eq!(
+                found.references,
+                [Reference {
+                    source: ReferenceSource::Asset("Island.rveterraingen".into()),
+                    count: 1
+                }]
+            );
+            assert!(
+                relocate_with_writer(
+                    &project.0,
+                    &assets,
+                    "old.png",
+                    "new.png",
+                    &found.references,
+                    &mut |_, _| Err("injected".into())
+                )
+                .is_err()
+            );
+            assert_eq!(project.read("Assets/Island.rveterraingen"), text);
+            assert!(assets.resolve("old.png").unwrap().exists());
+            rename_with_references(
+                &project.0,
+                &assets,
+                "old.png",
+                "new.png",
+                &found.references,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                project.read("Assets/Island.rveterraingen"),
+                text.replace("old.png", "new.png")
+            );
+        }
+        let remap = PathRemap::new("old.png", "new.png");
+        assert_eq!(
+            generator_references("[base]\nkind='noise'\npath='old.png'", &remap, true)
+                .unwrap()
+                .1,
+            0
+        );
+    }
 
     #[test]
     fn terrain_physics_material_is_a_reference_and_follows_rename() {
@@ -864,6 +982,7 @@ mod tests {
         let manifest = "version = 2\ncell_size = 1.0\nheight_step = 0.015625\n\n[[layers]]\nid = 0\nname = \"Grass\"\nalbedo = \"/Textures/grass.png\"\n";
         project.write("Assets/main.rvescene", scene);
         project.write("Assets/Terrain/Island.rveterrain", manifest);
+        project.write("Assets/Terrain/Island.rveterraingen", "# settings\n");
         project.write("Assets/Terrain/Island.chunks/chunk.bin", "chunk");
         fs::create_dir(project.0.join("Assets/dest")).unwrap();
         let remap = PathRemap::new("Terrain/Island.rveterrain", "dest/Island.rveterrain");
@@ -881,6 +1000,11 @@ mod tests {
         assert!(error.contains("injected write failure"), "{error}");
         assert_eq!(project.read("Assets/main.rvescene"), scene);
         assert_eq!(project.read("Assets/Terrain/Island.rveterrain"), manifest);
+        assert_eq!(
+            project.read("Assets/Terrain/Island.rveterraingen"),
+            "# settings\n"
+        );
+        assert!(!project.0.join("Assets/dest/Island.rveterraingen").exists());
         assert_eq!(
             project.read("Assets/Terrain/Island.chunks/chunk.bin"),
             "chunk"

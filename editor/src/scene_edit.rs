@@ -2562,7 +2562,7 @@ impl EditorScene {
                 changed |= remap_terrain_edit_paths(edit, remap)?;
             }
         }
-        terrains.remap_paths(remap)?;
+        changed |= terrains.remap_paths(remap)?;
         let disk_text = if on_disk {
             self.disk_text
                 .as_deref()
@@ -6329,6 +6329,77 @@ mod tests {
                 "{invalid:?}"
             );
             assert!(scene.object(&id).unwrap().network_transform.is_none());
+        }
+    }
+
+    #[test]
+    fn renamed_heightmap_keeps_saved_generator_clean_and_history_paths_current() {
+        use crate::terrain_edit::{GeneratorState, generator_path};
+        let directory = TempDir::new();
+        let root = &directory.0;
+        let mut scene = scene();
+        let id = scene
+            .create_terrain(
+                path("Terrain.rveterrain"),
+                path("default.png"),
+                crate::terrain_edit::grey_albedo_png().unwrap(),
+                [0.0; 3],
+            )
+            .unwrap();
+        let text = "[base]\nkind='heightmap'\npath='old.png'\nmin_height=0.0\nmax_height=10.0\ndetail=0.0\n";
+        let settings = engine_terrain_gen::GeneratorSettings::from_toml(text).unwrap();
+        scene
+            .set_terrain_generator_by_path(
+                "Terrain.rveterrain",
+                GeneratorState::Loaded(settings),
+                None,
+            )
+            .unwrap();
+        scene.terrains_mut().save_dirty(root).unwrap();
+        let remap = crate::asset_refs::PathRemap::new("old.png", "new.png");
+        let rewritten = text.replace("old.png", "new.png");
+        std::fs::write(root.join("Terrain.rveterraingen"), &rewritten).unwrap();
+        scene.follow_rename(&remap, true).unwrap();
+        scene.remap_asset_paths(&remap, false).unwrap();
+        scene.terrains_mut().remap_saved_generators(
+            &remap,
+            &[crate::asset_refs::ReferenceSource::Asset(
+                "Terrain.rveterraingen".into(),
+            )],
+            root,
+        );
+        assert!(!scene.terrain_for_object(&id).unwrap().is_dirty());
+        let changes = crate::asset_watch::AssetChanges {
+            paths: [path("Terrain.rveterraingen")].into(),
+            ..Default::default()
+        };
+        let history = scene.undo.len();
+        assert!(scene.reload_terrain_generators(&changes, root).is_empty());
+        assert_eq!(scene.undo.len(), history);
+        for rename_manifest in [false, true] {
+            let terrain_path = if rename_manifest {
+                let remap =
+                    crate::asset_refs::PathRemap::new("Terrain.rveterrain", "World.rveterrain");
+                crate::assets_fs::AssetsDir::new(root)
+                    .relocate_with_terrain_chunks("Terrain.rveterrain", "World.rveterrain")
+                    .unwrap();
+                scene.follow_rename(&remap, true).unwrap();
+                scene.remap_asset_paths(&remap, false).unwrap();
+                "World.rveterrain"
+            } else {
+                "Terrain.rveterrain"
+            };
+            assert!(scene.undo());
+            assert!(scene.redo());
+            scene.terrains_mut().save_dirty(root).unwrap();
+            let saved = engine_terrain_gen::GeneratorSettings::from_toml(
+                &std::fs::read_to_string(root.join(generator_path(terrain_path))).unwrap(),
+            )
+            .unwrap();
+            let engine_terrain_gen::BaseSettings::Heightmap(base) = saved.base else {
+                panic!("heightmap")
+            };
+            assert_eq!(base.path.as_str(), "new.png");
         }
     }
 

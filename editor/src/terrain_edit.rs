@@ -851,6 +851,23 @@ impl EditorTerrains {
         Ok(true)
     }
 
+    pub(crate) fn remap_saved_generators(
+        &mut self,
+        remap: &crate::asset_refs::PathRemap,
+        written: &[crate::asset_refs::ReferenceSource],
+        root: &Path,
+    ) {
+        for entry in self.entries.values_mut() {
+            let path = generator_path(&entry.path);
+            if written.contains(&crate::asset_refs::ReferenceSource::Asset(path.clone())) {
+                remap_generator(&mut entry.saved_generator, remap);
+                if let Ok(bytes) = fs::read(root.join(&path)) {
+                    self.expected_writes.insert(path, Some(bytes));
+                }
+            }
+        }
+    }
+
     pub fn save_dirty(&mut self, assets_root: &Path) -> Result<(), String> {
         let dirty = self
             .entries

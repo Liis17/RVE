@@ -828,6 +828,8 @@ fn asset_header(ui: &mut egui::Ui, state: &EditorState, path: &str, kind: AssetK
             ui.label("Type");
             ui.label(if is_acoustic_material_path(path) {
                 "Acoustic Material"
+            } else if crate::asset_refs::is_generator(path) {
+                "Terrain Generator Settings"
             } else {
                 kind_title(kind)
             });
