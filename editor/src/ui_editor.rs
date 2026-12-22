@@ -263,7 +263,7 @@ impl CanvasEditor {
             return Err("UI изменён извне. Сначала выберите Reload или Keep edits.".into());
         }
         let text = doc.to_toml().map_err(|e| e.to_string())?;
-        std::fs::write(file, &text).map_err(|e| e.to_string())?;
+        crate::scene_edit::write_atomic(&file, text.as_bytes())?;
         self.disk_text = text.clone();
         self.source = text;
         self.saved = self.draft.clone();
@@ -1278,6 +1278,23 @@ mod tests {
         assert!(!editor.is_dirty());
         let loaded = CanvasEditor::open(&project, "test.rveui").unwrap();
         assert_eq!(loaded.draft, editor.draft);
+    }
+    #[test]
+    fn failed_save_keeps_the_file_and_the_unsaved_draft() {
+        let fixture = ProjectFixture::new();
+        let project = fixture.open();
+        let mut editor = CanvasEditor::open(&project, "test.rveui").unwrap();
+        let before = editor.draft.clone();
+        editor.draft.add("button", None);
+        editor.commit(before);
+        // Каталог на месте временного файла не даёт начать запись.
+        std::fs::create_dir(fixture.0.join("Assets/test.rveui.rve-tmp")).unwrap();
+        assert!(editor.save(&project).is_err());
+        assert!(editor.is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("Assets/test.rveui")).unwrap(),
+            "[canvas]\n"
+        );
     }
     #[test]
     fn external_edits_never_silently_overwrite_an_unsaved_document() {

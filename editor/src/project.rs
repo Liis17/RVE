@@ -202,7 +202,7 @@ impl OpenProject {
             return Err(format!("{path}: файл настроек камеры не найден"));
         }
         let source = settings.to_toml().map_err(|error| error.to_string())?;
-        std::fs::write(file, source).map_err(|error| format!("{path}: {error}"))?;
+        crate::scene_edit::write_atomic(&file, source.as_bytes())?;
         self.camera_settings
             .borrow_mut()
             .insert(path.as_str().to_owned(), *settings);
@@ -232,7 +232,7 @@ impl OpenProject {
             return Err(format!("{path}: файл постобработки не найден"));
         }
         let source = settings.to_toml().map_err(|error| error.to_string())?;
-        std::fs::write(file, source).map_err(|error| format!("{path}: {error}"))?;
+        crate::scene_edit::write_atomic(&file, source.as_bytes())?;
         self.post_process
             .borrow_mut()
             .insert(path.as_str().to_owned(), settings.clone());
@@ -257,7 +257,7 @@ impl OpenProject {
             return Err(format!("{path}: файл физического материала не найден"));
         }
         let source = settings.to_toml().map_err(|error| error.to_string())?;
-        std::fs::write(file, source).map_err(|error| format!("{path}: {error}"))
+        crate::scene_edit::write_atomic(&file, source.as_bytes())
     }
 
     /// Создаёт `.rvephysmat` со значениями по умолчанию в папке `folder`; возвращает его путь.
@@ -289,7 +289,7 @@ impl OpenProject {
         if !file.is_file() {
             return Err(format!("{path}: acoustic material was not found"));
         }
-        std::fs::write(file, source).map_err(|error| format!("{path}: {error}"))
+        crate::scene_edit::write_atomic(&file, source.as_bytes())
     }
 
     /// Creates a validated `.rveacoustic` asset from a preset or explicit coefficients.
@@ -1151,6 +1151,47 @@ mod tests {
             fs::read_to_string(temp.0.join("Assets").join(&path)).unwrap(),
             manifest
         );
+    }
+
+    #[test]
+    fn failed_settings_save_keeps_the_previous_file() {
+        let temp = TempProject::new(Some(SETTINGS), true);
+        let project = OpenProject::open(&temp.0).unwrap();
+        let camera = project.create_camera_settings("", "Camera").unwrap();
+        let post = project.create_post_process("", "Look").unwrap();
+        let physics = project.create_physics_material("", "Ice").unwrap();
+        let acoustic_source = "preset = \"brick\"\n";
+        let acoustic = project
+            .create_acoustic_material("", "Wall", acoustic_source)
+            .unwrap();
+
+        let save = |path: &str| {
+            let path = VirtualPath::parse(path).unwrap();
+            match path.as_str().rsplit_once('.').unwrap().1 {
+                "camerasettings" => project.save_camera_settings(&path, &CameraSettings::default()),
+                "postprocess" => project.save_post_process(&path, &PostProcessSettings::default()),
+                "rvephysmat" => {
+                    project.save_physics_material(&path, &PhysicsMaterialSettings::default())
+                }
+                _ => project.save_acoustic_material(&path, acoustic_source),
+            }
+        };
+        for path in [&camera, &post, &physics, &acoustic] {
+            let file = temp.0.join("Assets").join(path);
+            let mut previous = fs::read_to_string(&file).unwrap();
+            previous.push_str("# user comment\n");
+            fs::write(&file, &previous).unwrap();
+            // Каталог на месте временного файла не даёт начать запись.
+            let blocker = temp.0.join("Assets").join(format!("{path}.rve-tmp"));
+            fs::create_dir(&blocker).unwrap();
+            assert!(save(path).is_err(), "{path}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), previous);
+
+            fs::remove_dir(&blocker).unwrap();
+            save(path).unwrap();
+            assert_ne!(fs::read_to_string(&file).unwrap(), previous);
+            assert!(!blocker.exists());
+        }
     }
 
     #[test]

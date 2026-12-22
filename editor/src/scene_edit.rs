@@ -2921,19 +2921,37 @@ fn is_empty_material(material: &MaterialOverride) -> bool {
         && material.occlusion_strength.is_none()
 }
 
+/// Окончание имени временного файла [`write_atomic`]; наблюдатель Assets пропускает такие файлы.
+pub(crate) const ATOMIC_TEMP_SUFFIX: &str = ".rve-tmp";
+
+/// Заменяет файл целиком через временный файл рядом с ним. При ошибке прежнее содержимое
+/// остаётся на месте, а временный файл удаляется.
 pub fn write_atomic(file: &Path, contents: &[u8]) -> Result<(), String> {
+    write_atomic_with(file, |output| std::io::Write::write_all(output, contents))
+}
+
+fn write_atomic_with(
+    file: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     let describe = |error: std::io::Error| format!("{}: {error}", file.display());
     let name = file
         .file_name()
         .ok_or_else(|| format!("{}: нет имени файла", file.display()))?;
     let mut temporary_name = name.to_owned();
-    temporary_name.push(".tmp");
+    temporary_name.push(ATOMIC_TEMP_SUFFIX);
     let temporary = file.with_file_name(temporary_name);
-    fs::write(&temporary, contents).map_err(describe)?;
-    fs::rename(&temporary, file).map_err(|error| {
-        let _ = fs::remove_file(&temporary);
-        describe(error)
-    })
+    // Остаток прерванной записи или ссылка на этом месте не должны получить новое содержимое.
+    let _ = fs::remove_file(&temporary);
+    let mut output = fs::File::create_new(&temporary).map_err(describe)?;
+    let written = write(&mut output);
+    drop(output);
+    written
+        .and_then(|()| fs::rename(&temporary, file))
+        .map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            describe(error)
+        })
 }
 
 fn find_object_mut<'a>(
@@ -3074,6 +3092,46 @@ mod tests {
 
     fn scene() -> EditorScene {
         EditorScene::new_untitled().unwrap()
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn interrupted_atomic_write_keeps_the_previous_file_and_no_temporary_file() {
+        let directory = TempDir::new();
+        let file = directory.0.join("asset.rveui");
+        write_atomic(&file, b"old").unwrap();
+
+        let error = write_atomic_with(&file, |output| {
+            std::io::Write::write_all(output, b"ne")?;
+            Err(std::io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert!(error.contains("disk full"), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert_eq!(file_names(&directory.0), ["asset.rveui"]);
+
+        // Остаток прежнего аварийного завершения не мешает следующей записи.
+        fs::write(directory.0.join("asset.rveui.rve-tmp"), "partial").unwrap();
+        write_atomic(&file, b"new").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert_eq!(file_names(&directory.0), ["asset.rveui"]);
+    }
+
+    #[test]
+    fn failed_atomic_replace_removes_the_temporary_file() {
+        let directory = TempDir::new();
+        let target = directory.0.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "user").unwrap();
+        assert!(write_atomic(&target, b"new").is_err());
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"user");
+        assert_eq!(file_names(&directory.0), ["target"]);
     }
 
     #[test]

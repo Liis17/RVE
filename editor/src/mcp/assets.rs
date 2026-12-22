@@ -191,7 +191,8 @@ fn call_file_tool(app: &mut EditorApp, tool: &str, arguments: &Value) -> Result<
             let input = required_string(arguments, "path")?;
             let content = required_string(arguments, "content")?;
             let destination = paths::resolve_write_path(&root, input)?;
-            fs::write(&destination, content).map_err(|error| format!("{input}: {error}"))?;
+            crate::scene_edit::write_atomic(&destination, content.as_bytes())
+                .map_err(|error| format!("{input}: {error}"))?;
             json!({"path": normalized_path(&root, &destination)?})
         }
         "rename_asset" => {
@@ -804,6 +805,36 @@ mod tests {
         .unwrap();
         assert_eq!(imported["imported"][0], "texture.png");
         assert!(root.join("Assets/texture.png").is_file());
+    }
+
+    #[test]
+    fn write_text_file_creates_replaces_and_survives_a_failed_write() {
+        let mut fixture = TempProject::new();
+        let state = std::mem::replace(&mut fixture.state, EditorState::new(None));
+        let mut app = EditorApp::new_for_mcp_tests_with_state(state);
+        let file = app
+            .mcp_state_mut()
+            .project
+            .as_ref()
+            .unwrap()
+            .root
+            .join("Assets/a.txt");
+        let mut write = |content: &str| {
+            call_file_tool(
+                &mut app,
+                "write_text_file",
+                &json!({"path": "a.txt", "content": content}),
+            )
+        };
+        write("first").unwrap();
+        write("second").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second");
+
+        // Каталог на месте временного файла не даёт начать запись.
+        fs::create_dir(file.with_file_name("a.txt.rve-tmp")).unwrap();
+        let error = write("third").unwrap_err();
+        assert!(error.starts_with("a.txt: "), "{error}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second");
     }
 
     #[test]
