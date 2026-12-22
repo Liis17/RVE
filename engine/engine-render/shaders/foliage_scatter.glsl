@@ -3,6 +3,10 @@ const uint FOLIAGE_BUDGET = 1048576u;
 const uint FOLIAGE_MAX_TILES = 65536u;
 const uint FOLIAGE_TILE_CELLS = 32u;
 const uint FOLIAGE_LOCAL_SIZE = 64u;
+// Consecutive cells of one lane: FOLIAGE_TILE_CELLS squared / FOLIAGE_LOCAL_SIZE.
+const uint FOLIAGE_LANE_CELLS = 16u;
+// Tiles are dispatched one workgroup each in rows, below the 65535 group limit.
+const uint FOLIAGE_DISPATCH_ROW = 1024u;
 struct Tile { ivec2 coord; uint index; uint layer; int base; uint pad0; uint pad1; uint pad2; };
 struct FoliageType { vec4 density_scale_distance; uvec4 flags; };
 struct Instance { vec3 position; float yaw; float scale; uint normal; uint type_id; uint stable_id; };
@@ -22,6 +26,7 @@ layout(push_constant) uniform Push {
     vec4 eye_step;
     uvec4 counts;
 } push;
+uint tile_index() { return gl_WorkGroupID.y * FOLIAGE_DISPATCH_ROW + gl_WorkGroupID.x; }
 uint hash_word(uint x) {
     x ^= x >> 16u; x *= 0x7feb352du;
     x ^= x >> 15u; x *= 0x846ca68bu;

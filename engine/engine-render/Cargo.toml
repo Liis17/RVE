@@ -1,6 +1,6 @@
 [package]
 name = "engine-render"
-version = "0.32.15"
+version = "0.32.16"
 edition.workspace = true
 license.workspace = true
 

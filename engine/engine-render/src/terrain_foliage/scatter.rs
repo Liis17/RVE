@@ -2,6 +2,10 @@
 use super::{CANDIDATE_BUDGET, Instance};
 pub const MAX_TILES: u32 = 65_536;
 pub const LOCAL_SIZE: u32 = 64;
+/// Consecutive tile cells counted and emitted by one workgroup lane.
+pub const LANE_CELLS: u32 = 16;
+/// Tiles per dispatch row; one workgroup handles one tile.
+pub const DISPATCH_ROW: u32 = 1024;
 pub const CANDIDATE_BYTES: usize = CANDIDATE_BUDGET as usize * size_of::<Instance>();
 pub const TILE_BYTES: usize = MAX_TILES as usize * size_of::<TileGpu>();
 pub const RANGE_BYTES: usize = MAX_TILES as usize * 16;
@@ -69,6 +73,8 @@ mod tests {
             ("FOLIAGE_BUDGET", CANDIDATE_BUDGET),
             ("FOLIAGE_MAX_TILES", MAX_TILES),
             ("FOLIAGE_LOCAL_SIZE", LOCAL_SIZE),
+            ("FOLIAGE_LANE_CELLS", LANE_CELLS),
+            ("FOLIAGE_DISPATCH_ROW", DISPATCH_ROW),
             ("FOLIAGE_TILE_CELLS", super::super::TILE_CELLS as u32),
         ] {
             assert!(shared.contains(&format!("const uint {name} = {value}u;")));
@@ -79,7 +85,10 @@ mod tests {
         ] {
             assert!(shader.contains(&format!("layout(local_size_x={LOCAL_SIZE}) in;")));
         }
-        assert_eq!(MAX_TILES.div_ceil(LOCAL_SIZE), 1024);
+        assert_eq!(
+            (LOCAL_SIZE * LANE_CELLS) as usize,
+            super::super::TILE_CELLS * super::super::TILE_CELLS
+        );
         for binding in STORAGE_BINDINGS {
             assert!(shared.contains(&format!("layout(set=0,binding={binding},std430)")));
         }

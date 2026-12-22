@@ -303,13 +303,12 @@ impl ScatterPipelines {
         })
     }
 }
-pub(crate) fn dispatch_groups(tile_count: u32) -> Option<[u32; 3]> {
+/// Count and emit use one workgroup per tile in rows of `DISPATCH_ROW`; the prefix is one group.
+pub(crate) fn dispatch_groups(tile_count: u32) -> Option<[[u32; 2]; 3]> {
     (tile_count > 0).then(|| {
-        [
-            tile_count.div_ceil(super::scatter::LOCAL_SIZE),
-            1,
-            tile_count.div_ceil(super::scatter::LOCAL_SIZE),
-        ]
+        let row = super::scatter::DISPATCH_ROW;
+        let tiles = [tile_count.min(row), tile_count.div_ceil(row)];
+        [tiles, [1, 1], tiles]
     })
 }
 pub(crate) fn record(device: &ash::Device, command: vk::CommandBuffer, pass: &ScatterPass) {
@@ -349,7 +348,7 @@ pub(crate) fn record(device: &ash::Device, command: vk::CommandBuffer, pass: &Sc
                 vk::PipelineBindPoint::COMPUTE,
                 pass.pipelines[index],
             );
-            device.cmd_dispatch(command, groups, 1, 1);
+            device.cmd_dispatch(command, groups[0], groups[1], 1);
             let last = index == 2;
             let barriers = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -387,14 +386,19 @@ mod tests {
         let clipped = super::super::candidate_prefix(&[2, 1], 2);
         assert!(clipped.truncated);
         assert_eq!(clipped.dropped, 1);
-        assert_eq!(dispatch_groups(2), Some([1, 1, 1]));
         assert_eq!(dispatch_groups(0), None);
-        assert_eq!(dispatch_groups(1), Some([1, 1, 1]));
-        assert_eq!(dispatch_groups(65), Some([2, 1, 2]));
-        assert_eq!(
-            dispatch_groups(super::super::scatter::MAX_TILES),
-            Some([1024, 1, 1024])
-        );
+        for (tiles, expected) in [
+            (1, [1, 1]),
+            (65, [65, 1]),
+            (1024, [1024, 1]),
+            (1025, [1024, 2]),
+            (super::super::scatter::MAX_TILES, [1024, 64]),
+        ] {
+            assert_eq!(dispatch_groups(tiles), Some([expected, [1, 1], expected]));
+            // Every tile has a group and no dimension exceeds the Vulkan minimum limit.
+            assert!(expected[0] * expected[1] >= tiles);
+            assert!(expected.iter().all(|&n| n <= 65_535));
+        }
     }
     #[test]
     fn lazy_creation_reuse_and_removal() {

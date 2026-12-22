@@ -795,6 +795,73 @@ mod tests {
         assert_eq!(first.dropped, 1348);
     }
     #[test]
+    fn lane_scan_keeps_sequential_cell_order() {
+        // Mirrors foliage_count/emit: lanes own consecutive cells and write at an
+        // exclusive scan of lane totals. Mixed densities leave empty lanes and cells.
+        let lanes = scatter::LOCAL_SIZE as usize;
+        let run = scatter::LANE_CELLS as usize;
+        let heights: Vec<i32> = (0..259 * 259).map(|i| i % 97).collect();
+        let map: Vec<_> = (0..256 * 256u32)
+            .map(|i| match hash(i) % 4 {
+                0 => [255, 255],
+                1 => [1, (hash(i ^ 7) % 256) as u8],
+                _ => [0, if i % 256 < 40 { 0 } else { 255 }],
+            })
+            .collect();
+        let mut types = [ty(0), ty(1)];
+        types[0].density = 3.3;
+        types[1].density = 0.4;
+        types[1].max_distance = 20.;
+        let (origin, eye) = ([5., 1., -9.], [40., 2., 3.]);
+        let data = chunk(&heights, &map);
+        let chunks = [([-1, 0], data), ([0, 0], data)];
+        let tiles = select_tiles(&chunks, &types, 1., 0.1, origin, eye, Wind::default());
+        let counts: Vec<_> = tiles
+            .iter()
+            .map(|t| count_tile(t, data, &types, 1., origin, eye))
+            .collect();
+        let prefix = candidate_prefix(&counts, CANDIDATE_BUDGET);
+        let expected = emit(&tiles, &chunks, &types, &prefix, 1., 0.1, origin, eye);
+        assert!(expected.len() > 10_000);
+        let mut order = vec![None; expected.len()];
+        for (tile, offset) in tiles.iter().zip(&prefix.offsets) {
+            let cells: Vec<_> = cells(tile).collect();
+            let count = |c| count_cell(tile.coord, c, map[c], &types, 1., origin, eye);
+            let mut scan: Vec<u32> = (0..lanes)
+                .map(|lane| cells[lane * run..][..run].iter().map(|&c| count(c)).sum())
+                .collect();
+            let totals = scan.clone();
+            for stride in [1, 2, 4, 8, 16, 32] {
+                let previous = scan.clone();
+                for lane in stride..lanes {
+                    scan[lane] += previous[lane - stride];
+                }
+            }
+            assert_eq!(
+                scan[lanes - 1],
+                count_tile(tile, data, &types, 1., origin, eye)
+            );
+            // Lanes have no execution order on the GPU.
+            for lane in (0..lanes).rev() {
+                let mut output = (offset + scan[lane] - totals[lane]) as usize;
+                for &c in &cells[lane * run..][..run] {
+                    for i in 0..count(c) {
+                        let s = seed(tile.coord, c, map[c][0]);
+                        assert_eq!(order[output].replace(hash(s ^ hash(i))), None);
+                        output += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            order
+                .iter()
+                .zip(&expected)
+                .all(|(id, instance)| *id == Some(instance.stable_id))
+        );
+    }
+
+    #[test]
     fn pass_tile_selection_respects_shadow_types_and_expanded_bounds() {
         let identity = [
             [1., 0., 0., 0.],

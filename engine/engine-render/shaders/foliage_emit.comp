@@ -1,18 +1,41 @@
 #version 450
 // FOLIAGE_SHARED
 layout(local_size_x=64) in;
+shared uint scan[64];
+// One workgroup per tile. Lanes own consecutive cell runs and an exclusive scan of
+// their counts gives each lane its offset, so the output keeps (cell, instance) order.
 void main() {
-    uint tile=gl_GlobalInvocationID.x;
-    if (tile>=min(push.counts.x,FOLIAGE_MAX_TILES)) return;
-    uvec4 range=ranges.values[tile];
-    if (range.y==0u) return;
-    Tile t=tiles.values[tile];
-    uint output_index=range.x;
-    for (uint c=0u;c<FOLIAGE_TILE_CELLS*FOLIAGE_TILE_CELLS;++c) {
-        uvec2 cell=tile_cell(t,c);
-        uvec2 entry=map_cell(t,cell);
-        uint n=count_cell(t,cell,entry);
+    uint tile=tile_index();
+    uint lane=gl_LocalInvocationID.x;
+    uvec4 range=uvec4(0u);
+    if (tile<min(push.counts.x,FOLIAGE_MAX_TILES)) range=ranges.values[tile];
+    Tile t;
+    uint cell_counts[FOLIAGE_LANE_CELLS];
+    uint count=0u;
+    if (range.y!=0u) {
+        t=tiles.values[tile];
+        for (uint i=0u;i<FOLIAGE_LANE_CELLS;++i) {
+            uvec2 cell=tile_cell(t,lane*FOLIAGE_LANE_CELLS+i);
+            cell_counts[i]=count_cell(t,cell,map_cell(t,cell));
+            count+=cell_counts[i];
+        }
+    }
+    scan[lane]=count;
+    barrier();
+    for (uint stride=1u;stride<64u;stride*=2u) {
+        uint add=0u;
+        if (lane>=stride) add=scan[lane-stride];
+        barrier();
+        scan[lane]+=add;
+        barrier();
+    }
+    if (count==0u) return;
+    uint output_index=range.x+scan[lane]-count;
+    for (uint c=0u;c<FOLIAGE_LANE_CELLS;++c) {
+        uint n=cell_counts[c];
         if (n==0u) continue;
+        uvec2 cell=tile_cell(t,lane*FOLIAGE_LANE_CELLS+c);
+        uvec2 entry=map_cell(t,cell);
         FoliageType ty=types.values[entry.x];
         uint seed=cell_seed(t,cell,entry.x);
         vec4 h=vec4(height_at(t,cell),height_at(t,cell+uvec2(1u,0u)),

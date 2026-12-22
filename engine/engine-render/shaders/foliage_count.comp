@@ -1,14 +1,26 @@
 #version 450
 // FOLIAGE_SHARED
 layout(local_size_x=64) in;
+shared uint sums[64];
+// One workgroup per tile; every lane counts a consecutive run of cells.
 void main() {
-    uint tile = gl_GlobalInvocationID.x;
-    if (tile >= min(push.counts.x, FOLIAGE_MAX_TILES)) return;
-    Tile t = tiles.values[tile];
+    uint tile = tile_index();
+    uint lane = gl_LocalInvocationID.x;
+    bool active_tile = tile < min(push.counts.x, FOLIAGE_MAX_TILES);
     uint count = 0u;
-    for (uint c=0u; c<FOLIAGE_TILE_CELLS*FOLIAGE_TILE_CELLS; ++c) {
-        uvec2 cell = tile_cell(t,c);
-        count = min(FOLIAGE_BUDGET, count + count_cell(t,cell,map_cell(t,cell)));
+    if (active_tile) {
+        Tile t = tiles.values[tile];
+        for (uint i=0u; i<FOLIAGE_LANE_CELLS; ++i) {
+            uvec2 cell = tile_cell(t,lane*FOLIAGE_LANE_CELLS+i);
+            count += count_cell(t,cell,map_cell(t,cell));
+        }
     }
-    ranges.values[tile] = uvec4(0u,0u,count,0u);
+    sums[lane] = count;
+    barrier();
+    for (uint stride=32u; stride>0u; stride/=2u) {
+        if (lane<stride) sums[lane] += sums[lane+stride];
+        barrier();
+    }
+    // 1024 cells of at most 1024 instances: the sum cannot overflow before saturation.
+    if (lane==0u && active_tile) ranges.values[tile] = uvec4(0u,0u,min(FOLIAGE_BUDGET,sums[0]),0u);
 }
