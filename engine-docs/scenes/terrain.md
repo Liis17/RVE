@@ -218,6 +218,8 @@ wind_bend = 0.2
 
 ## Pitfalls
 
+The builder validates foliage `texture`, `model` and `materials` dependencies and packages them with the terrain, including textures referenced by models and materials. Missing or invalid dependencies fail the build with exit code 2.
+
 Format version remains 2. Older SDKs reject new fields because unknown fields are forbidden. Files with only foliage id and name remain readable with unchanged output. Types without kind are not rendered.
 
 

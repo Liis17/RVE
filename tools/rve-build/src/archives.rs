@@ -839,6 +839,72 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         assert!(!archive.read_all(&texture_path).unwrap().is_empty());
     }
 
+    fn attach_foliage(root: &Path) {
+        let path = root.join("Assets/terrain/island.rveterrain");
+        let mut desc = TerrainDesc::from_toml(&fs::read_to_string(&path).unwrap()).unwrap();
+        let mut card = engine_terrain::TerrainFoliageType::new(0, "Grass");
+        card.kind = Some(engine_terrain::TerrainFoliageKind::Card);
+        card.texture = Some("/textures/grass.png".into());
+        let mut mesh = engine_terrain::TerrainFoliageType::new(1, "Rock");
+        mesh.kind = Some(engine_terrain::TerrainFoliageKind::Mesh);
+        mesh.model = Some("/rock.fbx".into());
+        mesh.materials = vec!["/rock.rvemat".into()];
+        desc.foliage_types = vec![card, mesh];
+        fs::write(path, desc.to_toml().unwrap()).unwrap();
+        write_png(&root.join("Assets/textures/grass.png"), 2, 2, [255; 4]);
+        write_fixture_fbx(&root.join("Assets/rock.fbx"), None);
+        write_png(&root.join("Assets/textures/rock.png"), 2, 2, [128; 4]);
+        fs::write(
+            root.join("Assets/rock.rvemat"),
+            "[properties]\nbase_color_texture = \"/textures/rock.png\"\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn terrain_foliage_dependencies_are_packed() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-foliage-pack").unwrap();
+        create_terrain_project(root.path());
+        attach_foliage(root.path());
+        let project = prepare_project(root.path()).unwrap();
+        let output = root.path().join("out");
+        let registry =
+            build_project_archives(&project, &output, BuildCompression::default(), None).unwrap();
+        let archive = Archive::open_file(output.join("scene-main.rvepak")).unwrap();
+        for path in [
+            "/textures/grass.png",
+            "/rock.fbx",
+            "/rock.rvemat",
+            "/textures/rock.png",
+        ] {
+            let path = VirtualPath::parse(path).unwrap();
+            assert_eq!(registry.assets()[&path], "scene-main");
+            assert!(
+                !archive.read_all(&path).unwrap().is_empty() || path.as_str().ends_with("rvemat")
+            );
+        }
+    }
+
+    #[test]
+    fn terrain_foliage_rejects_missing_and_corrupt_dependencies() {
+        for path in ["textures/grass.png", "rock.fbx", "rock.rvemat"] {
+            for corrupt in [false, true] {
+                let root = TempDir::create(&std::env::temp_dir(), "rve-foliage-invalid").unwrap();
+                create_terrain_project(root.path());
+                attach_foliage(root.path());
+                let file = root.path().join("Assets").join(path);
+                if corrupt {
+                    fs::write(file, "invalid data").unwrap();
+                } else {
+                    fs::remove_file(file).unwrap();
+                }
+                let error = prepare_project(root.path()).unwrap_err();
+                assert_eq!(error.exit_code(), 2, "{error}");
+                assert!(error.to_string().contains(path), "{error}");
+            }
+        }
+    }
+
     #[test]
     fn rejects_missing_or_invalid_string_table() {
         for (name, ru) in [("missing", None), ("invalid", Some("menu.start = 1\n"))] {
