@@ -44,11 +44,11 @@ Left-click and drag on the terrain to paint. `[` divides radius by 1.1 and `]` m
 
 A changed stroke creates one scene Undo entry. Releasing the left button, leaving the Scene painting area, losing window focus, switching tools or selection, saving, starting Play, another scene edit, scene changes or resource reload finish the stroke. A budget error finishes the accepted part of a UI stroke and requires releasing the button before painting again. Autosave waits until the stroke ends. Empty strokes create no history entry.
 
-### Foliage Types and overlay
+### Foliage Types and rendering
 
 In the terrain manifest Inspector (also available through the Terrain component), expand **Foliage Types**. **Add Foliage Type** assigns the first unused ID in 0–254 and the name `Foliage <id>`; at most 255 types fit. Edit the name to rename it; blank names are rejected. **Remove** removes the type and clears all its cells. Add, rename and remove support scene Undo/Redo, including restoring cleared cells. These controls are unavailable during Play.
 
-**Overlays → Foliage** defaults to off; Paint Foliage and Erase Foliage also show the overlay automatically. It draws coloured cell-centre points, rather than vegetation meshes, without occlusion. Points farther than 200 metres from the camera are omitted. Every 50 metres the grid stride doubles (1, 2, 4, 8, then 16 at 200 metres); at most 30,000 points are drawn.
+Scene and Game render foliage directly from the terrain map: card types use their PNG texture, and mesh types use their static FBX model and standard Lit Opaque/Mask material slots. A type with missing or unsupported resources is skipped with a warning in Console. Set its resource paths in the terrain manifest before painting. Changes to types or reloaded PNG, FBX and material assets recreate the terrain renderer resource.
 
 ### Collision settings
 
@@ -62,7 +62,7 @@ Create Ground with **GameObject → Terrain**, select it and choose **Raise/Lowe
 
 ### Paint a meadow
 
-Select Ground, expand **Foliage Types** in Inspector and click **Add Foliage Type**. Rename it Meadow. Choose **Paint Foliage**, select Meadow, set Radius to 15, Strength to 1 and Density to 180. Drag over the hill; hold Shift to erase its edge. Inspect the points with **Overlays → Foliage**, then save. This edits the foliage map; the overlay does not instantiate grass meshes.
+Select Ground, expand **Foliage Types** in Inspector and click **Add Foliage Type**. Rename it Meadow and save. In the manifest, set its `kind` to `"card"` and `texture` to an existing PNG asset path, then reload it. Choose **Paint Foliage**, select Meadow, set Radius to 15, Strength to 1 and Density to 180. Drag over the hill; hold Shift to erase its edge. Inspect the rendered cards in Scene or Game, then save. Paint and erase update the foliage map and its rendered vegetation.
 
 ### Configure collision and material
 

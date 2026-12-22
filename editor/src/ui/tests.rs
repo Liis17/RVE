@@ -4142,14 +4142,7 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
     assert!(h.state.scene_view.show_grid);
     let labels = h.labels(Vec::new(), scene_view::show);
     assert!(!labels.iter().any(|(text, _)| text == "Colliders"));
-    for name in [
-        "Overlays",
-        "Grid",
-        "Colliders",
-        "Audio Zones",
-        "Acoustics",
-        "Foliage",
-    ] {
+    for name in ["Overlays", "Grid", "Colliders", "Audio Zones", "Acoustics"] {
         let labels = h.labels(Vec::new(), scene_view::show);
         let (_, rect) = labels
             .iter()
@@ -4161,7 +4154,9 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
     assert!(h.state.scene_view.show_colliders);
     assert!(h.state.scene_view.show_audio_zones);
     assert!(h.state.scene_view.show_acoustics);
-    assert!(h.state.terrain_tools.show_foliage);
+    let labels = h.labels(Vec::new(), scene_view::show);
+    assert!(labels.iter().any(|(text, _)| text == "Acoustics"));
+    assert!(!labels.iter().any(|(text, _)| text == "Foliage"));
 }
 
 #[test]

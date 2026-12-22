@@ -98,7 +98,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
                 ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
                 ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
-                ui.checkbox(&mut state.terrain_tools.show_foliage, "Foliage");
             });
     });
     if let Some(scene) = &mut state.scene {

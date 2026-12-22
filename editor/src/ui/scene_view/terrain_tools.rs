@@ -3,7 +3,6 @@ use crate::terrain_brush::{Brush, Tool};
 
 pub(crate) struct Settings {
     pub tool: usize,
-    pub show_foliage: bool,
     brush: Brush,
     height: f64,
     layer: u8,
@@ -11,14 +10,12 @@ pub(crate) struct Settings {
     warning: Option<String>,
     active: Option<(String, u64)>,
     blocked: bool,
-    cache: FoliageCache,
     path: crate::terrain_brush::DabPath,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             tool: 0,
-            show_foliage: false,
             brush: Brush {
                 tool: Tool::Raise,
                 radius: 10.0,
@@ -34,7 +31,6 @@ impl Default for Settings {
             warning: None,
             active: None,
             blocked: false,
-            cache: FoliageCache::default(),
             path: Default::default(),
         }
     }
@@ -67,7 +63,6 @@ pub(super) fn show(
     vp: Mat4,
     rect: Rect,
 ) -> bool {
-    foliage_overlay(ui, state, markers, vp, rect);
     let selected = state.scene.as_ref().and_then(|s| {
         let id = s.selection()?;
         let entry = s.terrain_for_object(id)?;
@@ -323,245 +318,4 @@ pub(super) fn show(
     active
         || state.terrain_chunk_editing
         || response.hovered() && panel.contains(pointer.unwrap_or(rect.min))
-}
-
-#[derive(Clone)]
-struct FoliagePoint {
-    position: Vec3,
-    x: i64,
-    z: i64,
-    type_id: u8,
-    density: u8,
-}
-#[derive(Default)]
-struct FoliageCache {
-    registry: Option<crate::terrain_edit::TerrainRegistryId>,
-    chunks: std::collections::BTreeMap<(u64, ChunkCoord), (u64, Vec<FoliagePoint>)>,
-}
-fn select_points(points: impl IntoIterator<Item = FoliagePoint>, eye: Vec3) -> Vec<FoliagePoint> {
-    points
-        .into_iter()
-        .filter(|p| {
-            let distance = p.position.distance(eye);
-            if distance > 200.0 {
-                return false;
-            }
-            let stride = 1_i64 << ((distance / 50.0) as u32).min(4);
-            p.x.rem_euclid(stride) == 0 && p.z.rem_euclid(stride) == 0
-        })
-        .take(30_000)
-        .collect()
-}
-fn foliage_overlay(
-    ui: &egui::Ui,
-    state: &mut EditorState,
-    markers: &[Marker],
-    vp: Mat4,
-    rect: Rect,
-) {
-    if !state.terrain_tools.show_foliage && ![7, 8].contains(&state.terrain_tools.tool) {
-        return;
-    }
-    let Some(scene) = &state.scene else {
-        return;
-    };
-    let mut points = Vec::new();
-    let eye = state.camera.eye();
-    let cache = &mut state.terrain_tools.cache;
-    let registry = scene.terrains().registry_id;
-    if cache.registry != Some(registry) {
-        cache.chunks.clear();
-        cache.registry = Some(registry);
-    }
-    let mut live = std::collections::BTreeSet::new();
-    for marker in markers {
-        let Some(entry) = scene.terrain_for_object(&marker.id) else {
-            continue;
-        };
-        let terrain = entry.terrain();
-        for (coord, chunk) in terrain.chunks() {
-            let side = CHUNK_CELLS as f32 * terrain.desc().cell_size as f32;
-            let center = marker.world.transform_point3(Vec3::new(
-                (coord.x as f32 + 0.5) * side,
-                eye.y - marker.world.w_axis.y,
-                (coord.z as f32 + 0.5) * side,
-            ));
-            if center.distance(eye) > 200.0 + side * std::f32::consts::FRAC_1_SQRT_2 {
-                continue;
-            }
-            let key = (entry.slot(), *coord);
-            live.insert(key);
-            let cached = cache.chunks.entry(key).or_insert((u64::MAX, Vec::new()));
-            if cached.0 != entry.revision() {
-                cached.1.clear();
-                for z in 0..CHUNK_CELLS {
-                    for x in 0..CHUNK_CELLS {
-                        let cell = chunk.foliage_at(x, z).unwrap();
-                        if cell.type_id == 255 || cell.density == 0 {
-                            continue;
-                        }
-                        let gx = i64::from(coord.x) * 256 + x as i64;
-                        let gz = i64::from(coord.z) * 256 + z as i64;
-                        let px = (gx as f64 + 0.5) * terrain.desc().cell_size;
-                        let pz = (gz as f64 + 0.5) * terrain.desc().cell_size;
-                        cached.1.push(FoliagePoint {
-                            position: Vec3::new(
-                                px as f32,
-                                terrain.height_at(px, pz).unwrap_or(0.0) as f32,
-                                pz as f32,
-                            ),
-                            x: gx,
-                            z: gz,
-                            type_id: cell.type_id,
-                            density: cell.density,
-                        });
-                    }
-                }
-                cached.0 = entry.revision();
-            }
-            if points.len() < 30_000 {
-                points.extend(
-                    select_points(
-                        cached.1.iter().cloned().map(|mut p| {
-                            p.position = marker.world.transform_point3(p.position);
-                            p
-                        }),
-                        eye,
-                    )
-                    .into_iter()
-                    .take(30_000 - points.len()),
-                );
-            }
-        }
-    }
-    cache.chunks.retain(|key, _| live.contains(key));
-    let palette = [
-        [80, 220, 90],
-        [240, 180, 70],
-        [90, 170, 250],
-        [230, 90, 180],
-        [180, 220, 70],
-        [150, 100, 240],
-        [60, 220, 210],
-        [240, 120, 80],
-    ];
-    for p in select_points(points, state.camera.eye()) {
-        if let Some(screen) = to_screen(vp, rect, p.position) {
-            let [r, g, b] = palette[p.type_id as usize % palette.len()];
-            ui.painter_at(rect).circle_filled(
-                screen,
-                2.0,
-                Color32::from_rgba_unmultiplied(r, g, b, p.density),
-            );
-        }
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn point(x: i64, distance: f32) -> FoliagePoint {
-        FoliagePoint {
-            position: Vec3::new(distance, 0.0, 0.0),
-            x,
-            z: 0,
-            type_id: 0,
-            density: 255,
-        }
-    }
-    #[test]
-    fn foliage_distance_stride_and_limit() {
-        assert_eq!(
-            select_points(
-                [
-                    point(1, 49.0),
-                    point(1, 50.0),
-                    point(2, 50.0),
-                    point(4, 100.0),
-                    point(4, 201.0)
-                ],
-                Vec3::ZERO
-            )
-            .len(),
-            3
-        );
-        assert_eq!(
-            select_points(std::iter::repeat_n(point(0, 0.0), 40000), Vec3::ZERO).len(),
-            30000
-        );
-    }
-}
-
-#[cfg(test)]
-mod cache_tests {
-    use super::*;
-    #[test]
-    fn foliage_cache_tracks_revision_and_undo() {
-        use engine_terrain::{TerrainDesc, TerrainFoliageType, TerrainLayer};
-        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "ground.png")]);
-        desc.chunks.push(ChunkCoord::new(0, 0));
-        desc.foliage_types.push(TerrainFoliageType::new(0, "Grass"));
-        let mut state = EditorState::new(None);
-        let mut scene = crate::scene_edit::EditorScene::new_untitled().unwrap();
-        let id = scene
-            .create_terrain_from_asset(
-                VirtualPath::parse("Terrain.rveterrain").unwrap(),
-                Terrain::new(desc).unwrap(),
-                [0.0; 3],
-                "Terrain",
-            )
-            .unwrap();
-        let slot = scene.terrain_for_object(&id).unwrap().slot();
-        state.scene = Some(scene);
-        state.terrain_tools.show_foliage = true;
-        let markers = vec![Marker {
-            id,
-            world: Mat4::IDENTITY,
-            label: None,
-            model: None,
-            terrain: Some("Terrain.rveterrain".into()),
-        }];
-        let ctx = egui::Context::default();
-        let draw = |state: &mut EditorState| {
-            let mut output = ctx.run_ui(Default::default(), |ui| {
-                foliage_overlay(
-                    ui,
-                    state,
-                    &markers,
-                    Mat4::IDENTITY,
-                    Rect::from_min_size(Pos2::ZERO, Vec2::splat(600.0)),
-                )
-            });
-            output.textures_delta.clear();
-        };
-        draw(&mut state);
-        assert_eq!(state.terrain_tools.cache.chunks.len(), 1);
-        assert!(
-            state.terrain_tools.cache.chunks[&(slot, ChunkCoord::new(0, 0))]
-                .1
-                .is_empty()
-        );
-        let scene = state.scene.as_mut().unwrap();
-        scene.begin_terrain_stroke(slot).unwrap();
-        let brush = Brush {
-            tool: Tool::PaintFoliage(0),
-            radius: 2.0,
-            strength: 1.0,
-            ..state.terrain_tools.brush
-        };
-        scene.update_terrain_stroke(brush, [2.0, 2.0]).unwrap();
-        scene.commit_terrain_stroke();
-        draw(&mut state);
-        assert!(
-            !state.terrain_tools.cache.chunks[&(slot, ChunkCoord::new(0, 0))]
-                .1
-                .is_empty()
-        );
-        state.scene.as_mut().unwrap().undo();
-        draw(&mut state);
-        assert!(
-            state.terrain_tools.cache.chunks[&(slot, ChunkCoord::new(0, 0))]
-                .1
-                .is_empty()
-        );
-    }
 }
