@@ -1,4 +1,6 @@
-//! Local, deterministic virtual-pipe erosion. No window-wide reductions.
+//! Global drainage erosion and bounded local detail erosion.
+#[path = "drainage.rs"]
+mod drainage;
 use crate::{
     BaseSettings, ErosionSettings, Error, GeneratorSettings, Grid, Heightmap, Noise, NoiseSettings,
 };
@@ -7,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const ITERATION_RADIUS: usize = 4;
 const HALO: i64 = 256;
-const DIR: [(i64, i64); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 
 /// Immutable generation inputs. A heightmap source is required only for heightmap bases.
 pub struct Plan {
@@ -100,27 +101,21 @@ impl Plan {
             return [0; 3];
         }
         let k = 1 + (self.settings.erosion.duration * 49.0).round() as usize;
-        [k, k, k]
+        [k, k, k.div_ceil(8)]
     }
     fn initialize(&self, lo: [i64; 2], hi: [i64; 2], step: i64, parent: Option<&Field>) -> Field {
         let mut f = Field::new(lo, hi, step);
-        for z in 0..f.size[1] {
-            for x in 0..f.size[0] {
-                let gx = lo[0] + x as i64 * step;
-                let gz = lo[1] + z as i64 * step;
-                let i = z * f.size[0] + x;
-                f.h[i] = self.base(gx, gz);
-                if let Some(p) = parent {
-                    f.h[i] += p.sample(gx, gz, |j| p.a[j]);
-                    f.water[i] = p.sample(gx, gz, |j| p.water[j]).max(0.0);
-                    f.sediment[i] = p.sample(gx, gz, |j| p.sediment[j]).max(0.0);
-                    for d in 0..4 {
-                        f.flow[d][i] = p.sample(gx, gz, |j| p.flow[d][j]).max(0.0) * step as f32
-                            / p.step as f32;
-                    }
-                }
-            }
-        }
+        let width = f.size[0];
+        rows(
+            &mut f.h,
+            width,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+            |i| {
+                let gx = lo[0] + (i % width) as i64 * step;
+                let gz = lo[1] + (i / width) as i64 * step;
+                self.base(gx, gz) + parent.map_or(0.0, |p| p.sample(gx, gz, |j| p.a[j]))
+            },
+        );
         f
     }
     fn run(
@@ -133,7 +128,13 @@ impl Plan {
     ) -> Result<(), Error> {
         for i in 0..k {
             check(cancel)?;
-            f.iterate(&self.settings.erosion, self.desc.cell_size as f32, threads);
+            if f.step > 1 {
+                drainage::erode(f, &self.settings.erosion, self.desc.cell_size as f32);
+            } else {
+                let mut settings = self.settings.erosion.clone();
+                settings.strength *= 0.08;
+                f.iterate(&settings, self.desc.cell_size as f32, threads);
+            }
             progress((i + 1) as f32 / k as f32);
         }
         check(cancel)?;
@@ -254,6 +255,10 @@ impl Coarse {
     pub fn size(&self) -> [usize; 2] {
         self.field.size
     }
+    /// Drainage area in vertices, recomputed from the completed step-four heights.
+    pub fn drainage_area(&self) -> Vec<f32> {
+        drainage::route(&self.field).area
+    }
     /// Step-four heights relative to `Plan::height_offset`.
     pub fn heights(&self) -> &[f32] {
         &self.field.h
@@ -318,8 +323,13 @@ impl Field {
         }
     }
     fn neighbor(&self, i: usize, d: usize) -> Option<usize> {
-        let (x, z) = self.position(i);
-        self.index(x + DIR[d].0 * self.step, z + DIR[d].1 * self.step)
+        let w = self.size[0];
+        match d {
+            0 => (!i.is_multiple_of(w)).then(|| i - 1),
+            1 => (i % w + 1 < w).then(|| i + 1),
+            2 => (i >= w).then(|| i - w),
+            _ => (i + w < self.h.len()).then(|| i + w),
+        }
     }
     fn sample(&self, x: i64, z: i64, value: impl Fn(usize) -> f32) -> f32 {
         let ix = (x - self.origin[0]).div_euclid(self.step);
@@ -658,7 +668,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(p.iterations(), [26; 3]);
+        assert_eq!(p.iterations(), [26, 26, 4]);
         assert!(p.coarse(1, |_| {}, &AtomicBool::new(true)).is_err());
         settings.erosion.duration = 1.0;
         assert_eq!(
@@ -673,7 +683,7 @@ mod tests {
             )
             .unwrap()
             .iterations(),
-            [50; 3]
+            [50, 50, 7]
         );
         settings.erosion.enabled = false;
         assert_eq!(
