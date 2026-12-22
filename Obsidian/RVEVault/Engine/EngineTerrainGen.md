@@ -2,7 +2,7 @@
 
 Parent: [[Index]]
 
-`engine/engine-terrain-gen` 0.1.0 — CPU-вычисления без сцены, GPU и окна. Потребителей пока нет; эрозия, применение правил и сборка Terrain реализованы.
+`engine/engine-terrain-gen` 0.1.0 — CPU-вычисления без сцены, GPU и окна. Потребитель — rve-editor; эрозия, применение правил и сборка Terrain реализованы.
 Зависимости: engine-terrain, engine-files, serde, toml, png. Версия доступна как `VERSION`.
 
 ## Контракты
@@ -44,3 +44,5 @@ Rules are validated against the descriptor before generation or repainting. Laye
 `apply_layers` and `apply_foliage` accept current Terrain heights, settings, threads, a Progress callback and cancellation and return a new validated Terrain. Only the requested rules are evaluated, in scoped chunk workers; progress reports layers/foliage monotonically. Heights and the other component remain unchanged. Each worker reads a local height array with a one-vertex halo; missing boundaries inspect only adjacent chunks. Sparse terrain uses canonical global samples and continues the nearest available boundary when a neighbor is absent; coordinate order resolves distance ties. Shared vertices receive identical results.
 
 `preview --full <side> <default|mountains|hills> <layers.png>` runs full generation with four layer and two foliage rules, prints stage durations and total/mean encoded sizes, and writes layer colors over hillshade. Thresholds follow the actual coarse height range: grass base, sand lowlands, snow peaks and rock above 25 degrees. It also times both repaint operations; output `-` skips image encoding for benchmarks. The hills preset uses amplitude 60 and feature_size 500. Mountains selects ridges 0.6; other relief settings are unchanged. Measure peak resident memory from the parent process.
+
+Хранение настроек `.rveterraingen`, Undo/Redo и Save редактора описаны в [[Engine/RveEditor#Terrain generator settings in the editor]]. Runtime и rve-build от engine-terrain-gen не зависят.

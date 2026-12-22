@@ -820,6 +820,12 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     fn terrain_manifest_chunks_and_layer_png_are_packed_with_the_scene() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-terrain").unwrap();
         let expected_chunk = create_terrain_project(project_root.path());
+        fs::write(project_root.path().join("Assets/terrain/island.rveterraingen"), "[base]\nkind = 'heightmap'\npath = '/heightmap.png'\nmin_height = 0\nmax_height = 10\n").unwrap();
+        fs::write(
+            project_root.path().join("Assets/heightmap.png"),
+            b"editor-only heightmap",
+        )
+        .unwrap();
         let project = prepare_project(project_root.path()).unwrap();
         let archives_dir = project_root.path().join("out-terrain");
         let registry =
@@ -831,6 +837,16 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         assert_eq!(registry.assets()[&manifest_path], "scene-main");
         assert_eq!(registry.assets()[&chunk_path], "scene-main");
         assert_eq!(registry.assets()[&texture_path], "scene-main");
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/terrain/island.rveterraingen").unwrap())
+        );
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/heightmap.png").unwrap())
+        );
 
         let archive = Archive::open_file(archives_dir.join("scene-main.rvepak")).unwrap();
         assert_eq!(archive.stat(&chunk_path).unwrap().codec, Codec::None);

@@ -544,6 +544,17 @@ impl EditorScene {
                         *previous_after = after.clone();
                         true
                     }
+                    (
+                        Some(TerrainEdit::SetGenerator {
+                            slot: previous_slot,
+                            after: previous_after,
+                            ..
+                        }),
+                        TerrainEdit::SetGenerator { slot, after, .. },
+                    ) if previous_slot == slot => {
+                        *previous_after = after.clone();
+                        true
+                    }
                     _ => false,
                 }
             } else {
@@ -684,6 +695,49 @@ impl EditorScene {
     pub fn terrain_for_object(&self, id: &str) -> Option<&EditorTerrain> {
         let path = self.object(id)?.terrain.as_ref()?.terrain.as_str();
         self.terrains.by_path(path)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_terrain_generator_by_path(
+        &mut self,
+        path: &str,
+        after: crate::terrain_edit::GeneratorState,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
+        after.settings()?.validate()?;
+        let terrain = self
+            .terrains
+            .by_path(path)
+            .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
+        terrain.generator().settings()?;
+        let before = terrain.generator().clone();
+        if before == after {
+            return Ok(());
+        }
+        self.apply_terrain_edit_with_coalesce(
+            TerrainEdit::SetGenerator {
+                slot: terrain.slot(),
+                before,
+                after,
+            },
+            coalesce,
+        )
+    }
+
+    pub fn reload_terrain_generators(
+        &mut self,
+        changes: &crate::asset_watch::AssetChanges,
+        root: &Path,
+    ) -> Vec<String> {
+        let (reloaded, warnings) = self.terrains.reload_generators(changes, root);
+        if reloaded {
+            self.commit_terrain_stroke();
+            self.undo.clear();
+            self.redo.clear();
+            self.coalesce = None;
+            self.revision += 1;
+        }
+        warnings
     }
 
     pub fn set_terrain_manifest_by_path(
@@ -2599,6 +2653,10 @@ fn remap_terrain_edit_paths(
             }
             *created_files = remapped_files;
             changed |= files_changed;
+        }
+        TerrainEdit::SetGenerator { before, after, .. } => {
+            changed |= crate::terrain_edit::remap_generator(before, remap);
+            changed |= crate::terrain_edit::remap_generator(after, remap);
         }
         TerrainEdit::SetManifest { before, after, .. } => {
             let before_changed = before.clone();
@@ -6272,5 +6330,159 @@ mod tests {
             );
             assert!(scene.object(&id).unwrap().network_transform.is_none());
         }
+    }
+
+    #[test]
+    fn generator_history_coalesces_reloads_and_remaps_heightmaps() {
+        use crate::terrain_edit::GeneratorState;
+        use engine_terrain_gen::GeneratorSettings;
+        let directory = TempDir::new();
+        let root = &directory.0;
+        let mut scene = scene();
+        let id = scene
+            .create_terrain(
+                path("Terrain.rveterrain"),
+                path("default.png"),
+                crate::terrain_edit::grey_albedo_png().unwrap(),
+                [0.0; 3],
+            )
+            .unwrap();
+        scene.terrains_mut().save_dirty(root).unwrap();
+        scene.undo.clear();
+        let make = |seed| {
+            GeneratorState::Loaded(GeneratorSettings {
+                seed,
+                ..Default::default()
+            })
+        };
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(1), Some("generator"))
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(2), Some("generator"))
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(2), Some("generator"))
+            .unwrap();
+        assert_eq!(scene.undo.len(), 1);
+        assert!(scene.undo());
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &GeneratorState::Missing
+        );
+        assert!(scene.redo());
+        scene
+            .add_terrain_chunk(&id, engine_terrain::ChunkCoord::new(2, 0))
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(3), Some("generator"))
+            .unwrap();
+        assert_eq!(scene.undo.len(), 3);
+        assert!(scene.undo());
+        assert_eq!(scene.terrain_for_object(&id).unwrap().generator(), &make(2));
+        scene.terrains_mut().save_dirty(root).unwrap();
+        let changes = crate::asset_watch::AssetChanges {
+            paths: [path("Terrain.rveterraingen")].into(),
+            ..Default::default()
+        };
+        std::fs::write(
+            root.join("Terrain.rveterraingen"),
+            GeneratorSettings {
+                seed: 7,
+                ..Default::default()
+            }
+            .to_toml()
+            .unwrap(),
+        )
+        .unwrap();
+        let revision = scene.terrain_for_object(&id).unwrap().revision();
+        assert!(scene.reload_terrain_generators(&changes, root).is_empty());
+        assert!(scene.undo.is_empty());
+        assert!(scene.redo.is_empty());
+        assert_eq!(scene.terrain_for_object(&id).unwrap().revision(), revision);
+        assert_eq!(scene.terrain_for_object(&id).unwrap().generator(), &make(7));
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(8), None)
+            .unwrap();
+        std::fs::write(
+            root.join("Terrain.rveterraingen"),
+            GeneratorSettings {
+                seed: 9,
+                ..Default::default()
+            }
+            .to_toml()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scene.reload_terrain_generators(&changes, root).len(), 1);
+        assert_eq!(scene.terrain_for_object(&id).unwrap().generator(), &make(8));
+        let heightmap = |name: &str| {
+            GeneratorState::Loaded(GeneratorSettings {
+                base: engine_terrain_gen::BaseSettings::Heightmap(
+                    engine_terrain_gen::HeightmapSettings {
+                        path: path(name),
+                        min_height: 0.0,
+                        max_height: 10.0,
+                        detail: 0.0,
+                        raw_size: None,
+                        raw_endian: Default::default(),
+                    },
+                ),
+                ..Default::default()
+            })
+        };
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", heightmap("old.png"), None)
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(10), None)
+            .unwrap();
+        assert!(scene.undo());
+        scene
+            .remap_asset_paths(
+                &crate::asset_refs::PathRemap::new("old.png", "new.png"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &heightmap("new.png")
+        );
+        assert!(scene.redo());
+        assert!(scene.undo());
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &heightmap("new.png")
+        );
+        scene
+            .set_terrain_generator_by_path(
+                "Terrain.rveterrain",
+                GeneratorState::Loaded(GeneratorSettings {
+                    layers: vec![engine_terrain_gen::LayerRule {
+                        layer: 254,
+                        ..Default::default()
+                    }],
+                    foliage: vec![engine_terrain_gen::FoliageRule {
+                        r#type: 254,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                None,
+            )
+            .unwrap();
+        let invalid = GeneratorSettings {
+            version: 0,
+            ..Default::default()
+        };
+        assert!(
+            scene
+                .set_terrain_generator_by_path(
+                    "Terrain.rveterrain",
+                    GeneratorState::Loaded(invalid),
+                    None
+                )
+                .is_err()
+        );
     }
 }

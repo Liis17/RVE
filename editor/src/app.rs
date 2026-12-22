@@ -1197,6 +1197,9 @@ impl EditorApp {
         let Some(scene) = self.state.scene.as_mut() else {
             return;
         };
+        for warning in scene.reload_terrain_generators(changes, &root) {
+            self.state.log.push(LogLevel::Warn, warning);
+        }
         let affected = scene
             .terrains_mut()
             .affected_by_asset_changes(changes, &root);
