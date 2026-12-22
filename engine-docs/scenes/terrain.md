@@ -218,6 +218,9 @@ wind_bend = 0.2
 
 ## Pitfalls
 
+The player skips an individual foliage type if its PNG, FBX, or material cannot be loaded. Skinned models, Blend materials, and custom surface shaders are unsupported for foliage. One warning identifies the terrain resource and type; other types and the terrain surface remain available.
+
+
 The builder validates foliage `texture`, `model` and `materials` dependencies and packages them with the terrain, including textures referenced by models and materials. Missing or invalid dependencies fail the build with exit code 2.
 
 Format version remains 2. Older SDKs reject new fields because unknown fields are forbidden. Files with only foliage id and name remain readable with unchanged output. Types without kind are not rendered.

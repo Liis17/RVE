@@ -187,7 +187,7 @@ pub(crate) struct ParticleSnapshot {
 }
 
 /// Уровни LOD объекта: каждый уровень — список пар «меш и материал».
-type GpuLevels = Vec<Vec<(MeshId, MaterialId)>>;
+pub(crate) type GpuLevels = Vec<Vec<(MeshId, MaterialId)>>;
 
 /// Identity for one path-owned terrain resource within a scene upload generation.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -247,6 +247,7 @@ pub(crate) struct GpuSceneTable {
     pub color_luts: HashMap<String, ColorLutId>,
     /// Один GPU-ресурс на virtual path; объекты сцены ссылаются на общую запись.
     pub terrains: HashMap<String, (TerrainResourceKey, TerrainId)>,
+    pub terrain_meshes: HashMap<String, GpuLevels>,
 }
 
 impl GpuSceneTable {

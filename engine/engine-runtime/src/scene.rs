@@ -1,3 +1,4 @@
+mod foliage;
 use crate::game_ui::{PreparedUi, UiImageData, load_ui};
 use crate::pipeline::{GpuSceneTable, SkinLevel, TerrainResourceKey};
 use crate::prefabs::LoadError;
@@ -88,6 +89,7 @@ pub(crate) struct PreparedRenderAssets {
 pub(crate) struct PreparedTerrain {
     pub terrain: Terrain,
     pub layer_maps: TerrainLayerMaps,
+    pub disabled_foliage: HashSet<u8>,
 }
 
 #[derive(Default)]
@@ -334,12 +336,10 @@ pub(crate) fn load_scene(
     resources: &ResourceHandle,
     assets: &Assets,
     scene_path: &str,
-    build_normal_chains: bool,
+    graphical: bool,
 ) -> Result<PreparedScene, String> {
-    load_scene_interruptible(resources, assets, scene_path, build_normal_chains, &|| {
-        false
-    })
-    .map_err(load_error_text)
+    load_scene_interruptible(resources, assets, scene_path, graphical, &|| false)
+        .map_err(load_error_text)
 }
 
 /// Текст ошибки для вызовов без прерывания: их `interrupted` всегда ложный.
@@ -355,7 +355,7 @@ pub(crate) fn load_scene_interruptible(
     resources: &ResourceHandle,
     assets: &Assets,
     scene_path: &str,
-    build_normal_chains: bool,
+    graphical: bool,
     interrupted: &dyn Fn() -> bool,
 ) -> Result<PreparedScene, LoadError> {
     check_scene_interrupted(interrupted)?;
@@ -464,7 +464,7 @@ pub(crate) fn load_scene_interruptible(
         world,
         prefabs,
         scene_hash,
-        build_normal_chains,
+        graphical,
         interrupted,
         &mut |path: &str| assets.load_model(path).map_err(|error| error.to_string()),
         &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
@@ -602,7 +602,7 @@ fn prepare_scene_with_model_loader(
     world: World,
     prefabs: PreparedPrefabs,
     scene_hash: [u8; 32],
-    build_normal_chains: bool,
+    graphical: bool,
     load_model: impl FnMut(&str) -> Result<Model, String>,
 ) -> Result<PreparedScene, String> {
     prepare_scene_with_loaders_interruptible(
@@ -612,7 +612,7 @@ fn prepare_scene_with_model_loader(
         world,
         prefabs,
         scene_hash,
-        build_normal_chains,
+        graphical,
         &|| false,
         load_model,
         |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
@@ -628,7 +628,7 @@ fn prepare_scene_with_loaders_interruptible(
     mut world: World,
     prefabs: PreparedPrefabs,
     scene_hash: [u8; 32],
-    build_normal_chains: bool,
+    graphical: bool,
     interrupted: &dyn Fn() -> bool,
     mut load_model: impl FnMut(&str) -> Result<Model, String>,
     mut load_texture: impl FnMut(&str) -> Result<TextureData, String>,
@@ -771,13 +771,15 @@ fn prepare_scene_with_loaders_interruptible(
     let terrains = prepare_terrain_assets(
         resources,
         &world,
-        &mut set.textures,
+        &mut set,
+        &mut load_model,
         &mut load_texture,
         interrupted,
+        graphical,
     )?;
     check_scene_interrupted(interrupted)?;
     let normal_chains = NormalChains::build(
-        build_normal_chains,
+        graphical,
         &set.models,
         &set.textures,
         &set.normal_scene_paths,
@@ -851,12 +853,15 @@ fn prepare_scene_with_loaders_interruptible(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_terrain_assets(
     resources: &ResourceHandle,
     world: &World,
-    textures: &mut HashMap<String, TextureData>,
+    set: &mut RenderAssetSet,
+    load_model: &mut impl FnMut(&str) -> Result<Model, String>,
     load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
     interrupted: &dyn Fn() -> bool,
+    graphical: bool,
 ) -> Result<BTreeMap<String, PreparedTerrain>, LoadError> {
     let mut manifests = BTreeMap::new();
     for object in world.objects() {
@@ -933,7 +938,7 @@ fn prepare_terrain_assets(
             .collect::<BTreeSet<_>>();
         for texture_path in layer_paths {
             check_scene_interrupted(interrupted)?;
-            if !textures.contains_key(texture_path) {
+            if !set.textures.contains_key(texture_path) {
                 let texture = classify_scene_load(load_texture(texture_path), interrupted)
                     .map_err(|error| match error {
                         LoadError::Interrupted => LoadError::Interrupted,
@@ -941,12 +946,12 @@ fn prepare_terrain_assets(
                             LoadError::Failed(format!("{texture_path}: {message}"))
                         }
                     })?;
-                textures.insert(texture_path.to_owned(), texture);
+                set.textures.insert(texture_path.to_owned(), texture);
             }
         }
 
         let image = |texture_path: &str| -> Result<TerrainImage<'_>, LoadError> {
-            let texture = textures.get(texture_path).ok_or_else(|| {
+            let texture = set.textures.get(texture_path).ok_or_else(|| {
                 LoadError::Failed(format!(
                     "{label}: terrain texture {texture_path} was not loaded"
                 ))
@@ -974,11 +979,31 @@ fn prepare_terrain_assets(
         for warning in &layer_maps.warnings {
             log::warn!("[terrain] {label}: {warning}");
         }
+        let disabled_foliage = if graphical && !terrain.desc().chunks.is_empty() {
+            foliage::prepare(
+                resources,
+                &terrain,
+                &mut |ty, error| {
+                    log::warn!(
+                        "[terrain] {label}: foliage type {} ({}): {error}; skipped",
+                        ty.id,
+                        ty.name
+                    )
+                },
+                set,
+                load_model,
+                load_texture,
+                interrupted,
+            )?
+        } else {
+            HashSet::new()
+        };
         prepared.insert(
             path,
             PreparedTerrain {
                 terrain,
                 layer_maps,
+                disabled_foliage,
             },
         );
     }
@@ -2345,6 +2370,11 @@ impl<G: SceneUploadCleanupGpu> SceneUploadResources<G> {
                 log::error!("failed to release partially uploaded scene particle: {error}");
             }
         }
+        for id in self.terrains.drain() {
+            if let Err(error) = gpu.destroy_terrain(id) {
+                log::error!("failed to release partially uploaded scene terrain: {error}");
+            }
+        }
         for id in self.skins.drain() {
             if let Err(error) = gpu.destroy_skin(id) {
                 log::error!("failed to release partially uploaded scene skin: {error}");
@@ -2383,11 +2413,6 @@ impl<G: SceneUploadCleanupGpu> SceneUploadResources<G> {
         for id in self.textures.drain() {
             if let Err(error) = gpu.destroy_texture(id) {
                 log::error!("failed to release partially uploaded scene texture: {error}");
-            }
-        }
-        for id in self.terrains.drain() {
-            if let Err(error) = gpu.destroy_terrain(id) {
-                log::error!("failed to release partially uploaded scene terrain: {error}");
             }
         }
     }
@@ -2540,7 +2565,20 @@ pub(crate) fn upload_scene(
                 .collect(),
             ..GpuSceneTable::default()
         };
-        table.terrains = upload_terrain_resources(renderer, assets, cache_owner, &mut created)?;
+        table.terrains = upload_terrain_resources(
+            renderer,
+            assets,
+            cache_owner,
+            &mut created,
+            &gpu_models,
+            &mut texture_cache,
+            &mut shader_cache,
+            &mut material_cache,
+            &mut error_material,
+            &mut material_dependencies,
+            &mut table.terrain_meshes,
+            &mut particle_texture_dependencies,
+        )?;
         for (path, image) in &assets.ui_images {
             let texture = renderer.create_ui_texture(image.size[0], image.size[1], &image.rgba)?;
             created.ui_textures.insert(texture);
@@ -2690,6 +2728,7 @@ pub(crate) fn upload_scene(
                 .by_object
                 .values()
                 .chain(table.prefabs.values().flatten())
+                .chain(table.terrain_meshes.values())
                 .flat_map(|levels| levels.iter().flatten().map(|(_, material)| *material))
                 .collect::<HashSet<_>>();
             material_dependencies.retain(|material, _| table_materials.contains(material));
@@ -2720,11 +2759,20 @@ pub(crate) fn upload_scene(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload_terrain_resources(
     renderer: &mut Renderer,
     assets: &PreparedRenderAssets,
     cache_owner: u64,
     created: &mut SceneUploadResources<Renderer>,
+    gpu_models: &HashMap<String, Vec<(MeshId, MaterialId)>>,
+    texture_cache: &mut GpuTextureCache<TextureId>,
+    shader_cache: &mut HashMap<String, Result<ShaderId, String>>,
+    material_cache: &mut HashMap<String, MaterialId>,
+    error_material: &mut Option<MaterialId>,
+    dependencies: &mut MaterialDependencyMap,
+    terrain_meshes: &mut HashMap<String, crate::pipeline::GpuLevels>,
+    texture_dependencies: &mut HashSet<TextureId>,
 ) -> Result<HashMap<String, (TerrainResourceKey, TerrainId)>, RenderError> {
     let mut terrains = HashMap::new();
     for (path, prepared) in &assets.terrains {
@@ -2734,13 +2782,27 @@ fn upload_terrain_resources(
         }
 
         let mut layer_descs = Vec::with_capacity(desc.layers.len());
-        let render_desc = terrain_render_desc(
+        let mut render_desc = terrain_render_desc(
             desc,
             &prepared.layer_maps,
             desc.chunks.len() as u32,
             &mut layer_descs,
         )
         .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
+        let levels = foliage::upload(
+            renderer,
+            assets,
+            prepared,
+            &mut render_desc.foliage_types,
+            gpu_models,
+            texture_cache,
+            shader_cache,
+            material_cache,
+            error_material,
+            dependencies,
+            texture_dependencies,
+        )?;
+        terrain_meshes.insert(path.clone(), levels);
         let id = renderer
             .create_terrain(&render_desc)
             .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
@@ -6326,5 +6388,32 @@ mod terrain_prepare_tests {
 
         assert!(error.contains("/terrain/island.rveterrain"));
         assert!(error.contains("maximum is 1024"));
+    }
+    #[test]
+    fn headless_terrain_does_not_load_foliage_assets() {
+        let project = TempProject::new();
+        let source = manifest(vec![ChunkCoord::new(0, 0)]).replace("foliage_types = []", "")
+            + "\n[[foliage_types]]\nid=0\nname='grass'\nkind='card'\ntexture='/missing.png'\n";
+        project.write("terrain/island.rveterrain", source.as_bytes());
+        project.write(
+            "terrain/island.chunks/c_0_0.rvetchunk",
+            &TerrainChunk::new(ChunkCoord::new(0, 0), 0)
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+        let mut loads = 0;
+        let prepared = prepare(&project, terrain_scene(1), |path| {
+            assert_eq!(path, "/textures/albedo.png");
+            loads += 1;
+            Ok(texture())
+        });
+        let prepared = prepared.unwrap();
+        assert_eq!(loads, 1);
+        assert!(
+            prepared.render_assets.terrains["terrain/island.rveterrain"]
+                .disabled_foliage
+                .is_empty()
+        );
     }
 }
