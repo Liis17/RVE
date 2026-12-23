@@ -248,25 +248,18 @@ impl PlayPrefabs {
         Ok(catalog)
     }
 
-    /// Загружает `.rveui` из компонентов мира и быстрых префабов до загрузки скриптов.
+    /// Загружает `.rveui` из `[[assets]]` сцены и быстрых префабов до загрузки скриптов, как
+    /// runtime: `rve.ui.open` открывает и документы, которых нет ни в одном `ui_canvas`.
     pub fn prepare_ui(&mut self, world: &World, assets: &Assets) -> Result<(), String> {
         let paths = world
-            .objects()
+            .asset_paths()
             .iter()
-            .filter_map(|object| {
-                object
-                    .ui_canvas
-                    .as_ref()
-                    .map(|canvas| canvas.document.clone())
-            })
-            .chain(self.templates.values().flat_map(|template| {
-                template.objects().iter().filter_map(|object| {
-                    object
-                        .ui_canvas
-                        .as_ref()
-                        .map(|canvas| canvas.document.clone())
-                })
-            }))
+            .chain(
+                self.templates
+                    .values()
+                    .flat_map(|template| template.assets().iter().map(|asset| &asset.path)),
+            )
+            .filter(|path| engine_script::is_ui_document(path))
             .collect::<BTreeSet<_>>();
         let Some(resources) = self.resources.as_ref() else {
             if paths.is_empty() {
@@ -274,7 +267,7 @@ impl PlayPrefabs {
             }
             return Err("ресурсы проекта недоступны для UI Canvas".to_owned());
         };
-        self.ui = engine_script::load_ui(&ProjectUiAssets { resources, assets }, paths.iter())?;
+        self.ui = engine_script::load_ui(&ProjectUiAssets { resources, assets }, paths)?;
         Ok(())
     }
 
@@ -670,22 +663,12 @@ fn load_heavy_prefab(
         }
         geometry.push(collider_geometry(&assets, model)?);
     }
-    let ui_paths = template
-        .objects()
-        .iter()
-        .filter_map(|object| {
-            object
-                .ui_canvas
-                .as_ref()
-                .map(|canvas| canvas.document.clone())
-        })
-        .collect::<BTreeSet<_>>();
     let ui = engine_script::load_ui(
         &ProjectUiAssets {
             resources,
             assets: &assets,
         },
-        ui_paths.iter(),
+        template.assets().iter().map(|asset| &asset.path),
     )?;
     Ok(HeavyPrefab {
         template: Arc::new(template),
@@ -3858,13 +3841,17 @@ return Pad
         let (prefabs, warnings) = PlayPrefabs::load(&document, &mut read, &[], catalog);
         assert!(warnings.is_empty(), "{warnings:?}");
         let world = World::from_document(&document).unwrap();
+        let mut prefabs = prefabs.with_resources(assets.handle());
+        prefabs
+            .prepare_ui(&world, &Assets::with_resources(assets.handle()))
+            .unwrap();
         PlaySession::start_with_world_limit(
             &document,
             world,
             None,
             &InputSettings::default(),
             read,
-            prefabs.with_resources(assets.handle()),
+            prefabs,
             Vec::new(),
             &PhysicsSettings::default(),
             SCRIPT_TIME_LIMIT,
@@ -3945,6 +3932,73 @@ return Pad
             !paint.draw_list.vertices.is_empty(),
             "spawned heavy canvas paints its registered document"
         );
+        session.stop();
+    }
+
+    const SCRIPT_UI: &str = "[[elements]]\nid = \"go\"\nbutton = {}\nrect = { anchor_min = [0.0, 0.0], anchor_max = [0.0, 0.0], offset_max = [100.0, 30.0] }\n";
+    const OPEN_UI: &str = r#"
+local Hud = {}
+function Hud:on_start()
+  rve.ui.open("/ui/hud.rveui")
+end
+function Hud:on_ui_event(event)
+  if event.kind == "click" then rve.log("clicked " .. event.id) end
+end
+return Hud
+"#;
+
+    /// Кадр Play с указателем над кнопкой: ввод UI, затем скрипты.
+    fn ui_frame(session: &mut PlaySession, pointer: Option<[f32; 2]>) {
+        session.update_ui_input(UiTick {
+            accepting: true,
+            pointer,
+            screen_px: [640, 480],
+            ..UiTick::default()
+        });
+        session.step(0.1).unwrap();
+    }
+
+    #[test]
+    fn script_opens_a_ui_document_declared_only_in_scene_assets() {
+        let scene = "[[assets]]\npath = \"/hud.lua\"\n[[assets]]\npath = \"/ui/hud.rveui\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects.lite_scripts]]\npath = \"/hud.lua\"\n";
+        let assets = TempAssets::new(&[("hud.lua", OPEN_UI), ("ui/hud.rveui", SCRIPT_UI)]);
+        let mut session = start_heavy(scene, &assets, &heavy_catalog(&[]));
+        ui_frame(&mut session, None);
+        assert!(!session.ui_paint().draw_list.vertices.is_empty());
+
+        let over = Some([20.0, 10.0]);
+        session
+            .input_mut()
+            .set_mouse_button(rve_sdk::MouseButton::Left, true);
+        ui_frame(&mut session, over);
+        session
+            .input_mut()
+            .set_mouse_button(rve_sdk::MouseButton::Left, false);
+        ui_frame(&mut session, over);
+        ui_frame(&mut session, over);
+        assert!(has_message(&mut session, "clicked go"));
+        session.stop();
+    }
+
+    #[test]
+    fn heavy_prefab_script_opens_a_ui_document_declared_only_in_prefab_assets() {
+        let prefab = "[[assets]]\npath = \"/hud.lua\"\n[[assets]]\npath = \"/ui/hud.rveui\"\n[[objects]]\nid = \"hud\"\n[[objects.lite_scripts]]\npath = \"/hud.lua\"\n";
+        let assets = TempAssets::new(&[
+            ("spawner.lua", SPAWN_ONCE),
+            ("prefabs/ball.rveprefab", prefab),
+            ("hud.lua", OPEN_UI),
+            ("ui/hud.rveui", SCRIPT_UI),
+        ]);
+        let mut session = start_heavy(
+            HEAVY_SCENE,
+            &assets,
+            &heavy_catalog(&["/prefabs/ball.rveprefab"]),
+        );
+        session.step(0.1).unwrap();
+        finish_heavy_load(&mut session);
+        session.step(0.1).unwrap();
+        ui_frame(&mut session, None);
+        assert!(!session.ui_paint().draw_list.vertices.is_empty());
         session.stop();
     }
 
