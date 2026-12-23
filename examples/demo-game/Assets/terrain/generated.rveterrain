@@ -1,0 +1,28 @@
+version = 2
+cell_size = 0.25
+height_step = 0.015625
+chunks = [[0, 0], [1, 0], [0, 1], [1, 1]]
+
+[[layers]]
+id = 0
+name = "Meadow"
+albedo = "/terrain/generated.layers/meadow.png"
+tiling = 3.0
+
+[[layers]]
+id = 1
+name = "Rock"
+albedo = "/terrain/generated.layers/rock.png"
+tiling = 4.0
+
+[[foliage_types]]
+id = 0
+name = "Grass"
+kind = "card"
+density = 4.0
+scale = [0.699999988079071, 1.2000000476837158]
+casts_shadow = true
+wind_bend = 0.800000011920929
+width = 0.550000011920929
+height = 0.6000000238418579
+texture = "/terrain/hills.layers/grass.png"

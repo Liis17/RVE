@@ -2286,4 +2286,29 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn committed_generated_demo_matches_its_settings() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/demo-game/Assets");
+        let desc = TerrainDesc::from_toml(
+            &fs::read_to_string(root.join("terrain/generated.rveterrain")).unwrap(),
+        )
+        .unwrap();
+        let settings = GeneratorSettings::from_toml(
+            &fs::read_to_string(root.join("terrain/generated.rveterraingen")).unwrap(),
+        )
+        .unwrap();
+        let plan = engine_terrain_gen::prepare(settings, desc, None).unwrap();
+        let terrain = plan
+            .generate(2, |_| {}, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(terrain.chunks().len(), 4);
+        for (coord, chunk) in terrain.chunks() {
+            let committed = fs::read(root.join(format!(
+                "terrain/generated.chunks/c_{}_{}.rvetchunk",
+                coord.x, coord.z
+            )))
+            .unwrap();
+            assert_eq!(chunk.encode().unwrap(), committed, "chunk {coord:?}");
+        }
+    }
 }

@@ -1,0 +1,42 @@
+seed = 17
+
+[base]
+amplitude = 65.0
+feature_size = 100.0
+kind = "noise"
+octaves = 5
+ridges = 0.65
+
+[[foliage]]
+coverage = 0.8
+density = 100
+patch_size = 5.0
+slope = [
+    0.0,
+    28.0,
+]
+
+[grid]
+origin = [
+    0,
+    0,
+]
+size = [
+    2,
+    2,
+]
+
+[[layers]]
+slope = [
+    0.0,
+    25.0,
+]
+slope_falloff = 8.0
+
+[[layers]]
+layer = 1
+slope = [
+    18.0,
+    90.0,
+]
+slope_falloff = 8.0

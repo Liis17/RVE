@@ -1276,4 +1276,34 @@ mod prefab_list_tests {
         assert_eq!(error.exit_code(), 2);
         assert!(error.to_string().contains("/rve/prefabs.toml"), "{error}");
     }
+    #[test]
+    fn generated_demo_packs_runtime_terrain_without_generator_settings() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/demo-game");
+        let project = prepare_project(&root).unwrap();
+        let output = TempDir::create(&std::env::temp_dir(), "rve-generated-demo-pak").unwrap();
+        let registry = build_project_archives(
+            &project,
+            &output.path().join("archives"),
+            BuildCompression::default(),
+            None,
+        )
+        .unwrap();
+        for path in [
+            "/terrain/generated.rveterrain",
+            "/terrain/generated.chunks/c_0_0.rvetchunk",
+            "/terrain/generated.layers/rock.png",
+        ] {
+            assert!(
+                registry
+                    .assets()
+                    .contains_key(&VirtualPath::parse(path).unwrap()),
+                "{path}"
+            );
+        }
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/terrain/generated.rveterraingen").unwrap())
+        );
+    }
 }
