@@ -23,7 +23,7 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     // Команды numpad забираются всегда: при модальном окне или вводе текста они отбрасываются.
     let view_commands = std::mem::take(&mut state.view_commands);
     // Модальное окно перекрывает указатель, но не клавиатуру: правки за ним запрещены.
-    if state.player_build_modal_open()
+    if state.editor_modal_open()
         || state.unsaved_prompt.is_some()
         || state.project_dialog.is_some()
         || state.recovery_prompt.is_some()
@@ -95,6 +95,10 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     }
     if pressed(Key::F2) {
         rename_selection(state);
+    }
+    if pressed(Key::Escape) && state.terrain_generate.session_open() {
+        state.terrain_generate.cancel_preview();
+        return;
     }
     if pressed(Key::Escape) && (state.terrain_tools.tool != 0 || state.terrain_chunk_editing) {
         scene_view::terrain_tools::hide(state);

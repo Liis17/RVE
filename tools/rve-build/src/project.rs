@@ -2909,9 +2909,12 @@ mod demo_game_tests {
         let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/demo-game");
         let build = prepare_project(Path::new(demo)).unwrap();
 
-        for resource in ["/terrain/hills.layers/grass.png", "/models/bush.fbx"] {
+        for (resource, archive) in [
+            ("/terrain/hills.layers/grass.png", "shared"),
+            ("/models/bush.fbx", "scene-terrain"),
+        ] {
             assert!(build.files.contains_key(&path(resource)), "{resource}");
-            assert_eq!(build.assignments[&path(resource)], "scene-terrain");
+            assert_eq!(build.assignments[&path(resource)], archive);
         }
         // Быстрые префабы объявлены только в physics.rvescene, поэтому живут в её архиве.
         for prefab in [

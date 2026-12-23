@@ -4,7 +4,7 @@ Parent: [[Index]]
 
 ## Назначение
 
-`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; потребители — `engine-physics` (форма heightfield, см. [[Engine/EnginePhysics]]), `sandbox` (сцена `--scene terrain`), `engine-scene-render` (перевод чанков и материалов в renderer types), `engine-runtime` (загрузка сцены и подготовка физики), `rve-editor` (CPU-registry и снимок для Play) и `rve-build` (проверка и упаковка ресурсов). Версию `0.4.0` публикует `engine_terrain::VERSION`.
+`engine-terrain` хранит CPU-данные тирейна без GPU и без зависимостей от сцены, renderer или физики. Исходники находятся в `engine/engine-terrain/src/`; потребители — `engine-terrain-gen` (базовые поля и проверка правил, см. [[Engine/EngineTerrainGen]]), `engine-physics` (форма heightfield, см. [[Engine/EnginePhysics]]), `sandbox` (сцена `--scene terrain`), `engine-scene-render` (перевод чанков и материалов в renderer types), `engine-runtime` (загрузка сцены и подготовка физики), `rve-editor` (CPU-registry и снимок для Play) и `rve-build` (проверка и упаковка ресурсов). Версию `0.5.0` публикует `engine_terrain::VERSION`.
 
 ## Источники
 
@@ -64,15 +64,18 @@ Parent: [[Index]]
 
 `height_at`, `normal_at` и `raycast` работают в локальных координатах тирейна с учётом `cell_size` и `height_step`; смещение объекта сцены применяется вызывающей стороной. Диагональ ячейки идёт из `(x,z)` в `(x+1,z+1)`: треугольник A содержит `(x,z)`, `(x+1,z+1)`, `(x+1,z)`, треугольник B — `(x,z)`, `(x,z+1)`, `(x+1,z+1)`. Оба обходятся против часовой стрелки при взгляде с `+Y`. Для `fx >= fz` выбирается A, иначе B. `raycast` пересекает эти два треугольника и возвращает ближайшее попадание не дальше `max_t`. Границы крейта в workspace перечислены в [[Architecture#Компоненты]] и [[Architecture#Направления зависимостей]].
 
-## Роадмап тирейна
+## Интеграция тирейна
 
-- Фаза 2: sandbox переводит `Terrain` в `TerrainChunkData` (рамка 259², палитра, веса) и отправляет изменённый чанк вместе с соседями, у которых изменилась рамка, одной группой. Замена и удаление чанка — в сценарии sandbox.
-- Фаза 3: сцена хранит ссылку на `.rveterrain`; runtime загружает каждый уникальный ресурс, его чанки и карты слоёв, проверяет швы и создаёт общий GPU-ресурс на путь. Headless загружает те же CPU-данные без GPU. `rve-build` проверяет манифест, чанки и PNG и пакует зависимости вместе с владельцем; renderer по-прежнему получает срезы через `engine-scene-render`.
-- Фаза 10: camera-relative координаты. До неё `Terrain` и renderer работают в мировых f32 (см. [[Engine/EngineRender]], раздел «Тирейн»).
-- Граница: `engine-render` не зависит от `engine-terrain`. Данные идут `Terrain` → вызывающая сторона → renderer.
+Sandbox передаёт CPU-данные renderer через `engine-scene-render`; runtime и headless загружают манифест и чанки. `rve-build` проверяет и пакует используемые данные. Renderer не зависит от `engine-terrain`. Координаты пока мировые f32.
+
+Генератор тирейна описан в [[Engine/EngineTerrainGen]], его редакторский поток и история — в [[Engine/RveEditor#Генератор тирейна]]. `.rveterraingen` не участвует в runtime-загрузке; генерация сохраняет обычные манифест и чанки.
 
 ## Физика и демо
 
 Контракт heightfield и тел-чанков описан в [[Engine/EnginePhysics]]. Runtime и headless server готовят формы из загруженных CPU-данных, Play редактора берёт стартовый снимок из `EditorTerrains`, а последующие сцены — с диска. Обновление CPU-данных во время Play не перестраивает физику. `examples/demo-game/Assets/terrain/hills.rveterrain` содержит сетку 2×2 чанка с шагом 0.25 м; `.chunks` закодированы через `TerrainChunk::encode`, высоты записаны общим `Terrain::write_heights_meters`, поэтому общие вершины совпадают. Сцена `scenes/terrain.rvescene` размещает сетку в `[-64, 0, -64]`.
 
 Демо содержит карточку Grass с детерминированной PNG с альфой и статический FBX Bush с непрозрачным материалом. Карта растительности генерируется тестом `generate_demo_foliage` на пологих участках; сцена задаёт умеренный ветер с порывами, стартовая сцена проекта не меняется.
+
+`TerrainChunk::from_parts` принимает квантованные высоты i64, палитру, веса и карту растительности; переиспользует кодирование высот и проверку хранения декодера. При type_id 255 конструктор нормализует ячейку в FoliageCell::EMPTY, как set_foliage. Декодер сохраняет плотность пустых ячеек для совместимости.
+
+`examples/demo-game/Assets/terrain/generated.rveterrain` — отдельное демо генератора: 2×2 чанка, ridged noise с эрозией, слои Meadow/Rock и карточки Grass. Соседний `generated.rveterraingen` сохраняет настройки для побайтного воспроизведения чанков. Сцена `scenes/generated-terrain.rvescene` добавлена в список сцен; стартовая physics не меняется. Настройки генератора не входят в runtime-архивы.

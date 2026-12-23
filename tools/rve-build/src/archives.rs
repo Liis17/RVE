@@ -820,6 +820,12 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     fn terrain_manifest_chunks_and_layer_png_are_packed_with_the_scene() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-terrain").unwrap();
         let expected_chunk = create_terrain_project(project_root.path());
+        fs::write(project_root.path().join("Assets/terrain/island.rveterraingen"), "[base]\nkind = 'heightmap'\npath = '/heightmap.png'\nmin_height = 0\nmax_height = 10\n").unwrap();
+        fs::write(
+            project_root.path().join("Assets/heightmap.png"),
+            b"editor-only heightmap",
+        )
+        .unwrap();
         let project = prepare_project(project_root.path()).unwrap();
         let archives_dir = project_root.path().join("out-terrain");
         let registry =
@@ -831,6 +837,16 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         assert_eq!(registry.assets()[&manifest_path], "scene-main");
         assert_eq!(registry.assets()[&chunk_path], "scene-main");
         assert_eq!(registry.assets()[&texture_path], "scene-main");
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/terrain/island.rveterraingen").unwrap())
+        );
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/heightmap.png").unwrap())
+        );
 
         let archive = Archive::open_file(archives_dir.join("scene-main.rvepak")).unwrap();
         assert_eq!(archive.stat(&chunk_path).unwrap().codec, Codec::None);
@@ -1259,5 +1275,35 @@ mod prefab_list_tests {
         .unwrap_err();
         assert_eq!(error.exit_code(), 2);
         assert!(error.to_string().contains("/rve/prefabs.toml"), "{error}");
+    }
+    #[test]
+    fn generated_demo_packs_runtime_terrain_without_generator_settings() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/demo-game");
+        let project = prepare_project(&root).unwrap();
+        let output = TempDir::create(&std::env::temp_dir(), "rve-generated-demo-pak").unwrap();
+        let registry = build_project_archives(
+            &project,
+            &output.path().join("archives"),
+            BuildCompression::default(),
+            None,
+        )
+        .unwrap();
+        for path in [
+            "/terrain/generated.rveterrain",
+            "/terrain/generated.chunks/c_0_0.rvetchunk",
+            "/terrain/generated.layers/rock.png",
+        ] {
+            assert!(
+                registry
+                    .assets()
+                    .contains_key(&VirtualPath::parse(path).unwrap()),
+                "{path}"
+            );
+        }
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/terrain/generated.rveterraingen").unwrap())
+        );
     }
 }

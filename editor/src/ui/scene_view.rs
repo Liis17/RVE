@@ -138,7 +138,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         );
     }
     let [width, height] = state.scene_view.size;
-    if state.player_build_modal_open() {
+    if state.editor_modal_open() {
         terrain_tools::hide(state);
         return;
     }
@@ -165,7 +165,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     draw_chunk_markers(ui, rect, &chunk_markers);
     let chunk_marker_taken = handle_chunk_marker_click(state, &response, &chunk_markers);
     draw_selection_bounds(ui, state, &markers, view_projection, rect);
-    let wires = collider_wires(state);
+    let mut wires = collider_wires(state);
+    wires.push(ColliderWire {
+        style: WireStyle::Body,
+        segments: state.terrain_preview_segments.clone(),
+    });
     draw_colliders(ui, &wires, view_projection, rect);
     draw_component_wires(ui, state, view_projection, rect);
     let gizmo_taken = brush_taken
@@ -182,7 +186,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
 }
 
 pub(super) fn asset_drag_blocked(ctx: &egui::Context, state: &EditorState) -> bool {
-    state.player_build_modal_open()
+    state.editor_modal_open()
         || state.is_playing()
         || state.console_open
         || state.scene_camera_flying
@@ -556,7 +560,7 @@ fn collect_chunk_markers(
     view_projection: Mat4,
     rect: Rect,
 ) -> Vec<ChunkMarker> {
-    if !state.terrain_chunk_editing {
+    if state.terrain_generate.session_open() || !state.terrain_chunk_editing {
         return Vec::new();
     }
     let Some(scene) = &state.scene else {
@@ -665,7 +669,7 @@ fn handle_chunk_marker_click(
     response: &egui::Response,
     markers: &[ChunkMarker],
 ) -> bool {
-    if !response.clicked() {
+    if state.terrain_generate.session_open() || !response.clicked() {
         return false;
     }
     let Some(pointer) = response.interact_pointer_pos() else {

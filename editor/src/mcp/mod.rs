@@ -5,6 +5,7 @@ mod edit;
 pub mod paths;
 mod play;
 mod read;
+mod terrain;
 
 use crate::console::LogLevel;
 use crate::settings::McpSettings;
@@ -303,12 +304,18 @@ fn execute_call(
                 "permission '{}' is disabled",
                 call.permission.flag()
             )))
-        } else if state.player_build_modal_open()
+        } else if state.editor_modal_open()
             && call.permission != Permission::Read
-            && !matches!(call.name, "build_status" | "acoustic_bake_status")
+            && !matches!(
+                call.name,
+                "build_status"
+                    | "acoustic_bake_status"
+                    | "terrain_generate_status"
+                    | "terrain_generate_cancel"
+            )
         {
             Some(ToolResult::error(
-                "the player build dialog is active; editor changes are blocked",
+                "an editor modal is active; editor changes are blocked",
             ))
         } else if state.mcp_generation != call.generation {
             Some(ToolResult::error(
@@ -342,6 +349,9 @@ pub(crate) fn dispatch(
     permissions: Permissions,
 ) -> Result<Value, String> {
     match tool {
+        "terrain_generate" | "terrain_generate_status" | "terrain_generate_cancel" => {
+            terrain::call(tool, arguments, app.mcp_state_mut())
+        }
         "editor_status"
         | "list_assets"
         | "list_project_files"
@@ -491,6 +501,7 @@ fn tool_specs() -> Vec<ToolSpec> {
             Permission::Read,
         ),
     ];
+    tools.extend(terrain::tool_specs());
     tools.extend(edit::tool_specs());
     tools.extend(assets::tool_specs());
     tools.extend(play::tool_specs());
@@ -550,7 +561,7 @@ mod tests {
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 51);
+        assert_eq!(names.len(), 54);
         assert!(names.contains(&"editor_status"));
         assert!(names.contains(&"get_console_log"));
         assert!(names.contains(&"capture_view"));
@@ -659,7 +670,47 @@ mod tests {
                     result.content[0]["text"]
                         .as_str()
                         .unwrap()
-                        .contains("build dialog")
+                        .contains("modal")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terrain_confirmation_allows_reads_and_status_but_not_mutations() {
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        let state = app.mcp_state_mut();
+        state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+        let generation = state.mcp_generation;
+        for (name, permission, denied) in [
+            ("write_text_file", Permission::Assets, true),
+            ("play_start", Permission::Play, true),
+            ("build_player", Permission::Build, true),
+            ("build_status", Permission::Build, false),
+            ("editor_status", Permission::Read, false),
+        ] {
+            let result = execute_pending(
+                name,
+                &json!({}),
+                permission,
+                Permissions {
+                    assets: true,
+                    build: true,
+                    play: true,
+                    ..Permissions::default()
+                },
+                generation,
+                Instant::now() + Duration::from_secs(1),
+                &mut app,
+            )
+            .unwrap();
+            assert_eq!(result.is_error, denied, "{name}");
+            if denied {
+                assert!(
+                    result.content[0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("modal")
                 );
             }
         }
@@ -881,5 +932,400 @@ mod tests {
         settings.enabled = false;
         assert_eq!(apply_and_count_starts(&mut host, &settings), 0);
         assert_eq!(host.status(), &super::McpStatus::Off);
+    }
+    mod terrain_generation {
+        use super::*;
+        use serde_json::Value;
+        fn run(
+            app: &mut EditorApp,
+            name: &str,
+            args: Value,
+            allowed: bool,
+        ) -> Result<Value, String> {
+            let permission = tool_specs()
+                .into_iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .permission;
+            let result = execute_pending(
+                name,
+                &args,
+                permission,
+                Permissions {
+                    edit_scene: allowed,
+                    ..Permissions::default()
+                },
+                app.mcp_state_mut().mcp_generation,
+                Instant::now() + Duration::from_secs(30),
+                app,
+            )
+            .unwrap();
+            let text = result.content[0]["text"].as_str().unwrap();
+            if result.is_error {
+                Err(text.into())
+            } else {
+                Ok(serde_json::from_str(text).unwrap())
+            }
+        }
+        fn fixture() -> (PathBuf, EditorApp, String) {
+            let (parent, mut app) = fixture_app();
+            let scene = app.mcp_state_mut().scene.as_mut().unwrap();
+            let mut desc =
+                engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+                    0,
+                    "Ground",
+                    "ground.png",
+                )]);
+            desc.chunks = vec![engine_terrain::ChunkCoord::new(0, 0)];
+            desc.foliage_types
+                .push(engine_terrain::TerrainFoliageType::new(0, "Grass"));
+            let id = scene
+                .create_terrain_from_asset(
+                    VirtualPath::parse("test.rveterrain").unwrap(),
+                    engine_terrain::Terrain::new(desc).unwrap(),
+                    [0.0; 3],
+                    "Terrain",
+                )
+                .unwrap();
+            scene.select(Some("camera"));
+            (parent, app, id)
+        }
+        #[test]
+        fn set_is_atomic_and_undoable_and_validates_fields() {
+            let (parent, mut app, id) = fixture();
+            let before = app
+                .mcp_state_mut()
+                .scene
+                .as_ref()
+                .unwrap()
+                .terrain_for_object(&id)
+                .unwrap()
+                .generator()
+                .clone();
+            for patch in [
+                json!({"seed":3,"unknown":1}),
+                json!({"base":{"amplitude":-1}}),
+                json!({"grid":{"size":[64,64],"origin":[0,0]}}),
+                json!({"erosion":{"rain":2}}),
+                json!({"seed":"bad"}),
+                json!({"layers":[{"layer":254}]}),
+                json!({"foliage":[{"type":254}]}),
+                json!({"base":{"kind":"wrong"}}),
+            ] {
+                assert!(
+                    run(
+                        &mut app,
+                        "terrain_generate",
+                        json!({"object":id,"action":"set","settings":patch}),
+                        true
+                    )
+                    .is_err()
+                );
+                assert_eq!(
+                    app.mcp_state_mut()
+                        .scene
+                        .as_ref()
+                        .unwrap()
+                        .terrain_for_object(&id)
+                        .unwrap()
+                        .generator(),
+                    &before
+                );
+            }
+            run(&mut app,"terrain_generate",json!({"object":id,"action":"set","settings":{"seed":42,"erosion":{"enabled":false},"grid":{"origin":[0,0],"size":[1,1]}}}),true).unwrap();
+            run(&mut app, "undo", json!({}), true).unwrap();
+            assert_eq!(
+                app.mcp_state_mut()
+                    .scene
+                    .as_ref()
+                    .unwrap()
+                    .terrain_for_object(&id)
+                    .unwrap()
+                    .generator(),
+                &before
+            );
+            run(&mut app, "redo", json!({}), true).unwrap();
+            run(&mut app,"terrain_generate",json!({"object":id,"action":"set","settings":{"grid":null,"layers":[],"foliage":[]}}),true).unwrap();
+            let result = run(
+                &mut app,
+                "terrain_generate_status",
+                json!({"object":id}),
+                false,
+            )
+            .unwrap();
+            assert_eq!(result["grid"]["size"], json!([1, 1]));
+            clean(parent, app);
+        }
+        #[test]
+        fn apply_unselected_terrain_status_cancel_and_permissions_use_dispatcher() {
+            let (parent, mut app, id) = fixture();
+            assert!(
+                run(
+                    &mut app,
+                    "terrain_generate",
+                    json!({"object":id,"action":"set","settings":{"seed":3}}),
+                    false
+                )
+                .unwrap_err()
+                .contains("permission")
+            );
+            for action in ["apply_layers", "apply_foliage"] {
+                assert!(
+                    run(
+                        &mut app,
+                        "terrain_generate",
+                        json!({"object":id,"action":action}),
+                        true
+                    )
+                    .unwrap_err()
+                    .contains("rule")
+                );
+            }
+            run(&mut app,"terrain_generate",json!({"object":id,"action":"set","settings":{"erosion":{"enabled":false},"base":{"amplitude":0}}}),true).unwrap();
+            let started = run(
+                &mut app,
+                "terrain_generate",
+                json!({"object":id,"action":"apply"}),
+                true,
+            )
+            .unwrap();
+            assert_eq!(started["overwritten"], 1);
+            let status = run(
+                &mut app,
+                "terrain_generate_status",
+                json!({"object":id}),
+                false,
+            )
+            .unwrap();
+            assert_eq!(status["last_apply"]["job_id"], started["job_id"]);
+            assert_eq!(status["last_apply"]["finished"], false);
+            assert!(
+                run(
+                    &mut app,
+                    "terrain_generate_cancel",
+                    json!({"object":id}),
+                    false
+                )
+                .unwrap_err()
+                .contains("permission")
+            );
+            assert!(
+                run(&mut app, "undo", json!({}), true)
+                    .unwrap_err()
+                    .contains("modal")
+            );
+            assert!(
+                run(
+                    &mut app,
+                    "terrain_generate",
+                    json!({"object":id,"action":"set","settings":{"seed":4}}),
+                    true
+                )
+                .unwrap_err()
+                .contains("modal")
+            );
+            run(
+                &mut app,
+                "terrain_generate_cancel",
+                json!({"object":id}),
+                true,
+            )
+            .unwrap();
+            app.mcp_state_mut().finish_terrain_job_for_tests();
+            assert!(
+                run(
+                    &mut app,
+                    "terrain_generate_cancel",
+                    json!({"object":id}),
+                    true
+                )
+                .is_err()
+            );
+            clean(parent, app);
+        }
+        #[test]
+        fn generation_mcp_replaces_running_preview() {
+            for action in ["set", "apply", "apply_layers", "apply_foliage"] {
+                let (parent, mut app, id) = fixture();
+                run(&mut app, "terrain_generate", json!({"object":id,"action":"set","settings":{"erosion":{"enabled":false},"base":{"amplitude":0},"layers":[{"layer":0}],"foliage":[{"type":0}]}}), true).unwrap();
+                let state = app.mcp_state_mut();
+                let scene = state.scene.as_mut().unwrap();
+                scene.select(Some(&id));
+                let slot = scene.terrain_for_object(&id).unwrap().slot();
+                state.terrain_generate.open(slot);
+                state.terrain_generate.sync_session(
+                    Some(scene),
+                    PathBuf::new(),
+                    false,
+                    std::time::Duration::ZERO,
+                );
+                state
+                    .terrain_generate
+                    .poll(Some(scene), std::time::Duration::from_secs(2));
+                assert!(state.terrain_generate.is_running());
+                run(
+                    &mut app,
+                    "terrain_generate",
+                    json!({"object":id,"action":action,"settings":{"seed":3}}),
+                    true,
+                )
+                .unwrap();
+                assert!(!app.mcp_state_mut().terrain_generate.session_open());
+                app.mcp_state_mut().finish_terrain_job_for_tests();
+                app.mcp_state_mut().finish_terrain_job_for_tests();
+                clean(parent, app);
+            }
+        }
+        #[test]
+        fn generation_status_reports_gpu_publication_failure() {
+            let (parent, mut app, id) = fixture();
+            run(&mut app, "terrain_generate", json!({"object":id,"action":"set","settings":{"erosion":{"enabled":false},"base":{"amplitude":0}}}), true).unwrap();
+            run(
+                &mut app,
+                "terrain_generate",
+                json!({"object":id,"action":"apply"}),
+                true,
+            )
+            .unwrap();
+            let state = app.mcp_state_mut();
+            state
+                .terrain_generate
+                .finish_for_tests(state.scene.as_mut().unwrap());
+            state.terrain_generate.modal_slot = None;
+            let entry = state
+                .scene
+                .as_mut()
+                .unwrap()
+                .terrains_mut()
+                .iter_mut()
+                .next()
+                .unwrap();
+            let result = entry.sync_render::<(), _>(None, |_| Err("GPU upload failed"));
+            assert!(result.is_err());
+            let status = run(
+                &mut app,
+                "terrain_generate_status",
+                json!({"object":id}),
+                false,
+            )
+            .unwrap();
+            assert_eq!(status["state"], "failed");
+            assert_eq!(status["stage"], "uploading");
+            assert_eq!(status["last_error"], "GPU upload failed");
+            clean(parent, app);
+        }
+        #[test]
+        fn every_apply_finishes_and_undo_restores_chunks() {
+            for action in ["apply", "apply_layers", "apply_foliage"] {
+                let (parent, mut app, id) = fixture();
+                run(&mut app,"terrain_generate",json!({"object":id,"action":"set","settings":{"erosion":{"enabled":false},"base":{"amplitude":0,"base_height":10},"layers":[{"layer":0}],"foliage":[{"type":0}]}}),true).unwrap();
+                let before = app
+                    .mcp_state_mut()
+                    .scene
+                    .as_ref()
+                    .unwrap()
+                    .terrain_for_object(&id)
+                    .unwrap()
+                    .terrain()
+                    .clone();
+                let started = run(
+                    &mut app,
+                    "terrain_generate",
+                    json!({"object":id,"action":action}),
+                    true,
+                )
+                .unwrap();
+                let state = app.mcp_state_mut();
+                state
+                    .terrain_generate
+                    .finish_for_tests(state.scene.as_mut().unwrap());
+                let uploading = run(
+                    &mut app,
+                    "terrain_generate_status",
+                    json!({"object":id}),
+                    false,
+                )
+                .unwrap();
+                assert_eq!(uploading["state"], "uploading");
+                assert_eq!(uploading["last_apply"]["finished"], false);
+                assert!(
+                    run(
+                        &mut app,
+                        "terrain_generate_cancel",
+                        json!({"object":id}),
+                        true
+                    )
+                    .unwrap_err()
+                    .contains("uploading")
+                );
+                app.mcp_state_mut().terrain_generate.modal_slot = None;
+                let status = run(
+                    &mut app,
+                    "terrain_generate_status",
+                    json!({"object":id}),
+                    false,
+                )
+                .unwrap();
+                assert_eq!(status["state"], "done", "{status}");
+                assert_eq!(status["last_apply"]["job_id"], started["job_id"]);
+                assert_eq!(status["last_apply"]["finished"], true);
+                assert!(
+                    run(
+                        &mut app,
+                        "terrain_generate_cancel",
+                        json!({"object":id}),
+                        true
+                    )
+                    .is_err()
+                );
+                run(&mut app, "undo", json!({}), true).unwrap();
+                assert_eq!(
+                    app.mcp_state_mut()
+                        .scene
+                        .as_ref()
+                        .unwrap()
+                        .terrain_for_object(&id)
+                        .unwrap()
+                        .terrain(),
+                    &before
+                );
+                clean(parent, app);
+            }
+        }
+        #[test]
+        fn targeting_base_switch_and_play_errors_are_reported() {
+            let (parent, mut app, id) = fixture();
+            for args in [
+                json!({"action":"set","settings":{}}),
+                json!({"path":"../outside.rveterrain","action":"apply"}),
+                json!({"object":"absent","action":"apply"}),
+                json!({"object":id,"path":"test.rveterrain","action":"apply"}),
+                json!({"object":id,"action":"unknown"}),
+            ] {
+                assert!(run(&mut app, "terrain_generate", args, true).is_err());
+            }
+            run(&mut app,"terrain_generate",json!({"object":id,"action":"set","settings":{"base":{"kind":"heightmap","path":"height.png","min_height":0,"max_height":100}}}),true).unwrap();
+            let switched=run(&mut app,"terrain_generate",json!({"object":id,"action":"set","settings":{"base":{"kind":"noise","amplitude":20}}}),true).unwrap();
+            assert_eq!(switched["settings"]["base"]["amplitude"], 20.0);
+            app.mcp_state_mut().play_process = Some(
+                crate::play_process::PlayProcess::spawn(
+                    crate::play_process::test_stub_launch("exit", Vec::new()),
+                    Instant::now(),
+                    std::sync::Arc::new(|| {}),
+                )
+                .unwrap(),
+            );
+            assert!(
+                run(
+                    &mut app,
+                    "terrain_generate",
+                    json!({"object":id,"action":"apply"}),
+                    true
+                )
+                .unwrap_err()
+                .contains("Play")
+            );
+            clean(parent, app);
+        }
     }
 }

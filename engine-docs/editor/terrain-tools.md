@@ -12,6 +12,10 @@ The scene object references a terrain manifest. Chunk data and layer textures li
 
 **GameObject → Terrain** opens a naming dialog. Confirm a fresh asset name to create a root terrain with an initial chunk at `(0, 0)` and a default layer. Select the object and find **Terrain Chunks** in Inspector. X and Z are integer chunk coordinates. Click **+** to add the coordinate, select a row to copy its coordinates to the controls, or click **×** on that row to remove it. The editor allows up to 1,024 chunks per terrain. Stop Play before editing. Project → Create → Terrain also offers a named terrain asset. Save terrain changes before moving or deleting its manifest, chunk folder or textures.
 
+### Terrain Generator
+
+Select a terrain outside Play and choose **Terrain Tools → Generate…** for noise or heightmap generation, preview and ordered layer/foliage rules. See [Terrain generation](terrain-generation.md) for all settings, application, Save, Undo and MCP workflows. Brushes and Edit Chunks are blocked while preview is active. Cancel/Esc stops preview while keeping its settings window; Generate All overwrites brush edits in replaced data.
+
 ### Scene Terrain Tools
 
 Select an object with a loaded terrain outside Play to show **Terrain Tools** in Scene. **None** (the initial selection) restores normal selection and gizmos. **Edit Chunks** enables the add/remove markers; it is in this panel, rather than Overlays. The remaining tools use a circular brush. Settings persist for the editor session.

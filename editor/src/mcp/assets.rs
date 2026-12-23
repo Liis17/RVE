@@ -841,6 +841,11 @@ mod tests {
         fs::create_dir_all(root.join("Assets/terrains/Island.chunks")).unwrap();
         fs::write(root.join("Assets/terrains/Island.rveterrain"), "manifest").unwrap();
         fs::write(
+            root.join("Assets/terrains/Island.rveterraingen"),
+            "settings",
+        )
+        .unwrap();
+        fs::write(
             root.join("Assets/terrains/Island.chunks/chunk.bin"),
             "chunk",
         )
@@ -863,6 +868,23 @@ mod tests {
         );
         assert!(!root.join("Assets/terrains/Island.rveterrain").exists());
         assert!(!root.join("Assets/terrains/Island.chunks").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("Assets/terrains/Coast.rveterraingen")).unwrap(),
+            "settings"
+        );
+        call_file_tool(
+            &mut app,
+            "delete_asset",
+            &json!({"path":"terrains/Coast.rveterrain"}),
+        )
+        .unwrap();
+        for extension in ["rveterrain", "chunks", "rveterraingen"] {
+            assert!(
+                !root
+                    .join(format!("Assets/terrains/Coast.{extension}"))
+                    .exists()
+            );
+        }
     }
 
     #[test]

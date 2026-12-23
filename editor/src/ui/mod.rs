@@ -19,6 +19,7 @@ mod project_splash;
 pub mod project_tags;
 pub mod scene_assets;
 pub mod scene_view;
+pub(crate) mod terrain_generator;
 pub mod toolbar;
 pub(crate) mod workspace_chrome;
 
@@ -93,7 +94,7 @@ pub(super) fn scene_camera_input(
     state: &mut EditorState,
     dock: &mut DockState<Tab>,
 ) {
-    let blocked = state.player_build_modal_open()
+    let blocked = state.editor_modal_open()
         || state.console_open
         || ctx.any_popup_open()
         || ctx.memory(|memory| memory.top_modal_layer().is_some())
@@ -158,7 +159,7 @@ pub fn show_with_mcp(
     mcp_settings: &crate::settings::McpSettings,
     mcp_status: &crate::mcp::McpStatus,
 ) {
-    if state.player_build_modal_open() {
+    if state.editor_modal_open() {
         // Many editor widgets handle raw keyboard events in addition to widget responses.
         // Leave this frame's input to the modal only (including its editable output path).
         let ctx = ui.ctx().clone();
@@ -168,6 +169,7 @@ pub fn show_with_mcp(
         });
         ctx.input_mut(|input| input.events = events);
         player_build::show(&ctx, state);
+        terrain_generator::modal(&ctx, state);
     } else {
         show_workspace(ui, state, dock, preferences, mcp_settings, mcp_status);
     }
@@ -248,7 +250,7 @@ fn show_workspace(
     state.backdrop_dock_gaps = preferences.shows_dock_gaps()
         && state.project.is_some()
         && dock.main_surface().iter().any(egui_dock::Node::is_parent)
-        && !state.player_build_modal_open();
+        && !state.editor_modal_open();
     if state.project.is_none() {
         egui::CentralPanel::default().show(ui, |ui| show_welcome(ui, state));
     } else {
@@ -258,9 +260,10 @@ fn show_workspace(
     if !state.scene_view.visible {
         scene_view::terrain_tools::hide(state);
     }
-    if state.player_build_modal_open() {
+    if state.editor_modal_open() {
         return; // Other dialogs must not steal input or replace the build modal.
     }
+    terrain_generator::show(ui.ctx(), state);
     show_unsaved_prompt(ui.ctx(), state);
     show_apply_prompt(ui.ctx(), state);
     show_recovery_prompt(ui.ctx(), state);

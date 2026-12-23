@@ -36,6 +36,8 @@ Focus determines the shortcut target. View changes move the editor camera, also 
 | Shift with Raise/Lower / Paint Foliage | Lower / erase foliage |
 | Physical Ctrl+click with Flatten | Sample terrain-local target height |
 | `[` / `]` with a terrain brush | Divide / multiply radius by 1.1, within brush limits |
+| Escape during terrain preview | Stop preview, retain generator settings window; text/dialog handling takes priority |
+| Escape in generation confirmation | Cancel confirmation; calculation uses its Cancel button and Uploading cannot be cancelled |
 | Escape with a terrain tool | Finish the stroke and switch to None; Undo reverts its edits |
 | Shift / Alt on UI anchor preset | Also set pivot / position |
 
