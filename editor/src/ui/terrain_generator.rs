@@ -1,4 +1,8 @@
-use crate::{state::EditorState, terrain_edit::GeneratorState, terrain_generate::Status};
+use crate::{
+    state::EditorState,
+    terrain_edit::GeneratorState,
+    terrain_generate::{Input, Kind, Status},
+};
 use engine_terrain_gen::{
     BaseSettings, GeneratorSettings, Grid, HeightmapSettings, NoiseSettings, RawEndian,
 };
@@ -10,7 +14,7 @@ pub(crate) struct Settings {
     gesture: u64,
 }
 impl Settings {
-    fn new(published: GeneratorState) -> Self {
+    pub(crate) fn new(published: GeneratorState) -> Self {
         let draft = published.settings().unwrap_or_default();
         let noise = match &draft.base {
             BaseSettings::Noise(n) => n.clone(),
@@ -157,8 +161,15 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
     let mut edit = None;
     let mut open = true;
     let mut cancel = false;
+    let mut apply = None;
     let rect = state.scene_view.rect.unwrap_or(ctx.content_rect());
-    let contents = |ui: &mut egui::Ui| {
+    let window = egui::Window::new("Terrain Generator")
+        .open(&mut open)
+        .default_pos(rect.min + egui::vec2(250.0, 8.0))
+        .default_size([390.0, (rect.height() - 60.0).max(240.0)])
+        .resizable(true);
+    window.show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height((ui.available_height() - 115.0).max(100.0)).show(ui, |ui| {
         if let GeneratorState::Invalid(message) = &published {
             error(ui, message);
             ui.label("Invalid settings are read-only. Fix the source file and reload.");
@@ -543,7 +554,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
         if let Err(e) = settings.draft.validate_rules(&desc) {
             error(ui, format!("Draft only — {e}"));
         }
-
+            });
         let manager = &mut state.terrain_generate;
 
         ui.heading("Preview");
@@ -579,7 +590,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
-                    settings.draft.validate().is_ok()
+                    !matches!(published, GeneratorState::Invalid(_)) && settings.draft.validate().is_ok()
                         && settings.draft.validate_rules(&desc).is_ok(),
                     egui::Button::new("Preview"),
                 )
@@ -616,14 +627,20 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
                 ui.label("Preview pending");
             }
         }
-    };
-    egui::Window::new("Terrain Generator")
-        .open(&mut open)
-        .default_pos(rect.min + egui::vec2(250.0, 8.0))
-        .default_size([390.0, 520.0])
-        .resizable(true)
-        .vscroll(true)
-        .show(ctx, contents);
+
+        let valid = !matches!(published, GeneratorState::Invalid(_))
+            && settings.draft.validate().is_ok() && settings.draft.validate_rules(&desc).is_ok();
+        ui.horizontal(|ui| {
+            for (kind, label, useful) in [(Kind::Generate, "Generate All", true), (Kind::Layers, "Apply Layers", !settings.draft.layers.is_empty()), (Kind::Foliage, "Apply Foliage", !settings.draft.foliage.is_empty())] {
+                if ui.add_enabled(valid && useful, egui::Button::new(label)).on_disabled_hover_text("Valid settings and at least one rule are required for partial application.").clicked() { apply = Some(kind); }
+            }
+        });
+        if let Some(entry) = state.scene.as_mut().and_then(|s| s.terrains_mut().iter_mut().find(|e| e.slot() == slot))
+            && let Some(message) = entry.render_error().map(str::to_owned) {
+                error(ui, message);
+                if ui.button("Retry").clicked() { entry.retry_render(); }
+        }
+        });
 
     if before != settings.draft
         && let Some(id) = edit
@@ -645,6 +662,9 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
         settings.gesture = settings.gesture.wrapping_add(1);
     }
     state.terrain_generate.window_settings = Some(settings);
+    if let Some(kind) = apply {
+        state.terrain_generate.confirmation = Some(kind);
+    }
     if !open {
         state.terrain_generate.close();
     } else if cancel {
@@ -670,6 +690,128 @@ fn swatch(ui: &mut egui::Ui, state: &mut EditorState, path: Option<&str>) {
         && let Some(texture) = super::asset_inspector::texture_preview(state, path)
     {
         ui.image((texture, egui::vec2(24.0, 24.0)));
+    }
+}
+
+pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
+    if let Some(kind) = state.terrain_generate.confirmation {
+        let input = state
+            .terrain_generate
+            .window_slot()
+            .ok_or_else(|| "Terrain window closed".to_owned())
+            .and_then(|slot| {
+                Input::capture(
+                    state.scene.as_ref().ok_or("No scene")?,
+                    slot,
+                    state
+                        .project
+                        .as_ref()
+                        .ok_or("No project")?
+                        .assets_dir
+                        .root()
+                        .to_owned(),
+                )
+            });
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("terrain_confirm")).show(ctx, |ui| {
+            ui.set_width(410.0);
+            ui.heading("Apply terrain generator?");
+            match &input {
+                Ok(input) => {
+                    let summary = input.summary(kind);
+                    if kind == Kind::Generate {
+                        ui.label(format!(
+                            "Overwrite {} chunks, create {}, remove {}.",
+                            summary.overwritten, summary.created, summary.removed
+                        ));
+                    } else {
+                        ui.label(format!(
+                            "Replace {} in {} chunks. Other terrain data stays unchanged.",
+                            if kind == Kind::Layers {
+                                "layer weights"
+                            } else {
+                                "foliage"
+                            },
+                            summary.overwritten
+                        ));
+                    }
+                    ui.label(format!(
+                        "Approximate disk size: {:.1} MiB (about 80 KiB per chunk).",
+                        summary.estimated_bytes as f64 / 1048576.0
+                    ));
+                    ui.label(
+                        "Brush edits in the replaced data will be overwritten. Undo restores them.",
+                    );
+                    confirm = ui.button("Confirm").clicked();
+                }
+                Err(message) => error(ui, message),
+            }
+            cancel = ui.button("Cancel").clicked();
+        });
+        if cancel {
+            state.terrain_generate.confirmation = None;
+        }
+        if confirm {
+            state.terrain_generate.confirmation = None;
+            if let Ok(input) = input
+                && let Err(message) =
+                    state
+                        .terrain_generate
+                        .start(state.scene.as_mut().unwrap(), input, kind)
+            {
+                state.log.error(message);
+            }
+        }
+    } else if state.terrain_generate.modal_slot.is_some() {
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("terrain_progress")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Terrain generation");
+            match state.terrain_generate.status() {
+                Status::Done(_) => {
+                    ui.label("Uploading");
+                    if let Some((uploaded, total, waiting)) = state.terrain_generate.upload_progress
+                    {
+                        ui.label(if waiting {
+                            "Waiting for GPU memory".to_owned()
+                        } else {
+                            format!("{uploaded} / {total} chunks")
+                        });
+                        ui.add(
+                            egui::ProgressBar::new(uploaded as f32 / total.max(1) as f32)
+                                .show_percentage(),
+                        );
+                    } else {
+                        ui.spinner();
+                    }
+                }
+                Status::Running {
+                    stage, fraction, ..
+                } => {
+                    ui.label(match *stage {
+                        "prepare" => "Preparing terrain",
+                        "draft" => "Calculating draft relief",
+                        "coarse" => "Calculating large terrain forms",
+                        "tile" => "Calculating detailed relief",
+                        "chunks" | "cached chunks" => "Building terrain chunks",
+                        "snapshots" => "Preparing Undo snapshots",
+                        "layers" => "Applying layer weights",
+                        "foliage" => "Applying foliage",
+                        stage => stage,
+                    });
+                    ui.add(egui::ProgressBar::new(*fraction).show_percentage());
+                    cancel = ui.button("Cancel").clicked();
+                }
+                _ => {
+                    ui.label("Finishing calculation");
+                    cancel = ui.button("Cancel").clicked();
+                }
+            }
+        });
+        if cancel {
+            state.terrain_generate.cancel();
+        }
     }
 }
 

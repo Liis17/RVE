@@ -270,6 +270,9 @@ struct Pending {
 }
 pub struct TerrainGenerateManager {
     window: Option<u64>,
+    pub confirmation: Option<Kind>,
+    pub modal_slot: Option<u64>,
+    pub upload_progress: Option<(usize, usize, bool)>,
     pub window_settings: Option<crate::ui::terrain_generator::Settings>,
     session: Option<u64>,
     session_input: Option<Input>,
@@ -295,6 +298,9 @@ impl Default for TerrainGenerateManager {
         let (sender, receiver) = mpsc::channel();
         Self {
             window: None,
+            confirmation: None,
+            modal_slot: None,
+            upload_progress: None,
             window_settings: None,
             session: None,
             session_input: None,
@@ -318,6 +324,9 @@ impl Default for TerrainGenerateManager {
     }
 }
 impl TerrainGenerateManager {
+    pub fn modal_open(&self) -> bool {
+        self.confirmation.is_some() || self.modal_slot.is_some()
+    }
     pub fn open(&mut self, slot: u64) {
         self.close();
         self.window = Some(slot);
@@ -370,6 +379,8 @@ impl TerrainGenerateManager {
     }
     pub fn close(&mut self) {
         self.cancel();
+        self.confirmation = None;
+        self.modal_slot = None;
         self.window = None;
         self.window_settings = None;
         self.session = None;
@@ -385,6 +396,9 @@ impl TerrainGenerateManager {
         playing: bool,
         now: Duration,
     ) {
+        if self.modal_open() {
+            return;
+        }
         let Some(slot) = self.window else { return };
         let selected = scene.and_then(|s| {
             s.selected_object()
@@ -460,6 +474,34 @@ impl TerrainGenerateManager {
             .or_else(|| self.active.as_ref().map(|(input, _)| input))
             .or(self.preview_input.as_ref())
             .or(self.session_input.as_ref());
+        if self.modal_slot.is_some()
+            && input.is_some_and(|input| {
+                let manifest = input.path.trim_start_matches('/');
+                let stem = manifest.strip_suffix(".rveterrain").unwrap_or(manifest);
+                let settings = format!("{stem}.rveterraingen");
+                let chunks = format!("{stem}.chunks/");
+                changes.rescan
+                    || input.heightmap_changed(changes)
+                    || changes.paths.iter().any(|path| {
+                        let path = path.as_str().trim_start_matches('/');
+                        path == manifest || path == settings || path.starts_with(&chunks)
+                    })
+                    || changes.directory_paths.iter().any(|path| {
+                        let directory = path.as_str().trim_matches('/');
+                        directory.is_empty()
+                            || manifest.starts_with(&format!("{directory}/"))
+                            || chunks.starts_with(&format!("{directory}/"))
+                    })
+            })
+        {
+            self.cancel();
+            self.cache = None;
+            self.retain_cache = false;
+            self.status = Status::Failed(
+                "Terrain generation is stale: source files changed. Apply again.".into(),
+            );
+            return;
+        }
         if input.is_some_and(|input| input.heightmap_changed(changes)) {
             if self.session.is_some() {
                 self.cancel();
@@ -512,7 +554,7 @@ impl TerrainGenerateManager {
         if self.worker.is_some() && self.active.as_ref().is_some_and(|(_, k)| k.is_some()) {
             return Err("terrain generation is already running".into());
         }
-        self.close();
+        self.cancel_preview();
         if !input.current(scene) {
             return Err("terrain generation is stale".into());
         }
@@ -522,6 +564,8 @@ impl TerrainGenerateManager {
         input.scene_revision = scene.revision();
         let summary = input.summary(kind);
         self.preview = None;
+        self.modal_slot = Some(input.slot);
+        self.upload_progress = None;
         if self.worker.is_some() {
             self.queued = Some((input, (kind, terrain, before)));
             self.status = Status::Cancelling;
@@ -1020,6 +1064,154 @@ mod tests {
             .unwrap();
         let slot = scene.terrain_for_object(&id).unwrap().slot();
         (scene, slot, id)
+    }
+    #[test]
+    fn changed_source_files_cancel_apply_without_publishing() {
+        for path in [
+            "Terrain.rveterrain",
+            "Terrain.rveterraingen",
+            "Terrain.chunks/0_0.rvechunk",
+        ] {
+            let (mut scene, input) = fixture();
+            let original = scene
+                .terrains()
+                .by_slot(input.slot)
+                .unwrap()
+                .terrain()
+                .clone();
+            let mut manager = TerrainGenerateManager::default();
+            manager
+                .start(&mut scene, input.clone(), Kind::Generate)
+                .unwrap();
+            let mut changes = crate::asset_watch::AssetChanges::default();
+            changes
+                .paths
+                .insert(engine_files::VirtualPath::parse(path).unwrap());
+            manager.assets_changed(&changes);
+            assert!(
+                matches!(manager.status(), Status::Failed(message) if message.contains("source files changed"))
+            );
+            finish(&mut manager, &mut scene, Duration::ZERO);
+            assert_eq!(
+                scene.terrains().by_slot(input.slot).unwrap().terrain(),
+                &original
+            );
+            assert!(!scene.undo());
+        }
+    }
+    #[test]
+    fn uploading_modal_has_no_cancel_and_calculation_does() {
+        let mut state = crate::state::EditorState::new(None);
+        state.terrain_generate.modal_slot = Some(0);
+        let ctx = egui::Context::default();
+        for (status, cancellable) in [
+            (
+                Status::Running {
+                    kind: Kind::Generate,
+                    stage: "Calculating relief",
+                    fraction: 0.5,
+                },
+                true,
+            ),
+            (Status::Done(Summary::default()), false),
+        ] {
+            state.terrain_generate.status = status;
+            let mut labels = Vec::new();
+            for frame in 0..3 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280.0, 720.0),
+                        )),
+                        time: Some(frame as f64 * 0.1),
+                        ..Default::default()
+                    },
+                    |ui| crate::ui::terrain_generator::modal(ui.ctx(), &mut state),
+                );
+                output.textures_delta.clear();
+                labels = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| {
+                        if let egui::Shape::Text(text) = &shape.shape {
+                            Some(text.galley.text().to_owned())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+            }
+            assert_eq!(labels.iter().any(|label| label == "Cancel"), cancellable);
+            assert_eq!(
+                labels.iter().any(|label| label == "Uploading"),
+                !cancellable
+            );
+        }
+    }
+    #[test]
+    fn confirmation_counts_grow_shrink_and_overlap() {
+        let (_, mut input) = fixture();
+        input.coords = vec![ChunkCoord::new(0, 0), ChunkCoord::new(1, 0)];
+        for (grid, expected) in [
+            (
+                Grid {
+                    origin: [0, 0],
+                    size: [3, 1],
+                },
+                (2, 1, 0),
+            ),
+            (
+                Grid {
+                    origin: [0, 0],
+                    size: [1, 1],
+                },
+                (1, 0, 1),
+            ),
+            (
+                Grid {
+                    origin: [1, 0],
+                    size: [2, 1],
+                },
+                (1, 1, 1),
+            ),
+        ] {
+            input.settings.grid = Some(grid);
+            let summary = input.summary(Kind::Generate);
+            assert_eq!(
+                (summary.overwritten, summary.created, summary.removed),
+                expected
+            );
+            assert_eq!(
+                summary.estimated_bytes,
+                (expected.0 + expected.1) * 80 * 1024
+            );
+        }
+        assert_eq!(input.summary(Kind::Layers).overwritten, 2);
+        assert_eq!(input.summary(Kind::Foliage).overwritten, 2);
+    }
+    #[test]
+    fn apply_keeps_window_settings_and_cancel_preserves_document() {
+        let (mut scene, slot, _) = session_fixture();
+        let input = Input::capture(&scene, slot, PathBuf::new()).unwrap();
+        let mut manager = TerrainGenerateManager::default();
+        manager.open(slot);
+        manager.window_settings = Some(crate::ui::terrain_generator::Settings::new(
+            crate::terrain_edit::GeneratorState::Loaded(input.settings.clone()),
+        ));
+        let original = scene.terrains().by_slot(slot).unwrap().terrain().clone();
+        let revision = scene.revision();
+        let dirty = scene.is_dirty();
+        manager.start(&mut scene, input, Kind::Generate).unwrap();
+        assert_eq!(manager.window_slot(), Some(slot));
+        assert!(manager.window_settings.is_some());
+        assert!(manager.modal_open());
+        manager.cancel();
+        finish(&mut manager, &mut scene, Duration::ZERO);
+        assert_eq!(scene.revision(), revision);
+        assert_eq!(scene.is_dirty(), dirty);
+        assert_eq!(scene.terrains().by_slot(slot).unwrap().terrain(), &original);
+        assert_eq!(manager.window_slot(), Some(slot));
     }
     #[test]
     fn session_closing_reasons_preserve_document() {

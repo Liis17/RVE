@@ -23,7 +23,7 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     // Команды numpad забираются всегда: при модальном окне или вводе текста они отбрасываются.
     let view_commands = std::mem::take(&mut state.view_commands);
     // Модальное окно перекрывает указатель, но не клавиатуру: правки за ним запрещены.
-    if state.player_build_modal_open()
+    if state.editor_modal_open()
         || state.unsaved_prompt.is_some()
         || state.project_dialog.is_some()
         || state.recovery_prompt.is_some()

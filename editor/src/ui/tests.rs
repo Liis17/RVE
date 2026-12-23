@@ -5820,7 +5820,14 @@ fn terrain_generator_window_preview_cancel() {
     let labels = h.labels(Vec::new(), panel);
     assert!(labels.iter().any(|(t, _)| t == "Terrain Generator"));
     assert!(labels.iter().any(|(t, _)| t == "Grid"));
-    assert!(!labels.iter().any(|(t, _)| t.starts_with("Apply")));
+    for label in ["Generate All", "Apply Layers", "Apply Foliage"] {
+        assert!(labels.iter().any(|(text, _)| text == label));
+    }
+    let footer = labels
+        .iter()
+        .find(|(text, _)| text == "Generate All")
+        .unwrap()
+        .1;
     h.panel(
         vec![
             Event::PointerMoved(pos2(450.0, 400.0)),
@@ -5837,6 +5844,14 @@ fn terrain_generator_window_preview_cancel() {
         h.panel(Vec::new(), panel);
     }
     let labels = h.labels(Vec::new(), panel);
+    assert_eq!(
+        labels
+            .iter()
+            .find(|(text, _)| text == "Generate All")
+            .unwrap()
+            .1,
+        footer
+    );
     let at = labels
         .iter()
         .find(|(t, _)| t == "Cancel")
@@ -5846,6 +5861,116 @@ fn terrain_generator_window_preview_cancel() {
     h.click(at, panel);
     assert!(!h.state.terrain_generate.session_open());
     assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
+}
+
+#[test]
+fn terrain_generator_retry_preserves_document_and_allows_publication() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let entry = h.scene_mut().terrains_mut().iter_mut().next().unwrap();
+    let slot = entry.slot();
+    assert!(
+        entry
+            .sync_render::<(), _>(None, |_| Err("GPU upload failed"))
+            .is_err()
+    );
+    let original = entry.terrain().clone();
+    let revision = h.scene().revision();
+    let dirty = h.scene().is_dirty();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    assert!(labels.iter().any(|(text, _)| text == "GPU upload failed"));
+    let at = labels
+        .iter()
+        .find(|(text, _)| text == "Retry")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, panel);
+    let entry = h.scene_mut().terrains_mut().iter_mut().next().unwrap();
+    assert!(entry.render_error().is_none());
+    entry
+        .sync_render::<(), &str>(None, |_| {
+            Ok(crate::terrain_edit::TerrainPublication::Published {
+                resource: (),
+                complete: true,
+            })
+        })
+        .unwrap();
+    assert!(!entry.manifest_render_dirty());
+    assert_eq!(entry.terrain(), &original);
+    assert_eq!(h.scene().revision(), revision);
+    assert_eq!(h.scene().is_dirty(), dirty);
+}
+
+#[test]
+fn terrain_modal_blocks_undo_redo_save_delete_and_scene_edits() {
+    let mut h = terrain_brush_harness();
+    let revision = h.scene().revision();
+    let selection = h.scene().selection().map(str::to_owned);
+    h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+    for (key, modifiers) in [
+        (egui::Key::Z, Modifiers::COMMAND),
+        (egui::Key::Y, Modifiers::COMMAND),
+        (egui::Key::S, Modifiers::COMMAND),
+        (egui::Key::Delete, Modifiers::NONE),
+        (egui::Key::D, Modifiers::COMMAND),
+    ] {
+        h.press(key, modifiers);
+    }
+    assert!(h.state.actions.is_empty());
+    assert!(
+        h.state
+            .edit_scene(|scene| scene.create_object(&NewObject::Empty, None))
+            .is_none()
+    );
+    assert_eq!(h.scene().revision(), revision);
+    assert_eq!(h.scene().selection(), selection.as_deref());
+}
+
+#[test]
+fn terrain_confirmation_starts_only_on_confirm() {
+    fn settings_panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    fn confirm_panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::modal(ui.ctx(), state);
+    }
+    for confirm in [false, true] {
+        let mut h = terrain_brush_harness();
+        let _project = TemporaryAudioProject::with_events(&mut h, &[]);
+        let slot = h
+            .scene()
+            .terrain_for_object(h.scene().selection().unwrap())
+            .unwrap()
+            .slot();
+        h.state.terrain_generate.open(slot);
+        h.panel(Vec::new(), settings_panel);
+        let revision = h.scene().revision();
+        let dirty = h.scene().is_dirty();
+        h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+        h.panel(Vec::new(), confirm_panel);
+        let labels = h.labels(Vec::new(), confirm_panel);
+        let label = if confirm { "Confirm" } else { "Cancel" };
+        let at = labels
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap()
+            .1
+            .center();
+        h.click(at, confirm_panel);
+        assert!(h.state.terrain_generate.confirmation.is_none());
+        assert_eq!(h.state.terrain_generate.is_running(), confirm);
+        assert_eq!(h.state.terrain_generate.modal_slot, confirm.then_some(slot));
+        assert_eq!(h.scene().revision(), revision);
+        assert_eq!(h.scene().is_dirty(), dirty);
+        assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
+        assert!(h.state.terrain_generate.window_settings.is_some());
+        h.state.terrain_generate.close();
+    }
 }
 
 #[test]

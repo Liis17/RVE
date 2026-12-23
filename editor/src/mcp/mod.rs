@@ -303,12 +303,12 @@ fn execute_call(
                 "permission '{}' is disabled",
                 call.permission.flag()
             )))
-        } else if state.player_build_modal_open()
+        } else if state.editor_modal_open()
             && call.permission != Permission::Read
             && !matches!(call.name, "build_status" | "acoustic_bake_status")
         {
             Some(ToolResult::error(
-                "the player build dialog is active; editor changes are blocked",
+                "an editor modal is active; editor changes are blocked",
             ))
         } else if state.mcp_generation != call.generation {
             Some(ToolResult::error(
@@ -659,7 +659,47 @@ mod tests {
                     result.content[0]["text"]
                         .as_str()
                         .unwrap()
-                        .contains("build dialog")
+                        .contains("modal")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terrain_confirmation_allows_reads_and_status_but_not_mutations() {
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        let state = app.mcp_state_mut();
+        state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+        let generation = state.mcp_generation;
+        for (name, permission, denied) in [
+            ("write_text_file", Permission::Assets, true),
+            ("play_start", Permission::Play, true),
+            ("build_player", Permission::Build, true),
+            ("build_status", Permission::Build, false),
+            ("editor_status", Permission::Read, false),
+        ] {
+            let result = execute_pending(
+                name,
+                &json!({}),
+                permission,
+                Permissions {
+                    assets: true,
+                    build: true,
+                    play: true,
+                    ..Permissions::default()
+                },
+                generation,
+                Instant::now() + Duration::from_secs(1),
+                &mut app,
+            )
+            .unwrap();
+            assert_eq!(result.is_error, denied, "{name}");
+            if denied {
+                assert!(
+                    result.content[0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("modal")
                 );
             }
         }

@@ -1355,6 +1355,9 @@ impl EditorApp {
 
     /// Записывает копию изменённой сцены не чаще `AUTOSAVE_INTERVAL`.
     fn autosave_tick(&mut self) {
+        if self.state.terrain_generate.modal_open() {
+            return;
+        }
         let Some(scene) = &self.state.scene else {
             return;
         };
@@ -2384,7 +2387,7 @@ impl EditorApp {
 
     fn run_actions(&mut self) {
         for action in std::mem::take(&mut self.state.actions) {
-            if self.state.player_build_modal_open() {
+            if self.state.editor_modal_open() {
                 // The dialog dismisses itself before posting its confirmed action.
                 continue;
             }
@@ -2691,7 +2694,7 @@ impl EditorApp {
                 state.stop_pad_preset_test();
             }
             cursor_request = play_cursor::sync(ui.ctx(), state, dock, window_focused);
-            if !state.player_build_modal_open()
+            if !state.editor_modal_open()
                 && console_open
                 && let Some(rect) = state.game_view.rect
             {
@@ -2972,7 +2975,7 @@ impl EditorApp {
 }
 
 pub(crate) fn console_modal_open(state: &EditorState) -> bool {
-    state.player_build_modal_open()
+    state.editor_modal_open()
         || state.unsaved_prompt.is_some()
         || state.project_dialog.is_some()
         || state.new_project_dialog.is_some()
@@ -3921,7 +3924,7 @@ impl WindowHandler for EditorApp {
         {
             self.user_settings.window_size = Some(size);
         }
-        let building = self.state.player_build_modal_open();
+        let building = self.state.editor_modal_open();
         if building
             && matches!(
                 event,
@@ -4137,7 +4140,43 @@ impl WindowHandler for EditorApp {
             .terrain_generate
             .poll(self.state.scene.as_mut(), self.terrain_clock.elapsed())
         {
-            self.state.log.push(LogLevel::Warn, message);
+            let level = if matches!(
+                self.state.terrain_generate.status(),
+                crate::terrain_generate::Status::Failed(_)
+            ) {
+                LogLevel::Error
+            } else {
+                LogLevel::Warn
+            };
+            self.state.log.push(level, message);
+        }
+        if let Some(slot) = self.state.terrain_generate.modal_slot {
+            let manager = &mut self.state.terrain_generate;
+            match manager.status() {
+                crate::terrain_generate::Status::Done(_) => {
+                    if let Some(entry) = self
+                        .state
+                        .scene
+                        .as_ref()
+                        .and_then(|s| s.terrains().by_slot(slot))
+                    {
+                        if entry.render_error().is_some() {
+                            manager.modal_slot = None;
+                        } else if let Some(gpu) = &self.gpu {
+                            manager.upload_progress = gpu.scene.terrain_upload_progress(
+                                self.state.scene.as_ref().unwrap().terrains(),
+                                slot,
+                            );
+                            if manager.upload_progress.is_none() && !entry.manifest_render_dirty() {
+                                manager.modal_slot = None;
+                            }
+                        }
+                    }
+                }
+                crate::terrain_generate::Status::Idle
+                | crate::terrain_generate::Status::Failed(_) => manager.modal_slot = None,
+                _ => {}
+            }
         }
         let acoustic_bake_changed = self.acoustic_bake.poll();
         self.sync_acoustic_bake_state();
@@ -4227,6 +4266,9 @@ impl WindowHandler for EditorApp {
     }
 
     fn close_requested(&mut self) -> bool {
+        if self.state.terrain_generate.modal_open() {
+            self.state.terrain_generate.close();
+        }
         self.state.action(Action::Exit);
         self.run_actions();
         if let Some(window) = &self.window {
@@ -5100,6 +5142,29 @@ mod tests {
     }
 
     #[test]
+    fn terrain_modal_discards_queued_actions_and_blocks_console() {
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        app.state.scene = Some(EditorScene::new_untitled().unwrap());
+        app.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+        for action in [
+            Action::NewScene,
+            Action::OpenScene(None),
+            Action::OpenProject,
+            Action::Save,
+            Action::SaveAs,
+            Action::Play,
+            Action::Exit,
+        ] {
+            app.state.action(action);
+        }
+        app.run_actions();
+        assert!(app.state.scene.is_some());
+        assert!(app.state.unsaved_prompt.is_none());
+        assert!(!app.exit);
+        assert!(console_modal_open(&app.state));
+    }
+
+    #[test]
     fn player_settings_precede_the_save_prompt_and_preserve_the_confirmed_request() {
         let root = temp_project("player-settings");
         let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
@@ -5200,7 +5265,7 @@ mod tests {
             app.poll_build();
             std::thread::yield_now();
         }
-        assert!(app.state.player_build_modal_open());
+        assert!(app.state.editor_modal_open());
         assert_eq!(app.state.build_succeeded, None);
         app.state.action(Action::Exit);
         app.state.action(Action::BuildPlayer { with_server: false });
@@ -5208,7 +5273,7 @@ mod tests {
         assert!(!app.exit && app.state.build_settings.is_none());
         assert!(console_modal_open(&app.state)); // also blocks the Backquote overlay
         std::fs::write(&gate, []).unwrap();
-        while app.state.player_build_modal_open() {
+        while app.state.editor_modal_open() {
             assert!(Instant::now() < deadline);
             app.poll_build();
             std::thread::yield_now();

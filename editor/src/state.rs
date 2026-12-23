@@ -1081,6 +1081,10 @@ impl EditorState {
         self.build.is_some() || self.build_settings.is_some()
     }
 
+    pub fn editor_modal_open(&self) -> bool {
+        self.player_build_modal_open() || self.terrain_generate.modal_open()
+    }
+
     /// Есть ли несохранённые правки сцены или списка тяжёлых префабов.
     pub fn has_unsaved_changes(&self) -> bool {
         self.ui_document
@@ -1111,7 +1115,7 @@ impl EditorState {
         &mut self,
         change: impl FnOnce(&mut EditorScene) -> Result<T, String>,
     ) -> Option<T> {
-        if self.is_playing() {
+        if self.is_playing() || self.editor_modal_open() {
             return None;
         }
         let scene = self.scene.as_mut()?;

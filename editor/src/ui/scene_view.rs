@@ -139,7 +139,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         );
     }
     let [width, height] = state.scene_view.size;
-    if state.player_build_modal_open() {
+    if state.editor_modal_open() {
         terrain_tools::hide(state);
         return;
     }
@@ -187,7 +187,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
 }
 
 pub(super) fn asset_drag_blocked(ctx: &egui::Context, state: &EditorState) -> bool {
-    state.player_build_modal_open()
+    state.editor_modal_open()
         || state.is_playing()
         || state.console_open
         || state.scene_camera_flying
