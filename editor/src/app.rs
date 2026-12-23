@@ -4187,6 +4187,7 @@ impl WindowHandler for EditorApp {
                 _ => {}
             }
         }
+        self.state.terrain_generate.finish_tracking();
         let acoustic_bake_changed = self.acoustic_bake.poll();
         self.sync_acoustic_bake_state();
         let background_pending = self.background_pending();

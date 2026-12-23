@@ -87,3 +87,8 @@ Parent: [[Index]]
 `terrain_brush` (EditScene) применяет мировой путь `[x, z]` общим ядром кистей и транзакцией begin/update/commit: одна запись Undo на мазок. Поддерживает raise, lower, smooth, flatten, noise, paint_layer, paint_foliage и erase_foliage. До изменений проверяет параметры, 1–1024 точки, максимум 4096 отпечатков и 64 чанка. Во время Play недоступен; точки вне тирейна ничего не меняют. Возвращает `changed_chunks` и `warnings`. Незавершённый UI-мазок сначала фиксируется. Ошибка любого отпечатка откатывает весь MCP-запрос через снимки чанков, без записи в историю.
 
 Путь `terrain_brush` переводится из мировых X/Z вычитанием позиции объекта; `target_height` остаётся локальным. Необязательные hardness/spacing/noise_scale равны 0.5/0.25/10; Noise Scale по умолчанию совпадает с UI. Обработчик MCP проверяет `supports_surface_brushes` (число чанков + 16 ≤ 1024) для высот и слоёв тем же сообщением, что UI; растительность не ограничивается.
+
+
+## Генерация тирейна
+
+Terrain generation tools are hosted in `editor/src/mcp/terrain.rs`: `terrain_generate` and `terrain_generate_cancel` require EditScene; `terrain_generate_status` requires Read. Status and cancellation remain available during the terrain modal, with the same live permission recheck. Settings merge and asynchronous apply contracts are described in [[Engine/RveEditor#Фоновая генерация тирейна]].

@@ -145,6 +145,9 @@ impl Input {
                     || source.starts_with(&format!("{directory}/"))
             })
     }
+    pub fn grid(&self) -> Grid {
+        self.settings.grid.unwrap()
+    }
     pub fn summary(&self, kind: Kind) -> Summary {
         if kind != Kind::Generate {
             return Summary {
@@ -272,6 +275,10 @@ pub struct TerrainGenerateManager {
     window: Option<u64>,
     pub confirmation: Option<Kind>,
     pub modal_slot: Option<u64>,
+    pub last_apply_id: u64,
+    pub last_apply_slot: Option<u64>,
+    pub last_apply_result: Option<String>,
+    pub last_apply_error: Option<String>,
     pub upload_progress: Option<(usize, usize, bool)>,
     pub window_settings: Option<crate::ui::terrain_generator::Settings>,
     session: Option<u64>,
@@ -300,6 +307,10 @@ impl Default for TerrainGenerateManager {
             window: None,
             confirmation: None,
             modal_slot: None,
+            last_apply_id: 0,
+            last_apply_slot: None,
+            last_apply_result: None,
+            last_apply_error: None,
             upload_progress: None,
             window_settings: None,
             session: None,
@@ -324,6 +335,30 @@ impl Default for TerrainGenerateManager {
     }
 }
 impl TerrainGenerateManager {
+    pub fn finish_tracking(&mut self) {
+        if self.last_apply_slot.is_some() && self.last_apply_result.is_none() {
+            match &self.status {
+                Status::Done(_) if self.modal_slot.is_none() => {
+                    self.last_apply_result = Some("done".into())
+                }
+                Status::Failed(error) => {
+                    self.last_apply_error = Some(error.clone());
+                    self.last_apply_result = Some("failed".into());
+                }
+                Status::Idle if self.worker.is_none() => {
+                    self.last_apply_result = Some("cancelled".into())
+                }
+                _ => {}
+            }
+        }
+    }
+    #[cfg(test)]
+    pub fn finish_for_tests(&mut self, scene: &mut EditorScene) {
+        if let Some(worker) = self.worker.take() {
+            worker.join().unwrap();
+        }
+        self.poll(Some(scene), Duration::ZERO);
+    }
     pub fn report_error(&mut self, message: String) {
         self.status = Status::Failed(message);
     }
@@ -543,6 +578,9 @@ impl TerrainGenerateManager {
     }
     pub fn reset(&mut self) {
         self.close();
+        self.last_apply_slot = None;
+        self.last_apply_result = None;
+        self.last_apply_error = None;
         self.cache = None;
         self.retain_cache = false;
         self.preview = None;
@@ -568,6 +606,10 @@ impl TerrainGenerateManager {
         let summary = input.summary(kind);
         self.preview = None;
         self.modal_slot = Some(input.slot);
+        self.last_apply_id = self.last_apply_id.wrapping_add(1);
+        self.last_apply_slot = Some(input.slot);
+        self.last_apply_result = None;
+        self.last_apply_error = None;
         self.upload_progress = None;
         if self.worker.is_some() {
             self.queued = Some((input, (kind, terrain, before)));

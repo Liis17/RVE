@@ -450,6 +450,14 @@ pub enum ProjectSettingsSubtab {
 }
 
 impl EditorState {
+    #[cfg(test)]
+    pub fn finish_terrain_job_for_tests(&mut self) {
+        self.terrain_generate
+            .finish_for_tests(self.scene.as_mut().unwrap());
+        self.terrain_generate.modal_slot = None;
+        self.terrain_generate.finish_tracking();
+    }
+
     pub fn new(scripts_path: Option<PathBuf>) -> Self {
         Self {
             dock_pins: Default::default(),
