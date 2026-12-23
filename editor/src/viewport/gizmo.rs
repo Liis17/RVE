@@ -2,9 +2,11 @@
 
 use super::camera::Ray;
 use engine_scene::SceneTransform;
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 
 const MIN_SCALE: f32 = 0.001;
+/// Косинус угла, до которого оси объекта и гизмо считаются совпадающими.
+const ALIGNED_AXIS: f32 = 0.99999;
 
 /// Активный инструмент гизмо.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,8 +197,9 @@ enum Motion {
     },
 }
 
-/// Все значения отсчитываются от нажатия, а не от предыдущего кадра. Групповое
-/// перемещение и поворот работают в мире, масштаб у каждого объекта остаётся локальным.
+/// Все значения отсчитываются от нажатия, а не от предыдущего кадра. Группа перемещается,
+/// поворачивается и масштабируется в мире вокруг центра гизмо; одиночный объект
+/// масштабируется по своей локальной оси.
 #[derive(Clone, Debug)]
 pub struct GizmoDrag {
     pub tool: GizmoTool,
@@ -283,29 +286,55 @@ impl GizmoDrag {
 
     fn scale_factor(&self, ray: Ray, step: Option<f32>) -> Option<f32> {
         let change = self.linear_offset(ray)? / self.frame.length;
-        if self.handle != GizmoHandle::Uniform {
+        if self.handle != GizmoHandle::Uniform && !self.is_group() {
             return Some(1.0 + change);
         }
-        // Защёлкиваем общий множитель, а не три компоненты: не искажаем пропорции,
-        // даже если исходные масштабы различны, отрицательны или выделена группа.
+        // Защёлкиваем общий множитель, а не компоненты масштаба: не искажаем пропорции и
+        // расстояния в группе, даже если исходные масштабы различны или отрицательны.
         let floor = self
             .targets
             .iter()
-            .flat_map(|t| t.start.scale)
+            .flat_map(|t| match self.handle {
+                GizmoHandle::Axis(i) => vec![t.start.scale[self.group_axis(t, i)]],
+                _ => t.start.scale.to_vec(),
+            })
             .filter(|v| *v != 0.0)
             .map(|v| (MIN_SCALE / v.abs()).min(1.0))
             .fold(MIN_SCALE, f32::max);
         Some((1.0 + snap(change, step)).max(floor))
     }
 
-    /// Удлинение ручек рисуется относительно начального гизмо. У осевой ручки
-    /// учитываются та же привязка и ограничение у нуля, что и у выбранного объекта.
+    fn is_group(&self) -> bool {
+        self.targets.len() > 1
+    }
+
+    /// Локальная ось объекта группы, масштаб по которой растягивает его вдоль оси гизмо `i`.
+    /// Если оси объекта не совпадают с осью гизмо, точный результат содержит сдвиг, который
+    /// нельзя записать в TRS: тогда объект масштабируется по собственной оси `i`.
+    fn group_axis(&self, target: &DragTarget, i: usize) -> usize {
+        let direction = self.frame.axes[i];
+        let local = Mat3::from_mat4(target.parent_world)
+            * Mat3::from_quat(euler_rotation(target.start.rotation));
+        // Растяжение вдоль `direction` в осях объекта равно I + (f − 1)·u·vᵀ. Матрица
+        // диагональна, только если u и v направлены вдоль одной и той же оси.
+        let (u, v) = (
+            (local.inverse() * direction).normalize_or_zero(),
+            (local.transpose() * direction).normalize_or_zero(),
+        );
+        (0..3)
+            .find(|&k| u[k].abs() > ALIGNED_AXIS && v[k].abs() > ALIGNED_AXIS)
+            .unwrap_or(i)
+    }
+
+    /// Удлинение ручек рисуется относительно начального гизмо. У осевой ручки одиночного
+    /// объекта учитываются та же привязка и ограничение у нуля, что и у его масштаба.
     pub fn display_scales(&self, ray: Ray, step: Option<f32>, active: &str) -> [f32; 3] {
         let mut factors = [1.0; 3];
         if self.tool == GizmoTool::Scale
             && let Some(factor) = self.scale_factor(ray, step)
         {
             match self.handle {
+                GizmoHandle::Axis(i) if self.is_group() => factors[i] = factor,
                 GizmoHandle::Axis(i) => {
                     let targets = &self.targets;
                     let start = targets
@@ -366,7 +395,24 @@ impl GizmoDrag {
             }
             GizmoTool::Scale => {
                 let factor = self.scale_factor(ray, step)?;
+                let offset = |t: &DragTarget| t.world_position - self.frame.origin;
                 match self.handle {
+                    GizmoHandle::Axis(i) if self.is_group() => {
+                        let axis = self.frame.axes[i];
+                        Some(apply(&|t| {
+                            let mut scaled = t.start;
+                            scaled.scale[self.group_axis(t, i)] *= factor;
+                            let delta = axis * (axis.dot(offset(t)) * (factor - 1.0));
+                            translate(scaled, t.parent_world, delta)
+                        }))
+                    }
+                    GizmoHandle::Uniform if self.is_group() => Some(apply(&|t| {
+                        let scaled = SceneTransform {
+                            scale: t.start.scale.map(|v| v * factor),
+                            ..t.start
+                        };
+                        translate(scaled, t.parent_world, offset(t) * (factor - 1.0))
+                    })),
                     GizmoHandle::Axis(i) => {
                         Some(apply(&|t| scale_snapped(t.start, i, factor, step)))
                     }
@@ -417,13 +463,17 @@ fn rotate(start: SceneTransform, parent_world: Mat4, world_rotation: Quat) -> Sc
     rotate_with_parent(start, parent_rotation, world_rotation)
 }
 
+fn euler_rotation(degrees: [f32; 3]) -> Quat {
+    let [x, y, z] = degrees.map(f32::to_radians);
+    Quat::from_euler(EulerRot::YXZ, y, x, z)
+}
+
 fn rotate_with_parent(
     start: SceneTransform,
     parent_rotation: Quat,
     world_rotation: Quat,
 ) -> SceneTransform {
-    let radians = Vec3::from_array(start.rotation) * (std::f32::consts::PI / 180.0);
-    let local = Quat::from_euler(EulerRot::YXZ, radians.y, radians.x, radians.z);
+    let local = euler_rotation(start.rotation);
     let updated =
         (parent_rotation.inverse() * world_rotation * parent_rotation * local).normalize();
     let (y, x, z) = updated.to_euler(EulerRot::YXZ);
@@ -840,13 +890,147 @@ mod tests {
     }
 
     #[test]
-    fn group_scale_changes_each_local_scale_and_keeps_positions() {
+    fn group_scale_stretches_scales_and_positions_from_the_gizmo_center() {
         let scaled = group_drag(GizmoTool::Scale, 0, Vec3::X, ray_at(1.0))
             .update(ray_at(3.0), None)
             .unwrap();
-        for ((_, transform), x) in scaled.iter().zip([-2.0, 2.0]) {
-            assert!((transform.scale[0] - 2.0).abs() < 1e-4);
-            assert_eq!(transform.position, [x, 0.0, 0.0]);
+        for ((_, transform), x) in scaled.iter().zip([-4.0, 4.0]) {
+            assert_near(Vec3::from_array(transform.scale), Vec3::new(2.0, 1.0, 1.0));
+            assert_near(Vec3::from_array(transform.position), Vec3::new(x, 0.0, 0.0));
+        }
+        // Поперёк оси положения не меняются.
+        let across = group_drag(GizmoTool::Scale, 1, Vec3::Y, ray_at_y(1.0))
+            .update(ray_at_y(3.0), None)
+            .unwrap();
+        for ((_, transform), x) in across.iter().zip([-2.0, 2.0]) {
+            assert_near(Vec3::from_array(transform.position), Vec3::new(x, 0.0, 0.0));
+        }
+    }
+
+    fn ray_at_y(y: f32) -> Ray {
+        Ray {
+            origin: Vec3::new(0.0, y, 10.0),
+            direction: Vec3::NEG_Z,
+        }
+    }
+
+    fn child_target(id: &str, start: SceneTransform, parent_world: Mat4) -> DragTarget {
+        DragTarget {
+            id: id.to_owned(),
+            start,
+            parent_world,
+            parent_rotation: parent_world.to_scale_rotation_translation().1,
+            world_position: world_matrix(start, parent_world).w_axis.truncate(),
+        }
+    }
+
+    fn scale_group(handle: GizmoHandle, origin: Vec3, targets: Vec<DragTarget>) -> GizmoDrag {
+        let frame = GizmoFrame {
+            origin,
+            axes: [Vec3::X, Vec3::Y, Vec3::Z],
+            length: 2.0,
+        };
+        GizmoDrag::begin(
+            GizmoTool::Scale,
+            handle,
+            ray_at(origin.x),
+            frame,
+            Vec3::X,
+            targets,
+        )
+        .unwrap()
+    }
+
+    /// Точный результат: растяжение мира вокруг `pivot`, применённое к мировой матрице.
+    fn stretched(world: Mat4, pivot: Vec3, scale: Vec3) -> Mat4 {
+        Mat4::from_translation(pivot)
+            * Mat4::from_scale(scale)
+            * Mat4::from_translation(-pivot)
+            * world
+    }
+
+    #[test]
+    fn group_scale_is_exact_under_different_rotated_and_scaled_parents() {
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let parents = [
+            // Неравномерный масштаб и поворот на 90°: ось X мира — локальная ось Y ребёнка.
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(2.0, 0.5, 3.0),
+                Quat::from_rotation_z(quarter),
+                Vec3::new(5.0, 1.0, 0.0),
+            ),
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(1.0, 4.0, 2.0),
+                Quat::IDENTITY,
+                Vec3::new(-3.0, 2.0, 1.0),
+            ),
+        ];
+        let start = SceneTransform {
+            position: [1.0, -2.0, 0.5],
+            scale: [1.5, -2.0, 0.5],
+            ..SceneTransform::default()
+        };
+        let targets = parents.map(|parent| child_target("t", start, parent));
+        let pivot = (targets[0].world_position + targets[1].world_position) / 2.0;
+        for (handle, scale) in [
+            (GizmoHandle::Axis(0), Vec3::new(2.0, 1.0, 1.0)),
+            (GizmoHandle::Uniform, Vec3::splat(2.0)),
+        ] {
+            let poses = scale_group(handle, pivot, targets.to_vec())
+                .update(ray_at(pivot.x + 2.0), None)
+                .unwrap();
+            for ((_, pose), parent) in poses.iter().zip(parents) {
+                let expected = stretched(world_matrix(start, parent), pivot, scale);
+                let actual = world_matrix(*pose, parent);
+                assert!(actual.abs_diff_eq(expected, 1e-3), "{actual} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn group_axis_scale_with_shear_keeps_exact_positions_and_uses_the_own_axis() {
+        let start = SceneTransform {
+            position: [3.0, 1.0, 0.0],
+            rotation: [0.0, 0.0, 30.0],
+            ..SceneTransform::default()
+        };
+        let parent = Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, 1.0, 1.0),
+            Quat::from_rotation_z(0.4),
+            Vec3::ZERO,
+        );
+        let targets = vec![child_target("a", start, parent), target("b", at(0.0, 0.0))];
+        let pivot = targets[0].world_position / 2.0;
+        let poses = scale_group(GizmoHandle::Axis(0), pivot, targets)
+            .update(ray_at(pivot.x + 2.0), None)
+            .unwrap();
+        let pose = poses[0].1;
+        assert_eq!(pose.rotation, start.rotation);
+        assert_near(Vec3::from_array(pose.scale), Vec3::new(2.0, 1.0, 1.0));
+        let expected = stretched(world_matrix(start, parent), pivot, Vec3::new(2.0, 1.0, 1.0));
+        assert_near(
+            world_matrix(pose, parent).w_axis.truncate(),
+            expected.w_axis.truncate(),
+        );
+    }
+
+    #[test]
+    fn snapped_group_axis_scale_uses_one_factor_and_stops_before_zero() {
+        let mut small = at(-2.0, 0.0);
+        small.scale = [0.5, 1.0, 1.0];
+        let mut large = at(2.0, 0.0);
+        large.scale = [3.0, 1.0, 1.0];
+        let starts = [small, large];
+        let targets = vec![target("a", small), target("b", large)];
+        let drag = scale_group(GizmoHandle::Axis(0), Vec3::ZERO, targets);
+        for (x, factor) in [(1.13, 1.6), (-99.0, 0.002), (0.0, 1.0)] {
+            let poses = drag.update(ray_at(x), Some(0.2)).unwrap();
+            for ((_, pose), start) in poses.iter().zip(starts) {
+                assert!((pose.scale[0] - start.scale[0] * factor).abs() < 1e-4);
+                assert!((pose.position[0] - start.position[0] * factor).abs() < 1e-4);
+            }
+            let shown = drag.display_scales(ray_at(x), Some(0.2), "a");
+            assert!((shown[0] - factor).abs() < 1e-4);
         }
     }
 

@@ -16,7 +16,9 @@ Select objects in Hierarchy or Scene. Drag a Hierarchy entry onto a parent to or
 Use Inspector for name, ID, active state, tag, layer and local Transform. Distinguish a display name from the ID used for references. Mark stationary objects Static. **Apply to children** extends the setting down the subtree. Clearing Static clears descendants. Change prefab static flags in the prefab.
 ### Transform tools
 
-Choose **Move**, **Rotate** or **Scale**. Drag a handle along its axis. **Global** uses world axes and **Local** follows object orientation. **Snap** defaults to steps of 0.5 units, 15 degrees and 0.1 scale. Edit each step in the toolbar (minimum 0.001). Translation and rotation count steps from the grab point. Axis scaling rounds to multiples with a minimum of one step.
+Choose **Move**, **Rotate** or **Scale**. Drag a handle along its axis. **Global** uses world axes and **Local** follows object orientation. **Snap** defaults to steps of 0.5 units, 15 degrees and 0.1 scale. Edit each step in the toolbar (minimum 0.001). Translation and rotation count steps from the grab point. Axis scaling of one object rounds its scale to multiples with a minimum of one step. For a group and for the center handle the shared factor is snapped instead.
+
+With several objects selected, all three tools work around the group center: **Rotate** and **Scale** change positions as well as rotation or scale. **Scale** always uses the axes of the active object, also in **Global**. A selected child of a selected parent is transformed only through its parent. If an object is not aligned with the dragged scale axis, its position is exact, but its own scale is approximated along its local axis, because a transform cannot store shear. The center handle has no such limit.
 ### Add Component
 
 Use **Add Component** for supported components. Existing sections expose fields, asset pickers and removal where permitted. Transform is required. Undo and redo scene edits through Edit. Save after checking Game.

@@ -334,6 +334,95 @@ fn dragging_the_move_handle_moves_along_the_axis_as_one_undo_step() {
     );
 }
 
+/// Куб, второй объект над ним и ребёнок куба выделены; инструмент — Scale.
+fn harness_with_scaled_group() -> (Harness, [String; 3], Pos2) {
+    let (mut harness, cube) = harness_with_cube();
+    let scene = harness.scene_mut();
+    let other = scene.create_object(&NewObject::Empty, None).unwrap();
+    let child = scene.create_object(&NewObject::Empty, Some(&cube)).unwrap();
+    let at = |position| engine_scene::SceneTransform {
+        position,
+        ..Default::default()
+    };
+    scene
+        .set_transforms(
+            &[
+                (other.clone(), at([3.0, 2.0, 0.0])),
+                (child.clone(), at([0.0, 0.5, 0.0])),
+            ],
+            None,
+        )
+        .unwrap();
+    scene.select(Some(&other));
+    scene.add_to_selection(&child);
+    scene.add_to_selection(&cube);
+    harness.state.tool = GizmoTool::Scale;
+    harness.panel(Vec::new(), scene_view::show);
+    let pivot = CUBE_POSITION + Vec3::Y;
+    let handle = pivot.distance(harness.state.camera.eye()) * 0.18;
+    let grab = harness.project(pivot + Vec3::Y * handle * 0.8);
+    (harness, [cube, other, child], grab)
+}
+
+#[test]
+fn group_scale_drag_moves_objects_from_the_center_once_and_is_one_undo_step() {
+    let (mut harness, ids, grab) = harness_with_scaled_group();
+    let transforms = |harness: &Harness| {
+        ids.clone()
+            .map(|id| harness.scene().object(&id).unwrap().transform)
+    };
+    let before = transforms(&harness);
+    harness.drag(
+        grab,
+        grab - vec2(0.0, 40.0),
+        PointerButton::Primary,
+        scene_view::show,
+    );
+    let [cube, other, child] = transforms(&harness);
+    let factor = cube.scale[1];
+    assert!(factor > 1.05, "{factor}");
+    assert!((other.scale[1] - factor).abs() < 1e-4);
+    assert!((cube.position[1] - (1.0 - factor)).abs() < 1e-3);
+    assert!((other.position[1] - (1.0 + factor)).abs() < 1e-3);
+    // Ребёнок выделенного куба меняется только вместе с ним.
+    assert_eq!(child, before[2]);
+    assert!(harness.scene_mut().undo());
+    assert_eq!(transforms(&harness), before);
+}
+
+#[test]
+fn undo_during_a_group_scale_drag_restores_positions_and_scales() {
+    let (mut harness, ids, grab) = harness_with_scaled_group();
+    let transforms = |harness: &Harness| {
+        ids.clone()
+            .map(|id| harness.scene().object(&id).unwrap().transform)
+    };
+    let before = transforms(&harness);
+    let press = button(grab, PointerButton::Primary, true);
+    let end = grab - vec2(0.0, 40.0);
+    for event in [
+        Event::PointerMoved(grab),
+        press,
+        Event::PointerMoved(grab - vec2(0.0, 20.0)),
+        Event::PointerMoved(end),
+    ] {
+        harness.panel(vec![event], scene_view::show);
+    }
+    assert!(harness.state.gizmo_drag.is_some());
+    assert_ne!(transforms(&harness), before);
+    toolbar::undo(&mut harness.state);
+    // Кнопка ещё нажата: отменённое перетаскивание не возобновляется.
+    harness.panel(
+        vec![Event::PointerMoved(end - vec2(0.0, 20.0))],
+        scene_view::show,
+    );
+    harness.panel(
+        vec![button(end, PointerButton::Primary, false)],
+        scene_view::show,
+    );
+    assert_eq!(transforms(&harness), before);
+}
+
 impl Harness {
     fn click_with(&mut self, at: Pos2, modifiers: Modifiers, panel: Panel) {
         let changed = Event::ModifiersChanged(modifiers);
