@@ -5,18 +5,58 @@ use crate::icons::{IconCache, object_icon};
 use crate::scene_edit::{EditorScene, NewObject};
 use crate::state::{Action, AssetDrag, EditorState, ObjectDrag, RenameFocus};
 use crate::ui::scene_view;
+use egui::collapsing_header::{CollapsingState, paint_default_icon};
 use engine_scene::SceneObject;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
-/// Опорная строка диапазона и неизменное исходное выделение жеста рамкой.
+/// Состояние панели между кадрами: опорная строка диапазона, исходное выделение жеста рамкой,
+/// строка с открытым контекстным меню и ширины подписей.
 #[derive(Default)]
 pub struct HierarchySelection {
     anchor: Option<String>,
     // Начало в координатах содержимого ScrollArea, а не окна.
     marquee: Option<(egui::Vec2, Vec<String>)>,
+    /// Строка с открытым контекстным меню: egui закрывает меню, если его строка не построена.
+    menu: Option<String>,
+    widths: LabelWidths,
 }
 
-type Rows = Vec<(String, egui::Rect)>;
+/// Ширины подписей: ширина содержимого учитывает и строки вне экрана, чтобы горизонтальная
+/// прокрутка не менялась при вертикальной, а раскладывать весь текст каждый кадр дорого.
+#[derive(Default)]
+struct LabelWidths {
+    /// Шрифт и масштаб, для которых измерены ширины.
+    style: Option<(egui::FontId, f32)>,
+    widths: HashMap<String, f32>,
+}
+
+impl LabelWidths {
+    /// Сбрасывает ширины при смене шрифта или когда в кеше накопились устаревшие подписи.
+    fn prepare(&mut self, ui: &egui::Ui, objects: usize) {
+        let style = Some((
+            egui::TextStyle::Button.resolve(ui.style()),
+            ui.pixels_per_point(),
+        ));
+        if self.style != style || self.widths.len() > objects * 2 + 1024 {
+            self.style = style;
+            self.widths.clear();
+        }
+    }
+
+    fn get(&mut self, ui: &egui::Ui, label: &str) -> f32 {
+        if let Some(width) = self.widths.get(label) {
+            return *width;
+        }
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font, egui::Color32::WHITE);
+        self.widths.insert(label.to_owned(), galley.size().x);
+        galley.size().x
+    }
+}
 
 impl HierarchySelection {
     fn click(
@@ -24,7 +64,7 @@ impl HierarchySelection {
         scene: &mut EditorScene,
         id: &str,
         modifiers: egui::Modifiers,
-        rows: &Rows,
+        rows: &[String],
     ) {
         let toggle = modifiers.command || modifiers.ctrl;
         if id.is_empty() {
@@ -39,8 +79,8 @@ impl HierarchySelection {
                 .anchor
                 .as_deref()
                 .or(scene.selection())
-                .and_then(|a| rows.iter().position(|(row, _)| row == a))
-            && let Some(to) = rows.iter().position(|(row, _)| row == id)
+                .and_then(|a| rows.iter().position(|row| row == a))
+            && let Some(to) = rows.iter().position(|row| row == id)
         {
             let mut next = if toggle {
                 scene.selected_ids().to_vec()
@@ -48,14 +88,14 @@ impl HierarchySelection {
                 Vec::new()
             };
             let mut included: HashSet<String> = next.iter().cloned().collect();
-            for (row, _) in &rows[from.min(to)..=from.max(to)] {
+            for row in &rows[from.min(to)..=from.max(to)] {
                 if row != id && included.insert(row.clone()) {
                     next.push(row.clone());
                 }
             }
             next.retain(|row| row != id);
             next.push(id.to_owned()); // Активна именно нажатая строка, даже при выборе вверх.
-            self.anchor.get_or_insert_with(|| rows[from].0.clone());
+            self.anchor.get_or_insert_with(|| rows[from].clone());
             scene.select_many(next);
         } else {
             if toggle {
@@ -144,6 +184,13 @@ fn filter_visible(objects: &[SceneObject], query: &str) -> HashSet<String> {
     visible
 }
 
+/// Индексы строк высотой `pitch`, пересекающих полосу `top..bottom` в координатах списка.
+fn visible_rows(top: f32, bottom: f32, pitch: f32, count: usize) -> Range<usize> {
+    // Приведение к usize насыщается: отрицательные значения дают 0.
+    let end = ((bottom / pitch).ceil() as usize).min(count);
+    ((top / pitch).floor() as usize).min(end)..end
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     if state.scene.is_none() {
         ui.label("Сцена не открыта");
@@ -157,7 +204,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     };
     let editable = !state.is_playing();
     let mut commands = Vec::new();
-    let mut rows = Rows::new();
+    // Порядок строк нужен для Shift-диапазона, в том числе через строки вне экрана.
+    let mut order = Vec::new();
     let rename = state.hierarchy_rename.clone();
     let rename_focus = state.hierarchy_rename_focus;
     // Поле остаётся доступным даже при поиске и свёрнутом родителе.
@@ -169,7 +217,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     }
     let query = state.hierarchy_filter.trim();
     let visible = (!query.is_empty()).then(|| filter_visible(&scene.view().objects, query));
-    let inactive = scene.inactive_in_hierarchy();
     egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
         chrome::tree_spacing(ui);
         ui.add_enabled_ui(editable, |ui| {
@@ -189,11 +236,82 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 rename_focus,
                 rename_path: &rename_path,
                 visible: visible.as_ref(),
-                inactive: &inactive,
             };
-            if let Some(roots) = children.get(&None) {
-                for object in roots.iter().filter(|object| tree.is_visible(object)) {
-                    tree.row(ui, object, &mut commands, &mut rows);
+            let panel = &mut state.hierarchy_selection;
+            panel.widths.prepare(ui, scene.view().objects.len());
+            let mut rows = Vec::new();
+            let mut guides = Vec::new();
+            tree.flatten(ui, None, 0, false, &mut rows, &mut guides);
+
+            let origin = ui.min_rect().min;
+            let indent = ui.spacing().indent;
+            let height = chrome::tree_row_height(ui);
+            let pitch = height + ui.spacing().item_spacing.y;
+            // Иконки загружаются вместе, поэтому место под них есть у всех строк или ни у одной.
+            let icons = state.icons.get("prefab").is_some();
+            let row_rects = rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    let label = panel.widths.get(ui, &tree.label_text(row.object));
+                    egui::Rect::from_min_size(
+                        origin + egui::vec2(indent * (row.depth + 1) as f32, index as f32 * pitch),
+                        egui::vec2(chrome::tree_row_width(ui, label, icons), height),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if let Some(last) = row_rects.last() {
+                let right = row_rects
+                    .iter()
+                    .map(|rect| rect.right())
+                    .fold(0.0, f32::max);
+                ui.allocate_space(egui::pos2(right, last.bottom()) - origin);
+            }
+
+            // Строятся видимые строки, а также поле переименования и строка с открытым меню:
+            // за экраном они должны сохранять фокус и ввод.
+            let clip = ui.clip_rect();
+            let on_screen = visible_rows(
+                clip.top() - origin.y,
+                clip.bottom() - origin.y,
+                pitch,
+                rows.len(),
+            );
+            let is_renaming = |id: &str| rename.as_ref().is_some_and(|(row, _)| row == id);
+            let open_menu = panel.menu.take();
+            for (index, row) in rows.iter().enumerate() {
+                let id = &row.object.id;
+                if !on_screen.contains(&index) && !is_renaming(id) && open_menu.as_ref() != Some(id)
+                {
+                    continue;
+                }
+                let left = origin.x + indent * row.depth as f32;
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(left, row_rects[index].top()),
+                    egui::pos2(ui.max_rect().right().max(left), row_rects[index].bottom()),
+                );
+                // Явный Id не зависит от прокрутки и числа построенных строк.
+                let mut row_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id(ui.make_persistent_id(("hierarchy_row", id)))
+                        .max_rect(rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                if tree.row(&mut row_ui, row, &mut commands) {
+                    panel.menu = Some(id.clone());
+                }
+                ui.expand_to_include_rect(row_ui.min_rect());
+            }
+            // Вертикальные линии вложенности раскрытых узлов.
+            if ui.visuals().indent_has_left_vline {
+                let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                for guide in &guides {
+                    let top = row_rects[guide.rows.start].top().max(clip.top());
+                    let bottom = (row_rects[guide.rows.end - 1].bottom() - 2.0).min(clip.bottom());
+                    if top < bottom {
+                        let x = origin.x + indent * (guide.depth as f32 + 0.5);
+                        ui.painter().vline(x, top..=bottom, stroke);
+                    }
                 }
             }
             // Оставшаяся область принимает объекты, делая их корневыми, и ресурсы.
@@ -235,8 +353,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 super::paint_marquee(ui, rect);
                 let mut next = base.clone();
                 let mut included: HashSet<&str> = base.iter().map(String::as_str).collect();
-                for (id, row_rect) in &rows {
-                    if row_rect.intersects(rect) && included.insert(id) {
+                for (row, row_rect) in rows.iter().zip(&row_rects) {
+                    let id = &row.object.id;
+                    if row_rect.intersects(rect) && !is_renaming(id) && included.insert(id) {
                         next.push(id.clone());
                     }
                 }
@@ -255,10 +374,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                     &mut commands,
                 );
             });
+            if commands
+                .iter()
+                .any(|command| matches!(command, Command::Select(..)))
+            {
+                order = rows
+                    .iter()
+                    .map(|row| row.object.id.clone())
+                    .filter(|id| !is_renaming(id))
+                    .collect();
+            }
         });
     });
     for command in commands {
-        apply(state, command, &rows);
+        apply(state, command, &order);
     }
 }
 
@@ -307,6 +436,22 @@ fn create_menu(
     }
 }
 
+/// Строка раскрытого дерева; строится, только если видна.
+struct Row<'a> {
+    object: &'a SceneObject,
+    depth: usize,
+    /// Состояние раскрытия узла с видимыми детьми.
+    node: Option<CollapsingState>,
+    /// Объект неактивен сам или через предка; его подпись приглушена.
+    inactive: bool,
+}
+
+/// Линия вложенности: глубина раскрытого узла и строки его потомков.
+struct Guide {
+    depth: usize,
+    rows: Range<usize>,
+}
+
 struct TreeContext<'a> {
     scene: &'a EditorScene,
     icons: &'a IconCache,
@@ -317,74 +462,97 @@ struct TreeContext<'a> {
     rename_path: &'a HashSet<&'a str>,
     /// Видимые при фильтре объекты; `None` — фильтра нет.
     visible: Option<&'a HashSet<String>>,
-    /// Объекты, которые неактивны сами или через предка; их подписи приглушены.
-    inactive: &'a HashSet<String>,
 }
 
-impl TreeContext<'_> {
+impl<'a> TreeContext<'a> {
     fn is_visible(&self, object: &SceneObject) -> bool {
         self.visible
             .is_none_or(|visible| visible.contains(&object.id))
             || self.rename_path.contains(object.id.as_str())
     }
 
-    fn row(
+    /// Дописывает в `rows` строки детей `parent` с их раскрытыми потомками сверху вниз.
+    fn flatten(
         &self,
-        ui: &mut egui::Ui,
-        object: &SceneObject,
-        commands: &mut Vec<Command>,
-        rows: &mut Rows,
+        ui: &egui::Ui,
+        parent: Option<&str>,
+        depth: usize,
+        parent_inactive: bool,
+        rows: &mut Vec<Row<'a>>,
+        guides: &mut Vec<Guide>,
     ) {
-        let children = self
-            .children
-            .get(&Some(object.id.as_str()))
-            .map(|children| {
-                children
-                    .iter()
-                    .filter(|child| self.is_visible(child))
-                    .collect::<Vec<_>>()
+        let Some(objects) = self.children.get(&parent) else {
+            return;
+        };
+        for &object in objects.iter().filter(|object| self.is_visible(object)) {
+            let id = object.id.as_str();
+            let inactive = parent_inactive || !object.active;
+            let node = self
+                .children
+                .get(&Some(id))
+                .filter(|children| children.iter().any(|child| self.is_visible(child)))
+                .map(|_| {
+                    // При фильтре узлы раскрыты, а свёрнутость обычного дерева не меняется.
+                    let salt = if self.visible.is_some() {
+                        "hierarchy_filtered"
+                    } else {
+                        "hierarchy"
+                    };
+                    let mut node = CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        ui.make_persistent_id((salt, id)),
+                        true,
+                    );
+                    if self.rename_focus.is_some() && self.rename_path.contains(id) {
+                        node.set_open(true);
+                        node.store(ui.ctx());
+                    }
+                    node
+                });
+            let open = node.as_ref().is_some_and(CollapsingState::is_open);
+            rows.push(Row {
+                object,
+                depth,
+                node,
+                inactive,
             });
-        match children {
-            Some(children) if !children.is_empty() => {
-                // При фильтре узлы раскрыты, а свёрнутость обычного дерева не меняется.
-                let salt = if self.visible.is_some() {
-                    "hierarchy_filtered"
-                } else {
-                    "hierarchy"
-                };
-                let id = ui.make_persistent_id((salt, &object.id));
-                let mut node = egui::collapsing_header::CollapsingState::load_with_default_open(
-                    ui.ctx(),
-                    id,
-                    true,
-                );
-                if self.rename_focus.is_some() && self.rename_path.contains(object.id.as_str()) {
-                    node.set_open(true);
-                }
-                node.show_header(ui, |ui| self.label(ui, object, commands, rows))
-                    .body(|ui| {
-                        for child in children {
-                            self.row(ui, child, commands, rows);
-                        }
-                    });
-            }
-            _ => {
-                ui.horizontal(|ui| {
-                    // Отступ совпадает с шириной стрелки сворачивания.
-                    ui.add_space(ui.spacing().indent);
-                    self.label(ui, object, commands, rows);
+            if open {
+                let first = rows.len();
+                self.flatten(ui, Some(id), depth + 1, inactive, rows, guides);
+                guides.push(Guide {
+                    depth,
+                    rows: first..rows.len(),
                 });
             }
         }
     }
 
-    fn label(
-        &self,
-        ui: &mut egui::Ui,
-        object: &SceneObject,
-        commands: &mut Vec<Command>,
-        rows: &mut Rows,
-    ) {
+    /// Строит строку; `true` — открыто её контекстное меню.
+    fn row(&self, ui: &mut egui::Ui, row: &Row, commands: &mut Vec<Command>) -> bool {
+        if let Some(node) = &row.node {
+            let mut node = node.clone();
+            let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.x);
+            if node.show_toggle_button(ui, paint_default_icon).clicked() {
+                node.store(ui.ctx());
+            }
+            ui.spacing_mut().item_spacing.x = spacing;
+        } else {
+            // Отступ совпадает с шириной стрелки сворачивания.
+            ui.add_space(ui.spacing().indent);
+        }
+        self.label(ui, row, commands)
+    }
+
+    fn label_text<'b>(&self, object: &'b SceneObject) -> Cow<'b, str> {
+        if self.icons.get("prefab").is_none() && self.scene.instance(&object.id).is_some() {
+            Cow::Owned(format!("📦 {}", row_name(object)))
+        } else {
+            Cow::Borrowed(row_name(object))
+        }
+    }
+
+    fn label(&self, ui: &mut egui::Ui, row: &Row, commands: &mut Vec<Command>) -> bool {
+        let object = row.object;
         if let Some((renaming, text)) = self.rename
             && renaming == &object.id
         {
@@ -413,18 +581,14 @@ impl TreeContext<'_> {
             } else if response.changed() {
                 commands.push(Command::EditRename(object.id.clone(), text));
             }
-            return;
+            return false;
         }
         let selected = self.scene.is_selected(&object.id);
         let instance = self.scene.instance(&object.id);
         let part = self.scene.is_prefab_part(&object.id);
         // Корень экземпляра помечен значком, объекты префаба — цветом, как в Unity.
         let prefab_icon = instance.and_then(|_| self.icons.get("prefab"));
-        let mut text = egui::RichText::new(if instance.is_some() && prefab_icon.is_none() {
-            format!("📦 {}", row_name(object))
-        } else {
-            row_name(object).to_owned()
-        });
+        let mut text = egui::RichText::new(self.label_text(object));
         if selected {
             text = text.color(chrome::selected_ink(ui));
             if instance.is_some() || part {
@@ -439,7 +603,7 @@ impl TreeContext<'_> {
                 ui.visuals().hyperlink_color
             });
         }
-        if self.inactive.contains(&object.id) {
+        if row.inactive {
             text = if selected {
                 text.italics()
             } else {
@@ -448,7 +612,6 @@ impl TreeContext<'_> {
         }
         let image = prefab_icon.or_else(|| self.icons.get(object_icon(object)));
         let response = chrome::tree_row(ui, image, text, selected);
-        rows.push((object.id.clone(), response.rect));
         let response = match instance {
             Some(instance) => response.on_hover_text(format!("/{}", instance.prefab.as_str())),
             None => response,
@@ -478,7 +641,7 @@ impl TreeContext<'_> {
                 Some(object.id.clone()),
             ));
         }
-        response.context_menu(|ui| {
+        let menu = response.context_menu(|ui| {
             if ui.button("Rename").clicked() {
                 commands.push(Command::BeginRename(
                     object.id.clone(),
@@ -516,10 +679,11 @@ impl TreeContext<'_> {
                 }
             }
         });
+        menu.is_some()
     }
 }
 
-fn apply(state: &mut EditorState, command: Command, rows: &Rows) {
+fn apply(state: &mut EditorState, command: Command, rows: &[String]) {
     match command {
         Command::Select(id, modifiers) => {
             state.inspected_asset = None;
@@ -603,6 +767,21 @@ mod tests {
             .map(|object| object.id.clone())
             .collect::<Vec<_>>();
         assert_eq!(children, [first, second]);
+    }
+
+    #[test]
+    fn visible_rows_cover_the_viewport_and_stay_inside_the_list() {
+        assert_eq!(visible_rows(0.0, 240.0, 24.0, 10_000), 0..10);
+        // Частично видимые строки сверху и снизу входят в диапазон.
+        assert_eq!(visible_rows(25.0, 241.0, 24.0, 10_000), 1..11);
+        // Размер диапазона не зависит от числа строк, пока список выше окна.
+        assert_eq!(visible_rows(2_400.0, 2_640.0, 24.0, 1_000).len(), 10);
+        assert_eq!(visible_rows(2_400.0, 2_640.0, 24.0, 10_000).len(), 10);
+        // Короткий список, область выше списка, прокрутка дальше конца и пустой список.
+        assert_eq!(visible_rows(-50.0, 240.0, 24.0, 3), 0..3);
+        assert_eq!(visible_rows(-50.0, -10.0, 24.0, 3), 0..0);
+        assert!(visible_rows(500.0, 740.0, 24.0, 3).is_empty());
+        assert!(visible_rows(0.0, 240.0, 24.0, 0).is_empty());
     }
 
     #[test]

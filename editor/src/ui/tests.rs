@@ -7,6 +7,7 @@ mod appearance_tests;
 #[path = "tests/backdrop.rs"]
 mod backdrop_tests;
 mod dock_pins;
+mod hierarchy_rows;
 mod material_form;
 mod workflow_panels;
 mod workspace_panels;
