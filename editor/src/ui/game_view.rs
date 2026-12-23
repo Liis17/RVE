@@ -1,6 +1,6 @@
 //! Панель Game: сцена глазами камеры из документа.
 
-use super::scene_view::feed_play_pointer;
+use crate::play_cursor::MotionSource;
 use crate::state::EditorState;
 use egui::{Color32, Rect, Sense};
 use engine_scene::{ObjectHandle, SceneDocument, World};
@@ -135,6 +135,37 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     }
     if state.is_playing() {
         feed_play_pointer(ui, state, rect, pixels_per_point);
+    }
+}
+
+/// Передаёт положение курсора и прокрутку над Game в ввод скриптов.
+fn feed_play_pointer(ui: &egui::Ui, state: &mut EditorState, rect: Rect, pixels_per_point: f32) {
+    if state.console_open || state.scene_camera_flying {
+        return;
+    }
+    let (pointer, delta, scroll) = ui.input(|input| {
+        (
+            input.pointer.latest_pos(),
+            input.pointer.delta(),
+            input.smooth_scroll_delta,
+        )
+    });
+    // Дельту egui добавляем только если источник не raw: иначе счёт двойной.
+    let egui_motion =
+        state.play_cursor.motion_source(state.pointer_over_game()) == MotionSource::Egui;
+    let Some(play) = &mut state.play else {
+        return;
+    };
+    let input = play.input_mut();
+    if let Some(pointer) = pointer
+        && rect.contains(pointer)
+    {
+        let local = (pointer - rect.min) * pixels_per_point;
+        input.set_cursor(local.x, local.y);
+        if egui_motion {
+            input.add_mouse_delta(delta.x * pixels_per_point, delta.y * pixels_per_point);
+        }
+        input.add_wheel(scroll.x, scroll.y);
     }
 }
 

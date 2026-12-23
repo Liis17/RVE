@@ -86,7 +86,8 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     if pressed(Key::R) {
         state.tool = GizmoTool::Scale;
     }
-    if pressed(Key::F) {
+    // В Play клавиша над Game принадлежит игре и не двигает камеру Scene.
+    if pressed(Key::F) && !(state.is_playing() && state.pointer_over_game()) {
         scene_view::focus_selection(state);
     }
     if pressed(Key::Delete) {
