@@ -2049,6 +2049,10 @@ impl EditorApp {
             self.state.log.error(error);
             return;
         }
+        if let Err(error) = project.apply_physics_materials(&mut world) {
+            self.state.log.error(error);
+            return;
+        }
         let needs_library = prefabs.has_heavy_scripts()
             || play_document
                 .objects
@@ -2072,17 +2076,19 @@ impl EditorApp {
             return;
         };
         let protocol = engine_network::protocol_id(&project.settings.id, &project.settings.version);
-        let network = match self.state.play_network.plan(
-            &project.settings.network,
-            protocol,
-            engine_network::replication::scene_hash(&play_document),
-        ) {
-            Ok(network) => network,
-            Err(error) => {
-                self.state.log.error(error);
-                return;
-            }
-        };
+        let network =
+            match self
+                .state
+                .play_network
+                .plan(&project.settings.network, protocol, || {
+                    prefabs.network_scene_hash(&play_document, &world)
+                }) {
+                Ok(network) => network,
+                Err(error) => {
+                    self.state.log.error(error);
+                    return;
+                }
+            };
         let network_summary = network.as_ref().map(|plan| plan.summary.clone());
         let tuning = gamepad_tuning(&project.settings.input.gamepad);
         let pads = editor_gamepads(&mut self.state.gamepads, tuning);
@@ -2101,7 +2107,6 @@ impl EditorApp {
         });
         let result: Result<PlaySession, String> = (|| {
             project.apply_camera_settings(&mut world)?;
-            project.apply_physics_materials(&mut world)?;
             prefabs.prepare_ui(&world, &project.assets)?;
             prefabs
                 .prepare_localization(project.settings.localization.as_ref(), &project.assets)?;

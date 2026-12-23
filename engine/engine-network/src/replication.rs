@@ -508,6 +508,7 @@ pub fn decode(bytes: &[u8], codec: PoseCodec) -> Result<Message, NetError> {
 /// Учитываются сетевые объекты документа (id, authority, `network_transform`). Документ — результат
 /// раскрытия префабов: экземпляры `[[instances]]` в нём уже развёрнуты, поэтому путь префаба входит
 /// в хэш только через раскрытые объекты. Порядок в тексте и форматирование TOML на хэш не влияют.
+/// Рельеф документ не содержит: его добавляет [`scene_hash_with_terrain`].
 pub fn scene_hash(document: &SceneDocument) -> [u8; 32] {
     let mut objects: Vec<Vec<u8>> = document
         .objects
@@ -569,6 +570,19 @@ pub fn scene_hash(document: &SceneDocument) -> [u8; 32] {
     }
     let mut hasher = blake3::Hasher::new_derive_key("RVE network scene hash v1");
     hasher.update(&buffer);
+    *hasher.finalize().as_bytes()
+}
+
+/// Дополняет [`scene_hash`] дайджестом рельефа, который физика посчитала по загруженным чанкам.
+///
+/// Без тирейна в физике (`None`) хэш не меняется.
+pub fn scene_hash_with_terrain(scene_hash: [u8; 32], terrain: Option<[u8; 32]>) -> [u8; 32] {
+    let Some(terrain) = terrain else {
+        return scene_hash;
+    };
+    let mut hasher = blake3::Hasher::new_derive_key("RVE network scene and terrain hash v1");
+    hasher.update(&scene_hash);
+    hasher.update(&terrain);
     *hasher.finalize().as_bytes()
 }
 

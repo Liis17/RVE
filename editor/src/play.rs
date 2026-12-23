@@ -174,6 +174,21 @@ impl PlayPrefabs {
         Ok(())
     }
 
+    /// Хэш сцены с тем же рельефом, который получит физика Play. Считается так же, как в
+    /// `rve-player` и `rve-server`; физические материалы мира уже должны быть разрешены.
+    pub fn network_scene_hash(
+        &self,
+        document: &SceneDocument,
+        world: &World,
+    ) -> Result<[u8; 32], String> {
+        let terrain = engine_physics::terrain_digest(world, &self.terrain_shapes)
+            .map_err(|error| error.to_string())?;
+        Ok(engine_network::replication::scene_hash_with_terrain(
+            engine_network::replication::scene_hash(document),
+            terrain,
+        ))
+    }
+
     fn load_sound_events(&self, world: &World) -> Result<SoundEventCatalog, String> {
         let paths = world
             .asset_paths()
@@ -2462,6 +2477,48 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .unwrap();
         assert!((f64::from(hit.point.y) - expected * 2.0).abs() < 1e-5);
         session.stop();
+    }
+
+    #[test]
+    fn network_scene_hash_matches_runtime_and_follows_unsaved_heights() {
+        use engine_terrain::{ChunkCoord, GridRect, Terrain, TerrainDesc, TerrainLayer};
+
+        // Сцена, рельеф и значение те же, что в тестах `engine-runtime/src/scene.rs`.
+        const HASH: &str = "caa3d8105e065a3eb27b5b210aa2b5128c9a66ebd5e7c0eaf2a89a7ae1116a76";
+        let document = document(
+            "[[assets]]\npath='/island.rveterrain'\n[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='ground'\nstatic=true\n[objects.transform]\nposition=[4,5,6]\n[objects.terrain]\nterrain='/island.rveterrain'\n",
+        );
+        let world = World::from_document(&document).unwrap();
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/ground.png")]);
+        desc.height_step = 0.1;
+        desc.chunks = vec![ChunkCoord::new(0, 0), ChunkCoord::new(-1, 0)];
+        let mut terrain = Terrain::new(desc).unwrap();
+        let heights = (0..=256)
+            .flat_map(|z| (-256..=256).map(move |x| (x * 7 + z * 3) % 50 - 20))
+            .collect::<Vec<i64>>();
+        terrain
+            .write_heights_q(GridRect::new(-256, 0, 257, 257), &heights)
+            .unwrap();
+        let hash = |terrain: &Terrain| {
+            let mut terrains = crate::terrain_edit::EditorTerrains::default();
+            terrains
+                .add_loaded("island.rveterrain".to_owned(), terrain.clone())
+                .unwrap();
+            let mut prefabs = PlayPrefabs::default();
+            prefabs.prepare_terrain_physics(&world, &terrains).unwrap();
+            let hash = prefabs.network_scene_hash(&document, &world).unwrap();
+            hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        assert_eq!(hash(&terrain), HASH);
+        let height = terrain.height_q_at(10, 10).unwrap();
+        terrain.set_height_q(10, 10, height + 1).unwrap();
+        assert_ne!(hash(&terrain), HASH);
+
+        assert!(
+            PlayPrefabs::default()
+                .network_scene_hash(&document, &world)
+                .is_err()
+        );
     }
 
     #[test]
