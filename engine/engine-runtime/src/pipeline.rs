@@ -117,6 +117,8 @@ pub(crate) struct FrameSnapshot {
     /// Номер снимка в цикле скриптов; растёт, пока есть отправки. По нему render thread понимает,
     /// какие снимки ещё ссылаются на освобождаемый префаб.
     pub sequence: u64,
+    /// Render thread принял снимок из канала. Общий для всех копий снимка, см. `snapshot_delivered`.
+    pub taken: Arc<AtomicBool>,
     pub camera: Camera,
     pub active_camera: ObjectHandle,
     pub view: CameraSettings,
