@@ -814,7 +814,10 @@ pub(crate) fn scripts_thread(
         );
         match sent {
             SendOutcome::Sent => prefab_loads.set_last_sent_seq(frame_number),
-            SendOutcome::Background => {
+            SendOutcome::Background { delivered } => {
+                if delivered {
+                    prefab_loads.set_last_sent_seq(frame_number);
+                }
                 next_background_tick = clock.now().saturating_add(interval);
                 continue;
             }
@@ -881,7 +884,10 @@ pub(crate) fn load_script_library(
 
 pub(crate) enum SendOutcome {
     Sent,
-    Background,
+    /// Рендер ушёл в паузу; `delivered` — снимок всё же попал в канал кадров.
+    Background {
+        delivered: bool,
+    },
     Shutdown,
     Disconnected,
 }
@@ -891,10 +897,20 @@ pub(crate) enum ScriptSelection {
     Control(Result<ScriptControl, flume::RecvError>),
 }
 
+/// Попала ли в канал кадров хотя бы одна копия снимка. Вызывается, когда `Selector` уже завершён:
+/// недоставленную копию он уничтожил, а доставленная лежит в канале или отмечена рендером.
+/// `Arc::get_mut` синхронизируется с освобождением копии, поэтому отметка рендера уже видна.
+fn snapshot_delivered(snapshot: &mut Arc<FrameSnapshot>) -> bool {
+    Arc::get_mut(snapshot).is_none_or(|snapshot| snapshot.taken.load(Ordering::Acquire))
+}
+
+/// Отправляет снимок, не переставая принимать control-сообщения. `Selector` может выбрать control,
+/// когда снимок уже доставлен, поэтому снимок может уйти повторно: рендер отбрасывает повтор
+/// по `sequence`.
 pub(crate) fn send_snapshot(
     frame_tx: &Sender<Arc<FrameSnapshot>>,
     control_rx: &Receiver<ScriptControl>,
-    snapshot: Arc<FrameSnapshot>,
+    mut snapshot: Arc<FrameSnapshot>,
     background: &mut bool,
     #[cfg(feature = "dev-console")] pending_console_commands: &mut PendingConsoleCommands,
     #[cfg(not(feature = "dev-console"))] _: &mut PendingConsoleCommands,
@@ -914,7 +930,9 @@ pub(crate) fn send_snapshot(
             ScriptSelection::Control(Ok(ScriptControl::Background(value))) => {
                 *background = value;
                 if value {
-                    return SendOutcome::Background;
+                    return SendOutcome::Background {
+                        delivered: snapshot_delivered(&mut snapshot),
+                    };
                 }
             }
             #[cfg(feature = "dev-console")]

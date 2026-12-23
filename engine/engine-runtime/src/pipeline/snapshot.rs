@@ -209,6 +209,7 @@ pub(crate) fn make_snapshot(
         .collect();
     Ok(FrameSnapshot {
         sequence: 0,
+        taken: Arc::default(),
         camera: scene.camera,
         active_camera: world.active_camera(),
         view: scene.view,

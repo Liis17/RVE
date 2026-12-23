@@ -875,6 +875,7 @@ fn empty_snapshot() -> FrameSnapshot {
         sim_time: 0.0,
         wind: Default::default(),
         sequence: 0,
+        taken: Arc::default(),
         camera: Camera {
             position: Vec3::new(0.0, 0.0, 4.0),
             target: Vec3::ZERO,
@@ -927,6 +928,7 @@ fn motion_snapshot(
         sim_time: 0.0,
         wind: Default::default(),
         sequence: 0,
+        taken: Arc::default(),
         camera: Camera {
             position: Vec3::new(0.0, 0.0, 4.0),
             target: Vec3::ZERO,
@@ -1533,6 +1535,123 @@ fn full_snapshot_queue_does_not_prevent_scripts_from_observing_shutdown() {
     assert_eq!(frame_rx.len(), 1);
 }
 
+/// `Selector` выбрал `Background(true)`, пока канал занят `queued`.
+fn send_into_full_queue_on_background(
+    queued: Arc<FrameSnapshot>,
+    snapshot: Arc<FrameSnapshot>,
+) -> super::SendOutcome {
+    let (frame_tx, _frame_rx) = flume::bounded(1);
+    let (control_tx, control_rx) = flume::unbounded();
+    frame_tx.send(queued).unwrap();
+    control_tx.send(ScriptControl::Background(true)).unwrap();
+    send_snapshot(
+        &frame_tx,
+        &control_rx,
+        snapshot,
+        &mut false,
+        &mut Default::default(),
+        &mut Default::default(),
+    )
+}
+
+#[test]
+fn background_reports_whether_the_snapshot_reached_the_render() {
+    use super::SendOutcome::Background;
+
+    // Канал занят предыдущим снимком: текущий не доставлен.
+    assert!(matches!(
+        send_into_full_queue_on_background(Arc::new(empty_snapshot()), Arc::new(empty_snapshot())),
+        Background { delivered: false }
+    ));
+
+    // Копия текущего снимка уже лежит в канале.
+    let snapshot = Arc::new(empty_snapshot());
+    assert!(matches!(
+        send_into_full_queue_on_background(Arc::clone(&snapshot), snapshot),
+        Background { delivered: true }
+    ));
+
+    // Рендер принял копию и уже отпустил её.
+    let snapshot = Arc::new(empty_snapshot());
+    render_queued(&mut FakeBackend::default(), [Arc::clone(&snapshot)]);
+    assert!(matches!(
+        send_into_full_queue_on_background(Arc::new(empty_snapshot()), snapshot),
+        Background { delivered: true }
+    ));
+}
+
+/// Прогоняет `render_loop` по готовой очереди снимков до её конца.
+fn render_queued(
+    backend: &mut FakeBackend,
+    snapshots: impl IntoIterator<Item = Arc<FrameSnapshot>>,
+) {
+    let (frame_tx, frame_rx) = flume::unbounded();
+    let (_resource_tx, resource_rx) = flume::unbounded();
+    let (_control_tx, control_rx) = flume::unbounded();
+    let (script_tx, _script_rx) = flume::unbounded();
+    for snapshot in snapshots {
+        frame_tx.send(snapshot).unwrap();
+    }
+    drop(frame_tx);
+    render_loop(
+        backend,
+        640,
+        480,
+        None,
+        &frame_rx,
+        &resource_rx,
+        &control_rx,
+        &script_tx,
+        &mut render_test_window(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn repeated_snapshot_is_rendered_and_applies_particle_commands_once() {
+    let (applied_tx, applied_rx) = mpsc::channel();
+    let renders = Arc::new(AtomicUsize::new(0));
+    let mut backend = FakeBackend {
+        shared_renders: Some(Arc::clone(&renders)),
+        applied_particles: Some(applied_tx),
+        ..Default::default()
+    };
+    let object = motion_test_handles().1;
+    let burst = engine_scene::world::ParticleCommand::Burst { object, count: 4 };
+    let restart = engine_scene::world::ParticleCommand::Restart { object };
+    let repeated = snapshot_with_particle_commands(1, vec![burst]);
+
+    render_queued(
+        &mut backend,
+        [
+            Arc::clone(&repeated),
+            repeated,
+            snapshot_with_particle_commands(2, vec![restart]),
+        ],
+    );
+
+    assert_eq!(renders.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        applied_rx.try_iter().collect::<Vec<_>>(),
+        vec![vec![burst], vec![restart]]
+    );
+}
+
+#[test]
+fn first_snapshot_and_restarted_numbering_are_rendered() {
+    let renders = Arc::new(AtomicUsize::new(0));
+    let mut backend = FakeBackend {
+        shared_renders: Some(Arc::clone(&renders)),
+        ..Default::default()
+    };
+    // Первый снимок с номером 0 и нумерация, начатая заново после 5.
+    render_queued(
+        &mut backend,
+        [0, 5, 1].map(|sequence| snapshot_with_particle_commands(sequence, Vec::new())),
+    );
+    assert_eq!(renders.load(Ordering::SeqCst), 3);
+}
+
 fn render_test_window() -> PhaseWindow {
     PhaseWindow::new(
         SOURCE_RENDER,
@@ -1677,9 +1796,11 @@ fn paused_render_notifies_scripts_to_tick_in_background() {
 }
 
 fn snapshot_with_particle_commands(
+    sequence: u64,
     commands: Vec<engine_scene::world::ParticleCommand>,
 ) -> Arc<FrameSnapshot> {
     let mut snapshot = empty_snapshot();
+    snapshot.sequence = sequence;
     snapshot.particle_commands = commands;
     Arc::new(snapshot)
 }
@@ -1717,10 +1838,10 @@ fn particle_commands_of_a_paused_frame_are_applied_once_when_the_next_frame_rend
     ));
     // Снимок с командой принят на паузе и заменён следующим: команда не должна пропасть.
     frame_tx
-        .send(snapshot_with_particle_commands(vec![command]))
+        .send(snapshot_with_particle_commands(1, vec![command]))
         .unwrap();
     frame_tx
-        .send(snapshot_with_particle_commands(Vec::new()))
+        .send(snapshot_with_particle_commands(2, Vec::new()))
         .unwrap();
     control_tx.send(RenderControl::Occluded(false)).unwrap();
     assert!(matches!(
@@ -1728,7 +1849,7 @@ fn particle_commands_of_a_paused_frame_are_applied_once_when_the_next_frame_rend
         ScriptControl::Background(false)
     ));
     frame_tx
-        .send(snapshot_with_particle_commands(Vec::new()))
+        .send(snapshot_with_particle_commands(3, Vec::new()))
         .unwrap();
     control_tx.send(RenderControl::Shutdown).unwrap();
     assert!(worker.join().unwrap().is_ok());
@@ -1766,7 +1887,7 @@ fn particle_commands_are_not_reapplied_when_the_latest_frame_is_redrawn() {
         )
     });
     frame_tx
-        .send(snapshot_with_particle_commands(vec![command]))
+        .send(snapshot_with_particle_commands(1, vec![command]))
         .unwrap();
     assert_eq!(
         applied_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
@@ -3519,7 +3640,9 @@ fn frames_limit_ends_after_presented_frames_and_keeps_success_code() {
     let status = Arc::new(RuntimeStatus::default());
     let interrupt = ScriptInterruptHandle::new();
     frame_tx.send(Arc::new(empty_snapshot())).unwrap();
-    frame_tx.send(Arc::new(empty_snapshot())).unwrap();
+    let mut second = empty_snapshot();
+    second.sequence = 1;
+    frame_tx.send(Arc::new(second)).unwrap();
     render_thread(RenderThreadConfig {
         backend: Box::new(FakeBackend::default()),
         width: 640,

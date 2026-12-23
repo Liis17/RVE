@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.59.0"
+version = "0.59.1"
 dependencies = [
  "crash-handler",
  "egui",
