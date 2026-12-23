@@ -5764,3 +5764,69 @@ fn foliage_inspector_density_drag_is_one_undo_step() {
             .is_empty()
     );
 }
+
+#[test]
+fn terrain_generator_open_blocks_tools_and_escape_keeps_selection() {
+    let mut h = terrain_brush_harness();
+    let labels = h.labels(Vec::new(), scene_view::show);
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Generate…")
+        .unwrap()
+        .1
+        .center();
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    h.scene_mut().begin_terrain_stroke(slot).unwrap();
+    h.state.terrain_tools.tool = 2;
+    h.click(at, scene_view::show);
+    assert!(!h.scene().terrain_stroke_active());
+    assert!(h.state.terrain_generate.session_open());
+    assert_eq!(h.state.terrain_tools.tool, 0);
+    h.state.terrain_tools.tool = 1;
+    h.state.terrain_chunk_editing = true;
+    h.panel(Vec::new(), scene_view::show);
+    assert!(!h.state.terrain_chunk_editing);
+    assert_eq!(h.state.terrain_tools.tool, 0);
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    assert!(!h.state.terrain_generate.session_open());
+    assert!(h.scene().selection().is_some());
+}
+#[test]
+fn terrain_generator_window_preview_cancel() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    assert!(
+        !h.labels(Vec::new(), panel)
+            .iter()
+            .any(|(t, _)| t == "Terrain Generator")
+    );
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    assert!(labels.iter().any(|(t, _)| t == "Terrain Generator"));
+    assert!(labels.iter().any(|(t, _)| t == "Preview"));
+    assert!(
+        !labels
+            .iter()
+            .any(|(t, _)| t.starts_with("Apply") || t == "Grid")
+    );
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Cancel")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, panel);
+    assert!(!h.state.terrain_generate.session_open());
+}

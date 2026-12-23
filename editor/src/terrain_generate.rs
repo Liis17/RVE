@@ -276,6 +276,16 @@ impl TerrainGenerateManager {
         self.session = Some(slot);
         self.default_tile = true;
     }
+    pub fn session_open(&self) -> bool {
+        self.session.is_some()
+    }
+    pub fn preview_grid(&self) -> Option<(Grid, Grid)> {
+        let grid = self.session_input.as_ref()?.settings.grid?;
+        Some((grid, preview_rect(grid, self.tile)))
+    }
+    pub fn refresh(&mut self) {
+        self.tile_changed = true;
+    }
     pub fn is_open(&self, slot: u64) -> bool {
         self.session == Some(slot)
     }
@@ -381,9 +391,17 @@ impl TerrainGenerateManager {
             .map(|(input, _)| input)
             .or_else(|| self.pending.as_ref().map(|pending| &pending.input))
             .or_else(|| self.active.as_ref().map(|(input, _)| input))
-            .or(self.preview_input.as_ref());
+            .or(self.preview_input.as_ref())
+            .or(self.session_input.as_ref());
         if input.is_some_and(|input| input.heightmap_changed(changes)) {
-            self.reset();
+            if self.session.is_some() {
+                self.cancel();
+                self.cache = None;
+                self.retain_cache = false;
+                self.tile_changed = true;
+            } else {
+                self.reset();
+            }
         }
     }
     pub fn request_preview(&mut self, input: Input, tile: [i32; 2], now: Duration) {
@@ -1516,6 +1534,45 @@ mod tests {
             assert!(!manager.needs_poll());
             assert!(matches!(manager.status(), Status::Idle));
         }
+    }
+    #[test]
+    fn heightmap_event_keeps_open_session_and_picture() {
+        let (mut scene, slot, _) = session_fixture();
+        let mut manager = TerrainGenerateManager::default();
+        manager.open(slot);
+        manager.sync_session(Some(&scene), PathBuf::new(), false, Duration::ZERO);
+        let mut input = manager.session_input.clone().unwrap();
+        input.settings.base = BaseSettings::Heightmap(engine_terrain_gen::HeightmapSettings {
+            path: engine_files::VirtualPath::parse("height.raw").unwrap(),
+            min_height: 0.0,
+            max_height: 10.0,
+            detail: 0.0,
+            raw_size: Some([2, 2]),
+            raw_endian: Default::default(),
+        });
+        manager.session_input = Some(input.clone());
+        manager.preview_input = Some(input);
+        manager.pending = None;
+        manager.preview = Some(Preview {
+            chunks: Arc::new(Vec::new()),
+            origin: [0, 0],
+            cell_multiplier: 16,
+            bounds: Grid {
+                origin: [0, 0],
+                size: [1, 1],
+            },
+        });
+        manager.assets_changed(&crate::asset_watch::AssetChanges {
+            rescan: true,
+            ..Default::default()
+        });
+        assert!(manager.is_open(slot));
+        assert!(manager.preview().is_some());
+        assert!(manager.cache.is_none());
+        manager.sync_session(Some(&scene), PathBuf::new(), false, Duration::from_secs(1));
+        assert!(manager.pending.is_some());
+        manager.close();
+        manager.poll(Some(&mut scene), Duration::from_secs(1));
     }
     #[test]
     fn cache_reuses_coarse_and_invalidates_settings() {

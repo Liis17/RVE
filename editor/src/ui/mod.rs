@@ -19,6 +19,7 @@ mod project_splash;
 pub mod project_tags;
 pub mod scene_assets;
 pub mod scene_view;
+mod terrain_generator;
 pub mod toolbar;
 pub(crate) mod workspace_chrome;
 
@@ -261,6 +262,7 @@ fn show_workspace(
     if state.player_build_modal_open() {
         return; // Other dialogs must not steal input or replace the build modal.
     }
+    terrain_generator::show(ui.ctx(), state);
     show_unsaved_prompt(ui.ctx(), state);
     show_apply_prompt(ui.ctx(), state);
     show_recovery_prompt(ui.ctx(), state);

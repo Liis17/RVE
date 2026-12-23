@@ -272,7 +272,6 @@ fn apply_play_scene_request(state: &mut EditorState) {
 pub struct EditorApp {
     state: EditorState,
     acoustic_bake: AcousticBakeManager,
-    terrain_generate: crate::terrain_generate::TerrainGenerateManager,
     terrain_clock: Instant,
     control_click: bool,
     /// Окно в фокусе по событиям winit; без фокуса Play не захватывает курсор.
@@ -335,7 +334,6 @@ impl EditorApp {
         Self {
             state,
             acoustic_bake: AcousticBakeManager::default(),
-            terrain_generate: crate::terrain_generate::TerrainGenerateManager::default(),
             terrain_clock: Instant::now(),
             control_click: false,
             window_focused: false,
@@ -417,7 +415,6 @@ impl EditorApp {
         Self {
             state,
             acoustic_bake: AcousticBakeManager::default(),
-            terrain_generate: crate::terrain_generate::TerrainGenerateManager::default(),
             terrain_clock: Instant::now(),
             control_click: false,
             window_focused: false,
@@ -916,7 +913,7 @@ impl EditorApp {
 
     fn cancel_project_jobs(&mut self) {
         self.state.build_settings = None;
-        self.terrain_generate.reset();
+        self.state.terrain_generate.reset();
         self.acoustic_bake.reset();
         if let Some(job) = self.state.build.take() {
             job.kill();
@@ -1204,7 +1201,7 @@ impl EditorApp {
         let Some(scene) = self.state.scene.as_mut() else {
             return;
         };
-        self.terrain_generate.assets_changed(changes);
+        self.state.terrain_generate.assets_changed(changes);
         for warning in scene.reload_terrain_generators(changes, &root) {
             self.state.log.push(LogLevel::Warn, warning);
         }
@@ -1228,8 +1225,8 @@ impl EditorApp {
             let path = entry.path().to_owned();
             match scene.reload_terrain_from_disk(slot, &root) {
                 Ok(()) => {
-                    if self.terrain_generate.is_open(slot) {
-                        self.terrain_generate.close();
+                    if self.state.terrain_generate.is_open(slot) {
+                        self.state.terrain_generate.close();
                     }
                     self.state.log.push(
                         LogLevel::Warn,
@@ -1527,7 +1524,7 @@ impl EditorApp {
         if let Some(scene) = &mut self.state.scene {
             scene.commit_terrain_stroke();
         }
-        self.terrain_generate.reset();
+        self.state.terrain_generate.reset();
         self.acoustic_bake.reset();
         self.state.advance_mcp_generation();
         self.state.scene = Some(scene);
@@ -2002,7 +1999,7 @@ impl EditorApp {
     }
 
     fn start_play_now(&mut self) {
-        self.terrain_generate.close();
+        self.state.terrain_generate.close();
         self.state.stop_pad_preset_test();
         if self.state.project.is_none() {
             return;
@@ -2853,14 +2850,17 @@ impl EditorApp {
         let GpuState {
             renderer, scene, ..
         } = gpu;
-        let (status, shading_animating) = render_scene_frame(
+        let mut terrain_generate = std::mem::take(&mut self.state.terrain_generate);
+        let result = render_scene_frame(
             renderer,
             scene,
             &mut self.state,
-            &mut self.terrain_generate,
+            &mut terrain_generate,
             &ui_primitives,
             &game_ui_primitives,
-        )?;
+        );
+        self.state.terrain_generate = terrain_generate;
+        let (status, shading_animating) = result?;
         if !self.state.material_preview.visible {
             if let Some(texture) = self.state.material_preview_texture.take() {
                 self.bridge.unregister(texture);
@@ -4114,11 +4114,12 @@ impl WindowHandler for EditorApp {
         let scripts_output = self.poll_scripts_build();
         let repair_pending = self.project_repair_tick();
         let play_output = self.poll_play_process(now);
-        let terrain_preview_pending = self.terrain_generate.needs_poll();
+        let terrain_preview_pending = self.state.terrain_generate.needs_poll();
         let selected = self.state.scene.as_ref().and_then(|s| {
             let object = s.selected_object()?;
             let entry = s.terrain_for_object(&object.id)?;
-            self.terrain_generate
+            self.state
+                .terrain_generate
                 .is_open(entry.slot())
                 .then(|| (object.id.clone(), entry.terrain().desc().cell_size))
         });
@@ -4128,15 +4129,20 @@ impl WindowHandler for EditorApp {
             && let Some(object) = world.object_by_id(&id)
             && let Some(matrix) = world.world_matrix(object.handle)
         {
-            self.terrain_generate.default_tile(camera, matrix, cell);
+            self.state
+                .terrain_generate
+                .default_tile(camera, matrix, cell);
         }
-        self.terrain_generate.sync_session(
+        let assets_root = self.assets_root().unwrap_or_default();
+        let playing = self.state.is_playing();
+        self.state.terrain_generate.sync_session(
             self.state.scene.as_ref(),
-            self.assets_root().unwrap_or_default(),
-            self.state.is_playing(),
+            assets_root,
+            playing,
             self.terrain_clock.elapsed(),
         );
         for message in self
+            .state
             .terrain_generate
             .poll(self.state.scene.as_mut(), self.terrain_clock.elapsed())
         {
@@ -4157,7 +4163,7 @@ impl WindowHandler for EditorApp {
             || play_output
             || acoustic_bake_changed
             || terrain_preview_pending
-            || self.terrain_generate.needs_poll()
+            || self.state.terrain_generate.needs_poll()
             || background_pending
         {
             window.request_redraw();
@@ -4166,7 +4172,7 @@ impl WindowHandler for EditorApp {
     }
 
     fn next_wakeup(&mut self) -> Option<Instant> {
-        let preview = (self.background_pending() || self.terrain_generate.needs_poll())
+        let preview = (self.background_pending() || self.state.terrain_generate.needs_poll())
             .then(|| Instant::now() + PREVIEW_POLL);
         let build = self
             .state

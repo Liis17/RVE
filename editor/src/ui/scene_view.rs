@@ -597,7 +597,7 @@ fn collect_chunk_markers(
     view_projection: Mat4,
     rect: Rect,
 ) -> Vec<ChunkMarker> {
-    if !state.terrain_chunk_editing {
+    if state.terrain_generate.session_open() || !state.terrain_chunk_editing {
         return Vec::new();
     }
     let Some(scene) = &state.scene else {
@@ -706,7 +706,7 @@ fn handle_chunk_marker_click(
     response: &egui::Response,
     markers: &[ChunkMarker],
 ) -> bool {
-    if !response.clicked() {
+    if state.terrain_generate.session_open() || !response.clicked() {
         return false;
     }
     let Some(pointer) = response.interact_pointer_pos() else {

@@ -390,6 +390,7 @@ pub struct EditorState {
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
+    pub terrain_generate: crate::terrain_generate::TerrainGenerateManager,
     pub terrain_chunk_editing: bool,
     pub terrain_tools: crate::ui::scene_view::terrain_tools::Settings,
     pub terrain_preview_segments: Vec<[glam::Vec3; 2]>,
@@ -545,6 +546,7 @@ impl EditorState {
                 show_grid: true,
                 ..Default::default()
             },
+            terrain_generate: Default::default(),
             terrain_chunk_editing: false,
             terrain_tools: Default::default(),
             terrain_preview_segments: Vec::new(),
