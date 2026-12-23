@@ -625,6 +625,10 @@ fn cancel_terrain_upload<P: TerrainResourcePublisher>(
     }
     Ok(())
 }
+fn terrain_upload_budget_allows(published: usize, elapsed: Duration) -> bool {
+    published == 0 || (published < 16 && elapsed < Duration::from_millis(8))
+}
+
 fn advance_terrain_upload<P: TerrainResourcePublisher>(
     publisher: &mut P,
     resources: &mut TerrainResources<P::Id>,
@@ -682,42 +686,52 @@ fn advance_terrain_upload<P: TerrainResourcePublisher>(
     let upload = &resources.uploads[&key];
     let (id, capacity) = upload.resource.unwrap();
     if !upload.remaining.is_empty() {
-        let batch: Vec<_> = upload
-            .remaining
-            .iter()
-            .copied()
-            .take(if large { 1 } else { 16 })
-            .collect();
-        let batch_started = Instant::now();
-        let result = terrain_chunk_buffers(entry.terrain(), batch.iter().copied())
-            .map_err(RenderError::InvalidTerrain)
-            .and_then(|buffers| publisher.publish(id, &[], &buffers));
-        if let Err(error) = result {
-            cancel_terrain_upload(publisher, resources, key)?;
-            return Err(error);
+        let frame_started = Instant::now();
+        if large {
+            let mut published = 0;
+            loop {
+                let coord = *resources.uploads[&key].remaining.iter().next().unwrap();
+                let result = terrain_chunk_buffers(entry.terrain(), std::iter::once(coord))
+                    .map_err(RenderError::InvalidTerrain)
+                    .and_then(|buffers| publisher.publish(id, &[], &buffers));
+                if let Err(error) = result {
+                    cancel_terrain_upload(publisher, resources, key)?;
+                    return Err(error);
+                }
+                let upload = resources.uploads.get_mut(&key).unwrap();
+                upload.remaining.remove(&coord);
+                published += 1;
+                if upload.remaining.is_empty()
+                    || !terrain_upload_budget_allows(published, frame_started.elapsed())
+                {
+                    break;
+                }
+            }
+        } else {
+            let result = terrain_chunk_buffers(entry.terrain(), upload.remaining.iter().copied())
+                .map_err(RenderError::InvalidTerrain)
+                .and_then(|buffers| publisher.publish(id, &[], &buffers));
+            if let Err(error) = result {
+                cancel_terrain_upload(publisher, resources, key)?;
+                return Err(error);
+            }
+            resources.uploads.get_mut(&key).unwrap().remaining.clear();
         }
         let upload = resources.uploads.get_mut(&key).unwrap();
-        upload.max_batch = upload.max_batch.max(batch_started.elapsed());
-        for coord in batch {
-            upload.remaining.remove(&coord);
-        }
-        if !upload.remaining.is_empty() || large {
+        upload.max_batch = upload.max_batch.max(frame_started.elapsed());
+        if !resources.uploads[&key].remaining.is_empty() || large {
             return Ok(TerrainPublication::Deferred);
         }
     }
     let upload = &resources.uploads[&key];
-    eprintln!(
-        "Terrain GPU upload: {} chunks in {:.3}s, max group CPU {:.3}ms",
-        upload.total,
-        upload.started.elapsed().as_secs_f64(),
-        upload.max_batch.as_secs_f64() * 1000.0
-    );
-    log.info(format!(
-        "Terrain GPU upload: {} chunks in {:.3}s, max group CPU {:.3}ms",
-        upload.total,
-        upload.started.elapsed().as_secs_f64(),
-        upload.max_batch.as_secs_f64() * 1000.0
-    ));
+    if large {
+        log.info(format!(
+            "Terrain GPU upload: {} chunks in {:.3}s, max frame CPU {:.3}ms",
+            upload.total,
+            upload.started.elapsed().as_secs_f64(),
+            upload.max_batch.as_secs_f64() * 1000.0
+        ));
+    }
     resources.uploads.remove(&key);
     if let Some(old) = resources.remove(&key) {
         retire_terrain(publisher, resources, key, old.id, old.capacity)?;
@@ -6379,9 +6393,17 @@ active = true
     }
 
     #[test]
+    fn terrain_upload_budget_guarantees_progress_and_bounds_work() {
+        assert!(terrain_upload_budget_allows(0, Duration::from_secs(1)));
+        assert!(terrain_upload_budget_allows(15, Duration::from_millis(7)));
+        assert!(!terrain_upload_budget_allows(1, Duration::from_millis(8)));
+        assert!(!terrain_upload_budget_allows(16, Duration::ZERO));
+    }
+
+    #[test]
     fn full_replacement_obeys_capacity_and_upload_budget() {
         use crate::terrain_edit::TerrainEdit;
-        for count in [1, 247, 248, 1008, 1024] {
+        for count in [1, 16, 247, 248, 1008, 1024] {
             let mut test = TerrainTest::default();
             test.publisher.release_delay = 3;
             test.publisher.budget_only = true;
@@ -6395,7 +6417,12 @@ active = true
             test.terrains
                 .add_loaded("a.rveterrain".into(), Terrain::new(desc).unwrap())
                 .unwrap();
-            for _ in 0..count + 2 {
+            test.sync();
+            if count <= 16 {
+                assert!(test.resources.uploads.is_empty());
+                assert_eq!(test.publisher.groups, vec![count as usize]);
+            }
+            for _ in 0..count + 1 {
                 test.sync();
             }
             assert!(test.resources.uploads.is_empty());
