@@ -76,6 +76,18 @@ impl HeightField {
         )
     }
 
+    /// BLAKE3 of everything that defines the shape: grid size, cell size and heights.
+    pub(crate) fn content_hash(&self) -> [u8; 32] {
+        let mut bytes = Vec::with_capacity(12 + self.heights.len() * 4);
+        bytes.extend_from_slice(&(self.cells_x as u32).to_le_bytes());
+        bytes.extend_from_slice(&(self.cells_z as u32).to_le_bytes());
+        bytes.extend_from_slice(&self.cell_size.to_le_bytes());
+        for height in &self.heights {
+            bytes.extend_from_slice(&height.to_le_bytes());
+        }
+        *blake3::hash(&bytes).as_bytes()
+    }
+
     pub fn bounds(&self) -> Aabb {
         self.bounds
     }

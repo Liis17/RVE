@@ -298,11 +298,22 @@ pub(crate) struct PreparedScene {
     pub prefabs: PreparedPrefabs,
     /// Документы `.rveui` сцены и быстрых префабов с их ассетами.
     pub ui: PreparedUi,
-    /// Хэш раскрытого документа сцены для проверки совместимости клиента и сервера.
-    pub scene_hash: [u8; 32],
+    /// Хэш раскрытого документа сцены без рельефа; для сети — [`Self::network_scene_hash`].
+    scene_hash: [u8; 32],
 }
 
 impl PreparedScene {
+    /// Хэш сцены вместе с рельефом физики для проверки совместимости клиента и сервера.
+    /// Считается по запросу: одиночная игра не хеширует высоты.
+    pub(crate) fn network_scene_hash(&self) -> Result<[u8; 32], String> {
+        let terrain = engine_physics::terrain_digest(&self.world, &self.physics_shapes)
+            .map_err(|error| error.to_string())?;
+        Ok(engine_network::replication::scene_hash_with_terrain(
+            self.scene_hash,
+            terrain,
+        ))
+    }
+
     /// Геометрия моделей для коллайдеров мешей. Её используют и построение физики сцены, и
     /// вставка тел spawn-объектов, поэтому строится она один раз.
     pub(crate) fn physics_geometry(&self) -> Vec<ModelGeometry> {
@@ -5596,6 +5607,215 @@ distance = 10.0
         let levels = &prepared.render_assets.prefabs[prefab_path];
         assert!(!levels[0].as_ref().unwrap().animated);
     }
+    /// Хэш сцены [`TERRAIN_NETWORK_SCENE`] с рельефом [`network_terrain`]. То же значение закреплено
+    /// в `editor/src/play.rs`: Play редактора, игрок и сервер обязаны считать одинаково.
+    const TERRAIN_NETWORK_HASH: &str =
+        "caa3d8105e065a3eb27b5b210aa2b5128c9a66ebd5e7c0eaf2a89a7ae1116a76";
+    const TERRAIN_NETWORK_SCENE: &str = "[[assets]]\npath='/island.rveterrain'\n[[objects]]\nid='camera'\n[objects.camera]\n[[objects]]\nid='ground'\nstatic=true\n[objects.transform]\nposition=[4,5,6]\n[objects.terrain]\nterrain='/island.rveterrain'\n";
+
+    fn network_terrain() -> engine_terrain::Terrain {
+        use engine_terrain::{ChunkCoord, GridRect, Terrain, TerrainDesc, TerrainLayer};
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "/ground.png")]);
+        desc.height_step = 0.1;
+        desc.chunks = vec![ChunkCoord::new(0, 0), ChunkCoord::new(-1, 0)];
+        let mut terrain = Terrain::new(desc).unwrap();
+        let heights = (0..=256)
+            .flat_map(|z| (-256..=256).map(move |x| (x * 7 + z * 3) % 50 - 20))
+            .collect::<Vec<i64>>();
+        terrain
+            .write_heights_q(GridRect::new(-256, 0, 257, 257), &heights)
+            .unwrap();
+        terrain
+    }
+
+    /// Файлы проекта с тирейном: относительный путь и содержимое.
+    fn network_files(terrain: &engine_terrain::Terrain) -> Vec<(String, Vec<u8>)> {
+        let mut files = vec![
+            ("terrain.rvescene".to_owned(), TERRAIN_NETWORK_SCENE.into()),
+            ("ground.png".to_owned(), PNG_1X1.to_vec()),
+            (
+                "island.rveterrain".to_owned(),
+                terrain.desc().to_toml().unwrap().into_bytes(),
+            ),
+        ];
+        for (coord, chunk) in terrain.chunks() {
+            files.push((
+                format!("island.chunks/c_{}_{}.rvetchunk", coord.x, coord.z),
+                chunk.encode().unwrap(),
+            ));
+        }
+        files
+    }
+
+    fn network_hash(
+        files: &[(String, Vec<u8>)],
+        packed: bool,
+        graphical: bool,
+    ) -> Result<[u8; 32], String> {
+        let project = TempProject::new();
+        if packed {
+            let mut archive = engine_pak::ArchiveWriter::new(
+                fs::File::create(project.root().join("assets.rvepak")).unwrap(),
+                engine_pak::WriterOptions::default(),
+            )
+            .unwrap();
+            for (path, bytes) in files {
+                archive
+                    .add_local(VirtualPath::parse(path).unwrap(), bytes.as_slice(), None)
+                    .unwrap();
+            }
+            archive.finish().unwrap();
+        } else {
+            for (path, bytes) in files {
+                project.write(path, bytes);
+            }
+        }
+        let mut system = ResourceSystem::start(ResourceConfig {
+            root: project.root().to_owned(),
+            source_mode: if packed {
+                SourceMode::Auto
+            } else {
+                SourceMode::Loose
+            },
+            worker_count: 1,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let assets = Assets::with_resources(system.handle());
+        let hash = load_scene(&system.handle(), &assets, "terrain.rvescene", graphical)
+            .and_then(|prepared| prepared.network_scene_hash());
+        drop(assets);
+        system.shutdown().unwrap();
+        hash
+    }
+
+    /// Рукопожатие в памяти: `Ok`, если клиент подключился, иначе причина отказа.
+    fn handshake(server_hash: [u8; 32], client_hash: [u8; 32]) -> Result<(), String> {
+        use engine_network::{
+            Client, ClientConfig, NetworkEvent, Server, ServerConfig, ServerIdentity,
+        };
+        use std::time::{Duration, Instant};
+        let mut now = Instant::now();
+        let server_addr = "127.0.0.1:7777".parse().unwrap();
+        let client_addr = "127.0.0.1:7778".parse().unwrap();
+        let timeout = Duration::from_secs(5);
+        let mut server = Server::new(
+            ServerConfig {
+                protocol_id: [1; 32],
+                scene_hash: server_hash,
+                max_clients: 1,
+                password: None,
+                timeout,
+                position_step: 0.01,
+            },
+            ServerIdentity::ephemeral().unwrap(),
+            now,
+        )
+        .unwrap();
+        let mut client = Client::new(
+            ClientConfig {
+                protocol_id: [1; 32],
+                scene_hash: client_hash,
+                server: server_addr,
+                fingerprint: None,
+                insecure_no_pin: true,
+                password: None,
+                timeout,
+                position_step: 0.01,
+            },
+            now,
+        )
+        .unwrap();
+        for _ in 0..1000 {
+            now += Duration::from_millis(20);
+            let mut from_client = vec![client.update(now)];
+            while let Some(output) = from_client.pop() {
+                for event in output.events {
+                    match event {
+                        NetworkEvent::Connected { .. } => return Ok(()),
+                        NetworkEvent::Disconnected { reason, .. } => return Err(reason),
+                        _ => {}
+                    }
+                }
+                for (_, datagram) in output.datagrams {
+                    let replies = server.handle_datagram(client_addr, &datagram, now);
+                    for (_, reply) in replies.datagrams {
+                        from_client.push(client.handle_datagram(server_addr, &reply, now));
+                    }
+                }
+            }
+            for (_, datagram) in server.update(now).datagrams {
+                client.handle_datagram(server_addr, &datagram, now);
+            }
+        }
+        panic!("рукопожатие не завершилось");
+    }
+
+    #[test]
+    fn network_scene_hash_matches_across_packaging_headless_and_chunk_order() {
+        let terrain = network_terrain();
+        let files = network_files(&terrain);
+        let hash = network_hash(&files, false, false).unwrap();
+        let hex = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex, TERRAIN_NETWORK_HASH);
+        assert_eq!(hash, network_hash(&files, false, true).unwrap());
+        assert_eq!(hash, network_hash(&files, true, false).unwrap());
+
+        let mut desc = terrain.desc().clone();
+        desc.chunks.reverse();
+        let chunks = terrain.chunks().map(|(_, chunk)| chunk.clone()).collect();
+        let reordered = engine_terrain::Terrain::from_parts(desc, chunks).unwrap();
+        let reordered = network_hash(&network_files(&reordered), false, false).unwrap();
+        assert_eq!(hash, reordered);
+        assert_eq!(handshake(hash, reordered), Ok(()));
+    }
+
+    #[test]
+    fn different_terrain_height_or_hole_is_refused_by_the_handshake() {
+        let terrain = network_terrain();
+        let server = network_hash(&network_files(&terrain), false, false).unwrap();
+
+        let mut raised = terrain.clone();
+        let height = raised.height_q_at(10, 10).unwrap();
+        raised.set_height_q(10, 10, height + 1).unwrap();
+        let mut hole = terrain.clone();
+        hole.remove_chunk(engine_terrain::ChunkCoord::new(-1, 0))
+            .unwrap();
+        for changed in [raised, hole] {
+            let client = network_hash(&network_files(&changed), false, true).unwrap();
+            assert_ne!(server, client);
+            assert_eq!(
+                handshake(server, client),
+                Err("версия сцены не совпадает".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_damaged_terrain_chunk_fails_loading_with_its_path() {
+        const CHUNK: &str = "island.chunks/c_0_0.rvetchunk";
+        let files = network_files(&network_terrain());
+        let mut missing = files.clone();
+        missing.retain(|(path, _)| path != CHUNK);
+        let mut damaged = files;
+        let chunk = damaged.iter_mut().find(|(path, _)| path == CHUNK).unwrap();
+        chunk.1.truncate(chunk.1.len() / 2);
+        for files in [missing, damaged] {
+            let error = network_hash(&files, false, false).unwrap_err();
+            assert!(error.contains(CHUNK), "{error}");
+        }
+    }
+
+    #[test]
+    fn network_scene_hash_without_terrain_is_the_document_hash() {
+        let files = [("terrain.rvescene".to_owned(), CAMERA_SCENE.into())];
+        let document = SceneDocument::parse("terrain.rvescene", CAMERA_SCENE).unwrap();
+        assert_eq!(
+            network_hash(&files, false, false).unwrap(),
+            engine_network::replication::scene_hash(&document)
+        );
+    }
+
     #[test]
     fn terrain_load_scene_builds_headless_bodies_at_sampled_surface_height() {
         use engine_terrain::{ChunkCoord, TerrainChunk, TerrainDesc, TerrainLayer};

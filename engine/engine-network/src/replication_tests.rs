@@ -861,6 +861,16 @@ fn scene_hash_ignores_objects_without_network_components() {
 }
 
 #[test]
+fn terrain_digest_changes_the_scene_hash_and_its_absence_does_not() {
+    let hash = scene_hash(&scene(CAMERA));
+    assert_eq!(scene_hash_with_terrain(hash, None), hash);
+    let first = scene_hash_with_terrain(hash, Some([1; 32]));
+    assert_ne!(first, hash);
+    assert_ne!(first, scene_hash_with_terrain(hash, Some([2; 32])));
+    assert_ne!(first, scene_hash_with_terrain([3; 32], Some([1; 32])));
+}
+
+#[test]
 fn zero_components_of_axis_rotations_decode_exactly() {
     // Нулевые компоненты кодируются точно: тождественный поворот и поворот вокруг одной оси
     // не получают шума у компонент, которые равны нулю.

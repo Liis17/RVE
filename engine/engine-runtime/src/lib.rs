@@ -568,7 +568,13 @@ fn run_from_args(
             startup.record("physics build", phase_started.elapsed());
             phase_started = Instant::now();
             let network = if args.network.is_requested() {
-                let plan = match prepare(&args.network, &project, prepared.scene_hash, headless) {
+                let scene_hash = match prepared.network_scene_hash() {
+                    Ok(scene_hash) => scene_hash,
+                    Err(error) => {
+                        return Err(game_error(2, format!("ошибка рельефа сцены: {error}")));
+                    }
+                };
+                let plan = match prepare(&args.network, &project, scene_hash, headless) {
                     Ok(plan) => plan,
                     Err(error) => {
                         return Err((2, format!("ошибка сетевых настроек: {error}")));

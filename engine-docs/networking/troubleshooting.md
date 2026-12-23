@@ -27,7 +27,7 @@ UDP datagrams are capped at 1200 bytes. Keep unreliable encoded messages within 
 |---|---|
 | No connection | Check UDP routing, firewall, numeric address, listener and capacity. Handshake retries are spaced 250 ms apart with a 5-second deadline. Up to 256 incomplete sessions are held, at most four per IP limit key. |
 | Wrong password or temporarily blocked | Verify file contents and environment fallback. Five authentication failures trigger throttling with backoff up to 60 seconds. Avoid tight reconnect loops. |
-| Protocol or scene rejection | Match game versions, network components and object IDs. Formatting, object order and objects without network components do not affect the network scene hash. A matching hash does not verify every asset. |
+| Protocol or scene rejection | Match game versions, network components and object IDs, and the heights, chunks and settings of [colliding terrain](../physics/terrain-collision.md). Formatting, object order and objects without network components or colliding terrain do not affect the network scene hash. A matching hash does not verify every asset. |
 | Idle disconnect | Keepalives use a 500 ms interval. Check `timeout_ms` and sustained packet loss. On server loss the client goes offline, retains last known objects and cancels pending network spawns. Restart with `--connect` to join again. |
 | Missing object messages | Check identity and visibility. Messages ahead of creation can wait in a queue of 256 messages or 256 KiB. Oldest entries drop under pressure. Dead or unknown targets receive nothing. |
 | Missing spawns | Verify prefab availability and replicated parent. A refused spawn triggers resynchronization. Repeated refusal can disconnect the client. |

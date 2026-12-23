@@ -182,7 +182,7 @@ Terrain contacts recover bodies penetrating below the height surface upward. Thi
 - CCD tests translation against static/kinematic obstacles. It does not cover rotation, fast dynamic/dynamic pairs or triggers. An obstacle body already touching the moving body can be skipped by CCD; an adjacent terrain chunk is a separate obstacle body.
 - Large overlap shapes or sweeps over dense grids can exceed the budget of 16,384 candidate triangles per tested body pair and fail. Simulation can skip failed pairs and log degraded results. Reduce the query footprint or split the operation. Raycasts use grid traversal instead of the volume-query triangle budget.
 - Terrain collision is frozen when the scene is prepared. Editing terrain during Play does not rebuild its physics; Stop and restart. Embedded Play starts with the editor's CPU terrain data; scenes loaded later read disk assets.
-- Network scene compatibility checks do not hash chunk contents. Matching scene settings do not guarantee matching terrain data: distribute identical chunk files to all peers.
+- Network play compares colliding terrain during the handshake: object position, active state and layer, physics material, cell size, heights and the set of chunks. A client whose terrain differs from the server is refused with the scene version mismatch reason. Texture layers, foliage and terrain with `collides = false` are not compared. Distribute identical terrain files to all peers.
 
 ## See also
 

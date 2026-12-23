@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "engine-network"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -1257,8 +1257,9 @@ dependencies = [
 
 [[package]]
 name = "engine-physics"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
+ "blake3",
  "engine-files",
  "engine-scene",
  "engine-terrain",
@@ -1332,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.59.0"
+version = "0.60.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1346,6 +1347,7 @@ dependencies = [
  "engine-gui",
  "engine-input",
  "engine-network",
+ "engine-pak",
  "engine-physics",
  "engine-platform",
  "engine-project",
@@ -3996,7 +3998,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.91.1"
+version = "0.92.0"
 dependencies = [
  "base64",
  "blake3",

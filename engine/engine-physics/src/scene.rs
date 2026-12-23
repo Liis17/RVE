@@ -1080,6 +1080,62 @@ fn terrain_bodies(
         .collect())
 }
 
+/// Дайджест рельефа, с которым сталкивается физика; `None`, если таких тел нет.
+///
+/// Считается по тем же описаниям тел, из которых строится мир: позиция чанка, сетка высот, слой,
+/// физический материал и активность объекта. Тирейн без `collides`, слои текстур и растительность
+/// не входят. Порядок объектов и чанков на результат не влияет. Вызывать после разрешения
+/// физических материалов мира; отсутствующий в кэше тирейн — ошибка.
+pub fn terrain_digest(
+    world: &World,
+    cache: &ShapeCache,
+) -> Result<Option<[u8; 32]>, PhysicsSceneError> {
+    // Несколько объектов могут ссылаться на один ресурс: высоты хешируются один раз.
+    let mut fields = HashMap::new();
+    let mut bodies = Vec::new();
+    for object in world
+        .objects()
+        .iter()
+        .filter(|object| object.terrain.is_some())
+    {
+        let active = world.active_in_hierarchy(object.handle) == Some(true);
+        for (_, desc) in terrain_bodies(world, object, cache)? {
+            let Shape::HeightField(field) = &desc.collider.shape else {
+                unreachable!("terrain body without a height field");
+            };
+            let material = desc.collider.material;
+            let mut body = Vec::with_capacity(64);
+            body.extend_from_slice(
+                fields
+                    .entry(Arc::as_ptr(field))
+                    .or_insert_with(|| field.content_hash()),
+            );
+            for value in desc.pose.position.to_array().into_iter().chain([
+                material.static_friction,
+                material.dynamic_friction,
+                material.bounciness,
+            ]) {
+                // `+ 0.0` приводит -0.0 к 0.0: для физики это одно значение.
+                body.extend_from_slice(&(value + 0.0).to_le_bytes());
+            }
+            body.push(material.friction_combine as u8);
+            body.push(material.bounce_combine as u8);
+            body.extend_from_slice(&desc.layer.to_le_bytes());
+            body.push(u8::from(active));
+            bodies.push(body);
+        }
+    }
+    if bodies.is_empty() {
+        return Ok(None);
+    }
+    bodies.sort_unstable();
+    let mut hasher = blake3::Hasher::new_derive_key("RVE terrain physics digest v1");
+    for body in &bodies {
+        hasher.update(body);
+    }
+    Ok(Some(*hasher.finalize().as_bytes()))
+}
+
 /// Материал коллайдера: разрешённый `.rvephysmat`, если он задан, иначе инлайн-поля. Загрузчик
 /// сцены и префабов читает файл до построения физики; если файл не разрешён, это ошибка, а не
 /// молчаливый переход к значениям по умолчанию.
@@ -1226,11 +1282,11 @@ fn triangle_geometry(
 
 #[cfg(test)]
 mod tests {
-    use super::terrain_bodies;
     use super::{
         ModelGeometry, ModelMesh, PhysicsSceneDesc, PhysicsSceneSync, PhysicsSceneSyncError,
         ShapeCache, character_capsule_shape, primitive_collider_shape,
     };
+    use super::{terrain_bodies, terrain_digest};
     use crate::BodyDesc;
     use crate::world::{BodyChange, BodyHandle, BodyKind, PhysicsCommand, StepDriver};
     use crate::{
@@ -2403,6 +2459,126 @@ mod tests {
             panic!()
         };
         assert!(Arc::ptr_eq(a, b));
+    }
+
+    fn digest_of(scene: &World, terrain: &Terrain) -> Option<[u8; 32]> {
+        let mut cache = ShapeCache::default();
+        cache.insert_terrain("ground.rveterrain", terrain).unwrap();
+        terrain_digest(scene, &cache).unwrap()
+    }
+
+    #[test]
+    fn terrain_digest_follows_heights_grid_and_missing_chunks() {
+        use engine_terrain::TerrainChunk;
+        let scene = terrain_scene(1, true);
+        let base = terrain_fixture(1);
+        let expected = digest_of(&scene, &base);
+        assert!(expected.is_some());
+
+        let mut raised = base.clone();
+        let height = raised.height_q_at(300, 7).unwrap();
+        raised.set_height_q(300, 7, height + 1).unwrap();
+        assert_ne!(expected, digest_of(&scene, &raised));
+
+        let mut hole = base.clone();
+        hole.remove_chunk(ChunkCoord::new(1, 0)).unwrap();
+        assert_ne!(expected, digest_of(&scene, &hole));
+
+        let chunks = |terrain: &Terrain| -> Vec<TerrainChunk> {
+            terrain.chunks().map(|(_, chunk)| chunk.clone()).collect()
+        };
+        for scale in [
+            |desc: &mut engine_terrain::TerrainDesc| desc.cell_size *= 2.0,
+            |desc: &mut engine_terrain::TerrainDesc| desc.height_step *= 2.0,
+        ] {
+            let mut desc = base.desc().clone();
+            scale(&mut desc);
+            let scaled = Terrain::from_parts(desc, chunks(&base)).unwrap();
+            assert_ne!(expected, digest_of(&scene, &scaled));
+        }
+
+        let mut desc = base.desc().clone();
+        desc.chunks.reverse();
+        let mut reordered = chunks(&base);
+        reordered.reverse();
+        let reordered = Terrain::from_parts(desc, reordered).unwrap();
+        assert_eq!(expected, digest_of(&scene, &reordered));
+    }
+
+    #[test]
+    fn terrain_digest_ignores_layers_and_foliage() {
+        use engine_terrain::{FoliageCell, TerrainFoliageType, TerrainLayer};
+        let scene = terrain_scene(1, true);
+        let base = terrain_fixture(1);
+        let mut desc = base.desc().clone();
+        desc.foliage_types.push(TerrainFoliageType::new(0, "Grass"));
+        let chunks = base.chunks().map(|(_, chunk)| chunk.clone()).collect();
+        let mut painted = Terrain::from_parts(desc, chunks).unwrap();
+        painted
+            .add_layer(TerrainLayer::new(1, "Rock", "/rock.png"))
+            .unwrap();
+        painted.set_layer_weight(5, 5, 1, 200).unwrap();
+        let mut chunk = painted.chunk(ChunkCoord::new(0, 0)).unwrap().clone();
+        let grass = FoliageCell {
+            type_id: 0,
+            density: 255,
+        };
+        chunk.set_foliage(3, 3, grass).unwrap();
+        painted.replace_chunks(vec![chunk]).unwrap();
+        assert_eq!(digest_of(&scene, &base), digest_of(&scene, &painted));
+    }
+
+    #[test]
+    fn terrain_digest_follows_object_state_but_not_object_order() {
+        let terrain = terrain_fixture(1);
+        let ground = |fields: &str, component: &str| {
+            format!(
+                "[[objects]]\nid='ground'\nstatic=true\n{fields}\n[objects.terrain]\nterrain='/ground.rveterrain'\n{component}\n"
+            )
+        };
+        let assets =
+            "[[assets]]\npath='/ground.rveterrain'\n[[assets]]\npath='/ground.rvephysmat'\n";
+        let digest = |objects: &str| {
+            let mut scene = world(&format!("{CAMERA}\n{assets}{objects}"));
+            scene
+                .resolve_physics_materials(&mut |_| Ok("static_friction=0.2".into()))
+                .unwrap();
+            digest_of(&scene, &terrain)
+        };
+        let base = digest(&ground("", ""));
+        for changed in [
+            ground("[objects.transform]\nposition=[0,1,0]", ""),
+            ground("layer=3", ""),
+            ground("active=false", ""),
+            ground("", "physics_material='/ground.rvephysmat'"),
+            ground("", "collides=false"),
+        ] {
+            assert_ne!(base, digest(&changed), "{changed}");
+        }
+        assert_eq!(base, digest(&ground("", "casts_shadow=false")));
+        assert_eq!(
+            base,
+            digest(&ground("[objects.transform]\nposition=[-0.0,0,0]", ""))
+        );
+
+        let other =
+            ground("[objects.transform]\nposition=[0,1,0]", "").replace("ground'\ns", "b'\ns");
+        let first = ground("", "");
+        let pair = digest(&format!("{first}{other}"));
+        assert_ne!(base, pair);
+        assert_eq!(pair, digest(&format!("{other}{first}")));
+    }
+
+    #[test]
+    fn terrain_digest_without_colliding_terrain_is_none_and_missing_geometry_is_an_error() {
+        assert_eq!(
+            terrain_digest(&world(CAMERA), &ShapeCache::default()).unwrap(),
+            None
+        );
+        assert!(matches!(
+            terrain_digest(&terrain_scene(1, true), &ShapeCache::default()),
+            Err(PhysicsSceneError::MissingTerrain(path)) if path == "ground.rveterrain"
+        ));
     }
 
     #[test]
