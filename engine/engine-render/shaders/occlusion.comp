@@ -47,6 +47,8 @@ layout(push_constant) uniform PushConstants {
     vec4 sizes;
     // x — число draw'ов; y — режим; z — число уровней Hi-Z; w — слот экземпляра draw'а 0.
     uvec4 params;
+    // Viewport прохода сцены: пиксель = NDC * xy + zw. Масштаб Y отрицательный: NDC +Y — верх кадра.
+    vec4 viewport;
 } push_constants;
 
 void write_command(uint index, uint index_count, uint instance_count, bool late_target) {
@@ -96,9 +98,11 @@ bool is_visible(DrawInput draw) {
     }
 
     ivec2 last = ivec2(size) - ivec2(1);
+    vec2 corner_a = ndc_min.xy * push_constants.viewport.xy + push_constants.viewport.zw;
+    vec2 corner_b = ndc_max.xy * push_constants.viewport.xy + push_constants.viewport.zw;
     // Запас в пиксель покрывает субпиксельный jitter TAA и округление растеризации.
-    ivec2 low = clamp(ivec2(floor((ndc_min.xy * 0.5 + 0.5) * size)) - ivec2(1), ivec2(0), last);
-    ivec2 high = clamp(ivec2(floor((ndc_max.xy * 0.5 + 0.5) * size)) + ivec2(1), ivec2(0), last);
+    ivec2 low = clamp(ivec2(floor(min(corner_a, corner_b))) - ivec2(1), ivec2(0), last);
+    ivec2 high = clamp(ivec2(floor(max(corner_a, corner_b))) + ivec2(1), ivec2(0), last);
 
     // Texel уровня L покрывает 2^(L+1) пикселей depth: выбирается уровень, где прямоугольник
     // занимает не больше 2x2 texel'ей.
