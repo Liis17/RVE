@@ -2,6 +2,8 @@
 
 Parent: [[Index]]
 
+[[Engine/EngineTree]] описан в `engine-docs/rendering/trees.md`, окно Tree Generator — в `engine-docs/editor/tree-generator.md`.
+
 `engine-docs/` — публичная пользовательская документация на английском для SDK. Она нужна разработчикам игр и их AI-агентам, у которых нет исходников движка: в SDK из исходников попадает только гостевой API `rve-sdk/src`. Правила написания и обновления страниц находятся в `AGENTS.md`, раздел «Публичная документация — engine-docs».
 
 ## Поставка

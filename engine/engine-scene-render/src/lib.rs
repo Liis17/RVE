@@ -15,8 +15,12 @@ use engine_scene::{
 };
 
 pub mod foliage;
+mod model;
 mod terrain;
 
+pub use model::{
+    create_model_mesh, model_alpha_mode, model_tree_surface, model_tree_vertices, model_vertices,
+};
 pub use terrain::{
     TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMap, TerrainLayerMaps,
     terrain_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_publish_regions,

@@ -1,6 +1,6 @@
 [package]
 name = "engine-assets"
-version = "0.7.0"
+version = "0.8.0"
 edition.workspace = true
 license.workspace = true
 
@@ -14,6 +14,7 @@ fbx = ["dep:bevy_mikktspace", "dep:ufbx"]
 [dependencies]
 bevy_mikktspace = { workspace = true, optional = true }
 engine-resources = { path = "../engine-resources" }
+engine-tree = { path = "../engine-tree" }
 png.workspace = true
 ufbx = { workspace = true, optional = true }
 

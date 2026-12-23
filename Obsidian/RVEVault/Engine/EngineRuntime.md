@@ -2,6 +2,8 @@
 
 Parent: [[Index]]
 
+Модель [[Engine/EngineTree]] проходит через Mesh Renderer сцены и префабов. Замена Lit-материала сохраняет поверхность дерева. Mesh-коллайдер исключает листья и не повторяет движение на ветру.
+
 ## Назначение и границы
 
 `engine-runtime` связывает настройки проекта, ресурсы, сцену, скрипты, окно и renderer в игровое приложение. Публичный вход — `engine_runtime::run_player() -> ExitCode`; бинарник `engine/rve-player` вызывает его без параметров. Runtime не переносит оконную или Vulkan-логику в `engine-project`, `engine-window` либо `engine-platform`.

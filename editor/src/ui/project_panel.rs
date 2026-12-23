@@ -70,6 +70,10 @@ pub enum ProjectDialog {
         folder: String,
         name: String,
     },
+    NewTree {
+        folder: String,
+        name: String,
+    },
     NewUi {
         folder: String,
         name: String,
@@ -670,6 +674,7 @@ fn kind_label(entry: &AssetEntry) -> &'static str {
         AssetKind::PhysicsMaterial => "PHYSMAT",
         AssetKind::Material => "MATERIAL",
         AssetKind::Shader => "SHADER",
+        AssetKind::Model if crate::assets_fs::is_tree(&entry.path) => "TREE",
         AssetKind::Model => "FBX",
         AssetKind::Texture => "PNG",
         AssetKind::Hdr => "HDR",
@@ -937,6 +942,8 @@ fn tile(
             crate::ui_editor::open(state, &entry.path);
         } else if !entry.is_dir && is_pad_preset(&entry.path) {
             state.open_pad_preset(&entry.path);
+        } else if !entry.is_dir && crate::assets_fs::is_tree(&entry.path) {
+            crate::tree_edit::open(state, &entry.path);
         } else if entry.is_dir {
             navigate(state, &entry.path);
         } else if matches!(
@@ -1141,6 +1148,13 @@ pub(super) fn create_menu(ui: &mut egui::Ui, state: &mut EditorState, folder: St
             });
             ui.close();
         }
+        if ui.button("Tree").clicked() {
+            state.project_dialog = Some(ProjectDialog::NewTree {
+                folder: folder.clone(),
+                name: "New Tree".into(),
+            });
+            ui.close();
+        }
         if ui.button("Pad Preset").clicked() {
             state.project_dialog = Some(ProjectDialog::NewPadPreset {
                 folder: folder.clone(),
@@ -1182,6 +1196,10 @@ pub fn show_dialog(ctx: &egui::Context, state: &mut EditorState) {
             }
             ProjectDialog::NewPadPreset { name, .. } => {
                 ui.heading("New Pad Preset");
+                super::new_name_field(ui, name);
+            }
+            ProjectDialog::NewTree { name, .. } => {
+                ui.heading("New Tree");
                 super::new_name_field(ui, name);
             }
             ProjectDialog::NewPhysicsMaterial { name, .. } => {
@@ -1357,6 +1375,17 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         }
         return;
     }
+    if let ProjectDialog::NewTree { folder, name } = dialog {
+        match crate::tree_edit::create(&project.assets_dir, folder, name) {
+            Ok(path) => {
+                state.log.info(format!("Создано дерево {path}"));
+                state.action(Action::RefreshTree);
+                crate::tree_edit::open(state, &path);
+            }
+            Err(error) => state.log.error(error),
+        }
+        return;
+    }
     if let ProjectDialog::NewPhysicsMaterial { folder, name } = dialog {
         match project.create_physics_material(folder, name) {
             Ok(path) => {
@@ -1472,7 +1501,8 @@ fn run_dialog(state: &mut EditorState, dialog: &ProjectDialog) {
         | ProjectDialog::NewAcousticMaterial { .. }
         | ProjectDialog::NewTerrain { .. }
         | ProjectDialog::NewUi { .. }
-        | ProjectDialog::NewPadPreset { .. } => return,
+        | ProjectDialog::NewPadPreset { .. }
+        | ProjectDialog::NewTree { .. } => return,
         ProjectDialog::NewMaterial { .. } | ProjectDialog::NewShader { .. } => return,
         ProjectDialog::Delete { .. } => return,
     };
@@ -1640,6 +1670,9 @@ fn follow_rename(
         && let Some(mapped) = remap.map_asset_path(&document.path)
     {
         document.path = mapped;
+    }
+    if let (Some(document), Some(project)) = (&mut state.tree_document, &state.project) {
+        document.follow_rename(&project.assets_dir, remap, update_references);
     }
     if let Some(project) = &state.project
         && let Some(last) = crate::editor_session::last_scene(&project.root)

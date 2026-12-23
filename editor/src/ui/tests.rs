@@ -173,6 +173,7 @@ fn cube() -> Arc<Model> {
             ],
             material: Default::default(),
             skin: None,
+            tree: None,
         }],
         textures: Vec::new(),
         skeleton: None,
@@ -5249,6 +5250,36 @@ fn scene_model_drag_places_once_at_snapped_preview_position_and_undo_removes_it(
     );
     assert!(h.scene_mut().undo());
     assert_eq!(h.scene().document().objects.len(), count);
+}
+
+#[test]
+fn tree_generator_protects_edits_and_clears_the_previous_preview() {
+    let fixture = ProjectFixture::new("");
+    let mut h = Harness::new();
+    open_asset_fixture(&mut h, &fixture);
+    h.state.project_dialog = Some(project_panel::ProjectDialog::NewTree {
+        folder: String::new(),
+        name: "Oak".into(),
+    });
+    let input = h.input(vec![key(egui::Key::Enter)]);
+    let mut output = h.ctx.run_ui(input, |ui| {
+        project_panel::show_dialog(ui.ctx(), &mut h.state)
+    });
+    output.textures_delta.clear();
+    assert!(fixture.0.join("Assets/Oak.rvetree").is_file());
+    assert!(h.state.tree_editor_requested);
+    h.panel(Vec::new(), super::tree_editor::show);
+    fixture.write_asset("Bush.rvetree", "version = 1");
+    h.state.tree_document.as_mut().unwrap().tree.style = engine_tree::TreeStyle::Ps1;
+    crate::tree_edit::open(&mut h.state, "Bush.rvetree");
+    assert_eq!(h.state.tree_pending_path.as_deref(), Some("Bush.rvetree"));
+    assert_eq!(h.state.tree_document.as_ref().unwrap().path, "Oak.rvetree");
+    h.state.tree_pending_path = None;
+    crate::tree_edit::save(&mut h.state).unwrap();
+    h.state.tree_preview.error = Some("old preview".into());
+    crate::tree_edit::open(&mut h.state, "Bush.rvetree");
+    assert_eq!(h.state.tree_document.as_ref().unwrap().path, "Bush.rvetree");
+    assert!(h.state.tree_preview.error.is_none());
 }
 
 #[test]

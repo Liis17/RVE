@@ -94,6 +94,10 @@ pub fn file_icon(kind: AssetKind) -> Option<&'static str> {
 /// Один выбор для Project, Inspector и системного drag-and-drop. Размер/наличие
 /// файла не опрашивается: список и карточку перетаскивания рисуем каждый кадр.
 pub fn project_file_icon(path: &str) -> &'static str {
+    // Дерево — модель, но в списке файлов отличается от FBX.
+    if crate::assets_fs::is_tree(path) {
+        return "tree";
+    }
     if let Some(icon) = file_icon(AssetKind::of(path)) {
         return icon;
     }
@@ -446,6 +450,7 @@ mod tests {
             ("splash.webm", "file"),
             ("a.HDR", "hdr-environment"),
             ("a.FBX", "3d-model"),
+            ("a.RVETREE", "tree"),
             ("a.lua", "script"),
             ("a.RS", "script"),
             ("a.rveterrain", "terrain"),

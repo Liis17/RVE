@@ -2,6 +2,8 @@
 
 Parent: [[Index]]
 
+Tree Generator открывает [[Engine/EngineTree]] из Project в отдельном окне. `editor/src/tree_edit.rs` ведёт историю и конфликт с диском, запускает фоновую сборку актуальных параметров. `editor/src/viewport/tree_preview.rs` показывает модель в отдельном viewport. Save обновляет сцену, Place in Scene создаёт объект через историю сцены.
+
 ## Назначение
 
 `rve-editor` (`editor/`) — нативное приложение в стиле Unity для правки сцен проекта: одно окно с меню и строкой инструментов и встраиваемыми панелями Scene, Game, Hierarchy, Inspector, Project и Console. Интерфейс строится на egui, панели — на egui_dock, отрисовка идёт через [[Engine/EngineRender]]. Общий UI bridge и developer console переиспользуются из `engine-ui`; `engine-render` не знает об egui и winit, [[Engine/EngineWindow]] только пробрасывает события.

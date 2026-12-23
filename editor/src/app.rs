@@ -1029,6 +1029,7 @@ impl EditorApp {
     /// чтобы показать их.
     fn background_pending(&self) -> bool {
         self.state.previews.has_pending()
+            || (self.state.tree_preview.view.visible && self.state.tree_preview.is_building())
             || self.state.model_loader.has_pending()
             || self.acoustic_bake.is_running()
             || self
@@ -1105,6 +1106,14 @@ impl EditorApp {
         self.apply_terrain_asset_changes(&changes);
         if let (Some(editor), Some(project)) = (&mut self.state.ui_document, &self.state.project) {
             editor.refresh_external(project, &changes);
+        }
+        if let (Some(document), Some(project)) =
+            (&mut self.state.tree_document, &self.state.project)
+        {
+            document.refresh_external(&project.assets_dir, &changes);
+            self.state
+                .tree_preview
+                .refresh_textures(&document.tree, &changes);
         }
         if changes.tree_changed || changes.rescan {
             self.refresh_tree_only();
@@ -2412,6 +2421,14 @@ impl EditorApp {
                     self.acoustic_bake.cancel();
                     self.sync_acoustic_bake_state();
                 }
+                Action::AssetSaved(path) => {
+                    if let Ok(path) = VirtualPath::parse(&path) {
+                        self.apply_asset_changes(AssetChanges {
+                            paths: [path].into(),
+                            ..AssetChanges::default()
+                        });
+                    }
+                }
                 Action::AcousticMaterialSaved(path) => {
                     if crate::acoustic_bake::scene_uses_acoustic_material(&self.state, &path) {
                         self.schedule_acoustic_bake_after_material_save();
@@ -2627,6 +2644,12 @@ impl EditorApp {
                 self.state.material_preview_texture = Some(self.bridge.register_viewport(viewport));
             }
         }
+        if self.state.project.is_some() && self.state.tree_preview.view.visible {
+            let viewport = gpu.scene.tree_preview.ensure_viewport(&mut gpu.renderer)?;
+            if self.state.tree_preview.texture.is_none() {
+                self.state.tree_preview.texture = Some(self.bridge.register_viewport(viewport));
+            }
+        }
 
         self.latency_frame = self.latency_frame.saturating_add(1);
         let frame_id = self.latency_frame;
@@ -2692,6 +2715,17 @@ impl EditorApp {
             }
             state.text_focused_last_frame = ui.ctx().egui_wants_keyboard_input();
         });
+        // После интерфейса: правка этого кадра сразу уходит в сборку, а скрытое окно не собирает.
+        if self.state.tree_preview.view.visible
+            && let (Some(document), Some(project)) =
+                (&self.state.tree_document, &self.state.project)
+            && self
+                .state
+                .tree_preview
+                .update(&document.tree, &project.assets)
+        {
+            window.request_redraw();
+        }
         // Project can complete an internal relocation during egui drawing. Retire old
         // asynchronous jobs before this frame submits another viewport draw with new paths.
         if self
@@ -2851,6 +2885,12 @@ impl EditorApp {
             }
             gpu.scene
                 .free_material_preview_viewport(&mut gpu.renderer)?;
+        }
+        if !self.state.tree_preview.view.visible {
+            if let Some(texture) = self.state.tree_preview.texture.take() {
+                self.bridge.unregister(texture);
+            }
+            gpu.scene.tree_preview.release(&mut gpu.renderer)?;
         }
         let framing = framing && self.state.pending_frame.is_none();
 
@@ -3231,8 +3271,12 @@ fn render_scene_frame(
         .mcp_capture
         .as_ref()
         .is_some_and(capture::CaptureJob::wants_offscreen_frame);
+    let tree_preview = scene
+        .tree_preview
+        .prepare(renderer, &mut state.tree_preview)?;
     if !capture::needs_scene_frame(scene_size.is_some(), game_size.is_some(), offscreen_capture)
         && preview_size.is_none()
+        && tree_preview.is_none()
     {
         return render_ui_only(renderer, ui, &[], window_clear).map(|status| (status, false));
     }
@@ -3653,7 +3697,8 @@ fn render_scene_frame(
         fog_volumes: &[],
         particle_step: 0.0,
     });
-    let mut scenes = Vec::with_capacity(4);
+    let tree_view = tree_preview.as_ref().map(|tree| tree.frame(preview_time));
+    let mut scenes = Vec::with_capacity(5);
     if let Some(frame) = &scene_view {
         scenes.push((scene.viewport, frame));
     }
@@ -3670,6 +3715,9 @@ fn render_scene_frame(
     if let (Some(frame), Some(viewport)) = (&preview_view, scene.material_preview_viewport) {
         scenes.push((viewport, frame));
     }
+    if let (Some(frame), Some(viewport)) = (&tree_view, scene.tree_preview.viewport) {
+        scenes.push((viewport, frame));
+    }
     let drawn = scenes
         .iter()
         .map(|(viewport, _)| *viewport)
@@ -3677,6 +3725,7 @@ fn render_scene_frame(
     let primitives = visible_primitives(ui, &drawn);
     let shading_animating = preview_view
         .iter()
+        .chain(&tree_view)
         .chain(
             scene_view
                 .iter()
@@ -3686,6 +3735,7 @@ fn render_scene_frame(
         .any(|frame| {
             frame.debug_view == DebugView::Lit
                 && (renderer.draws_have_water_ripples(frame.draws)
+                    || (frame.wind.strength > 0.0 && renderer.draws_have_trees(frame.draws))
                     || frame.fog_volumes.iter().any(FogVolume::is_animated))
         });
     let result = renderer.render_frame_with_ui(&scenes, &primitives, window_clear);

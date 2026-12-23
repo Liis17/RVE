@@ -28,11 +28,12 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
         || state.project_dialog.is_some()
         || state.recovery_prompt.is_some()
         || state.apply_prompt.is_some()
+        || state.tree_pending_path.is_some()
         || state.console_open
     {
         return;
     }
-    if crate::ui_editor::shortcuts(ctx, state) {
+    if super::tree_editor::shortcuts(ctx, state) || crate::ui_editor::shortcuts(ctx, state) {
         return;
     }
     if ctx.input_mut(|input| input.consume_shortcut(&SAVE)) {
@@ -357,7 +358,7 @@ fn show_menus(
             ui.menu_button("Mesh", |ui| {
                 let models = state.assets_of_kind(crate::assets_fs::AssetKind::Model);
                 if models.is_empty() {
-                    ui.label("В Assets нет .fbx");
+                    ui.label("В Assets нет .fbx и .rvetree");
                 }
                 for model in models {
                     if ui.button(&model).clicked() {
@@ -378,7 +379,12 @@ fn show_menus(
                 .add_enabled(!open, egui::Button::selectable(open, tab.title()))
                 .clicked()
             {
-                dock.push_to_first_leaf(tab);
+                if tab == Tab::TreeEditor {
+                    // Окно с превью открывается плавающим, а не вкладкой в первой панели.
+                    state.tree_editor_requested = true;
+                } else {
+                    dock.push_to_first_leaf(tab);
+                }
             }
         }
         ui.separator();

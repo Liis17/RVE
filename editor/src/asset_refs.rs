@@ -1,11 +1,11 @@
-//! Ссылки сцен, префабов, тирейнов и `prefabs.rveprefabs` на файлы ресурсов: поиск перед переименованием
+//! Ссылки сцен, префабов, тирейнов, деревьев и `prefabs.rveprefabs` на файлы ресурсов: поиск перед переименованием
 //! или удалением в панели Project и переписывание после переименования.
 //!
 //! Ссылкой считается любое строковое значение TOML, равное virtual path файла (`/a/b.fbx`) или
 //! начинающееся с пути папки и `/`. Файлы переписываются через `toml_edit`, поэтому меняются
 //! только сами строки, а комментарии и форматирование сохраняются.
 
-use crate::assets_fs::{AssetEntry, AssetKind, AssetsDir, renamed_path};
+use crate::assets_fs::{AssetEntry, AssetKind, AssetsDir, is_tree, renamed_path};
 use crate::scene_edit::write_atomic;
 use engine_project::{PREFAB_CATALOG_FILE_NAME, PrefabCatalogFile};
 use engine_scene::SceneDocument;
@@ -220,6 +220,10 @@ pub fn scan(project_root: &Path, assets: &AssetsDir, remap: &PathRemap) -> ScanR
                     let (_, count) = rewrite_material(&text, remap, false)?;
                     Ok(count)
                 }
+                ReferenceSource::Asset(path) if is_tree(path) => {
+                    let (_, count) = rewrite_tree(&text, remap, false)?;
+                    Ok(count)
+                }
                 _ => count_in_text(&text, remap),
             });
         match counted {
@@ -244,7 +248,8 @@ fn collect_documents(entries: &[AssetEntry], files: &mut Vec<String>) {
         } else if matches!(
             AssetKind::of(&entry.path),
             AssetKind::Scene | AssetKind::Prefab | AssetKind::Terrain | AssetKind::Material
-        ) {
+        ) || is_tree(&entry.path)
+        {
             files.push(entry.path.clone());
         }
     }
@@ -262,21 +267,7 @@ fn rewrite_material(
         .map_err(|error| error.to_string())?;
     let mut count = 0;
     let mut visit = |value: &mut toml_edit::Value| {
-        if let toml_edit::Value::String(node) = value {
-            let mapped = if node.value().starts_with('/') {
-                remap.map(node.value())
-            } else {
-                remap.map_asset_path(node.value())
-            };
-            if let Some(mapped) = mapped {
-                count += 1;
-                if replace {
-                    let decor = node.decor().clone();
-                    *node = toml_edit::Formatted::new(mapped);
-                    *node.decor_mut() = decor;
-                }
-            }
-        }
+        count += usize::from(remap_path(value, remap, replace));
     };
     if let Some(shader) = doc
         .get_mut("shader")
@@ -298,6 +289,57 @@ fn rewrite_material(
         }
     }
     let result = doc.to_string();
+    Ok((
+        if text.contains("\r\n") {
+            result.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            result
+        },
+        count,
+    ))
+}
+
+/// Ссылка поля, где допустимы пути и с ведущей чертой, и без неё.
+fn remap_path(value: &mut toml_edit::Value, remap: &PathRemap, replace: bool) -> bool {
+    let toml_edit::Value::String(node) = value else {
+        return false;
+    };
+    let mapped = if node.value().starts_with('/') {
+        remap.map(node.value())
+    } else {
+        remap.map_asset_path(node.value())
+    };
+    let Some(mapped) = mapped else {
+        return false;
+    };
+    if replace {
+        let decor = node.decor().clone();
+        *node = toml_edit::Formatted::new(mapped);
+        *node.decor_mut() = decor;
+    }
+    true
+}
+
+/// Текстуры коры и листьев `.rvetree`.
+fn rewrite_tree(text: &str, remap: &PathRemap, replace: bool) -> Result<(String, usize), String> {
+    let mut document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| error.to_string())?;
+    let mut count = 0;
+    for (section, key) in [
+        ("bark", "texture"),
+        ("bark", "normal_texture"),
+        ("leaves", "texture"),
+    ] {
+        if let Some(value) = document
+            .get_mut(section)
+            .and_then(|section| section.get_mut(key))
+            .and_then(toml_edit::Item::as_value_mut)
+        {
+            count += usize::from(remap_path(value, remap, replace));
+        }
+    }
+    let result = document.to_string();
     Ok((
         if text.contains("\r\n") {
             result.replace("\r\n", "\n").replace('\n', "\r\n")
@@ -557,6 +599,10 @@ fn rewrite_source(
             let (text, count) = rewrite_material(original, remap, true)?;
             (count > 0).then_some(text)
         }
+        ReferenceSource::Asset(path) if is_tree(path) => {
+            let (text, count) = rewrite_tree(original, remap, true)?;
+            (count > 0).then_some(text)
+        }
         _ => rewrite_text(original, remap)?,
     })
 }
@@ -589,6 +635,9 @@ fn validate(source: &ReferenceSource, text: &str) -> Result<(), String> {
                 .map(drop)
                 .map_err(|error| error.to_string())
         }
+        ReferenceSource::Asset(path) if is_tree(path) => engine_tree::TreeAsset::parse(text)
+            .map(drop)
+            .map_err(|error| error.to_string()),
         ReferenceSource::Asset(path) => SceneDocument::parse(path, text)
             .map(drop)
             .map_err(|error| error.to_string()),
@@ -771,6 +820,33 @@ mod tests {
         );
         assert_eq!(delete_references.references.len(), 2);
         assert!(delete_references.errors.is_empty());
+    }
+
+    #[test]
+    fn tree_textures_are_references_in_both_path_forms_and_follow_moves() {
+        let project = TempProject::new();
+        project.write(
+            "Assets/oak.rvetree",
+            "version = 1 # дерево\n[bark]\ntexture = \"/tex/bark.png\"\nnormal_texture = \"tex/bark.png\"\n[leaves]\ntexture = \"/tex/leaf.png\"\n",
+        );
+        project.write("Assets/tex/bark.png", "");
+        let assets = project.assets();
+        let remap = PathRemap::new("tex/bark.png", "tex/new.png");
+        let found = scan(&project.0, &assets, &remap);
+        assert_eq!(found.errors, Vec::<String>::new());
+        assert_eq!(found.references.len(), 1);
+        assert_eq!(found.references[0].count, 2);
+
+        move_batch(
+            &project.0,
+            &assets,
+            &[("tex/bark.png".to_owned(), "tex/new.png".to_owned())],
+        )
+        .unwrap();
+        let text = project.read("Assets/oak.rvetree");
+        assert!(text.contains("# дерево"), "{text}");
+        let tree = engine_tree::TreeAsset::parse(&text).unwrap();
+        assert_eq!(tree.dependencies(), ["/tex/new.png", "/tex/leaf.png"]);
     }
 
     struct TempProject(PathBuf);

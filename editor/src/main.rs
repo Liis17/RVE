@@ -46,6 +46,7 @@ mod state;
 mod terrain_brush;
 mod terrain_edit;
 mod toml_preserve;
+mod tree_edit;
 mod ui;
 mod ui_editor;
 mod viewport;

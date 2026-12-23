@@ -51,23 +51,23 @@ impl Renderer {
                 .extent;
             let render_extent = scaled_extent(extent, frame.view.render_scale);
             let view = effective_view_settings(frame.view, frame.debug_view);
-            let plan = self.viewports[viewport.0]
+            let temporal = &self.viewports[viewport.0]
                 .as_ref()
                 .ok_or_else(unknown_viewport)?
-                .temporal
-                .state
-                .plan(
-                    temporal_key(
-                        render_extent,
-                        extent,
-                        view.anti_aliasing,
-                        frame.debug_view.code(),
-                    ),
-                    multiply_4x4(frame.camera.projection, frame.camera.view),
-                    frame.reset_history,
-                );
+                .temporal;
+            let plan = temporal.state.plan(
+                temporal_key(
+                    render_extent,
+                    extent,
+                    view.anti_aliasing,
+                    frame.debug_view.code(),
+                ),
+                multiply_4x4(frame.camera.projection, frame.camera.view),
+                frame.reset_history,
+            );
+            let previous_wind = temporal.foliage.previous_wind(plan.reset_history);
             prepared_scenes.push((
-                prepare_frame_with_temporal(frame, render_extent, Some(plan))?,
+                prepare_frame_with_temporal(frame, render_extent, Some(plan), previous_wind)?,
                 plan,
                 None::<String>,
                 0.0_f32,
@@ -364,6 +364,7 @@ impl Renderer {
             .overdraw_pipeline
             .ok_or(RenderError::InvalidState("overdraw pipeline отсутствует"))?;
         let wireframe_pipeline = self.wireframe_pipeline;
+        let tree_pipelines = self.tree_pipelines;
         let cluster_pipeline = self
             .cluster_pipeline
             .ok_or(RenderError::InvalidState("cluster pipeline отсутствует"))?;
@@ -828,6 +829,7 @@ impl Renderer {
                         ShadowPass {
                             pipeline: shadow_pipeline,
                             local_pipeline: local_shadow_pipeline,
+                            tree_pipelines,
                             pipeline_layout,
                             frame_set: *frame_set,
                             environment_set: *environment_set,
@@ -850,6 +852,7 @@ impl Renderer {
                             blend_pipeline,
                             overdraw_pipeline,
                             wireframe_pipeline,
+                            tree_pipelines,
                             cluster_pipeline,
                             cluster_pipeline_layout,
                             skybox_pipeline: *skybox_pipeline,

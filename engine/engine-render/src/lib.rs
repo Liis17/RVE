@@ -54,6 +54,7 @@ mod post;
 mod screen_shader;
 mod terrain;
 mod terrain_gpu;
+mod tree;
 
 use ambient_occlusion::{AoPipelines, AoRecord, AoTarget, record_ambient_occlusion};
 use bloom::{
@@ -190,6 +191,17 @@ const MESH_MASK_FRAGMENT_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.mask.spv"));
 const MESH_BLEND_FRAGMENT_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.blend.spv"));
+const TREE_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.tree.vert.spv"));
+const TREE_OPAQUE_FRAGMENT_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.tree.opaque.spv"));
+const TREE_MASK_FRAGMENT_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.tree.mask.spv"));
+const TREE_BLEND_FRAGMENT_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.tree.blend.spv"));
+const TREE_SHADOW_VERTEX_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shadow.tree.vert.spv"));
+const TREE_LOCAL_SHADOW_VERTEX_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shadow.tree.local.vert.spv"));
 const WIREFRAME_FRAGMENT_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wireframe.frag.spv"));
 const SHADOW_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
@@ -244,9 +256,11 @@ const MESH_INSTANCE_VECTORS: u32 = 4 + 3 + 4;
 const MESH_INSTANCE_BINDING: u32 = 2;
 /// Привязка данных экземпляров в shadow-пайплайнах.
 const SHADOW_INSTANCE_BINDING: u32 = 1;
+/// Привязка данных ветра в shadow-пайплайнах дерева.
+const SHADOW_TREE_BINDING: u32 = 2;
 const FRAME_UNIFORMS_SIZE: usize =
-    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 10 * size_of::<[f32; 4]>();
-const MATERIAL_UNIFORMS_SIZE: usize = 5 * size_of::<[f32; 4]>();
+    (5 + SHADOW_CASCADE_COUNT) * size_of::<[[f32; 4]; 4]>() + 14 * size_of::<[f32; 4]>();
+const MATERIAL_UNIFORMS_SIZE: usize = 6 * size_of::<[f32; 4]>();
 const USER_MATERIAL_UNIFORMS_SIZE: usize = 16 * size_of::<[f32; 4]>();
 const LOCAL_LIGHT_GPU_SIZE: usize = 7 * size_of::<[f32; 4]>();
 const LOCAL_SHADOW_MATRIX_BUFFER_SIZE: usize = MAX_LOCAL_SHADOW_LAYERS * size_of::<[[f32; 4]; 4]>();
@@ -296,6 +310,8 @@ pub struct Renderer {
     skybox_pipeline: Option<vk::Pipeline>,
     shadow_pipeline: Option<vk::Pipeline>,
     local_shadow_pipeline: Option<vk::Pipeline>,
+    /// Шейдер деревьев; создаётся первым `create_tree_mesh`.
+    tree_pipelines: Option<TreePipelines>,
     cluster_pipeline: Option<vk::Pipeline>,
     cluster_pipeline_layout: Option<vk::PipelineLayout>,
     skin_set_layout: Option<vk::DescriptorSetLayout>,

@@ -1117,8 +1117,9 @@ fn record_asset_recursive(
         }
     }
 
-    if extension_is(path.as_str(), "fbx") {
-        let dependencies = if walk.preparers.models.converts_models() {
+    let tree = extension_is(path.as_str(), "rvetree");
+    if tree || extension_is(path.as_str(), "fbx") {
+        let dependencies = if !tree && walk.preparers.models.converts_models() {
             if let Some(dependencies) = walk.preparers.models.dependencies_for(path) {
                 dependencies
             } else {
@@ -1142,6 +1143,13 @@ fn record_asset_recursive(
                 dependencies
             }
         } else {
+            if tree {
+                // Проверяем также бюджет геометрии и декодирование внешних текстур.
+                sources
+                    .assets
+                    .load_model(&format!("/{path}"))
+                    .map_err(|error| asset_error(&format!("дерево /{path}"), error))?;
+            }
             sources
                 .assets
                 .model_dependencies(&format!("/{path}"))
@@ -1156,7 +1164,11 @@ fn record_asset_recursive(
                 owner,
                 path,
                 &dependency,
-                "текстура FBX",
+                if tree {
+                    "текстура дерева"
+                } else {
+                    "текстура FBX"
+                },
             );
             record_asset_recursive(
                 usages,

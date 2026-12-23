@@ -143,7 +143,7 @@ Prepare [models and textures](assets.md) before assignment. See [rendering](../r
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `model` | path | required | FBX geometry |
+| `model` | path | required | FBX or [tree model](../rendering/trees.md) |
 | `texture` | path | absent | PNG base color |
 | `materials` | paths | [] | One per part in import order, empty string retains slot |
 | `material` | table | absent | Override individual properties |
@@ -184,7 +184,7 @@ The base mesh covers near views. Switching uses 10% hysteresis. See [rendering](
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `levels` | tables | required | 1–6 increasingly distant models |
-| `levels.model` | path | required | Replacement FBX |
+| `levels.model` | path | required | Replacement FBX or [tree model](../rendering/trees.md) |
 | `levels.distance` | number | required | Positive strictly increasing threshold |
 | `levels.texture` | path | absent | PNG replacement |
 | `cull_distance` | number | absent | Hide beyond this distance above final threshold |

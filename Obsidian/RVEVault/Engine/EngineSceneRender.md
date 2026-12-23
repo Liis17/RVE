@@ -2,6 +2,8 @@
 
 Parent: [[Index]]
 
+`engine/engine-scene-render/src/model.rs` переносит цвет, маску и данные ветра [[Engine/EngineTree]] в renderer. Растительность тирейна не принимает .rvetree, для деревьев нужен Mesh Renderer.
+
 ## Назначение
 
 `engine-scene-render` переводит CPU-контракты `engine-scene` и `engine-terrain` в типы `engine-render`. Он не читает файлы, не декодирует изображения и не создаёт GPU-ресурсы: исходные данные и срок жизни буферов остаются у вызывающего кода.

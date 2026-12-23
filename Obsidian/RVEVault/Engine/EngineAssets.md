@@ -2,6 +2,8 @@
 
 Parent: [[Index]]
 
+`engine/engine-assets/src/tree.rs` загружает `.rvetree` через [[Engine/EngineTree]] без FBX. `Assets::build_tree` принимает параметры из памяти. Пустые части пропускаются, вид части определяет материал. Листья используют двустороннюю маску.
+
 ## Назначение
 
 `engine-assets` загружает FBX, [[Glossary#Готовая модель|готовые модели]], текстуры PNG и environment panoramas Radiance HDR в память CPU. `Assets::with_resources` читает байты через [[Engine/EngineResources]] из loose files или RVEPAK; `Assets::new(root)` сохраняет совместимый файловый API. Крейт не зависит от renderer; `engine-runtime`, редактор и [[Engine/Sandbox]] переводят CPU-данные в ресурсы [[Engine/EngineRender]].

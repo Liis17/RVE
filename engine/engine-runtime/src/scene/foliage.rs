@@ -147,7 +147,7 @@ pub(super) fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_assets::{ModelMesh, ModelVertex};
+    use engine_assets::{ModelAlphaMode, ModelMesh, ModelVertex};
     use engine_resources::{ResourceConfig, ResourceSystem};
 
     fn ty(kind: TerrainFoliageKind) -> TerrainFoliageType {
@@ -169,6 +169,7 @@ mod tests {
                 indices: vec![0, 0, 0],
                 material: ModelMaterial::default(),
                 skin: None,
+                tree: None,
             }],
             textures: vec![],
             skeleton: None,
@@ -184,6 +185,23 @@ mod tests {
         test(resources.handle());
         resources.shutdown().unwrap();
     }
+    #[test]
+    fn terrain_reports_how_to_place_a_generated_tree() {
+        with_resources(|resources| {
+            let mut tree = ty(TerrainFoliageKind::Mesh);
+            tree.model = Some("/oak.RVETREE".into());
+            let error = prepare_type(
+                &resources,
+                &tree,
+                &mut RenderAssetSet::default(),
+                &mut |_| Ok(model()),
+                &mut |_| unreachable!(),
+            )
+            .unwrap_err();
+            assert!(error.contains("Mesh Renderer"), "{error}");
+        });
+    }
+
     #[test]
     fn missing_card_and_mesh_are_optional_errors() {
         with_resources(|resources| {

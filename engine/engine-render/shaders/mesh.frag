@@ -88,6 +88,9 @@ layout(set = 1, binding = 0) uniform MaterialUniforms {
     vec4 emissive;
     vec4 alpha_parameters;
     vec4 film_parameters; // x: fill; y: real height map assigned; z: ripple strength
+#ifdef TREE
+    vec4 tree_parameters; // x: leaves; y: pixelated albedo; z: translucency
+#endif
 } material;
 layout(set = 1, binding = 1) uniform texture2D base_color_texture;
 layout(set = 1, binding = 2) uniform texture2D metallic_roughness_texture;
@@ -263,6 +266,34 @@ vec3 water_ripple_normal(vec3 calm_normal, float amount, vec3 position_dx, vec3 
 }
 #endif
 
+#ifdef TREE
+// Leaf normals are spherical: they shade the crown as a volume and often face away from the
+// camera or the light although the leaf itself is visible and lit.
+const float LEAF_WRAP = 0.5;
+const float LEAF_SPECULAR = 0.5;
+// Keeps grazing Fresnel off the crown outline, where it would draw a bright halo.
+const float LEAF_MIN_FACING = 0.35;
+
+// Same units as direct_brdf. A squared wrap of 0.5 reflects exactly as much light as Lambert.
+vec3 leaf_direct(
+    vec3 light,
+    vec3 normal,
+    vec3 view,
+    vec3 diffuse_color,
+    vec3 specular
+) {
+    float normal_dot_light = dot(normal, light);
+    float wrapped = clamp((normal_dot_light + LEAF_WRAP) / (1.0 + LEAF_WRAP), 0.0, 1.0);
+    // Light passing through the leaf towards the camera picks up a more saturated colour.
+    float through = clamp(-dot(view, safe_normalize(light + 0.3 * normal, light)), 0.0, 1.0);
+    float brightest = max(max(diffuse_color.r, diffuse_color.g), max(diffuse_color.b, 1e-4));
+    vec3 transmitted = diffuse_color * diffuse_color
+        * (material.tree_parameters.z * through * through * through / brightest);
+    return diffuse_color * (wrapped * wrapped) + transmitted
+        + specular * (LEAF_SPECULAR * max(normal_dot_light, 0.0) * PI);
+}
+#endif
+
 vec3 direct_brdf(
     vec3 light,
     vec3 normal,
@@ -290,6 +321,11 @@ vec3 direct_brdf(
     vec3 diffuse = (1.0 - fresnel) * diffuse_color / PI;
     vec3 specular = distribution * visibility * fresnel;
     vec3 substrate = (diffuse + specular) * normal_dot_light * PI;
+#ifdef TREE
+    if (material.tree_parameters.x > 0.5) {
+        substrate = leaf_direct(light, normal, view, diffuse_color, specular);
+    }
+#endif
 #ifdef RVE_LIT_WATER_FILM
     if (coverage > 0.0) {
         float nl = max(dot(ripple_normal, light), 0.0);
@@ -953,6 +989,24 @@ vec4 rve_lit_sample(texture2D height_map, vec2 uv, vec2 grad_x, vec2 grad_y) {
 #endif
 #endif
 
+#ifdef TREE
+// Nearest-texel albedo without a second sampler: UV snaps to the texel centre, and the mip level
+// comes from the smooth UV. An explicit level also avoids anisotropic blending of neighbours.
+vec4 tree_base_sample(vec2 uv, vec2 grad_x, vec2 grad_y) {
+    if (material.tree_parameters.y < 0.5) {
+        return rve_lit_sample(base_color_texture, uv, grad_x, grad_y, 0);
+    }
+    float tiling = rve_texture_scale(0);
+    vec2 size = vec2(textureSize(base_color_texture, 0));
+    vec2 texel_x = dFdx(in_uv) * tiling * size;
+    vec2 texel_y = dFdy(in_uv) * tiling * size;
+    float footprint = max(max(dot(texel_x, texel_x), dot(texel_y, texel_y)), 1e-12);
+    float level = max(0.5 * log2(footprint) + frame.render_params.z, 0.0);
+    vec2 snapped = (floor(uv * tiling * size) + vec2(0.5)) / size;
+    return textureLod(sampler2D(base_color_texture, material_sampler), snapped, level);
+}
+#endif
+
 Surface rve_default_surface() {
 #ifdef TERRAIN
     return terrain_surface();
@@ -967,7 +1021,11 @@ Surface rve_default_surface() {
         uv = rve_parallax_uv(grad_x, grad_y);
     }
 #endif
+#ifdef TREE
+    vec4 base_sample = tree_base_sample(uv, grad_x, grad_y);
+#else
     vec4 base_sample = rve_lit_sample(base_color_texture, uv, grad_x, grad_y, 0);
+#endif
     vec4 metallic_roughness_sample = rve_lit_sample(metallic_roughness_texture, uv, grad_x, grad_y, 1);
     float roughness_sample = rve_lit_sample(roughness_texture, uv, grad_x, grad_y, 5).r;
     float metallic_sample = rve_lit_sample(metallic_texture, uv, grad_x, grad_y, 6).r;
@@ -986,6 +1044,13 @@ Surface rve_default_surface() {
     if (!gl_FrontFacing) {
         geometric_normal = -geometric_normal;
     }
+#ifdef TREE
+    // Leaves share the normal of the crown on both sides: undo the back-face flips above.
+    if (material.tree_parameters.x > 0.5 && !gl_FrontFacing) {
+        normal = -normal;
+        geometric_normal = -geometric_normal;
+    }
+#endif
     Surface result;
     result.uv = uv;
     result.albedo = base_sample.rgb * material.base_color.rgb * in_color;
@@ -1083,6 +1148,11 @@ void main() {
 
     vec3 view = safe_normalize(frame.camera_position.xyz - in_world_position, geometric_normal);
     float normal_dot_view = max(dot(normal, view), 1e-4);
+#ifdef TREE
+    if (material.tree_parameters.x > 0.5) {
+        normal_dot_view = max(abs(dot(normal, view)), LEAF_MIN_FACING);
+    }
+#endif
     float coverage = 0.0;
     vec3 coat_normal = geometric_normal;
     vec3 ripple_normal = geometric_normal;
@@ -1240,6 +1310,11 @@ void main() {
     ).rg;
     vec3 indirect_diffuse = irradiance * diffuse_color / PI;
     vec3 indirect_specular = prefiltered * (f0 * brdf.x + brdf.y);
+#ifdef TREE
+    if (material.tree_parameters.x > 0.5) {
+        indirect_specular *= LEAF_SPECULAR;
+    }
+#endif
 #ifdef RVE_LIT_WATER_FILM
     if (coverage > 0.0) {
         float nv = clamp(dot(coat_normal, view), 0.0, 1.0);

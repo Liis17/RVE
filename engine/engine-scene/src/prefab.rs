@@ -16,8 +16,8 @@ use crate::document::{
     DocumentKind, EnvironmentComponent, MaterialAlphaMode, MaterialOverride, ParamValue,
     PointLightComponent, RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject,
     SceneTransform, SpotLightComponent, mesh_collider_model, option_virtual_path_serde,
-    require_asset_path, require_extension, valid_ascii_name, validate_environment,
-    validate_material_override, validate_screen_shaders, virtual_path_serde,
+    require_asset_path, require_extension, require_model_extension, valid_ascii_name,
+    validate_environment, validate_material_override, validate_screen_shaders, virtual_path_serde,
 };
 use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
 use crate::material_slots_serde;
@@ -758,7 +758,7 @@ pub(crate) fn validate_instances(
             if let Some(mesh) = &change.mesh_renderer {
                 if let Some(model) = &mesh.model {
                     require_asset_path(source, id, assets, model, "модель override")?;
-                    require_extension(source, id, model, "fbx", "модель override")?;
+                    require_model_extension(source, id, model, "модель override")?;
                 }
                 if let Some(texture) = &mesh.texture {
                     require_asset_path(source, id, assets, texture, "текстура override")?;

@@ -828,6 +828,8 @@ fn asset_header(ui: &mut egui::Ui, state: &EditorState, path: &str, kind: AssetK
             ui.label("Type");
             ui.label(if is_acoustic_material_path(path) {
                 "Acoustic Material"
+            } else if crate::assets_fs::is_tree(path) {
+                "Tree"
             } else {
                 kind_title(kind)
             });
@@ -904,6 +906,11 @@ fn show_file_actions(ui: &mut egui::Ui, state: &mut EditorState, path: &str, kin
         AssetKind::Ui => {
             if ui.button("Open in UI Editor").clicked() {
                 crate::ui_editor::open(state, path);
+            }
+        }
+        AssetKind::Model if crate::assets_fs::is_tree(path) => {
+            if ui.button("Edit Tree").clicked() {
+                crate::tree_edit::open(state, path);
             }
         }
         AssetKind::Script | AssetKind::ScreenShader => {
@@ -1609,9 +1616,9 @@ fn texture_tile(
 }
 
 /// Поле текстуры: клик открывает сетку превью, текстуру можно перетащить из Project.
-fn texture_field(
+pub(super) fn texture_field(
     ui: &mut egui::Ui,
-    property: &ShaderProperty,
+    salt: &str,
     current: &str,
     state: &mut EditorState,
 ) -> Option<String> {
@@ -1647,7 +1654,7 @@ fn texture_field(
         next = Some(payload.0.clone());
     }
     egui::Popup::menu(&field)
-        .id(ui.make_persistent_id(("material-texture", &property.name)))
+        .id(ui.make_persistent_id(("material-texture", salt)))
         .show(|ui| {
             let mut textures = sorted_paths(state.assets_of_kind(AssetKind::Texture).into_iter());
             textures.dedup();
@@ -1747,7 +1754,8 @@ fn property_widget(
         }
         ShaderPropertyKind::Texture => {
             let current = value.as_str().unwrap_or_default().to_owned();
-            let next = texture_field(ui, property, &current, state).unwrap_or(current.clone());
+            let next =
+                texture_field(ui, &property.name, &current, state).unwrap_or(current.clone());
             if next == current {
                 false
             } else if next.is_empty() {

@@ -233,6 +233,8 @@ pub(crate) struct ScenePass<'a> {
     pub(crate) blend_pipeline: vk::Pipeline,
     pub(crate) overdraw_pipeline: vk::Pipeline,
     pub(crate) wireframe_pipeline: Option<vk::Pipeline>,
+    /// `Some`, если создан хотя бы один меш дерева.
+    pub(crate) tree_pipelines: Option<TreePipelines>,
     pub(crate) cluster_pipeline: vk::Pipeline,
     pub(crate) cluster_pipeline_layout: vk::PipelineLayout,
     pub(crate) skybox_pipeline: vk::Pipeline,
@@ -295,6 +297,8 @@ pub(crate) struct InstanceRange {
 pub(crate) struct ShadowPass<'a> {
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) local_pipeline: vk::Pipeline,
+    /// `Some`, если создан хотя бы один меш дерева.
+    pub(crate) tree_pipelines: Option<TreePipelines>,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) frame_set: vk::DescriptorSet,
     pub(crate) environment_set: vk::DescriptorSet,

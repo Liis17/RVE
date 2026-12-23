@@ -4,7 +4,7 @@ Keep source files under `Assets/` and reference them by virtual path. A scene de
 
 ## Concepts
 
-A mesh renderer draws FBX parts with their imported materials. Use a base-color override for a shared model with different artwork. An environment supplies lighting and can also draw a skybox.
+A mesh renderer draws FBX parts with imported materials or [tree models](../rendering/trees.md) with generated bark and foliage. Use a base-color override for a shared model with different artwork. An environment supplies lighting and can also draw a skybox.
 
 ## Reference
 
@@ -12,9 +12,9 @@ A mesh renderer draws FBX parts with their imported materials. Use a base-color 
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `model` | path | required | FBX mesh with imported material assignments |
+| `model` | path | required | FBX mesh or .rvetree model |
 | `texture` | path | imported | Base-color PNG override |
-| `materials` | paths | [] | Material slots in FBX part order, empty string preserves imported material |
+| `materials` | paths | [] | Material slots in model part order, empty string preserves the original material |
 | `material` | table | inherited | [Individual property overrides](components.md) |
 
 The importer converts source axes to Y-up. Skinned vertices keep the four largest influences with normalized weights. Animation stacks supply named clips. Prebuilt version 1 models use the same reference and are detected by content. Their 256 MiB limit does not apply to source FBX.

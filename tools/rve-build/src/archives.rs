@@ -575,6 +575,48 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     }
 
     #[test]
+    fn tree_and_external_leaves_load_from_the_registry() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-tree").unwrap();
+        create_demo_like_project(root.path());
+        let assets = root.path().join("Assets");
+        let scene = assets.join("scenes/main.rvescene");
+        let source = fs::read_to_string(&scene)
+            .unwrap()
+            .replace("/models/shared.fbx", "/oak.rvetree");
+        fs::write(scene, source).unwrap();
+        let tree = assets.join("oak.rvetree");
+        fs::write(
+            &tree,
+            "version = 1\nstyle = 'ps1'\n[leaves]\ntexture = '/leaf.png'",
+        )
+        .unwrap();
+        let error = prepare_project(root.path()).err().unwrap().to_string();
+        assert!(
+            error.contains("/oak.rvetree") && error.contains("leaf.png"),
+            "{error}"
+        );
+        write_png(&assets.join("leaf.png"), 2, 2, [90, 140, 10, 255]);
+        let project = prepare_project(root.path()).unwrap();
+        let out = root.path().join("out");
+        build_project_archives(&project, &out, BuildCompression::default(), None).unwrap();
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: out,
+            source_mode: SourceMode::Registry,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let runtime = Assets::with_resources(resources.handle());
+        assert_eq!(
+            runtime.load_model("/oak.rvetree").unwrap(),
+            Assets::new(&assets).load_model("/oak.rvetree").unwrap()
+        );
+        resources.shutdown().unwrap();
+        fs::write(tree, "version = 2").unwrap();
+        let error = prepare_project(root.path()).err().unwrap().to_string();
+        assert!(error.contains("/oak.rvetree"), "{error}");
+    }
+
+    #[test]
     fn distribution_archive_contains_ready_model_at_its_original_path() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-ready-model").unwrap();
         create_demo_like_project(project_root.path());

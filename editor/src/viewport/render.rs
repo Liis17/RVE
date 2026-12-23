@@ -14,7 +14,7 @@ use crate::viewport::image_loader::{DecodedImage, ImageKind, ImageLoader};
 use crate::viewport::model_loader::ModelLoader;
 use crate::viewport::placement::{PlacementCache, PlacementPreview};
 use engine_animation::{AnimationBridge, PaletteRemap};
-use engine_assets::{Assets, Model, ModelAlphaMode, ModelSkeleton, TextureData, decode_png};
+use engine_assets::{Assets, Model, ModelSkeleton, TextureData, decode_png};
 use engine_files::VirtualPath;
 use engine_render::AlphaMode;
 use engine_render::{
@@ -24,7 +24,7 @@ use engine_render::{
     ParticleEmitterFrame, ParticleEmitterId, PostProcess, ProceduralSky, RenderError, Renderer,
     SHADOW_MAP_RESOLUTION, ShaderId, SkinBinding, SkinId, SkinVertex, SurfaceLighting,
     SurfaceShaderSource, TerrainChunkData, TerrainFrame, TerrainId, TextureColorSpace, TextureId,
-    TextureRole, Tonemapper as RenderTonemapper, Vertex, ViewSettings, ViewportId,
+    TextureRole, Tonemapper as RenderTonemapper, TreeSurface, Vertex, ViewSettings, ViewportId,
 };
 use engine_render::{
     ColorLutId, SCREEN_SHADER_PARAM_COUNT, ScreenShaderId, ScreenShaderPass, ScreenShaderStage,
@@ -46,7 +46,8 @@ use engine_scene::{
 use engine_scene::{CubeLut, PostProcessSettings};
 use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
 use engine_scene_render::{
-    TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMaps, particle_emitter_desc,
+    TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMaps, create_model_mesh,
+    model_alpha_mode, model_tree_surface, model_vertices, particle_emitter_desc,
     terrain_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_publish_regions,
     terrain_render_desc,
 };
@@ -60,9 +61,9 @@ use std::time::{Duration, Instant};
 const GRID_HALF_CELLS: f32 = 2000.0;
 const GRID_FADE_END: f32 = 100.0;
 
-struct GpuModel {
-    bounds: Option<([f32; 3], [f32; 3])>,
-    meshes: Vec<(MeshId, Material, MaterialId)>,
+pub(super) struct GpuModel {
+    pub(super) bounds: Option<([f32; 3], [f32; 3])>,
+    pub(super) meshes: Vec<(MeshId, Material, MaterialId)>,
     textures: Vec<TextureId>,
     /// Меши созданы со скином: модель имеет скелет.
     skinned: bool,
@@ -241,6 +242,7 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
                                 .unwrap()
                                 .resolve(&schema);
                             let mut material = resolved_asset_material(&resolved, None);
+                            material.tree = resources.models.last().unwrap().meshes[index].1.tree;
                             for property in &schema.properties {
                                 if property.property.kind != ShaderPropertyKind::Texture {
                                     continue;
@@ -332,7 +334,14 @@ fn prepare_foliage_type(
         },
         &mut |path| {
             dependencies.borrow_mut().insert(path.to_owned());
-            project.assets.load_model(path).map_err(|e| e.to_string())
+            let model = project.assets.load_model(path).map_err(|e| e.to_string())?;
+            if crate::assets_fs::is_tree(path) {
+                let textures = project.assets.model_dependencies(path);
+                dependencies
+                    .borrow_mut()
+                    .extend(textures.unwrap_or_default());
+            }
+            Ok(model)
         },
         &mut |path| {
             dependencies.borrow_mut().insert(path.to_owned());
@@ -691,6 +700,7 @@ pub struct SceneRenderer {
     /// консоли), камера рисуется без неё.
     color_luts: HashMap<String, Option<ColorLutId>>,
     pub material_preview_viewport: Option<ViewportId>,
+    pub tree_preview: super::tree_preview::TreePreviewRenderer,
     models: HashMap<String, Option<GpuModel>>,
     model_dependencies: HashMap<String, Vec<VirtualPath>>,
     failed_reloads: HashSet<String>,
@@ -864,6 +874,7 @@ impl SceneRenderer {
             viewport: renderer.create_viewport(1, 1)?,
             game_viewport: renderer.create_viewport(1, 1)?,
             material_preview_viewport: None,
+            tree_preview: Default::default(),
             models: HashMap::new(),
             model_dependencies: HashMap::new(),
             failed_reloads: HashSet::new(),
@@ -3269,6 +3280,15 @@ impl DrawResources<'_> {
     }
 }
 
+/// Назначенный на часть дерева Lit-материал сохраняет шейдер деревьев модели, как в runtime:
+/// иначе эта часть стояла бы на месте, пока остальные качаются.
+fn with_model_tree(material: Material, tree: Option<TreeSurface>, custom_shader: bool) -> Material {
+    Material {
+        tree: if custom_shader { material.tree } else { tree },
+        ..material
+    }
+}
+
 // Both viewports can reference the same model with different LOD textures in one frame.
 fn object_material_key(
     object: ObjectHandle,
@@ -3337,12 +3357,14 @@ fn append_world_draws(
                 .or(preview)
                 .or_else(|| mesh.materials.get(mesh_index).and_then(Option::as_ref));
             let assigned = slot.and_then(|path| resources.asset_materials.get(path.as_str()));
-            let (base_material, base_material_id) = assigned
+            let tree = base_material.tree;
+            let (shared_material, base_material_id) = assigned
                 .map_or((*base_material, *base_material_id), |(material, id)| {
                     (*material, *id)
                 });
-            let custom_shader = base_material.shader.is_some()
+            let custom_shader = shared_material.shader.is_some()
                 || resources.error_material == Some(base_material_id);
+            let base_material = with_model_tree(shared_material, tree, custom_shader);
             let override_material = mesh.material.as_ref();
             let mr_texture = override_material
                 .and_then(|material| material.metallic_roughness_texture.as_ref())
@@ -3409,7 +3431,7 @@ fn append_world_draws(
                     occlusion_texture,
                 )
             };
-            let material_id = if custom_shader || resolved == base_material {
+            let material_id = if resolved == shared_material {
                 base_material_id
             } else {
                 // Keep the transient preview combination distinct from Game/capture's material.
@@ -3652,7 +3674,7 @@ fn is_failed_model(
     models.get(path).is_some_and(Option::is_none) || failed_reloads.contains(path)
 }
 
-fn destroy_model(renderer: &mut Renderer, model: GpuModel) -> Result<(), RenderError> {
+pub(super) fn destroy_model(renderer: &mut Renderer, model: GpuModel) -> Result<(), RenderError> {
     for (mesh, _, material) in model.meshes {
         renderer.destroy_mesh(mesh)?;
         renderer.destroy_material(material)?;
@@ -3675,7 +3697,7 @@ fn cache_update<T>(
     }
 }
 
-fn is_resource_error(error: &RenderError) -> bool {
+pub(super) fn is_resource_error(error: &RenderError) -> bool {
     matches!(
         error,
         RenderError::InvalidTexture(_)
@@ -3859,7 +3881,7 @@ fn key_matches_model(changes: &AssetChanges, key: &str) -> bool {
         return true;
     }
     changes
-        .fbx_paths()
+        .model_paths()
         .any(|changed| same_virtual_path(changed.as_str(), key))
         || changes
             .directory_paths
@@ -3882,7 +3904,7 @@ fn same_virtual_path(left: &str, right: &str) -> bool {
     )
 }
 
-fn upload_model(
+pub(super) fn upload_model(
     renderer: &mut Renderer,
     model: &Model,
     normal_chains: &HashMap<usize, NormalMipChain>,
@@ -3900,10 +3922,7 @@ fn upload_model(
                 roughness: base.roughness,
                 emissive: base.emissive,
                 opacity: base.opacity,
-                alpha_mode: match base.alpha_mode {
-                    ModelAlphaMode::Opaque => AlphaMode::Opaque,
-                    ModelAlphaMode::Blend => AlphaMode::Blend,
-                },
+                alpha_mode: model_alpha_mode(base.alpha_mode),
                 base_color_texture: model_texture(
                     renderer,
                     model,
@@ -3957,29 +3976,19 @@ fn upload_model(
                 normal_scale: base.normal_scale,
                 occlusion_strength: base.occlusion_strength,
                 double_sided: base.double_sided,
+                tree: model_tree_surface(base),
                 ..Material::default()
             };
             let material_id = renderer.create_material(&material)?;
             materials.push(material_id);
-            let vertices = model_mesh
-                .vertices
-                .iter()
-                .map(|vertex| Vertex {
-                    position: vertex.position,
-                    normal: vertex.normal,
-                    uv: vertex.uv,
-                    color: [1.0; 3],
-                    tangent: vertex.tangent,
-                })
-                .collect::<Vec<_>>();
             let mesh_id = match (&model_mesh.skin, model.skeleton.as_ref()) {
                 (Some(skin), Some(skeleton)) => renderer.create_skinned_mesh(
-                    &vertices,
+                    &model_vertices(model_mesh),
                     &skin_vertices(skin),
                     &model_mesh.indices,
                     skeleton.joints.len() as u32,
                 )?,
-                _ => renderer.create_mesh(&vertices, &model_mesh.indices)?,
+                _ => create_model_mesh(renderer, model_mesh)?,
             };
             meshes.push((mesh_id, material, material_id));
         }

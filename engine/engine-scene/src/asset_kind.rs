@@ -39,7 +39,7 @@ impl AssetKind {
             Some("rvephysmat") => Self::PhysicsMaterial,
             Some("rvemat") => Self::Material,
             Some("rveshader") => Self::Shader,
-            Some("fbx") => Self::Model,
+            Some("fbx" | "rvetree") => Self::Model,
             Some("png") => Self::Texture,
             Some("hdr") => Self::Hdr,
             Some("wav" | "ogg" | "rvesound") => Self::Audio,

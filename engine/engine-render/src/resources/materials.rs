@@ -185,6 +185,7 @@ impl Renderer {
                 _user_textures: user_texture_refs,
                 alpha_mode: material.alpha_mode,
                 shader: material.shader,
+                tree: material.tree.is_some(),
                 wetness: material.wetness,
                 ripple_strength: material.ripple_strength,
             })
@@ -226,6 +227,7 @@ pub(crate) struct GpuMaterial {
     pub(crate) _user_textures: [Arc<Texture>; 8],
     pub(crate) alpha_mode: AlphaMode,
     pub(crate) shader: Option<ShaderId>,
+    pub(crate) tree: bool,
     pub(crate) wetness: f32,
     pub(crate) ripple_strength: f32,
 }
@@ -276,6 +278,7 @@ pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFO
         AlphaMode::Mask { cutoff } => (cutoff, 1.0),
         AlphaMode::Blend => (0.0, 2.0),
     };
+    let tree = material.tree.unwrap_or_default();
     float_bytes(&[
         material.base_color[0],
         material.base_color[1],
@@ -323,6 +326,10 @@ pub(crate) fn material_uniform_bytes(material: &Material) -> [u8; MATERIAL_UNIFO
         } else {
             0.0
         },
+        0.0,
+        f32::from(tree.leaves),
+        f32::from(tree.pixelated),
+        tree.translucency,
         0.0,
     ])
 }
