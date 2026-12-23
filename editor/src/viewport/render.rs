@@ -2639,6 +2639,11 @@ impl SceneRenderer {
         self.motion_history.commit_frame();
     }
 
+    /// Шаг частиц текущего кадра для вида, который симулирует их вместо скрытого Game.
+    pub fn particle_step(&self) -> f32 {
+        self.particle_step
+    }
+
     pub fn preview_time(&self) -> f64 {
         self.screen_shader_started.elapsed().as_secs_f64()
     }

@@ -94,7 +94,6 @@ pub(super) fn scene_camera_input(
     dock: &mut DockState<Tab>,
 ) {
     let blocked = state.player_build_modal_open()
-        || state.is_playing()
         || state.console_open
         || ctx.any_popup_open()
         || ctx.memory(|memory| memory.top_modal_layer().is_some())
@@ -195,7 +194,6 @@ fn show_workspace(
     state.scene_material_drag = None;
     state.placement_preview = None;
     state.game_view.visible = false;
-    state.game_view.hovered = false;
     state.game_view.rect = None;
     if state.ui_editor_rect.is_none() {
         state.ui_editor_active = false;
@@ -216,6 +214,8 @@ fn show_workspace(
     if !state.scene_camera_flying {
         toolbar::handle_shortcuts(ui.ctx(), state);
     }
+    // Горячие клавиши выше ещё читают наведение прошлого кадра.
+    state.game_view.hovered = false;
     state.ui_editor_rect = None;
     if std::mem::take(&mut state.pad_preset_requested) {
         if let Some(path) = dock.find_tab(&Tab::PadPresets) {
