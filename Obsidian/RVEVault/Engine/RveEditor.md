@@ -14,6 +14,7 @@ Parent: [[Index]]
 | `editor/src/app.rs` | `EditorApp`, `render_scene_frame` | `WindowHandler`: цикл кадра и действия (`Action`), диалоги ОС, запуск Play |
 | `engine/engine-ui/src` | `UiBridge`, `ManagedTextures`, `UiTextures`, `ConsoleOverlay` | Общий egui bridge и console overlay для UI pass |
 | `editor/src/console.rs` | console toggle и преобразование команд в Play actions | Состояние и обработка editor console |
+| `editor/src/clipboard.rs` | `ClipboardCommand`, `TextClipboard` | Cut, Copy и Paste объектов сцены через буфер обмена ОС |
 | `editor/src/gestures.rs` | `ScrollNavigation`, `wheel_gestures`, `remap_control_click` | Чистая нормализация жестов и Ctrl+клика |
 | `editor/src/state.rs` | `EditorState`, `SceneViewInfo`, `Action`, `FrameParts` | Раздельное debug-view состояние Scene/Game и состояние панелей без GPU |
 | `editor/src/scene_edit.rs` | `EditorScene`, `NewObject` | Команды над документом, undo/redo, атомарное сохранение, раскрытие префабов |
@@ -63,7 +64,7 @@ Parent: [[Index]]
 | Настройки пользователя | `rve-editor/settings.json` в каталоге настроек ОС (`%APPDATA%`, `~/Library/Application Support`, `$XDG_CONFIG_HOME` или `~/.config`): до 10 недавних проектов, раскладка egui_dock, режим `scroll_navigation` (Auto/Trackpad/Mouse) и настройки MCP-сервера в поле `mcp` (не зависят от проекта). Пишется при открытии проекта и выходе; повреждённое поле или раскладка с повторяющимися панелями заменяются значением по умолчанию с предупреждением в Console |
 | Pipeline cache | `RendererConfig` всегда запрашивает FIFO; pipeline cache хранится отдельно в каталоге пользователя ОС для `rve-editor`, загружается до создания renderer и атомарно сохраняется после оконного цикла ([[Engine/EnginePlatform]], [[Engine/EngineRender]]) |
 | Автосохранение | `<проект>/.rve/editor/autosave/v2/`: два слота `<ключ>.a.autosave` и `<ключ>.b.autosave` и файл блокировки `<ключ>.lock`. `<ключ>` — первые 32 hex-символа blake3 пути сцены, для новой сцены — `untitled`. Каталог вне `Assets/`, поэтому копии не попадают в ресурсы и сборку. Прежняя схема `autosave/<путь>.autosave` (`~` и `/` экранированы как `~7E` и `~2F`, новая сцена — `~untitled`) читается как самое старое поколение |
-| Буфер обмена | Ctrl/Cmd+C кладёт в буфер ОС JSON с ключом `rve_editor_objects` (выделенные поддеревья `SceneObject`); вставка чужого текста игнорируется |
+| Буфер обмена | Cut, Copy и Paste объектов (`editor/src/clipboard.rs`): горячие клавиши и меню Edit ставят в очередь одну и ту же `Action::Clipboard`, приложение выполняет её перед следующим кадром через `arboard`. В буфере ОС лежит JSON с ключом `rve_editor_objects` (выделенные поддеревья `SceneObject`); вставка чужого текста игнорируется. Cut удаляет объекты одной записью истории и только после успешной записи в буфер; поддерево с экземпляром префаба внутри он отклоняет, потому что буфер экземпляры не хранит. Cut и Paste недоступны в Play, Copy доступен; при активном UI Editor все три команды не действуют. Доступность пункта Paste проверяется при открытии меню Edit |
 
 ## Поток кадра
 

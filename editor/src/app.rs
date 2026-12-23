@@ -3,6 +3,7 @@
 use crate::acoustic_bake::{AcousticBakeManager, AcousticBakeStatus};
 use crate::asset_watch::{AssetChanges, AssetWatcher, ChangeBatch};
 use crate::autosave::{AUTOSAVE_INTERVAL, AutosaveStore, autosave_due};
+use crate::clipboard::SystemClipboard;
 use crate::console::LogLevel;
 use crate::layout::Tab;
 use crate::mcp::{McpHost, capture};
@@ -2440,6 +2441,9 @@ impl EditorApp {
                 }
                 Action::ImportFiles(files) => self.import(&files),
                 Action::RefreshTree => self.refresh_tree_only(),
+                Action::Clipboard(command) => {
+                    crate::clipboard::run(&mut self.state, command, &mut SystemClipboard);
+                }
                 Action::AssetsRelocated => {
                     self.invalidate_relocated_assets();
                     self.refresh_tree_only();

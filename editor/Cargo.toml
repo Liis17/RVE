@@ -1,6 +1,6 @@
 [package]
 name = "rve-editor"
-version = "0.91.1"
+version = "0.92.0"
 edition.workspace = true
 license.workspace = true
 
@@ -16,6 +16,7 @@ engine-gui = { path = "../engine/engine-gui" }
 egui-winit.workspace = true
 egui_dock = { workspace = true, features = ["serde"] }
 winit.workspace = true
+arboard = { version = "=3.7.0", default-features = false }
 engine-console = { path = "../engine/engine-console" }
 rve-play-ipc = { path = "../engine/rve-play-ipc" }
 engine-animation = { path = "../engine/engine-animation" }
