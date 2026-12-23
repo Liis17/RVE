@@ -3996,7 +3996,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.91.1"
+version = "0.92.0"
 dependencies = [
  "base64",
  "blake3",
