@@ -31,7 +31,13 @@ pub struct Summary {
 pub enum Status {
     #[default]
     Idle,
-    Previewing,
+    Previewing {
+        stage: &'static str,
+        fraction: f32,
+    },
+    PreviewReady {
+        exact: bool,
+    },
     Running {
         kind: Kind,
         stage: &'static str,
@@ -44,9 +50,11 @@ pub enum Status {
 #[derive(Clone)]
 pub struct Input {
     settings: GeneratorSettings,
+    captured_settings: GeneratorSettings,
     desc: TerrainDesc,
     root: PathBuf,
     slot: u64,
+    registry: crate::terrain_edit::TerrainRegistryId,
     revision: u64,
     scene_revision: u64,
     path: String,
@@ -62,6 +70,7 @@ impl Input {
             .by_slot(slot)
             .ok_or("terrain slot is not loaded")?;
         let mut settings = entry.generator().settings()?;
+        let captured_settings = settings.clone();
         let coords: Vec<_> = entry.terrain().chunks().map(|(c, _)| *c).collect();
         if coords.is_empty() {
             return Err("terrain is empty".into());
@@ -89,9 +98,11 @@ impl Input {
         settings.validate_rules(entry.terrain().desc())?;
         Ok(Self {
             settings,
+            captured_settings,
             desc: entry.terrain().desc().clone(),
             root,
             slot,
+            registry: scene.terrains().registry_id,
             revision: entry.revision(),
             scene_revision: scene.revision(),
             path: entry.path().into(),
@@ -104,10 +115,34 @@ impl Input {
     fn current(&self, scene: &EditorScene) -> bool {
         self.scene_revision == scene.revision()
             && self.scene_path == scene.path().map(ToString::to_string)
+            && self.preview_current(scene)
+    }
+    fn preview_current(&self, scene: &EditorScene) -> bool {
+        self.registry == scene.terrains().registry_id
             && scene.terrains().by_slot(self.slot).is_some_and(|e| {
-                e.revision() == self.revision
+                e.generator()
+                    .settings()
+                    .is_ok_and(|settings| settings == self.captured_settings)
+                    && e.revision() == self.revision
                     && e.path() == self.path
                     && e.terrain().desc() == &self.desc
+            })
+    }
+    fn heightmap_changed(&self, changes: &crate::asset_watch::AssetChanges) -> bool {
+        let BaseSettings::Heightmap(heightmap) = &self.settings.base else {
+            return false;
+        };
+        let source = heightmap.path.as_str().trim_start_matches('/');
+        changes.rescan
+            || changes
+                .paths
+                .iter()
+                .any(|path| path.as_str().trim_start_matches('/') == source)
+            || changes.directory_paths.iter().any(|path| {
+                let directory = path.as_str().trim_matches('/');
+                directory.is_empty()
+                    || source == directory
+                    || source.starts_with(&format!("{directory}/"))
             })
     }
     pub fn summary(&self, kind: Kind) -> Summary {
@@ -156,6 +191,7 @@ struct Cache {
     coarse: Option<Coarse>,
     exact: Option<(Grid, Arc<Vec<TerrainChunk>>)>,
     draft_chunks: Option<(Grid, Arc<Vec<TerrainChunk>>)>,
+    tile: Option<(Grid, engine_terrain_gen::Tile)>,
 }
 struct Applied {
     terrain: Arc<Terrain>,
@@ -168,7 +204,7 @@ enum Output {
 }
 enum Event {
     Progress(u64, &'static str, f32),
-    Finished(u64, Result<Output, String>),
+    Finished(u64, Result<Output, String>, Option<Box<Cache>>),
 }
 struct Pending {
     input: Input,
@@ -184,7 +220,9 @@ pub struct TerrainGenerateManager {
     sender: Sender<Event>,
     receiver: Receiver<Event>,
     cache: Option<Box<Cache>>,
+    retain_cache: bool,
     preview: Option<Preview>,
+    preview_input: Option<Input>,
     pending: Option<Pending>,
     queued: Option<(Input, ApplyInput)>,
     active: Option<(Input, Option<Kind>)>,
@@ -200,7 +238,9 @@ impl Default for TerrainGenerateManager {
             sender,
             receiver,
             cache: None,
+            retain_cache: true,
             preview: None,
+            preview_input: None,
             pending: None,
             queued: None,
             active: None,
@@ -220,6 +260,19 @@ impl TerrainGenerateManager {
     pub fn is_running(&self) -> bool {
         self.worker.is_some()
     }
+    /// Terrain/settings changes are validated in poll; only the current source needs file invalidation.
+    pub fn assets_changed(&mut self, changes: &crate::asset_watch::AssetChanges) {
+        let input = self
+            .queued
+            .as_ref()
+            .map(|(input, _)| input)
+            .or_else(|| self.pending.as_ref().map(|pending| &pending.input))
+            .or_else(|| self.active.as_ref().map(|(input, _)| input))
+            .or(self.preview_input.as_ref());
+        if input.is_some_and(|input| input.heightmap_changed(changes)) {
+            self.reset();
+        }
+    }
     pub fn request_preview(&mut self, input: Input, tile: [i32; 2], now: Duration) {
         self.cancel();
         let tile = preview_rect(input.settings.grid.unwrap(), tile);
@@ -229,7 +282,10 @@ impl TerrainGenerateManager {
             since: now,
             exact: false,
         });
-        self.status = Status::Previewing;
+        self.status = Status::Previewing {
+            stage: "debounce",
+            fraction: 0.0,
+        };
     }
     pub fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
@@ -245,7 +301,9 @@ impl TerrainGenerateManager {
     pub fn reset(&mut self) {
         self.cancel();
         self.cache = None;
+        self.retain_cache = false;
         self.preview = None;
+        self.preview_input = None;
     }
     pub fn start(
         &mut self,
@@ -286,26 +344,44 @@ impl TerrainGenerateManager {
         let cancel = self.cancel.clone();
         let sender = self.sender.clone();
         let kind = apply.as_ref().map(|v| v.0);
+        self.retain_cache = true;
         self.active = Some((input.clone(), kind));
-        self.status = kind.map_or(Status::Previewing, |kind| Status::Running {
-            kind,
-            stage: "prepare",
-            fraction: 0.0,
-        });
-        let cache = self.cache.take();
+        self.status = kind.map_or(
+            Status::Previewing {
+                stage: "prepare",
+                fraction: 0.0,
+            },
+            |kind| Status::Running {
+                kind,
+                stage: "prepare",
+                fraction: 0.0,
+            },
+        );
+        let mut cache = self.cache.take();
         self.worker = Some(std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                compute(&input, preview, apply, cache, &cancel, |stage, p| {
+                compute_cached(&input, preview, apply, &mut cache, &cancel, |stage, p| {
                     let _ = sender.send(Event::Progress(generation, stage, p));
                 })
             }))
             .unwrap_or_else(|_| Err("terrain generation worker panicked".into()));
             // compute has released all source terrain references before completion.
-            let _ = sender.send(Event::Finished(generation, result));
+            let _ = sender.send(Event::Finished(generation, result, cache));
         }));
     }
     pub fn poll(&mut self, mut scene: Option<&mut EditorScene>, now: Duration) -> Vec<String> {
         let mut messages = Vec::new();
+        if self.preview_input.as_ref().is_some_and(|input| {
+            !scene
+                .as_deref()
+                .is_some_and(|scene| input.preview_current(scene))
+        }) {
+            self.preview = None;
+            self.preview_input = None;
+            if matches!(self.status, Status::PreviewReady { .. }) {
+                self.status = Status::Idle;
+            }
+        }
         while let Ok(event) = self.receiver.try_recv() {
             match event {
                 Event::Progress(g, stage, fraction) if g == self.generation => {
@@ -315,14 +391,24 @@ impl TerrainGenerateManager {
                             stage,
                             fraction,
                         };
+                    } else {
+                        self.status = Status::Previewing { stage, fraction };
                     }
                 }
-                Event::Finished(g, result) => {
+                Event::Finished(g, result, cache) => {
+                    if self.retain_cache {
+                        self.cache = cache;
+                    }
                     if let Some(worker) = self.worker.take() {
                         let _ = worker.join();
                     }
                     let active = self.active.take();
                     if g != self.generation {
+                        if self.retain_cache
+                            && let Ok(Output::Preview(_, cache)) = result
+                        {
+                            self.cache = Some(cache);
+                        }
                         messages.push("Discarded terrain generation result: generation was cancelled or superseded".into());
                         if self.pending.is_none() {
                             self.status = Status::Idle;
@@ -332,17 +418,30 @@ impl TerrainGenerateManager {
                     let Some((input, kind)) = active else {
                         continue;
                     };
-                    if !scene.as_deref().is_some_and(|s| input.current(s)) {
+                    if !scene.as_deref().is_some_and(|s| {
+                        if kind.is_some() {
+                            input.current(s)
+                        } else {
+                            input.preview_current(s)
+                        }
+                    }) {
+                        if let Ok(Output::Preview(_, cache)) = result {
+                            self.cache = Some(cache);
+                        }
                         self.status = Status::Failed(
                             "terrain generation is stale: scene or terrain changed".into(),
                         );
-                        self.cache = None;
+
                         messages.push("Discarded stale terrain generation result".into());
                         self.pending = None;
                         continue;
                     }
                     match result {
                         Ok(Output::Preview(p, cache)) => {
+                            self.status = Status::PreviewReady {
+                                exact: p.cell_multiplier == 1,
+                            };
+                            self.preview_input = Some(input.clone());
                             self.preview = Some(p);
                             self.cache = Some(cache);
                         }
@@ -414,11 +513,11 @@ impl Drop for TerrainGenerateManager {
     }
 }
 type ApplyInput = (Kind, Arc<Terrain>, Option<Arc<TerrainSnapshot>>);
-fn compute(
+fn compute_cached(
     input: &Input,
     preview: Option<(Grid, bool)>,
     apply: Option<ApplyInput>,
-    cache: Option<Box<Cache>>,
+    cache: &mut Option<Box<Cache>>,
     cancel: &AtomicBool,
     mut progress: impl FnMut(&'static str, f32),
 ) -> Result<Output, String> {
@@ -429,7 +528,37 @@ fn compute(
     if let Some((kind, old, before)) = apply {
         let new = match kind {
             Kind::Generate => {
-                let mut cache = load_cache(input, cache)?;
+                load_cache_retained(input, cache)?;
+                let cache = cache.as_mut().unwrap();
+                if cache.coarse.is_none() {
+                    if cache.draft.is_none() {
+                        cache.draft = Some(cache.plan.draft(
+                            threads,
+                            |p| progress("draft", p),
+                            cancel,
+                        )?);
+                    }
+                    cache.coarse = Some(cache.plan.continue_coarse_ref(
+                        cache.draft.as_ref().unwrap(),
+                        threads,
+                        |p| progress("coarse", p),
+                        cancel,
+                    )?);
+                }
+                if cache.exact.is_none()
+                    && let Some((rect, tile)) = &cache.tile
+                {
+                    cache.exact = Some((
+                        *rect,
+                        Arc::new(cache.plan.chunks_from_tile(
+                            tile,
+                            *rect,
+                            threads,
+                            |p| progress("cached chunks", p),
+                            cancel,
+                        )?),
+                    ));
+                }
                 let ready = cache.exact.take().map_or_else(Vec::new, |(_, chunks)| {
                     Arc::try_unwrap(chunks).unwrap_or_else(|shared| shared.as_ref().clone())
                 });
@@ -441,26 +570,20 @@ fn compute(
                     cancel,
                 )?
             }
-            Kind::Layers => {
-                drop(cache);
-                engine_terrain_gen::apply_layers(
-                    &old,
-                    &input.settings,
-                    threads,
-                    |p| progress(p.stage, p.fraction),
-                    cancel,
-                )?
-            }
-            Kind::Foliage => {
-                drop(cache);
-                engine_terrain_gen::apply_foliage(
-                    &old,
-                    &input.settings,
-                    threads,
-                    |p| progress(p.stage, p.fraction),
-                    cancel,
-                )?
-            }
+            Kind::Layers => engine_terrain_gen::apply_layers(
+                &old,
+                &input.settings,
+                threads,
+                |p| progress(p.stage, p.fraction),
+                cancel,
+            )?,
+            Kind::Foliage => engine_terrain_gen::apply_foliage(
+                &old,
+                &input.settings,
+                threads,
+                |p| progress(p.stage, p.fraction),
+                cancel,
+            )?,
         };
         if cancel.load(Ordering::Acquire) {
             return Err("terrain generation cancelled".into());
@@ -481,28 +604,46 @@ fn compute(
             after,
         }));
     }
-    let mut cache = load_cache(input, cache)?;
+    load_cache_retained(input, cache)?;
+    let retained = cache;
+    let cache = retained.as_mut().unwrap();
     let (rect, exact) = preview.unwrap();
     let chunks = if exact {
         if cache.coarse.is_none() {
-            let draft = match cache.draft.take() {
-                Some(d) => d,
-                None => cache
-                    .plan
-                    .draft(threads, |p| progress("draft", p), cancel)?,
+            match cache.draft.as_ref() {
+                Some(_) => {}
+                None => {
+                    cache.draft = Some(cache.plan.draft(
+                        threads,
+                        |p| progress("draft", p),
+                        cancel,
+                    )?)
+                }
             };
-            cache.coarse = Some(cache.plan.continue_coarse(
-                draft,
+            cache.coarse = Some(cache.plan.continue_coarse_ref(
+                cache.draft.as_ref().unwrap(),
                 threads,
                 |p| progress("coarse", p),
                 cancel,
             )?);
         }
+        if !cache.tile.as_ref().is_some_and(|(r, _)| *r == rect) {
+            cache.tile = Some((
+                rect,
+                cache.plan.tile(
+                    cache.coarse.as_ref().unwrap(),
+                    rect,
+                    threads,
+                    |p| progress("tile", p),
+                    cancel,
+                )?,
+            ));
+        }
         if !cache.exact.as_ref().is_some_and(|(r, _)| *r == rect) {
             cache.exact = Some((
                 rect,
-                Arc::new(cache.plan.chunks(
-                    cache.coarse.as_ref().unwrap(),
+                Arc::new(cache.plan.chunks_from_tile(
+                    &cache.tile.as_ref().unwrap().1,
                     rect,
                     threads,
                     |p| progress("chunks", p),
@@ -537,10 +678,26 @@ fn compute(
             origin: rect.origin,
             cell_multiplier: if exact { 1 } else { 16 },
         },
-        cache,
+        retained.take().unwrap(),
     ))
 }
-fn load_cache(input: &Input, cache: Option<Box<Cache>>) -> Result<Box<Cache>, String> {
+#[cfg(test)]
+fn compute(
+    input: &Input,
+    preview: Option<(Grid, bool)>,
+    apply: Option<ApplyInput>,
+    mut cache: Option<Box<Cache>>,
+    cancel: &AtomicBool,
+    progress: impl FnMut(&'static str, f32),
+) -> Result<Output, String> {
+    compute_cached(input, preview, apply, &mut cache, cancel, progress)
+}
+#[cfg(test)]
+fn load_cache(input: &Input, mut cache: Option<Box<Cache>>) -> Result<Box<Cache>, String> {
+    load_cache_retained(input, &mut cache)?;
+    Ok(cache.unwrap())
+}
+fn load_cache_retained(input: &Input, retained: &mut Option<Box<Cache>>) -> Result<(), String> {
     let bytes = match &input.settings.base {
         BaseSettings::Heightmap(h) => Some(
             std::fs::read(input.root.join(h.path.as_str().trim_start_matches('/')))
@@ -549,12 +706,22 @@ fn load_cache(input: &Input, cache: Option<Box<Cache>>) -> Result<Box<Cache>, St
         _ => None,
     };
     let fingerprint = bytes.as_ref().map(|b| blake3::hash(b));
-    let key = format!("{}\n{:?}", input.settings.to_toml()?, input.desc);
-    if let Some(cache) = cache
+    let mut heights = input.settings.clone();
+    heights.layers.clear();
+    heights.foliage.clear();
+    let key = format!("{}\n{:?}", heights.to_toml()?, input.desc);
+    if let Some(cache) = retained.as_mut()
         && cache.key == key
         && cache.fingerprint == fingerprint
     {
-        return Ok(cache);
+        if cache.plan.replace_rules(
+            input.settings.layers.clone(),
+            input.settings.foliage.clone(),
+        )? {
+            cache.exact = None;
+            cache.draft_chunks = None;
+        }
+        return Ok(());
     }
     let source = match (&input.settings.base, bytes) {
         (BaseSettings::Heightmap(h), Some(bytes)) => {
@@ -579,7 +746,7 @@ fn load_cache(input: &Input, cache: Option<Box<Cache>>) -> Result<Box<Cache>, St
         _ => None,
     };
     let plan = engine_terrain_gen::prepare(input.settings.clone(), input.desc.clone(), source)?;
-    Ok(Box::new(Cache {
+    *retained = Some(Box::new(Cache {
         key,
         fingerprint,
         plan,
@@ -587,7 +754,9 @@ fn load_cache(input: &Input, cache: Option<Box<Cache>>) -> Result<Box<Cache>, St
         coarse: None,
         exact: None,
         draft_chunks: None,
-    }))
+        tile: None,
+    }));
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -770,6 +939,201 @@ mod tests {
         assert!(matches!(m.status(), Status::Failed(_)));
     }
     #[test]
+    fn cancellation_and_rule_edits_retain_height_stages() {
+        let (_, mut input) = fixture();
+        let rect = input.settings.grid.unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut cache = None;
+        let result = compute_cached(
+            &input,
+            Some((rect, true)),
+            None,
+            &mut cache,
+            &cancel,
+            |stage, _| {
+                if stage == "chunks" {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert!(cache.as_ref().unwrap().coarse.is_some());
+        cancel.store(false, Ordering::Release);
+        let mut invalid = input.clone();
+        invalid.settings.layers.push(engine_terrain_gen::LayerRule {
+            layer: 254,
+            ..Default::default()
+        });
+        assert!(load_cache_retained(&invalid, &mut cache).is_err());
+        assert!(cache.as_ref().unwrap().coarse.is_some());
+        input.settings.layers.push(engine_terrain_gen::LayerRule {
+            layer: 0,
+            ..Default::default()
+        });
+        let mut height_calls = 0;
+        compute_cached(
+            &input,
+            Some((rect, true)),
+            None,
+            &mut cache,
+            &cancel,
+            |stage, _| {
+                if stage == "draft" || stage == "coarse" || stage == "tile" {
+                    height_calls += 1;
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(height_calls, 0);
+    }
+    #[test]
+    fn apply_after_rule_edit_reuses_exact_heights() {
+        let (mut scene, mut input) = fixture();
+        let rect = input.settings.grid.unwrap();
+        let cancel = AtomicBool::new(false);
+        let Output::Preview(_, cached) =
+            compute(&input, Some((rect, true)), None, None, &cancel, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        input.settings.layers.push(engine_terrain_gen::LayerRule {
+            layer: 0,
+            ..Default::default()
+        });
+        let mut cache = Some(cached);
+        let (_, old, before) = scene.prepare_terrain_generation(input.slot).unwrap();
+        let mut cached_chunk_calls = 0;
+        let mut height_calls = 0;
+        let Output::Applied(applied) = compute_cached(
+            &input,
+            None,
+            Some((Kind::Generate, old.clone(), before)),
+            &mut cache,
+            &cancel,
+            |stage, _| {
+                if stage == "cached chunks" {
+                    cached_chunk_calls += 1;
+                }
+                if stage == "draft" || stage == "coarse" || stage == "tile" {
+                    height_calls += 1;
+                }
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(cached_chunk_calls > 0);
+        assert_eq!(height_calls, 0);
+        let Output::Applied(fresh) = compute_cached(
+            &input,
+            None,
+            Some((Kind::Generate, old, None)),
+            &mut None,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(applied.terrain, fresh.terrain);
+    }
+    #[test]
+    fn cancelled_apply_returns_completed_coarse() {
+        let (mut scene, input) = fixture();
+        let (_, old, before) = scene.prepare_terrain_generation(input.slot).unwrap();
+        let mut cache = None;
+        let cancel = AtomicBool::new(false);
+        let result = compute_cached(
+            &input,
+            None,
+            Some((Kind::Generate, old, before)),
+            &mut cache,
+            &cancel,
+            |stage, _| {
+                if stage == "chunks" {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert!(cache.unwrap().coarse.is_some());
+        assert!(!scene.undo());
+    }
+    #[test]
+    fn unrelated_scene_revision_keeps_preview_but_blocks_apply() {
+        let (scene, mut input) = fixture();
+        input.scene_revision = input.scene_revision.wrapping_add(1);
+        assert!(input.preview_current(&scene));
+        assert!(!input.current(&scene));
+        input.scene_revision = scene.revision();
+        input.scene_path = Some("renamed.rvescene".into());
+        assert!(input.preview_current(&scene));
+        assert!(!input.current(&scene));
+    }
+    #[test]
+    fn ready_preview_tracks_its_terrain_and_clears_ready_status_when_stale() {
+        let (mut scene, input) = fixture();
+        let mut manager = TerrainGenerateManager::default();
+        manager.request_preview(input, [0, 0], Duration::ZERO);
+        manager.poll(Some(&mut scene), Duration::from_secs(1));
+        finish(&mut manager, &mut scene, Duration::from_secs(1));
+        manager.assets_changed(&crate::asset_watch::AssetChanges {
+            paths: [engine_files::VirtualPath::parse("other.rvescene").unwrap()].into(),
+            ..Default::default()
+        });
+        manager.preview_input.as_mut().unwrap().scene_revision += 1;
+        manager.poll(Some(&mut scene), Duration::from_secs(2));
+        assert!(manager.preview().is_some());
+        assert!(matches!(
+            manager.status(),
+            Status::PreviewReady { exact: true }
+        ));
+        manager.preview_input.as_mut().unwrap().revision += 1;
+        manager.poll(Some(&mut scene), Duration::from_secs(3));
+        assert!(manager.preview().is_none());
+        assert!(matches!(manager.status(), Status::Idle));
+    }
+    #[test]
+    fn file_events_invalidate_only_the_current_heightmap_source() {
+        use crate::asset_watch::AssetChanges;
+        use engine_files::VirtualPath;
+        let (_, mut input) = fixture();
+        input.settings.base = BaseSettings::Heightmap(engine_terrain_gen::HeightmapSettings {
+            path: VirtualPath::parse("sources/height.raw").unwrap(),
+            min_height: 0.0,
+            max_height: 10.0,
+            detail: 0.0,
+            raw_size: Some([2, 2]),
+            raw_endian: Default::default(),
+        });
+        for changes in [
+            AssetChanges {
+                paths: [VirtualPath::parse("sources/height.raw").unwrap()].into(),
+                ..Default::default()
+            },
+            AssetChanges {
+                directory_paths: [VirtualPath::parse("sources").unwrap()].into(),
+                ..Default::default()
+            },
+            AssetChanges {
+                rescan: true,
+                ..Default::default()
+            },
+        ] {
+            let mut manager = TerrainGenerateManager::default();
+            manager.request_preview(input.clone(), [0, 0], Duration::ZERO);
+            manager.assets_changed(&AssetChanges {
+                paths: [VirtualPath::parse("other.rvescene").unwrap()].into(),
+                directory_paths: [VirtualPath::parse("source").unwrap()].into(),
+                ..Default::default()
+            });
+            assert!(manager.needs_poll());
+            manager.assets_changed(&changes);
+            assert!(!manager.needs_poll());
+            assert!(matches!(manager.status(), Status::Idle));
+        }
+    }
+    #[test]
     fn cache_reuses_coarse_and_invalidates_settings() {
         let (_, input) = fixture();
         let cancel = AtomicBool::new(false);
@@ -918,7 +1282,8 @@ mod reuse_tests {
         });
         let cancel = AtomicBool::new(false);
         let mut coarse_stages = 0;
-        let Output::Preview(_, cache) = compute(
+        let mut retained = None;
+        let interrupted = compute_cached(
             &input,
             Some((
                 Grid {
@@ -928,17 +1293,22 @@ mod reuse_tests {
                 true,
             )),
             None,
-            None,
+            &mut retained,
             &cancel,
             |stage, _| {
                 if stage == "coarse" {
                     coarse_stages += 1;
                 }
+                if stage == "tile" {
+                    cancel.store(true, Ordering::Release);
+                }
             },
-        )
-        .unwrap() else {
-            panic!()
-        };
+        );
+        assert!(interrupted.is_err());
+        let cache = retained.unwrap();
+        assert!(cache.coarse.is_some());
+        assert!(cache.exact.is_none());
+        cancel.store(false, Ordering::Release);
         assert!(coarse_stages > 0);
         coarse_stages = 0;
         let Output::Preview(_, cache) = compute(

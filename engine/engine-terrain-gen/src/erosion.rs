@@ -82,6 +82,21 @@ pub fn prepare(
     })
 }
 impl Plan {
+    /// Replace assembly rules without invalidating height stages or decoding the source again.
+    pub fn replace_rules(
+        &mut self,
+        layers: Vec<crate::LayerRule>,
+        foliage: Vec<crate::FoliageRule>,
+    ) -> Result<bool, Error> {
+        let mut settings = self.settings.clone();
+        settings.layers = layers;
+        settings.foliage = foliage;
+        settings.validate()?;
+        settings.validate_rules(&self.desc)?;
+        let changed = settings != self.settings;
+        self.settings = settings;
+        Ok(changed)
+    }
     fn bounds(&self) -> ([i64; 2], [i64; 2]) {
         let lo = self.grid.origin.map(|v| i64::from(v) * 256);
         (
@@ -189,7 +204,7 @@ impl Plan {
         cancel: &AtomicBool,
     ) -> Result<Coarse, Error> {
         let draft = self.draft(threads, |p| progress(p * 0.5), cancel)?;
-        self.continue_coarse(draft, threads, |p| progress(0.5 + p * 0.5), cancel)
+        self.continue_coarse_ref(&draft, threads, |p| progress(0.5 + p * 0.5), cancel)
     }
     /// Compute only step sixteen, with cancellation and per-iteration progress.
     pub fn draft(
@@ -211,10 +226,19 @@ impl Plan {
         progress(1.0);
         Ok(Draft { field })
     }
-    /// Consume this plan's draft and compute step four without repeating step sixteen.
     pub fn continue_coarse(
         &self,
         draft: Draft,
+        threads: usize,
+        progress: impl FnMut(f32),
+        cancel: &AtomicBool,
+    ) -> Result<Coarse, Error> {
+        self.continue_coarse_ref(&draft, threads, progress, cancel)
+    }
+    /// Borrow this plan's draft and compute step four without repeating step sixteen.
+    pub fn continue_coarse_ref(
+        &self,
+        draft: &Draft,
         threads: usize,
         mut progress: impl FnMut(f32),
         cancel: &AtomicBool,
@@ -222,7 +246,7 @@ impl Plan {
         check(cancel)?;
         let (lo, hi) = self.bounds();
         let mut field = self.initialize(lo, hi, 4, Some(&draft.field), threads);
-        drop(draft);
+
         self.run(
             &mut field,
             self.iterations()[1],
@@ -631,7 +655,7 @@ mod tests {
         assert_eq!(draft.heights().len(), 289);
         assert_eq!(progress.last(), Some(&1.0));
         assert!(progress.windows(2).all(|p| p[0] <= p[1]));
-        let resumed = p.continue_coarse(draft, 2, |_| {}, &cancel).unwrap();
+        let resumed = p.continue_coarse_ref(&draft, 2, |_| {}, &cancel).unwrap();
         let direct = p.coarse(1, |_| {}, &cancel).unwrap();
         assert_eq!(
             resumed

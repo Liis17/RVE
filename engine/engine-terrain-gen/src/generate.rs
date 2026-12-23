@@ -42,6 +42,59 @@ impl Plan {
     ) -> Result<Vec<TerrainChunk>, Error> {
         self.settings.validate_rules(&self.desc)?;
         let tile = self.tile(coarse, rect, threads, |p| progress(p * 0.8), cancel)?;
+        self.assemble_tile(
+            &tile,
+            rect,
+            threads,
+            |p| progress(0.8 + p * 0.2),
+            cancel,
+            cached,
+            prepared,
+        )
+    }
+    /// Assemble rules using exact heights from this plan and rectangle, without height generation.
+    pub fn chunks_from_tile(
+        &self,
+        tile: &Tile,
+        rect: Grid,
+        threads: usize,
+        progress: impl FnMut(f32),
+        cancel: &AtomicBool,
+    ) -> Result<Vec<TerrainChunk>, Error> {
+        rect.validate()?;
+        self.settings.validate_rules(&self.desc)?;
+        let origin = rect.origin.map(|v| i64::from(v) * 256 - 1);
+        let size = rect.size.map(|v| v as usize * 256 + 3);
+        let (lo, hi) = self.bounds();
+        if (0..2)
+            .any(|a| origin[a] + 1 < lo[a] || origin[a] + 1 + i64::from(rect.size[a]) * 256 > hi[a])
+        {
+            return Err("tile: outside prepared grid".into());
+        }
+        if tile.origin != origin || tile.size != size || tile.heights.len() != size[0] * size[1] {
+            return Err("tile: dimensions do not match rectangle".into());
+        }
+        self.assemble_tile(
+            tile,
+            rect,
+            threads,
+            progress,
+            cancel,
+            &BTreeMap::new(),
+            &Prepared::new(&self.settings),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_tile(
+        &self,
+        tile: &Tile,
+        rect: Grid,
+        threads: usize,
+        mut progress: impl FnMut(f32),
+        cancel: &AtomicBool,
+        cached: &BTreeMap<ChunkCoord, TerrainChunk>,
+        prepared: &Prepared,
+    ) -> Result<Vec<TerrainChunk>, Error> {
         let sample = |x: i64, z: i64| {
             tile.heights
                 [(z - tile.origin[1]) as usize * tile.size[0] + (x - tile.origin[0]) as usize]
@@ -82,7 +135,7 @@ impl Plan {
                     .collect::<Result<Vec<_>, Error>>()
             })?;
             result.extend(built);
-            progress(0.8 + 0.2 * result.len() as f32 / coords.len() as f32);
+            progress(result.len() as f32 / coords.len() as f32);
         }
         check(cancel)?;
         Ok(result)
@@ -148,8 +201,8 @@ impl Plan {
                 stage: "coarse",
                 fraction: 0.1,
             });
-            computed = self.continue_coarse(
-                draft,
+            computed = self.continue_coarse_ref(
+                &draft,
                 threads,
                 |p| {
                     progress(Progress {
@@ -354,6 +407,17 @@ mod tests {
                     &cancel,
                 )
                 .unwrap();
+            let rect = Grid {
+                origin: [-1, -1],
+                size: [1, 1],
+            };
+            let mut tile = p.tile(&coarse, rect, 2, |_| {}, &cancel).unwrap();
+            assert_eq!(
+                preview,
+                p.chunks_from_tile(&tile, rect, 2, |_| {}, &cancel).unwrap()
+            );
+            tile.heights.pop();
+            assert!(p.chunks_from_tile(&tile, rect, 2, |_| {}, &cancel).is_err());
             let mut previous = 0.0;
             let t = p
                 .generate(
