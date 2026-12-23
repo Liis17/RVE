@@ -28,4 +28,4 @@ Parent: [[Index]]
 | `ui/` | `engine-gui` (`.rveui`), UI-API скриптов; сплешскрины описаны в `project/` |
 | `console/` | `engine-console`, зарегистрированные консольные команды |
 | `networking/` | `engine-network`, сетевой режим `engine-runtime`, `rve-server` |
-| `editor/` | `rve-editor`, `engine-mcp` |
+| `editor/` | `rve-editor`, `engine-mcp`; `terrain-generation.md` — окно генератора, полный формат `.rveterraingen`, настройки и правила `engine-terrain-gen`; `mcp-tools.md` — генерация, статус и отмена |
