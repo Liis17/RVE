@@ -1144,6 +1144,44 @@ mod tests {
             clean(parent, app);
         }
         #[test]
+        fn generation_status_reports_gpu_publication_failure() {
+            let (parent, mut app, id) = fixture();
+            run(&mut app, "terrain_generate", json!({"object":id,"action":"set","settings":{"erosion":{"enabled":false},"base":{"amplitude":0}}}), true).unwrap();
+            run(
+                &mut app,
+                "terrain_generate",
+                json!({"object":id,"action":"apply"}),
+                true,
+            )
+            .unwrap();
+            let state = app.mcp_state_mut();
+            state
+                .terrain_generate
+                .finish_for_tests(state.scene.as_mut().unwrap());
+            state.terrain_generate.modal_slot = None;
+            let entry = state
+                .scene
+                .as_mut()
+                .unwrap()
+                .terrains_mut()
+                .iter_mut()
+                .next()
+                .unwrap();
+            let result = entry.sync_render::<(), _>(None, |_| Err("GPU upload failed"));
+            assert!(result.is_err());
+            let status = run(
+                &mut app,
+                "terrain_generate_status",
+                json!({"object":id}),
+                false,
+            )
+            .unwrap();
+            assert_eq!(status["state"], "failed");
+            assert_eq!(status["stage"], "uploading");
+            assert_eq!(status["last_error"], "GPU upload failed");
+            clean(parent, app);
+        }
+        #[test]
         fn every_apply_finishes_and_undo_restores_chunks() {
             for action in ["apply", "apply_layers", "apply_foliage"] {
                 let (parent, mut app, id) = fixture();

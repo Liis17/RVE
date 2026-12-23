@@ -146,6 +146,12 @@ pub(super) fn call(tool: &str, args: &Value, state: &mut EditorState) -> Result<
                 stage = "failed";
             }
         }
+        if let Some(message) = entry.render_error() {
+            status = "failed";
+            stage = "uploading";
+            error = Some(message);
+            progress = 0.0;
+        }
         let effective = settings.as_ref().ok().map(|settings| {
             let mut value = serde_json::to_value(settings).unwrap();
             if let engine_terrain_gen::BaseSettings::Heightmap(base) = &settings.base {
