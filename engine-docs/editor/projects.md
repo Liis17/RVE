@@ -6,6 +6,9 @@ A project directory contains the project settings, bootstrap settings and an `As
 
 The project root holds configuration. Project paths in the asset browser begin in Assets. Saving a scene copy leaves the configured start scene unchanged.
 
+
+Terrain manifests may have an optional `.rveterraingen` settings sibling; see [Terrain generation](terrain-generation.md). Project rename/move/delete keeps this editor-only file with its manifest and chunks.
+
 ## Reference
 
 ### File and Project actions

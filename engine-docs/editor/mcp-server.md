@@ -108,4 +108,4 @@ Requests are limited to 4 MiB. Tool calls time out after 120 seconds. At 64 sess
 
 ## See also
 
-[All 50 tools](mcp-tools.md)
+[All 54 tools](mcp-tools.md)

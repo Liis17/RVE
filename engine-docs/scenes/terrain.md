@@ -8,6 +8,9 @@ Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so ne
 
 ## Reference
 
+The optional sibling `.rveterraingen` contains editor-only [generator settings](../editor/terrain-generation.md#settings-file), not runtime terrain data. Move it with the manifest and chunk folder through Project. Builds pack saved terrain chunks, not generator settings or heightmaps used only for generation.
+
+
 ### Manifest
 
 | Field | Type | Default | Limits and meaning |

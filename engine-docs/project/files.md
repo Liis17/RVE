@@ -17,6 +17,10 @@ A virtual path selects the same resource in loose development files and packed g
 | `Assets/` | directory | asset root | Use virtual names inside it |
 | `Scripts/` | directory | optional | Match heavy_scripts |
 
+### Terrain assets
+
+A terrain uses a `.rveterrain` manifest and a sibling `<stem>.chunks/` folder of `.rvetchunk` files. Optional `<stem>.rveterraingen` stores editor-only generation settings. Manage the group through Project; builds use saved chunks and exclude the settings file. See [Terrain generation](../editor/terrain-generation.md) for the complete settings format and workflows.
+
 ### Virtual paths
 
 ```text
