@@ -137,8 +137,7 @@ impl<Id> TerrainResources<Id> {
     fn needs_redraw(&self) -> bool {
         !self.uploads.is_empty() || self.retired.values().any(|retired| !retired.is_empty())
     }
-    /// (uploaded, total, waiting for retired resources). Reserved for the generator modal.
-    #[allow(dead_code)]
+    /// Uploaded chunks, total chunks, and whether creation waits for GPU retirement.
     fn upload_progress(&self, key: TerrainKey) -> Option<(usize, usize, bool)> {
         self.uploads
             .get(&key)
@@ -1145,7 +1144,6 @@ fn replace_entry<K: Eq + Hash, V, E>(
 
 impl SceneRenderer {
     /// Uploaded chunks, total chunks, and whether creation waits for GPU retirement.
-    #[allow(dead_code)]
     pub fn terrain_upload_progress(
         &self,
         terrains: &EditorTerrains,

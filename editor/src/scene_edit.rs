@@ -518,7 +518,7 @@ impl EditorScene {
         Ok(())
     }
 
-    #[allow(dead_code, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     pub fn prepare_terrain_generation(
         &mut self,
         slot: u64,
@@ -542,7 +542,7 @@ impl EditorScene {
         ))
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_generated_terrain(
         &mut self,
         slot: u64,
@@ -816,7 +816,6 @@ impl EditorScene {
         self.terrains.by_path(path)
     }
 
-    #[allow(dead_code)]
     pub fn set_terrain_generator_by_path(
         &mut self,
         path: &str,

@@ -19,7 +19,7 @@ MCP set and apply actions cancel an active preview. An active apply or editor mo
 
 `terrain_generate(path?: string, object?: string, action: "set"/"apply"/"apply_layers"/"apply_foliage", settings?: object)`
 
-Requires `edit_scene`, stopped Play, an open project and scene. Supply exactly one `path` (terrain manifest relative to Assets, must resolve to an existing file) or `object` (scene object ID with a loaded terrain). The path target is loaded into the scene's terrain registry if needed. No additional arguments are allowed. New calls reject an active worker or editor modal, including a preview worker.
+Requires `edit_scene`, stopped Play, an open project and scene. Supply exactly one `path` (terrain manifest relative to Assets, must resolve to an existing file) or `object` (scene object ID with a loaded terrain). The path target is loaded into the scene's terrain registry if needed. No additional arguments are allowed. New calls reject an active apply worker or editor modal. A preview worker is cancelled before applying.
 
 `set` requires `settings`, a partial JSON object using the complete [generator settings reference](terrain-generation.md#settings-file). Nested objects merge recursively, arrays replace entirely (empty arrays clear rules), and `grid: null` restores the current chunks' bounding rectangle. Changing `base.kind` replaces the base object rather than retaining fields from the previous kind; noise uses defaults, while heightmap requires path, min_height and max_height. Unknown fields, invalid ranges and IDs absent from the terrain manifest reject the entire update. A successful edit creates one Undo step and returns `{"settings": object}` with the accepted settings. It does not save files.
 
@@ -33,7 +33,7 @@ Minimal: with a loaded terrain object `ground`, generate using its current defau
 {"jsonrpc":"2.0","id":110,"method":"tools/call","params":{"name":"terrain_generate","arguments":{"object":"ground","action":"apply"}}}
 ```
 
-Realistic: prepare grass layer 0, rock layer 1 and foliage type 0 in Inspector. Set mountains with ordered rules, then apply, poll status and save with scene_save once successful:
+Realistic: prepare grass layer 0, rock layer 1 and foliage type 0 in Inspector. Set mountains with ordered rules, then apply, poll status and save with save_scene once successful:
 
 ```json
 {"jsonrpc":"2.0","id":111,"method":"tools/call","params":{"name":"terrain_generate","arguments":{"path":"terrain/island.rveterrain","action":"set","settings":{"seed":42,"grid":{"origin":[-2,-2],"size":[4,4]},"base":{"kind":"noise","ridges":0.6},"layers":[{"layer":0},{"layer":1,"slope":[28,90],"slope_falloff":8}],"foliage":[{"type":0,"density":140,"slope":[0,25],"coverage":0.65,"patch_size":12}]}}}}

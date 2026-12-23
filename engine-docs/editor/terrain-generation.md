@@ -207,7 +207,7 @@ patch_size = 18.0
 
 ### Agent workflow
 
-See [generation MCP tools](mcp-tools.md#terrain_generate) for minimal and realistic requests, status polling, cancellation and permission rules. Set settings, apply, poll until completion and save the scene through the editor or scene_save. There is no Lua or guest Rust generation API.
+See [generation MCP tools](mcp-tools.md#terrain_generate) for minimal and realistic requests, status polling, cancellation and permission rules. Set settings, apply, poll until completion and save the scene through the editor or save_scene. There is no Lua or guest Rust generation API.
 
 ## Pitfalls
 

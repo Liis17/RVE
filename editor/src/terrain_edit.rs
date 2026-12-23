@@ -119,7 +119,6 @@ pub(crate) fn remap_generator(
 pub struct TerrainSnapshot(Vec<(ChunkCoord, Vec<u8>)>);
 
 impl TerrainSnapshot {
-    #[allow(dead_code)]
     pub fn capture(terrain: &Terrain) -> Result<Arc<Self>, String> {
         let chunks = terrain.chunks().collect::<Vec<_>>();
         Ok(Arc::new(Self(parallel_map(&chunks, |(coord, chunk)| {

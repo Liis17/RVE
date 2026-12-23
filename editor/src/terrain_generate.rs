@@ -1,5 +1,4 @@
 //! CPU-only background terrain generation. All document mutations happen in poll.
-#![allow(dead_code)] // UI and MCP consumers are added in the next phase.
 use crate::{scene_edit::EditorScene, terrain_edit::TerrainSnapshot};
 use engine_terrain::{ChunkCoord, Terrain, TerrainChunk, TerrainDesc};
 use engine_terrain_gen::{BaseSettings, Coarse, Draft, GeneratorSettings, Grid, Heightmap, Plan};
@@ -502,6 +501,7 @@ impl TerrainGenerateManager {
                 && (self.session_input.is_none() || self.tile_changed)
                 && !matches!(self.status, Status::Failed(_)))
     }
+    #[cfg(test)]
     pub fn is_running(&self) -> bool {
         self.worker.is_some()
     }
