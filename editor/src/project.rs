@@ -36,7 +36,7 @@ pub struct OpenProject {
 pub(crate) struct CreatedTerrainAsset {
     pub(crate) path: String,
     pub(crate) terrain: engine_terrain::Terrain,
-    pub(crate) expected_writes: HashMap<String, Option<Vec<u8>>>,
+    pub(crate) expected_writes: HashMap<String, Option<crate::terrain_edit::WriteFingerprint>>,
 }
 
 /// Разобранные префабы проекта по пути; изменённый документ заменяется после успешного разбора.

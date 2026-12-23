@@ -137,11 +137,12 @@ Squash merge в этом репозитории не используется: P
   - engine-scene-render (потребители engine-runtime, rve-editor и sandbox): engine-scene, engine-render, engine-terrain, engine-assets, engine-files.
   - engine-pak (потребители engine-resources, rve-build и утилита rvepak): engine-files.
   - engine-physics (потребители sandbox, engine-script, engine-runtime и rve-editor): engine-scene, engine-terrain, glam, flume, log.
-  - engine-terrain (потребители engine-physics, sandbox, engine-scene-render, engine-runtime и rve-build): glam, zstd, serde, toml, engine-files.
+  - engine-terrain-gen (потребитель rve-editor): engine-terrain, engine-files, serde, toml, png; CPU-генерация рельефа, эрозия, импорт карты высот и правила слоёв/растительности.
+  - engine-terrain (потребители engine-terrain-gen, engine-physics, sandbox, engine-scene-render, engine-runtime, rve-editor и rve-build): glam, zstd, serde, toml, engine-files.
   - rve-player: engine-runtime (feature `crash-dumps` включена по умолчанию).
   - rve-crash-monitor (потребители: engine-runtime как библиотека без зависимостей с именами и хранением файлов `crash-*`, rve-build как сборка бинарника): бинарник за feature `server`, зависит от minidumper, на Windows — от windows-sys, на macOS — от libc; только на Windows x86_64 и macOS.
   - rve-server: engine-runtime (headless-путь без окна и renderer; feature `crash-dumps` включена по умолчанию).
-  - rve-editor: engine-core, engine-tree, engine-platform, engine-animation, engine-assets, engine-files, engine-gui, engine-input, engine-network, engine-physics, engine-project, engine-render, engine-audio, engine-resources, engine-scene, engine-scene-render, engine-terrain, engine-script, engine-window, engine-console, engine-ui, engine-mcp, rve-play-ipc.
+  - rve-editor: engine-terrain-gen, engine-core, engine-tree, engine-platform, engine-animation, engine-assets, engine-files, engine-gui, engine-input, engine-network, engine-physics, engine-project, engine-render, engine-audio, engine-resources, engine-scene, engine-scene-render, engine-terrain, engine-script, engine-window, engine-console, engine-ui, engine-mcp, rve-play-ipc.
   - rve-play-ipc (потребители engine-runtime и rve-editor): без зависимостей; протокол Play в отдельном процессе (`rve-player --editor-ipc`).
 - При изменении engine-platform проверяй общий интерфейс, адаптеры engine-platform-windows и engine-platform-macos, вызовы из renderer и декодирование видео в engine-ui. Декодеры видео используют крейт `windows` (Media Foundation) на Windows и `objc2` (AVFoundation) на macOS.
 - Контракты: учитывай WindowHandler, WindowConfig, RendererConfig, FrameStatus, ошибки библиотек, CLI sandbox и коды завершения. При их изменении проверяй производителей и потребителей.

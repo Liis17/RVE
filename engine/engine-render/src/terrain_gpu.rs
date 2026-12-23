@@ -1352,6 +1352,13 @@ impl Renderer {
         Ok(TerrainId(self.terrains.resources.len() - 1))
     }
 
+    /// True while this terrain is live or waiting for frame/upload completion.
+    /// IDs are never reused within a renderer. Unknown IDs return false.
+    pub fn terrain_resource_allocated(&self, id: TerrainId) -> bool {
+        self.terrains.resources.get(id.0).is_some_and(Option::is_some)
+            || self.retired.any(|resource| matches!(resource, RetiredResource::Terrain(retired, _) if *retired == id))
+    }
+
     pub fn destroy_terrain(&mut self, id: TerrainId) -> Result<(), RenderError> {
         let serial = self
             .terrains
@@ -1366,7 +1373,7 @@ impl Renderer {
             .take()
             .expect("validated terrain");
         self.retired
-            .retire(RetiredResource::Terrain(Box::new(terrain)), serial);
+            .retire(RetiredResource::Terrain(id, Box::new(terrain)), serial);
         Ok(())
     }
 

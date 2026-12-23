@@ -607,8 +607,8 @@ fn numpad_zero_aligns_the_scene_camera_to_the_game_camera_or_does_nothing_withou
 }
 
 /// Полный кадр интерфейса, как в приложении: `ui::show` сам сбрасывает видимость панелей.
-fn full_frame(harness: &mut Harness, dock: &mut DockState<Tab>) {
-    let input = harness.input(Vec::new());
+fn full_frame(harness: &mut Harness, dock: &mut DockState<Tab>, events: Vec<Event>) {
+    let input = harness.input(events);
     let state = &mut harness.state;
     let mut output = harness.ctx.run_ui(input, |ui| show(ui, state, dock));
     output.textures_delta.clear();
@@ -626,7 +626,7 @@ fn numpad_view_in_play_needs_the_scene_panel_shown_on_the_previous_frame() {
         Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
     // Первые кадры раскладывают dock; панель Scene появляется в нём не сразу.
     for _ in 0..3 {
-        full_frame(&mut harness, &mut dock);
+        full_frame(&mut harness, &mut dock, Vec::new());
     }
     assert!(harness.state.scene_view.visible);
 
@@ -636,7 +636,7 @@ fn numpad_view_in_play_needs_the_scene_panel_shown_on_the_previous_frame() {
         .state
         .view_commands
         .push(ViewCommand::Look(View::Top));
-    full_frame(&mut harness, &mut dock);
+    full_frame(&mut harness, &mut dock, Vec::new());
     assert_eq!(harness.state.camera, before);
     assert!(harness.state.view_commands.is_empty());
 
@@ -644,9 +644,123 @@ fn numpad_view_in_play_needs_the_scene_panel_shown_on_the_previous_frame() {
         .state
         .view_commands
         .push(ViewCommand::Look(View::Front));
-    full_frame(&mut harness, &mut dock);
+    full_frame(&mut harness, &mut dock, Vec::new());
     assert_eq!(harness.state.camera.yaw, 0.0);
     assert_eq!(harness.state.camera.pitch, 0.0);
+}
+
+/// Play с двумя видами рядом: Scene слева, Game справа.
+fn play_beside_scene() -> (Harness, DockState<Tab>, String) {
+    let (mut harness, id) = harness_with_cube();
+    harness.scene_mut().select(Some(id.as_str()));
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/demo-game");
+    harness.state.project = Some(OpenProject::open(Path::new(dir)).unwrap());
+    let mut dock = DockState::new(vec![Tab::Scene]);
+    dock.main_surface_mut()
+        .split_right(egui_dock::NodeIndex::root(), 0.5, vec![Tab::Game]);
+    let document = harness.scene().document().clone();
+    harness.state.play =
+        Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
+    for _ in 0..3 {
+        full_frame(&mut harness, &mut dock, Vec::new());
+    }
+    assert!(harness.state.scene_view.visible && harness.state.game_view.visible);
+    (harness, dock, id)
+}
+
+#[test]
+fn scene_camera_flies_in_play_without_feeding_the_game_or_the_document() {
+    let (mut harness, mut dock, _) = play_beside_scene();
+    let revision = harness.scene().revision();
+    let game_camera = |harness: &mut Harness| {
+        let world = harness.state.world_mut().unwrap();
+        world.camera_of(world.active_camera()).unwrap().position
+    };
+    let game_before = game_camera(&mut harness);
+    let start = harness.state.camera;
+    let scene = harness.state.scene_view.rect.unwrap().center();
+    let game = harness.state.game_view.rect.unwrap().center();
+
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(scene)]);
+    full_frame(
+        &mut harness,
+        &mut dock,
+        vec![button(scene, PointerButton::Secondary, true)],
+    );
+    assert!(harness.state.scene_camera_flying);
+    full_frame(&mut harness, &mut dock, vec![key(egui::Key::W)]);
+    assert!(harness.state.camera.eye().distance(start.eye()) > 0.1);
+    // Курсор ушёл на Game с зажатой ПКМ: полёт продолжается, игра движения не получает.
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(game)]);
+    assert_ne!(harness.state.camera.yaw, start.yaw);
+    assert!(!harness.state.pointer_over_game());
+    let input = harness.state.play.as_mut().unwrap().input_mut();
+    assert_eq!(input.mouse_delta(), [0.0; 2]);
+    assert_eq!(input.cursor(), [0.0; 2]);
+
+    full_frame(
+        &mut harness,
+        &mut dock,
+        vec![button(game, PointerButton::Secondary, false)],
+    );
+    full_frame(&mut harness, &mut dock, Vec::new());
+    assert!(!harness.state.scene_camera_flying);
+    assert!(harness.state.pointer_over_game());
+    let input = harness.state.play.as_mut().unwrap().input_mut();
+    assert_ne!(input.cursor(), [0.0; 2]);
+    assert_eq!(game_camera(&mut harness), game_before);
+    // Щелчок по Game возвращает ей фокус dock, а с ним и захват курсора.
+    let focused = |dock: &mut DockState<Tab>| dock.find_active_focused().map(|(_, tab)| *tab);
+    assert_eq!(focused(&mut dock), Some(Tab::Scene));
+    for pressed in [true, false] {
+        full_frame(
+            &mut harness,
+            &mut dock,
+            vec![button(game, PointerButton::Primary, pressed)],
+        );
+    }
+    assert_eq!(focused(&mut dock), Some(Tab::Game));
+    assert_eq!(harness.scene().revision(), revision);
+}
+
+#[test]
+fn scene_wheel_in_play_zooms_the_scene_camera_and_does_not_reach_the_game() {
+    let (mut harness, mut dock, _) = play_beside_scene();
+    harness.state.scroll_navigation = crate::gestures::ScrollNavigation::Mouse;
+    let distance = harness.state.camera.distance;
+    let scene = harness.state.scene_view.rect.unwrap().center();
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(scene)]);
+    full_frame(
+        &mut harness,
+        &mut dock,
+        vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    for _ in 0..3 {
+        full_frame(&mut harness, &mut dock, Vec::new());
+    }
+    assert!(harness.state.camera.distance < distance);
+    let input = harness.state.play.as_mut().unwrap().input_mut();
+    assert_eq!(input.wheel(), [0.0; 2]);
+}
+
+#[test]
+fn frame_selection_key_in_play_belongs_to_the_panel_under_the_pointer() {
+    let (mut harness, mut dock, _) = play_beside_scene();
+    let before = harness.state.camera;
+    let scene = harness.state.scene_view.rect.unwrap().center();
+    let game = harness.state.game_view.rect.unwrap().center();
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(game)]);
+    full_frame(&mut harness, &mut dock, vec![key(egui::Key::F)]);
+    assert_eq!(harness.state.camera, before);
+
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(scene)]);
+    full_frame(&mut harness, &mut dock, vec![key(egui::Key::F)]);
+    assert!((harness.state.camera.target - CUBE_POSITION).length() < 1e-4);
 }
 
 #[test]
@@ -2515,7 +2629,7 @@ fn alt_command_drag_pans_without_orbit_or_document_edits() {
 }
 
 #[test]
-fn smart_zoom_frames_only_edit_scene_under_pointer_and_resets_when_hidden() {
+fn smart_zoom_frames_the_scene_under_pointer_also_in_play_and_resets_when_hidden() {
     let (mut h, id) = harness_with_cube();
     h.scene_mut().select(Some(&id));
     h.state.smart_zoom = true;
@@ -2528,9 +2642,8 @@ fn smart_zoom_frames_only_edit_scene_under_pointer_and_resets_when_hidden() {
     h.state.play =
         Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
     h.state.camera.target = Vec3::splat(99.0);
-    let before = h.state.camera;
     h.panel(Vec::new(), scene_view::show);
-    assert_eq!(h.state.camera, before);
+    assert!((h.state.camera.target - CUBE_POSITION).length() < 1e-5);
     h.state.play = None;
     // Full UI without a project has no Scene panel, but still consumes the flag.
     let mut dock = default_layout();
@@ -5794,4 +5907,413 @@ fn foliage_inspector_density_drag_is_one_undo_step() {
             .foliage_types
             .is_empty()
     );
+}
+
+#[test]
+fn terrain_generator_open_blocks_tools_and_escape_keeps_selection() {
+    let mut h = terrain_brush_harness();
+    let labels = h.labels(Vec::new(), scene_view::show);
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Generate…")
+        .unwrap()
+        .1
+        .center();
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    h.scene_mut().begin_terrain_stroke(slot).unwrap();
+    h.state.terrain_tools.tool = 2;
+    h.click(at, scene_view::show);
+    assert!(!h.scene().terrain_stroke_active());
+    assert!(h.state.terrain_generate.session_open());
+    assert_eq!(h.state.terrain_tools.tool, 0);
+    h.state.terrain_tools.tool = 1;
+    h.state.terrain_chunk_editing = true;
+    h.panel(Vec::new(), scene_view::show);
+    assert!(!h.state.terrain_chunk_editing);
+    assert_eq!(h.state.terrain_tools.tool, 0);
+    h.press(egui::Key::Escape, Modifiers::NONE);
+    assert!(!h.state.terrain_generate.session_open());
+    assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
+    h.state.terrain_tools.tool = 2;
+    h.panel(Vec::new(), scene_view::show);
+    assert_eq!(h.state.terrain_tools.tool, 2);
+    assert!(h.scene().selection().is_some());
+}
+#[test]
+fn terrain_generator_window_preview_cancel() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    assert!(
+        !h.labels(Vec::new(), panel)
+            .iter()
+            .any(|(t, _)| t == "Terrain Generator")
+    );
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    assert!(labels.iter().any(|(t, _)| t == "Terrain Generator"));
+    assert!(labels.iter().any(|(t, _)| t == "Grid"));
+    for label in ["Generate All", "Apply Layers", "Apply Foliage"] {
+        assert!(labels.iter().any(|(text, _)| text == label));
+    }
+    let footer = labels
+        .iter()
+        .find(|(text, _)| text == "Generate All")
+        .unwrap()
+        .1;
+    h.panel(
+        vec![
+            Event::PointerMoved(pos2(450.0, 400.0)),
+            Event::MouseWheel {
+                phase: egui::TouchPhase::Move,
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -2000.0),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        panel,
+    );
+    for _ in 0..10 {
+        h.panel(Vec::new(), panel);
+    }
+    let labels = h.labels(Vec::new(), panel);
+    assert_eq!(
+        labels
+            .iter()
+            .find(|(text, _)| text == "Generate All")
+            .unwrap()
+            .1,
+        footer
+    );
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Cancel")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, panel);
+    assert!(!h.state.terrain_generate.session_open());
+    assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
+}
+
+#[test]
+fn terrain_generator_retry_preserves_document_and_allows_publication() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let entry = h.scene_mut().terrains_mut().iter_mut().next().unwrap();
+    let slot = entry.slot();
+    assert!(
+        entry
+            .sync_render::<(), _>(None, |_| Err("GPU upload failed"))
+            .is_err()
+    );
+    let original = entry.terrain().clone();
+    let revision = h.scene().revision();
+    let dirty = h.scene().is_dirty();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    assert!(labels.iter().any(|(text, _)| text == "GPU upload failed"));
+    let at = labels
+        .iter()
+        .find(|(text, _)| text == "Retry")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, panel);
+    let entry = h.scene_mut().terrains_mut().iter_mut().next().unwrap();
+    assert!(entry.render_error().is_none());
+    entry
+        .sync_render::<(), &str>(None, |_| {
+            Ok(crate::terrain_edit::TerrainPublication::Published {
+                resource: (),
+                complete: true,
+            })
+        })
+        .unwrap();
+    assert!(!entry.manifest_render_dirty());
+    assert_eq!(entry.terrain(), &original);
+    assert_eq!(h.scene().revision(), revision);
+    assert_eq!(h.scene().is_dirty(), dirty);
+}
+
+#[test]
+fn terrain_modal_blocks_undo_redo_save_delete_and_scene_edits() {
+    let mut h = terrain_brush_harness();
+    let revision = h.scene().revision();
+    let selection = h.scene().selection().map(str::to_owned);
+    h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+    for (key, modifiers) in [
+        (egui::Key::Z, Modifiers::COMMAND),
+        (egui::Key::Y, Modifiers::COMMAND),
+        (egui::Key::S, Modifiers::COMMAND),
+        (egui::Key::Delete, Modifiers::NONE),
+        (egui::Key::D, Modifiers::COMMAND),
+    ] {
+        h.press(key, modifiers);
+    }
+    assert!(h.state.actions.is_empty());
+    assert!(
+        h.state
+            .edit_scene(|scene| scene.create_object(&NewObject::Empty, None))
+            .is_none()
+    );
+    assert_eq!(h.scene().revision(), revision);
+    assert_eq!(h.scene().selection(), selection.as_deref());
+}
+
+#[test]
+fn terrain_confirmation_starts_only_on_confirm() {
+    fn settings_panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    fn confirm_panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::modal(ui.ctx(), state);
+    }
+    for confirm in [false, true] {
+        let mut h = terrain_brush_harness();
+        let _project = TemporaryAudioProject::with_events(&mut h, &[]);
+        let slot = h
+            .scene()
+            .terrain_for_object(h.scene().selection().unwrap())
+            .unwrap()
+            .slot();
+        h.state.terrain_generate.open(slot);
+        h.panel(Vec::new(), settings_panel);
+        let revision = h.scene().revision();
+        let dirty = h.scene().is_dirty();
+        h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+        h.panel(Vec::new(), confirm_panel);
+        let labels = h.labels(Vec::new(), confirm_panel);
+        let generate = labels
+            .iter()
+            .find(|(text, _)| text == "Generate")
+            .unwrap()
+            .1;
+        let cancel = labels.iter().find(|(text, _)| text == "Cancel").unwrap().1;
+        assert_eq!(generate.center().y, cancel.center().y);
+        assert!(generate.right() <= cancel.left());
+        let label = if confirm { "Generate" } else { "Cancel" };
+        let at = labels
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap()
+            .1
+            .center();
+        h.click(at, confirm_panel);
+        assert!(h.state.terrain_generate.confirmation.is_none());
+        assert_eq!(h.state.terrain_generate.is_running(), confirm);
+        assert_eq!(h.state.terrain_generate.modal_slot, confirm.then_some(slot));
+        assert_eq!(h.scene().revision(), revision);
+        assert_eq!(h.scene().is_dirty(), dirty);
+        assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
+        assert!(h.state.terrain_generate.window_settings.is_some());
+        h.state.terrain_generate.close();
+    }
+}
+
+#[test]
+fn terrain_confirmation_escape_cancels_without_starting() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::modal(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let _project = TemporaryAudioProject::with_events(&mut h, &[]);
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    h.state.terrain_generate.open(slot);
+    h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+    h.panel(Vec::new(), panel);
+    h.panel(vec![key(egui::Key::Escape)], panel);
+    assert!(h.state.terrain_generate.confirmation.is_none());
+    assert!(!h.state.terrain_generate.is_running());
+    assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
+}
+
+#[test]
+fn terrain_generator_open_is_clean_and_seed_drag_and_preset_undo_once() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let entry = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap();
+    let slot = entry.slot();
+    let before = entry.generator().clone();
+    let dirty = h.scene().is_dirty();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    assert_eq!(h.scene().is_dirty(), dirty);
+    assert_eq!(
+        h.scene().terrains().by_slot(slot).unwrap().generator(),
+        &before
+    );
+    let seed = labels.iter().find(|(t, _)| t == "Seed").unwrap().1;
+    let value = labels
+        .iter()
+        .find(|(t, r)| t == "0" && (r.center().y - seed.center().y).abs() < 3.0)
+        .unwrap()
+        .1
+        .center();
+    h.drag(
+        value,
+        value + vec2(35.0, 0.0),
+        PointerButton::Primary,
+        panel,
+    );
+    assert_ne!(
+        h.scene()
+            .terrains()
+            .by_slot(slot)
+            .unwrap()
+            .generator()
+            .settings()
+            .unwrap()
+            .seed,
+        0
+    );
+    assert!(h.scene_mut().undo());
+    assert_eq!(
+        h.scene().terrains().by_slot(slot).unwrap().generator(),
+        &before
+    );
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Hills")
+        .unwrap()
+        .1
+        .center();
+    h.click(at, panel);
+    assert!(
+        matches!(h.scene().terrains().by_slot(slot).unwrap().generator().settings().unwrap().base,engine_terrain_gen::BaseSettings::Noise(n) if n.amplitude==60.0)
+    );
+    assert!(h.scene_mut().undo());
+    assert_eq!(
+        h.scene().terrains().by_slot(slot).unwrap().generator(),
+        &before
+    );
+}
+
+#[test]
+fn terrain_generator_invalid_source_is_read_only() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let fixture = TemporaryAudioProject::with_events(
+        &mut h,
+        &[(
+            "Terrain.rveterraingen",
+            "[grid]\nsize=[64,64]\norigin=[0,0]",
+        )],
+    );
+    let root = h
+        .state
+        .project
+        .as_ref()
+        .unwrap()
+        .assets_dir
+        .root()
+        .to_owned();
+    h.scene_mut().reload_terrain_generators(
+        &crate::asset_watch::AssetChanges {
+            rescan: true,
+            ..Default::default()
+        },
+        &root,
+    );
+    let entry = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap();
+    let slot = entry.slot();
+    let before = entry.generator().clone();
+    assert!(matches!(
+        before,
+        crate::terrain_edit::GeneratorState::Invalid(_)
+    ));
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let labels = h.labels(Vec::new(), panel);
+    assert!(labels.iter().any(|(t, _)| t.contains("read-only")));
+    assert!(!labels.iter().any(|(t, _)| t == "Randomize" || t == "Hills"));
+    assert_eq!(
+        h.scene().terrains().by_slot(slot).unwrap().generator(),
+        &before
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("Terrain.rveterraingen")).unwrap(),
+        "[grid]\nsize=[64,64]\norigin=[0,0]"
+    );
+    drop(fixture);
+}
+
+#[test]
+fn terrain_generator_reports_missing_id_at_rule() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    h.scene_mut()
+        .set_terrain_generator_by_path(
+            "Terrain.rveterrain",
+            crate::terrain_edit::GeneratorState::Loaded(engine_terrain_gen::GeneratorSettings {
+                layers: vec![engine_terrain_gen::LayerRule {
+                    layer: 99,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let mut found = false;
+    for _ in 0..20 {
+        let labels = h.labels(Vec::new(), panel);
+        if labels.iter().any(|(text, _)| text == "Missing layer id 99") {
+            found = true;
+            break;
+        }
+        h.panel(
+            vec![
+                Event::PointerMoved(pos2(450.0, 400.0)),
+                Event::MouseWheel {
+                    phase: egui::TouchPhase::Move,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -100.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            panel,
+        );
+    }
+    assert!(found);
 }

@@ -66,3 +66,7 @@ enabled = true
 
 [layers]
 names = ["Default", "UI"]
+
+[[scenes]]
+path = "/scenes/generated-terrain.rvescene"
+enabled = true

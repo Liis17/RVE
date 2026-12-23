@@ -10,6 +10,97 @@ Examples are independent. Assume an open starter scene unless the example specif
 
 ## Reference
 
+### terrain_generate
+
+An empty terrain can be generated or previewed with an explicit Grid; generation creates missing chunks, and Undo restores the empty terrain. Without chunks or an explicit Grid, generation reports an error. Grid controls initially show 1x1 at 0,0 for empty terrain; edit the grid to set it explicitly. Apply Layers/Foliage requires existing chunks.
+
+MCP set and apply actions cancel an active preview. An active apply or editor modal still rejects these actions.
+
+
+`terrain_generate(path?: string, object?: string, action: "set"/"apply"/"apply_layers"/"apply_foliage", settings?: object)`
+
+Requires `edit_scene`, stopped Play, an open project and scene. Supply exactly one `path` (terrain manifest relative to Assets, must resolve to an existing file) or `object` (scene object ID with a loaded terrain). The path target is loaded into the scene's terrain registry if needed. No additional arguments are allowed. New calls reject an active apply worker or editor modal. A preview worker is cancelled before applying.
+
+`set` requires `settings`, a partial JSON object using the complete [generator settings reference](terrain-generation.md#settings-file). Nested objects merge recursively, arrays replace entirely (empty arrays clear rules), and `grid: null` restores the current chunks' bounding rectangle. Changing `base.kind` replaces the base object rather than retaining fields from the previous kind; noise uses defaults, while heightmap requires path, min_height and max_height. Unknown fields, invalid ranges and IDs absent from the terrain manifest reject the entire update. A successful edit creates one Undo step and returns `{"settings": object}` with the accepted settings. It does not save files.
+
+`apply` starts Generate All; `apply_layers` and `apply_foliage` require at least one corresponding rule. Apply uses current settings; supply a separate set call first (settings on an apply call is unused). No confirmation is shown. Success returns `job_id` (monotonically increasing integer), `overwritten`, `created`, `removed` (integer chunk counts) and `estimated_bytes` (integer, 80 KiB per output chunk). Acceptance is asynchronous; poll status before saving. Partial applies preserve existing heights and footprint.
+
+Errors set `result.isError`: missing permissions, project or scene, invalid target/path/object or action, Play, active apply/modal, invalid settings file, invalid update, missing rules, unsupported grid, source read/decode or generation preflight failure. Later worker and GPU errors appear in status. Invalid settings files must be repaired externally before set/apply.
+
+Minimal: with a loaded terrain object `ground`, generate using its current defaults:
+
+```json
+{"jsonrpc":"2.0","id":110,"method":"tools/call","params":{"name":"terrain_generate","arguments":{"object":"ground","action":"apply"}}}
+```
+
+Realistic: prepare grass layer 0, rock layer 1 and foliage type 0 in Inspector. Set mountains with ordered rules, then apply, poll status and save with save_scene once successful:
+
+```json
+{"jsonrpc":"2.0","id":111,"method":"tools/call","params":{"name":"terrain_generate","arguments":{"path":"terrain/island.rveterrain","action":"set","settings":{"seed":42,"grid":{"origin":[-2,-2],"size":[4,4]},"base":{"kind":"noise","ridges":0.6},"layers":[{"layer":0},{"layer":1,"slope":[28,90],"slope_falloff":8}],"foliage":[{"type":0,"density":140,"slope":[0,25],"coverage":0.65,"patch_size":12}]}}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":112,"method":"tools/call","params":{"name":"terrain_generate","arguments":{"path":"terrain/island.rveterrain","action":"apply"}}}
+```
+
+For PNG import use this complete replacement base; the source must exist in Assets. This can be followed by the same apply/status/save sequence:
+
+```json
+{"jsonrpc":"2.0","id":113,"method":"tools/call","params":{"name":"terrain_generate","arguments":{"object":"ground","action":"set","settings":{"base":{"kind":"heightmap","path":"maps/height.png","min_height":0,"max_height":120},"erosion":{"enabled":false}}}}}
+```
+
+### terrain_generate_status
+
+`terrain_generate_status(path?: string, object?: string)`
+
+Requires `read`. Target arguments and errors for project/scene/path/object resolution are the same as terrain_generate; exactly one target is required, no additional fields. Available during editor modals and Play. Reading may load a path target into the terrain registry.
+
+| Response field | Meaning |
+|---|---|
+| settings | Effective settings object, or null if the settings file is invalid; includes resolved grid when validation succeeds |
+| grid | Resolved `{origin:[x,z],size:[width,depth]}`, or null on input validation failure |
+| state | idle, previewing, preview_ready, running, uploading, done or failed |
+| stage | idle, preview, draft, coarse, tile, chunks, cached chunks, prepare, snapshots, layers, foliage, cancelling, uploading, done, failed or validation, as applicable |
+| progress | Number clamped to 0–1 for the current stage; not elapsed-time prediction; cancellation reports 0 |
+| last_error | Error string or null, including validation, worker and GPU errors |
+| last_apply | null for a terrain without a tracked last apply, otherwise `{job_id: integer, finished: boolean, result: null/"done"/"failed"/"cancelled"}` |
+
+GPU failure reports state failed, stage uploading, preserving CPU data and Undo. A cancelled job can return to idle with last_apply.result cancelled. Only the most recent tracked apply is retained, not a history of job IDs. Hidden/unreferenced terrain may finish before deferred GPU publication.
+
+Minimal status request:
+
+```json
+{"jsonrpc":"2.0","id":114,"method":"tools/call","params":{"name":"terrain_generate_status","arguments":{"object":"ground"}}}
+```
+
+Realistic polling request during the apply modal (repeat until last_apply.finished, then check result and last_error):
+
+```json
+{"jsonrpc":"2.0","id":115,"method":"tools/call","params":{"name":"terrain_generate_status","arguments":{"path":"terrain/island.rveterrain"}}}
+```
+
+### terrain_generate_cancel
+
+`terrain_generate_cancel(path?: string, object?: string)`
+
+Requires `edit_scene`, stopped Play and the same exactly-one-target arguments, with no additional fields. Available during the generation calculation modal; permission is rechecked before this modal exception. Only the targeted terrain's tracked running/cancelling calculation can be cancelled. Returns `{"cancel_requested": true, "job_id": integer}`. Poll status to observe completion. Finished work and GPU uploading fail with an error; cancellation is not Undo. Other failures include missing permission/project/scene, invalid target and Play. Other modifying tools remain blocked by modals.
+
+Minimal cancellation while ground is calculating:
+
+```json
+{"jsonrpc":"2.0","id":116,"method":"tools/call","params":{"name":"terrain_generate_cancel","arguments":{"object":"ground"}}}
+```
+
+Realistic cancellation after status shows running for the path target, followed by a status poll:
+
+```json
+{"jsonrpc":"2.0","id":117,"method":"tools/call","params":{"name":"terrain_generate_cancel","arguments":{"path":"terrain/island.rveterrain"}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":118,"method":"tools/call","params":{"name":"terrain_generate_status","arguments":{"path":"terrain/island.rveterrain"}}}
+```
+
 ### terrain_brush
 
 Apply one undoable terrain stroke. Requires `edit_scene`, an open editable scene and a loaded terrain object. Any pending UI stroke is committed first, including before request validation. See [Terrain tools](terrain-tools.md) for falloff, per-dab formulas, warnings and publication behavior.

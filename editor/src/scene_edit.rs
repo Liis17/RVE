@@ -518,6 +518,125 @@ impl EditorScene {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
+    pub fn prepare_terrain_generation(
+        &mut self,
+        slot: u64,
+    ) -> Result<
+        (
+            u64,
+            std::sync::Arc<Terrain>,
+            Option<std::sync::Arc<crate::terrain_edit::TerrainSnapshot>>,
+        ),
+        String,
+    > {
+        self.commit_terrain_stroke();
+        let entry = self
+            .terrains
+            .by_slot(slot)
+            .ok_or("terrain slot is not loaded")?;
+        Ok((
+            entry.revision(),
+            entry.terrain_arc(),
+            entry.generation_snapshot(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_generated_terrain(
+        &mut self,
+        slot: u64,
+        path: &str,
+        expected_revision: u64,
+        before_manifest: TerrainDesc,
+        terrain: std::sync::Arc<Terrain>,
+        before: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
+        after: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
+    ) -> Result<Option<String>, String> {
+        self.apply_generated_terrain_with_limit(
+            slot,
+            path,
+            expected_revision,
+            before_manifest,
+            terrain,
+            before,
+            after,
+            1024 * 1024 * 1024,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_generated_terrain_with_limit(
+        &mut self,
+        slot: u64,
+        path: &str,
+        expected_revision: u64,
+        before_manifest: TerrainDesc,
+        terrain: std::sync::Arc<Terrain>,
+        before: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
+        after: std::sync::Arc<crate::terrain_edit::TerrainSnapshot>,
+        limit: usize,
+    ) -> Result<Option<String>, String> {
+        let entry = self
+            .terrains
+            .by_slot(slot)
+            .ok_or("terrain generation is stale: slot was removed")?;
+        if self.stroke.is_some()
+            || entry.path() != path
+            || entry.revision() != expected_revision
+            || entry.terrain().desc() != &before_manifest
+        {
+            return Err("terrain generation is stale: terrain changed during generation".into());
+        }
+        let edit = TerrainEdit::Generate {
+            slot,
+            before_manifest,
+            after_manifest: terrain.desc().clone(),
+            before,
+            after: after.clone(),
+        };
+        self.terrains.replace_generated(slot, terrain, after)?;
+        let mut retired = std::mem::take(&mut self.redo);
+        self.undo.push(HistoryEntry {
+            document: self.document.clone(),
+            terrain_edit: Some(edit),
+        });
+        let mut removed = 0;
+        while self.undo.len() > 1
+            && (self.undo.len() > MAX_UNDO_DEPTH || self.generation_history_bytes() > limit)
+        {
+            retired.push(self.undo.remove(0));
+            removed += 1;
+        }
+        self.coalesce = None;
+        self.revision += 1;
+        crate::terrain_edit::release_generated_data(retired);
+        Ok((removed > 0).then(|| {
+            format!(
+                "Terrain generation removed {removed} oldest Undo entries to fit history limits"
+            )
+        }))
+    }
+
+    fn generation_history_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
+        self.undo
+            .iter()
+            .chain(&self.redo)
+            .filter_map(|entry| entry.terrain_edit.as_ref())
+            .filter_map(|edit| {
+                if let TerrainEdit::Generate { before, after, .. } = edit {
+                    Some([before, after])
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .filter(|snapshot| seen.insert(std::sync::Arc::as_ptr(snapshot)))
+            .map(|snapshot| snapshot.byte_len())
+            .sum()
+    }
+
     pub fn apply_terrain_edit(&mut self, edit: TerrainEdit) -> Result<(), String> {
         self.apply_terrain_edit_with_coalesce(edit, None)
     }
@@ -540,6 +659,17 @@ impl EditorScene {
                             ..
                         }),
                         TerrainEdit::SetManifest { slot, after, .. },
+                    ) if previous_slot == slot => {
+                        *previous_after = after.clone();
+                        true
+                    }
+                    (
+                        Some(TerrainEdit::SetGenerator {
+                            slot: previous_slot,
+                            after: previous_after,
+                            ..
+                        }),
+                        TerrainEdit::SetGenerator { slot, after, .. },
                     ) if previous_slot == slot => {
                         *previous_after = after.clone();
                         true
@@ -684,6 +814,48 @@ impl EditorScene {
     pub fn terrain_for_object(&self, id: &str) -> Option<&EditorTerrain> {
         let path = self.object(id)?.terrain.as_ref()?.terrain.as_str();
         self.terrains.by_path(path)
+    }
+
+    pub fn set_terrain_generator_by_path(
+        &mut self,
+        path: &str,
+        after: crate::terrain_edit::GeneratorState,
+        coalesce: Option<&str>,
+    ) -> Result<(), String> {
+        after.settings()?.validate()?;
+        let terrain = self
+            .terrains
+            .by_path(path)
+            .ok_or_else(|| format!("terrain asset {path:?} is not loaded"))?;
+        terrain.generator().settings()?;
+        let before = terrain.generator().clone();
+        if before == after {
+            return Ok(());
+        }
+        self.apply_terrain_edit_with_coalesce(
+            TerrainEdit::SetGenerator {
+                slot: terrain.slot(),
+                before,
+                after,
+            },
+            coalesce,
+        )
+    }
+
+    pub fn reload_terrain_generators(
+        &mut self,
+        changes: &crate::asset_watch::AssetChanges,
+        root: &Path,
+    ) -> Vec<String> {
+        let (reloaded, warnings) = self.terrains.reload_generators(changes, root);
+        if reloaded {
+            self.commit_terrain_stroke();
+            self.undo.clear();
+            self.redo.clear();
+            self.coalesce = None;
+            self.revision += 1;
+        }
+        warnings
     }
 
     pub fn set_terrain_manifest_by_path(
@@ -2508,7 +2680,7 @@ impl EditorScene {
                 changed |= remap_terrain_edit_paths(edit, remap)?;
             }
         }
-        terrains.remap_paths(remap)?;
+        changed |= terrains.remap_paths(remap)?;
         let disk_text = if on_disk {
             self.disk_text
                 .as_deref()
@@ -2600,7 +2772,16 @@ fn remap_terrain_edit_paths(
             *created_files = remapped_files;
             changed |= files_changed;
         }
-        TerrainEdit::SetManifest { before, after, .. } => {
+        TerrainEdit::SetGenerator { before, after, .. } => {
+            changed |= crate::terrain_edit::remap_generator(before, remap);
+            changed |= crate::terrain_edit::remap_generator(after, remap);
+        }
+        TerrainEdit::Generate {
+            before_manifest: before,
+            after_manifest: after,
+            ..
+        }
+        | TerrainEdit::SetManifest { before, after, .. } => {
             let before_changed = before.clone();
             let after_changed = after.clone();
             changed |= remap_terrain_desc_paths(before, remap);
@@ -4799,6 +4980,305 @@ mod tests {
             .unwrap();
         (scene, slot)
     }
+    fn generate_for_test(
+        scene: &mut EditorScene,
+        slot: u64,
+        terrain: Terrain,
+        limit: usize,
+    ) -> Option<String> {
+        use crate::terrain_edit::TerrainSnapshot;
+        let (revision, old, cached) = scene.prepare_terrain_generation(slot).unwrap();
+        let before = cached.unwrap_or_else(|| TerrainSnapshot::capture(&old).unwrap());
+        let after = TerrainSnapshot::capture(&terrain).unwrap();
+        let path = scene.terrains.by_slot(slot).unwrap().path().to_owned();
+        scene
+            .apply_generated_terrain_with_limit(
+                slot,
+                &path,
+                revision,
+                old.desc().clone(),
+                std::sync::Arc::new(terrain),
+                before,
+                after,
+                limit,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn generation_history_roundtrip_reuse_brush_and_limits() {
+        use std::sync::Arc;
+        let (mut scene, slot) = stroke_fixture();
+        let original = stroke_bytes(&scene, slot);
+        let object = scene.create_object(&NewObject::Empty, None).unwrap();
+        let mut generated = scene.terrains.by_slot(slot).unwrap().terrain().clone();
+        generated.remove_chunk(ChunkCoord::new(1, 1)).unwrap();
+        generated.add_chunk(ChunkCoord::new(2, 0)).unwrap();
+        generate_for_test(&mut scene, slot, generated.clone(), usize::MAX);
+        let first = scene
+            .terrains
+            .by_slot(slot)
+            .unwrap()
+            .generation_snapshot()
+            .unwrap();
+        generate_for_test(&mut scene, slot, generated.clone(), usize::MAX);
+        if let Some(TerrainEdit::Generate { before, .. }) = &scene.undo.last().unwrap().terrain_edit
+        {
+            assert!(Arc::ptr_eq(before, &first));
+        } else {
+            panic!("missing Generate");
+        }
+        let pointer = Arc::as_ptr(&scene.terrains.by_slot(slot).unwrap().terrain_arc());
+        paint_stroke(&mut scene, slot, crate::terrain_brush::Tool::Raise);
+        scene.commit_terrain_stroke();
+        assert_eq!(
+            pointer,
+            Arc::as_ptr(&scene.terrains.by_slot(slot).unwrap().terrain_arc())
+        );
+        assert!(
+            scene
+                .terrains
+                .by_slot(slot)
+                .unwrap()
+                .generation_snapshot()
+                .is_none()
+        );
+        generate_for_test(&mut scene, slot, generated.clone(), usize::MAX);
+        if let Some(TerrainEdit::Generate { before, .. }) = &scene.undo.last().unwrap().terrain_edit
+        {
+            assert!(!Arc::ptr_eq(before, &first));
+        } else {
+            panic!("missing Generate");
+        }
+        let final_bytes = stroke_bytes(&scene, slot);
+        for _ in 0..5 {
+            assert!(scene.undo());
+        }
+        assert!(scene.object(&object).is_none());
+        assert_eq!(original, stroke_bytes(&scene, slot));
+        for _ in 0..5 {
+            assert!(scene.redo());
+        }
+        assert!(scene.object(&object).is_some());
+        assert_eq!(final_bytes, stroke_bytes(&scene, slot));
+        assert!(generate_for_test(&mut scene, slot, generated, 0).is_some());
+        assert_eq!(scene.undo.len(), 1);
+        assert!(scene.undo());
+    }
+
+    #[test]
+    fn generation_counts_unique_snapshots_and_remaps_both_stacks() {
+        let (mut scene, slot) = stroke_fixture();
+        let terrain = scene.terrains.by_slot(slot).unwrap().terrain().clone();
+        generate_for_test(&mut scene, slot, terrain.clone(), usize::MAX);
+        let first_bytes = scene.generation_history_bytes();
+        let snapshot = scene
+            .terrains
+            .by_slot(slot)
+            .unwrap()
+            .generation_snapshot()
+            .unwrap();
+        generate_for_test(&mut scene, slot, terrain, usize::MAX);
+        assert_eq!(
+            scene.generation_history_bytes(),
+            first_bytes + snapshot.byte_len()
+        );
+        assert!(scene.undo());
+        assert_eq!(
+            scene.generation_history_bytes(),
+            first_bytes + snapshot.byte_len()
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &snapshot,
+            &scene
+                .terrains
+                .by_slot(slot)
+                .unwrap()
+                .generation_snapshot()
+                .unwrap()
+        ));
+        let remap = crate::asset_refs::PathRemap::new("a.png", "new.png");
+        scene.remap_asset_paths(&remap, false).unwrap();
+        for entry in scene.undo.iter().chain(&scene.redo) {
+            if let Some(TerrainEdit::Generate {
+                before_manifest,
+                after_manifest,
+                ..
+            }) = &entry.terrain_edit
+            {
+                assert_eq!(before_manifest.layers[0].albedo, "new.png");
+                assert_eq!(after_manifest.layers[0].albedo, "new.png");
+            }
+        }
+        assert!(scene.undo());
+        assert_eq!(
+            scene
+                .terrains
+                .by_slot(slot)
+                .unwrap()
+                .terrain()
+                .desc()
+                .layers[0]
+                .albedo,
+            "new.png"
+        );
+        assert!(scene.redo());
+        assert!(scene.redo());
+    }
+
+    #[test]
+    fn generation_rejects_stale_inputs_and_save_tracks_topology() {
+        use crate::terrain_edit::TerrainSnapshot;
+        use std::sync::Arc;
+        let (mut scene, slot) = stroke_fixture();
+        let (revision, original, _) = scene.prepare_terrain_generation(slot).unwrap();
+        let snapshot = TerrainSnapshot::capture(&original).unwrap();
+        let mut desc = original.desc().clone();
+        desc.layers[0].name = "changed".into();
+        for (rev, manifest) in [(revision + 1, original.desc().clone()), (revision, desc)] {
+            assert!(
+                scene
+                    .apply_generated_terrain(
+                        slot,
+                        "Terrain.rveterrain",
+                        rev,
+                        manifest,
+                        original.clone(),
+                        snapshot.clone(),
+                        snapshot.clone()
+                    )
+                    .unwrap_err()
+                    .contains("stale")
+            );
+            assert!(!scene.can_undo());
+            assert!(Arc::ptr_eq(
+                &original,
+                &scene.terrains.by_slot(slot).unwrap().terrain_arc()
+            ));
+        }
+        let mut generated = (*original).clone();
+        generated.remove_chunk(ChunkCoord::new(1, 1)).unwrap();
+        generated.add_chunk(ChunkCoord::new(2, 0)).unwrap();
+        let root = std::env::temp_dir().join("rve-generation");
+        // A unique directory keeps parallel test runs independent.
+        let root = root.with_extension(format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        generate_for_test(&mut scene, slot, generated.clone(), usize::MAX);
+        scene.terrains.save_dirty(&root).unwrap();
+        assert!(scene.undo());
+        scene.terrains.save_dirty(&root).unwrap();
+        assert!(scene.redo());
+        scene.terrains.save_dirty(&root).unwrap();
+        let files = std::fs::read_dir(root.join("Terrain.chunks"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), generated.desc().chunks.len());
+        for coord in &generated.desc().chunks {
+            let path = TerrainDesc::chunk_path(
+                &engine_files::VirtualPath::parse("Terrain.rveterrain").unwrap(),
+                *coord,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(root.join(path.as_str().trim_start_matches('/'))).unwrap(),
+                generated.chunk(*coord).unwrap().encode().unwrap()
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual release timing: 1024 chunks"]
+    fn generation_release_measurement() {
+        use crate::terrain_edit::TerrainSnapshot;
+        use engine_terrain::{FoliageCell, TerrainChunk};
+        use std::sync::Arc;
+        use std::time::Instant;
+        let mut desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "a.png")]);
+        desc.chunks = (0..32)
+            .flat_map(|z| (0..32).map(move |x| ChunkCoord::new(x, z)))
+            .collect();
+        let chunks = desc
+            .chunks
+            .iter()
+            .map(|&coord| {
+                let heights = (0..257)
+                    .flat_map(|z| {
+                        (0..257).map(move |x| {
+                            let gx = f64::from(coord.x * 256 + x);
+                            let gz = f64::from(coord.z * 256 + z);
+                            ((gx * 0.002).sin() * 900.0
+                                + (gz * 0.003).cos() * 650.0
+                                + ((gx + gz) * 0.017).sin() * 100.0)
+                                as i64
+                        })
+                    })
+                    .collect();
+                TerrainChunk::from_parts(
+                    coord,
+                    heights,
+                    [0, 255, 255, 255, 255, 255, 255, 255],
+                    vec![[255, 0, 0, 0, 0, 0, 0, 0]; 257 * 257],
+                    vec![FoliageCell::EMPTY; 256 * 256],
+                )
+                .unwrap()
+            })
+            .collect();
+        let terrain = Terrain::from_parts(desc, chunks).unwrap();
+        let mut scene = scene();
+        let slot = scene
+            .terrains
+            .add_loaded("Terrain.rveterrain".into(), terrain)
+            .unwrap();
+        let (revision, terrain, _) = scene.prepare_terrain_generation(slot).unwrap();
+        let start = Instant::now();
+        let snapshot = TerrainSnapshot::capture(&terrain).unwrap();
+        eprintln!(
+            "BENCH snapshot={:?} compressed_bytes={}",
+            start.elapsed(),
+            snapshot.byte_len()
+        );
+        let next = Arc::new((*terrain).clone());
+        let manifest = terrain.desc().clone();
+        drop(terrain);
+        let start = Instant::now();
+        scene
+            .apply_generated_terrain(
+                slot,
+                "Terrain.rveterrain",
+                revision,
+                manifest,
+                next,
+                snapshot.clone(),
+                snapshot,
+            )
+            .unwrap();
+        eprintln!("BENCH apply={:?}", start.elapsed());
+        let start = Instant::now();
+        assert!(scene.undo());
+        eprintln!("BENCH undo={:?}", start.elapsed());
+        let start = Instant::now();
+        assert!(scene.redo());
+        eprintln!("BENCH redo={:?}", start.elapsed());
+        let root =
+            std::env::temp_dir().join(format!("rve-generation-bench-{}", std::process::id()));
+        let start = Instant::now();
+        scene.terrains.save_dirty(&root).unwrap();
+        eprintln!(
+            "BENCH save={:?} terrain_refs={}",
+            start.elapsed(),
+            Arc::strong_count(&scene.terrains.by_slot(slot).unwrap().terrain_arc())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn stroke_bytes(scene: &EditorScene, slot: u64) -> Vec<Vec<u8>> {
         scene
             .terrains
@@ -6272,5 +6752,230 @@ mod tests {
             );
             assert!(scene.object(&id).unwrap().network_transform.is_none());
         }
+    }
+
+    #[test]
+    fn renamed_heightmap_keeps_saved_generator_clean_and_history_paths_current() {
+        use crate::terrain_edit::{GeneratorState, generator_path};
+        let directory = TempDir::new();
+        let root = &directory.0;
+        let mut scene = scene();
+        let id = scene
+            .create_terrain(
+                path("Terrain.rveterrain"),
+                path("default.png"),
+                crate::terrain_edit::grey_albedo_png().unwrap(),
+                [0.0; 3],
+            )
+            .unwrap();
+        let text = "[base]\nkind='heightmap'\npath='old.png'\nmin_height=0.0\nmax_height=10.0\ndetail=0.0\n";
+        let settings = engine_terrain_gen::GeneratorSettings::from_toml(text).unwrap();
+        scene
+            .set_terrain_generator_by_path(
+                "Terrain.rveterrain",
+                GeneratorState::Loaded(settings),
+                None,
+            )
+            .unwrap();
+        scene.terrains_mut().save_dirty(root).unwrap();
+        let remap = crate::asset_refs::PathRemap::new("old.png", "new.png");
+        let rewritten = text.replace("old.png", "new.png");
+        std::fs::write(root.join("Terrain.rveterraingen"), &rewritten).unwrap();
+        scene.follow_rename(&remap, true).unwrap();
+        scene.remap_asset_paths(&remap, false).unwrap();
+        scene.terrains_mut().remap_saved_generators(
+            &remap,
+            &[crate::asset_refs::ReferenceSource::Asset(
+                "Terrain.rveterraingen".into(),
+            )],
+            root,
+        );
+        assert!(!scene.terrain_for_object(&id).unwrap().is_dirty());
+        let changes = crate::asset_watch::AssetChanges {
+            paths: [path("Terrain.rveterraingen")].into(),
+            ..Default::default()
+        };
+        let history = scene.undo.len();
+        assert!(scene.reload_terrain_generators(&changes, root).is_empty());
+        assert_eq!(scene.undo.len(), history);
+        for rename_manifest in [false, true] {
+            let terrain_path = if rename_manifest {
+                let remap =
+                    crate::asset_refs::PathRemap::new("Terrain.rveterrain", "World.rveterrain");
+                crate::assets_fs::AssetsDir::new(root)
+                    .relocate_with_terrain_chunks("Terrain.rveterrain", "World.rveterrain")
+                    .unwrap();
+                scene.follow_rename(&remap, true).unwrap();
+                scene.remap_asset_paths(&remap, false).unwrap();
+                "World.rveterrain"
+            } else {
+                "Terrain.rveterrain"
+            };
+            assert!(scene.undo());
+            assert!(scene.redo());
+            scene.terrains_mut().save_dirty(root).unwrap();
+            let saved = engine_terrain_gen::GeneratorSettings::from_toml(
+                &std::fs::read_to_string(root.join(generator_path(terrain_path))).unwrap(),
+            )
+            .unwrap();
+            let engine_terrain_gen::BaseSettings::Heightmap(base) = saved.base else {
+                panic!("heightmap")
+            };
+            assert_eq!(base.path.as_str(), "new.png");
+        }
+    }
+
+    #[test]
+    fn generator_history_coalesces_reloads_and_remaps_heightmaps() {
+        use crate::terrain_edit::GeneratorState;
+        use engine_terrain_gen::GeneratorSettings;
+        let directory = TempDir::new();
+        let root = &directory.0;
+        let mut scene = scene();
+        let id = scene
+            .create_terrain(
+                path("Terrain.rveterrain"),
+                path("default.png"),
+                crate::terrain_edit::grey_albedo_png().unwrap(),
+                [0.0; 3],
+            )
+            .unwrap();
+        scene.terrains_mut().save_dirty(root).unwrap();
+        scene.undo.clear();
+        let make = |seed| {
+            GeneratorState::Loaded(GeneratorSettings {
+                seed,
+                ..Default::default()
+            })
+        };
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(1), Some("generator"))
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(2), Some("generator"))
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(2), Some("generator"))
+            .unwrap();
+        assert_eq!(scene.undo.len(), 1);
+        assert!(scene.undo());
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &GeneratorState::Missing
+        );
+        assert!(scene.redo());
+        scene
+            .add_terrain_chunk(&id, engine_terrain::ChunkCoord::new(2, 0))
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(3), Some("generator"))
+            .unwrap();
+        assert_eq!(scene.undo.len(), 3);
+        assert!(scene.undo());
+        assert_eq!(scene.terrain_for_object(&id).unwrap().generator(), &make(2));
+        scene.terrains_mut().save_dirty(root).unwrap();
+        let changes = crate::asset_watch::AssetChanges {
+            paths: [path("Terrain.rveterraingen")].into(),
+            ..Default::default()
+        };
+        std::fs::write(
+            root.join("Terrain.rveterraingen"),
+            GeneratorSettings {
+                seed: 7,
+                ..Default::default()
+            }
+            .to_toml()
+            .unwrap(),
+        )
+        .unwrap();
+        let revision = scene.terrain_for_object(&id).unwrap().revision();
+        assert!(scene.reload_terrain_generators(&changes, root).is_empty());
+        assert!(scene.undo.is_empty());
+        assert!(scene.redo.is_empty());
+        assert_eq!(scene.terrain_for_object(&id).unwrap().revision(), revision);
+        assert_eq!(scene.terrain_for_object(&id).unwrap().generator(), &make(7));
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(8), None)
+            .unwrap();
+        std::fs::write(
+            root.join("Terrain.rveterraingen"),
+            GeneratorSettings {
+                seed: 9,
+                ..Default::default()
+            }
+            .to_toml()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scene.reload_terrain_generators(&changes, root).len(), 1);
+        assert_eq!(scene.terrain_for_object(&id).unwrap().generator(), &make(8));
+        let heightmap = |name: &str| {
+            GeneratorState::Loaded(GeneratorSettings {
+                base: engine_terrain_gen::BaseSettings::Heightmap(
+                    engine_terrain_gen::HeightmapSettings {
+                        path: path(name),
+                        min_height: 0.0,
+                        max_height: 10.0,
+                        detail: 0.0,
+                        raw_size: None,
+                        raw_endian: Default::default(),
+                    },
+                ),
+                ..Default::default()
+            })
+        };
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", heightmap("old.png"), None)
+            .unwrap();
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(10), None)
+            .unwrap();
+        assert!(scene.undo());
+        scene
+            .remap_asset_paths(
+                &crate::asset_refs::PathRemap::new("old.png", "new.png"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &heightmap("new.png")
+        );
+        assert!(scene.redo());
+        assert!(scene.undo());
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &heightmap("new.png")
+        );
+        scene
+            .set_terrain_generator_by_path(
+                "Terrain.rveterrain",
+                GeneratorState::Loaded(GeneratorSettings {
+                    layers: vec![engine_terrain_gen::LayerRule {
+                        layer: 254,
+                        ..Default::default()
+                    }],
+                    foliage: vec![engine_terrain_gen::FoliageRule {
+                        r#type: 254,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                None,
+            )
+            .unwrap();
+        let invalid = GeneratorSettings {
+            version: 0,
+            ..Default::default()
+        };
+        assert!(
+            scene
+                .set_terrain_generator_by_path(
+                    "Terrain.rveterrain",
+                    GeneratorState::Loaded(invalid),
+                    None
+                )
+                .is_err()
+        );
     }
 }

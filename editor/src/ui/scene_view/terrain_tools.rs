@@ -93,6 +93,9 @@ pub(super) fn show(
         state.terrain_tools.active = None;
         state.terrain_tools.blocked = ui.input(|i| i.pointer.primary_down());
     }
+    if state.terrain_generate.session_open() {
+        hide(state);
+    }
     let previous = state.terrain_tools.tool;
     let panel = egui::Area::new(egui::Id::new("terrain_tools"))
         .fixed_pos(rect.min + Vec2::splat(8.0))
@@ -100,6 +103,10 @@ pub(super) fn show(
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(230.0);
                 ui.label("Terrain Tools");
+                if ui.button("Generate…").clicked() {
+                    hide(state);
+                    state.terrain_generate.open(slot);
+                }
                 for (index, name) in [
                     "None",
                     "Edit Chunks",
@@ -114,7 +121,8 @@ pub(super) fn show(
                 .iter()
                 .enumerate()
                 {
-                    let enabled = available || !(2..=6).contains(&index);
+                    let enabled = !state.terrain_generate.session_open()
+                        && (available || !(2..=6).contains(&index));
                     let r = ui.add_enabled(
                         enabled,
                         egui::Button::new(*name).selected(state.terrain_tools.tool == index),
@@ -186,6 +194,10 @@ pub(super) fn show(
             .is_some_and(|a| a != &(id.clone(), slot))
     {
         commit(state);
+    }
+    if state.terrain_generate.session_open() {
+        hide(state);
+        return true;
     }
     state.terrain_chunk_editing = state.terrain_tools.tool == 1;
     let active = state.terrain_tools.tool >= 2;

@@ -401,8 +401,10 @@ pub struct EditorState {
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
+    pub terrain_generate: crate::terrain_generate::TerrainGenerateManager,
     pub terrain_chunk_editing: bool,
     pub terrain_tools: crate::ui::scene_view::terrain_tools::Settings,
+    pub terrain_preview_segments: Vec<[glam::Vec3; 2]>,
     pub terrain_chunk_coord: [i32; 2],
     pub selected_terrain_chunk: Option<(String, ChunkCoord)>,
     pub game_viewport_texture: Option<egui::TextureId>,
@@ -459,6 +461,14 @@ pub enum ProjectSettingsSubtab {
 }
 
 impl EditorState {
+    #[cfg(test)]
+    pub fn finish_terrain_job_for_tests(&mut self) {
+        self.terrain_generate
+            .finish_for_tests(self.scene.as_mut().unwrap());
+        self.terrain_generate.modal_slot = None;
+        self.terrain_generate.finish_tracking();
+    }
+
     pub fn new(scripts_path: Option<PathBuf>) -> Self {
         Self {
             dock_pins: Default::default(),
@@ -560,8 +570,10 @@ impl EditorState {
                 show_grid: true,
                 ..Default::default()
             },
+            terrain_generate: Default::default(),
             terrain_chunk_editing: false,
             terrain_tools: Default::default(),
+            terrain_preview_segments: Vec::new(),
             terrain_chunk_coord: [0, 0],
             selected_terrain_chunk: None,
             game_viewport_texture: None,
@@ -761,9 +773,10 @@ impl EditorState {
         false
     }
 
-    /// Курсор над изображением сцены: ввод Play-режима относится к игре.
-    pub fn pointer_over_view(&self) -> bool {
-        self.scene_view.hovered || self.game_view.hovered
+    /// Курсор над Game: ввод Play-режима относится к игре. Полёт камеры Scene держит ввод у себя,
+    /// даже если курсор ушёл на Game.
+    pub fn pointer_over_game(&self) -> bool {
+        self.game_view.hovered && !self.scene_camera_flying
     }
 
     pub fn action(&mut self, action: Action) {
@@ -1096,6 +1109,10 @@ impl EditorState {
         self.build.is_some() || self.build_settings.is_some()
     }
 
+    pub fn editor_modal_open(&self) -> bool {
+        self.player_build_modal_open() || self.terrain_generate.modal_open()
+    }
+
     /// Есть ли несохранённые правки сцены, UI-документа, дерева или списка тяжёлых префабов.
     pub fn has_unsaved_changes(&self) -> bool {
         self.ui_document
@@ -1137,7 +1154,7 @@ impl EditorState {
         &mut self,
         change: impl FnOnce(&mut EditorScene) -> Result<T, String>,
     ) -> Option<T> {
-        if self.is_playing() {
+        if self.is_playing() || self.editor_modal_open() {
             return None;
         }
         let scene = self.scene.as_mut()?;

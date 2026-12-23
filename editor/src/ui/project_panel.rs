@@ -663,6 +663,9 @@ fn kind_label(entry: &AssetEntry) -> &'static str {
     if entry.is_dir {
         return "DIR";
     }
+    if crate::asset_refs::is_generator(&entry.path) {
+        return "TERRAIN GEN";
+    }
     match AssetKind::of(&entry.path) {
         AssetKind::Scene => "SCENE",
         AssetKind::Ui => "UI",
@@ -1708,6 +1711,14 @@ fn follow_rename(
                     .error(format!("Ссылки открытой сцены не обновлены: {error}"));
             }
         }
+    }
+    if update_references
+        && let Some(scene) = state.scene.as_mut()
+        && let Some(project) = &state.project
+    {
+        scene
+            .terrains_mut()
+            .remap_saved_generators(remap, written, project.assets_dir.root());
     }
     if update_references && let Some(prefabs) = state.project_prefabs.as_mut() {
         prefabs.remap_paths(remap, written.contains(&ReferenceSource::ProjectPrefabs));

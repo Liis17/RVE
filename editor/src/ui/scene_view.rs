@@ -6,7 +6,6 @@ use transform_handles::{Projected, View as HandleView};
 
 use super::game_view;
 use crate::assets_fs::AssetKind;
-use crate::play_cursor::MotionSource;
 use crate::state::{AssetDrag, EditorState, SceneMaterialDrag, ViewCommand};
 use crate::viewport::camera::{Ray, ground_point, project_point, screen_ray};
 use crate::viewport::colliders::{
@@ -139,14 +138,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         );
     }
     let [width, height] = state.scene_view.size;
-    if state.player_build_modal_open() {
+    if state.editor_modal_open() {
         terrain_tools::hide(state);
         return;
     }
 
     if state.is_playing() {
         terrain_tools::hide(state);
-        feed_play_pointer(ui, state, rect, pixels_per_point);
+        handle_camera(ui, state, &response, rect);
         return;
     }
 
@@ -166,7 +165,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     draw_chunk_markers(ui, rect, &chunk_markers);
     let chunk_marker_taken = handle_chunk_marker_click(state, &response, &chunk_markers);
     draw_selection_bounds(ui, state, &markers, view_projection, rect);
-    let wires = collider_wires(state);
+    let mut wires = collider_wires(state);
+    wires.push(ColliderWire {
+        style: WireStyle::Body,
+        segments: state.terrain_preview_segments.clone(),
+    });
     draw_colliders(ui, &wires, view_projection, rect);
     draw_component_wires(ui, state, view_projection, rect);
     let gizmo_taken = brush_taken
@@ -183,7 +186,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
 }
 
 pub(super) fn asset_drag_blocked(ctx: &egui::Context, state: &EditorState) -> bool {
-    state.player_build_modal_open()
+    state.editor_modal_open()
         || state.is_playing()
         || state.console_open
         || state.scene_camera_flying
@@ -360,42 +363,6 @@ fn placement_position(
         (position / step).round() * step
     } else {
         position
-    }
-}
-
-/// Передаёт положение курсора и прокрутку над сценой в ввод скриптов.
-pub(super) fn feed_play_pointer(
-    ui: &egui::Ui,
-    state: &mut EditorState,
-    rect: Rect,
-    pixels_per_point: f32,
-) {
-    if state.console_open {
-        return;
-    }
-    let (pointer, delta, scroll) = ui.input(|input| {
-        (
-            input.pointer.latest_pos(),
-            input.pointer.delta(),
-            input.smooth_scroll_delta,
-        )
-    });
-    // Дельту egui добавляем только если источник не raw: иначе счёт двойной.
-    let egui_motion =
-        state.play_cursor.motion_source(state.pointer_over_view()) == MotionSource::Egui;
-    let Some(play) = &mut state.play else {
-        return;
-    };
-    let input = play.input_mut();
-    if let Some(pointer) = pointer
-        && rect.contains(pointer)
-    {
-        let local = (pointer - rect.min) * pixels_per_point;
-        input.set_cursor(local.x, local.y);
-        if egui_motion {
-            input.add_mouse_delta(delta.x * pixels_per_point, delta.y * pixels_per_point);
-        }
-        input.add_wheel(scroll.x, scroll.y);
     }
 }
 
@@ -593,7 +560,7 @@ fn collect_chunk_markers(
     view_projection: Mat4,
     rect: Rect,
 ) -> Vec<ChunkMarker> {
-    if !state.terrain_chunk_editing {
+    if state.terrain_generate.session_open() || !state.terrain_chunk_editing {
         return Vec::new();
     }
     let Some(scene) = &state.scene else {
@@ -702,7 +669,7 @@ fn handle_chunk_marker_click(
     response: &egui::Response,
     markers: &[ChunkMarker],
 ) -> bool {
-    if !response.clicked() {
+    if state.terrain_generate.session_open() || !response.clicked() {
         return false;
     }
     let Some(pointer) = response.interact_pointer_pos() else {

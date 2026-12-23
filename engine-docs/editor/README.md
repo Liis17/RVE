@@ -16,6 +16,7 @@ Project files are shared. Layout and editor preferences belong to the current us
 - [Scene editing and Inspector](scene-editing.md) — Hierarchy, Inspector, transforms, script bindings and undo.
 - [Shortcuts and Scene navigation](shortcuts.md) — Keyboard, pointer, trackpad and numpad controls.
 - [Prefab editing](prefabs.md) — Instances, overrides and prefab lists.
+- [Terrain generation](terrain-generation.md) — Preview, generate, import heightmaps and apply rules.
 - [Terrain chunks](terrain-tools.md) — Create terrain and edit the chunk grid.
 - [UI Editor](ui-editor.md) — Design and attach a canvas.
 - [Project Settings and controller presets](project-settings.md) — Game identity, collisions, Steam, splash screens and pad presets.
@@ -23,7 +24,7 @@ Project files are shared. Layout and editor preferences belong to the current us
 - [Build a player](building-from-editor.md) — Release and Debug exports with optional server.
 - [Editor Settings](preferences.md) — Appearance, external tools, project cache and versions.
 - [Connect an agent to the editor](mcp-server.md) — Connect and authorize an agent.
-- [MCP tool reference](mcp-tools.md) — All 50 calls, arguments, results and examples.
+- [MCP tool reference](mcp-tools.md) — All 54 calls, arguments, results and examples.
 
 ## Examples
 

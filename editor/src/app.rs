@@ -272,6 +272,7 @@ fn apply_play_scene_request(state: &mut EditorState) {
 pub struct EditorApp {
     state: EditorState,
     acoustic_bake: AcousticBakeManager,
+    terrain_clock: Instant,
     control_click: bool,
     /// Окно в фокусе по событиям winit; без фокуса Play не захватывает курсор.
     window_focused: bool,
@@ -333,6 +334,7 @@ impl EditorApp {
         Self {
             state,
             acoustic_bake: AcousticBakeManager::default(),
+            terrain_clock: Instant::now(),
             control_click: false,
             window_focused: false,
             modifiers: ModifiersState::empty(),
@@ -413,6 +415,7 @@ impl EditorApp {
         Self {
             state,
             acoustic_bake: AcousticBakeManager::default(),
+            terrain_clock: Instant::now(),
             control_click: false,
             window_focused: false,
             modifiers: ModifiersState::empty(),
@@ -913,6 +916,7 @@ impl EditorApp {
 
     fn cancel_project_jobs(&mut self) {
         self.state.build_settings = None;
+        self.state.terrain_generate.reset();
         self.acoustic_bake.reset();
         if let Some(job) = self.state.build.take() {
             job.kill();
@@ -1209,6 +1213,11 @@ impl EditorApp {
         let Some(scene) = self.state.scene.as_mut() else {
             return;
         };
+        let external = scene.terrains_mut().external_changes(changes, &root);
+        self.state.terrain_generate.assets_changed(&external);
+        for warning in scene.reload_terrain_generators(changes, &root) {
+            self.state.log.push(LogLevel::Warn, warning);
+        }
         let affected = scene
             .terrains_mut()
             .affected_by_asset_changes(changes, &root);
@@ -1228,10 +1237,15 @@ impl EditorApp {
             }
             let path = entry.path().to_owned();
             match scene.reload_terrain_from_disk(slot, &root) {
-                Ok(()) => self.state.log.push(
-                    LogLevel::Warn,
-                    format!("{path}: тирейн перечитан, история отмены очищена"),
-                ),
+                Ok(()) => {
+                    if self.state.terrain_generate.is_open(slot) {
+                        self.state.terrain_generate.close();
+                    }
+                    self.state.log.push(
+                        LogLevel::Warn,
+                        format!("{path}: тирейн перечитан, история отмены очищена"),
+                    );
+                }
                 Err(error) => self.state.log.error(error),
             }
         }
@@ -1354,6 +1368,9 @@ impl EditorApp {
 
     /// Записывает копию изменённой сцены не чаще `AUTOSAVE_INTERVAL`.
     fn autosave_tick(&mut self) {
+        if self.state.terrain_generate.modal_open() {
+            return;
+        }
         let Some(scene) = &self.state.scene else {
             return;
         };
@@ -1523,6 +1540,7 @@ impl EditorApp {
         if let Some(scene) = &mut self.state.scene {
             scene.commit_terrain_stroke();
         }
+        self.state.terrain_generate.reset();
         self.acoustic_bake.reset();
         self.state.advance_mcp_generation();
         self.state.scene = Some(scene);
@@ -1997,6 +2015,7 @@ impl EditorApp {
     }
 
     fn start_play_now(&mut self) {
+        self.state.terrain_generate.close();
         self.state.stop_pad_preset_test();
         if self.state.project.is_none() {
             return;
@@ -2381,7 +2400,7 @@ impl EditorApp {
 
     fn run_actions(&mut self) {
         for action in std::mem::take(&mut self.state.actions) {
-            if self.state.player_build_modal_open() {
+            if self.state.editor_modal_open() {
                 // The dialog dismisses itself before posting its confirmed action.
                 continue;
             }
@@ -2702,7 +2721,7 @@ impl EditorApp {
                 state.stop_pad_preset_test();
             }
             cursor_request = play_cursor::sync(ui.ctx(), state, dock, window_focused);
-            if !state.player_build_modal_open()
+            if !state.editor_modal_open()
                 && console_open
                 && let Some(rect) = state.game_view.rect
             {
@@ -2872,13 +2891,17 @@ impl EditorApp {
         let GpuState {
             renderer, scene, ..
         } = gpu;
-        let (status, shading_animating) = render_scene_frame(
+        let mut terrain_generate = std::mem::take(&mut self.state.terrain_generate);
+        let result = render_scene_frame(
             renderer,
             scene,
             &mut self.state,
+            &mut terrain_generate,
             &ui_primitives,
             &game_ui_primitives,
-        )?;
+        );
+        self.state.terrain_generate = terrain_generate;
+        let (status, shading_animating) = result?;
         if !self.state.material_preview.visible {
             if let Some(texture) = self.state.material_preview_texture.take() {
                 self.bridge.unregister(texture);
@@ -2996,7 +3019,7 @@ impl EditorApp {
 }
 
 pub(crate) fn console_modal_open(state: &EditorState) -> bool {
-    state.player_build_modal_open()
+    state.editor_modal_open()
         || state.unsaved_prompt.is_some()
         || state.project_dialog.is_some()
         || state.new_project_dialog.is_some()
@@ -3248,6 +3271,7 @@ fn render_scene_frame(
     renderer: &mut Renderer,
     scene: &mut SceneRenderer,
     state: &mut EditorState,
+    terrain_generate: &mut crate::terrain_generate::TerrainGenerateManager,
     ui: &[UiPrimitive<'_>],
     game_ui: &[UiPrimitive<'_>],
 ) -> Result<(FrameStatus, bool), RenderError> {
@@ -3314,6 +3338,7 @@ fn render_scene_frame(
     let (
         scene_frame,
         terrain_frames,
+        scene_terrain_frames,
         game_camera,
         game_settings,
         game_post,
@@ -3348,6 +3373,13 @@ fn render_scene_frame(
                 ),
             );
         }
+        scene.sync_terrain_preview(
+            renderer,
+            parts.project,
+            parts.scene,
+            terrain_generate,
+            parts.log,
+        )?;
         let terrain_frames = scene.sync_terrains(
             renderer,
             parts.project,
@@ -3355,6 +3387,7 @@ fn render_scene_frame(
             &scene_frame.terrains,
             parts.log,
         )?;
+        let scene_terrain_frames = scene.scene_terrain_frames(parts.scene, &scene_frame.terrains);
         let game_camera_handle = game_view::camera_handle(parts.world, game_camera_id.as_deref());
         let game_camera = parts
             .world
@@ -3402,6 +3435,7 @@ fn render_scene_frame(
         (
             scene_frame,
             terrain_frames,
+            scene_terrain_frames,
             game_camera,
             game_settings,
             game_post,
@@ -3428,30 +3462,41 @@ fn render_scene_frame(
             &capture_screen_shaders,
             &mut state.screen_shader_errors,
         );
-        // LUT игровой и активной камеры; Scene-вид в Play показывает активную камеру.
         scene.sync_color_lut(renderer, project, &game_post, &mut state.log);
-        scene.sync_color_lut(renderer, project, &scene_frame.post_process, &mut state.log);
     }
     if let Some((center, radius)) = frame_target
         && state.camera.needs_framing(center, radius)
     {
         state.camera.focus(center, radius);
     }
-    let scene_camera = if playing {
-        scene_frame.camera
-    } else {
-        state.camera.camera()
-    };
-    let scene_settings = if playing {
-        scene_frame.view
-    } else {
-        CameraSettings::default()
-    };
-    let scene_post = if playing {
-        scene_frame.post_process.clone()
-    } else {
-        engine_scene::PostProcessSettings::default()
-    };
+    state.terrain_preview_segments.clear();
+    if let (Some(preview), Some((slot, desc))) = (
+        terrain_generate.preview(),
+        terrain_generate.preview_source(),
+    ) {
+        let path = state
+            .scene
+            .as_ref()
+            .and_then(|s| s.terrains().by_slot(slot))
+            .map(|e| e.path());
+        for instance in &scene_frame.terrains {
+            if Some(instance.path.as_str()) != path {
+                continue;
+            }
+            let origin = glam::Vec3::from_array(instance.origin);
+            state.terrain_preview_segments.extend(
+                preview
+                    .outline(desc)
+                    .into_iter()
+                    .map(|segment| segment.map(|p| p + origin)),
+            );
+        }
+    }
+    // Scene и в Play смотрит камерой редактора: игровую камеру показывает только Game.
+    let scene_camera = state.camera.camera();
+    let scene_settings = CameraSettings::default();
+    let scene_post = engine_scene::PostProcessSettings::default();
+
     let particle_commands = state
         .play
         .as_mut()
@@ -3582,7 +3627,7 @@ fn render_scene_frame(
         None
     };
     let joint_palettes = scene.joint_palette_refs(parts.animation);
-    let scene_view = scene_size.map(|[width, height]| {
+    let mut scene_view = scene_size.map(|[width, height]| {
         scene.frame(
             scene_camera,
             width,
@@ -3599,12 +3644,19 @@ fn render_scene_frame(
             &joint_palettes,
             true,
             scene_debug_view,
-            &terrain_frames,
+            &scene_terrain_frames,
             &fog_volumes,
             scene_time,
             parts.world.wind(),
         )
     });
+    // В Play частицы симулирует Game; пока его вкладка скрыта, их ведёт Scene, иначе они замрут.
+    if playing
+        && game_size.is_none()
+        && let Some(frame) = &mut scene_view
+    {
+        frame.particle_step = scene.particle_step();
+    }
     let mut game_view = game_size.map(|[width, height]| {
         scene.frame(
             game_camera,
@@ -3921,7 +3973,7 @@ impl WindowHandler for EditorApp {
         {
             self.user_settings.window_size = Some(size);
         }
-        let building = self.state.player_build_modal_open();
+        let building = self.state.editor_modal_open();
         if building
             && matches!(
                 event,
@@ -4105,6 +4157,86 @@ impl WindowHandler for EditorApp {
         let scripts_output = self.poll_scripts_build();
         let repair_pending = self.project_repair_tick();
         let play_output = self.poll_play_process(now);
+        let terrain_preview_pending = self.state.terrain_generate.needs_poll();
+        let selected = self.state.scene.as_ref().and_then(|s| {
+            let object = s.selected_object()?;
+            let entry = s.terrain_for_object(&object.id)?;
+            self.state
+                .terrain_generate
+                .is_open(entry.slot())
+                .then(|| (object.id.clone(), entry.terrain().desc().cell_size))
+        });
+        let camera = self.state.camera.eye();
+        if let Some((id, cell)) = selected
+            && let Some(world) = self.state.world_mut()
+            && let Some(object) = world.object_by_id(&id)
+            && let Some(matrix) = world.world_matrix(object.handle)
+        {
+            self.state
+                .terrain_generate
+                .default_tile(camera, matrix, cell);
+        }
+        let assets_root = self.assets_root().unwrap_or_default();
+        let playing = self.state.is_playing();
+        self.state.terrain_generate.sync_session(
+            self.state.scene.as_ref(),
+            assets_root,
+            playing,
+            self.terrain_clock.elapsed(),
+        );
+        for message in self
+            .state
+            .terrain_generate
+            .poll(self.state.scene.as_mut(), self.terrain_clock.elapsed())
+        {
+            let level = if matches!(
+                self.state.terrain_generate.status(),
+                crate::terrain_generate::Status::Failed(_)
+            ) {
+                LogLevel::Error
+            } else {
+                LogLevel::Warn
+            };
+            self.state.log.push(level, message);
+        }
+        if let Some(slot) = self.state.terrain_generate.modal_slot {
+            let manager = &mut self.state.terrain_generate;
+            match manager.status() {
+                crate::terrain_generate::Status::Done(_) => {
+                    let drawable = [self.state.scene_view, self.state.game_view]
+                        .iter()
+                        .any(|view| view.visible && view.size[0] > 0 && view.size[1] > 0);
+                    if !crate::terrain_generate::wait_for_upload(
+                        self.state.scene.as_ref(),
+                        slot,
+                        drawable,
+                    ) {
+                        manager.modal_slot = None;
+                    } else if let Some(entry) = self
+                        .state
+                        .scene
+                        .as_ref()
+                        .and_then(|s| s.terrains().by_slot(slot))
+                    {
+                        if entry.render_error().is_some() {
+                            manager.modal_slot = None;
+                        } else if let Some(gpu) = &self.gpu {
+                            manager.upload_progress = gpu.scene.terrain_upload_progress(
+                                self.state.scene.as_ref().unwrap().terrains(),
+                                slot,
+                            );
+                            if manager.upload_progress.is_none() && !entry.manifest_render_dirty() {
+                                manager.modal_slot = None;
+                            }
+                        }
+                    }
+                }
+                crate::terrain_generate::Status::Idle
+                | crate::terrain_generate::Status::Failed(_) => manager.modal_slot = None,
+                _ => {}
+            }
+        }
+        self.state.terrain_generate.finish_tracking();
         let acoustic_bake_changed = self.acoustic_bake.poll();
         self.sync_acoustic_bake_state();
         let background_pending = self.background_pending();
@@ -4119,6 +4251,8 @@ impl WindowHandler for EditorApp {
             || repair_pending
             || play_output
             || acoustic_bake_changed
+            || terrain_preview_pending
+            || self.state.terrain_generate.needs_poll()
             || background_pending
         {
             window.request_redraw();
@@ -4127,8 +4261,7 @@ impl WindowHandler for EditorApp {
     }
 
     fn next_wakeup(&mut self) -> Option<Instant> {
-        let preview = self
-            .background_pending()
+        let preview = (self.background_pending() || self.state.terrain_generate.needs_poll())
             .then(|| Instant::now() + PREVIEW_POLL);
         let build = self
             .state
@@ -4192,6 +4325,9 @@ impl WindowHandler for EditorApp {
     }
 
     fn close_requested(&mut self) -> bool {
+        if self.state.terrain_generate.modal_open() {
+            self.state.terrain_generate.close();
+        }
         self.state.action(Action::Exit);
         self.run_actions();
         if let Some(window) = &self.window {
@@ -4246,7 +4382,7 @@ impl WindowHandler for EditorApp {
         if pressed && key == Key::Escape && self.state.play_cursor.captured() {
             self.state.play_cursor.escape();
         }
-        if (!pressed || self.state.pointer_over_view())
+        if (!pressed || self.state.pointer_over_game())
             && let Some(play) = &mut self.state.play
         {
             play.input_mut()
@@ -4267,16 +4403,14 @@ impl WindowHandler for EditorApp {
             events,
             self.egui_ctx.input(|input| input.pointer.latest_pos()),
         );
-        let over = |view: &crate::state::SceneViewInfo| {
-            view.visible
-                && pointer.is_some_and(|point| view.rect.is_some_and(|rect| rect.contains(point)))
-        };
-        let over_game = over(&self.state.game_view);
-        let over_view = over_game || over(&self.state.scene_view);
+        let view = &self.state.game_view;
+        let over_game = !self.state.scene_camera_flying
+            && view.visible
+            && pointer.is_some_and(|point| view.rect.is_some_and(|rect| rect.contains(point)));
         if pressed && button == MouseButton::Left && over_game {
             self.state.play_cursor.game_clicked();
         }
-        if (!pressed || over_view)
+        if (!pressed || over_game)
             && let Some(play) = &mut self.state.play
         {
             play.input_mut()
@@ -4285,8 +4419,8 @@ impl WindowHandler for EditorApp {
     }
 
     fn mouse_motion(&mut self, dx: f64, dy: f64) {
-        let over_view = self.state.pointer_over_view();
-        if self.state.play_cursor.motion_source(over_view) != play_cursor::MotionSource::Raw {
+        let over_game = self.state.pointer_over_game();
+        if self.state.play_cursor.motion_source(over_game) != play_cursor::MotionSource::Raw {
             return;
         }
         if let Some(play) = &mut self.state.play {
@@ -4640,6 +4774,65 @@ mod tests {
         let mut disabled = settings;
         disabled.splash.enabled = false;
         assert!(!play_shows_splash(&disabled, Some(&start)));
+    }
+
+    #[test]
+    fn play_takes_keys_and_buttons_only_over_game() {
+        let scene_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+        let game_rect = scene_rect.translate(vec2(100.0, 0.0));
+        let mut app = EditorApp::new(None, None, None, false);
+        let scene = EditorScene::new_untitled().unwrap();
+        let session = PlaySession::start(scene.document(), None, |_| Ok(String::new())).unwrap();
+        app.state.scene = Some(scene);
+        app.state.enter_play(session);
+        for (view, rect) in [
+            (&mut app.state.scene_view, scene_rect),
+            (&mut app.state.game_view, game_rect),
+        ] {
+            view.visible = true;
+            view.rect = Some(rect);
+        }
+        // Наведение и полёт задаёт кадр UI; положение курсора приходит из egui.
+        let point_at = |app: &mut EditorApp, rect: Rect, flying: bool| {
+            app.state.scene_view.hovered = rect == scene_rect;
+            app.state.game_view.hovered = rect == game_rect;
+            app.state.scene_camera_flying = flying;
+            let input = RawInput {
+                events: vec![Event::PointerMoved(rect.center())],
+                ..RawInput::default()
+            };
+            app.egui_ctx.run_ui(input, |_| {}).textures_delta.clear();
+        };
+        let held = |app: &mut EditorApp| {
+            let input = app.state.play.as_mut().unwrap().input_mut();
+            (
+                input.key_down(engine_script::Key::W),
+                input.mouse_down(engine_script::MouseButton::Left),
+            )
+        };
+        let set = |app: &mut EditorApp, pressed: bool| {
+            app.key(engine_window::Key::W, pressed);
+            app.mouse_button(MouseButton::Left, pressed);
+        };
+
+        point_at(&mut app, scene_rect, false);
+        set(&mut app, true);
+        assert_eq!(held(&mut app), (false, false), "Scene");
+        point_at(&mut app, game_rect, true);
+        set(&mut app, true);
+        assert_eq!(
+            held(&mut app),
+            (false, false),
+            "полёт камеры Scene над Game"
+        );
+        point_at(&mut app, game_rect, false);
+        set(&mut app, true);
+        assert_eq!(held(&mut app), (true, true), "Game");
+        // Отпускание доходит до игры отовсюду, иначе клавиша залипла бы.
+        point_at(&mut app, scene_rect, false);
+        set(&mut app, false);
+        assert_eq!(held(&mut app), (false, false), "отпускание над Scene");
+        app.stop_play();
     }
 
     #[test]
@@ -5065,6 +5258,29 @@ mod tests {
     }
 
     #[test]
+    fn terrain_modal_discards_queued_actions_and_blocks_console() {
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        app.state.scene = Some(EditorScene::new_untitled().unwrap());
+        app.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+        for action in [
+            Action::NewScene,
+            Action::OpenScene(None),
+            Action::OpenProject,
+            Action::Save,
+            Action::SaveAs,
+            Action::Play,
+            Action::Exit,
+        ] {
+            app.state.action(action);
+        }
+        app.run_actions();
+        assert!(app.state.scene.is_some());
+        assert!(app.state.unsaved_prompt.is_none());
+        assert!(!app.exit);
+        assert!(console_modal_open(&app.state));
+    }
+
+    #[test]
     fn player_settings_precede_the_save_prompt_and_preserve_the_confirmed_request() {
         let root = temp_project("player-settings");
         let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
@@ -5165,7 +5381,7 @@ mod tests {
             app.poll_build();
             std::thread::yield_now();
         }
-        assert!(app.state.player_build_modal_open());
+        assert!(app.state.editor_modal_open());
         assert_eq!(app.state.build_succeeded, None);
         app.state.action(Action::Exit);
         app.state.action(Action::BuildPlayer { with_server: false });
@@ -5173,7 +5389,7 @@ mod tests {
         assert!(!app.exit && app.state.build_settings.is_none());
         assert!(console_modal_open(&app.state)); // also blocks the Backquote overlay
         std::fs::write(&gate, []).unwrap();
-        while app.state.player_build_modal_open() {
+        while app.state.editor_modal_open() {
             assert!(Instant::now() < deadline);
             app.poll_build();
             std::thread::yield_now();

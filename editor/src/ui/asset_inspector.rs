@@ -830,6 +830,8 @@ fn asset_header(ui: &mut egui::Ui, state: &EditorState, path: &str, kind: AssetK
                 "Acoustic Material"
             } else if crate::assets_fs::is_tree(path) {
                 "Tree"
+            } else if crate::asset_refs::is_generator(path) {
+                "Terrain Generator Settings"
             } else {
                 kind_title(kind)
             });
@@ -1556,7 +1558,7 @@ fn material_fields(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
 const TEXTURE_TILE: f32 = 64.0;
 const TEXTURE_COLUMNS: usize = 4;
 
-fn texture_preview(state: &mut EditorState, path: &str) -> Option<egui::TextureId> {
+pub(super) fn texture_preview(state: &mut EditorState, path: &str) -> Option<egui::TextureId> {
     let project = state.project.as_ref();
     state
         .previews
