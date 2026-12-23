@@ -416,6 +416,9 @@ impl TerrainGenerateManager {
         }
     }
     pub fn close(&mut self) {
+        if matches!(self.status, Status::Done(_)) && self.last_apply_result.is_none() {
+            self.last_apply_result = Some("done".into());
+        }
         self.cancel();
         self.confirmation = None;
         self.modal_slot = None;
@@ -1197,6 +1200,61 @@ mod tests {
         (scene, slot, id)
     }
     #[test]
+    fn saved_watcher_batch_preserves_apply_but_external_change_cancels() {
+        for external in [false, true] {
+            let (mut scene, slot, _) = session_fixture();
+            let root = std::env::temp_dir()
+                .join(format!("rve-save-apply-{}-{external}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            scene
+                .apply_terrain_edit(crate::terrain_edit::TerrainEdit::AddChunk {
+                    slot,
+                    coord: ChunkCoord::new(1, 0),
+                })
+                .unwrap();
+            scene.terrains_mut().save_dirty(&root).unwrap();
+            let input = Input::capture(&scene, slot, root.clone()).unwrap();
+            let mut manager = TerrainGenerateManager::default();
+            manager.start(&mut scene, input, Kind::Generate).unwrap();
+            let mut changes = crate::asset_watch::AssetChanges::default();
+            let expected = scene.terrains_mut().take_expected_writes();
+            for path in expected.keys() {
+                changes
+                    .paths
+                    .insert(engine_files::VirtualPath::parse(path).unwrap());
+            }
+            scene.terrains_mut().register_expected_writes(expected);
+            changes
+                .directory_paths
+                .insert(engine_files::VirtualPath::parse("Terrain.chunks").unwrap());
+            if external {
+                std::fs::write(root.join("Terrain.chunks/external"), b"changed").unwrap();
+                changes
+                    .paths
+                    .insert(engine_files::VirtualPath::parse("Terrain.chunks/external").unwrap());
+            }
+            let changes = scene.terrains_mut().external_changes(&changes, &root);
+            if !external {
+                assert!(
+                    changes.paths.is_empty() && changes.directory_paths.is_empty(),
+                    "{changes:?}"
+                );
+            }
+            manager.assets_changed(&changes);
+            if external {
+                assert!(matches!(manager.status(), Status::Failed(_)));
+            } else {
+                finish(&mut manager, &mut scene, Duration::ZERO);
+                assert!(
+                    matches!(manager.status(), Status::Done(_)),
+                    "{:?}",
+                    manager.status()
+                );
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+    #[test]
     fn changed_source_files_cancel_apply_without_publishing() {
         for path in [
             "Terrain.rveterrain",
@@ -1229,6 +1287,16 @@ mod tests {
             );
             assert!(!scene.undo());
         }
+    }
+    #[test]
+    fn closing_upload_records_applied_result() {
+        let mut manager = TerrainGenerateManager::default();
+        manager.last_apply_slot = Some(0);
+        manager.modal_slot = Some(0);
+        manager.status = Status::Done(Summary::default());
+        manager.close();
+        manager.finish_tracking();
+        assert_eq!(manager.last_apply_result.as_deref(), Some("done"));
     }
     #[test]
     fn uploading_modal_has_no_cancel_and_calculation_does() {

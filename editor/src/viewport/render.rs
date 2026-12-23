@@ -834,6 +834,9 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
             || resources.uploads.contains_key(&key)
             || !resources.contains_key(&key)
         {
+            if active_stroke == Some(entry.slot()) {
+                continue;
+            }
             let result = entry.sync_render(None, |entry| {
                 advance_terrain_upload(publisher, resources, key, entry, log)
             });
@@ -6866,6 +6869,42 @@ active = true
         assert!(resources.needs_redraw());
         resources.retired.clear();
         assert!(!resources.needs_redraw());
+    }
+
+    #[test]
+    fn staged_upload_waits_for_stroke_commit_without_recreating_each_frame() {
+        let mut test = TerrainTest::default();
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0, "Ground", "a.png",
+        )]);
+        desc.chunks = (0..32).map(|x| ChunkCoord::new(x, 0)).collect();
+        test.terrains
+            .add_loaded("a.rveterrain".into(), Terrain::new(desc).unwrap())
+            .unwrap();
+        test.sync();
+        let creates = test.publisher.capacities.len();
+        let edit = crate::terrain_edit::TerrainEdit::AddChunk {
+            slot: 0,
+            coord: ChunkCoord::new(32, 0),
+        };
+        for frame in 1..10 {
+            test.terrains.apply_edit(&edit, frame % 2 == 1).unwrap();
+            test.sync_at(Some(0), frame * 34);
+            assert_eq!(test.publisher.capacities.len(), creates);
+        }
+        for _ in 0..20 {
+            test.sync();
+        }
+        assert!(test.resources.uploads.is_empty());
+        let entry = test.terrains.by_slot(0).unwrap();
+        for buffers in terrain_chunk_buffers(
+            entry.terrain(),
+            entry.terrain().desc().chunks.iter().copied(),
+        )
+        .unwrap()
+        {
+            assert_eq!(test.publisher.uploaded[&buffers.coord], buffers);
+        }
     }
 
     #[test]

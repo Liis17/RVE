@@ -1204,7 +1204,8 @@ impl EditorApp {
         let Some(scene) = self.state.scene.as_mut() else {
             return;
         };
-        self.state.terrain_generate.assets_changed(changes);
+        let external = scene.terrains_mut().external_changes(changes, &root);
+        self.state.terrain_generate.assets_changed(&external);
         for warning in scene.reload_terrain_generators(changes, &root) {
             self.state.log.push(LogLevel::Warn, warning);
         }

@@ -796,6 +796,17 @@ impl EditorTerrains {
             .collect()
     }
 
+    pub fn external_changes(&mut self, changes: &AssetChanges, root: &Path) -> AssetChanges {
+        let mut external = changes.clone();
+        external
+            .paths
+            .retain(|path| !self.is_expected_write(path.as_str(), root));
+        external
+            .directory_paths
+            .retain(|path| !self.is_expected_write(path.as_str(), root));
+        external
+    }
+
     pub fn is_expected_write(&mut self, relative_path: &str, assets_root: &Path) -> bool {
         let key = relative_path.trim_start_matches('/').replace('\\', "/");
         if let Some(expected) = self.expected_writes.get(&key) {
