@@ -5954,7 +5954,15 @@ fn terrain_confirmation_starts_only_on_confirm() {
         h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
         h.panel(Vec::new(), confirm_panel);
         let labels = h.labels(Vec::new(), confirm_panel);
-        let label = if confirm { "Confirm" } else { "Cancel" };
+        let generate = labels
+            .iter()
+            .find(|(text, _)| text == "Generate")
+            .unwrap()
+            .1;
+        let cancel = labels.iter().find(|(text, _)| text == "Cancel").unwrap().1;
+        assert_eq!(generate.center().y, cancel.center().y);
+        assert!(generate.right() <= cancel.left());
+        let label = if confirm { "Generate" } else { "Cancel" };
         let at = labels
             .iter()
             .find(|(text, _)| text == label)
@@ -5971,6 +5979,27 @@ fn terrain_confirmation_starts_only_on_confirm() {
         assert!(h.state.terrain_generate.window_settings.is_some());
         h.state.terrain_generate.close();
     }
+}
+
+#[test]
+fn terrain_confirmation_escape_cancels_without_starting() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::modal(ui.ctx(), state);
+    }
+    let mut h = terrain_brush_harness();
+    let _project = TemporaryAudioProject::with_events(&mut h, &[]);
+    let slot = h
+        .scene()
+        .terrain_for_object(h.scene().selection().unwrap())
+        .unwrap()
+        .slot();
+    h.state.terrain_generate.open(slot);
+    h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
+    h.panel(Vec::new(), panel);
+    h.panel(vec![key(egui::Key::Escape)], panel);
+    assert!(h.state.terrain_generate.confirmation.is_none());
+    assert!(!h.state.terrain_generate.is_running());
+    assert_eq!(h.state.terrain_generate.window_slot(), Some(slot));
 }
 
 #[test]

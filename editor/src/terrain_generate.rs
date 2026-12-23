@@ -324,6 +324,9 @@ impl Default for TerrainGenerateManager {
     }
 }
 impl TerrainGenerateManager {
+    pub fn report_error(&mut self, message: String) {
+        self.status = Status::Failed(message);
+    }
     pub fn modal_open(&self) -> bool {
         self.confirmation.is_some() || self.modal_slot.is_some()
     }
@@ -2132,5 +2135,43 @@ mod window_settings_tests {
                 );
             }
         }
+    }
+}
+
+// Hidden viewports defer publication until they are drawn again.
+pub fn wait_for_upload(scene: Option<&EditorScene>, slot: u64, drawable: bool) -> bool {
+    drawable
+        && scene.is_some_and(|scene| {
+            scene.terrains().by_slot(slot).is_some()
+                && scene
+                    .view()
+                    .objects
+                    .iter()
+                    .filter_map(|object| object.terrain.as_ref())
+                    .any(|terrain| {
+                        scene.terrains().slot_for_path(terrain.terrain.as_str()) == Some(slot)
+                    })
+        })
+}
+
+#[cfg(test)]
+mod upload_modal_tests {
+    #[test]
+    fn publication_wait_requires_existing_reference_and_drawable_viewport() {
+        let (mut scene, input) = super::tests::fixture();
+        assert!(!super::wait_for_upload(Some(&scene), input.slot, true));
+        let id = scene
+            .create_terrain_from_asset(
+                engine_files::VirtualPath::parse("Referenced.rveterrain").unwrap(),
+                engine_terrain::Terrain::new(input.desc).unwrap(),
+                [0.0; 3],
+                "Terrain",
+            )
+            .unwrap();
+        let slot = scene.terrain_for_object(&id).unwrap().slot();
+        assert!(super::wait_for_upload(Some(&scene), slot, true));
+        assert!(!super::wait_for_upload(Some(&scene), slot, false));
+        assert!(!super::wait_for_upload(Some(&scene), u64::MAX, true));
+        assert!(!super::wait_for_upload(None, slot, true));
     }
 }

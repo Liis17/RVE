@@ -60,7 +60,13 @@ fn number<T: egui::emath::Numeric>(
     edit: &mut Option<egui::Id>,
 ) {
     ui.horizontal(|ui| {
-        ui.add_sized([150.0, 18.0], egui::Label::new(label));
+        ui.allocate_ui_with_layout(
+            egui::vec2(150.0, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(label);
+            },
+        );
         let r = ui.add(egui::DragValue::new(value).range(range).speed(speed));
         if r.changed() {
             *edit = Some(r.id);
@@ -743,16 +749,26 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                     ui.label(
                         "Brush edits in the replaced data will be overwritten. Undo restores them.",
                     );
-                    confirm = ui.button("Confirm").clicked();
                 }
                 Err(message) => error(ui, message),
             }
-            cancel = ui.button("Cancel").clicked();
+            ui.horizontal(|ui| {
+                let label = match kind {
+                    Kind::Generate => "Generate",
+                    Kind::Layers => "Apply Layers",
+                    Kind::Foliage => "Apply Foliage",
+                };
+                confirm = ui
+                    .add_enabled(input.is_ok(), egui::Button::new(label))
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
         });
+        cancel |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if cancel {
             state.terrain_generate.confirmation = None;
         }
-        if confirm {
+        if confirm && !cancel {
             state.terrain_generate.confirmation = None;
             if let Ok(input) = input
                 && let Err(message) =
@@ -760,6 +776,7 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                         .terrain_generate
                         .start(state.scene.as_mut().unwrap(), input, kind)
             {
+                state.terrain_generate.report_error(message.clone());
                 state.log.error(message);
             }
         }

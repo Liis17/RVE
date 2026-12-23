@@ -4154,7 +4154,16 @@ impl WindowHandler for EditorApp {
             let manager = &mut self.state.terrain_generate;
             match manager.status() {
                 crate::terrain_generate::Status::Done(_) => {
-                    if let Some(entry) = self
+                    let drawable = [self.state.scene_view, self.state.game_view]
+                        .iter()
+                        .any(|view| view.visible && view.size[0] > 0 && view.size[1] > 0);
+                    if !crate::terrain_generate::wait_for_upload(
+                        self.state.scene.as_ref(),
+                        slot,
+                        drawable,
+                    ) {
+                        manager.modal_slot = None;
+                    } else if let Some(entry) = self
                         .state
                         .scene
                         .as_ref()
