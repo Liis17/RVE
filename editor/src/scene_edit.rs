@@ -596,7 +596,7 @@ impl EditorScene {
             after: after.clone(),
         };
         self.terrains.replace_generated(slot, terrain, after)?;
-        self.redo.clear();
+        let mut retired = std::mem::take(&mut self.redo);
         self.undo.push(HistoryEntry {
             document: self.document.clone(),
             terrain_edit: Some(edit),
@@ -605,11 +605,12 @@ impl EditorScene {
         while self.undo.len() > 1
             && (self.undo.len() > MAX_UNDO_DEPTH || self.generation_history_bytes() > limit)
         {
-            self.undo.remove(0);
+            retired.push(self.undo.remove(0));
             removed += 1;
         }
         self.coalesce = None;
         self.revision += 1;
+        crate::terrain_edit::release_generated_data(retired);
         Ok((removed > 0).then(|| {
             format!(
                 "Terrain generation removed {removed} oldest Undo entries to fit history limits"

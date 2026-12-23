@@ -72,10 +72,10 @@ impl Input {
         let mut settings = entry.generator().settings()?;
         let captured_settings = settings.clone();
         let coords: Vec<_> = entry.terrain().chunks().map(|(c, _)| *c).collect();
-        if coords.is_empty() {
-            return Err("terrain is empty".into());
-        }
         if settings.grid.is_none() {
+            if coords.is_empty() {
+                return Err("empty terrain requires an explicit grid".into());
+            }
             let min = [
                 coords.iter().map(|c| c.x).min().unwrap(),
                 coords.iter().map(|c| c.z).min().unwrap(),
@@ -502,6 +502,9 @@ impl TerrainGenerateManager {
     pub fn is_running(&self) -> bool {
         self.worker.is_some()
     }
+    pub fn is_applying(&self) -> bool {
+        self.active.as_ref().is_some_and(|(_, kind)| kind.is_some()) || self.queued.is_some()
+    }
     /// Terrain/settings changes are validated in poll; only the current source needs file invalidation.
     pub fn assets_changed(&mut self, changes: &crate::asset_watch::AssetChanges) {
         let input = self
@@ -594,6 +597,9 @@ impl TerrainGenerateManager {
     ) -> Result<Summary, String> {
         if self.worker.is_some() && self.active.as_ref().is_some_and(|(_, k)| k.is_some()) {
             return Err("terrain generation is already running".into());
+        }
+        if kind != Kind::Generate && input.coords.is_empty() {
+            return Err("Apply Layers/Foliage requires existing terrain chunks".into());
         }
         self.cancel_preview();
         if !input.current(scene) {
@@ -1080,6 +1086,86 @@ mod tests {
         let mut input = Input::capture(&scene, slot, PathBuf::new()).unwrap();
         input.settings.erosion.enabled = false;
         (scene, input)
+    }
+    #[test]
+    fn empty_terrain_generation_preview_and_history() {
+        let mut scene = EditorScene::new_untitled().unwrap();
+        let desc = TerrainDesc::new(vec![TerrainLayer::new(0, "Ground", "a.png")]);
+        let slot = scene
+            .terrains_mut()
+            .add_loaded("Empty.rveterrain".into(), Terrain::new(desc).unwrap())
+            .unwrap();
+        assert!(
+            Input::capture(&scene, slot, PathBuf::new())
+                .err()
+                .unwrap()
+                .contains("explicit grid")
+        );
+        let mut settings = GeneratorSettings {
+            grid: Some(Grid {
+                origin: [0, 0],
+                size: [1, 1],
+            }),
+            ..Default::default()
+        };
+        settings.erosion.enabled = false;
+        scene
+            .set_terrain_generator_by_path(
+                "Empty.rveterrain",
+                crate::terrain_edit::GeneratorState::Loaded(settings),
+                None,
+            )
+            .unwrap();
+        let input = Input::capture(&scene, slot, PathBuf::new()).unwrap();
+        let mut manager = TerrainGenerateManager::default();
+        for kind in [Kind::Layers, Kind::Foliage] {
+            assert!(
+                manager
+                    .start(&mut scene, input.clone(), kind)
+                    .unwrap_err()
+                    .contains("existing terrain chunks")
+            );
+        }
+        manager.request_preview(input.clone(), [0, 0], Duration::ZERO);
+        manager.poll(Some(&mut scene), Duration::from_secs(2));
+        assert!(manager.is_running());
+        assert!(!manager.is_applying());
+        manager.start(&mut scene, input, Kind::Generate).unwrap();
+        assert!(manager.is_applying());
+        manager.finish_for_tests(&mut scene);
+        manager.finish_for_tests(&mut scene);
+        assert_eq!(
+            scene
+                .terrains()
+                .by_slot(slot)
+                .unwrap()
+                .terrain()
+                .chunks()
+                .count(),
+            1
+        );
+        assert!(scene.undo());
+        assert_eq!(
+            scene
+                .terrains()
+                .by_slot(slot)
+                .unwrap()
+                .terrain()
+                .chunks()
+                .count(),
+            0
+        );
+        assert!(scene.redo());
+        assert_eq!(
+            scene
+                .terrains()
+                .by_slot(slot)
+                .unwrap()
+                .terrain()
+                .chunks()
+                .count(),
+            1
+        );
     }
     fn finish(manager: &mut TerrainGenerateManager, scene: &mut EditorScene, now: Duration) {
         // Join is a deterministic synchronization hook; no clock or scheduling assumptions.

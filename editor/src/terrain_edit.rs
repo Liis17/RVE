@@ -27,6 +27,15 @@ impl WriteFingerprint {
 }
 
 const SAVE_JOURNAL: &str = ".save-journal";
+
+// Detached retirement owns CPU data only. A destructor panic must not be lost.
+pub(crate) fn release_generated_data<T: Send + 'static>(data: T) {
+    std::thread::spawn(move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))).is_err() {
+            std::process::abort();
+        }
+    });
+}
 pub(crate) const MAX_TERRAIN_CHUNKS: usize = 1024;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -738,8 +747,9 @@ impl EditorTerrains {
         let revision = self.allocate_revision();
         let entry = self.entries.get_mut(&slot).unwrap();
         entry.changed_chunks = terrain.desc().chunks.iter().copied().collect();
-        entry.terrain = terrain;
-        entry.generation_snapshot = Some((revision, snapshot));
+        let old = std::mem::replace(&mut entry.terrain, terrain);
+        let old_snapshot = entry.generation_snapshot.replace((revision, snapshot));
+        release_generated_data((old, old_snapshot));
         entry.dirty = true;
         entry.revision = revision;
         entry.render_error = None;
@@ -2310,5 +2320,32 @@ mod tests {
             .unwrap();
             assert_eq!(chunk.encode().unwrap(), committed, "chunk {coord:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    #[test]
+    fn retired_data_is_released_off_caller_thread() {
+        struct Probe(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.send(std::thread::current().id()).unwrap();
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let terrain = std::sync::Arc::new(
+            engine_terrain::Terrain::new(engine_terrain::TerrainDesc::new(vec![
+                engine_terrain::TerrainLayer::new(0, "Ground", "a.png"),
+            ]))
+            .unwrap(),
+        );
+        let snapshot = super::TerrainSnapshot::capture(&terrain).unwrap();
+        let old = std::sync::Arc::downgrade(&terrain);
+        let old_snapshot = std::sync::Arc::downgrade(&snapshot);
+        super::release_generated_data((terrain, snapshot, Probe(tx)));
+        assert_ne!(rx.recv().unwrap(), std::thread::current().id());
+        assert!(old.upgrade().is_none());
+        assert!(old_snapshot.upgrade().is_none());
     }
 }

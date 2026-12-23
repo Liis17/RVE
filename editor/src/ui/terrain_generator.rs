@@ -637,7 +637,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
         let valid = !matches!(published, GeneratorState::Invalid(_))
             && settings.draft.validate().is_ok() && settings.draft.validate_rules(&desc).is_ok();
         ui.horizontal(|ui| {
-            for (kind, label, useful) in [(Kind::Generate, "Generate All", true), (Kind::Layers, "Apply Layers", !settings.draft.layers.is_empty()), (Kind::Foliage, "Apply Foliage", !settings.draft.foliage.is_empty())] {
+            for (kind, label, useful) in [(Kind::Generate, "Generate All", true), (Kind::Layers, "Apply Layers", !coords.is_empty() && !settings.draft.layers.is_empty()), (Kind::Foliage, "Apply Foliage", !coords.is_empty() && !settings.draft.foliage.is_empty())] {
                 if ui.add_enabled(valid && useful, egui::Button::new(label)).on_disabled_hover_text("Valid settings and at least one rule are required for partial application.").clicked() { apply = Some(kind); }
             }
         });

@@ -1144,6 +1144,39 @@ mod tests {
             clean(parent, app);
         }
         #[test]
+        fn generation_mcp_replaces_running_preview() {
+            for action in ["set", "apply", "apply_layers", "apply_foliage"] {
+                let (parent, mut app, id) = fixture();
+                run(&mut app, "terrain_generate", json!({"object":id,"action":"set","settings":{"erosion":{"enabled":false},"base":{"amplitude":0},"layers":[{"layer":0}],"foliage":[{"type":0}]}}), true).unwrap();
+                let state = app.mcp_state_mut();
+                let scene = state.scene.as_mut().unwrap();
+                scene.select(Some(&id));
+                let slot = scene.terrain_for_object(&id).unwrap().slot();
+                state.terrain_generate.open(slot);
+                state.terrain_generate.sync_session(
+                    Some(scene),
+                    PathBuf::new(),
+                    false,
+                    std::time::Duration::ZERO,
+                );
+                state
+                    .terrain_generate
+                    .poll(Some(scene), std::time::Duration::from_secs(2));
+                assert!(state.terrain_generate.is_running());
+                run(
+                    &mut app,
+                    "terrain_generate",
+                    json!({"object":id,"action":action,"settings":{"seed":3}}),
+                    true,
+                )
+                .unwrap();
+                assert!(!app.mcp_state_mut().terrain_generate.session_open());
+                app.mcp_state_mut().finish_terrain_job_for_tests();
+                app.mcp_state_mut().finish_terrain_job_for_tests();
+                clean(parent, app);
+            }
+        }
+        #[test]
         fn generation_status_reports_gpu_publication_failure() {
             let (parent, mut app, id) = fixture();
             run(&mut app, "terrain_generate", json!({"object":id,"action":"set","settings":{"erosion":{"enabled":false},"base":{"amplitude":0}}}), true).unwrap();

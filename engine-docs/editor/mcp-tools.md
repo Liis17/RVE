@@ -12,6 +12,11 @@ Examples are independent. Assume an open starter scene unless the example specif
 
 ### terrain_generate
 
+An empty terrain can be generated or previewed with an explicit Grid; generation creates missing chunks, and Undo restores the empty terrain. Without chunks or an explicit Grid, generation reports an error. Grid controls initially show 1x1 at 0,0 for empty terrain; edit the grid to set it explicitly. Apply Layers/Foliage requires existing chunks.
+
+MCP set and apply actions cancel an active preview. An active apply or editor modal still rejects these actions.
+
+
 `terrain_generate(path?: string, object?: string, action: "set"/"apply"/"apply_layers"/"apply_foliage", settings?: object)`
 
 Requires `edit_scene`, stopped Play, an open project and scene. Supply exactly one `path` (terrain manifest relative to Assets, must resolve to an existing file) or `object` (scene object ID with a loaded terrain). The path target is loaded into the scene's terrain registry if needed. No additional arguments are allowed. New calls reject an active worker or editor modal, including a preview worker.
@@ -20,9 +25,9 @@ Requires `edit_scene`, stopped Play, an open project and scene. Supply exactly o
 
 `apply` starts Generate All; `apply_layers` and `apply_foliage` require at least one corresponding rule. Apply uses current settings; supply a separate set call first (settings on an apply call is unused). No confirmation is shown. Success returns `job_id` (monotonically increasing integer), `overwritten`, `created`, `removed` (integer chunk counts) and `estimated_bytes` (integer, 80 KiB per output chunk). Acceptance is asynchronous; poll status before saving. Partial applies preserve existing heights and footprint.
 
-Errors set `result.isError`: missing permissions, project or scene, invalid target/path/object or action, Play, active calculation/modal, invalid settings file, invalid update, missing rules, unsupported grid, source read/decode or generation preflight failure. Later worker and GPU errors appear in status. Invalid settings files must be repaired externally before set/apply.
+Errors set `result.isError`: missing permissions, project or scene, invalid target/path/object or action, Play, active apply/modal, invalid settings file, invalid update, missing rules, unsupported grid, source read/decode or generation preflight failure. Later worker and GPU errors appear in status. Invalid settings files must be repaired externally before set/apply.
 
-Minimal: with a loaded terrain object `ground` and no preview worker, generate using its current defaults:
+Minimal: with a loaded terrain object `ground`, generate using its current defaults:
 
 ```json
 {"jsonrpc":"2.0","id":110,"method":"tools/call","params":{"name":"terrain_generate","arguments":{"object":"ground","action":"apply"}}}

@@ -2,6 +2,10 @@
 
 Use **Terrain Generator** to generate relief, paint layers and distribute foliage, then save the result as ordinary terrain chunks.
 
+An empty terrain can be generated or previewed with an explicit Grid; generation creates missing chunks, and Undo restores the empty terrain. Without chunks or an explicit Grid, generation reports an error. Grid controls initially show 1x1 at 0,0 for empty terrain; edit the grid to set it explicitly. Apply Layers/Foliage requires existing chunks.
+
+MCP set and apply actions cancel an active preview. An active apply or editor modal still rejects these actions.
+
 ## Concepts
 
 Stop Play, select an object with a loaded terrain and choose **Terrain Tools → Generate…** in Scene. Opening finishes any brush stroke and starts previewing. The workflow is **Preview → Generate All → Save**. Editing valid settings creates shared scene Undo entries; dragging a control coalesces edits. Invalid drafts display errors and do not enter the saved settings. Preview itself changes neither chunks nor history. Switching Noise/Heightmap retains the window's values for both modes.
@@ -206,6 +210,8 @@ patch_size = 18.0
 See [generation MCP tools](mcp-tools.md#terrain_generate) for minimal and realistic requests, status polling, cancellation and permission rules. Set settings, apply, poll until completion and save the scene through the editor or scene_save. There is no Lua or guest Rust generation API.
 
 ## Pitfalls
+
+Saving a 32x32 terrain can take several seconds and blocks the editor (measured 2-8 seconds).
 
 Generate All overwrites brush work and removes out-of-grid chunks. Save first and keep source control copies; history is bounded. Exact describes only the preview piece. A draft has no foliage and does not promise final fine relief. Preview can temporarily hide real terrain in Game. Application is asynchronous: an accepted job is not proof of successful calculation or GPU publication. Check status and errors before saving. Heightmap dimensions and RAW byte order must match the exported file. Changing heightmap bytes invalidates preview. Windows timings are indicative; macOS performance is not established by those measurements.
 

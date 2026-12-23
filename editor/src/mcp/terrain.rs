@@ -169,7 +169,7 @@ pub(super) fn call(tool: &str, args: &Value, state: &mut EditorState) -> Result<
         );
     }
     let settings = settings?;
-    if state.terrain_generate.is_running() || state.terrain_generate.modal_open() {
+    if state.terrain_generate.is_applying() || state.terrain_generate.modal_open() {
         return Err("terrain job or editor modal is active".into());
     }
     match super::read::required_string(args, "action")? {
@@ -199,6 +199,7 @@ pub(super) fn call(tool: &str, args: &Value, state: &mut EditorState) -> Result<
                 GeneratorState::Loaded(settings.clone()),
                 None,
             )?;
+            state.terrain_generate.cancel_preview();
             Ok(json!({"settings":settings}))
         }
         action @ ("apply" | "apply_layers" | "apply_foliage") => {
