@@ -322,6 +322,8 @@ pub struct EditorState {
     pub scripts_path: Option<PathBuf>,
     /// Недавние проекты из настроек пользователя, последний открытый — первым.
     pub recent_projects: Vec<PathBuf>,
+    /// Фоновая проверка существования недавних проектов.
+    pub recent_checks: crate::recent_projects::RecentProjectChecks,
     pub library: Option<ScriptLibrary>,
     /// Библиотека, созданная автоматической сборкой; её копия загружается отдельно от Cargo target.
     pub script_generation: Option<ScriptGeneration>,
@@ -493,6 +495,7 @@ impl EditorState {
             pad_test_session: false,
             scripts_path,
             recent_projects: Vec::new(),
+            recent_checks: Default::default(),
             library: None,
             script_generation: None,
             scripts_job: None,

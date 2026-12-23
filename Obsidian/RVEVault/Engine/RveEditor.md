@@ -25,6 +25,7 @@ Parent: [[Index]]
 | `editor/src/mcp/` | `McpHost`, `dispatch`, `capture`, `paths` | MCP-сервер редактора: применение настроек, выполнение инструментов на главном потоке, политика путей и `capture_view` |
 | `editor/src/ui/preferences.rs` | `Preferences`, `show`, `engine_versions` | Окно Edit → Preferences… и вкладки настроек, см. «Вкладки Preferences» |
 | `editor/src/ide.rs` | `Ide`, `IdeSetting`, `detect`, `ide_command` | Поиск установленных редакторов кода и команда открытия файла в выбранном |
+| `editor/src/recent_projects.rs` | `RecentProjectChecks` | Фоновая проверка недавних проектов: отдельный поток на папку, поэтому недоступный диск не задерживает UI, другие строки и выход. Запускается при появлении списка на экране и при его изменении, готовый результат будит окно; до первого результата строка недоступна |
 | `editor/src/project_cache.rs` | `PROJECT_CACHES`, `CacheJob` | Размер и очистка кешей проекта в `.rve` в фоновом потоке |
 | `editor/src/autosave.rs` | `AutosaveStore`, `AutosaveCopies`, `age_text` | Копии несохранённых сцен: два поколения в слотах, миграция прежней схемы и ошибки чтения |
 | `editor/src/assets_fs.rs` | `AssetsDir` | Файловые операции в `Assets/` с проверкой путей; `.rveterrain` manifest и sibling `.chunks` перемещаются и попадают в корзину вместе |

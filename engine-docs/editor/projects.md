@@ -11,7 +11,7 @@ The project root holds configuration. Project paths in the asset browser begin i
 ### File and Project actions
 
 - **File → New Project…** takes Project name and Parent folder. Choose a fresh destination. Names are trimmed and must be nonempty. Avoid control characters, `< > : " / \ | ? *`, trailing dots and reserved device names (CON, PRN, AUX, NUL, COM1–9, LPT1–9 including extensions).
-- **Open Project…** takes the project directory. **Open Recent** retains up to ten projects. **New Scene**, **Open Scene…**, **Save** and **Save As…** operate on scene documents.
+- **Open Project…** takes the project directory. **Open Recent** retains up to ten projects. Their folders are checked in the background each time the list opens: an entry is unavailable while marked `(проверка…)` or `(не найден)`, and **Remove Missing** drops the ones that were not found. **New Scene**, **Open Scene…**, **Save** and **Save As…** operate on scene documents.
 - Navigate folders in Project. Use **Import…** or drop external files into the destination. Inside Project, drag assets to folders to move them. Use the context menu to create assets, rename or delete entries. Check scene references after moving files.
 - Double-click a scene, prefab, UI document or pad preset to edit it. Select an asset for Inspector. Use **Open in Editor** on supported text assets.
 - Changed scenes are eligible for recovery copies every 30 seconds. The editor keeps two generations per scene under `.rve/editor/autosave/v2/` and uses an untitled slot for new scenes. Save a recovered document explicitly.
