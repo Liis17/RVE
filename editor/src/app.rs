@@ -3752,6 +3752,8 @@ fn render_ui_only(
 
 impl WindowHandler for EditorApp {
     fn attach_proxy(&mut self, proxy: WindowProxy) {
+        let waker = proxy.clone();
+        self.state.recent_checks.set_waker(move || waker.wake());
         self.proxy = Some(proxy);
     }
 
@@ -4021,6 +4023,9 @@ impl WindowHandler for EditorApp {
         }
         for error in self.state.external_editor.drain_errors() {
             self.state.log.error(error);
+        }
+        if self.state.recent_checks.poll() {
+            window.request_redraw();
         }
         if self.state.build.is_none()
             && let Some(changes) = self.asset_changes.take_ready(now)

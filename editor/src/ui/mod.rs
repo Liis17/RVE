@@ -657,19 +657,24 @@ pub(crate) fn prefab_drop_zone(ui: &mut egui::Ui, text: &str) -> Option<String> 
 }
 
 /// Список недавних проектов. Отсутствующие проекты помечены и недоступны;
-/// Remove Missing убирает их из списка.
+/// Remove Missing убирает их из списка. Диск проверяется в фоне; до первого результата строка
+/// тоже недоступна, иначе открытие проекта на зависшем диске остановило бы UI.
 pub(crate) fn recent_projects(ui: &mut egui::Ui, state: &mut EditorState, menu: bool) {
-    let is_project = |dir: &std::path::Path| dir.join("project.rveproject").is_file();
+    let pass = ui.ctx().cumulative_pass_nr();
+    state.recent_checks.show(pass, &state.recent_projects, menu);
     let mut any_missing = false;
     for dir in &state.recent_projects {
-        let exists = is_project(dir);
-        any_missing |= !exists;
-        let label = if exists {
-            dir.display().to_string()
-        } else {
-            format!("{} (не найден)", dir.display())
+        let found = state.recent_checks.found(dir);
+        any_missing |= found == Some(false);
+        let label = match found {
+            Some(true) => dir.display().to_string(),
+            Some(false) => format!("{} (не найден)", dir.display()),
+            None => format!("{} (проверка…)", dir.display()),
         };
-        if ui.add_enabled(exists, egui::Button::new(label)).clicked() {
+        if ui
+            .add_enabled(found == Some(true), egui::Button::new(label))
+            .clicked()
+        {
             state.actions.push(Action::OpenProjectAt(dir.clone()));
             if menu {
                 ui.close();
@@ -677,7 +682,10 @@ pub(crate) fn recent_projects(ui: &mut egui::Ui, state: &mut EditorState, menu: 
         }
     }
     if any_missing && ui.button("Remove Missing").clicked() {
-        state.recent_projects.retain(|dir| is_project(dir));
+        let checks = &state.recent_checks;
+        state
+            .recent_projects
+            .retain(|dir| checks.found(dir) != Some(false));
     }
 }
 

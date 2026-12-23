@@ -1216,6 +1216,7 @@ fn start_screen_opens_an_existing_recent_project_and_skips_missing_ones() {
     let missing = std::path::PathBuf::from("this/project/does/not/exist");
     harness.state.recent_projects = vec![missing, demo.clone()];
     harness.panel(Vec::new(), show_welcome);
+    harness.state.recent_checks.wait(0);
     // Строки списка находятся просмотром центра экрана сверху вниз.
     for y in (240..720).step_by(4) {
         harness.click(pos2(640.0, y as f32), show_welcome);
