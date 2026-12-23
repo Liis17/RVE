@@ -28,6 +28,7 @@ mod play;
 mod play_cursor;
 mod play_network;
 mod play_process;
+mod play_scenes;
 mod play_splash;
 mod previews;
 mod primitive_assets;
