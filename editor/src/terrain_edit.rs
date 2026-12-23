@@ -285,6 +285,14 @@ pub enum TerrainPublication<T> {
 }
 
 impl EditorTerrain {
+    pub(crate) fn preview_entry(&self, terrain: Terrain, revision: u64) -> Self {
+        let mut entry = self.clone();
+        entry.terrain = Arc::new(terrain);
+        entry.revision = revision;
+        entry.render_error = None;
+        entry
+    }
+
     pub fn slot(&self) -> u64 {
         self.slot
     }

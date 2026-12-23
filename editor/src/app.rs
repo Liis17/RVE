@@ -1227,10 +1227,15 @@ impl EditorApp {
             }
             let path = entry.path().to_owned();
             match scene.reload_terrain_from_disk(slot, &root) {
-                Ok(()) => self.state.log.push(
-                    LogLevel::Warn,
-                    format!("{path}: тирейн перечитан, история отмены очищена"),
-                ),
+                Ok(()) => {
+                    if self.terrain_generate.is_open(slot) {
+                        self.terrain_generate.close();
+                    }
+                    self.state.log.push(
+                        LogLevel::Warn,
+                        format!("{path}: тирейн перечитан, история отмены очищена"),
+                    );
+                }
                 Err(error) => self.state.log.error(error),
             }
         }
@@ -1997,7 +2002,7 @@ impl EditorApp {
     }
 
     fn start_play_now(&mut self) {
-        self.terrain_generate.reset();
+        self.terrain_generate.close();
         self.state.stop_pad_preset_test();
         if self.state.project.is_none() {
             return;
@@ -2852,6 +2857,7 @@ impl EditorApp {
             renderer,
             scene,
             &mut self.state,
+            &mut self.terrain_generate,
             &ui_primitives,
             &game_ui_primitives,
         )?;
@@ -3218,6 +3224,7 @@ fn render_scene_frame(
     renderer: &mut Renderer,
     scene: &mut SceneRenderer,
     state: &mut EditorState,
+    terrain_generate: &mut crate::terrain_generate::TerrainGenerateManager,
     ui: &[UiPrimitive<'_>],
     game_ui: &[UiPrimitive<'_>],
 ) -> Result<(FrameStatus, bool), RenderError> {
@@ -3280,6 +3287,7 @@ fn render_scene_frame(
     let (
         scene_frame,
         terrain_frames,
+        scene_terrain_frames,
         game_camera,
         game_settings,
         game_post,
@@ -3314,6 +3322,13 @@ fn render_scene_frame(
                 ),
             );
         }
+        scene.sync_terrain_preview(
+            renderer,
+            parts.project,
+            parts.scene,
+            terrain_generate,
+            parts.log,
+        )?;
         let terrain_frames = scene.sync_terrains(
             renderer,
             parts.project,
@@ -3321,6 +3336,7 @@ fn render_scene_frame(
             &scene_frame.terrains,
             parts.log,
         )?;
+        let scene_terrain_frames = scene.scene_terrain_frames(parts.scene, &scene_frame.terrains);
         let game_camera_handle = game_view::camera_handle(parts.world, game_camera_id.as_deref());
         let game_camera = parts
             .world
@@ -3368,6 +3384,7 @@ fn render_scene_frame(
         (
             scene_frame,
             terrain_frames,
+            scene_terrain_frames,
             game_camera,
             game_settings,
             game_post,
@@ -3402,6 +3419,38 @@ fn render_scene_frame(
         && state.camera.needs_framing(center, radius)
     {
         state.camera.focus(center, radius);
+    }
+    state.terrain_preview_segments.clear();
+    if let (Some(preview), Some((slot, desc))) = (
+        terrain_generate.preview(),
+        terrain_generate.preview_source(),
+    ) {
+        let path = state
+            .scene
+            .as_ref()
+            .and_then(|s| s.terrains().by_slot(slot))
+            .map(|e| e.path());
+        let rect = preview.bounds;
+        let cell = engine_terrain::CHUNK_CELLS as f32 * desc.cell_size as f32;
+        for instance in &scene_frame.terrains {
+            if Some(instance.path.as_str()) != path {
+                continue;
+            }
+            let origin = glam::Vec3::from_array(instance.origin);
+            let corners: [glam::Vec3; 4] = [[0, 0], [1, 0], [1, 1], [0, 1]].map(|v| {
+                origin
+                    + glam::Vec3::new(
+                        (rect.origin[0] as f32 + v[0] as f32 * rect.size[0] as f32) * cell,
+                        0.0,
+                        (rect.origin[1] as f32 + v[1] as f32 * rect.size[1] as f32) * cell,
+                    )
+            });
+            for edge in 0..4 {
+                state
+                    .terrain_preview_segments
+                    .push([corners[edge], corners[(edge + 1) % 4]]);
+            }
+        }
     }
     let scene_camera = if playing {
         scene_frame.camera
@@ -3565,7 +3614,7 @@ fn render_scene_frame(
             &joint_palettes,
             true,
             scene_debug_view,
-            &terrain_frames,
+            &scene_terrain_frames,
             &fog_volumes,
             scene_time,
             parts.world.wind(),
@@ -4065,6 +4114,28 @@ impl WindowHandler for EditorApp {
         let scripts_output = self.poll_scripts_build();
         let repair_pending = self.project_repair_tick();
         let play_output = self.poll_play_process(now);
+        let terrain_preview_pending = self.terrain_generate.needs_poll();
+        let selected = self.state.scene.as_ref().and_then(|s| {
+            let object = s.selected_object()?;
+            let entry = s.terrain_for_object(&object.id)?;
+            self.terrain_generate
+                .is_open(entry.slot())
+                .then(|| (object.id.clone(), entry.terrain().desc().cell_size))
+        });
+        let camera = self.state.camera.eye();
+        if let Some((id, cell)) = selected
+            && let Some(world) = self.state.world_mut()
+            && let Some(object) = world.object_by_id(&id)
+            && let Some(matrix) = world.world_matrix(object.handle)
+        {
+            self.terrain_generate.default_tile(camera, matrix, cell);
+        }
+        self.terrain_generate.sync_session(
+            self.state.scene.as_ref(),
+            self.assets_root().unwrap_or_default(),
+            self.state.is_playing(),
+            self.terrain_clock.elapsed(),
+        );
         for message in self
             .terrain_generate
             .poll(self.state.scene.as_mut(), self.terrain_clock.elapsed())
@@ -4085,6 +4156,8 @@ impl WindowHandler for EditorApp {
             || repair_pending
             || play_output
             || acoustic_bake_changed
+            || terrain_preview_pending
+            || self.terrain_generate.needs_poll()
             || background_pending
         {
             window.request_redraw();

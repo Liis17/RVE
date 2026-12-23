@@ -182,6 +182,19 @@ pub struct Preview {
     pub chunks: Arc<Vec<TerrainChunk>>,
     pub origin: [i32; 2],
     pub cell_multiplier: u32,
+    pub bounds: Grid,
+}
+impl Preview {
+    pub fn offset(&self, cell_size: f64) -> [f32; 3] {
+        if self.cell_multiplier == 1 {
+            return [0.0; 3];
+        }
+        [
+            self.origin[0] as f32 * engine_terrain::CHUNK_CELLS as f32 * cell_size as f32,
+            0.0,
+            self.origin[1] as f32 * engine_terrain::CHUNK_CELLS as f32 * cell_size as f32,
+        ]
+    }
 }
 struct Cache {
     key: String,
@@ -213,6 +226,11 @@ struct Pending {
     exact: bool,
 }
 pub struct TerrainGenerateManager {
+    session: Option<u64>,
+    session_input: Option<Input>,
+    tile: [i32; 2],
+    default_tile: bool,
+    tile_changed: bool,
     status: Status,
     generation: u64,
     worker: Option<JoinHandle<()>>,
@@ -231,6 +249,11 @@ impl Default for TerrainGenerateManager {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
+            session: None,
+            session_input: None,
+            tile: [0, 0],
+            default_tile: true,
+            tile_changed: false,
             status: Status::Idle,
             generation: 0,
             worker: None,
@@ -248,14 +271,104 @@ impl Default for TerrainGenerateManager {
     }
 }
 impl TerrainGenerateManager {
+    pub fn open(&mut self, slot: u64) {
+        self.close();
+        self.session = Some(slot);
+        self.default_tile = true;
+    }
+    pub fn is_open(&self, slot: u64) -> bool {
+        self.session == Some(slot)
+    }
+    pub fn set_tile(&mut self, tile: [i32; 2]) {
+        self.default_tile = false;
+        if self.tile != tile {
+            self.tile = tile;
+            self.tile_changed = true;
+        }
+    }
+    pub fn default_tile(&mut self, camera: glam::Vec3, object: glam::Mat4, cell_size: f64) {
+        if self.default_tile && self.session_input.is_none() {
+            let local = object.inverse().transform_point3(camera);
+            self.tile = [
+                (local.x as f64 / (engine_terrain::CHUNK_CELLS as f64 * cell_size)).floor() as i32,
+                (local.z as f64 / (engine_terrain::CHUNK_CELLS as f64 * cell_size)).floor() as i32,
+            ];
+            self.default_tile = false;
+        }
+    }
+    pub fn close(&mut self) {
+        self.cancel();
+        self.session = None;
+        self.session_input = None;
+        self.tile_changed = false;
+        self.preview = None;
+        self.preview_input = None;
+    }
+    pub fn sync_session(
+        &mut self,
+        scene: Option<&EditorScene>,
+        root: PathBuf,
+        playing: bool,
+        now: Duration,
+    ) {
+        let Some(slot) = self.session else { return };
+        let selected = scene.and_then(|s| {
+            s.selected_object()
+                .and_then(|o| s.terrain_for_object(&o.id))
+        });
+        if playing
+            || selected.is_none_or(|e| e.slot() != slot)
+            || self
+                .session_input
+                .as_ref()
+                .is_some_and(|i| scene.is_none_or(|s| i.registry != s.terrains().registry_id))
+        {
+            self.close();
+            return;
+        }
+        let scene = scene.unwrap();
+        if self.tile_changed
+            || self
+                .session_input
+                .as_ref()
+                .is_none_or(|i| !i.preview_current(scene))
+        {
+            match Input::capture(scene, slot, root) {
+                Ok(input) => {
+                    self.tile_changed = false;
+                    self.session_input = Some(input.clone());
+                    self.request_preview(input, self.tile, now);
+                }
+                Err(error) => {
+                    self.cancel();
+                    self.status = Status::Failed(error);
+                }
+            }
+        }
+    }
     pub fn status(&self) -> &Status {
         &self.status
+    }
+    pub fn preview_source(&self) -> Option<(u64, &TerrainDesc)> {
+        let input = self.preview_input.as_ref()?;
+        Some((input.slot, &input.desc))
+    }
+    pub fn preview_failed(&mut self, error: String) {
+        self.cancel();
+        self.preview = None;
+        self.preview_input = None;
+        self.status = Status::Failed(error);
     }
     pub fn preview(&self) -> Option<&Preview> {
         self.preview.as_ref()
     }
     pub fn needs_poll(&self) -> bool {
-        self.worker.is_some() || self.pending.is_some() || self.queued.is_some()
+        self.worker.is_some()
+            || self.pending.is_some()
+            || self.queued.is_some()
+            || (self.session.is_some()
+                && (self.session_input.is_none() || self.tile_changed)
+                && !matches!(self.status, Status::Failed(_)))
     }
     pub fn is_running(&self) -> bool {
         self.worker.is_some()
@@ -299,7 +412,7 @@ impl TerrainGenerateManager {
         };
     }
     pub fn reset(&mut self) {
-        self.cancel();
+        self.close();
         self.cache = None;
         self.retain_cache = false;
         self.preview = None;
@@ -314,7 +427,7 @@ impl TerrainGenerateManager {
         if self.worker.is_some() && self.active.as_ref().is_some_and(|(_, k)| k.is_some()) {
             return Err("terrain generation is already running".into());
         }
-        self.cancel();
+        self.close();
         if !input.current(scene) {
             return Err("terrain generation is stale".into());
         }
@@ -371,13 +484,31 @@ impl TerrainGenerateManager {
     }
     pub fn poll(&mut self, mut scene: Option<&mut EditorScene>, now: Duration) -> Vec<String> {
         let mut messages = Vec::new();
+        if let Some(slot) = self.session {
+            let selected = scene.as_deref().and_then(|s| {
+                s.selected_object()
+                    .and_then(|o| s.terrain_for_object(&o.id))
+            });
+            if selected.is_none_or(|entry| entry.slot() != slot)
+                || self.session_input.as_ref().is_some_and(|input| {
+                    scene
+                        .as_deref()
+                        .is_none_or(|s| input.registry != s.terrains().registry_id)
+                })
+            {
+                self.close();
+            }
+        }
+
         if self.preview_input.as_ref().is_some_and(|input| {
             !scene
                 .as_deref()
                 .is_some_and(|scene| input.preview_current(scene))
         }) {
-            self.preview = None;
-            self.preview_input = None;
+            if self.session.is_none() {
+                self.preview = None;
+                self.preview_input = None;
+            }
             if matches!(self.status, Status::PreviewReady { .. }) {
                 self.status = Status::Idle;
             }
@@ -410,7 +541,7 @@ impl TerrainGenerateManager {
                             self.cache = Some(cache);
                         }
                         messages.push("Discarded terrain generation result: generation was cancelled or superseded".into());
-                        if self.pending.is_none() {
+                        if self.pending.is_none() && !matches!(self.status, Status::Failed(_)) {
                             self.status = Status::Idle;
                         }
                         continue;
@@ -677,6 +808,7 @@ fn compute_cached(
             chunks,
             origin: rect.origin,
             cell_multiplier: if exact { 1 } else { 16 },
+            bounds: rect,
         },
         retained.take().unwrap(),
     ))
@@ -782,6 +914,258 @@ mod tests {
         }
         manager.poll(Some(scene), now);
     }
+    fn session_fixture() -> (EditorScene, u64, String) {
+        let (_, input) = fixture();
+        let mut scene = EditorScene::new_untitled().unwrap();
+        let id = scene
+            .create_terrain_from_asset(
+                engine_files::VirtualPath::parse("Terrain.rveterrain").unwrap(),
+                Terrain::new(input.desc).unwrap(),
+                [20.0, 0.0, 30.0],
+                "Terrain",
+            )
+            .unwrap();
+        scene.select(Some(&id));
+        scene
+            .set_terrain_generator_by_path(
+                "Terrain.rveterrain",
+                crate::terrain_edit::GeneratorState::Loaded(input.settings),
+                None,
+            )
+            .unwrap();
+        let slot = scene.terrain_for_object(&id).unwrap().slot();
+        (scene, slot, id)
+    }
+    #[test]
+    fn session_closing_reasons_preserve_document() {
+        for reason in 0..8 {
+            let (mut scene, slot, id) = session_fixture();
+            let mut manager = TerrainGenerateManager::default();
+            manager.open(slot);
+            manager.sync_session(Some(&scene), PathBuf::new(), false, Duration::ZERO);
+            let revision = scene.revision();
+            let dirty = scene.is_dirty();
+            match reason {
+                0 => manager.close(), // Cancel / Esc
+                1 => {
+                    scene.select(None);
+                    manager.poll(Some(&mut scene), Duration::ZERO);
+                }
+                2 => {
+                    manager.poll(None, Duration::ZERO);
+                }
+                3 => manager.sync_session(Some(&scene), PathBuf::new(), true, Duration::ZERO),
+                4 => manager.reset(), // project reload
+                5 => {
+                    let (mut replacement, _, _) = session_fixture();
+                    manager.poll(Some(&mut replacement), Duration::ZERO);
+                }
+                7 => {
+                    let terrain = scene.terrains().by_slot(slot).unwrap().terrain().clone();
+                    scene
+                        .create_terrain_from_asset(
+                            engine_files::VirtualPath::parse("Other.rveterrain").unwrap(),
+                            terrain,
+                            [0.0; 3],
+                            "Other",
+                        )
+                        .unwrap();
+                    manager.poll(Some(&mut scene), Duration::ZERO);
+                }
+                _ => {
+                    scene.select(Some(&id));
+                    scene.delete_selection().unwrap();
+                    manager.poll(Some(&mut scene), Duration::ZERO);
+                }
+            }
+            assert!(!manager.is_open(slot));
+            assert!(manager.preview().is_none());
+            if reason != 6 && reason != 7 {
+                assert_eq!(scene.revision(), revision);
+                assert_eq!(scene.is_dirty(), dirty);
+            }
+        }
+    }
+    #[test]
+    fn session_keeps_picture_and_refreshes_settings_undo_redo() {
+        let (mut scene, slot, _) = session_fixture();
+        let mut manager = TerrainGenerateManager::default();
+        manager.open(slot);
+        manager.sync_session(Some(&scene), PathBuf::new(), false, Duration::ZERO);
+        manager.poll(Some(&mut scene), Duration::from_secs(1));
+        finish(&mut manager, &mut scene, Duration::from_secs(1));
+        let picture = manager.preview().unwrap().chunks.clone();
+        let mut settings = scene
+            .terrains()
+            .by_slot(slot)
+            .unwrap()
+            .generator()
+            .settings()
+            .unwrap();
+        settings.seed += 1;
+        scene
+            .set_terrain_generator_by_path(
+                "Terrain.rveterrain",
+                crate::terrain_edit::GeneratorState::Loaded(settings),
+                None,
+            )
+            .unwrap();
+        for operation in 0..3 {
+            if operation == 1 {
+                assert!(scene.undo());
+            }
+            if operation == 2 {
+                assert!(scene.redo());
+            }
+            manager.sync_session(
+                Some(&scene),
+                PathBuf::new(),
+                false,
+                Duration::from_secs(2 + operation),
+            );
+            manager.poll(Some(&mut scene), Duration::from_secs(2 + operation));
+            assert!(Arc::ptr_eq(&picture, &manager.preview().unwrap().chunks));
+            assert!(!matches!(manager.status(), Status::PreviewReady { .. }));
+        }
+        manager.preview_failed("GPU failed".into());
+        manager.sync_session(Some(&scene), PathBuf::new(), false, Duration::from_secs(10));
+        assert!(manager.preview().is_none());
+        assert!(!manager.needs_poll());
+        assert!(matches!(manager.status(), Status::Failed(error) if error == "GPU failed"));
+    }
+    #[test]
+    fn session_manifest_change_refreshes_and_close_retains_height_cache() {
+        let (mut scene, slot, _) = session_fixture();
+        let mut manager = TerrainGenerateManager::default();
+        manager.open(slot);
+        manager.sync_session(Some(&scene), PathBuf::new(), false, Duration::ZERO);
+        manager.poll(Some(&mut scene), Duration::from_secs(1));
+        finish(&mut manager, &mut scene, Duration::from_secs(1));
+        let picture = manager.preview().unwrap().chunks.clone();
+        let mut desc = scene
+            .terrains()
+            .by_slot(slot)
+            .unwrap()
+            .terrain()
+            .desc()
+            .clone();
+        desc.render
+            .get_or_insert_with(Default::default)
+            .lod_base_distance = Some(300.0);
+        scene
+            .set_terrain_manifest_by_path("Terrain.rveterrain", desc, None)
+            .unwrap();
+        manager.sync_session(Some(&scene), PathBuf::new(), false, Duration::from_secs(2));
+        manager.poll(Some(&mut scene), Duration::from_secs(2));
+        assert!(Arc::ptr_eq(&picture, &manager.preview().unwrap().chunks));
+        assert!(!matches!(manager.status(), Status::PreviewReady { .. }));
+        manager.close();
+        assert!(manager.cache.as_ref().unwrap().coarse.is_some());
+    }
+    #[test]
+    fn session_tile_change_keeps_coarse_and_last_picture() {
+        let (mut scene, slot, _) = session_fixture();
+        let mut manager = TerrainGenerateManager::default();
+        manager.open(slot);
+        assert!(manager.needs_poll());
+        manager.sync_session(Some(&scene), PathBuf::new(), false, Duration::ZERO);
+        manager.poll(Some(&mut scene), Duration::from_secs(1));
+        finish(&mut manager, &mut scene, Duration::from_secs(1));
+        let picture = manager.preview().unwrap().chunks.clone();
+        let coarse = manager.cache.as_ref().unwrap().coarse.as_ref().unwrap() as *const Coarse;
+        manager.set_tile([8, 8]);
+        assert!(manager.needs_poll());
+        manager.sync_session(Some(&scene), PathBuf::new(), false, Duration::from_secs(2));
+        assert_eq!(
+            coarse,
+            manager.cache.as_ref().unwrap().coarse.as_ref().unwrap() as *const Coarse
+        );
+        assert!(Arc::ptr_eq(&picture, &manager.preview().unwrap().chunks));
+        assert!(!matches!(manager.status(), Status::PreviewReady { .. }));
+    }
+
+    #[test]
+    fn gpu_error_survives_cancelled_exact_worker_completion() {
+        let (mut scene, input) = fixture();
+        let mut manager = TerrainGenerateManager::default();
+        manager.request_preview(input, [0, 0], Duration::ZERO);
+        manager.poll(Some(&mut scene), Duration::from_secs(1));
+        manager.preview_failed("GPU failed".into());
+        finish(&mut manager, &mut scene, Duration::from_secs(1));
+        assert!(matches!(manager.status(), Status::Failed(error) if error == "GPU failed"));
+        assert!(!manager.needs_poll());
+    }
+
+    #[test]
+    fn draft_and_exact_start_at_same_world_position() {
+        let (_, mut input) = fixture();
+        input.settings.grid = Some(Grid {
+            origin: [8, -16],
+            size: [1, 1],
+        });
+        let rect = input.settings.grid.unwrap();
+        let cancel = AtomicBool::new(false);
+        let Output::Preview(draft, cache) =
+            compute(&input, Some((rect, false)), None, None, &cancel, |_, _| {}).unwrap()
+        else {
+            panic!()
+        };
+        let Output::Preview(exact, _) = compute(
+            &input,
+            Some((rect, true)),
+            None,
+            Some(cache),
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let world_start = |preview: &Preview| {
+            let coord = preview.chunks[0].coord();
+            let offset = preview.offset(input.desc.cell_size);
+            [
+                offset[0]
+                    + coord.x as f32
+                        * 256.0
+                        * preview.cell_multiplier as f32
+                        * input.desc.cell_size as f32,
+                offset[2]
+                    + coord.z as f32
+                        * 256.0
+                        * preview.cell_multiplier as f32
+                        * input.desc.cell_size as f32,
+            ]
+        };
+        assert_eq!(world_start(&draft), world_start(&exact));
+        assert_ne!(world_start(&draft), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn default_piece_uses_inverse_object_transform() {
+        let mut manager = TerrainGenerateManager::default();
+        manager.open(1);
+        let transform = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::splat(2.0),
+            glam::Quat::from_rotation_y(0.5),
+            glam::Vec3::new(900.0, 0.0, -500.0),
+        );
+        let local = glam::Vec3::new(18.25 * 256.0, 100.0, 25.5 * 256.0);
+        manager.default_tile(transform.transform_point3(local), transform, 1.0);
+        assert_eq!(manager.tile, [18, 25]);
+        assert_eq!(
+            preview_rect(
+                Grid {
+                    origin: [0, 0],
+                    size: [32, 32]
+                },
+                manager.tile
+            )
+            .origin,
+            [16, 16]
+        );
+    }
+
     #[test]
     fn preview_debounce_and_exact_replacement() {
         let (mut scene, input) = fixture();

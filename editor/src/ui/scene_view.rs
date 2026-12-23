@@ -166,7 +166,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     draw_chunk_markers(ui, rect, &chunk_markers);
     let chunk_marker_taken = handle_chunk_marker_click(state, &response, &chunk_markers);
     draw_selection_bounds(ui, state, &markers, view_projection, rect);
-    let wires = collider_wires(state);
+    let mut wires = collider_wires(state);
+    wires.push(ColliderWire {
+        style: WireStyle::Body,
+        segments: state.terrain_preview_segments.clone(),
+    });
     draw_colliders(ui, &wires, view_projection, rect);
     draw_component_wires(ui, state, view_projection, rect);
     let gizmo_taken = brush_taken

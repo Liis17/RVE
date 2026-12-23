@@ -117,6 +117,9 @@ struct TerrainResources<Id> {
     visible: HashMap<TerrainKey, GpuTerrain<Id>>,
     uploads: HashMap<TerrainKey, TerrainUpload<Id>>,
     retired: HashMap<TerrainKey, Vec<(Id, u32)>>,
+    external_capacity: HashMap<TerrainKey, u32>,
+    exact_capacity: bool,
+    suspended: Option<TerrainKey>,
 }
 impl<Id> Default for TerrainResources<Id> {
     fn default() -> Self {
@@ -124,6 +127,9 @@ impl<Id> Default for TerrainResources<Id> {
             visible: HashMap::new(),
             uploads: HashMap::new(),
             retired: HashMap::new(),
+            external_capacity: HashMap::new(),
+            exact_capacity: false,
+            suspended: None,
         }
     }
 }
@@ -211,6 +217,7 @@ impl FoliageGpuResources {
     }
 }
 struct RendererTerrainPublisher<'a> {
+    cell_multiplier: u32,
     renderer: &'a mut Renderer,
     project: &'a OpenProject,
     foliage: &'a mut HashMap<TerrainId, FoliageGpuResources>,
@@ -233,6 +240,8 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         let mut layer_descs = Vec::with_capacity(desc.layers.len());
         let mut render_desc = terrain_render_desc(desc, &maps, capacity, &mut layer_descs)
             .map_err(RenderError::InvalidTerrain)?;
+        render_desc.cell_size *= self.cell_multiplier as f32;
+        render_desc.lod_base_distance *= self.cell_multiplier as f32;
         let mut resources = FoliageGpuResources::default();
         let result = (|| {
             for (source, target) in desc
@@ -625,6 +634,31 @@ fn cancel_terrain_upload<P: TerrainResourcePublisher>(
     }
     Ok(())
 }
+fn prepare_preview_budget<P: TerrainResourcePublisher>(
+    publisher: &mut P,
+    real: &mut TerrainResources<P::Id>,
+    preview: &mut TerrainResources<P::Id>,
+    key: TerrainKey,
+    capacity: u32,
+) -> Result<bool, RenderError> {
+    cancel_terrain_upload(publisher, real, key)?;
+    for (key, retired) in preview.retired.drain() {
+        real.retired.entry(key).or_default().extend(retired);
+    }
+    let retired = real.retired.entry(key).or_default();
+    retired.retain(|(id, _)| publisher.allocated(*id));
+    let charged: u32 = retired.iter().map(|(_, c)| *c).sum();
+    let live = real.get(&key).map_or(0, |g| g.capacity);
+    let picture = preview.get(&key).map_or(0, |g| g.capacity);
+    if live + charged + picture + capacity > MAX_TERRAIN_CHUNKS as u32 && live > 0 {
+        let gpu = real.remove(&key).unwrap();
+        retire_terrain(publisher, real, key, gpu.id, gpu.capacity)?;
+        return Ok(false);
+    }
+    preview.external_capacity.insert(key, live + charged);
+    Ok(live + charged + picture + capacity <= MAX_TERRAIN_CHUNKS as u32)
+}
+
 fn terrain_upload_budget_allows(published: usize, elapsed: Duration) -> bool {
     published == 0 || (published < 16 && elapsed < Duration::from_millis(8))
 }
@@ -660,12 +694,18 @@ fn advance_terrain_upload<P: TerrainResourcePublisher>(
             started: Instant::now(),
             max_batch: Duration::ZERO,
         });
-    let capacity = terrain_capacity(resources.uploads[&key].total);
+    let capacity = if resources.exact_capacity {
+        resources.uploads[&key].total as u32
+    } else {
+        terrain_capacity(resources.uploads[&key].total)
+    };
     let large = resources.uploads[&key].total > 16;
     if resources.uploads[&key].resource.is_none() {
         let retired: u32 = resources.retired[&key].iter().map(|(_, c)| *c).sum();
         let live = resources.get(&key).map_or(0, |g| g.capacity);
-        if retired + live + capacity > MAX_TERRAIN_CHUNKS as u32 {
+        if retired + live + capacity + resources.external_capacity.get(&key).copied().unwrap_or(0)
+            > MAX_TERRAIN_CHUNKS as u32
+        {
             if let Some(old) = resources.remove(&key) {
                 retire_terrain(publisher, resources, key, old.id, old.capacity)?;
             }
@@ -787,6 +827,9 @@ fn sync_terrain_resources<P: TerrainResourcePublisher>(
             continue;
         }
         let key = (registry, entry.slot());
+        if resources.suspended == Some(key) {
+            continue;
+        }
         if entry.manifest_render_dirty()
             || resources.uploads.contains_key(&key)
             || !resources.contains_key(&key)
@@ -851,6 +894,34 @@ fn terrain_draws<'a, Id: Copy>(
     })
 }
 
+fn scene_terrain_draws<Id: Copy>(
+    real: &TerrainResources<Id>,
+    preview: &TerrainResources<Id>,
+    terrains: &EditorTerrains,
+    instances: &[TerrainInstance],
+    origin: [f32; 3],
+) -> Vec<(Id, [f32; 3], bool)> {
+    instances
+        .iter()
+        .filter_map(|instance| {
+            let key = (
+                terrains.registry_id,
+                terrains.slot_for_path(instance.path.as_str())?,
+            );
+            let (gpu, offset) = if let Some(gpu) = preview.get(&key) {
+                (gpu, origin)
+            } else {
+                (real.get(&key)?, [0.0; 3])
+            };
+            Some((
+                gpu.id,
+                std::array::from_fn(|a| instance.origin[a] + offset[a]),
+                instance.casts_shadow,
+            ))
+        })
+        .collect()
+}
+
 pub struct MaterialPreviewDraw {
     pub draw: DrawCommand,
     pub camera: Camera,
@@ -905,6 +976,11 @@ pub struct SceneRenderer {
     model_versions: HashMap<String, u64>,
     textures: HashMap<EditorTextureKey, Option<TextureId>>,
     terrains: TerrainResources<TerrainId>,
+    terrain_preview: TerrainResources<TerrainId>,
+    preview_entry: Option<EditorTerrain>,
+    preview_chunks: Option<Arc<Vec<engine_terrain::TerrainChunk>>>,
+    preview_origin: [f32; 3],
+    preview_visible_origin: [f32; 3],
     foliage_resources: HashMap<TerrainId, FoliageGpuResources>,
     texture_revisions: HashMap<EditorTextureKey, u64>,
     next_texture_revision: u64,
@@ -1086,6 +1162,14 @@ impl SceneRenderer {
             model_versions: HashMap::new(),
             textures: HashMap::new(),
             terrains: TerrainResources::default(),
+            terrain_preview: TerrainResources {
+                exact_capacity: true,
+                ..Default::default()
+            },
+            preview_entry: None,
+            preview_chunks: None,
+            preview_origin: [0.0; 3],
+            preview_visible_origin: [0.0; 3],
             foliage_resources: HashMap::new(),
             images: ImageLoader::default(),
             images_root: None,
@@ -1207,6 +1291,17 @@ impl SceneRenderer {
                 renderer.destroy_terrain(id)?;
             }
         }
+        for upload in self.terrain_preview.uploads.drain().map(|(_, u)| u) {
+            if let Some((id, _)) = upload.resource {
+                renderer.destroy_terrain(id)?;
+            }
+        }
+        for (_, gpu) in self.terrain_preview.drain() {
+            renderer.destroy_terrain(gpu.id)?;
+        }
+        self.terrain_preview.retired.clear();
+        self.preview_entry = None;
+        self.preview_chunks = None;
         self.terrains.retired.clear();
         for terrain in self.terrains.drain().map(|(_, terrain)| terrain) {
             renderer.destroy_terrain(terrain.id)?;
@@ -1453,6 +1548,148 @@ impl SceneRenderer {
         Some((request.path.clone(), bounds))
     }
 
+    pub fn sync_terrain_preview(
+        &mut self,
+        renderer: &mut Renderer,
+        project: &OpenProject,
+        scene: &EditorScene,
+        manager: &mut crate::terrain_generate::TerrainGenerateManager,
+        log: &mut ConsoleLog,
+    ) -> Result<(), RenderError> {
+        let source = manager.preview_source();
+        let preview = manager.preview();
+        let mut publisher = RendererTerrainPublisher {
+            cell_multiplier: preview.map_or(1, |p| p.cell_multiplier),
+            renderer,
+            project,
+            foliage: &mut self.foliage_resources,
+        };
+        let wanted = source.map(|(slot, _)| (scene.terrains().registry_id, slot));
+        let stale: HashSet<_> = self
+            .terrain_preview
+            .keys()
+            .chain(self.terrain_preview.uploads.keys())
+            .copied()
+            .filter(|key| Some(*key) != wanted || preview.is_none())
+            .collect();
+        for key in stale {
+            cancel_terrain_upload(&mut publisher, &mut self.terrain_preview, key)?;
+            if let Some(gpu) = self.terrain_preview.remove(&key) {
+                retire_terrain(
+                    &mut publisher,
+                    &mut self.terrain_preview,
+                    key,
+                    gpu.id,
+                    gpu.capacity,
+                )?;
+            }
+        }
+        for (key, retired) in self.terrain_preview.retired.drain() {
+            self.terrains
+                .retired
+                .entry(key)
+                .or_default()
+                .extend(retired);
+        }
+        let (Some((slot, desc)), Some(preview)) = (source, preview) else {
+            self.preview_entry = None;
+            self.preview_chunks = None;
+            self.terrain_preview.external_capacity.clear();
+            return Ok(());
+        };
+        let key = (scene.terrains().registry_id, slot);
+        cancel_terrain_upload(&mut publisher, &mut self.terrains, key)?;
+        if self
+            .preview_chunks
+            .as_ref()
+            .is_none_or(|chunks| !Arc::ptr_eq(chunks, &preview.chunks))
+        {
+            cancel_terrain_upload(&mut publisher, &mut self.terrain_preview, key)?;
+            let mut desc = desc.clone();
+            desc.chunks = preview.chunks.iter().map(|c| c.coord()).collect();
+            let terrain = Terrain::from_parts(desc, preview.chunks.as_ref().clone())
+                .map_err(|e| RenderError::InvalidTerrain(e.to_string()))?;
+            let revision = self
+                .preview_entry
+                .as_ref()
+                .map_or(1, |e| e.revision().wrapping_add(1));
+            self.preview_entry = Some(
+                scene
+                    .terrains()
+                    .by_slot(slot)
+                    .unwrap()
+                    .preview_entry(terrain, revision),
+            );
+            self.preview_origin = preview.offset(
+                self.preview_entry
+                    .as_ref()
+                    .unwrap()
+                    .terrain()
+                    .desc()
+                    .cell_size,
+            );
+            self.preview_chunks = Some(preview.chunks.clone());
+        }
+        let entry = self.preview_entry.as_ref().unwrap();
+        if self
+            .terrain_preview
+            .get(&key)
+            .is_some_and(|g| g.revision == entry.revision())
+        {
+            return Ok(());
+        }
+        let capacity = entry.terrain().desc().chunks.len() as u32;
+        if !prepare_preview_budget(
+            &mut publisher,
+            &mut self.terrains,
+            &mut self.terrain_preview,
+            key,
+            capacity,
+        )? {
+            return Ok(());
+        }
+        match advance_terrain_upload(&mut publisher, &mut self.terrain_preview, key, entry, log) {
+            Ok(crate::terrain_edit::TerrainPublication::Published { .. }) => {
+                self.preview_visible_origin = self.preview_origin
+            }
+            Ok(_) => {}
+            Err(error) => {
+                cancel_terrain_upload(&mut publisher, &mut self.terrain_preview, key)?;
+                if let Some(gpu) = self.terrain_preview.remove(&key) {
+                    retire_terrain(
+                        &mut publisher,
+                        &mut self.terrain_preview,
+                        key,
+                        gpu.id,
+                        gpu.capacity,
+                    )?;
+                }
+                manager.preview_failed(error.to_string());
+            }
+        }
+        Ok(())
+    }
+    pub fn scene_terrain_frames(
+        &self,
+        scene: &EditorScene,
+        instances: &[TerrainInstance],
+    ) -> Vec<TerrainFrame> {
+        scene_terrain_draws(
+            &self.terrains,
+            &self.terrain_preview,
+            scene.terrains(),
+            instances,
+            self.preview_visible_origin,
+        )
+        .into_iter()
+        .map(|(id, origin, casts_shadow)| TerrainFrame {
+            id,
+            origin,
+            casts_shadow,
+        })
+        .collect()
+    }
+
     pub fn sync_terrains(
         &mut self,
         renderer: &mut Renderer,
@@ -1463,15 +1700,30 @@ impl SceneRenderer {
     ) -> Result<Vec<TerrainFrame>, RenderError> {
         let active_stroke = scene.terrain_stroke_slot();
         let frame_time = self.screen_shader_started.elapsed();
-        let referenced = scene
+        let referenced: HashSet<u64> = scene
             .view()
             .objects
             .iter()
             .filter_map(|object| object.terrain.as_ref())
             .filter_map(|terrain| scene.terrains().slot_for_path(terrain.terrain.as_str()))
             .collect();
+        self.terrains.external_capacity.clear();
+        self.terrains.suspended = None;
+        if let Some(entry) = &self.preview_entry {
+            let key = (scene.terrains().registry_id, entry.slot());
+            let charged = self.terrain_preview.get(&key).map_or(0, |g| g.capacity)
+                + self
+                    .terrain_preview
+                    .uploads
+                    .get(&key)
+                    .and_then(|u| u.resource)
+                    .map_or(0, |(_, c)| c);
+            self.terrains.external_capacity.insert(key, charged);
+            self.terrains.suspended = Some(key);
+        }
         sync_terrain_resources(
             &mut RendererTerrainPublisher {
+                cell_multiplier: 1,
                 renderer,
                 project,
                 foliage: &mut self.foliage_resources,
@@ -1619,6 +1871,7 @@ impl SceneRenderer {
         let uploading: Vec<_> = self.terrains.uploads.keys().copied().collect();
         {
             let mut publisher = RendererTerrainPublisher {
+                cell_multiplier: 1,
                 renderer,
                 project,
                 foliage: &mut self.foliage_resources,
@@ -1638,6 +1891,7 @@ impl SceneRenderer {
             })
             .collect::<Vec<_>>();
         let mut publisher = RendererTerrainPublisher {
+            cell_multiplier: 1,
             renderer,
             project,
             foliage: &mut self.foliage_resources,
@@ -1947,7 +2201,9 @@ impl SceneRenderer {
 
     /// Images and staged terrain publication need another frame, including GPU retirement waits.
     pub fn images_pending(&self) -> bool {
-        self.images.has_pending() || self.terrains.needs_redraw()
+        self.images.has_pending()
+            || self.terrains.needs_redraw()
+            || self.terrain_preview.needs_redraw()
     }
 
     /// Запрашивает текстуру, если её ещё нет в кэше. PNG декодируется в фоне: до готовности
@@ -6286,6 +6542,226 @@ range = 10
             self.terrains.apply_edit(&edit, false).unwrap();
             self.sync();
         }
+    }
+
+    #[test]
+    fn preview_budget_releases_large_real_and_charges_retirement_before_replacement() {
+        for chunks in [247, 248, 1024] {
+            let mut test = TerrainTest::new();
+            let key = (test.terrains.registry_id, 0);
+            let real_capacity = terrain_capacity(chunks);
+            test.resources.get_mut(&key).unwrap().capacity = real_capacity;
+            test.publisher.live.insert(1, real_capacity);
+            test.publisher.release_delay = 3;
+            test.resources.suspended = Some(key);
+            let mut preview = TerrainResources {
+                exact_capacity: true,
+                ..Default::default()
+            };
+            let ready = prepare_preview_budget(
+                &mut test.publisher,
+                &mut test.resources,
+                &mut preview,
+                key,
+                256,
+            )
+            .unwrap();
+            assert_eq!(ready, chunks != 1024);
+            if !ready {
+                assert!(test.resources.is_empty());
+                assert!(test.publisher.allocated(1));
+                for _ in 0..3 {
+                    test.sync();
+                }
+                assert!(!test.publisher.allocated(1));
+                assert!(
+                    prepare_preview_budget(
+                        &mut test.publisher,
+                        &mut test.resources,
+                        &mut preview,
+                        key,
+                        256
+                    )
+                    .unwrap()
+                );
+            }
+            let id = test
+                .publisher
+                .create(
+                    test.terrains.by_slot(0).unwrap(),
+                    256,
+                    &mut ConsoleLog::default(),
+                )
+                .unwrap();
+            retire_terrain(&mut test.publisher, &mut preview, key, id, 256).unwrap();
+            // Full replacement retires the preview first; its capacity remains charged.
+            for (key, retired) in preview.retired.drain() {
+                test.resources
+                    .retired
+                    .entry(key)
+                    .or_default()
+                    .extend(retired);
+            }
+            test.resources.suspended = None;
+            let before = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
+            let mut after = before.clone();
+            after
+                .render
+                .get_or_insert_with(Default::default)
+                .lod_base_distance = Some(300.0);
+            test.terrains
+                .apply_edit(
+                    &crate::terrain_edit::TerrainEdit::SetManifest {
+                        slot: 0,
+                        before,
+                        after,
+                    },
+                    true,
+                )
+                .unwrap();
+            // A sparse CPU fixture is enough to exercise a replacement allocation
+            // of the original size without allocating 1024 CPU chunks in this test.
+            let entry = test.terrains.by_slot(0).unwrap();
+            test.resources.uploads.insert(
+                key,
+                TerrainUpload {
+                    revision: entry.revision(),
+                    resource: None,
+                    remaining: entry.terrain().desc().chunks.iter().copied().collect(),
+                    total: chunks,
+                    started: Instant::now(),
+                    max_batch: Duration::ZERO,
+                },
+            );
+            for _ in 0..10 {
+                test.sync();
+            }
+            assert_eq!(test.resources[&key].capacity, real_capacity);
+            assert!(test.resources.uploads.is_empty());
+            assert!(test.publisher.peak <= 1024);
+            assert!(!test.publisher.allocated(id));
+        }
+    }
+    #[test]
+    fn preview_draws_replace_scene_only_and_preserve_each_instance_origin() {
+        let mut test = TerrainTest::new();
+        let key = (test.terrains.registry_id, 0);
+        let mut preview = TerrainResources::default();
+        let mut gpu = test.resources.remove(&key).unwrap();
+        gpu.id = 99;
+        preview.insert(key, gpu);
+        test.sync();
+        let instances = [[20.0, 2.0, 30.0], [-30.0, 5.0, 100.0]].map(|origin| TerrainInstance {
+            object: ObjectHandle::from_abi(1).unwrap(),
+            path: VirtualPath::parse("a.rveterrain").unwrap(),
+            origin,
+            casts_shadow: true,
+        });
+        let game = terrain_draws(&test.resources, &test.terrains, &instances)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        let scene = scene_terrain_draws(
+            &test.resources,
+            &preview,
+            &test.terrains,
+            &instances,
+            [256.0, 0.0, -512.0],
+        );
+        assert_eq!(game.len(), 2);
+        assert!(game.iter().all(|id| *id != 99));
+        assert_eq!(
+            scene,
+            vec![
+                (99, [276.0, 2.0, -482.0], true),
+                (99, [226.0, 5.0, -412.0], true)
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_retirement_wait_keeps_previous_picture() {
+        let mut test = TerrainTest::new();
+        let key = (test.terrains.registry_id, 0);
+        let mut preview = TerrainResources {
+            exact_capacity: true,
+            ..Default::default()
+        };
+        preview.insert(key, test.resources.remove(&key).unwrap());
+        test.publisher.release_delay = 3;
+        let retired = test
+            .publisher
+            .create(
+                test.terrains.by_slot(0).unwrap(),
+                800,
+                &mut ConsoleLog::default(),
+            )
+            .unwrap();
+        retire_terrain(&mut test.publisher, &mut test.resources, key, retired, 800).unwrap();
+        assert!(
+            !prepare_preview_budget(
+                &mut test.publisher,
+                &mut test.resources,
+                &mut preview,
+                key,
+                256
+            )
+            .unwrap()
+        );
+        assert_eq!(preview[&key].id, 1);
+        assert!(test.publisher.allocated(1));
+        assert!(!test.publisher.destroyed.contains(&1));
+        test.resources.suspended = Some(key);
+        for _ in 0..3 {
+            test.sync();
+        }
+        assert!(
+            prepare_preview_budget(
+                &mut test.publisher,
+                &mut test.resources,
+                &mut preview,
+                key,
+                256
+            )
+            .unwrap()
+        );
+        assert_eq!(preview[&key].id, 1);
+    }
+
+    #[test]
+    fn failed_preview_upload_retires_partial_resource() {
+        let mut test = TerrainTest::new();
+        let key = (test.terrains.registry_id, 0);
+        let mut preview = TerrainResources {
+            exact_capacity: true,
+            ..Default::default()
+        };
+        test.publisher.release_delay = 3;
+        test.publisher.fail_publish = Some(2);
+        assert!(
+            prepare_preview_budget(
+                &mut test.publisher,
+                &mut test.resources,
+                &mut preview,
+                key,
+                1
+            )
+            .unwrap()
+        );
+        assert!(
+            advance_terrain_upload(
+                &mut test.publisher,
+                &mut preview,
+                key,
+                test.terrains.by_slot(0).unwrap(),
+                &mut ConsoleLog::default()
+            )
+            .is_err()
+        );
+        assert!(preview.is_empty());
+        assert!(preview.uploads.is_empty());
+        assert_eq!(preview.retired[&key], vec![(2, 1)]);
+        assert!(test.publisher.allocated(2));
+        assert!(test.resources.contains_key(&key));
     }
 
     #[test]
