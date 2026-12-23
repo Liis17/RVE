@@ -1,13 +1,15 @@
 //! Верхнее меню, строка инструментов и горячие клавиши.
 
+use crate::clipboard::{self, ClipboardCommand};
 use crate::layout::{Tab, default_layout, is_open};
 use crate::play_network::{NETWORK_DISABLED_HINT, PlayNetworkMode};
-use crate::scene_edit::{NewObject, objects_from_clipboard, objects_to_clipboard};
+use crate::scene_edit::NewObject;
 use crate::settings::McpSettings;
 use crate::state::{Action, EditorState};
 use crate::ui::preferences::Preferences;
 use crate::ui::scene_view;
 use crate::viewport::gizmo::{GizmoSpace, GizmoTool};
+use egui::text_selection::LabelSelectionState;
 use egui::{Key, KeyboardShortcut, Modifiers};
 use egui_dock::DockState;
 
@@ -17,6 +19,10 @@ const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y)
 /// Привычный для macOS redo; проверяется раньше `UNDO`, который игнорирует лишний Shift.
 const REDO_SHIFT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+// Подписи меню: сами сочетания egui-winit превращает в события Cut, Copy и Paste.
+const CUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::X);
+const COPY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::C);
+const PASTE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::V);
 const DUPLICATE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
 
 pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
@@ -61,20 +67,25 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     if ctx.input_mut(|input| input.consume_shortcut(&DUPLICATE)) {
         duplicate_selection(state);
     }
-    // egui-winit превращает Ctrl/Cmd+C и +V в события Copy и Paste без события клавиши.
-    let (copy, paste) = ctx.input(|input| {
-        let copy = input.events.contains(&egui::Event::Copy);
-        let paste = input.events.iter().find_map(|event| match event {
-            egui::Event::Paste(text) => Some(text.clone()),
-            _ => None,
-        });
-        (copy, paste)
+    // egui-winit превращает Ctrl/Cmd+X, +C и +V в события без события клавиши. Выделенный
+    // текст подписей копирует сам egui: объекты при этом не трогаются.
+    let label_selected = ctx
+        .with_plugin(|labels: &mut LabelSelectionState| labels.has_selection())
+        .unwrap_or(false);
+    let commands = ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Cut if !label_selected => Some(ClipboardCommand::Cut),
+                egui::Event::Copy if !label_selected => Some(ClipboardCommand::Copy),
+                egui::Event::Paste(_) => Some(ClipboardCommand::Paste),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     });
-    if copy && let Some(text) = copy_selection(state) {
-        ctx.copy_text(text);
-    }
-    if let Some(text) = paste {
-        paste_objects(state, &text);
+    for command in commands {
+        state.action(Action::Clipboard(command));
     }
     let pressed = |key| ctx.input(|input| input.key_pressed(key) && input.modifiers.is_none());
     if pressed(Key::W) {
@@ -131,36 +142,6 @@ pub fn undo(state: &mut EditorState) {
 pub fn redo(state: &mut EditorState) {
     state.edit_scene(|scene| Ok(scene.redo()));
     state.gizmo_drag = None;
-}
-
-/// Текст для буфера обмена ОС с выделенными поддеревьями; `None` — выделения нет.
-pub fn copy_selection(state: &mut EditorState) -> Option<String> {
-    let scene = state.scene.as_ref()?;
-    let roots = scene.selection_roots();
-    if roots.is_empty() {
-        return None;
-    }
-    match scene
-        .subtrees(&roots)
-        .and_then(|objects| objects_to_clipboard(&objects))
-    {
-        Ok(text) => Some(text),
-        Err(error) => {
-            state.log.error(error);
-            None
-        }
-    }
-}
-
-/// Вставляет объекты из буфера обмена; чужой текст игнорируется.
-pub fn paste_objects(state: &mut EditorState, text: &str) {
-    match objects_from_clipboard(text) {
-        None => {}
-        Some(Ok(objects)) => {
-            state.edit_scene(|scene| scene.insert_copies(objects));
-        }
-        Some(Err(error)) => state.log.error(error),
-    }
 }
 
 pub fn delete_selection(state: &mut EditorState) {
@@ -278,7 +259,7 @@ fn show_menus(
             state.action(Action::Exit);
         }
     });
-    ui.menu_button("Edit", |ui| {
+    let edit_menu = ui.menu_button("Edit", |ui| {
         if ui.button("Editor Settings…").clicked() {
             preferences.open(mcp_settings);
         }
@@ -305,6 +286,17 @@ fn show_menus(
             redo(state);
         }
         ui.separator();
+        use ClipboardCommand::{Copy, Cut, Paste};
+        for (label, shortcut, enabled, command) in [
+            ("Cut", CUT, clipboard::can_cut(state), Cut),
+            ("Copy", COPY, clipboard::can_copy(state), Copy),
+            ("Paste", PASTE, clipboard::can_paste(state), Paste),
+        ] {
+            let item = egui::Button::new(label).shortcut_text(ui.ctx().format_shortcut(&shortcut));
+            if ui.add_enabled(enabled, item).clicked() {
+                state.action(Action::Clipboard(command));
+            }
+        }
         let can_change = editing && has_selection;
         if ui
             .add_enabled(can_change, egui::Button::new("Delete").shortcut_text("Del"))
@@ -324,6 +316,12 @@ fn show_menus(
             rename_selection(state);
         }
     });
+    // Буфер проверяется один раз при открытии меню, а не каждый кадр.
+    let edit_menu_open = edit_menu.inner.is_some();
+    if edit_menu_open && !state.edit_menu_open {
+        state.action(Action::Clipboard(ClipboardCommand::Refresh));
+    }
+    state.edit_menu_open = edit_menu_open;
     ui.menu_button("GameObject", |ui| {
         ui.add_enabled_ui(editing, |ui| {
             let items = [

@@ -14,7 +14,7 @@ Focus determines the shortcut target. View changes move the editor camera. Objec
 |---|---|
 | Mod+S | Save the current scene or active UI document |
 | Mod+Z / Mod+Y or Mod+Shift+Z | Undo / redo in the active editor |
-| Mod+C / Mod+V | Copy selected object subtrees / paste editor object data |
+| Mod+X / Mod+C / Mod+V | Cut or copy selected object subtrees / paste editor object data. Also in the **Edit** menu |
 | Mod+D / Delete / F2 | Duplicate / delete / rename |
 | Enter / Escape | Confirm a text edit where supported / clear scene selection in edit mode or cancel an active interaction |
 | Mod+C / Mod+X in Console | Copy selected log text |
@@ -64,6 +64,8 @@ position = [1.0, 1.0, 0.0]
 ```
 
 ## Pitfalls
+
+Cut removes objects only after the clipboard accepted the copy, as one Undo entry. The clipboard does not store prefab instances: Cut reports an error in Console and removes nothing when the selected subtree contains one. Copy leaves such instances out. Cut and Paste are unavailable during Play, Copy still works. In a text field all three act on the text. **Edit → Paste** is enabled when the clipboard held editor objects at the time the menu was opened.
 
 Text fields, modal dialogs and Game input can take keyboard focus. Release the right mouse button before switching gizmos. On Windows select Trackpad manually if Auto interprets swipes as wheel input.
 
