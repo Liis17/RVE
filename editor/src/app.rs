@@ -587,6 +587,9 @@ impl EditorApp {
                 ),
             );
         }
+        for error in crate::play_scenes::remove_stale(project.assets_dir.root()) {
+            self.state.log.push(LogLevel::Warn, error);
+        }
         self.state
             .log
             .info(format!("Открыт проект {}", project.settings.name));
@@ -3118,7 +3121,7 @@ fn write_play_scene_snapshot(
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());
-    let file_name = format!("rve-play-{}-{nanos}.rvescene", std::process::id());
+    let file_name = crate::play_scenes::file_name(std::process::id(), nanos);
     let virtual_path = VirtualPath::parse(&file_name).map_err(|error| error.to_string())?;
     let path = root.join("Assets").join(&file_name);
     std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -5560,6 +5563,51 @@ return S
         std::fs::read_dir(dir)
             .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn opening_a_project_removes_play_scenes_of_a_finished_editor() {
+        let parent =
+            std::env::temp_dir().join(format!("rve-stale-play-scenes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        let root = crate::new_project::create_project("Stale", &parent).unwrap();
+        // `child` не освобождается до конца теста: его номер не достанется другому процессу.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        let scene = |pid| {
+            root.join("Assets")
+                .join(crate::play_scenes::file_name(pid, 5))
+        };
+        let (stale, live) = (scene(child.id()), scene(std::process::id()));
+        std::fs::write(&stale, "").unwrap();
+        std::fs::write(&live, "").unwrap();
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+
+        // Занятый файл удалить нельзя, но проект открывается.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&stale)
+                .unwrap();
+            app.open_project(&root, false).unwrap();
+            assert!(app.state.project.is_some());
+            assert!(stale.exists());
+            drop(held);
+        }
+
+        app.open_project(&root, false).unwrap();
+        assert!(!stale.exists());
+        assert!(live.exists());
+        drop(app);
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
