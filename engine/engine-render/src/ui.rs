@@ -403,6 +403,10 @@ impl<T> RetireQueue<T> {
         }
     }
 
+    pub fn any(&self, predicate: impl Fn(&T) -> bool) -> bool {
+        self.entries.iter().any(|(_, _, value)| predicate(value))
+    }
+
     pub fn retire(&mut self, resource: T, upload_serial: u64) {
         self.entries.push((self.all_slots, upload_serial, resource));
         self.collect();
@@ -641,6 +645,21 @@ mod tests {
     fn srgb_formats_are_recognized() {
         assert!(is_srgb_format(vk::Format::B8G8R8A8_SRGB));
         assert!(!is_srgb_format(vk::Format::B8G8R8A8_UNORM));
+    }
+
+    #[test]
+    fn retirement_query_tracks_individual_resources_until_frames_and_upload_finish() {
+        let mut queue = RetireQueue::new(2);
+        queue.retire(7, 3);
+        queue.retire(8, 4);
+        queue.slot_completed(0);
+        queue.slot_completed(1);
+        assert!(queue.any(|id| *id == 7));
+        queue.upload_completed(3);
+        assert!(!queue.any(|id| *id == 7));
+        assert!(queue.any(|id| *id == 8));
+        queue.upload_completed(4);
+        assert!(!queue.any(|_| true));
     }
 
     #[test]
