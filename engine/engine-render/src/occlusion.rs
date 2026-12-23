@@ -17,6 +17,7 @@ use super::culling::LocalBounds;
 use super::{
     DeviceBuffer, DeviceImage, DrawCommand, HostBuffer, OwnedDescriptorPool, RenderError,
     color_mip_subresource_range, create_compute_pipeline, image_layout_barrier, pipeline_barrier,
+    scene_viewport,
 };
 use ash::vk;
 
@@ -27,7 +28,7 @@ const HIZ_FORMAT: vk::Format = vk::Format::R32_SFLOAT;
 const HIZ_GROUP_SIZE: u32 = 8;
 const CULL_GROUP_SIZE: u32 = 64;
 const HIZ_PUSH_CONSTANTS_SIZE: usize = 16;
-const CULL_PUSH_CONSTANTS_SIZE: usize = 96;
+const CULL_PUSH_CONSTANTS_SIZE: usize = 112;
 /// Размер `DrawInput` в std430: mat4, две vec4 и uvec4.
 const DRAW_INPUT_SIZE: usize = 112;
 /// Размер `VkDrawIndexedIndirectCommand`.
@@ -200,6 +201,19 @@ pub(crate) fn hiz_mip_extents(depth: vk::Extent2D) -> Vec<vk::Extent2D> {
         extents.push(extent);
     }
     extents
+}
+
+/// Перевод NDC в пиксели depth как `[scale_x, scale_y, offset_x, offset_y]`. Берётся из viewport
+/// прохода сцены, поэтому тест читает Hi-Z там же, куда растеризуется draw.
+fn ndc_to_pixel(depth: vk::Extent2D) -> [f32; 4] {
+    let viewport = scene_viewport(depth);
+    let scale = [viewport.width * 0.5, viewport.height * 0.5];
+    [
+        scale[0],
+        scale[1],
+        viewport.x + scale[0],
+        viewport.y + scale[1],
+    ]
 }
 
 /// Входные данные теста одного draw'а в layout `DrawInput` шейдера.
@@ -640,7 +654,11 @@ fn dispatch_cull(
         target.mip_extents.len() as u32,
         instance_base,
     ];
-    for (chunk, value) in push[80..].as_chunks_mut::<4>().0.iter_mut().zip(params) {
+    for (chunk, value) in push[80..96].as_chunks_mut::<4>().0.iter_mut().zip(params) {
+        chunk.copy_from_slice(&value.to_ne_bytes());
+    }
+    let viewport = ndc_to_pixel(target.depth_extent);
+    for (chunk, value) in push[96..].as_chunks_mut::<4>().0.iter_mut().zip(viewport) {
         chunk.copy_from_slice(&value.to_ne_bytes());
     }
     // SAFETY: the pipeline, layout and set match occlusion.comp; prepare() bound the buffers.
@@ -763,6 +781,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ndc_top_maps_to_the_first_depth_row() {
+        let [scale_x, scale_y, offset_x, offset_y] = ndc_to_pixel(extent(640, 360));
+        let pixel = |x: f32, y: f32| [x * scale_x + offset_x, y * scale_y + offset_y];
+        assert_eq!(pixel(-1.0, 1.0), [0.0, 0.0]);
+        assert_eq!(pixel(1.0, -1.0), [640.0, 360.0]);
+        assert_eq!(pixel(0.0, 0.5), [320.0, 90.0]);
+    }
+
+    /// CPU-копия построения Hi-Z и теста из `hiz.comp` и `occlusion.comp` для прямоугольника NDC:
+    /// GLSL в тестах не исполняется.
+    fn hiz_visible(
+        size: vk::Extent2D,
+        depth: impl Fn(u32, u32) -> f32,
+        ndc_min: [f32; 3],
+        ndc_max: [f32; 3],
+    ) -> bool {
+        let mut levels: Vec<Vec<f32>> = Vec::new();
+        let extents = hiz_mip_extents(size);
+        for (level, mip) in extents.iter().enumerate() {
+            let mut texels = Vec::new();
+            for y in 0..mip.height {
+                for x in 0..mip.width {
+                    let source = |dx: u32, dy: u32| match level.checked_sub(1) {
+                        None => depth(
+                            (x * 2 + dx).min(size.width - 1),
+                            (y * 2 + dy).min(size.height - 1),
+                        ),
+                        Some(previous) => {
+                            let from = extents[previous];
+                            let x = (x * 2 + dx).min(from.width - 1);
+                            let y = (y * 2 + dy).min(from.height - 1);
+                            levels[previous][(y * from.width + x) as usize]
+                        }
+                    };
+                    texels.push(
+                        source(0, 0)
+                            .max(source(1, 0))
+                            .max(source(0, 1))
+                            .max(source(1, 1)),
+                    );
+                }
+            }
+            levels.push(texels);
+        }
+        let viewport = ndc_to_pixel(size);
+        let last = [size.width as i32 - 1, size.height as i32 - 1];
+        let range = |axis: usize| {
+            let a = ndc_min[axis] * viewport[axis] + viewport[axis + 2];
+            let b = ndc_max[axis] * viewport[axis] + viewport[axis + 2];
+            let low = (a.min(b).floor() as i32 - 1).clamp(0, last[axis]);
+            let high = (a.max(b).floor() as i32 + 1).clamp(0, last[axis]);
+            (low, high)
+        };
+        let (x, y) = (range(0), range(1));
+        let level = (0..extents.len() - 1)
+            .find(|level| {
+                let shift = level + 1;
+                (x.1 >> shift) - (x.0 >> shift) <= 1 && (y.1 >> shift) - (y.0 >> shift) <= 1
+            })
+            .unwrap_or(extents.len() - 1);
+        let mip = extents[level];
+        let texel = |pixel: i32, size: u32| (pixel >> (level + 1)).min(size as i32 - 1);
+        let mut farthest = 0.0_f32;
+        for row in texel(y.0, mip.height)..=texel(y.1, mip.height) {
+            for column in texel(x.0, mip.width)..=texel(x.1, mip.width) {
+                farthest = farthest.max(levels[level][(row * mip.width as i32 + column) as usize]);
+            }
+        }
+        ndc_min[2].max(0.0) <= farthest
+    }
+
+    #[test]
+    fn small_draw_is_tested_where_it_is_rasterized() {
+        // Взгляд вниз на прилавок: мелкий предмет лежит на крышке в верхней половине кадра,
+        // а внизу кадра — близкий пол. Предмет сравнивается с крышкой, а не с полом.
+        let size = extent(1280, 720);
+        let scene = |_: u32, y: u32| if y < 360 { 0.98 } else { 0.90 };
+        let item =
+            |y: f32, z: f32| hiz_visible(size, scene, [0.1, y, z], [0.12, y + 0.03, z + 0.001]);
+        assert!(item(0.45, 0.979), "предмет над крышкой виден");
+        assert!(!item(0.45, 0.985), "предмет за крышкой скрыт");
+        assert!(!item(-0.48, 0.979), "предмет за полом скрыт");
+        assert!(item(-0.48, 0.899), "предмет перед полом виден");
     }
 
     fn draw(model: [[f32; 4]; 4]) -> DrawCommand {

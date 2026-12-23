@@ -1180,7 +1180,7 @@ version = "0.1.0"
 
 [[package]]
 name = "engine-gui"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "engine-files",
  "epaint",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.34.1"
+version = "0.34.2"
 dependencies = [
  "ash",
  "engine-platform",
@@ -3996,7 +3996,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.91.2"
+version = "0.91.3"
 dependencies = [
  "base64",
  "blake3",
