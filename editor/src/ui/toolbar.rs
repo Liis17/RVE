@@ -96,7 +96,7 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
         rename_selection(state);
     }
     if pressed(Key::Escape) && state.terrain_generate.session_open() {
-        state.terrain_generate.close();
+        state.terrain_generate.cancel_preview();
         return;
     }
     if pressed(Key::Escape) && (state.terrain_tools.tool != 0 || state.terrain_chunk_editing) {

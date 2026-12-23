@@ -3430,26 +3430,17 @@ fn render_scene_frame(
             .as_ref()
             .and_then(|s| s.terrains().by_slot(slot))
             .map(|e| e.path());
-        let rect = preview.bounds;
-        let cell = engine_terrain::CHUNK_CELLS as f32 * desc.cell_size as f32;
         for instance in &scene_frame.terrains {
             if Some(instance.path.as_str()) != path {
                 continue;
             }
             let origin = glam::Vec3::from_array(instance.origin);
-            let corners: [glam::Vec3; 4] = [[0, 0], [1, 0], [1, 1], [0, 1]].map(|v| {
-                origin
-                    + glam::Vec3::new(
-                        (rect.origin[0] as f32 + v[0] as f32 * rect.size[0] as f32) * cell,
-                        0.0,
-                        (rect.origin[1] as f32 + v[1] as f32 * rect.size[1] as f32) * cell,
-                    )
-            });
-            for edge in 0..4 {
-                state
-                    .terrain_preview_segments
-                    .push([corners[edge], corners[(edge + 1) % 4]]);
-            }
+            state.terrain_preview_segments.extend(
+                preview
+                    .outline(desc)
+                    .into_iter()
+                    .map(|segment| segment.map(|p| p + origin)),
+            );
         }
     }
     let scene_camera = if playing {

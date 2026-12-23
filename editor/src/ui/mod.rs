@@ -19,7 +19,7 @@ mod project_splash;
 pub mod project_tags;
 pub mod scene_assets;
 pub mod scene_view;
-mod terrain_generator;
+pub(crate) mod terrain_generator;
 pub mod toolbar;
 pub(crate) mod workspace_chrome;
 

@@ -185,6 +185,49 @@ pub struct Preview {
     pub bounds: Grid,
 }
 impl Preview {
+    pub fn outline(&self, desc: &TerrainDesc) -> Vec<[glam::Vec3; 2]> {
+        let lo = self.bounds.origin.map(|v| i64::from(v) * 256);
+        let hi = std::array::from_fn::<_, 2, _>(|a| lo[a] + i64::from(self.bounds.size[a]) * 256);
+        let point = |v: [i64; 2]| {
+            let local = if self.cell_multiplier == 1 {
+                v
+            } else {
+                std::array::from_fn(|a| {
+                    (v[a] - i64::from(self.origin[a]) * 256) / i64::from(self.cell_multiplier)
+                })
+            };
+            self.chunks.iter().find_map(|chunk| {
+                let c = chunk.coord();
+                let x = local[0] - i64::from(c.x) * 256;
+                let z = local[1] - i64::from(c.z) * 256;
+                if !(0..=256).contains(&x) || !(0..=256).contains(&z) {
+                    return None;
+                }
+                Some(glam::Vec3::new(
+                    (v[0] as f64 * desc.cell_size) as f32,
+                    (chunk.height_q(x as usize, z as usize)? as f64 * desc.height_step) as f32,
+                    (v[1] as f64 * desc.cell_size) as f32,
+                ))
+            })
+        };
+        let mut segments = Vec::new();
+        for (a, b) in [
+            (lo, [hi[0], lo[1]]),
+            ([hi[0], lo[1]], hi),
+            (hi, [lo[0], hi[1]]),
+            ([lo[0], hi[1]], lo),
+        ] {
+            let count = ((b[0] - a[0]).abs() + (b[1] - a[1]).abs()) / 32;
+            let sample =
+                |i: i64| std::array::from_fn(|axis| a[axis] + (b[axis] - a[axis]) * i / count);
+            for i in 0..count {
+                if let (Some(a), Some(b)) = (point(sample(i)), point(sample(i + 1))) {
+                    segments.push([a, b]);
+                }
+            }
+        }
+        segments
+    }
     pub fn offset(&self, cell_size: f64) -> [f32; 3] {
         if self.cell_multiplier == 1 {
             return [0.0; 3];
@@ -226,6 +269,8 @@ struct Pending {
     exact: bool,
 }
 pub struct TerrainGenerateManager {
+    window: Option<u64>,
+    pub window_settings: Option<crate::ui::terrain_generator::Settings>,
     session: Option<u64>,
     session_input: Option<Input>,
     tile: [i32; 2],
@@ -249,6 +294,8 @@ impl Default for TerrainGenerateManager {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
+            window: None,
+            window_settings: None,
             session: None,
             session_input: None,
             tile: [0, 0],
@@ -273,8 +320,23 @@ impl Default for TerrainGenerateManager {
 impl TerrainGenerateManager {
     pub fn open(&mut self, slot: u64) {
         self.close();
+        self.window = Some(slot);
         self.session = Some(slot);
         self.default_tile = true;
+    }
+    pub fn window_slot(&self) -> Option<u64> {
+        self.window
+    }
+    pub fn cancel_preview(&mut self) {
+        let window = self.window;
+        let settings = self.window_settings.take();
+        self.close();
+        self.window = window;
+        self.window_settings = settings;
+    }
+    pub fn start_preview(&mut self) {
+        self.session = self.window;
+        self.refresh();
     }
     pub fn session_open(&self) -> bool {
         self.session.is_some()
@@ -308,6 +370,8 @@ impl TerrainGenerateManager {
     }
     pub fn close(&mut self) {
         self.cancel();
+        self.window = None;
+        self.window_settings = None;
         self.session = None;
         self.session_input = None;
         self.tile_changed = false;
@@ -321,7 +385,7 @@ impl TerrainGenerateManager {
         playing: bool,
         now: Duration,
     ) {
-        let Some(slot) = self.session else { return };
+        let Some(slot) = self.window else { return };
         let selected = scene.and_then(|s| {
             s.selected_object()
                 .and_then(|o| s.terrain_for_object(&o.id))
@@ -334,6 +398,9 @@ impl TerrainGenerateManager {
                 .is_some_and(|i| scene.is_none_or(|s| i.registry != s.terrains().registry_id))
         {
             self.close();
+            return;
+        }
+        if self.session.is_none() {
             return;
         }
         let scene = scene.unwrap();
@@ -1826,6 +1893,52 @@ mod reuse_tests {
                 original.as_ref()
             );
             assert!(!scene.undo());
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_settings_tests {
+    use super::*;
+    #[test]
+    fn cancel_keeps_window_and_selection_change_closes_it() {
+        let mut manager = TerrainGenerateManager::default();
+        manager.open(7);
+        manager.cancel_preview();
+        assert!(!manager.session_open());
+        assert_eq!(manager.window_slot(), Some(7));
+        manager.start_preview();
+        assert!(manager.session_open());
+        manager.cancel_preview();
+        manager.sync_session(None, PathBuf::new(), false, Duration::ZERO);
+        assert_eq!(manager.window_slot(), None);
+    }
+    #[test]
+    fn outline_samples_exact_and_draft_relief() {
+        for multiplier in [1, 16] {
+            let mut chunk = TerrainChunk::new(ChunkCoord::new(0, 0), 0).unwrap();
+            chunk.set_height_q(0, 0, 123).unwrap();
+            let preview = Preview {
+                chunks: Arc::new(vec![chunk]),
+                origin: [0, 0],
+                cell_multiplier: multiplier,
+                bounds: Grid {
+                    origin: [0, 0],
+                    size: [multiplier, multiplier],
+                },
+            };
+            let desc = TerrainDesc::new(vec![]);
+            let segments = preview.outline(&desc);
+            assert_eq!(segments.len(), 32 * multiplier as usize);
+            assert_eq!(segments[0][0].y, (123.0 * desc.height_step) as f32);
+            for point in segments.iter().flatten() {
+                assert!(
+                    point.x == 0.0
+                        || point.z == 0.0
+                        || point.x == 256.0 * multiplier as f32 * desc.cell_size as f32
+                        || point.z == 256.0 * multiplier as f32 * desc.cell_size as f32
+                );
+            }
         }
     }
 }
