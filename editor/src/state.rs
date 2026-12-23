@@ -757,9 +757,10 @@ impl EditorState {
         false
     }
 
-    /// Курсор над изображением сцены: ввод Play-режима относится к игре.
-    pub fn pointer_over_view(&self) -> bool {
-        self.scene_view.hovered || self.game_view.hovered
+    /// Курсор над Game: ввод Play-режима относится к игре. Полёт камеры Scene держит ввод у себя,
+    /// даже если курсор ушёл на Game.
+    pub fn pointer_over_game(&self) -> bool {
+        self.game_view.hovered && !self.scene_camera_flying
     }
 
     pub fn action(&mut self, action: Action) {

@@ -4,7 +4,7 @@ Use Ctrl on Windows and Command on macOS for **Mod**. Numpad view reversal uses 
 
 ## Concepts
 
-Focus determines the shortcut target. View changes move the editor camera. Object edits enter scene history and require a save.
+Focus determines the shortcut target. View changes move the editor camera, also [during Play](play-mode.md). Object edits enter scene history and require a save.
 
 ## Reference
 
@@ -67,7 +67,7 @@ position = [1.0, 1.0, 0.0]
 
 ## Pitfalls
 
-Text fields, modal dialogs and Game input can take keyboard focus. Release the right mouse button before switching gizmos. On Windows select Trackpad manually if Auto interprets swipes as wheel input.
+Text fields, modal dialogs and Game input can take keyboard focus. During Play, F and numpad view keys do not move the Scene camera while the pointer is over Game. Release the right mouse button before switching gizmos. On Windows select Trackpad manually if Auto interprets swipes as wheel input.
 
 ## See also
 

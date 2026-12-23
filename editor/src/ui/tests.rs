@@ -606,8 +606,8 @@ fn numpad_zero_aligns_the_scene_camera_to_the_game_camera_or_does_nothing_withou
 }
 
 /// Полный кадр интерфейса, как в приложении: `ui::show` сам сбрасывает видимость панелей.
-fn full_frame(harness: &mut Harness, dock: &mut DockState<Tab>) {
-    let input = harness.input(Vec::new());
+fn full_frame(harness: &mut Harness, dock: &mut DockState<Tab>, events: Vec<Event>) {
+    let input = harness.input(events);
     let state = &mut harness.state;
     let mut output = harness.ctx.run_ui(input, |ui| show(ui, state, dock));
     output.textures_delta.clear();
@@ -625,7 +625,7 @@ fn numpad_view_in_play_needs_the_scene_panel_shown_on_the_previous_frame() {
         Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
     // Первые кадры раскладывают dock; панель Scene появляется в нём не сразу.
     for _ in 0..3 {
-        full_frame(&mut harness, &mut dock);
+        full_frame(&mut harness, &mut dock, Vec::new());
     }
     assert!(harness.state.scene_view.visible);
 
@@ -635,7 +635,7 @@ fn numpad_view_in_play_needs_the_scene_panel_shown_on_the_previous_frame() {
         .state
         .view_commands
         .push(ViewCommand::Look(View::Top));
-    full_frame(&mut harness, &mut dock);
+    full_frame(&mut harness, &mut dock, Vec::new());
     assert_eq!(harness.state.camera, before);
     assert!(harness.state.view_commands.is_empty());
 
@@ -643,9 +643,123 @@ fn numpad_view_in_play_needs_the_scene_panel_shown_on_the_previous_frame() {
         .state
         .view_commands
         .push(ViewCommand::Look(View::Front));
-    full_frame(&mut harness, &mut dock);
+    full_frame(&mut harness, &mut dock, Vec::new());
     assert_eq!(harness.state.camera.yaw, 0.0);
     assert_eq!(harness.state.camera.pitch, 0.0);
+}
+
+/// Play с двумя видами рядом: Scene слева, Game справа.
+fn play_beside_scene() -> (Harness, DockState<Tab>, String) {
+    let (mut harness, id) = harness_with_cube();
+    harness.scene_mut().select(Some(id.as_str()));
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/demo-game");
+    harness.state.project = Some(OpenProject::open(Path::new(dir)).unwrap());
+    let mut dock = DockState::new(vec![Tab::Scene]);
+    dock.main_surface_mut()
+        .split_right(egui_dock::NodeIndex::root(), 0.5, vec![Tab::Game]);
+    let document = harness.scene().document().clone();
+    harness.state.play =
+        Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
+    for _ in 0..3 {
+        full_frame(&mut harness, &mut dock, Vec::new());
+    }
+    assert!(harness.state.scene_view.visible && harness.state.game_view.visible);
+    (harness, dock, id)
+}
+
+#[test]
+fn scene_camera_flies_in_play_without_feeding_the_game_or_the_document() {
+    let (mut harness, mut dock, _) = play_beside_scene();
+    let revision = harness.scene().revision();
+    let game_camera = |harness: &mut Harness| {
+        let world = harness.state.world_mut().unwrap();
+        world.camera_of(world.active_camera()).unwrap().position
+    };
+    let game_before = game_camera(&mut harness);
+    let start = harness.state.camera;
+    let scene = harness.state.scene_view.rect.unwrap().center();
+    let game = harness.state.game_view.rect.unwrap().center();
+
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(scene)]);
+    full_frame(
+        &mut harness,
+        &mut dock,
+        vec![button(scene, PointerButton::Secondary, true)],
+    );
+    assert!(harness.state.scene_camera_flying);
+    full_frame(&mut harness, &mut dock, vec![key(egui::Key::W)]);
+    assert!(harness.state.camera.eye().distance(start.eye()) > 0.1);
+    // Курсор ушёл на Game с зажатой ПКМ: полёт продолжается, игра движения не получает.
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(game)]);
+    assert_ne!(harness.state.camera.yaw, start.yaw);
+    assert!(!harness.state.pointer_over_game());
+    let input = harness.state.play.as_mut().unwrap().input_mut();
+    assert_eq!(input.mouse_delta(), [0.0; 2]);
+    assert_eq!(input.cursor(), [0.0; 2]);
+
+    full_frame(
+        &mut harness,
+        &mut dock,
+        vec![button(game, PointerButton::Secondary, false)],
+    );
+    full_frame(&mut harness, &mut dock, Vec::new());
+    assert!(!harness.state.scene_camera_flying);
+    assert!(harness.state.pointer_over_game());
+    let input = harness.state.play.as_mut().unwrap().input_mut();
+    assert_ne!(input.cursor(), [0.0; 2]);
+    assert_eq!(game_camera(&mut harness), game_before);
+    // Щелчок по Game возвращает ей фокус dock, а с ним и захват курсора.
+    let focused = |dock: &mut DockState<Tab>| dock.find_active_focused().map(|(_, tab)| *tab);
+    assert_eq!(focused(&mut dock), Some(Tab::Scene));
+    for pressed in [true, false] {
+        full_frame(
+            &mut harness,
+            &mut dock,
+            vec![button(game, PointerButton::Primary, pressed)],
+        );
+    }
+    assert_eq!(focused(&mut dock), Some(Tab::Game));
+    assert_eq!(harness.scene().revision(), revision);
+}
+
+#[test]
+fn scene_wheel_in_play_zooms_the_scene_camera_and_does_not_reach_the_game() {
+    let (mut harness, mut dock, _) = play_beside_scene();
+    harness.state.scroll_navigation = crate::gestures::ScrollNavigation::Mouse;
+    let distance = harness.state.camera.distance;
+    let scene = harness.state.scene_view.rect.unwrap().center();
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(scene)]);
+    full_frame(
+        &mut harness,
+        &mut dock,
+        vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    for _ in 0..3 {
+        full_frame(&mut harness, &mut dock, Vec::new());
+    }
+    assert!(harness.state.camera.distance < distance);
+    let input = harness.state.play.as_mut().unwrap().input_mut();
+    assert_eq!(input.wheel(), [0.0; 2]);
+}
+
+#[test]
+fn frame_selection_key_in_play_belongs_to_the_panel_under_the_pointer() {
+    let (mut harness, mut dock, _) = play_beside_scene();
+    let before = harness.state.camera;
+    let scene = harness.state.scene_view.rect.unwrap().center();
+    let game = harness.state.game_view.rect.unwrap().center();
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(game)]);
+    full_frame(&mut harness, &mut dock, vec![key(egui::Key::F)]);
+    assert_eq!(harness.state.camera, before);
+
+    full_frame(&mut harness, &mut dock, vec![Event::PointerMoved(scene)]);
+    full_frame(&mut harness, &mut dock, vec![key(egui::Key::F)]);
+    assert!((harness.state.camera.target - CUBE_POSITION).length() < 1e-4);
 }
 
 #[test]
@@ -2514,7 +2628,7 @@ fn alt_command_drag_pans_without_orbit_or_document_edits() {
 }
 
 #[test]
-fn smart_zoom_frames_only_edit_scene_under_pointer_and_resets_when_hidden() {
+fn smart_zoom_frames_the_scene_under_pointer_also_in_play_and_resets_when_hidden() {
     let (mut h, id) = harness_with_cube();
     h.scene_mut().select(Some(&id));
     h.state.smart_zoom = true;
@@ -2527,9 +2641,8 @@ fn smart_zoom_frames_only_edit_scene_under_pointer_and_resets_when_hidden() {
     h.state.play =
         Some(crate::play::PlaySession::start(&document, None, |_| Ok(String::new())).unwrap());
     h.state.camera.target = Vec3::splat(99.0);
-    let before = h.state.camera;
     h.panel(Vec::new(), scene_view::show);
-    assert_eq!(h.state.camera, before);
+    assert!((h.state.camera.target - CUBE_POSITION).length() < 1e-5);
     h.state.play = None;
     // Full UI without a project has no Scene panel, but still consumes the flag.
     let mut dock = default_layout();

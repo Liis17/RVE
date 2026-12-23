@@ -4007,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.97.2"
+version = "0.97.3"
 dependencies = [
  "base64",
  "blake3",

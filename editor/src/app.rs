@@ -3418,9 +3418,7 @@ fn render_scene_frame(
             &capture_screen_shaders,
             &mut state.screen_shader_errors,
         );
-        // LUT игровой и активной камеры; Scene-вид в Play показывает активную камеру.
         scene.sync_color_lut(renderer, project, &game_post, &mut state.log);
-        scene.sync_color_lut(renderer, project, &scene_frame.post_process, &mut state.log);
     }
     if let Some((center, radius)) = frame_target
         && state.camera.needs_framing(center, radius)
@@ -3450,21 +3448,11 @@ fn render_scene_frame(
             );
         }
     }
-    let scene_camera = if playing {
-        scene_frame.camera
-    } else {
-        state.camera.camera()
-    };
-    let scene_settings = if playing {
-        scene_frame.view
-    } else {
-        CameraSettings::default()
-    };
-    let scene_post = if playing {
-        scene_frame.post_process.clone()
-    } else {
-        engine_scene::PostProcessSettings::default()
-    };
+    // Scene и в Play смотрит камерой редактора: игровую камеру показывает только Game.
+    let scene_camera = state.camera.camera();
+    let scene_settings = CameraSettings::default();
+    let scene_post = engine_scene::PostProcessSettings::default();
+
     let particle_commands = state
         .play
         .as_mut()
@@ -3595,7 +3583,7 @@ fn render_scene_frame(
         None
     };
     let joint_palettes = scene.joint_palette_refs(parts.animation);
-    let scene_view = scene_size.map(|[width, height]| {
+    let mut scene_view = scene_size.map(|[width, height]| {
         scene.frame(
             scene_camera,
             width,
@@ -3618,6 +3606,13 @@ fn render_scene_frame(
             parts.world.wind(),
         )
     });
+    // В Play частицы симулирует Game; пока его вкладка скрыта, их ведёт Scene, иначе они замрут.
+    if playing
+        && game_size.is_none()
+        && let Some(frame) = &mut scene_view
+    {
+        frame.particle_step = scene.particle_step();
+    }
     let mut game_view = game_size.map(|[width, height]| {
         scene.frame(
             game_camera,
@@ -4337,7 +4332,7 @@ impl WindowHandler for EditorApp {
         if pressed && key == Key::Escape && self.state.play_cursor.captured() {
             self.state.play_cursor.escape();
         }
-        if (!pressed || self.state.pointer_over_view())
+        if (!pressed || self.state.pointer_over_game())
             && let Some(play) = &mut self.state.play
         {
             play.input_mut()
@@ -4358,16 +4353,14 @@ impl WindowHandler for EditorApp {
             events,
             self.egui_ctx.input(|input| input.pointer.latest_pos()),
         );
-        let over = |view: &crate::state::SceneViewInfo| {
-            view.visible
-                && pointer.is_some_and(|point| view.rect.is_some_and(|rect| rect.contains(point)))
-        };
-        let over_game = over(&self.state.game_view);
-        let over_view = over_game || over(&self.state.scene_view);
+        let view = &self.state.game_view;
+        let over_game = !self.state.scene_camera_flying
+            && view.visible
+            && pointer.is_some_and(|point| view.rect.is_some_and(|rect| rect.contains(point)));
         if pressed && button == MouseButton::Left && over_game {
             self.state.play_cursor.game_clicked();
         }
-        if (!pressed || over_view)
+        if (!pressed || over_game)
             && let Some(play) = &mut self.state.play
         {
             play.input_mut()
@@ -4376,8 +4369,8 @@ impl WindowHandler for EditorApp {
     }
 
     fn mouse_motion(&mut self, dx: f64, dy: f64) {
-        let over_view = self.state.pointer_over_view();
-        if self.state.play_cursor.motion_source(over_view) != play_cursor::MotionSource::Raw {
+        let over_game = self.state.pointer_over_game();
+        if self.state.play_cursor.motion_source(over_game) != play_cursor::MotionSource::Raw {
             return;
         }
         if let Some(play) = &mut self.state.play {
@@ -4731,6 +4724,65 @@ mod tests {
         let mut disabled = settings;
         disabled.splash.enabled = false;
         assert!(!play_shows_splash(&disabled, Some(&start)));
+    }
+
+    #[test]
+    fn play_takes_keys_and_buttons_only_over_game() {
+        let scene_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+        let game_rect = scene_rect.translate(vec2(100.0, 0.0));
+        let mut app = EditorApp::new(None, None, None, false);
+        let scene = EditorScene::new_untitled().unwrap();
+        let session = PlaySession::start(scene.document(), None, |_| Ok(String::new())).unwrap();
+        app.state.scene = Some(scene);
+        app.state.enter_play(session);
+        for (view, rect) in [
+            (&mut app.state.scene_view, scene_rect),
+            (&mut app.state.game_view, game_rect),
+        ] {
+            view.visible = true;
+            view.rect = Some(rect);
+        }
+        // Наведение и полёт задаёт кадр UI; положение курсора приходит из egui.
+        let point_at = |app: &mut EditorApp, rect: Rect, flying: bool| {
+            app.state.scene_view.hovered = rect == scene_rect;
+            app.state.game_view.hovered = rect == game_rect;
+            app.state.scene_camera_flying = flying;
+            let input = RawInput {
+                events: vec![Event::PointerMoved(rect.center())],
+                ..RawInput::default()
+            };
+            app.egui_ctx.run_ui(input, |_| {}).textures_delta.clear();
+        };
+        let held = |app: &mut EditorApp| {
+            let input = app.state.play.as_mut().unwrap().input_mut();
+            (
+                input.key_down(engine_script::Key::W),
+                input.mouse_down(engine_script::MouseButton::Left),
+            )
+        };
+        let set = |app: &mut EditorApp, pressed: bool| {
+            app.key(engine_window::Key::W, pressed);
+            app.mouse_button(MouseButton::Left, pressed);
+        };
+
+        point_at(&mut app, scene_rect, false);
+        set(&mut app, true);
+        assert_eq!(held(&mut app), (false, false), "Scene");
+        point_at(&mut app, game_rect, true);
+        set(&mut app, true);
+        assert_eq!(
+            held(&mut app),
+            (false, false),
+            "полёт камеры Scene над Game"
+        );
+        point_at(&mut app, game_rect, false);
+        set(&mut app, true);
+        assert_eq!(held(&mut app), (true, true), "Game");
+        // Отпускание доходит до игры отовсюду, иначе клавиша залипла бы.
+        point_at(&mut app, scene_rect, false);
+        set(&mut app, false);
+        assert_eq!(held(&mut app), (false, false), "отпускание над Scene");
+        app.stop_play();
     }
 
     #[test]
