@@ -112,25 +112,133 @@ pub(crate) fn create_compute_pipeline(
         .ok_or(RenderError::InvalidState("compute pipeline не создан"))
 }
 
-pub(crate) fn create_shadow_graphics_pipeline(
-    device: &ash::Device,
-    cache: vk::PipelineCache,
-    layout: vk::PipelineLayout,
-    vertex_shader: &[u8],
-) -> Result<vk::Pipeline, RenderError> {
-    let vertex_module = ShaderModule::new(device, vertex_shader)?;
-    let fragment_module = ShaderModule::new(device, SHADOW_FRAGMENT_SHADER)?;
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vertex_module.handle)
-            .name(c"main"),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(fragment_module.handle)
-            .name(c"main"),
-    ];
-    let vertex_bindings = [
+/// Шейдеры сцены одного вида меша; остальное состояние пайплайнов у них общее.
+struct MeshShaders<'a> {
+    vertex: &'a [u8],
+    opaque: &'a [u8],
+    mask: &'a [u8],
+    blend: &'a [u8],
+    /// Шаг binding 1.
+    second_stream_stride: usize,
+}
+
+/// Пайплайны одного меш-шейдера для всех проходов сцены.
+#[derive(Clone, Copy)]
+pub(crate) struct MeshPipelines {
+    pub(crate) opaque: vk::Pipeline,
+    /// Непрозрачный проход после depth prepass.
+    pub(crate) opaque_equal: vk::Pipeline,
+    pub(crate) prepass: vk::Pipeline,
+    pub(crate) mask: vk::Pipeline,
+    pub(crate) blend: vk::Pipeline,
+    pub(crate) overdraw: vk::Pipeline,
+    pub(crate) wireframe: Option<vk::Pipeline>,
+}
+
+impl MeshPipelines {
+    pub(crate) fn select(&self, pipeline: DrawPipeline, depth_prepass: bool) -> vk::Pipeline {
+        match pipeline {
+            DrawPipeline::Prepass => self.prepass,
+            DrawPipeline::Opaque if depth_prepass => self.opaque_equal,
+            DrawPipeline::Opaque => self.opaque,
+            DrawPipeline::Mask => self.mask,
+            DrawPipeline::Blend => self.blend,
+            DrawPipeline::Overdraw => self.overdraw,
+            DrawPipeline::Wireframe => self.wireframe.unwrap_or(self.opaque),
+        }
+    }
+
+    /// Вызывающий гарантирует, что GPU больше не использует пайплайны.
+    pub(crate) fn destroy(self, device: &ash::Device) {
+        for pipeline in [
+            self.opaque,
+            self.opaque_equal,
+            self.prepass,
+            self.mask,
+            self.blend,
+            self.overdraw,
+        ]
+        .into_iter()
+        .chain(self.wireframe)
+        {
+            // SAFETY: the caller guarantees that no command buffer uses these pipelines.
+            unsafe { device.destroy_pipeline(pipeline, None) };
+        }
+    }
+}
+
+/// Варианты встроенного шейдера деревьев.
+#[derive(Clone, Copy)]
+pub(crate) struct TreePipelines {
+    pub(crate) scene: MeshPipelines,
+    pub(crate) shadow: vk::Pipeline,
+    pub(crate) local_shadow: vk::Pipeline,
+}
+
+impl TreePipelines {
+    /// Вызывающий гарантирует, что GPU больше не использует пайплайны.
+    pub(crate) fn destroy(self, device: &ash::Device) {
+        self.scene.destroy(device);
+        for pipeline in [self.shadow, self.local_shadow] {
+            // SAFETY: the caller guarantees that no command buffer uses these pipelines.
+            unsafe { device.destroy_pipeline(pipeline, None) };
+        }
+    }
+}
+
+/// Вершинные атрибуты меш-шейдеров: `mesh.vert` и его вариант дерева читают одни локации.
+/// Локация 4 — три float в начале binding 1: позиция прошлого кадра или [`TreeVertex`].
+pub(crate) fn mesh_vertex_attributes() -> Vec<vk::VertexInputAttributeDescription> {
+    [
+        vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(std::mem::offset_of!(Vertex, position) as u32),
+        vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(std::mem::offset_of!(Vertex, normal) as u32),
+        vk::VertexInputAttributeDescription::default()
+            .location(2)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(std::mem::offset_of!(Vertex, uv) as u32),
+        vk::VertexInputAttributeDescription::default()
+            .location(3)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(std::mem::offset_of!(Vertex, color) as u32),
+        vk::VertexInputAttributeDescription::default()
+            .location(4)
+            .binding(1)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(std::mem::offset_of!(Vertex, position) as u32),
+        // Tangent — location 16, 17-й входной атрибут: нужен maxVertexInputAttributes ≥ 17.
+        vk::VertexInputAttributeDescription::default()
+            .location(16)
+            .binding(0)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(std::mem::offset_of!(Vertex, tangent) as u32),
+    ]
+    .into_iter()
+    .chain(instance_attributes(
+        MESH_INSTANCE_BINDING,
+        5,
+        MESH_INSTANCE_VECTORS,
+    ))
+    .collect()
+}
+
+/// Вершинный вход shadow-пайплайна; дерево добавляет поток [`TreeVertex`].
+pub(crate) fn shadow_vertex_input(
+    tree: bool,
+) -> (
+    Vec<vk::VertexInputBindingDescription>,
+    Vec<vk::VertexInputAttributeDescription>,
+) {
+    let mut bindings = vec![
         vk::VertexInputBindingDescription::default()
             .binding(0)
             .stride(size_of::<Vertex>() as u32)
@@ -138,7 +246,7 @@ pub(crate) fn create_shadow_graphics_pipeline(
         instance_binding(SHADOW_INSTANCE_BINDING),
     ];
     // Shadow читает только столбцы model в начале данных экземпляра.
-    let vertex_attributes = [
+    let mut attributes = [
         vk::VertexInputAttributeDescription::default()
             .location(0)
             .binding(0)
@@ -153,6 +261,44 @@ pub(crate) fn create_shadow_graphics_pipeline(
     .into_iter()
     .chain(instance_attributes(SHADOW_INSTANCE_BINDING, 2, 4))
     .collect::<Vec<_>>();
+    if tree {
+        bindings.push(
+            vk::VertexInputBindingDescription::default()
+                .binding(SHADOW_TREE_BINDING)
+                .stride(size_of::<TreeVertex>() as u32)
+                .input_rate(vk::VertexInputRate::VERTEX),
+        );
+        attributes.push(
+            vk::VertexInputAttributeDescription::default()
+                .location(6)
+                .binding(SHADOW_TREE_BINDING)
+                .format(vk::Format::R32G32B32_SFLOAT)
+                .offset(0),
+        );
+    }
+    (bindings, attributes)
+}
+
+pub(crate) fn create_shadow_graphics_pipeline(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    vertex_shader: &[u8],
+    tree: bool,
+) -> Result<vk::Pipeline, RenderError> {
+    let vertex_module = ShaderModule::new(device, vertex_shader)?;
+    let fragment_module = ShaderModule::new(device, SHADOW_FRAGMENT_SHADER)?;
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vertex_module.handle)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fragment_module.handle)
+            .name(c"main"),
+    ];
+    let (vertex_bindings, vertex_attributes) = shadow_vertex_input(tree);
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&vertex_bindings)
         .vertex_attribute_descriptions(&vertex_attributes);

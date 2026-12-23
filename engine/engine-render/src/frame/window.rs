@@ -61,7 +61,12 @@ impl Renderer {
             multiply_4x4(frame.camera.projection, frame.camera.view),
             frame.reset_history,
         );
-        let prepared = prepare_frame_with_temporal(frame, render_extent, Some(temporal_plan))?;
+        let previous_wind = self
+            .screen_temporal
+            .foliage
+            .previous_wind(temporal_plan.reset_history);
+        let prepared =
+            prepare_frame_with_temporal(frame, render_extent, Some(temporal_plan), previous_wind)?;
         let (environment_set, skybox) = self.environment_set_for(frame.environment)?;
         if self.output_extent.width == 0 || self.output_extent.height == 0 {
             self.screen_temporal.state.missed();
@@ -672,6 +677,7 @@ impl Renderer {
             let shadow = ShadowPass {
                 pipeline: shadow_pipeline,
                 local_pipeline: local_shadow_pipeline,
+                tree_pipelines: self.tree_pipelines,
                 pipeline_layout,
                 frame_set,
                 environment_set,
@@ -691,6 +697,7 @@ impl Renderer {
                 blend_pipeline,
                 overdraw_pipeline,
                 wireframe_pipeline: self.wireframe_pipeline,
+                tree_pipelines: self.tree_pipelines,
                 pipeline_layout,
                 frame_set,
                 cluster_pipeline,

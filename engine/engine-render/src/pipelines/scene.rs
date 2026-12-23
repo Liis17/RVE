@@ -1,5 +1,6 @@
 //! Конвейеры сцены: меши, surface-шейдеры, тени, skybox, кластеры и скиннинг.
 
+use super::MeshShaders;
 use crate::terrain_gpu::TerrainPipelines;
 use crate::*;
 
@@ -393,12 +394,70 @@ impl Renderer {
             .push_constant_ranges(&push_constant_ranges);
         // SAFETY: device selection checks the required push-constant range before device creation.
         self.pipeline_layout = Some(unsafe { device.create_pipeline_layout(&layout_info, None) }?);
+        let pipelines = self.build_mesh_pipelines(&MeshShaders {
+            vertex: MESH_VERTEX_SHADER,
+            opaque: MESH_OPAQUE_FRAGMENT_SHADER,
+            mask: MESH_MASK_FRAGMENT_SHADER,
+            blend: MESH_BLEND_FRAGMENT_SHADER,
+            second_stream_stride: size_of::<Vertex>(),
+        })?;
+        self.pipeline = Some(pipelines.opaque);
+        self.mask_pipeline = Some(pipelines.mask);
+        self.blend_pipeline = Some(pipelines.blend);
+        self.overdraw_pipeline = Some(pipelines.overdraw);
+        self.opaque_equal_pipeline = Some(pipelines.opaque_equal);
+        self.prepass_pipeline = Some(pipelines.prepass);
+        self.wireframe_pipeline = pipelines.wireframe;
+        Ok(())
+    }
 
-        let vertex_module = ShaderModule::new(&device, MESH_VERTEX_SHADER)?;
-        let opaque_module = ShaderModule::new(&device, MESH_OPAQUE_FRAGMENT_SHADER)?;
-        let mask_module = ShaderModule::new(&device, MESH_MASK_FRAGMENT_SHADER)?;
-        let blend_module = ShaderModule::new(&device, MESH_BLEND_FRAGMENT_SHADER)?;
-        let wireframe_module = ShaderModule::new(&device, WIREFRAME_FRAGMENT_SHADER)?;
+    /// Пайплайны шейдера деревьев. Создаются вместе с первым мешем дерева, а не в кадре:
+    /// проект без деревьев за них не платит.
+    pub(crate) fn ensure_tree_pipelines(&mut self) -> Result<(), RenderError> {
+        if self.tree_pipelines.is_some() {
+            return Ok(());
+        }
+        let device = self.device()?;
+        let cache = self.pipeline_cache()?;
+        let layout = self
+            .pipeline_layout
+            .ok_or(RenderError::InvalidState("pipeline layout отсутствует"))?;
+        let scene = self.build_mesh_pipelines(&MeshShaders {
+            vertex: TREE_VERTEX_SHADER,
+            opaque: TREE_OPAQUE_FRAGMENT_SHADER,
+            mask: TREE_MASK_FRAGMENT_SHADER,
+            blend: TREE_BLEND_FRAGMENT_SHADER,
+            second_stream_stride: size_of::<TreeVertex>(),
+        })?;
+        let shadow = |shader| create_shadow_graphics_pipeline(device, cache, layout, shader, true);
+        let shadows = shadow(TREE_SHADOW_VERTEX_SHADER).and_then(|sun| {
+            shadow(TREE_LOCAL_SHADOW_VERTEX_SHADER)
+                .map(|local| (sun, local))
+                .inspect_err(|_| {
+                    // SAFETY: the pipeline was created above and never used.
+                    unsafe { device.destroy_pipeline(sun, None) };
+                })
+        });
+        let (shadow, local_shadow) = shadows.inspect_err(|_| scene.destroy(device))?;
+        self.tree_pipelines = Some(TreePipelines {
+            scene,
+            shadow,
+            local_shadow,
+        });
+        Ok(())
+    }
+
+    /// Собирает варианты одного меш-шейдера для всех проходов сцены.
+    fn build_mesh_pipelines(
+        &self,
+        shaders: &MeshShaders<'_>,
+    ) -> Result<MeshPipelines, RenderError> {
+        let device = self.device()?;
+        let vertex_module = ShaderModule::new(device, shaders.vertex)?;
+        let opaque_module = ShaderModule::new(device, shaders.opaque)?;
+        let mask_module = ShaderModule::new(device, shaders.mask)?;
+        let blend_module = ShaderModule::new(device, shaders.blend)?;
+        let wireframe_module = ShaderModule::new(device, WIREFRAME_FRAGMENT_SHADER)?;
         let vertex_stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vertex_module.handle)
@@ -432,6 +491,7 @@ impl Renderer {
                 .name(c"main"),
         ];
         // Binding 1 — позиции прошлого кадра для motion vectors; статический меш подаёт тот же буфер.
+        // У дерева здесь данные ветра.
         let vertex_bindings = [
             vk::VertexInputBindingDescription::default()
                 .binding(0)
@@ -439,50 +499,11 @@ impl Renderer {
                 .input_rate(vk::VertexInputRate::VERTEX),
             vk::VertexInputBindingDescription::default()
                 .binding(1)
-                .stride(size_of::<Vertex>() as u32)
+                .stride(shaders.second_stream_stride as u32)
                 .input_rate(vk::VertexInputRate::VERTEX),
             instance_binding(MESH_INSTANCE_BINDING),
         ];
-        let vertex_attributes = [
-            vk::VertexInputAttributeDescription::default()
-                .location(0)
-                .binding(0)
-                .format(vk::Format::R32G32B32_SFLOAT)
-                .offset(std::mem::offset_of!(Vertex, position) as u32),
-            vk::VertexInputAttributeDescription::default()
-                .location(1)
-                .binding(0)
-                .format(vk::Format::R32G32B32_SFLOAT)
-                .offset(std::mem::offset_of!(Vertex, normal) as u32),
-            vk::VertexInputAttributeDescription::default()
-                .location(2)
-                .binding(0)
-                .format(vk::Format::R32G32_SFLOAT)
-                .offset(std::mem::offset_of!(Vertex, uv) as u32),
-            vk::VertexInputAttributeDescription::default()
-                .location(3)
-                .binding(0)
-                .format(vk::Format::R32G32B32_SFLOAT)
-                .offset(std::mem::offset_of!(Vertex, color) as u32),
-            vk::VertexInputAttributeDescription::default()
-                .location(4)
-                .binding(1)
-                .format(vk::Format::R32G32B32_SFLOAT)
-                .offset(std::mem::offset_of!(Vertex, position) as u32),
-            // Tangent — location 16, 17-й входной атрибут: нужен maxVertexInputAttributes ≥ 17.
-            vk::VertexInputAttributeDescription::default()
-                .location(16)
-                .binding(0)
-                .format(vk::Format::R32G32B32A32_SFLOAT)
-                .offset(std::mem::offset_of!(Vertex, tangent) as u32),
-        ]
-        .into_iter()
-        .chain(instance_attributes(
-            MESH_INSTANCE_BINDING,
-            5,
-            MESH_INSTANCE_VECTORS,
-        ))
-        .collect::<Vec<_>>();
+        let vertex_attributes = mesh_vertex_attributes();
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&vertex_bindings)
             .vertex_attribute_descriptions(&vertex_attributes);
@@ -703,12 +724,15 @@ impl Renderer {
                 "mesh pipelines не созданы полностью",
             ));
         }
-        self.pipeline = Some(pipelines.remove(0));
-        self.mask_pipeline = Some(pipelines.remove(0));
-        self.blend_pipeline = Some(pipelines.remove(0));
-        self.overdraw_pipeline = Some(pipelines.remove(0));
-        self.opaque_equal_pipeline = Some(pipelines.remove(0));
-        self.prepass_pipeline = Some(pipelines.remove(0));
+        let mut created = MeshPipelines {
+            opaque: pipelines.remove(0),
+            mask: pipelines.remove(0),
+            blend: pipelines.remove(0),
+            overdraw: pipelines.remove(0),
+            opaque_equal: pipelines.remove(0),
+            prepass: pipelines.remove(0),
+            wireframe: None,
+        };
         if self.capabilities.wireframe {
             let wireframe_info = [vk::GraphicsPipelineCreateInfo::default()
                 .stages(&wireframe_stages)
@@ -732,15 +756,17 @@ impl Renderer {
                         // SAFETY: these partial pipeline handles were returned by this device.
                         unsafe { device.destroy_pipeline(pipeline, None) };
                     }
+                    created.destroy(device);
                     return Err(RenderError::Vulkan(error));
                 }
             };
-            self.wireframe_pipeline = wireframe_pipelines.pop();
-            if self.wireframe_pipeline.is_none() {
+            created.wireframe = wireframe_pipelines.pop();
+            if created.wireframe.is_none() {
+                created.destroy(device);
                 return Err(RenderError::InvalidState("wireframe pipeline не создан"));
             }
         }
-        Ok(())
+        Ok(created)
     }
 
     pub(crate) fn create_surface_pipelines(
@@ -997,6 +1023,7 @@ impl Renderer {
             cache,
             layout,
             SHADOW_VERTEX_SHADER,
+            false,
         )?);
         Ok(())
     }
@@ -1012,6 +1039,7 @@ impl Renderer {
             cache,
             layout,
             LOCAL_SHADOW_VERTEX_SHADER,
+            false,
         )?);
         Ok(())
     }

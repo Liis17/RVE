@@ -35,6 +35,14 @@ pub fn prepare_type(
             let path = VirtualPath::parse(ty.model.as_deref().ok_or("missing foliage model")?)
                 .map_err(|error| error.to_string())?;
             let path = path.as_str();
+            if path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("rvetree"))
+            {
+                return Err(format!(
+                    "{path}: use a Mesh Renderer for .rvetree, terrain foliage requires FBX"
+                ));
+            }
             let model = match set.models.get(path) {
                 Some(model) => model.clone(),
                 None => load_model(path)?,

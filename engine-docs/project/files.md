@@ -30,6 +30,8 @@ scripts/jump.lua
 
 New Project supplies `Assets/scenes/main.rvescene`, `Assets/models/cube.fbx`, `Assets/cameras/default.camerasettings`, `Assets/cameras/default.postprocess` and `Assets/scripts/jump.lua`. The Rust crate has `Scripts/Cargo.toml` and `Scripts/src/lib.rs`. A project using `HeavyScripts/` instead sets `heavy_scripts = "HeavyScripts"`. This is a disk directory relative to the project. Generated files include `.rve/sdk/rve-sdk/`, `.rve/target/`, `.rve/cargo-home/` and model and acoustics caches.
 
+[Tree models](../rendering/trees.md) use `.rvetree` files under `Assets/`. Reference them as models in a Mesh Renderer. The build includes their external PNG dependencies.
+
 ### `[[prefabs]]`
 
 | Key | Type | Default | Meaning and validation (invalid values reject the file) |

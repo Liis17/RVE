@@ -476,6 +476,8 @@ pub(crate) struct MeshBuffers {
     pub(crate) upload_serial: u64,
     /// Веса костей; `Some` только у мешей, созданных через `create_skinned_mesh`.
     pub(crate) skin: Option<skin::SkinnedMesh>,
+    /// Данные ветра [`TreeVertex`]; `Some` только у мешей, созданных через `create_tree_mesh`.
+    pub(crate) tree: Option<DeviceBuffer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -896,6 +898,8 @@ impl UploadBatch {
             .map_or(self.command_buffer, |transfer| transfer.command_buffer)
     }
 
+    /// `tree` — буфер данных ветра и его размер; в staging они лежат сразу за вершинами.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_mesh_copies(
         &self,
         vertex_buffer: &DeviceBuffer,
@@ -904,6 +908,7 @@ impl UploadBatch {
         vertex_size: usize,
         index_size: usize,
         skinned: bool,
+        tree: Option<(&DeviceBuffer, usize)>,
     ) {
         let copy_buffer = self.copy_command_buffer();
         let vertex_regions = [vk::BufferCopy2::default()
@@ -926,15 +931,32 @@ impl UploadBatch {
             .regions(&index_regions);
         // SAFETY: source and destination ranges were allocated for these exact byte counts.
         unsafe { self.device.cmd_copy_buffer2(copy_buffer, &index_copy) };
-        let mut releases = Vec::with_capacity(2);
-        let mut acquires = Vec::with_capacity(2);
-        for barrier in mesh_upload_barriers(
+        let barriers = mesh_upload_barriers(
             vertex_buffer.buffer,
             vertex_size,
             index_buffer.buffer,
             index_size,
             skinned,
-        ) {
+        );
+        let tree_barrier = tree.map(|(buffer, size)| {
+            let regions = [vk::BufferCopy2::default()
+                .src_offset((layout.vertex_offset + vertex_size) as vk::DeviceSize)
+                .dst_offset(0)
+                .size(size as vk::DeviceSize)];
+            let copy = vk::CopyBufferInfo2::default()
+                .src_buffer(self.staging.buffer)
+                .dst_buffer(buffer.buffer)
+                .regions(&regions);
+            // SAFETY: source and destination ranges were allocated for these exact byte counts.
+            unsafe { self.device.cmd_copy_buffer2(copy_buffer, &copy) };
+            // Второй вершинный поток читает та же стадия, что и вершины.
+            barriers[0]
+                .buffer(buffer.buffer)
+                .size(size as vk::DeviceSize)
+        });
+        let mut releases = Vec::with_capacity(3);
+        let mut acquires = Vec::with_capacity(3);
+        for barrier in barriers.into_iter().chain(tree_barrier) {
             let (release, acquire) = split_buffer_barrier(barrier, self.ownership);
             releases.extend(release);
             acquires.push(acquire);
@@ -1089,6 +1111,11 @@ pub(crate) fn overlay_vertex_bytes(vertices: &[OverlayVertex]) -> &[u8] {
 
 pub(crate) fn vertex_bytes(vertices: &[Vertex]) -> &[u8] {
     // SAFETY: Vertex is repr(C) and consists only of f32 fields without padding.
+    unsafe { std::slice::from_raw_parts(vertices.as_ptr().cast(), size_of_val(vertices)) }
+}
+
+pub(crate) fn tree_vertex_bytes(vertices: &[TreeVertex]) -> &[u8] {
+    // SAFETY: TreeVertex is repr(C) and consists only of f32 fields without padding.
     unsafe { std::slice::from_raw_parts(vertices.as_ptr().cast(), size_of_val(vertices)) }
 }
 

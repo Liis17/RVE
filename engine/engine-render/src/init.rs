@@ -45,6 +45,7 @@ impl Renderer {
             skybox_pipeline: None,
             shadow_pipeline: None,
             local_shadow_pipeline: None,
+            tree_pipelines: None,
             cluster_pipeline: None,
             cluster_pipeline_layout: None,
             skin_set_layout: None,

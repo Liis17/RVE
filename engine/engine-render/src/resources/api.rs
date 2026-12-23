@@ -10,7 +10,22 @@ impl Renderer {
         vertices: &[Vertex],
         indices: &[u32],
     ) -> Result<MeshId, RenderError> {
-        self.create_mesh_inner(vertices, indices, false)
+        self.create_mesh_inner(vertices, indices, false, None)
+    }
+
+    /// Меш дерева: как [`Renderer::create_mesh`], плюс данные ветра на каждую вершину.
+    /// С материалом, у которого задан [`Material::tree`], его качает [`Frame::wind`]; с другим
+    /// материалом меш статичен. Первый вызов создаёт пайплайны шейдера деревьев.
+    pub fn create_tree_mesh(
+        &mut self,
+        vertices: &[Vertex],
+        tree: &[TreeVertex],
+        indices: &[u32],
+    ) -> Result<MeshId, RenderError> {
+        validate_mesh(vertices.len(), indices)?;
+        validate_tree_vertices(vertices.len(), tree)?;
+        self.ensure_tree_pipelines()?;
+        self.create_mesh_inner(vertices, indices, false, Some(tree))
     }
 
     /// Меш для skinning: вершины читает compute, поэтому буфер доступен как storage.
@@ -19,7 +34,7 @@ impl Renderer {
         vertices: &[Vertex],
         indices: &[u32],
     ) -> Result<MeshId, RenderError> {
-        self.create_mesh_inner(vertices, indices, true)
+        self.create_mesh_inner(vertices, indices, true, None)
     }
 
     pub(crate) fn create_mesh_inner(
@@ -27,22 +42,24 @@ impl Renderer {
         vertices: &[Vertex],
         indices: &[u32],
         skinned: bool,
+        tree: Option<&[TreeVertex]>,
     ) -> Result<MeshId, RenderError> {
         validate_mesh(vertices.len(), indices)?;
         let instance = self.instance()?.clone();
         let device = self.device()?.clone();
-        let bounds = LocalBounds::from_vertices(vertices);
+        let bounds = match tree {
+            Some(tree) => tree::wind_bounds(vertices, tree),
+            None => LocalBounds::from_vertices(vertices),
+        };
         let vertex_data = vertex_bytes(vertices);
+        // Данные ветра идут в staging сразу за вершинами, но копируются в свой буфер.
+        let tree_data = tree.map_or(&[][..], tree_vertex_bytes);
+        let vertex_size = vertex_data.len() + tree_data.len();
         let index_data = index_bytes(indices);
-        let layout = mesh_upload_layout(
-            0,
-            vertex_data.len(),
-            index_data.len(),
-            self.upload_alignment,
-        )
-        .ok_or(RenderError::InvalidMesh(
-            "размер меша переполняет диапазон буфера",
-        ))?;
+        let layout = mesh_upload_layout(0, vertex_size, index_data.len(), self.upload_alignment)
+            .ok_or(RenderError::InvalidMesh(
+                "размер меша переполняет диапазон буфера",
+            ))?;
         let capacity = upload_batch_capacity(layout.end, self.upload_alignment).ok_or(
             RenderError::InvalidMesh("размер меша переполняет диапазон буфера"),
         )?;
@@ -50,7 +67,7 @@ impl Renderer {
             batch.oversized
                 || upload_batch_flush_required(
                     batch.cursor,
-                    vertex_data.len(),
+                    vertex_size,
                     index_data.len(),
                     self.upload_alignment,
                     batch.capacity,
@@ -82,7 +99,7 @@ impl Renderer {
             .ok_or(RenderError::InvalidState("upload batch отсутствует"))?;
         let layout = mesh_upload_layout(
             batch.cursor,
-            vertex_data.len(),
+            vertex_size,
             index_data.len(),
             self.upload_alignment,
         )
@@ -110,7 +127,21 @@ impl Renderer {
             vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             index_data.len(),
         )?;
+        let tree_buffer = tree
+            .map(|_| {
+                DeviceBuffer::new(
+                    &instance,
+                    &device,
+                    self.physical_device,
+                    vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    tree_data.len(),
+                )
+            })
+            .transpose()?;
         batch.staging.write_at(layout.vertex_offset, vertex_data)?;
+        batch
+            .staging
+            .write_at(layout.vertex_offset + vertex_data.len(), tree_data)?;
         batch.staging.write_at(layout.index_offset, index_data)?;
         batch.record_mesh_copies(
             &vertex_buffer,
@@ -119,6 +150,7 @@ impl Renderer {
             vertex_data.len(),
             index_data.len(),
             skinned,
+            tree_buffer.as_ref().map(|buffer| (buffer, tree_data.len())),
         );
         batch.cursor = layout.end;
         let upload_serial = batch.serial;
@@ -129,6 +161,7 @@ impl Renderer {
             bounds,
             upload_serial,
             skin: None,
+            tree: tree_buffer,
         }));
         Ok(MeshId(self.meshes.len() - 1))
     }
@@ -291,6 +324,15 @@ impl Renderer {
                         .unwrap_or(material.ripple_strength)
                         > 0.0
             })
+        })
+    }
+
+    /// Есть ли среди вызовов деревья, которые двигает ветер. Нужен превью, которые рисуются по
+    /// запросу.
+    pub fn draws_have_trees(&self, draws: &[DrawCommand]) -> bool {
+        draws.iter().any(|draw| {
+            crate::passes::material_for_draw(&self.materials, draw)
+                .is_some_and(|material| material.tree && material.shader.is_none())
         })
     }
 

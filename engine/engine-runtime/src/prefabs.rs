@@ -14,16 +14,17 @@ use crate::scene::{
     ResolvedMaterial, available_height, load_prefab_template, model_geometry, normal_texture_role,
     prepare_template, resolve_material, resolve_material_asset,
 };
-use engine_assets::{Assets, Model, ModelMaterial, TextureData};
+use engine_assets::{Assets, Model, ModelMaterial, ModelMesh, TextureData};
 use engine_files::VirtualPath;
 use engine_physics::ModelGeometry;
 use engine_render::{
     MaterialId, MeshId, NormalMipChain, ParticleEmitterDesc, RenderError, Renderer, ShaderId,
-    SurfaceShaderSource, TextureColorSpace, TextureId, TextureRole, Vertex,
+    SurfaceShaderSource, TextureColorSpace, TextureId, TextureRole,
 };
 use engine_resources::ResourceHandle;
 use engine_scene::ObjectHandle;
 use engine_scene::{MIX_SNAPSHOT_EXTENSION, PrefabTemplate, SoundEventCatalog};
+use engine_scene_render::create_model_mesh;
 use flume::{Receiver, Sender};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
@@ -199,11 +200,7 @@ pub(crate) trait GpuResources {
     type Material: Copy + Eq + Hash + Debug;
     type Shader: Copy + Eq + Hash + Debug;
 
-    fn create_mesh(
-        &mut self,
-        vertices: &[Vertex],
-        indices: &[u32],
-    ) -> Result<Self::Mesh, RenderError>;
+    fn create_mesh(&mut self, mesh: &ModelMesh) -> Result<Self::Mesh, RenderError>;
     fn create_texture(
         &mut self,
         texture: &TextureData,
@@ -238,8 +235,8 @@ impl GpuResources for Renderer {
     type Material = MaterialId;
     type Shader = ShaderId;
 
-    fn create_mesh(&mut self, vertices: &[Vertex], indices: &[u32]) -> Result<MeshId, RenderError> {
-        Renderer::create_mesh(self, vertices, indices)
+    fn create_mesh(&mut self, mesh: &ModelMesh) -> Result<MeshId, RenderError> {
+        create_model_mesh(self, mesh)
     }
 
     fn create_texture(
@@ -299,6 +296,7 @@ impl GpuResources for Renderer {
                 ripple_strength: resolved.ripple_strength,
                 normal_scale: resolved.normal_scale,
                 occlusion_strength: resolved.occlusion_strength,
+                tree: resolved.tree,
             },
         )
     }
@@ -589,8 +587,7 @@ impl<G: GpuResources> PrefabGpu<G> {
                             "CPU-модель отсутствует в таблице подготовленных ресурсов",
                         ))?;
                 let mesh = &model_cpu.meshes[index];
-                let vertices = gpu_vertices(mesh);
-                let mesh_id = gpu.create_mesh(&vertices, &mesh.indices)?;
+                let mesh_id = gpu.create_mesh(mesh)?;
                 let resolved = resolve_material(&mesh.material, None, None);
                 let sources = TextureSources {
                     model_path: &model,
@@ -1115,19 +1112,6 @@ struct TextureSources<'a> {
     chains: &'a NormalChains,
 }
 
-fn gpu_vertices(mesh: &engine_assets::ModelMesh) -> Vec<Vertex> {
-    mesh.vertices
-        .iter()
-        .map(|vertex| Vertex {
-            position: vertex.position,
-            normal: vertex.normal,
-            uv: vertex.uv,
-            color: [1.0; 3],
-            tangent: vertex.tangent,
-        })
-        .collect()
-}
-
 fn report(result: Result<(), RenderError>) {
     if let Err(error) = result {
         log::warn!("освобождение GPU-ресурса префаба: {error}");
@@ -1546,7 +1530,7 @@ mod tests {
         type Material = u32;
         type Shader = u32;
 
-        fn create_mesh(&mut self, _: &[Vertex], _: &[u32]) -> Result<u32, RenderError> {
+        fn create_mesh(&mut self, _: &ModelMesh) -> Result<u32, RenderError> {
             self.created += 1;
             Ok(self.id())
         }
@@ -1645,6 +1629,7 @@ mod tests {
                     ],
                     indices: vec![0, 1, 2],
                     skin: None,
+                    tree: None,
                     material: ModelMaterial {
                         base_color: [1.0; 3],
                         metallic: 0.0,
@@ -1660,6 +1645,7 @@ mod tests {
                         occlusion_texture: None,
                         normal_scale: 1.0,
                         occlusion_strength: 1.0,
+                        tree: None,
                     },
                 })
                 .collect(),

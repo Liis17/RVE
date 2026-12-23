@@ -58,6 +58,8 @@ pub enum Action {
     SaveAs,
     BakeAcoustics,
     CancelAcousticBake,
+    /// Файл ресурса записан редактором: сцена обновляется, не дожидаясь watcher.
+    AssetSaved(String),
     /// Acoustic material was saved and may invalidate a scene bake.
     AcousticMaterialSaved(String),
     /// Сохранить в явно заданный путь без системного диалога.
@@ -314,6 +316,15 @@ pub struct EditorState {
     pub pad_preset: Option<crate::pad_preset_edit::PadPresetDocument>,
     /// Показать окно Pad Presets на следующем кадре.
     pub pad_preset_requested: bool,
+    /// Дерево, открытое в окне Tree Generator.
+    pub tree_document: Option<crate::tree_edit::TreeDocument>,
+    /// Дерево, которое откроется после вопроса о несохранённых правках текущего.
+    pub tree_pending_path: Option<String>,
+    /// Показать окно Tree Generator на следующем кадре.
+    pub tree_editor_requested: bool,
+    /// Фокус в окне Tree Generator: его горячие клавиши важнее команд сцены.
+    pub tree_editor_active: bool,
+    pub tree_preview: crate::tree_edit::TreePreview,
     pub pad_test: PadTestSettings,
     pub pad_wizard: Option<crate::pad_preset_edit::Wizard>,
     /// Тест пресета вне in-process Play держит сессию бэкенда: пады зарегистрированы, опрос идёт
@@ -498,6 +509,11 @@ impl EditorState {
             gamepads: None,
             pad_preset: None,
             pad_preset_requested: false,
+            tree_document: None,
+            tree_pending_path: None,
+            tree_editor_requested: false,
+            tree_editor_active: false,
+            tree_preview: Default::default(),
             pad_test: PadTestSettings::default(),
             pad_wizard: None,
             pad_test_session: false,
@@ -1079,6 +1095,9 @@ impl EditorState {
         self.stop_pad_preset_test();
         self.steam_draft = None;
         self.pad_preset = None;
+        self.tree_document = None;
+        self.tree_pending_path = None;
+        self.tree_preview.clear();
         self.materials = MaterialLibrary::default();
         self.inspected_asset = None;
         self.material_preview_asset = None;
@@ -1094,11 +1113,15 @@ impl EditorState {
         self.player_build_modal_open() || self.terrain_generate.modal_open()
     }
 
-    /// Есть ли несохранённые правки сцены или списка тяжёлых префабов.
+    /// Есть ли несохранённые правки сцены, UI-документа, дерева или списка тяжёлых префабов.
     pub fn has_unsaved_changes(&self) -> bool {
         self.ui_document
             .as_ref()
             .is_some_and(crate::ui_editor::CanvasEditor::is_dirty)
+            || self
+                .tree_document
+                .as_ref()
+                .is_some_and(crate::tree_edit::TreeDocument::is_dirty)
             || self.scene.as_ref().is_some_and(EditorScene::is_dirty)
             || self
                 .project_prefabs
@@ -1112,6 +1135,13 @@ impl EditorState {
             && editor.is_dirty()
         {
             editor.save(project)?;
+        }
+        if self
+            .tree_document
+            .as_ref()
+            .is_some_and(crate::tree_edit::TreeDocument::is_dirty)
+        {
+            crate::tree_edit::save(self)?;
         }
         match self.project_prefabs.as_mut() {
             Some(prefabs) if prefabs.is_dirty() => prefabs.save(),
@@ -1214,7 +1244,7 @@ impl EditorState {
         }
         if !matches!(asset_kind, AssetKind::Model | AssetKind::Prefab) {
             self.log.error(format!(
-                "{path}: на сцену можно перетащить только .fbx, .rveprefab или .rveterrain"
+                "{path}: на сцену можно перетащить только .fbx, .rvetree, .rveprefab или .rveterrain"
             ));
             return;
         }

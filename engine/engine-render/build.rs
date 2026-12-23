@@ -156,6 +156,12 @@ const SHADERS: &[ShaderBuild] = &[
     ),
     ("mesh.vert", naga::ShaderStage::Vertex, &[], "mesh.vert.spv"),
     (
+        "mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("TREE", "1")],
+        "mesh.tree.vert.spv",
+    ),
+    (
         "terrain.vert",
         naga::ShaderStage::Vertex,
         &[],
@@ -198,6 +204,24 @@ const SHADERS: &[ShaderBuild] = &[
         "mesh.frag.blend.spv",
     ),
     (
+        "mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("TREE", "1")],
+        "mesh.frag.tree.opaque.spv",
+    ),
+    (
+        "mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("TREE", "1"), ("ALPHA_MASK", "1"), ("NO_SCREEN_AO", "1")],
+        "mesh.frag.tree.mask.spv",
+    ),
+    (
+        "mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("TREE", "1"), ("ALPHA_BLEND", "1"), ("NO_SCREEN_AO", "1")],
+        "mesh.frag.tree.blend.spv",
+    ),
+    (
         "wireframe.frag",
         naga::ShaderStage::Fragment,
         &[],
@@ -214,6 +238,18 @@ const SHADERS: &[ShaderBuild] = &[
         naga::ShaderStage::Vertex,
         &[("LOCAL_SHADOW", "1")],
         "shadow.local.vert.spv",
+    ),
+    (
+        "shadow.vert",
+        naga::ShaderStage::Vertex,
+        &[("TREE", "1")],
+        "shadow.tree.vert.spv",
+    ),
+    (
+        "shadow.vert",
+        naga::ShaderStage::Vertex,
+        &[("TREE", "1"), ("LOCAL_SHADOW", "1")],
+        "shadow.tree.local.vert.spv",
     ),
     (
         "shadow.frag",
@@ -485,6 +521,11 @@ fn main() {
         } else {
             source
         };
+        println!("cargo::rerun-if-changed=shaders/tree_wind.glsl");
+        let source = source.replace(
+            "// TREE_WIND_SHARED",
+            &fs::read_to_string("shaders/tree_wind.glsl").expect("tree wind"),
+        );
         println!("cargo::rerun-if-changed=shaders/scene_wind.glsl");
         let source = source.replace(
             "// SCENE_WIND_SHARED",

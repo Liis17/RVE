@@ -2538,7 +2538,7 @@ fn rasterization_state_uses_material_sidedness_and_model_determinant() {
 }
 
 #[test]
-fn material_uniforms_pack_five_std140_vec4s_with_declared_offsets() {
+fn material_uniforms_pack_six_std140_vec4s_with_declared_offsets() {
     let material = Material {
         base_color: [0.2, 0.4, 0.8],
         metallic: 0.3,
@@ -2551,12 +2551,12 @@ fn material_uniforms_pack_five_std140_vec4s_with_declared_offsets() {
         occlusion_strength: 0.7,
         ..Material::default()
     };
-    assert_eq!(MATERIAL_UNIFORMS_SIZE, 80);
+    assert_eq!(MATERIAL_UNIFORMS_SIZE, 96);
     assert_eq!(
         floats(&material_uniform_bytes(&material)),
         [
             0.2, 0.4, 0.8, 1.0, 0.3, 0.7, 1.5, 1.0, 2.0, 3.0, 4.0, 0.0, 0.6, 0.25, 1.0, 0.7, 0.0,
-            0.0, 0.0, 0.0
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         ]
     );
     assert_eq!(
@@ -2859,11 +2859,23 @@ fn surface_pipeline_selection_covers_prepass_and_builtin_debug_draws() {
     let shader = ShaderId(4);
     let custom = Some(shader);
     assert_eq!(
-        select_pipeline_choice(None, AlphaMode::Opaque, DrawPass::OpaqueAndMask, false),
+        select_pipeline_choice(
+            None,
+            false,
+            AlphaMode::Opaque,
+            DrawPass::OpaqueAndMask,
+            false
+        ),
         Some(PipelineChoice::Builtin(DrawPipeline::Opaque))
     );
     assert_eq!(
-        select_pipeline_choice(custom, AlphaMode::Opaque, DrawPass::OpaqueAndMask, true),
+        select_pipeline_choice(
+            custom,
+            false,
+            AlphaMode::Opaque,
+            DrawPass::OpaqueAndMask,
+            true
+        ),
         Some(PipelineChoice::Surface(
             shader,
             SurfacePipelineVariant::OpaqueAfterPrepass
@@ -2872,6 +2884,7 @@ fn surface_pipeline_selection_covers_prepass_and_builtin_debug_draws() {
     assert_eq!(
         select_pipeline_choice(
             custom,
+            false,
             AlphaMode::Mask { cutoff: 0.5 },
             DrawPass::OpaqueAndMask,
             true
@@ -2882,18 +2895,18 @@ fn surface_pipeline_selection_covers_prepass_and_builtin_debug_draws() {
         ))
     );
     assert_eq!(
-        select_pipeline_choice(custom, AlphaMode::Blend, DrawPass::Blend, false),
+        select_pipeline_choice(custom, false, AlphaMode::Blend, DrawPass::Blend, false),
         Some(PipelineChoice::Surface(
             shader,
             SurfacePipelineVariant::Blend
         ))
     );
     assert_eq!(
-        select_pipeline_choice(custom, AlphaMode::Opaque, DrawPass::Wireframe, false),
+        select_pipeline_choice(custom, false, AlphaMode::Opaque, DrawPass::Wireframe, false),
         Some(PipelineChoice::Builtin(DrawPipeline::Wireframe))
     );
     assert_eq!(
-        select_pipeline_choice(custom, AlphaMode::Blend, DrawPass::Prepass, false),
+        select_pipeline_choice(custom, false, AlphaMode::Blend, DrawPass::Prepass, false),
         None
     );
 }
@@ -3424,7 +3437,7 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
         joint_palettes: &[],
     };
     let values = floats(&frame_uniform_bytes(&frame).unwrap());
-    assert_eq!(FRAME_UNIFORMS_SIZE, 736);
+    assert_eq!(FRAME_UNIFORMS_SIZE, 800);
     let view_projection = perspective_projection();
     assert_eq!(&values[0..16], view_projection.as_flattened());
     assert_eq!(
@@ -3469,6 +3482,8 @@ fn frame_uniforms_pack_cascade_matrices_and_light_at_std140_offsets() {
         assert_eq!(&uploaded[..180], &values[..180]);
         assert!((uploaded[180] - phase).abs() < 1e-6);
         assert_eq!(&uploaded[181..184], &[0.0; 3]);
+        // Без прошлого кадра вида ветер деревьев не создаёт скорости.
+        assert_eq!(&uploaded[184..192], &uploaded[192..200]);
     }
 
     let normals = Frame {
@@ -3536,6 +3551,12 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
 
         joint_palettes: &[],
     };
+    let previous_wind = super::Wind {
+        direction: 90.0,
+        strength: 3.0,
+        gust_strength: 0.5,
+        gust_frequency: 0.25,
+    };
     let uniforms = super::prepare_frame_with_temporal(
         &frame,
         vk::Extent2D {
@@ -3543,10 +3564,17 @@ fn temporal_frame_uniforms_pack_previous_unjittered_view_and_render_parameters()
             height: 360,
         },
         Some(plan),
+        Some((previous_wind, 32.0)),
     )
     .unwrap()
     .uniforms;
     let values = floats(&uniforms);
+    // Текущий ветер — штиль, прошлый кадр вида сохраняет свой.
+    assert_eq!(values[186], 0.0);
+    assert_eq!(
+        &values[192..200],
+        super::tree::wind_uniform(previous_wind, 32.0)
+    );
     assert_eq!(&values[0..16], current.as_flattened());
     assert_eq!(&values[160..176], previous.as_flattened());
     assert_eq!(

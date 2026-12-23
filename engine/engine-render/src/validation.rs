@@ -20,6 +20,27 @@ pub(crate) fn validate_mesh(vertex_count: usize, indices: &[u32]) -> Result<(), 
     Ok(())
 }
 
+/// Проверяет данные ветра: по одной записи на вершину меша, смещения конечны и неотрицательны.
+pub(crate) fn validate_tree_vertices(
+    vertex_count: usize,
+    tree: &[TreeVertex],
+) -> Result<(), RenderError> {
+    if tree.len() != vertex_count {
+        return Err(RenderError::InvalidMesh(
+            "число записей ветра дерева должно совпадать с числом вершин",
+        ));
+    }
+    let valid_reach = |value: f32| value.is_finite() && value >= 0.0;
+    if !tree.iter().all(|vertex| {
+        valid_reach(vertex.bend) && valid_reach(vertex.flutter) && vertex.phase.is_finite()
+    }) {
+        return Err(RenderError::InvalidMesh(
+            "bend и flutter дерева должны быть конечными и >= 0, phase — конечной",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_draws<M, T>(
     draws: &[DrawCommand],
     meshes: &[Option<M>],
@@ -58,6 +79,14 @@ pub(crate) fn validate_material(
     {
         return Err(RenderError::InvalidMaterial(
             "факторы должны быть конечными; base_color/metallic/roughness/opacity/occlusion_strength — в [0, 1]".to_owned(),
+        ));
+    }
+    if material
+        .tree
+        .is_some_and(|tree| !valid_factor(tree.translucency))
+    {
+        return Err(RenderError::InvalidMaterial(
+            "tree.translucency должен быть конечным и находиться в диапазоне [0, 1]".to_owned(),
         ));
     }
     if !material.wetness.is_finite() {

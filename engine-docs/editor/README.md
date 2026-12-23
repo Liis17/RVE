@@ -10,6 +10,7 @@ Project files are shared. Layout and editor preferences belong to the current us
 
 ### Workflow guides
 
+- [Tree Generator](tree-generator.md) creates and previews procedural tree models.
 - [Editor workspace](overview.md) — Launch options, exit codes and workspace tour.
 - [Projects and assets](projects.md) — Create, repair and reopen games, import assets and recover scenes.
 - [Scene editing and Inspector](scene-editing.md) — Hierarchy, Inspector, transforms, script bindings and undo.

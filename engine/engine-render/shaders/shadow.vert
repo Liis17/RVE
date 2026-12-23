@@ -7,6 +7,10 @@ layout(location = 2) in vec4 in_model_0;
 layout(location = 3) in vec4 in_model_1;
 layout(location = 4) in vec4 in_model_2;
 layout(location = 5) in vec4 in_model_3;
+#ifdef TREE
+// Изгиб, трепет и фаза вершины дерева: binding 2.
+layout(location = 6) in vec3 in_tree;
+#endif
 layout(location = 0) out vec2 out_uv;
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
@@ -25,7 +29,18 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 cluster_params;
     mat4 previous_view_projection;
     vec4 render_params;
+#ifdef TREE
+    vec4 water_time;
+    vec4 wind;
+    vec4 wind_time;
+    vec4 previous_wind;
+    vec4 previous_wind_time;
+#endif
 } frame;
+
+#ifdef TREE
+// TREE_WIND_SHARED
+#endif
 
 #ifdef LOCAL_SHADOW
 layout(set = 0, binding = 6, std430) readonly buffer LocalShadowMatrixBuffer {
@@ -40,8 +55,14 @@ layout(push_constant) uniform PushConstants {
 
 void main() {
     out_uv = in_uv;
+#ifdef TREE
+    mat4 model = mat4(in_model_0, in_model_1, in_model_2, in_model_3);
+    vec4 world_position = model * vec4(in_position
+        + tree_wind(frame.wind, frame.wind_time, model, in_position, in_tree), 1.0);
+#else
     vec4 world_position = mat4(in_model_0, in_model_1, in_model_2, in_model_3)
         * vec4(in_position, 1.0);
+#endif
 #ifdef LOCAL_SHADOW
     gl_Position = local_shadow_matrix_buffer.matrices[push_constants.params.y] * world_position;
 #else

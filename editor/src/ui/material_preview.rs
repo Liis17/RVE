@@ -71,7 +71,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
 }
 
 /// Перетаскивание вправо поворачивает модель вправо, как в Scene: камера орбиты уходит на -yaw.
-fn orbit_preview(yaw: f32, pitch: f32, drag: egui::Vec2) -> (f32, f32) {
+pub(super) fn orbit_preview(yaw: f32, pitch: f32, drag: egui::Vec2) -> (f32, f32) {
     (
         yaw - drag.x * 0.01,
         (pitch + drag.y * 0.01).clamp(-1.35, 1.35),

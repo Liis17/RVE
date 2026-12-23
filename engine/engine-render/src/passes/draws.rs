@@ -79,15 +79,17 @@ pub(crate) fn record_draws(
             .map_or(position, |indices| indices[position]);
         let draw = &scene.draws[index];
         let material = material_for_draw(scene.materials, draw)?;
+        // Индексы проверены validate_draws до начала кадра.
+        let mesh = scene.meshes[draw.mesh.0].as_ref()?;
+        let tree = tree_stream(material, mesh);
         let pipeline_choice = select_pipeline_choice(
             material.shader,
+            tree.is_some(),
             material.alpha_mode,
             pass,
             scene.depth_prepass,
         )?;
         let pipeline = scene_pipeline(scene, pipeline_choice)?;
-        // Индексы проверены validate_draws до начала кадра.
-        let mesh = scene.meshes[draw.mesh.0].as_ref()?;
         // Skinned draw'ы не отсекаются по bind-pose AABB: поза меняется каждый кадр.
         if draw.skin.is_none()
             && mesh
@@ -98,7 +100,10 @@ pub(crate) fn record_draws(
             return None;
         }
         let vertex_buffers = scene.skin_draws.get(index).copied().flatten().map_or(
-            [mesh.vertex_buffer.buffer, mesh.vertex_buffer.buffer],
+            [
+                mesh.vertex_buffer.buffer,
+                tree.unwrap_or(mesh.vertex_buffer.buffer),
+            ],
             |buffers| [buffers.current, buffers.previous],
         );
         Some((
@@ -188,7 +193,8 @@ pub(crate) fn record_draws(
 pub(crate) struct SceneDrawKey {
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) material_set: vk::DescriptorSet,
-    /// Текущие и прошлые вершины: у skinned draw'а — выходные копии его экземпляра.
+    /// Текущие и прошлые вершины: у skinned draw'а — выходные копии его экземпляра. У дерева
+    /// второй буфер — данные ветра.
     pub(crate) vertex_buffers: [vk::Buffer; 2],
     pub(crate) index_buffer: vk::Buffer,
     pub(crate) index_count: u32,
@@ -199,8 +205,11 @@ pub(crate) struct SceneDrawKey {
 /// Состояние, общее для экземпляров одного instanced-вызова shadow pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ShadowDrawKey {
+    pub(crate) pipeline: vk::Pipeline,
     pub(crate) material_set: vk::DescriptorSet,
     pub(crate) vertex_buffer: vk::Buffer,
+    /// Данные ветра, если меш рисует шейдер деревьев.
+    pub(crate) tree_buffer: Option<vk::Buffer>,
     pub(crate) index_buffer: vk::Buffer,
     pub(crate) index_count: u32,
     pub(crate) rasterization: (vk::CullModeFlags, vk::FrontFace),
@@ -294,6 +303,9 @@ pub(crate) fn scene_pipeline(
         PipelineChoice::Builtin(DrawPipeline::Wireframe) => {
             Some(scene.wireframe_pipeline.unwrap_or(scene.pipeline))
         }
+        PipelineChoice::Tree(pipeline) => scene
+            .tree_pipelines
+            .map(|tree| tree.scene.select(pipeline, scene.depth_prepass)),
         PipelineChoice::Surface(shader, variant) => scene
             .surface_shaders
             .get(shader.0)
@@ -492,49 +504,57 @@ pub(crate) enum SurfacePipelineVariant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PipelineChoice {
     Builtin(DrawPipeline),
+    Tree(DrawPipeline),
     Surface(ShaderId, SurfacePipelineVariant),
 }
 
+/// Буфер данных ветра, если draw рисует встроенный шейдер деревьев.
+fn tree_stream(material: &GpuMaterial, mesh: &MeshBuffers) -> Option<vk::Buffer> {
+    tree::uses_tree_shader(material.tree, material.shader, mesh.tree.is_some())
+        .then(|| mesh.tree.as_ref().map(|buffer| buffer.buffer))
+        .flatten()
+}
+
+/// `tree` — draw рисует шейдер деревьев, см. `tree::uses_tree_shader`.
 pub(crate) fn select_pipeline_choice(
     shader: Option<ShaderId>,
+    tree: bool,
     alpha: AlphaMode,
     pass: DrawPass,
     depth_prepass: bool,
 ) -> Option<PipelineChoice> {
+    let builtin = if tree {
+        PipelineChoice::Tree
+    } else {
+        PipelineChoice::Builtin
+    };
     match pass {
         DrawPass::Prepass => match alpha {
-            AlphaMode::Opaque => Some(PipelineChoice::Builtin(DrawPipeline::Prepass)),
+            AlphaMode::Opaque => Some(builtin(DrawPipeline::Prepass)),
             AlphaMode::Mask { .. } | AlphaMode::Blend => None,
         },
-        DrawPass::Overdraw => Some(PipelineChoice::Builtin(DrawPipeline::Overdraw)),
-        DrawPass::Wireframe => Some(PipelineChoice::Builtin(DrawPipeline::Wireframe)),
+        DrawPass::Overdraw => Some(builtin(DrawPipeline::Overdraw)),
+        DrawPass::Wireframe => Some(builtin(DrawPipeline::Wireframe)),
         DrawPass::OpaqueAndMask => match alpha {
-            AlphaMode::Opaque => Some(shader.map_or(
-                PipelineChoice::Builtin(DrawPipeline::Opaque),
-                |shader| {
-                    PipelineChoice::Surface(
-                        shader,
-                        if depth_prepass {
-                            SurfacePipelineVariant::OpaqueAfterPrepass
-                        } else {
-                            SurfacePipelineVariant::Opaque
-                        },
-                    )
-                },
-            )),
-            AlphaMode::Mask { .. } => Some(
-                shader.map_or(PipelineChoice::Builtin(DrawPipeline::Mask), |shader| {
-                    PipelineChoice::Surface(shader, SurfacePipelineVariant::Mask)
-                }),
-            ),
+            AlphaMode::Opaque => Some(shader.map_or(builtin(DrawPipeline::Opaque), |shader| {
+                PipelineChoice::Surface(
+                    shader,
+                    if depth_prepass {
+                        SurfacePipelineVariant::OpaqueAfterPrepass
+                    } else {
+                        SurfacePipelineVariant::Opaque
+                    },
+                )
+            })),
+            AlphaMode::Mask { .. } => Some(shader.map_or(builtin(DrawPipeline::Mask), |shader| {
+                PipelineChoice::Surface(shader, SurfacePipelineVariant::Mask)
+            })),
             AlphaMode::Blend => None,
         },
         DrawPass::Blend => match alpha {
-            AlphaMode::Blend => Some(
-                shader.map_or(PipelineChoice::Builtin(DrawPipeline::Blend), |shader| {
-                    PipelineChoice::Surface(shader, SurfacePipelineVariant::Blend)
-                }),
-            ),
+            AlphaMode::Blend => Some(shader.map_or(builtin(DrawPipeline::Blend), |shader| {
+                PipelineChoice::Surface(shader, SurfacePipelineVariant::Blend)
+            })),
             AlphaMode::Opaque | AlphaMode::Mask { .. } => None,
         },
     }
@@ -630,7 +650,6 @@ pub(crate) fn record_shadow_draws(
     }];
     // SAFETY: recording happens inside depth-only dynamic rendering with the shadow pipeline.
     unsafe {
-        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
         device.cmd_set_viewport(command_buffer, 0, &viewport);
         device.cmd_set_scissor(command_buffer, 0, &scissor);
         device.cmd_bind_descriptor_sets(
@@ -669,11 +688,19 @@ pub(crate) fn record_shadow_draws(
             .copied()
             .flatten()
             .map_or(mesh.vertex_buffer.buffer, |buffers| buffers.current);
+        let tree_buffer = tree_stream(material, mesh);
+        let pipeline = match (shadow.tree_pipelines, tree_buffer) {
+            (Some(tree), Some(_)) if local_shadow => tree.local_shadow,
+            (Some(tree), Some(_)) => tree.shadow,
+            _ => pipeline,
+        };
         Some((
             index,
             ShadowDrawKey {
+                pipeline,
                 material_set: material.set,
                 vertex_buffer,
+                tree_buffer,
                 index_buffer: mesh.index_buffer.buffer,
                 index_count: mesh.index_count,
                 rasterization: draw_rasterization_state(material.double_sided, &draw.model),
@@ -692,9 +719,21 @@ pub(crate) fn record_shadow_draws(
             &push_constants,
         );
     }
+    let mut bound_pipeline = None;
     let mut rasterization_state = None;
     for batch in batch_draws(visible) {
         let key = batch.key;
+        if bound_pipeline != Some(key.pipeline) {
+            // SAFETY: both shadow variants match the active depth-only rendering.
+            unsafe {
+                device.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    key.pipeline,
+                )
+            };
+            bound_pipeline = Some(key.pipeline);
+        }
         if rasterization_state != Some(key.rasterization) {
             // SAFETY: the shadow graphics pipeline declares both values as dynamic Vulkan 1.3 states.
             unsafe {
@@ -714,6 +753,14 @@ pub(crate) fn record_shadow_draws(
                 &[],
             );
             device.cmd_bind_vertex_buffers(command_buffer, 0, &[key.vertex_buffer], &[0]);
+            if let Some(buffer) = key.tree_buffer {
+                device.cmd_bind_vertex_buffers(
+                    command_buffer,
+                    SHADOW_TREE_BINDING,
+                    &[buffer],
+                    &[0],
+                );
+            }
             device.cmd_bind_index_buffer(
                 command_buffer,
                 key.index_buffer,

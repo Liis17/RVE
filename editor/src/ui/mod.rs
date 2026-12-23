@@ -21,6 +21,7 @@ pub mod scene_assets;
 pub mod scene_view;
 pub(crate) mod terrain_generator;
 pub mod toolbar;
+pub mod tree_editor;
 pub(crate) mod workspace_chrome;
 
 #[cfg(test)]
@@ -213,6 +214,10 @@ fn show_workspace(
             dock.push_to_first_leaf(Tab::MaterialPreview);
         }
     }
+    state.tree_editor_active = dock
+        .find_active_focused()
+        .is_some_and(|(_, tab)| *tab == Tab::TreeEditor);
+    state.tree_preview.view.visible = false;
     if !state.scene_camera_flying {
         toolbar::handle_shortcuts(ui.ctx(), state);
     }
@@ -225,6 +230,9 @@ fn show_workspace(
         } else {
             dock.push_to_first_leaf(Tab::PadPresets);
         }
+    }
+    if std::mem::take(&mut state.tree_editor_requested) {
+        crate::layout::open_tree_editor(dock, ui.ctx().content_rect());
     }
     if std::mem::take(&mut state.ui_editor_requested) {
         if !crate::layout::is_open(dock, Tab::UiEditor) {
@@ -271,6 +279,7 @@ fn show_workspace(
     show_external_scene_prompt(ui.ctx(), state);
     project_panel::show_dialog(ui.ctx(), state);
     crate::ui_editor::pending_dialog(ui.ctx(), state);
+    tree_editor::pending_dialog(ui.ctx(), state);
     show_new_project_dialog(ui.ctx(), state);
     let context = preferences::PreferencesContext {
         project_root: state.project.as_ref().map(|project| project.root.clone()),

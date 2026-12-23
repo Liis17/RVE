@@ -6,15 +6,18 @@
 mod animation;
 mod prebuilt;
 mod skin;
+mod tree;
 
 pub use animation::{ModelAnimation, ModelKey, ModelMarker, ModelTrack};
 /// Возвращает `true`, если байты начинаются с сигнатуры готовой модели.
 pub use prebuilt::{PREBUILT_MODEL_MAX_BYTES, PREBUILT_MODEL_VERSION, is_prebuilt_model};
 pub use skin::{ModelInheritMode, ModelJoint, ModelNode, ModelSkeleton, ModelSkin, ModelTransform};
+pub use tree::{ModelTreeKind, ModelTreeSurface, ModelTreeVertex};
 
 #[cfg(feature = "fbx")]
 use bevy_mikktspace::{Geometry, TangentSpace};
 use engine_resources::{ResourceError, ResourceErrorKind, ResourceHandle, ResourceStat};
+use engine_tree::TreeAsset;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -69,20 +72,35 @@ pub struct ModelVertex {
 /// Часть модели с одним материалом; каждые три индекса образуют треугольник.
 ///
 /// `skin` задан, если у модели есть скелет: тогда каждая вершина связана с костями.
+/// `tree` задан у деревьев `.rvetree` и содержит по записи на вершину.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelMesh {
     pub vertices: Vec<ModelVertex>,
     pub indices: Vec<u32>,
     pub material: ModelMaterial,
     pub skin: Option<ModelSkin>,
+    pub tree: Option<Vec<ModelTreeVertex>>,
 }
 
-/// Режим альфа-смешивания, извлечённый из FBX opacity.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+impl ModelMesh {
+    /// Часть участвует в столкновениях: листва дерева пропускает тела насквозь.
+    pub fn is_solid(&self) -> bool {
+        self.material
+            .tree
+            .is_none_or(|tree| tree.kind != ModelTreeKind::Leaves)
+    }
+}
+
+/// Режим альфы: у FBX извлекается из opacity, у листвы деревьев — вырезание по порогу.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ModelAlphaMode {
     #[default]
     Opaque,
     Blend,
+    /// Пиксели с альфой ниже `cutoff` отбрасываются, остальные непрозрачны.
+    Mask {
+        cutoff: f32,
+    },
 }
 
 /// Линейные факторы, двусторонность и индексы текстур материала модели.
@@ -107,6 +125,8 @@ pub struct ModelMaterial {
     pub occlusion_texture: Option<usize>,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
+    /// Поверхность дерева `.rvetree`; `None` у остальных моделей.
+    pub tree: Option<ModelTreeSurface>,
 }
 
 impl Default for ModelMaterial {
@@ -126,6 +146,7 @@ impl Default for ModelMaterial {
             occlusion_texture: None,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
+            tree: None,
         }
     }
 }
@@ -316,10 +337,11 @@ impl Assets {
         decode_hdr(&bytes).map_err(|message| AssetError::Decode { path, message })
     }
 
-    /// Загружает FBX-модель с её PNG-текстурами материалов.
+    /// Загружает модель: FBX с PNG-текстурами материалов или дерево `.rvetree`.
     ///
     /// Внешняя текстура ищется по пути, записанному в FBX относительно файла модели,
     /// а затем по имени файла рядом с моделью. Встроенные в FBX PNG тоже поддерживаются.
+    /// Дерево генерируется из параметров файла и не требует feature `fbx`.
     pub fn load_model(&self, asset_path: &str) -> Result<Model, AssetError> {
         self.load_model_cancellable(asset_path, &AtomicBool::new(false))
     }
@@ -332,6 +354,11 @@ impl Assets {
         cancel: &AtomicBool,
     ) -> Result<Model, AssetError> {
         let path = self.resolve(asset_path)?;
+        if tree::is_tree(&path) {
+            check_cancel(cancel, &path)?;
+            let tree = tree::parse(&self.read_asset(asset_path, &path)?, &path)?;
+            return tree::build(&tree, &path, self, cancel);
+        }
         require_extension(&path, "fbx")?;
         check_cancel(cancel, &path)?;
         let bytes = self.read_model_asset(asset_path, &path)?;
@@ -347,6 +374,14 @@ impl Assets {
                 Err(unsupported_fbx(&path))
             }
         }
+    }
+
+    /// Строит модель дерева из параметров в памяти, без файла `.rvetree`.
+    ///
+    /// Результат совпадает с [`Self::load_model`] для сохранённого файла; пользовательские
+    /// текстуры читаются из тех же ресурсов.
+    pub fn build_tree(&self, tree: &TreeAsset) -> Result<Model, AssetError> {
+        tree::build(tree, Path::new("<tree>"), self, &AtomicBool::new(false))
     }
 
     /// Преобразует FBX в версионированный артефакт готовой модели.
@@ -424,6 +459,12 @@ impl Assets {
     /// Узлы сопоставляются со скелетом модели позже, по именам.
     pub fn load_animations(&self, asset_path: &str) -> Result<Vec<ModelAnimation>, AssetError> {
         let path = self.resolve(asset_path)?;
+        if tree::is_tree(&path) {
+            return Err(AssetError::Decode {
+                path,
+                message: "дерево .rvetree не содержит анимаций".to_owned(),
+            });
+        }
         require_extension(&path, "fbx")?;
         let bytes = self.read_model_asset(asset_path, &path)?;
         if prebuilt::is_prebuilt_model(&bytes) {
@@ -463,24 +504,30 @@ impl Assets {
         }
     }
 
-    /// Возвращает внешние PNG-зависимости FBX без декодирования изображений.
+    /// Возвращает внешние PNG-зависимости FBX или `.rvetree` без декодирования изображений.
     ///
     /// Встроенные изображения пропускаются. Внешние пути возвращаются как
     /// канонические virtual paths с ведущим `/`, в порядке использования моделью.
     pub fn model_dependencies(&self, asset_path: &str) -> Result<Vec<String>, AssetError> {
         let path = self.resolve(asset_path)?;
-        require_extension(&path, "fbx")?;
+        if !tree::is_tree(&path) {
+            require_extension(&path, "fbx")?;
+        }
         let bytes = self.read_model_asset(asset_path, &path)?;
         self.model_dependencies_from_bytes(asset_path, &bytes)
     }
 
-    /// Возвращает внешние текстурные зависимости для переданного снимка FBX или готовой модели.
+    /// Возвращает внешние текстурные зависимости для переданного снимка FBX, готовой модели
+    /// или `.rvetree`.
     pub fn model_dependencies_from_bytes(
         &self,
         asset_path: &str,
         bytes: &[u8],
     ) -> Result<Vec<String>, AssetError> {
         let path = self.resolve(asset_path)?;
+        if tree::is_tree(&path) {
+            return Ok(tree::parse(bytes, &path)?.dependencies());
+        }
         require_extension(&path, "fbx")?;
         ensure_model_data_size(bytes, &path, PREBUILT_MODEL_MAX_BYTES)?;
         if prebuilt::is_prebuilt_model(bytes) {
@@ -1168,6 +1215,7 @@ fn load_fbx(
                 indices: mesh.indices,
                 material,
                 skin: mesh.skin,
+                tree: None,
             });
             Ok(())
         })?
@@ -1406,6 +1454,7 @@ fn load_prebuilt_model(
                 indices: mesh.indices,
                 material,
                 skin: mesh.skin,
+                tree: None,
             });
             Ok(())
         })?;
@@ -1538,6 +1587,7 @@ impl MeshPartBuilder {
             indices: self.indices,
             material,
             skin: self.skin,
+            tree: None,
         }
     }
 }
@@ -1938,6 +1988,7 @@ impl ModelMaterialLoader<'_> {
             occlusion_texture,
             normal_scale: 1.0,
             occlusion_strength: recipe.occlusion_strength,
+            tree: None,
         })
     }
 
@@ -2402,20 +2453,19 @@ fn normalize([x, y, z]: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssetError, Assets, ExternalTextureSource, HdrImageData, Model, ModelMaterial, ModelMesh,
-        ModelVertex, TextureData, TextureResolveContext, decode_hdr, decode_png,
-        ensure_model_data_size, ensure_model_size_if_prebuilt, for_each_cancellable,
-        is_missing_texture_candidate, map_resource_error, pack_metallic_roughness,
-        resolve_external_texture_source, texture_candidates,
+        AssetError, Assets, ExternalTextureSource, HdrImageData, Model, ModelAlphaMode,
+        ModelMaterial, ModelMesh, ModelTreeKind, ModelTreeSurface, ModelVertex, TextureData,
+        TextureResolveContext, decode_hdr, decode_png, ensure_model_data_size,
+        ensure_model_size_if_prebuilt, for_each_cancellable, is_missing_texture_candidate,
+        map_resource_error, pack_metallic_roughness, resolve_external_texture_source,
+        texture_candidates,
     };
     #[cfg(feature = "fbx")]
-    use super::{
-        MeshPartBuilder, ModelAlphaMode, normalize, supports_metallic_roughness,
-        tangent_from_layers,
-    };
+    use super::{MeshPartBuilder, normalize, supports_metallic_roughness, tangent_from_layers};
     use engine_files::VirtualPath;
     use engine_pak::{ArchiveId, ArchiveWriter, BlobId, WriterOptions};
     use engine_resources::{ResourceConfig, ResourceError, ResourceErrorKind, ResourceSystem};
+    use engine_tree::TreeAsset;
     use std::fs;
     use std::io::{self, Cursor};
     use std::path::{Path, PathBuf};
@@ -4870,6 +4920,7 @@ mod tests {
             indices: vec![0, 1, 2],
             material: ModelMaterial::default(),
             skin: None,
+            tree: None,
         };
         let model = Model {
             meshes: vec![
@@ -4888,6 +4939,164 @@ mod tests {
             animations: Vec::new(),
         };
         assert_eq!(empty.bounds(), None);
+    }
+
+    #[test]
+    fn trees_load_from_files_resources_and_archives_like_from_memory() {
+        let mut tree = TreeAsset::default();
+        tree.leaves.texture = Some("/texture/leaf.png".to_owned());
+        let source = tree.to_toml().unwrap();
+        let loose = TempAssets::new("tree-loose");
+        loose.write("model/oak.rvetree", source.as_bytes());
+        loose.write("texture/leaf.png", &rgba_png());
+        let expected = loose.assets().load_model("/model/oak.rvetree").unwrap();
+        assert_eq!(loose.assets().build_tree(&tree).unwrap(), expected);
+        let (_loose_system, assets) = loose.resource_assets();
+        assert_eq!(assets.load_model("model/oak.rvetree").unwrap(), expected);
+
+        let packed = TempAssets::new("tree-packed");
+        write_archive(
+            &packed.root,
+            "assets.rvepak",
+            &[
+                ("model/oak.rvetree", source.as_bytes()),
+                ("texture/leaf.png", &rgba_png()),
+            ],
+        );
+        let (_packed_system, assets) = packed.resource_assets();
+        assert_eq!(assets.load_model("/model/oak.rvetree").unwrap(), expected);
+        assert_eq!(
+            assets.model_dependencies("/model/oak.rvetree").unwrap(),
+            ["/texture/leaf.png"]
+        );
+
+        let [bark, leaves] = expected.meshes.as_slice() else {
+            panic!("ожидались кора и листья");
+        };
+        for mesh in [bark, leaves] {
+            assert_eq!(mesh.tree.as_ref().unwrap().len(), mesh.vertices.len());
+            assert!(mesh.skin.is_none());
+        }
+        assert_eq!(bark.material.alpha_mode, ModelAlphaMode::Opaque);
+        assert_eq!(bark.material.base_color, tree.bark.color);
+        assert_eq!(bark.material.base_color_texture, Some(0));
+        assert_eq!(bark.material.normal_texture, Some(1));
+        assert_eq!(
+            bark.material.tree,
+            Some(ModelTreeSurface {
+                kind: ModelTreeKind::Bark,
+                pixelated: false,
+                translucency: 0.0,
+            })
+        );
+        assert_eq!(
+            leaves.material.alpha_mode,
+            ModelAlphaMode::Mask { cutoff: 0.5 }
+        );
+        assert!(leaves.material.double_sided);
+        assert_eq!(leaves.material.base_color_texture, Some(2));
+        assert_eq!(
+            leaves.material.tree,
+            Some(ModelTreeSurface {
+                kind: ModelTreeKind::Leaves,
+                pixelated: false,
+                translucency: tree.leaves.translucency,
+            })
+        );
+        assert_eq!(expected.textures.len(), 3);
+        assert_eq!(expected.textures[2].rgba, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn tree_presets_build_and_custom_bark_replaces_the_procedural_normal_map() {
+        let temp = TempAssets::new("tree-presets");
+        temp.write("texture/bark.png", &rgba_png());
+        for preset in engine_tree::presets() {
+            let model = temp.assets().build_tree(&preset.tree).unwrap();
+            assert_eq!(model.meshes.len(), 2, "{}", preset.name);
+            let pixelated = preset.tree.style == engine_tree::TreeStyle::Ps1;
+            for mesh in &model.meshes {
+                let surface = mesh.material.tree.unwrap();
+                assert_eq!(surface.pixelated, pixelated, "{}", preset.name);
+            }
+            assert_eq!(
+                model.meshes[0].material.normal_texture.is_none(),
+                pixelated,
+                "{}",
+                preset.name
+            );
+        }
+
+        let mut tree = TreeAsset::default();
+        tree.bark.texture = Some("/texture/bark.png".to_owned());
+        let model = temp.assets().build_tree(&tree).unwrap();
+        assert_eq!(model.meshes[0].material.normal_texture, None);
+        tree.bark.normal_texture = Some("/texture/bark.png".to_owned());
+        let model = temp.assets().build_tree(&tree).unwrap();
+        assert_eq!(model.meshes[0].material.normal_texture, Some(1));
+
+        // Без ствола и веток кора пропускается, листья становятся первой частью.
+        let mut tree = TreeAsset::default();
+        tree.trunk.height = 0.0;
+        tree.branches.clear();
+        let model = temp.assets().build_tree(&tree).unwrap();
+        assert_eq!(model.meshes.len(), 1);
+        assert_eq!(
+            model.meshes[0].material.tree.unwrap().kind,
+            ModelTreeKind::Leaves
+        );
+    }
+
+    #[test]
+    fn tree_errors_name_the_file_and_the_reason() {
+        use std::sync::atomic::AtomicBool;
+
+        let temp = TempAssets::new("tree-errors");
+        let assets = temp.assets();
+        for (name, source, reason) in [
+            ("range", "version = 1\n[trunk]\nheight = 99", "trunk.height"),
+            ("field", "version = 1\nsize = 1", "size"),
+            ("version", "version = 7", "version 7"),
+            (
+                "complex",
+                "version = 1\n[foliage]\nleaf_size = 0.02\ncluster_radius = 10",
+                "too complex",
+            ),
+        ] {
+            temp.write(&format!("{name}.rvetree"), source.as_bytes());
+            let error = assets.load_model(&format!("/{name}.rvetree")).unwrap_err();
+            assert!(matches!(error, AssetError::Decode { .. }), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(&format!("{name}.rvetree")), "{message}");
+            assert!(message.contains(reason), "{message}");
+        }
+        temp.write("binary.rvetree", &[0xff, 0xfe]);
+        assert!(matches!(
+            assets.model_dependencies("/binary.rvetree"),
+            Err(AssetError::Decode { .. })
+        ));
+
+        temp.write("tree.rvetree", b"version = 1");
+        let error = assets.load_animations("/tree.rvetree").unwrap_err();
+        assert!(
+            error.to_string().contains("не содержит анимаций"),
+            "{error}"
+        );
+        let error = assets
+            .load_model_cancellable("/tree.rvetree", &AtomicBool::new(true))
+            .unwrap_err();
+        assert!(matches!(error, AssetError::Cancelled { .. }), "{error}");
+
+        temp.write(
+            "missing.rvetree",
+            b"version = 1\n[bark]\ntexture = \"/none.png\"",
+        );
+        assert_eq!(
+            assets.model_dependencies("/missing.rvetree").unwrap(),
+            ["/none.png"]
+        );
+        let error = assets.load_model("/missing.rvetree").unwrap_err();
+        assert!(error.to_string().contains("none.png"), "{error}");
     }
 
     #[test]

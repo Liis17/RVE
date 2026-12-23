@@ -3,9 +3,7 @@ use crate::game_ui::{PreparedUi, UiImageData, load_ui};
 use crate::pipeline::{GpuSceneTable, SkinLevel, TerrainResourceKey};
 use crate::prefabs::LoadError;
 use engine_animation::PaletteRemap;
-use engine_assets::{
-    Assets, Model, ModelAlphaMode, ModelAnimation, ModelMaterial, ModelSkin, TextureData,
-};
+use engine_assets::{Assets, Model, ModelAnimation, ModelMaterial, ModelSkin, TextureData};
 use engine_files::VirtualPath;
 use engine_physics::{
     ModelGeometry, ModelMesh as PhysicsModelMesh, PhysicsSceneDesc, PhysicsSceneSync, ShapeCache,
@@ -16,7 +14,7 @@ use engine_render::{
     AlphaMode, EnvironmentSource, Material, MaterialId, MeshId, NormalMipChain,
     ParticleEmitterDesc, RenderError, Renderer, ShaderId, SkinVertex, SurfaceLighting,
     SurfaceProperty, SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback, TerrainId,
-    TextureColorSpace, TextureId, TextureRole, Vertex,
+    TextureColorSpace, TextureId, TextureRole, TreeSurface,
 };
 use engine_resources::{ResourceErrorKind, ResourceHandle};
 use engine_scene::prefab::PREFAB_EXTENSION;
@@ -30,7 +28,8 @@ use engine_scene::{
 use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_process};
 use engine_scene_render::particle_emitter_desc;
 use engine_scene_render::{
-    TerrainImage, TerrainLayerImages, TerrainLayerMaps, terrain_chunk_data, terrain_layer_maps,
+    TerrainImage, TerrainLayerImages, TerrainLayerMaps, create_model_mesh, model_alpha_mode,
+    model_tree_surface, model_vertices, terrain_chunk_data, terrain_layer_maps,
     terrain_publish_group, terrain_render_desc,
 };
 use engine_script::{PrefabCatalog, PrefabKind, PrefabSpec};
@@ -1371,6 +1370,8 @@ pub(crate) struct ResolvedMaterial {
     pub(crate) user_values: [[f32; 4]; 16],
     pub(crate) texture_scales: [f32; 8],
     pub(crate) user_texture_sources: [Option<ResolvedUserTexture>; 8],
+    /// Шейдер деревьев: свойство меша, поэтому назначенный Lit-материал его сохраняет.
+    pub(crate) tree: Option<TreeSurface>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1720,10 +1721,7 @@ pub(crate) fn resolve_material(
                     .unwrap_or(0.5),
             },
             Some(MaterialAlphaMode::Blend) => AlphaMode::Blend,
-            None => match model.alpha_mode {
-                ModelAlphaMode::Opaque => AlphaMode::Opaque,
-                ModelAlphaMode::Blend => AlphaMode::Blend,
-            },
+            None => model_alpha_mode(model.alpha_mode),
         },
         double_sided: override_material
             .and_then(|material| material.double_sided)
@@ -1768,11 +1766,12 @@ pub(crate) fn resolve_material(
         user_values: [[0.0; 4]; 16],
         texture_scales: [1.0; 8],
         user_texture_sources: std::array::from_fn(|_| None),
+        tree: model_tree_surface(model),
     }
 }
 
 pub(crate) fn resolve_material_asset(
-    _model: &ModelMaterial,
+    model: &ModelMaterial,
     material_path: &str,
     material: &MaterialAsset,
     shader_asset: Option<&ShaderAsset>,
@@ -1803,6 +1802,7 @@ pub(crate) fn resolve_material_asset(
             .lit
             .ok_or_else(|| "встроенная Lit-схема не разрешила значения".to_owned())?;
         let mut result = resolve_material(&ModelMaterial::default(), None, None);
+        result.tree = model_tree_surface(model);
         result.base_color = lit.base_color;
         result.metallic = lit.metallic;
         result.roughness = lit.roughness;
@@ -1962,12 +1962,14 @@ pub(crate) fn read_utf8(resources: &ResourceHandle, path: &str) -> Result<String
 }
 
 /// Геометрия модели для коллайдеров мешей; одинакова для сцены и для тяжёлых префабов.
+/// Листва деревьев в неё не входит.
 pub(crate) fn model_geometry(path: &str, model: &Model) -> ModelGeometry {
     ModelGeometry {
         path: path.to_owned(),
         meshes: model
             .meshes
             .iter()
+            .filter(|mesh| mesh.is_solid())
             .map(|mesh| PhysicsModelMesh {
                 positions: mesh
                     .vertices
@@ -2511,25 +2513,14 @@ pub(crate) fn upload_scene(
                 .map_or(0, |skeleton| skeleton.joints.len() as u32);
             let mut gpu_meshes = Vec::with_capacity(model.meshes.len());
             for mesh in &model.meshes {
-                let vertices = mesh
-                    .vertices
-                    .iter()
-                    .map(|vertex| Vertex {
-                        position: vertex.position,
-                        normal: vertex.normal,
-                        uv: vertex.uv,
-                        color: [1.0; 3],
-                        tangent: vertex.tangent,
-                    })
-                    .collect::<Vec<_>>();
                 let mesh_id = match &mesh.skin {
                     Some(skin) if skinned => renderer.create_skinned_mesh(
-                        &vertices,
+                        &model_vertices(mesh),
                         &skin_vertices(skin),
                         &mesh.indices,
                         joint_count,
                     )?,
-                    _ => renderer.create_mesh(&vertices, &mesh.indices)?,
+                    _ => create_model_mesh(renderer, mesh)?,
                 };
                 created.meshes.insert(mesh_id);
                 let resolved = resolve_material(&mesh.material, None, None);
@@ -3129,6 +3120,7 @@ fn upload_resolved_material(
         ripple_strength: resolved.ripple_strength,
         normal_scale: resolved.normal_scale,
         occlusion_strength: resolved.occlusion_strength,
+        tree: resolved.tree,
     })?;
     if let Some(material_dependencies) = material_dependencies {
         let textures = [
@@ -4591,6 +4583,7 @@ distance = 10.0
                         vertices: Vec::new(),
                         indices: Vec::new(),
                         skin: None,
+                        tree: None,
                         material: ModelMaterial {
                             base_color_texture: Some(0),
                             metallic_roughness_texture: Some(1),
@@ -4648,6 +4641,7 @@ distance = 10.0
                         vertices: Vec::new(),
                         indices: Vec::new(),
                         skin: None,
+                        tree: None,
                         material: ModelMaterial {
                             normal_texture: Some(2),
                             ..ModelMaterial::default()
@@ -4896,6 +4890,7 @@ distance = 10.0
             normal_scale: 0.8,
             occlusion_strength: 0.6,
             double_sided: true,
+            tree: None,
         };
         let unchanged = resolve_material(&model, None, None);
         assert_eq!(unchanged.base_color, model.base_color);
@@ -5100,6 +5095,36 @@ distance = 10.0
                 .as_ref()
                 .map(|texture| texture.path.as_str()),
             Some("textures/custom.png")
+        );
+    }
+
+    #[test]
+    fn generated_tree_keeps_lit_wind_but_only_bark_collides() {
+        let project = TempProject::new();
+        project.write(
+            "oak.rvetree",
+            b"version = 1\nstyle = 'ps1'\n[[branches]]\ncount = 2",
+        );
+        let model = Assets::new(project.root())
+            .load_model("/oak.rvetree")
+            .unwrap();
+        let geometry = super::model_geometry("oak.rvetree", &model);
+        assert_eq!(geometry.meshes.len(), 1);
+        assert_eq!(geometry.meshes[0].indices, model.meshes[0].indices);
+        let leaves = &model.meshes[1].material;
+        let original = resolve_material(leaves, None, None);
+        assert!(matches!(
+            original.alpha_mode,
+            engine_render::AlphaMode::Mask { .. }
+        ));
+        let lit = MaterialAsset::parse("lit.rvemat", "").unwrap();
+        let replaced =
+            resolve_material_asset(leaves, "lit.rvemat", &lit, None, None, None).unwrap();
+        assert_eq!(replaced.tree, original.tree);
+        assert!(
+            replaced
+                .tree
+                .is_some_and(|tree| tree.leaves && tree.pixelated)
         );
     }
 

@@ -1,5 +1,6 @@
 //! Наблюдение за файлами ресурсов и объединение изменений.
 
+use crate::assets_fs::AssetKind;
 use engine_files::VirtualPath;
 use engine_window::WindowProxy;
 use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind};
@@ -42,8 +43,11 @@ impl AssetChanges {
         })
     }
 
-    pub fn fbx_paths(&self) -> impl Iterator<Item = &VirtualPath> {
-        self.paths_with_extension("fbx")
+    /// Изменённые модели: FBX и деревья `.rvetree`.
+    pub fn model_paths(&self) -> impl Iterator<Item = &VirtualPath> {
+        self.paths
+            .iter()
+            .filter(|path| AssetKind::of(path.as_str()) == AssetKind::Model)
     }
 
     pub fn png_paths(&self) -> impl Iterator<Item = &VirtualPath> {
@@ -553,7 +557,10 @@ mod tests {
         result
             .paths
             .insert(VirtualPath::parse("terrain/Upper-Island.RVETERRAIN").unwrap());
-        assert_eq!(result.fbx_paths().count(), 1);
+        result
+            .paths
+            .insert(VirtualPath::parse("oak.RVETREE").unwrap());
+        assert_eq!(result.model_paths().count(), 2);
         assert_eq!(result.png_paths().count(), 1);
         assert_eq!(result.camera_settings_paths().count(), 1);
         assert_eq!(result.post_process_paths().count(), 1);

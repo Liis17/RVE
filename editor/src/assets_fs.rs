@@ -10,6 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TERRAIN_TRASH_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Дерево `.rvetree`: модель, у которой есть свой редактор.
+pub fn is_tree(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case(engine_tree::TREE_EXTENSION))
+}
+
 /// Папка или файл каталога ресурсов.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssetEntry {

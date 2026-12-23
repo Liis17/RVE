@@ -27,10 +27,12 @@ pub enum Tab {
     MaterialPreview,
     /// Окно пресетов геймпада `.rvepadpreset`.
     PadPresets,
+    /// Окно генератора деревьев `.rvetree`.
+    TreeEditor,
 }
 
 impl Tab {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Scene,
         Self::Game,
         Self::Hierarchy,
@@ -44,6 +46,7 @@ impl Tab {
         Self::UiEditor,
         Self::MaterialPreview,
         Self::PadPresets,
+        Self::TreeEditor,
     ];
 
     pub fn title(self) -> &'static str {
@@ -61,6 +64,7 @@ impl Tab {
             Self::UiEditor => "UI Editor",
             Self::MaterialPreview => "Material Preview",
             Self::PadPresets => "Pad Presets",
+            Self::TreeEditor => "Tree Generator",
         }
     }
 }
@@ -79,6 +83,24 @@ pub fn default_layout() -> DockState<Tab> {
 /// Открытые панели, отсутствующие в раскладке, возвращаются через меню Window.
 pub fn is_open(dock: &DockState<Tab>, tab: Tab) -> bool {
     dock.iter_all_tabs().any(|(_, open)| *open == tab)
+}
+
+/// Показывает Tree Generator: закрытое окно открывается плавающим в центре `screen`, открытое
+/// выходит на передний план.
+pub fn open_tree_editor(dock: &mut DockState<Tab>, screen: egui::Rect) {
+    if !is_open(dock, Tab::TreeEditor) {
+        let size = egui::vec2(980.0, 680.0).min(screen.size() * 0.9);
+        let surface = dock.add_window(vec![Tab::TreeEditor]);
+        if let Some(window) = dock.get_window_state_mut(surface) {
+            window
+                .set_position(screen.center() - size * 0.5)
+                .set_size(size);
+        }
+    }
+    if let Some(path) = dock.find_tab(&Tab::TreeEditor) {
+        dock.set_focused_node_and_surface(path.node_path());
+        let _ = dock.set_active_tab(path);
+    }
 }
 
 /// Pins belong to the user's layout, not to the project or scene. Only the tab set persists.
@@ -155,6 +177,14 @@ impl TabViewer for EditorTabs<'_> {
                 .is_some_and(crate::ui_editor::CanvasEditor::is_dirty)
         {
             "UI Editor *"
+        } else if *tab == Tab::TreeEditor
+            && self
+                .state
+                .tree_document
+                .as_ref()
+                .is_some_and(crate::tree_edit::TreeDocument::is_dirty)
+        {
+            "Tree Generator *"
         } else {
             tab.title()
         };
@@ -230,6 +260,7 @@ impl TabViewer for EditorTabs<'_> {
             }
             Tab::MaterialPreview => ui::material_preview::show(ui, self.state),
             Tab::PadPresets => ui::pad_presets::show(ui, self.state),
+            Tab::TreeEditor => ui::tree_editor::show(ui, self.state),
         }
     }
 
@@ -258,8 +289,8 @@ mod tests {
                 .iter_all_tabs()
                 .filter(|(_, open)| **open == tab)
                 .count();
-            // Scene Assets, Project Prefabs, Project Settings, UI Editor and Pad Presets open
-            // from menus.
+            // Scene Assets, Project Prefabs, Project Settings, UI Editor, Pad Presets and Tree
+            // Generator open from menus.
             let optional = matches!(
                 tab,
                 Tab::SceneAssets
@@ -267,11 +298,32 @@ mod tests {
                     | Tab::ProjectSettings
                     | Tab::UiEditor
                     | Tab::PadPresets
+                    | Tab::TreeEditor
             );
             let expected = usize::from(!optional);
             assert_eq!(count, expected, "{tab:?}");
         }
         assert!(!is_open(&dock, Tab::Profiler));
+    }
+
+    #[test]
+    fn tree_editor_opens_as_a_floating_window_once() {
+        let mut dock = default_layout();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        for _ in 0..2 {
+            open_tree_editor(&mut dock, screen);
+            let path = dock.find_tab(&Tab::TreeEditor).unwrap();
+            assert!(!path.surface.is_main());
+            let tabs = dock
+                .iter_all_tabs()
+                .filter(|(_, tab)| **tab == Tab::TreeEditor)
+                .count();
+            assert_eq!(tabs, 1);
+            assert_eq!(
+                dock.find_active_focused().map(|(_, tab)| *tab),
+                Some(Tab::TreeEditor)
+            );
+        }
     }
 
     #[test]

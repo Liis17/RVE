@@ -8,12 +8,13 @@ use crate::scene::{
 use engine_assets::{Model, ModelAlphaMode, ModelMaterial, TextureData};
 use engine_render::{
     DirectionalLight, LocalLight, LocalLightShadow, LocalLightShadowMatrices,
-    SHADOW_MAP_RESOLUTION, Vertex,
+    SHADOW_MAP_RESOLUTION, TreeVertex, Vertex,
 };
 use engine_scene::light::{
     cascade_view_projections, point_shadow_view_projections, spot_shadow_view_projection,
 };
 use engine_scene::{CameraSettings, ShadowSettings};
+use engine_scene_render::{model_tree_vertices, model_vertices};
 use glam::{Mat4, Vec3};
 
 /// Меш с CPU-материалом и индексами его текстур в [`Content::textures`].
@@ -22,6 +23,8 @@ pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub material: ModelMaterial,
+    /// Данные ветра модели `.rvetree`, по записи на вершину.
+    pub tree: Option<Vec<TreeVertex>>,
     /// Окружение остаётся неподвижным и не наследует fit или движение объекта.
     pub environment: bool,
 }
@@ -55,6 +58,7 @@ impl Content {
                 base_color_texture: (!textures.is_empty()).then_some(0),
                 ..ModelMaterial::default()
             },
+            tree: None,
             environment: false,
         }];
         if matches!(scene, Scene::Shadows | Scene::Stress) {
@@ -66,6 +70,7 @@ impl Content {
                     double_sided: true,
                     ..ModelMaterial::default()
                 },
+                tree: None,
                 environment: true,
             });
         }
@@ -111,6 +116,7 @@ impl Content {
                     },
                     ..ModelMaterial::default()
                 },
+                tree: None,
                 environment: false,
             })
             .collect::<Vec<_>>();
@@ -126,6 +132,7 @@ impl Content {
                 double_sided: true,
                 ..ModelMaterial::default()
             },
+            tree: None,
             environment: true,
         });
         Self {
@@ -148,17 +155,8 @@ impl Content {
             .meshes
             .into_iter()
             .map(|mesh| Mesh {
-                vertices: mesh
-                    .vertices
-                    .into_iter()
-                    .map(|vertex| Vertex {
-                        position: vertex.position,
-                        normal: vertex.normal,
-                        uv: vertex.uv,
-                        color: [1.0, 1.0, 1.0],
-                        tangent: vertex.tangent,
-                    })
-                    .collect(),
+                vertices: model_vertices(&mesh),
+                tree: model_tree_vertices(&mesh),
                 indices: mesh.indices,
                 material: mesh.material,
                 environment: false,
@@ -174,6 +172,7 @@ impl Content {
                 vertices,
                 indices,
                 material: ModelMaterial::default(),
+                tree: None,
                 environment: true,
             });
         }
@@ -455,12 +454,14 @@ mod tests {
                         ..ModelMaterial::default()
                     },
                     skin: None,
+                    tree: None,
                 },
                 ModelMesh {
                     vertices: vec![vertex([12.0, 1.0, 0.5]); 3],
                     indices: vec![0, 1, 2],
                     material: ModelMaterial::default(),
                     skin: None,
+                    tree: None,
                 },
             ],
             textures: vec![texture(7)],

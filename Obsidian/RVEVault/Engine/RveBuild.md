@@ -1,5 +1,7 @@
 # RveBuild
 
+`tools/rve-build/src/project.rs` проверяет генерацию [[Engine/EngineTree]] и загрузку текстур. В архив входят исходный .rvetree и его PNG, преобразование в готовую модель применяется только к FBX.
+
 `tools/rve-build` собирает игровой релиз из каталога проекта или запускает его в
 dev-режиме. Инструмент является внешним crate workspace и зависит от
 `engine-project`, `engine-scene`, `engine-terrain`, `engine-assets`, `engine-audio` (без `device`), `engine-render`, `engine-resources`,

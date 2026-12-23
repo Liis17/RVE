@@ -503,6 +503,7 @@ fn collider_geometry(assets: &Assets, path: &str) -> Result<ModelGeometry, Strin
         meshes: model
             .meshes
             .iter()
+            .filter(|mesh| mesh.is_solid())
             .map(|mesh| PhysicsModelMesh {
                 positions: mesh
                     .vertices

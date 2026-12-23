@@ -18,6 +18,21 @@ pub struct Vertex {
     pub tangent: [f32; 4],
 }
 
+/// Данные ветра вершины дерева для [`Renderer::create_tree_mesh`], в пространстве модели.
+///
+/// Соприкасающиеся части дерева должны иметь в точке касания равный `bend`: лист — `bend`
+/// ветки у черешка, ветка — `bend` ствола у основания. Иначе на ветру они разойдутся.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TreeVertex {
+    /// Наибольшее смещение от изгиба ствола и ветки, метры (0 у корня).
+    pub bend: f32,
+    /// Наибольшее смещение от трепета листа, метры (0 у коры и у черешка).
+    pub flutter: f32,
+    /// Фаза трепета 0..1, одинаковая у вершин одного листа.
+    pub phase: f32,
+}
+
 /// Вершина 2D-оверлея, рисуемого поверх кадра в разрешении окна.
 ///
 /// `position` задаётся в физических пикселях от левого верхнего угла окна,
@@ -124,6 +139,18 @@ pub enum AlphaMode {
     Blend,
 }
 
+/// Поверхность встроенного шейдера деревьев.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TreeSurface {
+    /// Листья: нормаль одинакова с обеих сторон, мягкий диффуз и просвечивание.
+    /// `false` — кора: обычный Lit с ветром.
+    pub leaves: bool,
+    /// Выборка albedo ближайшим texel для пиксельных текстур.
+    pub pixelated: bool,
+    /// Сила просвечивания листа против света (0..=1); действует только у листьев.
+    pub translucency: f32,
+}
+
 /// Неизменяемые параметры материала, отсечение граней и необязательные текстуры.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
@@ -161,6 +188,9 @@ pub struct Material {
     pub ripple_strength: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
+    /// Шейдер деревьев. Действует на меши [`Renderer::create_tree_mesh`], если `shader` не задан;
+    /// в остальных случаях материал рисуется как обычно.
+    pub tree: Option<TreeSurface>,
 }
 
 impl Default for Material {
@@ -190,6 +220,7 @@ impl Default for Material {
             ripple_strength: 0.0,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
+            tree: None,
         }
     }
 }

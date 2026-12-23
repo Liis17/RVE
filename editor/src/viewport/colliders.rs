@@ -241,6 +241,7 @@ fn model_positions(model: &Model) -> Vec<Vec3> {
     model
         .meshes
         .iter()
+        .filter(|mesh| mesh.is_solid())
         .flat_map(|mesh| {
             mesh.vertices
                 .iter()
@@ -253,7 +254,7 @@ fn model_positions(model: &Model) -> Vec<Vec3> {
 fn model_triangles(model: &Model) -> Result<(Vec<Vec3>, Vec<[u32; 3]>), String> {
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
-    for mesh in &model.meshes {
+    for mesh in model.meshes.iter().filter(|mesh| mesh.is_solid()) {
         let (chunks, remainder) = mesh.indices.as_chunks::<3>();
         if !remainder.is_empty() {
             return Err("индексы модели не образуют треугольники".to_owned());
@@ -851,6 +852,7 @@ shape = { kind = "line", start = [0.0, 0.0, 0.0], end = [0.0, 1.0, 0.0] }
                 indices: Vec::new(),
                 material: ModelMaterial::default(),
                 skin: None,
+                tree: None,
             }],
             textures: Vec::new(),
             skeleton: None,

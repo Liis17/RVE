@@ -274,6 +274,7 @@ mod tests {
             vertices: Vec::new(),
             indices: Vec::new(),
             skin: None,
+            tree: None,
             material: engine_assets::ModelMaterial {
                 base_color_texture: Some(base),
                 normal_texture: Some(normal),

@@ -11,12 +11,12 @@ use benchmark::{
 };
 use content::Content;
 use debug_overlay::DebugOverlay;
-use engine_assets::{ASSETS_DIR, AssetError, Assets, ModelAlphaMode};
+use engine_assets::{ASSETS_DIR, AssetError, Assets};
 use engine_core::Time;
 use engine_files::VirtualPath;
 use engine_project::{BootstrapConfig, BootstrapPresentMode, BootstrapReflexMode};
 use engine_render::{
-    AlphaMode, AntiAliasing as RenderAntiAliasing, ColorLutId, DebugView, DrawCommand, DrawStats,
+    AntiAliasing as RenderAntiAliasing, ColorLutId, DebugView, DrawCommand, DrawStats,
     EnvironmentId, EnvironmentSource, Exposure, FogQuality, FogVolume, Frame, FrameCamera,
     FrameEnvironment, FrameProfile, FrameStatus, LatencyHandle, LatencyMarker, LowLatencyMode,
     Material, MaterialId, MeshId, ParticleBlend, ParticleCollision, ParticleEmitterDesc,
@@ -28,6 +28,7 @@ use engine_resources::{ResourceConfig, ResourceHandle, ResourceSystem};
 use engine_scene::{
     AntiAliasing, CameraSettings, CubeLut, PostProcessSettings, Tonemapper, resolve_post_process,
 };
+use engine_scene_render::{model_alpha_mode, model_tree_surface};
 use engine_window::{PhysicalSize, Window, WindowConfig, WindowHandler, run};
 use glam::{Mat4, Vec3};
 use physics::{StepStats, StressPhysics};
@@ -44,7 +45,7 @@ use terrain_scene::{TerrainShowcase, TerrainTiling};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
+const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx|/путь.rvetree] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
 const RESIZE_SIZE: PhysicalSize<u32> = PhysicalSize::new(960, 540);
 const RESTORE_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 720);
 
@@ -967,9 +968,11 @@ impl Sandbox {
     fn upload_content(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         let mut texture_cache = HashMap::new();
         for mesh in &self.content.meshes {
-            let id = renderer
-                .create_mesh(&mesh.vertices, &mesh.indices)
-                .map_err(|error| format!("ошибка создания меша: {error}"))?;
+            let id = match &mesh.tree {
+                Some(tree) => renderer.create_tree_mesh(&mesh.vertices, tree, &mesh.indices),
+                None => renderer.create_mesh(&mesh.vertices, &mesh.indices),
+            }
+            .map_err(|error| format!("ошибка создания меша: {error}"))?;
             let base_color_texture = mesh
                 .material
                 .base_color_texture
@@ -1051,10 +1054,7 @@ impl Sandbox {
                     roughness: mesh.material.roughness,
                     emissive: mesh.material.emissive,
                     opacity: mesh.material.opacity,
-                    alpha_mode: match mesh.material.alpha_mode {
-                        ModelAlphaMode::Opaque => AlphaMode::Opaque,
-                        ModelAlphaMode::Blend => AlphaMode::Blend,
-                    },
+                    alpha_mode: model_alpha_mode(mesh.material.alpha_mode),
                     double_sided: mesh.material.double_sided,
                     base_color_texture,
                     metallic_roughness_texture,
@@ -1069,6 +1069,7 @@ impl Sandbox {
                     ripple_strength: 0.0,
                     normal_scale: mesh.material.normal_scale,
                     occlusion_strength: mesh.material.occlusion_strength,
+                    tree: model_tree_surface(&mesh.material),
                 })
                 .map_err(|error| format!("ошибка создания материала: {error}"))?;
             self.meshes.push((id, material_id, mesh.environment));

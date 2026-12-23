@@ -493,6 +493,11 @@ impl FoliageHistory {
             .filter(|old| !reset && old.key == current.key)
             .unwrap_or(current)
     }
+    /// Ветер и время прошлого кадра вида; `None` после сброса. Деревья не зависят от тирейна,
+    /// поэтому его смена (`key`) их скорость не сбрасывает.
+    pub(crate) fn previous_wind(&self, reset: bool) -> Option<(Wind, f64)> {
+        self.0.filter(|_| !reset).map(|old| (old.wind, old.time))
+    }
     pub(crate) fn submitted(&mut self, current: FoliageSnapshot) {
         self.0 = Some(current);
     }
@@ -547,6 +552,22 @@ mod foliage_history_tests {
         assert_eq!(a.previous(current, true), current);
         let replaced = FoliageSnapshot { key: 9, ..current };
         assert_eq!(a.previous(replaced, false), replaced);
+    }
+    #[test]
+    fn tree_wind_history_ignores_terrain_changes_but_not_reset() {
+        let mut history = FoliageHistory::default();
+        assert_eq!(history.previous_wind(false), None);
+        let wind = Wind {
+            strength: 4.,
+            ..Default::default()
+        };
+        history.submitted(FoliageSnapshot {
+            wind,
+            time: 1.,
+            key: 1,
+        });
+        assert_eq!(history.previous_wind(false), Some((wind, 1.)));
+        assert_eq!(history.previous_wind(true), None);
     }
     #[test]
     fn zero_strength_has_zero_deformation_velocity() {

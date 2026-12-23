@@ -11,3 +11,4 @@ pub mod picking;
 pub(crate) mod placement;
 pub mod primitives;
 pub mod render;
+pub mod tree_preview;

@@ -136,6 +136,10 @@ impl Drop for Renderer {
                 // SAFETY: the device is idle, so no command buffer uses this pipeline.
                 unsafe { device.destroy_pipeline(pipeline, None) };
             }
+            if let Some(pipelines) = self.tree_pipelines.take() {
+                // The device is idle, so no command buffer uses these pipelines.
+                pipelines.destroy(device);
+            }
             for pipeline in [
                 self.pipeline.take(),
                 self.mask_pipeline.take(),

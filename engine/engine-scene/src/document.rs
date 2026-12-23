@@ -6,6 +6,7 @@ use crate::acoustics::{
     validate_acoustic_shape,
 };
 use crate::animation::{AnimatorComponent, validate_animator};
+use crate::asset_kind::AssetKind;
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
 use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
@@ -470,7 +471,7 @@ impl SceneDocument {
             }
             if let Some(mesh) = &object.mesh_renderer {
                 require_asset_path(source, &object.id, &asset_paths, &mesh.model, "модель")?;
-                require_extension(source, &object.id, &mesh.model, "fbx", "модель")?;
+                require_model_extension(source, &object.id, &mesh.model, "модель")?;
                 if let Some(texture) = &mesh.texture {
                     require_asset_path(source, &object.id, &asset_paths, texture, "текстура")?;
                     require_extension(source, &object.id, texture, "png", "текстура")?;
@@ -528,7 +529,7 @@ impl SceneDocument {
                     let model =
                         parse_lod_path(source, &object.id, &level.model, "lod_group.levels.model")?;
                     require_asset_path(source, &object.id, &asset_paths, &model, "модель LOD")?;
-                    require_extension(source, &object.id, &model, "fbx", "модель LOD")?;
+                    require_model_extension(source, &object.id, &model, "модель LOD")?;
                     if let Some(texture) = &level.texture {
                         let texture = parse_lod_path(
                             source,
@@ -2208,6 +2209,26 @@ pub(crate) fn require_extension(
             ),
         ))
     }
+}
+
+/// Модель объекта — FBX или дерево `.rvetree`.
+pub(crate) fn require_model_extension(
+    source: &str,
+    object_id: &str,
+    path: &VirtualPath,
+    kind: &str,
+) -> Result<(), SceneError> {
+    if AssetKind::of(path.as_str()) == AssetKind::Model {
+        return Ok(());
+    }
+    Err(SceneError::new(
+        source,
+        Some(object_id),
+        format!(
+            "{kind} /{} должен иметь расширение .fbx или .rvetree",
+            path.as_str()
+        ),
+    ))
 }
 
 pub(crate) fn valid_ascii_name(value: &str, hyphen: bool) -> bool {

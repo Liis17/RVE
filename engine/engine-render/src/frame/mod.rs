@@ -539,13 +539,14 @@ pub(crate) fn prepare_frame(
     frame: &Frame<'_>,
     render_extent: vk::Extent2D,
 ) -> Result<PreparedFrame, RenderError> {
-    prepare_frame_with_temporal(frame, render_extent, None)
+    prepare_frame_with_temporal(frame, render_extent, None, None)
 }
 
 pub(crate) fn prepare_frame_with_temporal(
     frame: &Frame<'_>,
     render_extent: vk::Extent2D,
     temporal: Option<TemporalPlan>,
+    previous_wind: Option<(Wind, f64)>,
 ) -> Result<PreparedFrame, RenderError> {
     fog::validate_fog_volumes(frame.fog_volumes)?;
     let shadow_requests = index_local_light_shadows(frame.lights, frame.local_light_shadows)?;
@@ -566,8 +567,14 @@ pub(crate) fn prepare_frame_with_temporal(
         Err(error) => return Err(error),
     };
     let shadow_plan = select_local_shadow_slots(&lights, &shadow_requests, frame.camera.position);
-    let uniforms =
-        frame_uniform_bytes_with_count(frame, lights.len(), depth_range, render_extent, temporal)?;
+    let uniforms = frame_uniform_bytes_with_count(
+        frame,
+        lights.len(),
+        depth_range,
+        render_extent,
+        temporal,
+        previous_wind,
+    )?;
     let light_bytes =
         local_light_bytes_for_selected(&lights, &shadow_plan.assignments, frame.camera.view)?;
     let mut local_shadow_spheres = vec![([0.; 3], 0.); shadow_plan.matrices.len()];
@@ -619,6 +626,7 @@ pub(crate) fn frame_uniform_bytes_with_count(
     depth_range: DepthRange,
     render_extent: vk::Extent2D,
     temporal: Option<TemporalPlan>,
+    previous_wind: Option<(Wind, f64)>,
 ) -> Result<[u8; FRAME_UNIFORMS_SIZE], RenderError> {
     validate_view_settings(frame.view)?;
     if !frame
@@ -746,5 +754,11 @@ pub(crate) fn frame_uniform_bytes_with_count(
         values[180] = (frame.scene_time.rem_euclid(RIPPLE_PERIOD_SECONDS)
             * (std::f64::consts::TAU / RIPPLE_PERIOD_SECONDS)) as f32;
     }
+    // Ветер деревьев. Без прошлого кадра вида он равен текущему, и скорость от ветра нулевая.
+    let wind = tree::wind_uniform(frame.wind, frame.scene_time);
+    values[184..192].copy_from_slice(&wind);
+    values[192..200].copy_from_slice(
+        &previous_wind.map_or(wind, |(wind, time)| tree::wind_uniform(wind, time)),
+    );
     Ok(float_bytes(&values))
 }

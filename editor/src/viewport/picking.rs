@@ -408,6 +408,7 @@ mod tests {
             indices,
             material: Default::default(),
             skin: None,
+            tree: None,
         }
     }
 
