@@ -84,8 +84,8 @@ fn process_may_run(pid: u32) -> bool {
         return true;
     };
     // SAFETY: сигнал 0 только проверяет существование процесса.
-    unsafe { libc::kill(pid, 0) == 0 }
-    || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    let exists = unsafe { libc::kill(pid, 0) } == 0;
+    exists || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 #[cfg(not(any(unix, windows)))]
