@@ -3,7 +3,7 @@
 pub(crate) mod appearance;
 pub mod asset_inspector;
 pub mod console;
-mod debug_view;
+pub(crate) mod debug_view;
 pub mod game_view;
 pub mod hierarchy;
 pub mod inspector;

@@ -5,6 +5,96 @@ use std::path::Path;
 
 const LAST_SCENE: &str = ".rve/editor/last-scene.json";
 
+const SCENE_VIEW: &str = ".rve/editor/scene-view.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScenePreferences {
+    view: String,
+    grid: bool,
+    components: bool,
+    colliders: bool,
+    audio_zones: bool,
+    acoustics: bool,
+    speed: f32,
+    fov: f32,
+    post_process: Option<String>,
+}
+
+impl crate::state::EditorState {
+    pub fn save_scene_preferences(&mut self) {
+        let Some(project) = &self.project else { return };
+        let file = project.root.join(SCENE_VIEW);
+        let view = self.scene_view;
+        let settings = ScenePreferences {
+            view: crate::ui::debug_view::label(view.debug_view).into(),
+            grid: view.show_grid,
+            components: !view.hide_component_wires,
+            colliders: view.show_colliders,
+            audio_zones: view.show_audio_zones,
+            acoustics: view.show_acoustics,
+            speed: self.camera.speed,
+            fov: self.camera.fov_degrees,
+            post_process: self.scene_post_path.clone(),
+        };
+        let result = std::fs::create_dir_all(project.root.join(".rve/editor"))
+            .map_err(|e| e.to_string())
+            .and_then(|()| serde_json::to_vec(&settings).map_err(|e| e.to_string()))
+            .and_then(|bytes| crate::scene_edit::write_atomic(&file, &bytes));
+        if let Err(error) = result {
+            self.log.error(format!("{}: {error}", file.display()));
+        }
+    }
+
+    pub fn load_scene_preferences(&mut self) {
+        use crate::viewport::camera::{EditorCamera, FOV, SPEED};
+        self.scene_view = crate::state::SceneViewInfo {
+            show_grid: true,
+            ..Default::default()
+        };
+        let defaults = EditorCamera::default();
+        self.camera.speed = defaults.speed;
+        self.camera.fov_degrees = defaults.fov_degrees;
+        self.scene_post_search.clear();
+        self.scene_post_path = None;
+        self.scene_post = Default::default();
+        let Some(project) = &self.project else { return };
+        let Ok(bytes) = std::fs::read(project.root.join(SCENE_VIEW)) else {
+            return;
+        };
+        let Ok(settings) = serde_json::from_slice::<ScenePreferences>(&bytes) else {
+            return;
+        };
+        let view = &mut self.scene_view;
+        view.debug_view = crate::ui::debug_view::VIEWS
+            .into_iter()
+            .find(|(_, name)| *name == settings.view)
+            .map(|(mode, _)| mode)
+            .unwrap_or_default();
+        view.show_grid = settings.grid;
+        view.hide_component_wires = !settings.components;
+        view.show_colliders = settings.colliders;
+        view.show_audio_zones = settings.audio_zones;
+        view.show_acoustics = settings.acoustics;
+        self.camera.speed = settings.speed.clamp(*SPEED.start(), *SPEED.end());
+        self.camera.fov_degrees = settings.fov.clamp(*FOV.start(), *FOV.end());
+        self.scene_post_path = settings.post_process;
+        self.reload_scene_post();
+    }
+
+    pub fn reload_scene_post(&mut self) {
+        self.scene_post = Default::default();
+        let (Some(project), Some(path)) = (&self.project, &self.scene_post_path) else {
+            return;
+        };
+        match project.read_text(path).and_then(|source| {
+            engine_scene::PostProcessSettings::parse(path, &source).map_err(|e| e.to_string())
+        }) {
+            Ok(post) => self.scene_post = post,
+            Err(error) => self.log.error(error),
+        }
+    }
+}
+
 pub fn last_scene(root: &Path) -> Option<String> {
     let contents = std::fs::read(root.join(LAST_SCENE)).ok()?;
     let path = serde_json::from_slice::<String>(&contents).ok()?;

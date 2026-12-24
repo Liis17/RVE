@@ -2514,6 +2514,43 @@ fn hierarchy_marks_prefab_instances_and_does_not_drag_their_objects() {
 }
 
 #[test]
+fn scene_flight_wheel_changes_speed_without_zoom_even_after_release() {
+    let (mut h, mut dock, _) = play_beside_scene();
+    let point = h.state.scene_view.rect.unwrap().center();
+    let revision = h.scene().revision();
+    let before = h.state.camera;
+    full_frame(
+        &mut h,
+        &mut dock,
+        vec![
+            Event::PointerMoved(point),
+            button(point, PointerButton::Secondary, true),
+        ],
+    );
+    let wheel = |y| Event::MouseWheel {
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, y),
+        modifiers: Modifiers::NONE,
+    };
+    full_frame(&mut h, &mut dock, vec![wheel(1.0)]);
+    assert!(h.state.camera.speed > before.speed);
+    full_frame(&mut h, &mut dock, vec![wheel(-1000.0)]);
+    assert_eq!(
+        h.state.camera.speed,
+        *crate::viewport::camera::SPEED.start()
+    );
+    full_frame(
+        &mut h,
+        &mut dock,
+        vec![button(point, PointerButton::Secondary, false)],
+    );
+    full_frame(&mut h, &mut dock, Vec::new());
+    assert_eq!(h.state.camera.distance, before.distance);
+    assert_eq!(h.scene().revision(), revision);
+}
+
+#[test]
 fn scene_scroll_modes_and_native_gestures() {
     use crate::gestures::ScrollNavigation as Mode;
     use egui::MouseWheelUnit as Unit;
@@ -4248,6 +4285,19 @@ fn material_preview_without_a_selected_asset_shows_a_hint_instead_of_an_old_imag
 
 fn create_panel(ui: &mut egui::Ui, state: &mut EditorState) {
     crate::ui::project_panel::create_menu(ui, state, String::new());
+}
+
+#[test]
+fn scene_camera_button_opens_editor_controls_on_the_right() {
+    let mut h = Harness::new();
+    let labels = h.labels(Vec::new(), scene_view::show);
+    let button = labels.iter().find(|(name, _)| name == "Camera").unwrap().1;
+    assert!(button.center().x > SCREEN.center().x);
+    h.click(button.center(), scene_view::show);
+    let labels = h.labels(Vec::new(), scene_view::show);
+    for field in ["Speed", "FOV", "Post Process", "None"] {
+        assert!(labels.iter().any(|(text, _)| text == field), "{field}");
+    }
 }
 
 #[test]

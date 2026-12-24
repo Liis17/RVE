@@ -31,7 +31,7 @@ const ACTIVE_COLOR: Color32 = Color32::from_rgb(250, 220, 90);
 /// Длина ручки — доля расстояния до камеры: гизмо сохраняет размер на экране.
 const HANDLE_SCREEN_FRACTION: f32 = 0.18;
 const MARKER_HIT_POINTS: f32 = 12.0;
-const FLY_UNITS_PER_SECOND: f32 = 6.0;
+
 /// Брошенная модель ложится на пол не дальше этого числа расстояний до цели камеры.
 const MAX_DROP_DISTANCE_FACTOR: f32 = 10.0;
 
@@ -75,11 +75,91 @@ fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     point.distance(a + segment * t)
 }
 
+fn post_groups(paths: Vec<String>, folder: &str, query: &str) -> (Vec<String>, Vec<String>) {
+    let query = query.trim().to_lowercase();
+    paths
+        .into_iter()
+        .filter(|path| path.to_lowercase().contains(&query))
+        .partition(|path| path.rsplit_once('/').map_or("", |(parent, _)| parent) == folder)
+}
+
+fn camera_settings(ui: &mut egui::Ui, state: &mut EditorState) {
+    use crate::viewport::camera::{FOV, SPEED};
+    let button = ui.button("Camera");
+    let mut drop = button.dnd_release_payload::<AssetDrag>();
+    let mut selected = state.scene_post_path.clone();
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(290.0);
+            ui.add(
+                egui::Slider::new(&mut state.camera.speed, SPEED)
+                    .logarithmic(true)
+                    .text("Speed"),
+            );
+            ui.add(
+                egui::Slider::new(&mut state.camera.fov_degrees, FOV)
+                    .suffix("°")
+                    .text("FOV"),
+            );
+            ui.separator();
+            ui.label("Post Process");
+            let area = ui.scope(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.scene_post_search)
+                        .hint_text("Search post effects")
+                        .desired_width(f32::INFINITY),
+                );
+                let (local, other) = post_groups(
+                    state.assets_of_kind(AssetKind::PostProcess),
+                    &state.current_folder,
+                    &state.scene_post_search,
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        ui.selectable_value(&mut selected, None, "None");
+                        for (name, paths) in [("Current folder", local), ("Other folders", other)] {
+                            if !paths.is_empty() {
+                                ui.strong(name);
+                                for path in paths {
+                                    if ui
+                                        .selectable_label(selected.as_ref() == Some(&path), &path)
+                                        .clicked()
+                                    {
+                                        selected = Some(path);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+            drop = drop
+                .take()
+                .or_else(|| area.response.dnd_release_payload::<AssetDrag>());
+        });
+    if let Some(asset) = drop
+        && AssetKind::of(&asset.0) == AssetKind::PostProcess
+    {
+        selected = Some(asset.0.clone());
+        state.scene_post_search.clear();
+    }
+    if state.scene_post_path != selected {
+        state.scene_post_path = selected;
+        state.reload_scene_post();
+    }
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     state.scene_material_drag = None;
     state.placement_preview = None;
     ui.horizontal(|ui| {
         ui.label("View");
+        if !state.wireframe_supported
+            && state.scene_view.debug_view == engine_render::DebugView::Wireframe
+        {
+            state.scene_view.debug_view = engine_render::DebugView::Lit;
+        }
         super::debug_view::picker(
             ui,
             "scene_debug_view",
@@ -98,6 +178,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
                 ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
             });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            camera_settings(ui, state)
+        });
     });
     if let Some(scene) = &mut state.scene {
         for entry in scene.terrains_mut().iter_mut() {
@@ -384,12 +467,33 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             input.stable_dt.min(0.1),
         )
     });
-    if state.scene_camera_flying || secondary {
+    let flying = state.scene_camera_flying || secondary;
+    if flying {
+        let lines = ui.input(|input| {
+            input
+                .raw
+                .events
+                .iter()
+                .map(|event| match event {
+                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                        egui::MouseWheelUnit::Point => delta.y / 50.0,
+                        _ => delta.y,
+                    },
+                    _ => 0.0,
+                })
+                .sum::<f32>()
+        });
+        if lines != 0.0 {
+            use crate::viewport::camera::SPEED;
+            state.speed_scroll = true;
+            state.camera.speed =
+                (state.camera.speed * 1.2_f32.powf(lines)).clamp(*SPEED.start(), *SPEED.end());
+        }
         if secondary {
             state.camera.look(delta.x, delta.y);
         }
         if forward != 0.0 || right != 0.0 || up != 0.0 {
-            let step = FLY_UNITS_PER_SECOND * dt;
+            let step = state.camera.speed * dt;
             state.camera.fly(forward * step, right * step, up * step);
             ui.ctx().request_repaint();
         }
@@ -400,7 +504,7 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
     } else if middle {
         state.camera.pan(delta.x, delta.y, rect.height());
     }
-    if response.contains_pointer() {
+    if !flying && response.contains_pointer() {
         let line_points = ui
             .ctx()
             .options(|options| options.input_options.line_scroll_speed);
@@ -408,7 +512,13 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             ui.input(|input| crate::gestures::wheel_gestures(&input.raw.events, line_points));
         if let Some(trackpad) = gestures.trackpad {
             state.last_wheel_trackpad = trackpad;
+            state.speed_scroll = false;
         }
+        // Не превращаем хвост сглаженной прокрутки в зум после отпускания ПКМ.
+        if state.speed_scroll && ui.input(|i| i.smooth_scroll_delta.y != 0.0) {
+            return;
+        }
+        state.speed_scroll = false;
         let trackpad = match state.scroll_navigation {
             crate::gestures::ScrollNavigation::Auto => state.last_wheel_trackpad,
             crate::gestures::ScrollNavigation::Trackpad => true,
@@ -1298,6 +1408,21 @@ pub fn bounding_sphere(matrix: Mat4, (min, max): ([f32; 3], [f32; 3])) -> (Vec3,
 mod tests {
     use super::*;
     use crate::viewport::camera::EditorCamera;
+
+    #[test]
+    fn post_search_groups_only_direct_children_and_matches_case_insensitively() {
+        let paths = [
+            "A/Fog.postprocess",
+            "A/Sub/fog.postprocess",
+            "A/Clear.postprocess",
+            "Fog.postprocess",
+        ]
+        .map(String::from);
+        let (local, others) = post_groups(paths.to_vec(), "A", " FOG ");
+        assert_eq!(local, ["A/Fog.postprocess"]);
+        assert_eq!(others, ["A/Sub/fog.postprocess", "Fog.postprocess"]);
+        assert_eq!(post_groups(paths.to_vec(), "", "").0, ["Fog.postprocess"]);
+    }
 
     #[test]
     fn segment_distance_clamps_to_endpoints() {
