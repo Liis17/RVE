@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Grid Snap">
   <g fill="none" stroke="#778799" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M4 7.1h9m-9 5h8M7 4v13.6M12 4v6.8"/>
-    <path d="M15 12v4.4a1.65 1.65 0 1 0 3.3 0V12H21v4.6a4.4 4.4 0 0 1-8.8 0V12Z" fill="#334456"/>
+    <path d="M2.7 7h10.6m-10.6 4.6h7.9M5 4v13.6M9.6 4v9.6"/>
+    <path d="M16 12v4.4a1.65 1.65 0 1 0 3.3 0V12H22v4.6a4.4 4.4 0 0 1-8.8 0V12Z" fill="#334456"/>
   </g>
 </svg>

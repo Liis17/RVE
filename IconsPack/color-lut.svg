@@ -2,7 +2,7 @@
   <g fill="none" stroke="#947eb1" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <rect x="3.1" y="4" width="17.8" height="16" rx="2.1" fill="#514467"/>
     <path d="M3.5 9.5h17m-17 4.9h17m-11.6-10v15m6-15v15"/>
-    <path d="M9.8 10.3h4.2v3.3H9.8Z" fill="#947eb1" stroke="none"/>
+    <path d="M9.7 10.3h4.4v3.3H9.7Z" fill="#c7ace9" stroke="none"/>
     <path d="M15.7 5.1h3.3q.8 0 .8.8v2.7h-4.1Z" fill="#eadbff" stroke="none"/>
   </g>
 </svg>
