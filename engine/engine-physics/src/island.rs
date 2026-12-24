@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 
+use crate::joint::{Joint, JointHandle};
 use crate::narrow::PairKey;
 use crate::world::{ActivePair, BodyHandle, PairKind};
 
-/// Компонента динамических тел, связанных активными collision-парами.
+/// Компонента динамических тел, связанных активными collision-парами и соединениями.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Island {
     pub(crate) bodies: Vec<BodyHandle>,
     pub(crate) pairs: Vec<PairKey>,
+    pub(crate) joints: Vec<JointHandle>,
 }
 
 impl Island {
@@ -16,11 +18,12 @@ impl Island {
     }
 }
 
-/// Строит острова по всем динамическим телам и collision-парам между ними.
-/// Пары, связывающие dynamic со static или kinematic, принадлежат острову dynamic.
+/// Строит острова по всем динамическим телам, collision-парам и соединениям между ними.
+/// Пары и соединения dynamic со static, kinematic или миром принадлежат острову dynamic.
 pub(crate) fn build(
     dynamic_bodies: impl IntoIterator<Item = BodyHandle>,
     pairs: &BTreeMap<PairKey, ActivePair>,
+    joints: &BTreeMap<JointHandle, Joint>,
 ) -> Vec<Island> {
     let mut handles: Vec<_> = dynamic_bodies.into_iter().collect();
     handles.sort_unstable();
@@ -43,6 +46,14 @@ pub(crate) fn build(
             sets.union(*first, *second);
         }
     }
+    for joint in joints.values() {
+        if let (Some(first), Some(second)) = (
+            indices.get(&joint.desc.body),
+            joint.desc.connected.and_then(|body| indices.get(&body)),
+        ) {
+            sets.union(*first, *second);
+        }
+    }
 
     let mut members_by_root: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (index, handle) in handles.into_iter().enumerate() {
@@ -55,6 +66,7 @@ pub(crate) fn build(
         .map(|bodies| Island {
             bodies,
             pairs: Vec::new(),
+            joints: Vec::new(),
         })
         .collect();
     islands.sort_unstable_by_key(|island| island.bodies[0]);
@@ -86,6 +98,17 @@ pub(crate) fn build(
         };
         if let Some(island_index) = island_index {
             islands[island_index].pairs.push(*key);
+        }
+    }
+    for (handle, joint) in joints {
+        let island_index = island_by_body.get(&joint.desc.body).or_else(|| {
+            joint
+                .desc
+                .connected
+                .and_then(|body| island_by_body.get(&body))
+        });
+        if let Some(&island_index) = island_index {
+            islands[island_index].joints.push(*handle);
         }
     }
     islands
@@ -153,9 +176,13 @@ mod tests {
 
     #[test]
     fn empty_and_isolated_dynamic_bodies_make_expected_islands() {
-        assert!(build([], &BTreeMap::new()).is_empty());
+        assert!(build([], &BTreeMap::new(), &BTreeMap::new()).is_empty());
 
-        let islands = build([BodyHandle(9), BodyHandle(2)], &BTreeMap::new());
+        let islands = build(
+            [BodyHandle(9), BodyHandle(2)],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
         assert_eq!(
             body_handles(&islands),
             vec![vec![BodyHandle(2)], vec![BodyHandle(9)]]
@@ -169,7 +196,7 @@ mod tests {
             (2, 3, PairKind::Collision),
             (3, 4, PairKind::Collision),
         ]);
-        let islands = build((1..=4).map(BodyHandle), &contacts);
+        let islands = build((1..=4).map(BodyHandle), &contacts, &BTreeMap::new());
         assert_eq!(
             body_handles(&islands),
             vec![(1..=4).map(BodyHandle).collect::<Vec<_>>()]
@@ -188,6 +215,7 @@ mod tests {
         let islands = build(
             (1..=5).filter(|handle| *handle != 100).map(BodyHandle),
             &contacts,
+            &BTreeMap::new(),
         );
         assert_eq!(
             body_handles(&islands),
@@ -206,7 +234,7 @@ mod tests {
             (2, 60, PairKind::Collision),
             (1, 2, PairKind::Trigger),
         ]);
-        let islands = build([BodyHandle(2), BodyHandle(1)], &contacts);
+        let islands = build([BodyHandle(2), BodyHandle(1)], &contacts, &BTreeMap::new());
         assert_eq!(
             body_handles(&islands),
             vec![vec![BodyHandle(1)], vec![BodyHandle(2)]]
@@ -221,7 +249,7 @@ mod tests {
     #[test]
     fn sleeping_members_stay_in_the_island_and_awake_state_is_detected() {
         let contacts = pairs(&[(1, 2, PairKind::Collision)]);
-        let islands = build([BodyHandle(1), BodyHandle(2)], &contacts);
+        let islands = build([BodyHandle(1), BodyHandle(2)], &contacts, &BTreeMap::new());
         assert_eq!(islands[0].bodies, vec![BodyHandle(1), BodyHandle(2)]);
         assert!(!islands[0].has_awake_body(|_| false));
         assert!(islands[0].has_awake_body(|handle| handle == BodyHandle(2)));
@@ -230,7 +258,7 @@ mod tests {
     #[test]
     fn dynamic_contact_islands_are_built_without_sleep_metadata() {
         let contacts = pairs(&[(1, 2, PairKind::Collision)]);
-        let islands = build([BodyHandle(1), BodyHandle(2)], &contacts);
+        let islands = build([BodyHandle(1), BodyHandle(2)], &contacts, &BTreeMap::new());
         assert_eq!(
             body_handles(&islands),
             vec![vec![BodyHandle(1), BodyHandle(2)]]
@@ -240,7 +268,11 @@ mod tests {
     #[test]
     fn awake_island_keeps_separate_fully_sleeping_islands_in_the_partition() {
         let contacts = pairs(&[(2, 3, PairKind::Collision)]);
-        let islands = build([BodyHandle(1), BodyHandle(2), BodyHandle(3)], &contacts);
+        let islands = build(
+            [BodyHandle(1), BodyHandle(2), BodyHandle(3)],
+            &contacts,
+            &BTreeMap::new(),
+        );
         assert_eq!(
             body_handles(&islands),
             vec![vec![BodyHandle(1)], vec![BodyHandle(2), BodyHandle(3)]]
@@ -260,9 +292,61 @@ mod tests {
             (1, 2, PairKind::Collision),
             (8, 9, PairKind::Collision),
         ]);
-        let first = build([9, 8, 3, 2, 1].map(BodyHandle), &first_pairs);
-        let second = build([1, 2, 3, 8, 9].map(BodyHandle), &second_pairs);
+        let first = build(
+            [9, 8, 3, 2, 1].map(BodyHandle),
+            &first_pairs,
+            &BTreeMap::new(),
+        );
+        let second = build(
+            [1, 2, 3, 8, 9].map(BodyHandle),
+            &second_pairs,
+            &BTreeMap::new(),
+        );
         assert_eq!(first, second);
         assert_eq!(first[0].pairs, vec![PairKey::new(1, 2), PairKey::new(2, 3)]);
+    }
+
+    #[test]
+    fn joints_join_dynamic_islands_and_static_anchors_do_not() {
+        use crate::joint::{Joint, JointDesc, JointHandle, JointKind};
+        use glam::{Quat, Vec3};
+        let joint = |body: u64, connected: Option<u64>| {
+            Joint::new(JointDesc {
+                body: BodyHandle(body),
+                connected: connected.map(BodyHandle),
+                kind: JointKind::BallSocket,
+                anchor: Vec3::ZERO,
+                connected_anchor: Vec3::ZERO,
+                axis: Vec3::Y,
+                relative_rotation: Quat::IDENTITY,
+                collide_connected: false,
+                break_force: None,
+                break_torque: None,
+            })
+        };
+        // 1–2 соединены, 3 и 4 держатся за общее static-тело 50, 5 закреплено в мире.
+        let joints = BTreeMap::from([
+            (JointHandle(1), joint(2, Some(1))),
+            (JointHandle(2), joint(3, Some(50))),
+            (JointHandle(3), joint(50, Some(4))),
+            (JointHandle(4), joint(5, None)),
+        ]);
+        let islands = build((1..=5).map(BodyHandle), &BTreeMap::new(), &joints);
+        assert_eq!(
+            body_handles(&islands),
+            vec![
+                vec![BodyHandle(1), BodyHandle(2)],
+                vec![BodyHandle(3)],
+                vec![BodyHandle(4)],
+                vec![BodyHandle(5)],
+            ]
+        );
+        let owned: Vec<_> = islands.iter().map(|island| island.joints.clone()).collect();
+        assert_eq!(
+            owned,
+            [1, 2, 3, 4]
+                .map(|handle| vec![JointHandle(handle)])
+                .to_vec()
+        );
     }
 }

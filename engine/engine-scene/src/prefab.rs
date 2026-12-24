@@ -20,6 +20,7 @@ use crate::document::{
     validate_environment, validate_material_override, validate_screen_shaders, virtual_path_serde,
 };
 use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
+use crate::joint::{JointComponent, joint_problem};
 use crate::material_slots_serde;
 use crate::network::{
     NetworkIdentityComponent, NetworkTransformComponent, validate_network_transform,
@@ -86,6 +87,8 @@ pub struct PrefabOverride {
     pub collider: Option<ColliderComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rigid_body: Option<RigidBodyComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<JointComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_controller: Option<CharacterControllerComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +321,13 @@ pub fn apply_override(object: &mut SceneObject, change: &PrefabOverride) -> Resu
             .as_mut()
             .ok_or("override rigid_body: у объекта нет rigid_body")?;
         *target = body;
+    }
+    if let Some(joint) = &change.joint {
+        let target = object
+            .joint
+            .as_mut()
+            .ok_or("override joint: у объекта нет joint")?;
+        *target = joint.clone();
     }
     if let Some(controller) = change.character_controller {
         let target = object
@@ -597,7 +607,7 @@ impl PrefabTemplate {
                         .map(|parent| local_id(parent).to_owned()),
                     ..object.clone()
                 };
-                remap_object_param_refs(&mut object, |reference| {
+                remap_object_refs(&mut object, |reference| {
                     reference
                         .strip_prefix(TEMPLATE_INSTANCE)
                         .and_then(|rest| rest.strip_prefix('.'))
@@ -835,6 +845,9 @@ pub(crate) fn validate_instances(
                     "физический материал override",
                 )?;
             }
+            if let Some(problem) = change.joint.as_ref().and_then(joint_problem) {
+                return Err(SceneError::new(source, Some(id), problem));
+            }
             if let Some(environment) = &change.environment {
                 validate_environment(source, id, assets, environment)?;
             }
@@ -915,7 +928,7 @@ impl Expander<'_, '_> {
                 .map(|object| object.id.clone())
                 .collect::<HashSet<_>>();
             for object in &mut local {
-                remap_object_param_refs(object, |reference| {
+                remap_object_refs(object, |reference| {
                     local_ids
                         .contains(reference)
                         .then(|| map_id(&instance.id, &prefab.root, reference))
@@ -1062,7 +1075,8 @@ impl Expander<'_, '_> {
     }
 }
 
-fn remap_object_param_refs(
+/// Переносит ссылки на объекты в параметрах скриптов и соединении.
+pub(crate) fn remap_object_refs(
     object: &mut SceneObject,
     mut remap: impl FnMut(&str) -> Option<String>,
 ) {
@@ -1088,6 +1102,14 @@ fn remap_object_param_refs(
         for value in params.values_mut() {
             visit(value, remap);
         }
+    }
+    if let Some(connected) = object
+        .joint
+        .as_mut()
+        .and_then(|joint| joint.connected.as_mut())
+        && let Some(mapped) = remap(connected)
+    {
+        *connected = mapped;
     }
     for script in &mut object.lite_scripts {
         remap_params(&mut script.params, &mut remap);

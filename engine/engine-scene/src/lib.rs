@@ -11,6 +11,7 @@ pub mod camera_settings;
 pub mod color_lut;
 pub mod document;
 pub mod fog;
+pub mod joint;
 pub mod light;
 pub mod material_asset;
 pub(crate) mod material_slots_serde;
@@ -63,6 +64,7 @@ pub use fog::{
     FogQuality, FogQualityMode, MAX_FOG_ANISOTROPY, MAX_FOG_EXTENT, MIN_FOG_EXTENT,
     VolumetricFogComponent, volumetric_fog_problem,
 };
+pub use joint::{JointComponent, JointType, joint_problem};
 pub use light::ShadowSettings;
 pub use material_asset::{
     LitValues, MaterialAsset, MaterialAssetError, ResolvedAlpha, ResolvedMaterialAsset,
