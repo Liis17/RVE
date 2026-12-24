@@ -23,7 +23,7 @@ const ALPHA_CUTOFF: f32 = 0.5;
 /// Part of the width of a view behind its surroundings at which a sample is fully shaded, and the
 /// light it loses there.
 const GAP_DEPTH: f32 = 0.06;
-const GAP_SHADE: f32 = 0.8;
+const GAP_SHADE: f32 = 0.7;
 
 /// A billboard ready for upload.
 #[derive(Debug)]

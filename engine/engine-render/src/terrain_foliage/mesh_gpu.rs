@@ -79,9 +79,13 @@ const TREE_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
     tree: true,
     dynamic_cull: true,
 };
-/// Vertex stages are shared; the fragment stage dithers between the mesh and its billboard.
+/// Shadow vertex stages are shared; the fragment stage dithers between the mesh and its billboard.
 const TRANSITION_SHADERS: [FoliageMeshShaders; 2] = [
     FoliageMeshShaders {
+        vertex: include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/foliage_mesh.transition.vert.spv"
+        )),
         fragment: include_bytes!(concat!(
             env!("OUT_DIR"),
             "/foliage_mesh.transition.frag.spv"
@@ -95,6 +99,10 @@ const TRANSITION_SHADERS: [FoliageMeshShaders; 2] = [
         ..STATIC_SHADERS
     },
     FoliageMeshShaders {
+        vertex: include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/foliage_mesh.transition.tree.vert.spv"
+        )),
         fragment: include_bytes!(concat!(
             env!("OUT_DIR"),
             "/foliage_mesh.transition.tree.frag.spv"
@@ -368,7 +376,8 @@ mod tests {
             .iter()
             .zip([&STATIC_SHADERS, &TREE_SHADERS])
         {
-            assert_eq!(set(transition)[..3], set(plain)[..3]);
+            assert_ne!(transition.vertex, plain.vertex);
+            assert_eq!(set(transition)[1..3], set(plain)[1..3]);
             assert_ne!(transition.fragment, plain.fragment);
             assert_ne!(transition.prepass, plain.prepass);
             assert_ne!(transition.shadow, plain.shadow);

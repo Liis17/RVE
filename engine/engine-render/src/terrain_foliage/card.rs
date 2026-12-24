@@ -14,7 +14,7 @@ pub struct PushConstants {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TypeGpu {
-    /// Width, height, align_to_normal, wind_bend.
+    /// Width (of a mesh: radius around its vertical axis), height, align_to_normal, wind_bend.
     pub shape: [f32; 4],
     /// Max distance, fade distance, alpha cutoff, gust frequency.
     pub distance_cutoff: [f32; 4],
@@ -29,7 +29,21 @@ pub struct TypeGpu {
 impl From<&FoliageType> for TypeGpu {
     fn from(t: &FoliageType) -> Self {
         Self {
-            shape: [t.width, t.height, t.align_to_normal, t.wind_bend],
+            shape: [
+                if t.kind == Some(super::FoliageKind::Mesh) {
+                    let side = |axis: usize| {
+                        t.local_bounds[0][axis]
+                            .abs()
+                            .max(t.local_bounds[1][axis].abs())
+                    };
+                    side(0).max(side(2)).max(1e-3)
+                } else {
+                    t.width
+                },
+                t.height,
+                t.align_to_normal,
+                t.wind_bend,
+            ],
             wind: [0.; 4],
             previous_wind: [0.; 4],
             previous_time: [0.; 4],
@@ -84,6 +98,17 @@ mod tests {
         assert_eq!(offset_of!(TypeGpu, previous_time), 80);
         assert_eq!(offset_of!(TypeGpu, distance_cutoff), 16);
         assert_eq!(size_of::<[f32; 5]>(), 20);
+    }
+    #[test]
+    fn a_mesh_passes_the_radius_of_its_crown_as_width() {
+        let mut ty = super::super::tests::ty(3);
+        ty.width = 7.;
+        ty.local_bounds = [[-1., 0., -4.], [3., 9., 2.]];
+        assert_eq!(TypeGpu::from(&ty).shape[0], 7.);
+        ty.kind = Some(super::super::FoliageKind::Mesh);
+        assert_eq!(TypeGpu::from(&ty).shape[0], 4.);
+        ty.local_bounds = [[0.; 3], [0., 9., 0.]];
+        assert!(TypeGpu::from(&ty).shape[0] > 0.);
     }
     #[test]
     fn crossed_quads_have_nonzero_area_and_full_uv_coverage() {

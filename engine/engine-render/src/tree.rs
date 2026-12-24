@@ -666,6 +666,12 @@ mod tests {
             let defines = [defines, &[("BILLBOARD_TRANSITION", "1")]].concat();
             assert!(has(&module(&defines), "billboard_transition"));
         }
+        // Only a type with billboards pays for their soft crown shadow.
+        assert!(!has(&module(&[]), "crown_shadow"));
+        assert!(has(
+            &module(&[("BILLBOARD_TRANSITION", "1")]),
+            "crown_shadow"
+        ));
         let plain = module(&[("DEPTH_ONLY", "1")]);
         assert!(!has(&plain, "rve_default_surface"));
     }

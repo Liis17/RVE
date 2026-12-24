@@ -50,6 +50,9 @@ layout(location=11) flat out vec2 out_instance_film;
 layout(location=12) flat out float out_distance;
 layout(location=13) flat out uint out_stable_id;
 layout(location=14) flat out uint out_type;
+#ifdef BILLBOARD_CROWN
+layout(location=15) flat out vec4 out_crown; // Pivot and radius around the trunk.
+#endif
 invariant gl_Position;
 void main() {
     FoliageInstance inst = card_candidates.values[card_list.values[card_ranges.values[card_push.list_offset].y + uint(gl_InstanceIndex)]];
@@ -108,4 +111,7 @@ void main() {
     out_distance=length(inst.position-frame.camera_position.xyz);
     out_stable_id=inst.stable_id;
     out_type=card_push.type_id;
+#ifdef BILLBOARD_CROWN
+    out_crown=vec4(inst.position,ty.shape.x*inst.scale);
+#endif
 }
