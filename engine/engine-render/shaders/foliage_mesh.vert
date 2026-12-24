@@ -95,6 +95,11 @@ void main() {
     gl_Position=out_current_clip;
     gl_Position.xy += frame.render_params.xy*gl_Position.w;
 #endif
+#ifdef SHADOW_PART
+    // Drawn without a fragment stage: an instance removed by the fade leaves the clip volume.
+    if (!foliage_coverage(1.0,length(inst.position-frame.camera_position.xyz),inst.stable_id,card_push.type_id))
+        gl_Position=vec4(2.0,2.0,2.0,1.0);
+#endif
     mat3 yaw=mat3(c,0.0,-s,0.0,1.0,0.0,s,0.0,c);
     mat3 rotation=mat3(right,up,forward)*yaw;
     out_normal=normalize(rotation*in_normal);

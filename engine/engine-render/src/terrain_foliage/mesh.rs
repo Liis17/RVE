@@ -94,12 +94,23 @@ fn resolve_with(
             ty.billboard_distance = 0.0;
             continue;
         };
-        ty.local_bounds = bounds(resolved.iter().map(|part| part.bounds));
+        let shadow: Option<Vec<_>> = ty
+            .shadow_parts
+            .iter()
+            .map(|&(mesh, material)| lookup(mesh, material).filter(|part| part.tree))
+            .collect();
+        let shadow = shadow
+            .filter(|_| ty.billboard.is_some())
+            .unwrap_or_else(|| {
+                ty.shadow_parts.clear();
+                Vec::new()
+            });
+        ty.local_bounds = bounds(resolved.iter().chain(&shadow).map(|part| part.bounds));
         // Tree bounds already contain the bend of the tree itself, which replaces the type bend.
         if resolved.iter().all(|part| part.tree) {
             ty.wind_bend = 0.0;
         }
-        for part in resolved {
+        for part in resolved.into_iter().chain(shadow) {
             parts.push([part.index_count, 0, 0, ty.id as u32]);
         }
         if ty.billboard_distance > 0.0 {
@@ -211,6 +222,37 @@ mod tests {
         assert_eq!(resolve(covered, 1), mesh_only);
         ty.billboard = None;
         assert_eq!(resolve(ty, 1), mesh_only);
+    }
+    #[test]
+    fn shadow_parts_need_a_billboard_and_tree_surfaces() {
+        let mut ty = super::super::tests::ty(7);
+        ty.kind = Some(super::super::FoliageKind::Mesh);
+        ty.mesh_parts = vec![(Some(MeshId(0)), Some(MaterialId(0)))];
+        ty.billboard_distance = 60.;
+        ty.billboard = Some((MeshId(1), MaterialId(1)));
+        ty.shadow_parts = vec![(MeshId(2), MaterialId(0))];
+        let bounds = |x: f32| LocalBounds {
+            min: [-x; 3],
+            max: [x; 3],
+        };
+        let resolve = |mut ty: super::super::FoliageType, tree: bool| {
+            let parts = resolve_with(std::slice::from_mut(&mut ty), |mesh, _| {
+                let side = 1. + mesh.0 as f32;
+                Some(part(12 + mesh.0 as u32 * 6, bounds(side), tree))
+            });
+            (parts[256..].to_vec(), ty)
+        };
+        let far = super::super::cull::FAR_RANGE as u32 + 7;
+        let (parts, resolved) = resolve(ty.clone(), true);
+        assert_eq!(parts, [[12, 0, 0, 7], [24, 0, 0, 7], [18, 0, 0, far]]);
+        assert_eq!(resolved.local_bounds, [[-3.; 3], [3.; 3]]);
+        let (parts, resolved) = resolve(ty.clone(), false);
+        assert_eq!(parts, [[12, 0, 0, 7], [18, 0, 0, far]]);
+        assert!(resolved.shadow_parts.is_empty());
+        ty.billboard = None;
+        let (parts, resolved) = resolve(ty, true);
+        assert_eq!(parts, [[12, 0, 0, 7]]);
+        assert!(resolved.shadow_parts.is_empty());
     }
     fn part(index_count: u32, bounds: LocalBounds, tree: bool) -> Part {
         Part {

@@ -24,6 +24,13 @@ const ALPHA_CUTOFF: f32 = 0.5;
 /// light it loses there.
 const GAP_DEPTH: f32 = 0.06;
 const GAP_SHADE: f32 = 0.7;
+/// One leaf card of so many casts a shadow in the coarse cascades. The next two are its size and
+/// its shift into the crown relative to a card that covers for all of them.
+const SHADOW_LEAVES: usize = 6;
+const SHADOW_LEAF_FILL: f32 = 0.7;
+const SHADOW_LEAF_SINK: f32 = 0.7;
+/// Branches with a smaller share of the surface of the bark cast no shadow there.
+const SHADOW_BRANCH: f32 = 0.02;
 
 /// A billboard ready for upload.
 #[derive(Debug)]
@@ -33,6 +40,9 @@ pub struct Billboard {
     /// sRGB colour with every mip level, base first.
     pub albedo: Vec<u8>,
     pub normals: NormalMipChain,
+    /// Simplified shadow casters of the near model, one per part; empty for models other than
+    /// generated trees.
+    pub shadows: Vec<ModelMesh>,
 }
 
 impl Billboard {
@@ -158,6 +168,11 @@ const SIDE: View = View {
     right: [0.0, 0.0, -1.0],
     towards: [1.0, 0.0, 0.0],
 };
+
+/// `a + b * factor`.
+fn sum(a: [f32; 3], b: [f32; 3], factor: f32) -> [f32; 3] {
+    std::array::from_fn(|axis| a[axis] + b[axis] * factor)
+}
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -518,7 +533,108 @@ pub fn bake_billboard(ty: &TerrainFoliageType, assets: &FoliageAssets) -> Option
         ),
         albedo,
         normals: NormalMipChain::build(BILLBOARD_SIZE, BILLBOARD_SIZE, &normals).ok()?,
+        shadows: shadow_casters(model).unwrap_or_default(),
     })
+}
+
+/// Shadow casters for the coarse cascades: `None` unless every part belongs to a generated tree.
+fn shadow_casters(model: &Model) -> Option<Vec<ModelMesh>> {
+    model.meshes.iter().map(shadow_caster).collect()
+}
+
+/// A part of a tree with far fewer triangles and nearly the same shadow. It is drawn without
+/// textures, so leaf cards are cut down to the area of the leaf in their picture.
+fn shadow_caster(mesh: &ModelMesh) -> Option<ModelMesh> {
+    let tree = mesh.tree.as_ref()?;
+    let leaves = mesh.material.tree?.kind == ModelTreeKind::Leaves;
+    let position = |index: u32| mesh.vertices[index as usize].position;
+    let phase = |triangle: &[u32; 3]| tree[triangle[0] as usize].phase;
+    // Triangles of one leaf card or branch follow each other and share their phase.
+    let pieces: Vec<_> = mesh
+        .indices
+        .as_chunks::<3>()
+        .0
+        .chunk_by(|a, b| phase(a) == phase(b))
+        .collect();
+    let kept: Vec<_> = if leaves {
+        // The generator makes every fourth card an inner one, so a fixed step could keep only those.
+        let pick = |group: &[&[[u32; 3]]]| (phase(&group[0][0]) * group.len() as f32) as usize;
+        pieces
+            .chunks(SHADOW_LEAVES)
+            .map(|group| group[pick(group).min(group.len() - 1)])
+            .collect()
+    } else {
+        let area = |piece: &[[u32; 3]]| {
+            let area = |triangle: &[u32; 3]| {
+                let [a, b, c] = triangle.map(position);
+                let (u, v) = (sum(b, a, -1.0), sum(c, a, -1.0));
+                (dot(u, u) * dot(v, v) - dot(u, v).powi(2)).max(0.0).sqrt()
+            };
+            piece.iter().map(area).sum::<f32>()
+        };
+        let areas: Vec<_> = pieces.iter().map(|piece| area(piece)).collect();
+        let least = areas.iter().sum::<f32>() * SHADOW_BRANCH;
+        let kept = pieces
+            .iter()
+            .zip(&areas)
+            .filter(|(_, area)| **area >= least);
+        kept.map(|(piece, _)| *piece).collect()
+    };
+    let mut out = ModelMesh {
+        vertices: Vec::new(),
+        indices: Vec::new(),
+        tree: None,
+        ..mesh.clone()
+    };
+    let mut wind = Vec::new();
+    for piece in kept {
+        let ids = piece.as_flattened();
+        let (first, last) = (*ids.iter().min().unwrap(), *ids.iter().max().unwrap());
+        let base = out.vertices.len();
+        let range = first as usize..last as usize + 1;
+        out.vertices.extend(&mesh.vertices[range.clone()]);
+        wind.extend(&tree[range]);
+        if leaves {
+            shape_leaf(&mut out.vertices[base..]);
+        }
+        let ids = ids.iter().map(|index| index - first + base as u32);
+        out.indices.extend(ids);
+    }
+    out.tree = Some(wind);
+    Some(out)
+}
+
+/// Makes a card stand for the leaves left out around it: larger, with narrow ends, and deeper in
+/// the crown, so that the leaves in front of it stay lit.
+fn shape_leaf(card: &mut [ModelVertex]) {
+    let count = card.len() as f32;
+    let mean = |value: fn(&ModelVertex) -> [f32; 3]| {
+        let add = |total, vertex| sum(total, value(vertex), 1.0 / count);
+        card.iter().fold([0.0; 3], add)
+    };
+    let (center, normal) = (mean(|vertex| vertex.position), mean(|vertex| vertex.normal));
+    let radius = card
+        .iter()
+        .map(|vertex| sum(vertex.position, center, -1.0))
+        .map(|offset| dot(offset, offset).sqrt())
+        .fold(0.0, f32::max);
+    let scale = (SHADOW_LEAVES as f32).sqrt() * SHADOW_LEAF_FILL;
+    // A bent card has three rows of two vertices, a flat one has two.
+    let rows = card.len() / 2;
+    for (row, pair) in card.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let ends = pair.each_ref().map(|vertex| vertex.position);
+        // A quarter of the way to the other end halves the width.
+        let narrow = if rows > 2 && (row == 0 || row + 1 == rows) {
+            0.25
+        } else {
+            0.0
+        };
+        for (vertex, other) in pair.iter_mut().zip([ends[1], ends[0]]) {
+            let end = sum(vertex.position, sum(other, vertex.position, -1.0), narrow);
+            let position = sum(center, sum(end, center, -1.0), scale);
+            vertex.position = sum(position, normal, -radius * scale * SHADOW_LEAF_SINK);
+        }
+    }
 }
 
 /// Bend at full height of a stem that follows the vertices of a tree: a least squares line
@@ -860,5 +976,88 @@ mod tests {
         assert!(bake_billboard(&ty, &FoliageAssets::default()).is_none());
         ty.model = Some("/missing.fbx".into());
         assert!(bake_billboard(&ty, &FoliageAssets::default()).is_none());
+    }
+
+    #[test]
+    fn trees_get_small_shadow_casters_with_their_own_wind() {
+        let phase = |index: usize| index as f32 / 16.0;
+        let tree = |mesh: &mut ModelMesh, kind| {
+            mesh.material.tree = Some(ModelTreeSurface {
+                kind,
+                pixelated: false,
+                translucency: 0.0,
+            });
+        };
+        let part = |cards: Vec<ModelMesh>, kind| {
+            let mut part = quad([0.0; 3], [0.0; 3], [0.0; 3], RED);
+            (part.vertices, part.indices) = (vec![], vec![]);
+            let mut wind = vec![];
+            for (index, card) in cards.into_iter().enumerate() {
+                let base = part.vertices.len() as u32;
+                part.indices.extend(card.indices.iter().map(|i| i + base));
+                part.vertices.extend(card.vertices);
+                wind.extend(
+                    [ModelTreeVertex {
+                        color: RED,
+                        bend: index as f32,
+                        flutter: 0.0,
+                        phase: phase(index),
+                    }; 4],
+                );
+            }
+            part.tree = Some(wind);
+            tree(&mut part, kind);
+            part
+        };
+        let card = |x: usize, size: f32| {
+            quad(
+                [x as f32 * 10.0, 0.0, 0.0],
+                [size, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                RED,
+            )
+        };
+        let leaves = part(
+            (0..16).map(|x| card(x, 1.0)).collect(),
+            ModelTreeKind::Leaves,
+        );
+        let bark = part(
+            vec![card(0, 5.0), card(1, 0.01), card(2, 1.0)],
+            ModelTreeKind::Bark,
+        );
+        let model = model(vec![bark, leaves], vec![]);
+        let [bark, leaves]: [ModelMesh; 2] = shadow_casters(&model).unwrap().try_into().unwrap();
+        assert_eq!(
+            shadow_casters(&model).unwrap(),
+            [bark.clone(), leaves.clone()]
+        );
+        // The twig is gone, everything else of the bark is unchanged.
+        let source = &model.meshes[0];
+        assert_eq!(
+            bark.vertices,
+            [&source.vertices[..4], &source.vertices[8..]].concat()
+        );
+        assert_eq!(bark.indices, [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+        // One card for every six, larger and deeper in the crown, with the bend of its source.
+        assert_eq!(leaves.indices.len(), 3 * 6);
+        let wind = leaves.tree.as_ref().unwrap();
+        for (card, wind) in leaves.vertices.chunks(4).zip(wind.chunks(4)) {
+            let source = &model.meshes[1].vertices[wind[0].bend as usize * 4..][..4];
+            assert!(
+                wind.iter()
+                    .all(|vertex| vertex.phase == phase(wind[0].bend as usize))
+            );
+            let width = card[1].position[0] - card[0].position[0];
+            assert!((width - 6f32.sqrt() * SHADOW_LEAF_FILL).abs() < 1e-4);
+            let center = |card: &[ModelVertex]| (card[0].position[0] + card[1].position[0]) / 2.0;
+            assert!((center(card) - center(source)).abs() < 1e-4);
+            assert!(
+                card.iter()
+                    .all(|v| v.position[2] < source[0].position[2] - 0.5)
+            );
+        }
+        // Other models keep casting their own shadow.
+        assert_eq!(shadow_casters(&sign()), None);
+        assert!(bake(sign()).unwrap().shadows.is_empty());
     }
 }

@@ -873,7 +873,7 @@ fn record_foliage_draws(
 ) {
     use terrain_foliage::{
         card,
-        card_gpu::{Variant, draw_route, select},
+        card_gpu::{Variant, draw_route, draws_part, select},
     };
     let variant = select(pass, prepass, false);
     let pipeline_index = match variant {
@@ -884,6 +884,9 @@ fn record_foliage_draws(
         Variant::Local => 4,
     };
     for draw in &terrain.foliage {
+        if !draws_part(pass, layer, &draw.cascades) {
+            continue;
+        }
         let Some((list, shadow_layer)) = draw_route(
             pass,
             true,

@@ -65,6 +65,9 @@ pub struct FoliageType {
     pub billboard_distance: f32,
     /// Crossed planes in the space of the mesh. Without them the mesh is drawn at any distance.
     pub billboard: Option<(crate::MeshId, crate::MaterialId)>,
+    /// Simplified parts that cast the shadows of the mesh in every cascade but the first, whose
+    /// texels are smaller than their details. Without them the mesh casts all its shadows.
+    pub shadow_parts: Vec<(crate::MeshId, crate::MaterialId)>,
 }
 /// Whether any resolved type has far lists.
 pub(crate) fn has_billboards(types: &[FoliageType]) -> bool {
@@ -646,6 +649,7 @@ mod tests {
             local_bounds: [[-0.5, 0., -0.5], [0.5, 4., 0.5]],
             billboard_distance: 0.,
             billboard: None,
+            shadow_parts: Vec::new(),
         }
     }
     fn chunk<'a>(heights: &'a [i32], map: &'a [[u8; 2]]) -> TerrainChunkData<'a> {

@@ -361,6 +361,13 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
                             let mesh = create_model_mesh(self.renderer, &billboard.mesh)?;
                             resources.meshes.push(mesh);
                             target.billboard = Some((mesh, material));
+                            for (shadow, (_, material)) in
+                                billboard.shadows.iter().zip(&target.mesh_parts)
+                            {
+                                let mesh = create_model_mesh(self.renderer, shadow)?;
+                                resources.meshes.push(mesh);
+                                target.shadow_parts.push((mesh, material.unwrap()));
+                            }
                             resources.billboards.push(billboard);
                         }
                     }

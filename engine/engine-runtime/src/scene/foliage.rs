@@ -181,6 +181,13 @@ pub(super) fn upload(
                     created.meshes.insert(mesh);
                     target.billboard = Some((mesh, material));
                     levels.push(vec![(mesh, material)]);
+                    for (shadow, (_, material)) in billboard.shadows.iter().zip(&target.mesh_parts)
+                    {
+                        let mesh = create_model_mesh(renderer, shadow)?;
+                        created.meshes.insert(mesh);
+                        target.shadow_parts.push((mesh, material.unwrap()));
+                    }
+                    levels.push(target.shadow_parts.clone());
                 }
             }
             None => target.kind = None,

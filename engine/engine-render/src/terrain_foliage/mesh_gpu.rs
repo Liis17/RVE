@@ -34,6 +34,8 @@ impl MeshPipelines {
         }
     }
 }
+/// Index in the pipelines of trees with billboards.
+pub(crate) const SHADOW_PART_PIPELINE: usize = 5;
 struct FoliageMeshShaders {
     vertex: &'static [u8],
     sun: &'static [u8],
@@ -46,6 +48,8 @@ struct FoliageMeshShaders {
     tree: bool,
     /// Set per draw instead of drawing both sides.
     dynamic_cull: bool,
+    /// Vertex stage of an additional sun pipeline without a fragment stage, for `shadow_parts`.
+    shadow_part: Option<&'static [u8]>,
 }
 const STATIC_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
     vertex: include_bytes!(concat!(env!("OUT_DIR"), "/foliage_mesh.vert.spv")),
@@ -59,6 +63,7 @@ const STATIC_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
     shadow: SHADOW_MASK_SHADER,
     tree: false,
     dynamic_cull: false,
+    shadow_part: None,
 };
 const TREE_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
     vertex: include_bytes!(concat!(env!("OUT_DIR"), "/foliage_mesh.tree.vert.spv")),
@@ -78,6 +83,7 @@ const TREE_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
     shadow: SHADOW_MASK_SHADER,
     tree: true,
     dynamic_cull: true,
+    shadow_part: None,
 };
 /// Shadow vertex stages are shared; the fragment stage dithers between the mesh and its billboard.
 const TRANSITION_SHADERS: [FoliageMeshShaders; 2] = [
@@ -112,6 +118,10 @@ const TRANSITION_SHADERS: [FoliageMeshShaders; 2] = [
             "/foliage_mesh.transition.tree.depth.frag.spv"
         )),
         shadow: TRANSITION_SHADOW_SHADER,
+        shadow_part: Some(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/foliage_mesh.tree.shadow.part.vert.spv"
+        ))),
         ..TREE_SHADERS
     },
 ];
@@ -227,7 +237,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// One pipeline per `card_gpu::Variant`, in its order.
+    /// One pipeline per `card_gpu::Variant`, in its order, then the one for `shadow_parts`.
     fn build_foliage_mesh_pipelines(
         &self,
         shaders: &FoliageMeshShaders,
@@ -244,6 +254,10 @@ impl Renderer {
         let fragment = ShaderModule::new(device, shaders.fragment)?;
         let prepass = ShaderModule::new(device, shaders.prepass)?;
         let shadow_mask = ShaderModule::new(device, shaders.shadow)?;
+        let shadow_part = shaders
+            .shadow_part
+            .map(|code| ShaderModule::new(device, code))
+            .transpose()?;
         let (bindings, attributes) = vertex_input(shaders.tree);
         let input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
@@ -273,17 +287,21 @@ impl Renderer {
             Pass::Local,
         ]
         .into_iter()
+        .chain(shadow_part.is_some().then_some(Pass::Sun))
         .enumerate()
         {
             let (index, pass) = pass;
             let variant = select(pass, index == 2, false);
             let color = pass == Pass::Opaque;
             let shadow = matches!(pass, Pass::Sun | Pass::Local);
+            let part = shadow_part
+                .as_ref()
+                .filter(|_| index == SHADOW_PART_PIPELINE);
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
                     .module(match pass {
-                        Pass::Sun => sun.handle,
+                        Pass::Sun => part.unwrap_or(&sun).handle,
                         Pass::Local => local.handle,
                         _ => vertex.handle,
                     })
@@ -330,7 +348,7 @@ impl Renderer {
                 .color_attachment_formats(&formats)
                 .depth_attachment_format(DEPTH_FORMAT);
             let infos = [vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
+                .stages(&stages[..if part.is_some() { 1 } else { 2 }])
                 .vertex_input_state(&input)
                 .input_assembly_state(&assembly)
                 .viewport_state(&viewport)

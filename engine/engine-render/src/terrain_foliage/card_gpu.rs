@@ -533,6 +533,13 @@ pub(crate) fn draw_route(
         Pass::Local => (casts_shadow && layer < local).then_some((1 + sun + layer, layer)),
     }
 }
+/// Whether a part takes part in a pass, see [`Draw::cascades`].
+pub(crate) fn draws_part(pass: Pass, layer: usize, cascades: &std::ops::Range<usize>) -> bool {
+    match pass {
+        Pass::Sun => cascades.contains(&layer),
+        _ => cascades.start == 0,
+    }
+}
 pub(crate) struct Draw {
     pub(crate) type_id: u8,
     pub(crate) casts_shadow: bool,
@@ -550,6 +557,8 @@ pub(crate) struct Draw {
     pub(crate) tree: Option<vk::Buffer>,
     /// Set for pipelines with a dynamic cull mode.
     pub(crate) cull_mode: Option<vk::CullModeFlags>,
+    /// Cascades in which the part casts its shadow; one that skips the first is only drawn there.
+    pub(crate) cascades: std::ops::Range<usize>,
     /// The billboard of the type, drawn from its far list.
     pub(crate) far: bool,
     pub(crate) indices: vk::Buffer,
@@ -557,6 +566,20 @@ pub(crate) struct Draw {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+    #[test]
+    fn every_cascade_gets_one_form_of_the_near_mesh() {
+        let (mesh, simplified) = (0..1, 1..usize::MAX);
+        for layer in 0..4 {
+            assert_eq!(draws_part(Pass::Sun, layer, &mesh), layer == 0);
+            assert_eq!(draws_part(Pass::Sun, layer, &simplified), layer != 0);
+            assert!(draws_part(Pass::Sun, layer, &(0..usize::MAX)));
+            // Simplified parts never show up in the view or in shadows of local lights.
+            for pass in [Pass::Prepass, Pass::Opaque, Pass::Local] {
+                assert!(draws_part(pass, layer, &mesh));
+                assert!(!draws_part(pass, layer, &simplified));
+            }
+        }
+    }
     #[test]
     fn main_early_only_and_shadow_casters() {
         for caster in [false, true] {

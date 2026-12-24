@@ -106,6 +106,12 @@ const SHADERS: &[ShaderBuild] = &[
         "foliage_mesh.transition.tree.vert.spv",
     ),
     (
+        "foliage_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("TREE", "1"), ("SHADOW", "1"), ("SHADOW_PART", "1")],
+        "foliage_mesh.tree.shadow.part.vert.spv",
+    ),
+    (
         "foliage_mesh.frag",
         naga::ShaderStage::Fragment,
         &[],

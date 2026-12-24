@@ -751,6 +751,7 @@ impl Renderer {
                                 vertices: cards.geometry[0].buffer,
                                 tree: None,
                                 cull_mode: None,
+                                cascades: 0..usize::MAX,
                                 far: false,
                                 indices: cards.geometry[1].buffer,
                             });
@@ -761,11 +762,14 @@ impl Renderer {
                                 continue;
                             }
                             let billboards = ty.billboard_distance > 0.0;
-                            let near = ty.mesh_parts.iter().map(|part| (*part, false));
-                            let far = ty
-                                .billboard
-                                .map(|(mesh, material)| ((Some(mesh), Some(material)), true));
-                            for ((mesh, material), far) in near.chain(far) {
+                            let bound = |(mesh, material)| (Some(mesh), Some(material));
+                            let all = usize::MAX;
+                            let fine = if ty.shadow_parts.is_empty() { all } else { 1 };
+                            let mesh = ty.mesh_parts.iter().map(|part| (*part, 0..fine, false));
+                            let shadow = ty.shadow_parts.iter();
+                            let shadow = shadow.map(|part| (bound(*part), 1..all, false));
+                            let far = ty.billboard.map(|part| (bound(part), 0..all, true));
+                            for ((mesh, material), cascades, far) in mesh.chain(shadow).chain(far) {
                                 let (mesh, material) = terrain_foliage::mesh::draw_part(
                                     &self.meshes,
                                     &self.materials,
@@ -778,6 +782,11 @@ impl Renderer {
                                     (false, true) => &meshes.tree_pipelines,
                                     (false, false) => &meshes.pipelines,
                                 };
+                                let mut pipelines: [_; 5] = std::array::from_fn(|i| pipelines[i]);
+                                if cascades.start > 0 {
+                                    pipelines[3] = meshes.transition[1]
+                                        [terrain_foliage::mesh_gpu::SHADOW_PART_PIPELINE];
+                                }
                                 let cull_mode = if tree.is_some() || far {
                                     let double_sided = material.double_sided;
                                     Some(draw_rasterization_state(double_sided, &IDENTITY_MATRIX).0)
@@ -795,10 +804,11 @@ impl Renderer {
                                     part_count: resource.foliage_parts.len(),
                                     command_index,
                                     layout: meshes.layout.unwrap(),
-                                    pipelines: pipelines.as_slice().try_into().unwrap(),
+                                    pipelines,
                                     vertices: mesh.vertex_buffer.buffer,
                                     tree,
                                     cull_mode,
+                                    cascades,
                                     far,
                                     indices: mesh.index_buffer.buffer,
                                 });

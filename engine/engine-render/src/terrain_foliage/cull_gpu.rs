@@ -408,6 +408,7 @@ mod dispatch_tests {
             local_bounds: [[0.; 3], [1.; 3]],
             billboard_distance: 0.,
             billboard: None,
+            shadow_parts: Vec::new(),
         };
         ty.id = 0;
         let tile = super::super::Tile {
