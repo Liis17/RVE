@@ -8,11 +8,12 @@ use std::sync::Arc;
 use engine_assets::Model;
 use engine_physics::{
     Hull, ObjectWorldTransform, Pose, Shape, TriMesh, character_capsule_shape,
-    primitive_collider_shape,
+    object_world_transform, primitive_collider_shape,
 };
 use engine_scene::{
     AcousticProbesComponent, AcousticShapeComponent, AcousticShapeKind, AcousticShapeRole,
-    AudioZoneShape, CharacterControllerComponent, ColliderComponent, ColliderShape,
+    AudioZoneShape, CharacterControllerComponent, ColliderComponent, ColliderShape, JointType,
+    ObjectHandle, World,
 };
 use glam::{Mat4, Vec3};
 
@@ -35,6 +36,7 @@ pub enum WireStyle {
     AcousticDetail,
     AcousticProxy,
     AcousticProbes,
+    Joint,
 }
 
 /// Рёбра одного коллайдера или капсулы контроллера.
@@ -134,6 +136,45 @@ pub fn acoustic_probes_wire(transform: Mat4, probes: AcousticProbesComponent) ->
             .map(|(a, b)| [points[a], points[b]])
             .collect(),
     }
+}
+
+/// Соединение объекта: метки обоих якорей, линии от центров тел через якоря и ось шарнира.
+/// Якоря вычисляются так же, как при создании соединения в физике.
+pub fn joint_wire(world: &World, object: ObjectHandle) -> Option<ColliderWire> {
+    const MARK: f32 = 0.08;
+    const AXIS: f32 = 0.5;
+    let joint = world.joint(object)?;
+    let owner = object_world_transform(world, object).ok()?;
+    let anchor = Placement::new(owner, Vec3::from_array(joint.anchor)).point(Vec3::ZERO);
+    let connected = match joint.connected.as_deref() {
+        Some(id) => Some(object_world_transform(world, world.handle(id)?).ok()?),
+        None => None,
+    };
+    let connected_anchor = match (joint.connected_anchor, connected) {
+        (None, _) => anchor,
+        (Some(point), None) => Vec3::from_array(point),
+        (Some(point), Some(body)) => {
+            Placement::new(body, Vec3::from_array(point)).point(Vec3::ZERO)
+        }
+    };
+    let mut segments = vec![[owner.pose.position, anchor], [anchor, connected_anchor]];
+    if let Some(body) = connected {
+        segments.push([connected_anchor, body.pose.position]);
+    }
+    for point in [anchor, connected_anchor] {
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            segments.push([point - axis * MARK, point + axis * MARK]);
+        }
+    }
+    if joint.kind == JointType::Hinge
+        && let Some(axis) = (owner.pose.rotation * Vec3::from_array(joint.axis)).try_normalize()
+    {
+        segments.push([anchor - axis * AXIS, anchor + axis * AXIS]);
+    }
+    Some(ColliderWire {
+        style: WireStyle::Joint,
+        segments,
+    })
 }
 
 fn capsule_wire(transform: Mat4, center: Vec3, radius: f32, cylinder_height: f32) -> Vec<Segment> {
@@ -875,6 +916,47 @@ shape = { kind = "line", start = [0.0, 0.0, 0.0], end = [0.0, 1.0, 0.0] }
         ]);
         let hull = cache.hull("crate.fbx", &tetrahedron).unwrap();
         assert_eq!(hull.vertices().len(), 4);
+    }
+
+    #[test]
+    fn joint_wire_links_both_anchors_and_shows_the_hinge_axis() {
+        let source = r#"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "post"
+[objects.transform]
+position = [4.0, 0.0, 0.0]
+[objects.collider]
+[[objects]]
+id = "door"
+[objects.transform]
+position = [1.0, 0.0, 0.0]
+scale = [2.0, 1.0, 1.0]
+[objects.collider]
+[objects.rigid_body]
+kind = "dynamic"
+[objects.joint]
+kind = "hinge"
+connected = "post"
+anchor = [0.5, 0.0, 0.0]
+connected_anchor = [-1.0, 0.0, 0.0]
+"#;
+        let document = engine_scene::SceneDocument::parse("joint.rvescene", source).unwrap();
+        let world = World::from_document(&document).unwrap();
+        let wire = joint_wire(&world, world.handle("door").unwrap()).unwrap();
+        assert_eq!(wire.style, WireStyle::Joint);
+        // Якорь владельца масштабируется, как и смещение коллайдера.
+        let anchor = Vec3::new(2.0, 0.0, 0.0);
+        let target = Vec3::new(3.0, 0.0, 0.0);
+        assert_eq!(wire.segments[1], [anchor, target]);
+        assert_eq!(wire.segments[2], [target, Vec3::new(4.0, 0.0, 0.0)]);
+        assert_eq!(
+            wire.segments.last(),
+            Some(&[anchor - Vec3::Y * 0.5, anchor + Vec3::Y * 0.5])
+        );
+        assert!(joint_wire(&world, world.handle("post").unwrap()).is_none());
     }
 
     #[test]

@@ -1518,6 +1518,7 @@ fn has_component(object: &SceneObject, component: &ComponentKind) -> bool {
         ComponentKind::Collider => object.collider.is_some(),
         ComponentKind::RigidBody => object.rigid_body.is_some(),
         ComponentKind::CharacterController => object.character_controller.is_some(),
+        ComponentKind::Joint => object.joint.is_some(),
         ComponentKind::AudioSource => object.audio_source.is_some(),
         ComponentKind::AudioZone => object.audio_zone.is_some(),
         ComponentKind::AcousticShape => object.acoustic_shape.is_some(),

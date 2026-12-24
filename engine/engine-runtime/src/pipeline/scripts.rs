@@ -692,9 +692,13 @@ pub(crate) fn scripts_thread(
         let sync_started = Instant::now();
         if let (Some(client), Some(sync)) = (&mut physics_client, &mut physics_sync) {
             let mut commands = scripts.drain_physics_commands();
+            let mut changes = std::mem::take(&mut spawn_physics.changes);
             match sync.sync_world_commands(&mut world) {
                 Ok(world_commands) => {
                     commands.extend(world_commands);
+                    // Соединения сверяются после всех вставок и удалений тел этого кадра.
+                    let client = scripts.network_mode() == NetMode::Client;
+                    changes.extend(sync.sync_joints(&world, client));
                     for warning in sync.take_warnings() {
                         log::warn!("[physics] привязка не обновлена: {warning}");
                     }
@@ -706,7 +710,6 @@ pub(crate) fn scripts_thread(
                 }
             }
             commands.append(&mut spawn_physics.velocities);
-            let changes = std::mem::take(&mut spawn_physics.changes);
             if let Err(error) = client.step_with_changes(dt, changes, commands) {
                 // Остановка выставляет interrupt до Shutdown физики: шаг, отправленный уже
                 // после выхода сервера, — ожидаемое завершение, а не сбой.

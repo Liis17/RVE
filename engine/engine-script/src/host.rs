@@ -1891,6 +1891,11 @@ impl ScriptHost {
         }
     }
 
+    /// Network mode set by the last [`Self::set_network_state`]; offline before it.
+    pub fn network_mode(&self) -> NetMode {
+        self.net.borrow().mode()
+    }
+
     /// Creates the root of a prefab for the network bridge. The request passes the same checks and
     /// goes through the same application path as `rve.spawn`, but it is applied before this call
     /// returns. The root is in `World` afterwards, and its `on_start` runs in the next update. A heavy

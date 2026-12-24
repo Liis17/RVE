@@ -2,7 +2,8 @@
 
 use super::{
     EditorScene, ensure_asset, ensure_param_assets, expand_document_with, file_stem,
-    remap_document_script_refs, remap_object_script_refs, rename_reference, subtree_ids, unique_id,
+    remap_document_refs, remap_instance_refs, remap_object_refs, rename_reference, subtree_ids,
+    unique_id,
 };
 use engine_files::VirtualPath;
 use engine_scene::{
@@ -107,7 +108,7 @@ impl EditorScene {
             for parent in parents {
                 *parent = parent.take().map(mapped);
             }
-            remap_document_script_refs(document, |reference| mapped(reference.to_owned()));
+            remap_document_refs(document, |reference| mapped(reference.to_owned()));
             ensure_asset(document, prefab);
             document.instances.push(PrefabInstance {
                 id: id.to_owned(),
@@ -127,7 +128,7 @@ impl EditorScene {
     /// (`door1-handle`). Вложенные экземпляры остаются экземплярами, overrides переходят
     /// на них или на скопированные объекты.
     pub fn unpack(&mut self, id: &str) -> Result<(), String> {
-        let instance = self
+        let mut instance = self
             .instance(id)
             .cloned()
             .ok_or_else(|| format!("{id:?} не является экземпляром префаба"))?;
@@ -166,6 +167,23 @@ impl EditorScene {
 
         let mut objects = prefab.objects.clone();
         let mut nested = prefab.instances.clone();
+        // Ссылки префаба локальны, а ссылки overrides уже действуют в сцене: переводятся до слияния.
+        for object in &mut objects {
+            remap_object_refs(object, |reference| {
+                rename_reference(&renamed, reference.to_owned())
+            });
+        }
+        for inner in &mut nested {
+            remap_instance_refs(inner, |reference| {
+                rename_reference(&renamed, reference.to_owned())
+            });
+        }
+        // Внешние ссылки `id.<local>...` переходят на новые объекты.
+        let outside = |reference: String| match reference.strip_prefix(&format!("{id}.")) {
+            Some(local) => rename_reference(&renamed, local.to_owned()),
+            None => reference,
+        };
+        remap_instance_refs(&mut instance, |reference| outside(reference.to_owned()));
         for change in &instance.overrides {
             let (head, rest) = match change.target.split_once('.') {
                 Some((head, rest)) => (head, Some(rest)),
@@ -202,9 +220,6 @@ impl EditorScene {
             |parent: Option<String>| parent.map(|parent| rename_reference(&renamed, parent));
         for object in &mut objects {
             object.parent = remap(object.parent.take());
-            remap_object_script_refs(object, |reference| {
-                rename_reference(&renamed, reference.to_owned())
-            });
             object.id = renamed[&object.id].clone();
         }
         for inner in &mut nested {
@@ -232,11 +247,6 @@ impl EditorScene {
                 root.transform = Some(transform);
             }
         }
-        // Внешние ссылки `id.<local>...` переходят на новые объекты.
-        let outside = |reference: String| match reference.strip_prefix(&format!("{id}.")) {
-            Some(local) => rename_reference(&renamed, local.to_owned()),
-            None => reference,
-        };
         let assets = prefab.assets.clone();
         self.edit(None, |document| {
             document.instances.retain(|existing| existing.id != id);
@@ -253,7 +263,7 @@ impl EditorScene {
             for parent in parents {
                 *parent = parent.take().map(outside);
             }
-            remap_document_script_refs(document, |reference| outside(reference.to_owned()));
+            remap_document_refs(document, |reference| outside(reference.to_owned()));
             for asset in assets {
                 if !document
                     .assets
@@ -557,6 +567,9 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     if outer.character_controller.is_some() {
         base.character_controller = outer.character_controller;
     }
+    if outer.joint.is_some() {
+        base.joint = outer.joint.clone();
+    }
     if outer.audio_source.is_some() {
         base.audio_source = outer.audio_source.clone();
     }
@@ -609,7 +622,7 @@ fn merge_override(base: &mut PrefabOverride, outer: &PrefabOverride) {
     }
 }
 
-fn is_empty(change: &PrefabOverride) -> bool {
+pub(super) fn is_empty(change: &PrefabOverride) -> bool {
     change.name.is_none()
         && change.transform.is_none()
         && change.mesh_renderer.is_none()
@@ -621,6 +634,7 @@ fn is_empty(change: &PrefabOverride) -> bool {
         && change.collider.is_none()
         && change.rigid_body.is_none()
         && change.character_controller.is_none()
+        && change.joint.is_none()
         && change.audio_source.is_none()
         && change.audio_zone.is_none()
         && change.acoustic_shape.is_none()
@@ -732,6 +746,11 @@ pub(crate) fn object_override(
     match (base.character_controller, edited.character_controller) {
         (None, None) => {}
         (Some(from), Some(to)) => change.character_controller = (to != from).then_some(to),
+        _ => return Err(COMPONENTS.to_owned()),
+    }
+    match (&base.joint, &edited.joint) {
+        (None, None) => {}
+        (Some(from), Some(to)) => change.joint = (to != from).then(|| to.clone()),
         _ => return Err(COMPONENTS.to_owned()),
     }
     match (&base.audio_source, &edited.audio_source) {
@@ -934,6 +953,7 @@ pub enum OverrideField {
     Collider,
     RigidBody,
     CharacterController,
+    Joint,
     AudioSource,
     AudioZone,
     AcousticShape,
@@ -974,6 +994,7 @@ impl EditorScene {
             OverrideField::Collider => change.collider.is_some(),
             OverrideField::RigidBody => change.rigid_body.is_some(),
             OverrideField::CharacterController => change.character_controller.is_some(),
+            OverrideField::Joint => change.joint.is_some(),
             OverrideField::AudioSource => change.audio_source.is_some(),
             OverrideField::AudioZone => change.audio_zone.is_some(),
             OverrideField::AcousticShape => change.acoustic_shape.is_some(),
@@ -1026,6 +1047,7 @@ impl EditorScene {
                     OverrideField::Collider => change.collider = None,
                     OverrideField::RigidBody => change.rigid_body = None,
                     OverrideField::CharacterController => change.character_controller = None,
+                    OverrideField::Joint => change.joint = None,
                     OverrideField::AudioSource => change.audio_source = None,
                     OverrideField::AudioZone => change.audio_zone = None,
                     OverrideField::AcousticShape => change.acoustic_shape = None,
@@ -1056,7 +1078,7 @@ impl EditorScene {
             .origin(id)
             .cloned()
             .ok_or_else(|| format!("{id:?} не является объектом экземпляра"))?;
-        let change = self
+        let mut change = self
             .object_override(id)
             .cloned()
             .ok_or_else(|| format!("у объекта {id:?} нет overrides"))?;
@@ -1065,6 +1087,26 @@ impl EditorScene {
             .map(|instance| instance.prefab.clone())
             .ok_or_else(|| format!("экземпляр {:?} не найден", origin.instance))?;
         let mut prefab = (self.loader)(&path).map_err(|error| error.to_string())?;
+        // Id сцены переводится в локальный id префаба; объект вне экземпляра префаб назвать не может.
+        if let Some(connected) = change
+            .joint
+            .as_mut()
+            .and_then(|joint| joint.connected.as_mut())
+        {
+            let instance = &origin.instance;
+            *connected = if connected == instance {
+                nested_root(&self.loader, &path)?
+            } else {
+                connected
+                    .strip_prefix(&format!("{instance}."))
+                    .ok_or_else(|| {
+                        format!(
+                            "joint.connected {connected:?} находится вне экземпляра {instance:?}"
+                        )
+                    })?
+                    .to_owned()
+            };
+        }
         let (head, rest) = match change.target.split_once('.') {
             Some((head, rest)) => (head, Some(rest)),
             None => (change.target.as_str(), None),
@@ -1511,6 +1553,88 @@ mod tests {
         transform.position[1] = 1.0;
         scene.set_transform("door.handle", transform, None).unwrap();
         assert!(scene.object_override("door.handle").is_none());
+    }
+
+    /// Дверь-шарнир: корень — dynamic тело, соединённое с неподвижной рамой префаба.
+    const HINGED_DOOR: &str = "[[objects]]\nid = \"leaf\"\n[objects.collider]\n[objects.rigid_body]\nkind = \"dynamic\"\n[objects.joint]\nkind = \"hinge\"\nconnected = \"frame\"\n[[objects]]\nid = \"frame\"\nparent = \"leaf\"\n[objects.collider]\n";
+
+    fn hinged_scene() -> EditorScene {
+        let files = Files::with(&[("prefabs/hinged.rveprefab", HINGED_DOOR)]);
+        let mut scene = scene_with(&files);
+        scene
+            .create_object(
+                &NewObject::Prefab(path("/prefabs/hinged.rveprefab"), [0.0; 3]),
+                None,
+            )
+            .unwrap();
+        let wall = scene.create_object(&NewObject::Empty, None).unwrap();
+        scene.change_id(&wall, "wall").unwrap();
+        scene
+            .set_component("wall", Component::Collider(ColliderComponent::default()))
+            .unwrap();
+        scene
+    }
+
+    fn connected(scene: &EditorScene, id: &str) -> Option<String> {
+        scene.object(id)?.joint.clone()?.connected
+    }
+
+    fn edit_joint(scene: &mut EditorScene, change: impl FnOnce(&mut engine_scene::JointComponent)) {
+        scene
+            .edit_object("hinged", None, |object| {
+                change(object.joint.as_mut().unwrap());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn joint_override_follows_ids_and_disappears_with_its_object() {
+        let mut scene = hinged_scene();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("hinged.frame"));
+        assert!(!scene.is_overridden("hinged", &OverrideField::Joint));
+        edit_joint(&mut scene, |joint| {
+            joint.connected = Some("wall".to_owned())
+        });
+        assert!(scene.is_overridden("hinged", &OverrideField::Joint));
+
+        scene.change_id("wall", "pillar").unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("pillar"));
+        let error = scene.prefab_with_override("hinged").unwrap_err();
+        assert!(error.contains("вне экземпляра"), "{error}");
+        // Без второго объекта действует соединение самого префаба.
+        scene.delete_object("pillar").unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("hinged.frame"));
+        assert!(scene.instance("hinged").unwrap().overrides.is_empty());
+        assert!(scene.undo());
+        scene.revert_field("hinged", &OverrideField::Joint).unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("hinged.frame"));
+
+        // Настройка без смены объекта переносится в префаб с локальным id.
+        edit_joint(&mut scene, |joint| joint.break_force = Some(50.0));
+        let (_, prefab) = scene.prefab_with_override("hinged").unwrap();
+        let joint = prefab.objects[0].joint.as_ref().unwrap();
+        assert_eq!(joint.connected.as_deref(), Some("frame"));
+        assert_eq!(joint.break_force, Some(50.0));
+    }
+
+    #[test]
+    fn unpack_keeps_prefab_and_overridden_joints_connected() {
+        let mut scene = hinged_scene();
+        scene.unpack("hinged").unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("hinged-frame"));
+
+        let mut scene = hinged_scene();
+        edit_joint(&mut scene, |joint| joint.break_force = Some(50.0));
+        scene.unpack("hinged").unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("hinged-frame"));
+
+        let mut scene = hinged_scene();
+        edit_joint(&mut scene, |joint| {
+            joint.connected = Some("wall".to_owned())
+        });
+        scene.unpack("hinged").unwrap();
+        assert_eq!(connected(&scene, "hinged").as_deref(), Some("wall"));
     }
 
     #[test]
