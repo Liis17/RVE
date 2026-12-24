@@ -16,7 +16,9 @@ pub(crate) enum Form {
 /// when nothing else matches, and then it is broken. Lines stay lines when they are closed
 /// (a roundabout) unless `area=yes` is set.
 pub(crate) fn classify(tags: &Tags, closed: bool, multipolygon: bool) -> Option<(GeoClass, Form)> {
-    if is_set(tags.get("tunnel")) {
+    // A passage through a building stays on the ground.
+    let tunnel = tags.get("tunnel");
+    if is_set(tunnel) && tunnel != "building_passage" {
         return None;
     }
     let area = if is_set(tags.get("building")) {

@@ -525,7 +525,8 @@ fn line_widths_bridges_and_tunnels() {
     assert_eq!(read(&[("bridge", "no")]), Some((7.0, false)));
     assert_eq!(read(&[("tunnel", "no")]), Some((7.0, false)));
     assert_eq!(read(&[("tunnel", "yes")]), None);
-    assert_eq!(read(&[("tunnel", "building_passage")]), None);
+    assert_eq!(read(&[("tunnel", "culvert")]), None);
+    assert_eq!(read(&[("tunnel", "building_passage")]), Some((7.0, false)));
     // A square on a bridge must not change the ground.
     let tags = [
         ("highway", "pedestrian"),
