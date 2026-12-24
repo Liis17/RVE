@@ -63,7 +63,7 @@ Deactivating a participant suspends the joint. Activating it again restores the 
 
 In a prefab `connected` must name an object of the same prefab. Each copy connects its own objects. An override of the instance can name an object of the containing scene. See [prefab overrides](../scenes/prefabs.md).
 
-A network client does not create joints whose owner or connected object has a [network transform](../networking/replication.md). The server simulates them and the client receives the poses.
+A network client does not create joints whose owner or connected object has a [network transform](../networking/replication.md). The server simulates them and the client receives the poses. `on_joint_break` for such a joint runs only on the server.
 
 ### Lua `object:get_joint`
 
