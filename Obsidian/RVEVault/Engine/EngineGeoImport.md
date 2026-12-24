@@ -2,7 +2,7 @@
 
 Parent: [[Index]]
 
-`engine/engine-geo-import` 0.2.1 превращает файлы реальной местности с диска в участок `GeoArea` ([[Engine/EngineTerrainGen#Участок .rvegeo]]). Крейт предназначен только для rve-editor, но редактор его пока не подключает. Зависимости: engine-terrain-gen, `tiff` без default features (`deflate`, `lzw`), `osmpbf` и `quick-xml`. Сеть, runtime и rve-build не используются. Версия доступна как `VERSION`.
+`engine/engine-geo-import` 0.2.1 превращает файлы реальной местности с диска в участок `GeoArea` ([[Engine/EngineTerrainGen#Участок .rvegeo]]). Единственный потребитель — rve-editor ([[Engine/RveEditor#Импорт реальной местности]]). Зависимости: engine-terrain-gen, `tiff` без default features (`deflate`, `lzw`), `osmpbf` и `quick-xml`. Сеть, runtime и rve-build не используются. Версия доступна как `VERSION`.
 
 ## Контракт
 

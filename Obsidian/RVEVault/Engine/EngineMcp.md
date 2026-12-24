@@ -92,3 +92,5 @@ Parent: [[Index]]
 ## Генерация тирейна
 
 Terrain generation tools are hosted in `editor/src/mcp/terrain.rs`: `terrain_generate` and `terrain_generate_cancel` require EditScene; `terrain_generate_status` requires Read. Status and cancellation remain available during the terrain modal, with the same live permission recheck. Settings merge and asynchronous apply contracts are described in [[Engine/RveEditor#Генератор тирейна]].
+
+`terrain_geo_import` requires both Assets (its declared permission) and EditScene (checked in the handler, because the import changes generator settings). Its contract is described in [[Engine/RveEditor#Импорт реальной местности]].
