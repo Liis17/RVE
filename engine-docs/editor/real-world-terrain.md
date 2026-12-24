@@ -73,7 +73,7 @@ The window then reports:
 | Compression | None, Deflate, LZW |
 | Coordinate system | Geographic EPSG 4326, 4258, 4269; Web Mercator 3857; UTM 32601–32660, 32701–32760, 25828–25838, 26901–26923 |
 | Placement | Pixel scale with a tie point, or a transformation without rotation; area and point pixels |
-| Heights | Metres. Other vertical units, a band scale or a band offset are rejected |
+| Heights | Metres. Other vertical units, a band scale or a band offset are rejected. The GDAL metadata of every band is checked, and malformed metadata rejects the file |
 | No data | NaN, infinity, the GDAL no-data value, and −32768 in signed 16-bit files without that value |
 
 ETRS89 and NAD83 coordinates are treated as WGS84, which can shift the result by up to about 2 m. For any other system the error suggests a conversion with the separate GDAL tools:
@@ -107,7 +107,7 @@ Every imported object gets one of 14 classes. Use the lowercase names in files a
 
 Other tags are ignored. Different objects can overlap: a building usually lies inside an `urban` area, and both classes apply there. Area classes need a closed line or a multipolygon relation. Roads and waterways stay lines when they are closed, unless they also have `area=yes`. As multipolygons they are areas.
 
-The width of a line comes from its `width` tag (1–60 m), then from `lanes` × 3.5 m, then from this table:
+The width of a line comes from its `width` tag (1–60 m), then from `lanes` × 3.5 m in the same range, then from this table. Values outside the range are ignored, and no line in a `.rvegeo` file is wider than 60 m. The road width scale applies later and can make a road wider on the terrain.
 
 | Type | Width |
 |---|---|
@@ -155,6 +155,11 @@ Only lines of class `road` are graded. Tracks, paths, railways, road areas and b
 
 Beside the road the terrain is limited to the roadside slope. In the last quarter of the reach it returns to the original relief. If the height difference is too large for the reach, that last part is steeper than requested. The window and Console then show **Slopes beside roads are steeper than geo.roads.slope at N vertices**. This is a warning, not an error.
 
+Grading has two limits. They apply to the Exact preview and Generate All while Grade roads is on:
+
+- Roads near the grid are divided into profile segments, at most 4,000,000. A segment is about a quarter of the smoothing long, but at least 4 m and at most 16 m. Smoothing up to 64 m therefore reduces their number, and a higher value does not reduce it further. A larger scale or a smaller grid takes in fewer roads.
+- Many wide roads close together can exceed the memory limit for one piece of the terrain. The reach and the width scale decide how far each road extends.
+
 ### Classes in rules
 
 Layer and foliage rules show two lists when the terrain has an area:
@@ -182,6 +187,7 @@ Import errors appear in the window and in Console. The file name comes first whe
 | `unsupported coordinate system EPSG:…`, `no EPSG code of the coordinate system`, `unsupported units of EPSG:…` | Convert the file with the suggested `gdalwarp` command |
 | `… all files must share one system` | Convert all height files to one coordinate system |
 | `heights must be in metres`, `band scale is not supported`, `band offset is not supported` | Convert the heights to plain metres |
+| `invalid GDAL_METADATA: …` | The metadata in the file is damaged. Export the file again |
 | `expected one band`, `expected 16/32 bit integer or 32/64 bit float heights`, `unsupported compression; expected none, Deflate or LZW` | Export the heights in a supported form |
 | `strip or tile is larger than 512 MiB` | Save the file with smaller strips or tiles |
 | `the files do not cover the area`, `the files have no height data in the area` | Check the center and the files |
@@ -199,6 +205,9 @@ These errors appear when you preview or generate:
 | `base.kind: the geo area has no heights` | Import GeoTIFF files or choose another base |
 | `….areas: the geo area has no OSM objects` | Import with an OSM file or clear Inside and Except |
 | `….areas: require the geo section` | Select an area |
+| `geo.roads: roads near the grid need … profile segments, the limit is 4000000; …` | Increase smoothing up to 64 or the scale, reduce the grid, or turn Grade roads off |
+| `geo.roads: too many wide roads in one place; …` | Reduce the reach or the road width scale, or turn Grade roads off |
+| `osm.width: expected a positive value up to 60 m` | The `.rvegeo` file has an invalid line width. Import the area again |
 | `geo area …`, or the file path with a reason | The file is missing or damaged. With an area selected, all three operations need it, even if nothing uses it |
 
 ## Examples
@@ -402,7 +411,7 @@ Agents can do the same with [`terrain_geo_import`](mcp-tools.md#terrain_geo_impo
 **Data and memory**
 
 - Regional extracts contain far more than one area needs. The import reads the file in up to three passes and keeps the data in use in memory. Cut a bounding box around the area first.
-- Dense city data adds many objects. More objects make import, preview and generation slower.
+- Dense city data adds many objects. More objects make import, preview and generation slower, and dense streets on a large grid can reach the [limits of road grading](#road-settings).
 - A terrain has at most eight layer rules, while an area has 14 classes. Combine classes that share a surface in one rule.
 - The `.rvegeo` file contains the coordinates of its center and the names of the source files. Consider this before you publish the project.
 
