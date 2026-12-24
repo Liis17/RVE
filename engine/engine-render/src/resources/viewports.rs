@@ -33,6 +33,101 @@ impl Renderer {
         Ok(())
     }
 
+    /// Reads one D32 sample from the last submitted viewport. Waits for the graphics
+    /// queue, so use only for discrete picks. UV is measured from the top left.
+    pub fn viewport_depth(
+        &self,
+        viewport: ViewportId,
+        uv: [f32; 2],
+    ) -> Result<Option<f32>, RenderError> {
+        use crate::passes::{depth_subresource_range, image_layout_barrier, pipeline_barrier};
+        let view = self
+            .viewports
+            .get(viewport.0)
+            .and_then(Option::as_ref)
+            .ok_or_else(unknown_viewport)?;
+        let slot = (self.frame_slot + FRAMES_IN_FLIGHT - 1) % FRAMES_IN_FLIGHT;
+        let Some(target) = &view.targets[slot] else {
+            return Ok(None);
+        };
+        let layout = target.scene.depth_layout;
+        if layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            || target.extent != view.extent
+            || !uv.iter().all(|v| (0.0..1.0).contains(v))
+        {
+            return Ok(None);
+        }
+        let device = self.device()?;
+        let buffer = HostBuffer::new_empty(
+            self.instance()?,
+            device,
+            self.physical_device,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            4,
+        )?;
+        let image = target.scene.depth.image;
+        let extent = target.render_extent;
+        let offset = vk::Offset3D {
+            x: ((uv[0] * extent.width as f32) as u32).min(extent.width - 1) as i32,
+            y: ((uv[1] * extent.height as f32) as u32).min(extent.height - 1) as i32,
+            z: 0,
+        };
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                    .layer_count(1),
+            )
+            .image_offset(offset)
+            .image_extent(vk::Extent3D {
+                width: 1,
+                height: 1,
+                depth: 1,
+            });
+        self.submit_once(|cmd| {
+            let transfer = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            let stages = vk::PipelineStageFlags2::ALL_COMMANDS;
+            let access = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
+            pipeline_barrier(
+                device,
+                cmd,
+                image_layout_barrier(
+                    image,
+                    layout,
+                    transfer,
+                    stages,
+                    access,
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    depth_subresource_range(),
+                ),
+            );
+            // SAFETY: a single in-bounds D32 texel fits the four-byte staging buffer.
+            // Both allocations live through the synchronous submission.
+            unsafe {
+                device.cmd_copy_image_to_buffer(cmd, image, transfer, buffer.buffer, &[region]);
+            }
+            pipeline_barrier(
+                device,
+                cmd,
+                image_layout_barrier(
+                    image,
+                    transfer,
+                    layout,
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    stages,
+                    access,
+                    depth_subresource_range(),
+                ),
+            );
+        })?;
+        let bytes = buffer.read_bytes(4)?;
+        Ok(Some(f32::from_ne_bytes(
+            bytes.try_into().expect("one D32 sample"),
+        )))
+    }
+
     /// Удаляет viewport; изображения освобождаются после завершения отправленных кадров.
     pub fn free_viewport(&mut self, viewport: ViewportId) -> Result<(), RenderError> {
         let resource = self

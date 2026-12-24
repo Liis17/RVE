@@ -401,6 +401,7 @@ pub struct EditorState {
     pub icons: IconCache,
     pub viewport_texture: Option<egui::TextureId>,
     pub scene_view: SceneViewInfo,
+    pub(crate) pending_pick: Option<crate::ui::scene_view::ScenePick>,
     pub(crate) scene_pick_lod:
         std::collections::HashMap<String, crate::viewport::render::ScenePickLod>,
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
@@ -573,6 +574,7 @@ impl EditorState {
             icons: IconCache::default(),
             viewport_texture: None,
             placement_preview_bounds: None,
+            pending_pick: None,
             scene_pick_lod: Default::default(),
             scene_material_drag: None,
             placement_preview: None,

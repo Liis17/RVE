@@ -84,6 +84,8 @@ position = [1.0, 1.0, 0.0]
 
 ## Pitfalls
 
+In Scene, clicks can pass through cutouts in masked meshes. For example, click between grass blades to select the water behind them, or click a visible blade to select the grass. Wireframe, Overdraw and views without depth data use triangle intersections. Blended surfaces remain selectable by geometry even at zero opacity.
+
 Text fields, modal dialogs and Game input can take keyboard focus. During Play, F and numpad view keys do not move the Scene camera while the pointer is over Game. Release the right mouse button before switching gizmos. On Windows select Trackpad manually if Auto interprets swipes as wheel input.
 
 ## See also

@@ -2739,6 +2739,9 @@ impl EditorApp {
             }
             state.text_focused_last_frame = ui.ctx().egui_wants_keyboard_input();
         });
+        if let Some(pick) = self.state.pending_pick.take() {
+            pick.apply(&mut self.state, Some((&gpu.scene, &gpu.renderer)));
+        }
         // После интерфейса: правка этого кадра сразу уходит в сборку, а скрытое окно не собирает.
         if self.state.tree_preview.view.visible
             && let (Some(document), Some(project)) =

@@ -264,7 +264,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         && let Some(pointer) = response.interact_pointer_pos()
     {
         let modifiers = ui.input(|input| input.modifiers);
-        pick(state, &markers, view_projection, rect, pointer, modifiers);
+        let pick = ScenePick {
+            markers,
+            view_projection,
+            rect,
+            pointer,
+            modifiers,
+        };
+        if state.viewport_texture.is_some()
+            && !matches!(
+                state.scene_view.debug_view,
+                engine_render::DebugView::Overdraw | engine_render::DebugView::Wireframe
+            )
+        {
+            // GPU доступен сразу после UI, до записи следующего кадра.
+            state.pending_pick = Some(pick);
+        } else {
+            pick.apply(state, None);
+        }
     }
 }
 
@@ -351,7 +368,7 @@ fn scene_asset_drag(
     if !file_exists {
         return true;
     }
-    let hit = nearest_geometry(state, markers, ray);
+    let hit = nearest_geometry(state, markers, ray, |_, _, _| true);
     if released && response.dnd_release_payload::<AssetDrag>().is_none() {
         return true;
     }
@@ -544,6 +561,7 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
 
 /// Объект сцены с данными, нужными для выбора и маркеров.
 struct Marker {
+    handle: engine_scene::world::ObjectHandle,
     id: String,
     world: Mat4,
     label: Option<&'static str>,
@@ -573,6 +591,7 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                     None
                 };
                 Some(Marker {
+                    handle: object.handle,
                     id: object.id.clone(),
                     world: matrix,
                     label,
@@ -1077,40 +1096,91 @@ fn draw_selection_bounds(
     }
 }
 
-fn pick(
-    state: &mut EditorState,
-    markers: &[Marker],
+pub(crate) struct ScenePick {
+    markers: Vec<Marker>,
     view_projection: Mat4,
     rect: Rect,
     pointer: Pos2,
     modifiers: egui::Modifiers,
-) {
-    // Маркеры камеры и света не имеют геометрии и имеют приоритет: они рисуются поверх сцены.
-    let marker = markers
-        .iter()
-        .filter(|marker| marker.label.is_some())
-        .filter_map(|marker| {
-            let position = to_screen(view_projection, rect, marker.world.w_axis.truncate())?;
-            let distance = position.distance(pointer);
-            (distance <= MARKER_HIT_POINTS).then_some((marker.id.clone(), distance))
+}
+
+// Расстояние от ближней плоскости по тому же лучу, что и у CPU BVH.
+fn depth_distance(view_projection: Mat4, uv: [f32; 2], depth: f32, ray: Ray) -> f32 {
+    let ndc = Vec3::new(2.0 * uv[0] - 1.0, 1.0 - 2.0 * uv[1], depth);
+    let point = view_projection.inverse().project_point3(ndc);
+    (point - ray.origin).dot(ray.direction)
+}
+
+impl ScenePick {
+    pub(crate) fn apply(
+        self,
+        state: &mut EditorState,
+        gpu: Option<(
+            &crate::viewport::render::SceneRenderer,
+            &engine_render::Renderer,
+        )>,
+    ) {
+        let Self {
+            markers,
+            view_projection,
+            rect,
+            pointer,
+            modifiers,
+        } = self;
+        // Маркеры камеры и света не имеют геометрии и имеют приоритет: они рисуются поверх сцены.
+        let marker = markers
+            .iter()
+            .filter(|marker| marker.label.is_some())
+            .filter_map(|marker| {
+                let position = to_screen(view_projection, rect, marker.world.w_axis.truncate())?;
+                let distance = position.distance(pointer);
+                (distance <= MARKER_HIT_POINTS).then_some((marker.id.clone(), distance))
+            });
+        let marker_selected = nearest_hit(marker);
+        let ray = pointer_ray(view_projection, rect, pointer);
+        let mut chunk_hit = None;
+        let selected = marker_selected.or_else(|| {
+            let ray = ray?;
+            let local = (pointer - rect.min) / rect.size();
+            let uv = [local.x, local.y];
+            let mut sampled = None;
+            let mut error = None;
+            let hit = nearest_geometry(state, &markers, ray, |marker, part, distance| {
+                let Some((scene, renderer)) = gpu else {
+                    return true;
+                };
+                if !scene.scene_masks.contains(&(marker.handle, part)) {
+                    return true;
+                }
+                let depth = sampled.get_or_insert_with(|| {
+                    match renderer.viewport_depth(scene.viewport, uv) {
+                        Ok(depth) => depth.map(|d| depth_distance(view_projection, uv, d, ray)),
+                        Err(e) => {
+                            error = Some(e.to_string());
+                            None
+                        }
+                    }
+                });
+                // Допуск на округление D32 и разницу между курсором и центром пикселя.
+                depth.is_none_or(|surface| distance + (distance * 0.001).max(0.002) >= surface)
+            });
+            if let Some(message) = error {
+                state.log.error(message);
+            }
+            let hit = hit?;
+            chunk_hit = hit.terrain.map(|(path, coord)| (path.to_owned(), coord));
+            Some(hit.marker.id.clone())
         });
-    let marker_selected = nearest_hit(marker);
-    let ray = pointer_ray(view_projection, rect, pointer);
-    let mut chunk_hit = None;
-    let selected = marker_selected.or_else(|| {
-        let hit = nearest_geometry(state, markers, ray?)?;
-        chunk_hit = hit.terrain.map(|(path, coord)| (path.to_owned(), coord));
-        Some(hit.marker.id.clone())
-    });
-    if let Some(scene) = &mut state.scene {
-        state.inspected_asset = None;
-        apply_click_selection(scene, selected.as_deref(), modifiers);
+        if let Some(scene) = &mut state.scene {
+            state.inspected_asset = None;
+            apply_click_selection(scene, selected.as_deref(), modifiers);
+        }
+        state.selected_terrain_chunk = if state.terrain_chunk_editing {
+            chunk_hit
+        } else {
+            None
+        };
     }
-    state.selected_terrain_chunk = if state.terrain_chunk_editing {
-        chunk_hit
-    } else {
-        None
-    };
 }
 
 #[derive(Clone, Copy)]
@@ -1125,6 +1195,7 @@ fn nearest_geometry<'a>(
     state: &mut EditorState,
     markers: &'a [Marker],
     ray: Ray,
+    mut visible: impl FnMut(&Marker, usize, f32) -> bool,
 ) -> Option<GeometryHit<'a>> {
     let max_t = state.camera.camera().far;
     let models = &state.models;
@@ -1140,8 +1211,14 @@ fn nearest_geometry<'a>(
     for marker in markers {
         if let Some(key) = marker.model.as_deref()
             && let Some(model) = models.get(key)
-            && let Some((distance, part)) =
-                ray_model_part_cached(pick_cache, key, model, ray, marker.world)
+            && let Some((distance, part)) = ray_model_part_cached(
+                pick_cache,
+                key,
+                model,
+                ray,
+                marker.world,
+                |distance, part| visible(marker, part, distance),
+            )
         {
             consider(GeometryHit {
                 marker,
@@ -1502,6 +1579,9 @@ mod tests {
         let along = (point - ray.origin).dot(ray.direction);
         let closest = ray.origin + ray.direction * along;
         assert!(closest.distance(point) < 1e-2);
+        let uv = project_point(view_projection, point).unwrap();
+        let depth = view_projection.project_point3(point).z;
+        assert!((depth_distance(view_projection, uv, depth, ray) - along).abs() < 0.001);
     }
 
     #[test]
