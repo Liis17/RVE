@@ -5736,6 +5736,38 @@ fn scene_wind_inspector_add_drag_remove_undo_redo() {
 }
 
 #[test]
+fn scene_navigation_inspector_adds_removes_and_rejects_invalid_settings() {
+    let mut h = Harness::new();
+    h.scene_mut().select(None);
+    let button = |h: &mut Harness, name: &str| {
+        h.labels(Vec::new(), inspector::show)
+            .iter()
+            .find(|(text, _)| text == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .1
+            .center()
+    };
+    let add = button(&mut h, "Add Navigation");
+    h.click(add, inspector::show);
+    assert_eq!(h.scene().document().navigation, Some(Default::default()));
+    button(&mut h, "Bake Navigation");
+
+    let invalid = engine_scene::SceneNavigation {
+        layer_mask: 0,
+        ..Default::default()
+    };
+    let revision = h.scene().revision();
+    assert!(h.scene_mut().set_navigation(Some(invalid), None).is_err());
+    assert_eq!(h.scene().revision(), revision);
+
+    let remove = button(&mut h, "Remove Navigation");
+    h.click(remove, inspector::show);
+    assert_eq!(h.scene().document().navigation, None);
+    assert!(h.scene_mut().undo());
+    assert_eq!(h.scene().document().navigation, Some(Default::default()));
+}
+
+#[test]
 fn invalid_scene_wind_does_not_change_history() {
     let mut h = Harness::new();
     let revision = h.scene().revision();

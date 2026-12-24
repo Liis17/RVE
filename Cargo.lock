@@ -4190,7 +4190,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.99.0"
+version = "0.100.0"
 dependencies = [
  "base64",
  "blake3",
@@ -4208,6 +4208,8 @@ dependencies = [
  "engine-gui",
  "engine-input",
  "engine-mcp",
+ "engine-nav",
+ "engine-nav-scene",
  "engine-network",
  "engine-physics",
  "engine-platform",

@@ -494,7 +494,7 @@ fn root_body(sync: &PhysicsSceneSync, root: ObjectHandle) -> Option<BodyHandle> 
 }
 
 /// Геометрия модели для мешевого коллайдера: позиции и индексы мешей.
-fn collider_geometry(assets: &Assets, path: &str) -> Result<ModelGeometry, String> {
+pub(crate) fn collider_geometry(assets: &Assets, path: &str) -> Result<ModelGeometry, String> {
     let model = assets
         .load_model(path)
         .map_err(|error| format!("{path}: {error}"))?;
@@ -732,6 +732,7 @@ pub struct PlayScene {
     model_geometry: Vec<ModelGeometry>,
     animation_models: std::collections::HashMap<String, Result<Arc<Model>, String>>,
     animation_clips: std::collections::HashMap<String, Result<Arc<Vec<ModelAnimation>>, String>>,
+    navigation: Option<Arc<engine_nav::NavGraph>>,
 }
 
 impl PlayScene {
@@ -787,7 +788,24 @@ impl PlayScene {
             model_geometry,
             animation_models,
             animation_clips,
+            navigation: None,
         })
+    }
+
+    /// Читает навигационную сетку рядом со сценой; `Err` — предупреждение, сцена остаётся без неё.
+    pub fn load_navigation(
+        &mut self,
+        assets_root: &std::path::Path,
+        terrains: &crate::terrain_edit::EditorTerrains,
+    ) -> Result<(), String> {
+        self.navigation = crate::nav_bake::load_for_play(
+            assets_root,
+            Some(&self.path),
+            &self.world,
+            &self.model_geometry,
+            terrains,
+        )?;
+        Ok(())
     }
 }
 
@@ -1529,6 +1547,11 @@ impl PlaySession {
         }
     }
 
+    /// Навигационная сетка стартовой сцены; вызывается до первого шага.
+    pub fn set_navigation(&mut self, navigation: Option<Arc<engine_nav::NavGraph>>) {
+        self.host.set_navigation(navigation);
+    }
+
     /// Запрос `rve.scene.load`, принятый последним кадром. Его выполняет редактор через
     /// [`Self::replace_scene`] после подготовки сцены.
     pub fn take_scene_request(&mut self) -> Option<String> {
@@ -1570,6 +1593,7 @@ impl PlaySession {
             model_geometry,
             animation_models,
             animation_clips,
+            navigation,
         } = scene;
         // Тела новой сцены должны строиться, как при старте: иначе замена отвергается до изменений.
         PhysicsSceneDesc::from_world(&world, &model_geometry, glam::Vec3::ZERO, 60, 8)
@@ -1627,6 +1651,8 @@ impl PlaySession {
         let replacement = self
             .host
             .replace_scene(&mut self.world, world, &sources, &path, time)?;
+        // Старые скрипты уже получили on_destroy с прежней сеткой, новые ещё не запускались.
+        self.host.set_navigation(navigation);
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);
         }
@@ -2408,6 +2434,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             model_geometry: Vec::new(),
             animation_models: Default::default(),
             animation_clips: Default::default(),
+            navigation: None,
         };
         // A missing source must reject preparation before removing the current bodies.
         let before = session
@@ -2513,6 +2540,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
                 model_geometry: Vec::new(),
                 animation_models: Default::default(),
                 animation_clips: Default::default(),
+                navigation: None,
             })
             .unwrap();
         assert_eq!(
@@ -4268,6 +4296,99 @@ path = \"boss.lua\"
         assert!(
             !events.iter().any(|message| message == "player destroy"),
             "{events:?}"
+        );
+    }
+
+    #[test]
+    fn play_switch_replaces_the_navigation_mesh_only_after_success() {
+        const NAV: &str = r#"
+local Script = {}
+local function height()
+  local failure
+  for _, y in ipairs({0, 50}) do
+    local path, reason = rve.nav.find_path({x=0, y=y, z=0}, {x=1, y=y, z=0})
+    if path then return tostring(y) end
+    failure = reason
+  end
+  return failure
+end
+function Script:on_start() rve.log("nav start " .. height()) end
+function Script:on_destroy() rve.log("nav destroy " .. height()) end
+return Script
+"#;
+        fn text(y: f32, extra: &str) -> String {
+            format!(
+                "[navigation]\n[[assets]]\npath = \"scripts/nav.lua\"\n\
+                 [[objects]]\nid = \"camera_n\"\n[objects.camera]\n\
+                 [[objects]]\nid = \"floor\"\n[objects.transform]\nposition = [0.0, {y:?}, 0.0]\n\
+                 [objects.collider]\nshape = \"box\"\nhalf_extents = [4.0, 0.5, 4.0]\noffset = [0.0, -0.5, 0.0]\n\
+                 [[objects]]\nid = \"probe\"\n[[objects.lite_scripts]]\npath = \"scripts/nav.lua\"\n{extra}"
+            )
+        }
+        let files = EmptyAssets::new();
+        let assets = files.assets();
+        let scene = |name: &str, text: &str, baked: bool| {
+            let document = SceneDocument::parse(name, text).unwrap();
+            let world = World::from_document(&document).unwrap();
+            if baked {
+                let inputs = engine_nav_scene::NavInputs {
+                    world: &world,
+                    models: &[],
+                    terrain: &|_| None,
+                };
+                let mesh = engine_nav_scene::bake(inputs, &|| false).unwrap();
+                std::fs::write(
+                    files.root.join(name).with_extension("rvenav"),
+                    mesh.to_bytes().unwrap(),
+                )
+                .unwrap();
+            }
+            let mut scene = PlayScene::prepare(
+                name,
+                world,
+                PlayPrefabs::default(),
+                |_| Ok(NAV.to_owned()),
+                &assets,
+            )
+            .unwrap();
+            let loaded = scene.load_navigation(&files.root, &Default::default());
+            assert_eq!(loaded.is_ok(), baked, "{name}: {loaded:?}");
+            scene
+        };
+        let mut session = start_session();
+        session.tick().unwrap();
+        let mut switch = |scene: PlayScene| {
+            let replaced = session.replace_scene(scene).is_ok();
+            session.tick().unwrap();
+            let mut found = messages(&mut session);
+            found.retain(|message| message.starts_with("nav "));
+            (replaced, found)
+        };
+        let missing = "[[objects.heavy_scripts]]\nname = \"Missing\"\n";
+        assert_eq!(
+            switch(scene("a.rvescene", &text(0.0, ""), true)),
+            (true, vec!["nav start 0".to_owned()])
+        );
+        assert_eq!(
+            switch(scene("rejected.rvescene", &text(50.0, missing), true)),
+            (false, Vec::new())
+        );
+        assert_eq!(
+            switch(scene("b.rvescene", &text(50.0, ""), true)),
+            (
+                true,
+                vec!["nav destroy 0".to_owned(), "nav start 50".to_owned()]
+            )
+        );
+        assert_eq!(
+            switch(scene("missing.rvescene", &text(0.0, ""), false)),
+            (
+                true,
+                vec![
+                    "nav destroy 50".to_owned(),
+                    "nav start unavailable".to_owned()
+                ]
+            )
         );
     }
 
