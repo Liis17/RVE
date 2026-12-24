@@ -1,0 +1,483 @@
+//! Соединения в скриптах: Lua и Rust, событие разрыва, откат и объекты, которые ещё не созданы.
+
+use super::*;
+use crate::lifecycle::{PrefabCatalog, PrefabKind, PrefabSpec};
+use crate::{ScriptEventLevel, ScriptLoadOptions};
+use engine_files::VirtualPath;
+use engine_scene::{JointType, PrefabTemplate};
+use rve_sdk::abi::{RVE_SCRIPT_ABI_VERSION, RveHeader, RveModule, RveScriptDescV28};
+use rve_sdk::{Context, HingeMotor, Joint, JointBreak, JointKind, Params, Script};
+use std::sync::Arc;
+
+const PREFAB: &str = "prefabs/link.rveprefab";
+const DYNAMIC: &str = "[objects.collider]\n[objects.rigid_body]\nkind = \"dynamic\"\n";
+
+/// Сцена с двумя dynamic телами; `script` стоит на `base`.
+fn pair_scene(base: &str) -> String {
+    format!(
+        "[[assets]]\npath = \"/joint.lua\"\n\
+[[objects]]\nid = \"camera\"\n[objects.camera]\n\
+[[objects]]\nid = \"base\"\n{DYNAMIC}{base}\
+[[objects.lite_scripts]]\npath = \"/joint.lua\"\n\
+[[objects]]\nid = \"arm\"\n[objects.transform]\nposition = [3.0, 0.0, 0.0]\n{DYNAMIC}\
+[[objects.lite_scripts]]\npath = \"/joint.lua\"\n"
+    )
+}
+
+fn joint_loop(base: &str, script: &str) -> Loop {
+    Loop::new(&pair_scene(base), &[("joint.lua", script)])
+}
+
+fn host_errors(host: &mut ScriptHost, level: ScriptEventLevel) -> Vec<String> {
+    host.drain_events()
+        .into_iter()
+        .filter(|event| event.level == level)
+        .map(|event| event.message)
+        .collect()
+}
+
+#[test]
+fn lua_joint_round_trips_and_is_visible_in_the_same_callback() {
+    let script = r#"
+local Script = {}
+local frame = 0
+function Script:on_update()
+  if self.object.id ~= "base" then return end
+  frame = frame + 1
+  if frame == 1 then
+    assert(self.object:get_joint() == nil)
+    assert(self.object:set_joint({
+      kind = "hinge", connected = rve.find("arm"), anchor = {x=1, y=0, z=0},
+      connected_anchor = {x=-2, y=0, z=0}, axis = {x=0, y=0, z=1}, limits_deg = {-30, 45},
+      motor_speed_deg = 90, motor_max_torque = 5, collide_connected = true,
+      break_force = 1e6, break_torque = 2e6,
+    }))
+    local joint = self.object:get_joint()
+    rve.log(joint.kind .. " " .. joint.connected.id .. " " .. joint.limits_deg[2]
+      .. " " .. joint.axis.z .. " " .. tostring(joint.collide_connected))
+    joint.motor_speed_deg = -90
+    assert(self.object:set_joint(joint))
+  elseif frame == 2 then
+    rve.log("speed " .. self.object:get_joint().motor_speed_deg)
+    assert(self.object:remove_joint())
+    assert(self.object:get_joint() == nil)
+    assert(self.object:remove_joint())
+  end
+end
+return Script
+"#;
+    let mut scene_loop = joint_loop("", script);
+    assert_eq!(scene_loop.step(), ["hinge arm 45.0 1.0 true"]);
+    let base = scene_loop.handle("base");
+    let joint = scene_loop.world.joint(base).unwrap();
+    assert_eq!(joint.kind, JointType::Hinge);
+    assert_eq!(joint.connected.as_deref(), Some("arm"));
+    assert_eq!(joint.connected_anchor, Some([-2.0, 0.0, 0.0]));
+    assert_eq!(joint.motor_speed_deg, -90.0);
+    assert_eq!(joint.break_torque, Some(2.0e6));
+    assert_eq!(scene_loop.driver.world().joint_count(), 1);
+    assert_eq!(scene_loop.step(), ["speed -90.0"]);
+    assert!(scene_loop.world.joint(base).is_none());
+    assert_eq!(scene_loop.driver.world().joint_count(), 0);
+}
+
+#[test]
+fn lua_joint_rejects_invalid_values_and_bodies_without_staging() {
+    let script = r#"
+local Script = {}
+function Script:on_update()
+  if self.object.id ~= "base" then return end
+  local arm = rve.find("arm")
+  local bad = {
+    { kind = "rope" }, { typo = 1 }, { axis = {x=0, y=0, z=0} }, { limits_deg = {10, -10} },
+    { limits_deg = {1} }, { kind = "distance", min_distance = 2, max_distance = 1 },
+    { break_force = 0 }, { stiffness = -1 }, { connected = self.object }, { connected = "arm" },
+    { connected = rve.find("camera") },
+  }
+  for index, joint in ipairs(bad) do
+    local ok = pcall(function() return self.object:set_joint(joint) end)
+    if ok then rve.log("accepted " .. index) end
+  end
+  assert(self.object:get_joint() == nil)
+  rve.log("done")
+end
+return Script
+"#;
+    let mut scene_loop = joint_loop("", script);
+    assert_eq!(scene_loop.step(), ["done"]);
+    assert_eq!(scene_loop.driver.world().joint_count(), 0);
+}
+
+#[test]
+fn failed_callback_rolls_back_the_joint() {
+    let script = r#"
+local Script = {}
+function Script:on_update()
+  if self.object.id ~= "base" then return end
+  assert(self.object:set_joint({ connected = rve.find("arm") }))
+  error("stop")
+end
+return Script
+"#;
+    let mut scene_loop = joint_loop("", script);
+    scene_loop.step();
+    let base = scene_loop.handle("base");
+    assert!(scene_loop.world.joint(base).is_none());
+    assert_eq!(scene_loop.driver.world().joint_count(), 0);
+}
+
+#[test]
+fn rigid_body_cannot_leave_a_joint_without_a_dynamic_body() {
+    let script = r#"
+local Script = {}
+local frame = 0
+function Script:on_update()
+  if self.object.id ~= "base" then return end
+  frame = frame + 1
+  local make_static = function() return self.object:set_rigid_body({ kind = "static" }) end
+  if frame == 1 then
+    rve.log("jointed " .. tostring((pcall(make_static))))
+  else
+    assert(self.object:remove_joint())
+    rve.log("free " .. tostring((pcall(make_static))))
+  end
+end
+return Script
+"#;
+    let mut scene_loop = joint_loop("[objects.joint]\nkind = \"ball_socket\"\n", script);
+    assert_eq!(scene_loop.step(), ["jointed false"]);
+    assert_eq!(scene_loop.driver.world().joint_count(), 1);
+    assert_eq!(scene_loop.step(), ["free true"]);
+    assert_eq!(scene_loop.driver.world().joint_count(), 0);
+    let base = scene_loop.handle("base");
+    assert!(scene_loop.world.joint(base).is_none());
+}
+
+#[test]
+fn break_event_reaches_both_objects_once_after_the_component_is_gone() {
+    let script = r#"
+local Script = {}
+function Script:on_joint_break(other, force, torque)
+  assert(rve.find("base"):get_joint() == nil)
+  assert(force > 0 or torque > 0)
+  rve.log(self.object.id .. " from " .. other.id)
+end
+return Script
+"#;
+    // Гравитация действует только на `arm`: одинаковое ускорение тел не нагрузило бы соединение.
+    let joint = "gravity_scale = 0.0\n[objects.joint]\nconnected = \"arm\"\nbreak_force = 0.001\n";
+    let mut scene_loop = joint_loop(joint, script);
+    let base = scene_loop.handle("base");
+    let mut events = Vec::new();
+    for _ in 0..5 {
+        events.extend(scene_loop.step());
+    }
+    assert_eq!(events, ["base from arm", "arm from base"]);
+    assert!(scene_loop.world.joint(base).is_none());
+    assert_eq!(scene_loop.driver.world().joint_count(), 0);
+}
+
+#[test]
+fn world_joint_break_reports_no_other_object() {
+    let script = r#"
+local Script = {}
+function Script:on_joint_break(other)
+  rve.log(self.object.id .. " " .. tostring(other))
+end
+return Script
+"#;
+    let mut scene_loop = joint_loop("[objects.joint]\nbreak_force = 0.5\n", script);
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        events.extend(scene_loop.step());
+    }
+    assert_eq!(events, ["base nil"]);
+}
+
+fn prefab_host(world: &World, script: &str, text: Option<&str>) -> ScriptHost {
+    let mut prefabs = PrefabCatalog::default();
+    prefabs.insert(
+        PREFAB,
+        PrefabSpec {
+            kind: if text.is_some() {
+                PrefabKind::Fast
+            } else {
+                PrefabKind::Heavy
+            },
+            max_instances: None,
+        },
+    );
+    let mut host = ScriptHost::load_with_options(
+        world,
+        "scene",
+        &sources(&[("joint.lua", script)]),
+        None,
+        ScriptLoadOptions {
+            prefabs,
+            ..ScriptLoadOptions::default()
+        },
+    )
+    .unwrap();
+    if let Some(text) = text {
+        host.register_prefab(world, PREFAB, template(text), &sources(&[]))
+            .unwrap();
+    }
+    host
+}
+
+fn template(text: &str) -> Arc<PrefabTemplate> {
+    let path = VirtualPath::parse(PREFAB).unwrap();
+    let mut read = |_: &VirtualPath| -> Result<String, String> { Ok(text.to_owned()) };
+    Arc::new(PrefabTemplate::load(&path, &mut read).unwrap())
+}
+
+const SPAWN_CHAIN: &str = r#"
+local Script = {}
+local done = false
+function Script:on_update()
+  if done or self.object.id ~= "base" then return end
+  done = true
+  local previous = self.object
+  for index = 1, 3 do
+    local link = rve.spawn("prefabs/link.rveprefab", { id = "link" .. index })
+    assert(link:set_joint({ kind = "ball_socket", connected = previous }))
+    assert(link:get_joint().connected.id == previous.id)
+    previous = link
+  end
+end
+return Script
+"#;
+
+#[test]
+fn joints_between_objects_spawned_in_one_callback_appear_after_the_spawn() {
+    let mut world = world(&pair_scene(""));
+    let text = format!("[[objects]]\nid = \"root\"\n{DYNAMIC}");
+    let mut host = prefab_host(&world, SPAWN_CHAIN, Some(&text));
+    host.update(&mut world, DT, ScriptTime::default());
+    assert_eq!(event_messages(&mut host), Vec::<String>::new());
+    for (link, target) in [("link1", "base"), ("link2", "link1"), ("link3", "link2")] {
+        let joint = world.joint(world.handle(link).unwrap()).unwrap();
+        assert_eq!(joint.kind, JointType::BallSocket);
+        assert_eq!(joint.connected.as_deref(), Some(target));
+    }
+}
+
+#[test]
+fn joints_wait_for_a_heavy_prefab_and_are_cancelled_when_it_fails() {
+    let mut world = world(&pair_scene(""));
+    let text = format!("[[objects]]\nid = \"root\"\n{DYNAMIC}");
+    let mut host = prefab_host(&world, SPAWN_CHAIN, None);
+    host.update(&mut world, DT, ScriptTime::default());
+    host.update(&mut world, DT, ScriptTime::default());
+    assert!(world.handle("link1").is_none());
+    host.register_prefab(&world, PREFAB, template(&text), &sources(&[]))
+        .unwrap();
+    host.update(&mut world, DT, ScriptTime::default());
+    assert!(world.joint(world.handle("link3").unwrap()).is_some());
+
+    let mut world = super::world(&pair_scene(""));
+    let mut host = prefab_host(&world, SPAWN_CHAIN, None);
+    host.update(&mut world, DT, ScriptTime::default());
+    host.prefab_failed(&world, PREFAB, "disk error");
+    host.drain_events();
+    host.update(&mut world, DT, ScriptTime::default());
+    let warnings = host_errors(&mut host, ScriptEventLevel::Warn);
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    host.update(&mut world, DT, ScriptTime::default());
+    assert!(event_messages(&mut host).is_empty());
+}
+
+#[test]
+fn deferred_joint_with_a_target_without_a_body_is_an_error_not_a_broken_scene() {
+    let mut world = world(&pair_scene(""));
+    let mut host = prefab_host(&world, SPAWN_CHAIN, Some("[[objects]]\nid = \"root\"\n"));
+    host.update(&mut world, DT, ScriptTime::default());
+    let errors = host_errors(&mut host, ScriptEventLevel::Error);
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(world.joint(world.handle("link1").unwrap()).is_none());
+}
+
+#[test]
+fn removing_a_joint_cancels_the_one_waiting_for_a_spawn() {
+    let script = r#"
+local Script = {}
+local frame = 0
+function Script:on_update()
+  if self.object.id ~= "base" then return end
+  frame = frame + 1
+  if frame == 1 then
+    assert(self.object:set_joint({ connected = rve.spawn("prefabs/link.rveprefab", { id = "link" }) }))
+  elseif frame == 2 then
+    assert(self.object:remove_joint())
+  end
+end
+return Script
+"#;
+    let mut world = world(&pair_scene(""));
+    let text = format!("[[objects]]\nid = \"root\"\n{DYNAMIC}");
+    let mut host = prefab_host(&world, script, None);
+    host.update(&mut world, DT, ScriptTime::default());
+    host.update(&mut world, DT, ScriptTime::default());
+    host.register_prefab(&world, PREFAB, template(&text), &sources(&[]))
+        .unwrap();
+    host.update(&mut world, DT, ScriptTime::default());
+    assert!(world.handle("link").is_some());
+    assert!(world.joint(world.handle("base").unwrap()).is_none());
+}
+
+struct JointGuest {
+    name: &'static str,
+    done: bool,
+}
+
+fn first_guest(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(JointGuest {
+        name: "first",
+        done: false,
+    }))
+}
+
+fn second_guest(_: &Params) -> Result<Box<dyn Script>, String> {
+    Ok(Box::new(JointGuest {
+        name: "second",
+        done: false,
+    }))
+}
+
+impl Script for JointGuest {
+    fn on_update(&mut self, ctx: &mut Context<'_>, _: f32) {
+        if std::mem::replace(&mut self.done, true) {
+            return;
+        }
+        ctx.log_info(format!("{} update", self.name));
+        if self.name != "second" {
+            return;
+        }
+        let object = ctx.object();
+        let arm = ctx.find("arm");
+        assert_eq!(object.joint(ctx), Ok(None));
+        let mut joint = Joint::new(
+            JointKind::Hinge {
+                limits_deg: Some([-5.0, 5.0]),
+                motor: Some(HingeMotor {
+                    speed_deg: 10.0,
+                    max_torque: 1.0,
+                }),
+            },
+            arm,
+        );
+        joint.break_force = Some(1.0e6);
+        object.set_joint(ctx, joint).unwrap();
+        assert_eq!(object.joint(ctx), Ok(Some(joint)));
+        object.remove_joint(ctx).unwrap();
+        assert_eq!(object.joint(ctx), Ok(None));
+        let mut joint = Joint::new(JointKind::Fixed, None);
+        joint.break_force = Some(0.5);
+        object.set_joint(ctx, joint).unwrap();
+    }
+
+    fn on_joint_break(&mut self, ctx: &mut Context<'_>, event: JointBreak) {
+        ctx.log_info(format!(
+            "{} broke {} {}",
+            self.name,
+            event.other.is_none(),
+            event.force > 0.5
+        ));
+    }
+}
+
+fn guest_loop(module: &'static RveModule) -> Loop {
+    // SAFETY: the module and its descriptor table live for the whole test process.
+    let library = unsafe { ScriptLibrary::from_module(std::ptr::from_ref(module)) }.unwrap();
+    let scene = pair_scene("").replace(
+        "[[objects.lite_scripts]]\npath = \"/joint.lua\"\n",
+        "[[objects.heavy_scripts]]\nname = \"First\"\n[[objects.heavy_scripts]]\nname = \"Second\"\n",
+    );
+    // Скрипты нужны одному телу: на `arm` они повторили бы те же сообщения.
+    let arm = scene
+        .rfind("[[objects.heavy_scripts]]\nname = \"First\"")
+        .unwrap();
+    Loop::build(&scene[..arm], &[], &[], Some(&library))
+}
+
+fn sdk_module() -> &'static RveModule {
+    rve_sdk::script_module! {
+        "First" => first_guest,
+        "Second" => second_guest,
+    }
+}
+
+#[test]
+fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
+    let mut scene_loop = guest_loop(sdk_module());
+    let mut messages = Vec::new();
+    for _ in 0..4 {
+        messages.extend(scene_loop.step());
+    }
+    assert_eq!(
+        messages,
+        [
+            "first update",
+            "second update",
+            "first broke true true",
+            "second broke true true",
+        ]
+    );
+    let base = scene_loop.handle("base");
+    assert!(scene_loop.world.joint(base).is_none());
+}
+
+#[test]
+fn guests_from_abi28_to_abi35_run_both_scripts_without_the_break_callback() {
+    let current = sdk_module();
+    // SAFETY: the SDK macro owns an immutable process-lifetime descriptor table.
+    let descriptors = unsafe { std::slice::from_raw_parts(current.scripts, current.script_count) };
+    let legacy: &'static [RveScriptDescV28] = Box::leak(
+        descriptors
+            .iter()
+            .map(|descriptor| RveScriptDescV28 {
+                name: descriptor.name,
+                create: descriptor.create,
+                start: descriptor.start,
+                update: descriptor.update,
+                message: descriptor.message,
+                destroy: descriptor.destroy,
+                drop: descriptor.drop,
+                params: descriptor.params,
+                param_count: descriptor.param_count,
+                command: descriptor.command,
+                collision: descriptor.collision,
+                net_event: descriptor.net_event,
+                ui_event: descriptor.ui_event,
+                on_enable: descriptor.on_enable,
+                on_disable: descriptor.on_disable,
+                on_fixed_update: descriptor.on_fixed_update,
+                on_late_update: descriptor.on_late_update,
+                on_timer: descriptor.on_timer,
+                set_property: descriptor.set_property,
+                animation_marker: descriptor.animation_marker,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    for abi_version in [28, 35] {
+        assert!(abi_version < RVE_SCRIPT_ABI_VERSION);
+        let module = Box::leak(Box::new(RveModule {
+            header: RveHeader {
+                abi_version,
+                header_size: std::mem::size_of::<RveHeader>() as u32,
+            },
+            scripts: legacy.as_ptr().cast(),
+            script_count: legacy.len(),
+        }));
+        let mut scene_loop = guest_loop(module);
+        let mut messages = Vec::new();
+        for _ in 0..4 {
+            messages.extend(scene_loop.step());
+        }
+        // Гость этой сборки знает новые функции хоста, но его таблица не содержит callback разрыва.
+        assert_eq!(messages, ["first update", "second update"]);
+        let base = scene_loop.handle("base");
+        assert!(scene_loop.world.joint(base).is_none());
+    }
+}

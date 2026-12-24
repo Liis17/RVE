@@ -1,4 +1,5 @@
 mod components;
+mod joints;
 mod platform;
 mod scenes;
 mod script_refs;
@@ -61,9 +62,9 @@ use rve_sdk::abi::{
     RVE_VALUE_ASSET, RVE_VALUE_BOOL, RVE_VALUE_FLOAT, RVE_VALUE_INT, RVE_VALUE_OBJECT,
     RVE_VALUE_STR, RveAnimationMarker, RveArray, RveCameraSettings, RveCharacterMoveResult,
     RveColliderValue, RveCollisionEvent, RveControllerValue, RveCursorState, RveGamepadState,
-    RveHost, RveNetEvent, RveParamEntry, RveParams, RveQueryOptions, RveQueryShape, RveRaycastHit,
-    RveRigidBodyValue, RveScriptDesc, RveScriptTime, RveStatus, RveStr, RveTime, RveTransform,
-    RveValue, RveValueData,
+    RveHost, RveJointBreakEvent, RveNetEvent, RveParamEntry, RveParams, RveQueryOptions,
+    RveQueryShape, RveRaycastHit, RveRigidBodyValue, RveScriptDesc, RveScriptTime, RveStatus,
+    RveStr, RveTime, RveTransform, RveValue, RveValueData,
 };
 use rve_sdk::abi::{
     RVE_AO_QUALITY_HIGH, RVE_AO_QUALITY_LOW, RVE_AO_QUALITY_MEDIUM, RVE_AUDIO_GROUP_AMBIENT,
@@ -345,6 +346,18 @@ impl<'a> AbiCallContext<'a> {
                 .transaction
                 .physics_attached()
                 .then_some(host_physics_set_rigid_body),
+            physics_get_joint: self
+                .transaction
+                .physics_attached()
+                .then_some(joints::host_physics_get_joint),
+            physics_set_joint: self
+                .transaction
+                .physics_attached()
+                .then_some(joints::host_physics_set_joint),
+            physics_remove_joint: self
+                .transaction
+                .physics_attached()
+                .then_some(joints::host_physics_remove_joint),
             physics_get_controller: self
                 .transaction
                 .physics_attached()
@@ -915,6 +928,44 @@ impl AbiScriptInstance {
             let host = with_interrupt(context.host(time), call.interrupt);
             // SAFETY: the event, instance, and host remain live throughout the callback.
             unsafe { callback(self.instance, &host, event) }
+        };
+        context.callback_result(status)
+    }
+
+    /// Вызывает `on_joint_break` гостя. Без callback (дескриптор до v36) событие пропускается.
+    pub(crate) fn invoke_joint_break(
+        &mut self,
+        time: ScriptTime,
+        other: u64,
+        force: f32,
+        torque: f32,
+        call: AbiScriptCall<'_>,
+    ) -> Result<(), String> {
+        let Some(callback) = self.descriptor.joint_break else {
+            return Ok(());
+        };
+        let command_access = AbiCommandAccess {
+            commands: call.commands,
+            generation: call.commands_generation,
+            owner: call.command_owner,
+            allowed: call.commands_allowed && self.descriptor.command.is_some(),
+        };
+        let mut context = AbiCallContext::with_commands(
+            call.self_object,
+            call.transaction,
+            call.events,
+            call.source,
+            command_access,
+        );
+        let event = RveJointBreakEvent {
+            other,
+            force,
+            torque,
+        };
+        let status = {
+            let host = with_interrupt(context.host(time), call.interrupt);
+            // SAFETY: the event, instance, and host remain live throughout the callback.
+            unsafe { callback(self.instance, &host, &event) }
         };
         context.callback_result(status)
     }

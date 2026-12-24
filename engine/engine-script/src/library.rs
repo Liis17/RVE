@@ -7,7 +7,7 @@ use rve_sdk::abi::{
     RVE_PARAM_OBJECT, RVE_PARAM_STRING, RVE_PARAM_VEC3, RVE_SCRIPT_ABI_VERSION, RveModule,
     RveParamDesc, RveParamDescV13, RveScriptDesc, RveScriptDescV6, RveScriptDescV13,
     RveScriptDescV15, RveScriptDescV16, RveScriptDescV17, RveScriptDescV19, RveScriptDescV20,
-    RveScriptDescV22, RveStr, RveUiEventFn,
+    RveScriptDescV22, RveScriptDescV28, RveStr, RveUiEventFn,
 };
 use rve_sdk::abi::{
     RVE_SCRIPT_ABI_MIN_VERSION, RveSaveMigrateFn, RveScriptDescV1, RveScriptDescV3, RveScriptDescV4,
@@ -211,7 +211,8 @@ impl ScriptLibrary {
         // SAFETY: see the `scripts_ptr` read above.
         let count = unsafe { std::ptr::addr_of!((*module).script_count).read() };
         let descriptor_size = match header.abi_version {
-            28.. => std::mem::size_of::<RveScriptDesc>(),
+            36.. => std::mem::size_of::<RveScriptDesc>(),
+            28..=35 => std::mem::size_of::<RveScriptDescV28>(),
             22..=27 => std::mem::size_of::<RveScriptDescV22>(),
             20..=21 => std::mem::size_of::<RveScriptDescV20>(),
             19 => std::mem::size_of::<RveScriptDescV19>(),
@@ -249,8 +250,12 @@ impl ScriptLibrary {
         };
         // SAFETY: the ABI version selects the descriptor layout and the caller guarantees the
         // matching immutable table remains readable for process lifetime.
-        let descriptors_v28 = (header.abi_version >= 28)
+        let descriptors_v36 = (header.abi_version >= 36)
             .then(|| unsafe { std::slice::from_raw_parts(scripts_ptr, count) });
+        // SAFETY: versions 28 through 35 share the descriptor layout without the joint callback.
+        let descriptors_v28 = (28..=35).contains(&header.abi_version).then(|| unsafe {
+            std::slice::from_raw_parts(scripts_ptr.cast::<RveScriptDescV28>(), count)
+        });
         let descriptors_v22 = (22..=27).contains(&header.abi_version).then(|| unsafe {
             std::slice::from_raw_parts(scripts_ptr.cast::<RveScriptDescV22>(), count)
         });
@@ -288,8 +293,33 @@ impl ScriptLibrary {
         });
         let mut scripts = HashMap::with_capacity(count);
         for index in 0..count {
-            let descriptor = if let Some(descriptors) = descriptors_v28 {
+            let descriptor = if let Some(descriptors) = descriptors_v36 {
                 &descriptors[index]
+            } else if let Some(descriptors) = descriptors_v28 {
+                let descriptor = &descriptors[index];
+                Box::leak(Box::new(RveScriptDesc {
+                    name: descriptor.name,
+                    create: descriptor.create,
+                    start: descriptor.start,
+                    update: descriptor.update,
+                    message: descriptor.message,
+                    destroy: descriptor.destroy,
+                    drop: descriptor.drop,
+                    params: descriptor.params,
+                    param_count: descriptor.param_count,
+                    command: descriptor.command,
+                    collision: descriptor.collision,
+                    net_event: descriptor.net_event,
+                    ui_event: descriptor.ui_event,
+                    on_enable: descriptor.on_enable,
+                    on_disable: descriptor.on_disable,
+                    on_fixed_update: descriptor.on_fixed_update,
+                    on_late_update: descriptor.on_late_update,
+                    on_timer: descriptor.on_timer,
+                    set_property: descriptor.set_property,
+                    animation_marker: descriptor.animation_marker,
+                    joint_break: None,
+                }))
             } else if let Some(descriptors) = descriptors_v22 {
                 let descriptor = &descriptors[index];
                 Box::leak(Box::new(RveScriptDesc {
@@ -313,6 +343,7 @@ impl ScriptLibrary {
                     on_timer: descriptor.on_timer,
                     set_property: descriptor.set_property,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             } else if let Some(descriptors) = descriptors_v20 {
                 let descriptor = &descriptors[index];
@@ -337,6 +368,7 @@ impl ScriptLibrary {
                     on_timer: descriptor.on_timer,
                     set_property: None,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             } else if let Some(descriptors) = descriptors_v19 {
                 let descriptor = &descriptors[index];
@@ -361,6 +393,7 @@ impl ScriptLibrary {
                     on_timer: None,
                     set_property: None,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             } else if let Some(descriptors) = descriptors_v17 {
                 let descriptor = &descriptors[index];
@@ -385,6 +418,7 @@ impl ScriptLibrary {
                     on_timer: None,
                     set_property: None,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             } else if let Some(descriptors) = descriptors_v16 {
                 let descriptor = &descriptors[index];
@@ -409,6 +443,7 @@ impl ScriptLibrary {
                     on_timer: None,
                     set_property: None,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             } else if let Some(stride) = descriptors_v15 {
                 // SAFETY: the selected stride matches the module's ABI v15 branch; the module
@@ -440,6 +475,7 @@ impl ScriptLibrary {
                     on_timer: None,
                     set_property: None,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             } else if let Some(descriptors) = descriptors_v13 {
                 let descriptor = &descriptors[index];
@@ -464,6 +500,7 @@ impl ScriptLibrary {
                     on_timer: None,
                     set_property: None,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             } else if let Some(descriptors) = descriptors_v6 {
                 // ABI v6 through v12 have no network callback; normalize it to `None`.
@@ -489,6 +526,7 @@ impl ScriptLibrary {
                     on_timer: None,
                     set_property: None,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             } else if let Some(descriptors) = descriptors_v4 {
                 // ABI v4 and v5 have no collision pointer; normalize it to `None`.
@@ -514,6 +552,7 @@ impl ScriptLibrary {
                     on_timer: None,
                     set_property: None,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             } else if let Some(descriptors) = descriptors_v3 {
                 let descriptor = &descriptors[index];
@@ -539,6 +578,7 @@ impl ScriptLibrary {
                     on_timer: None,
                     set_property: None,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             } else {
                 let descriptor = &descriptors_v1.expect("legacy descriptor table")[index];
@@ -565,6 +605,7 @@ impl ScriptLibrary {
                     on_timer: None,
                     set_property: None,
                     animation_marker: None,
+                    joint_break: None,
                 }))
             };
             // SAFETY: the caller guarantees process-lifetime storage for every non-null name.
@@ -894,6 +935,7 @@ mod abi_compat_tests {
     use super::ScriptLibrary;
     use rve_sdk::abi::{
         RVE_SCRIPT_ABI_VERSION, RveHeader, RveModule, RveScriptDescV20, RveScriptDescV22,
+        RveScriptDescV28,
     };
     use rve_sdk::{Params, Script};
 
@@ -911,7 +953,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi20_and_abi21_descriptor_tables_use_the_historical_stride_on_the_current_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -966,7 +1008,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi22_and_abi27_guest_descriptor_tables_use_the_historical_layout() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1023,48 +1065,77 @@ mod abi_compat_tests {
         }
     }
 
+    /// The v36 descriptor is longer than the v28 one, so a wrong stride would read the second
+    /// script of an older module from the middle of the first one.
     #[test]
-    fn abi28_guest_descriptor_table_loads_on_the_abi29_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+    fn abi28_through_abi35_guest_descriptor_tables_use_the_historical_stride() {
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
         };
-        let guest_v28 = Box::leak(Box::new(RveModule {
-            header: RveHeader {
-                abi_version: 28,
-                header_size: std::mem::size_of::<RveHeader>() as u32,
-            },
-            scripts: current.scripts,
-            script_count: current.script_count,
-        }));
-        // SAFETY: the v28 module and its SDK-owned descriptor table are process-lifetime values.
-        let library = unsafe { ScriptLibrary::from_module(std::ptr::from_ref(guest_v28)) }.unwrap();
-        assert_eq!(library.abi_version(), 28);
-        assert!(library.script("Probe").is_some());
-        assert!(library.script("SecondProbe").is_some());
-    }
-
-    #[test]
-    fn abi29_through_abi34_guest_descriptor_tables_load_on_the_current_host() {
-        let current = rve_sdk::script_module! {
-            "Probe" => probe,
-            "SecondProbe" => second_probe,
-        };
-        for abi_version in [29, 30, 31, 32, 33, 34] {
+        // SAFETY: the SDK macro owns an immutable process-lifetime descriptor table.
+        let descriptors =
+            unsafe { std::slice::from_raw_parts(current.scripts, current.script_count) };
+        assert!(std::mem::size_of::<RveScriptDescV28>() < std::mem::size_of_val(&descriptors[0]));
+        let legacy: &'static [RveScriptDescV28] = Box::leak(
+            descriptors
+                .iter()
+                .map(|descriptor| RveScriptDescV28 {
+                    name: descriptor.name,
+                    create: descriptor.create,
+                    start: descriptor.start,
+                    update: descriptor.update,
+                    message: descriptor.message,
+                    destroy: descriptor.destroy,
+                    drop: descriptor.drop,
+                    params: descriptor.params,
+                    param_count: descriptor.param_count,
+                    command: descriptor.command,
+                    collision: descriptor.collision,
+                    net_event: descriptor.net_event,
+                    ui_event: descriptor.ui_event,
+                    on_enable: descriptor.on_enable,
+                    on_disable: descriptor.on_disable,
+                    on_fixed_update: descriptor.on_fixed_update,
+                    on_late_update: descriptor.on_late_update,
+                    on_timer: descriptor.on_timer,
+                    set_property: descriptor.set_property,
+                    animation_marker: descriptor.animation_marker,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        for abi_version in 28..=35 {
             let guest = Box::leak(Box::new(RveModule {
                 header: RveHeader {
                     abi_version,
                     header_size: std::mem::size_of::<RveHeader>() as u32,
                 },
-                scripts: current.scripts,
-                script_count: current.script_count,
+                scripts: legacy.as_ptr().cast(),
+                script_count: legacy.len(),
             }));
-            // SAFETY: the ABI keeps the same descriptor layout, and both values are leaked.
+            // SAFETY: the module and its exact-sized historical table are process-lifetime values.
             let library = unsafe { ScriptLibrary::from_module(std::ptr::from_ref(guest)) }.unwrap();
             assert_eq!(library.abi_version(), abi_version);
-            assert!(library.script("Probe").is_some());
-            assert!(library.script("SecondProbe").is_some());
+            for name in ["Probe", "SecondProbe"] {
+                let descriptor = library.script(name).expect("legacy script is registered");
+                assert!(descriptor.animation_marker.is_some());
+                assert!(descriptor.joint_break.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn current_guest_descriptor_table_keeps_the_joint_break_callback_of_every_script() {
+        let current = rve_sdk::script_module! {
+            "Probe" => probe,
+            "SecondProbe" => second_probe,
+        };
+        // SAFETY: the SDK macro returns an immutable process-lifetime table.
+        let library = unsafe { ScriptLibrary::from_module(std::ptr::from_ref(current)) }.unwrap();
+        for name in ["Probe", "SecondProbe"] {
+            let descriptor = library.script(name).expect("script is registered");
+            assert!(descriptor.joint_break.is_some());
         }
     }
 
@@ -1096,7 +1167,12 @@ mod abi_compat_tests {
         assert_eq!(names[..18], ABI29_NAMES);
         assert_eq!(
             names[18..],
-            ["acoustic_shape", "acoustic_probes", "volumetric_fog"]
+            [
+                "acoustic_shape",
+                "acoustic_probes",
+                "volumetric_fog",
+                "joint"
+            ]
         );
         for name in names {
             assert!(

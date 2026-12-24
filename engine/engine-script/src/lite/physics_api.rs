@@ -3,14 +3,16 @@
 //! ABI-хост, поэтому обе ветки дают одинаковый результат.
 
 use super::{
-    ActiveCall, method_argument, object_alive, object_table, read_vector, vector_table,
-    with_active_call,
+    ActiveCall, method_argument, object_alive, object_handle_of, object_table, read_vector,
+    vector_table, with_active_call,
 };
+use crate::lifecycle::ObjectState;
 use crate::physics::ColliderValues;
 use crate::transaction::{ScriptQueryFilter, ScriptTransaction};
 use engine_physics::{Pose, QueryHit, Ray, Shape};
 use engine_scene::{
-    CharacterControllerComponent, ColliderShape, ObjectHandle, RigidBodyComponent, RigidBodyKind,
+    CharacterControllerComponent, ColliderShape, JointComponent, JointType, ObjectHandle,
+    RigidBodyComponent, RigidBodyKind,
 };
 use glam::{Quat, Vec3};
 use mlua::{Error as LuaError, Lua, MultiValue, Table, Value};
@@ -18,7 +20,7 @@ use mlua::{Error as LuaError, Lua, MultiValue, Table, Value};
 /// Скин по умолчанию для касов; совпадает с `skin` контроллера по умолчанию.
 const DEFAULT_CAST_SKIN: f32 = 0.02;
 
-/// Методы компонентов объекта: `get_*`/`set_*`, `simple_move`, `jump`, `vertical_velocity` и
+/// Методы компонентов объекта: `get_*`/`set_*`, `remove_joint`, `simple_move`, `jump`, `vertical_velocity` и
 /// `get_overlaps`.
 pub(super) fn add_component_methods(
     lua: &Lua,
@@ -140,6 +142,84 @@ pub(super) fn add_component_methods(
                     .map_err(LuaError::runtime)
             })?;
             Ok(true)
+        })?,
+    )?;
+
+    let get_joint = active_call.clone();
+    object.set(
+        "get_joint",
+        lua.create_function(move |lua, _arguments: MultiValue| {
+            let joint = with_active_call(&get_joint, |transaction| {
+                if transaction.object_access(handle) == ObjectState::Dead {
+                    return Ok(None);
+                }
+                let Some((joint, connected)) = transaction.joint_component(handle) else {
+                    return Ok(None);
+                };
+                let connected = connected.and_then(|other| {
+                    let (id, name) = transaction.object_identity(other)?;
+                    Some((other, id, name))
+                });
+                Ok(Some((joint, connected)))
+            })?;
+            let Some((joint, connected)) = joint else {
+                return Ok(Value::Nil);
+            };
+            let table = joint_table(lua, &joint)?;
+            if let Some((other, id, name)) = connected {
+                table.set(
+                    "connected",
+                    object_table(lua, other, id, name, get_joint.clone())?,
+                )?;
+            }
+            Ok(Value::Table(table))
+        })?,
+    )?;
+
+    let set_joint = active_call.clone();
+    object.set(
+        "set_joint",
+        lua.create_function(move |lua, arguments: MultiValue| {
+            let table = table_argument(arguments, "object.set_joint")?;
+            let joint = joint_from_table(&table)?;
+            let connected = match table.get::<Value>("connected")? {
+                Value::Nil => None,
+                Value::Table(other) => Some(object_handle_of(lua, &other)?.ok_or_else(|| {
+                    LuaError::runtime("joint connected must be an object or nil")
+                })?),
+                _ => {
+                    return Err(LuaError::runtime(
+                        "joint connected must be an object or nil",
+                    ));
+                }
+            };
+            with_active_call(&set_joint, |transaction| {
+                for object in [Some(handle), connected].into_iter().flatten() {
+                    if transaction.object_access(object) == ObjectState::Dead {
+                        return Ok(false);
+                    }
+                }
+                transaction
+                    .set_joint_component(handle, connected, joint)
+                    .map_err(LuaError::runtime)?;
+                Ok(true)
+            })
+        })?,
+    )?;
+
+    let remove_joint = active_call.clone();
+    object.set(
+        "remove_joint",
+        lua.create_function(move |_, _arguments: MultiValue| {
+            with_active_call(&remove_joint, |transaction| {
+                if transaction.object_access(handle) == ObjectState::Dead {
+                    return Ok(false);
+                }
+                transaction
+                    .remove_joint_component(handle)
+                    .map_err(LuaError::runtime)?;
+                Ok(true)
+            })
         })?,
     )?;
 
@@ -718,6 +798,95 @@ fn rigid_body_table(lua: &Lua, body: RigidBodyComponent) -> mlua::Result<Table> 
     table.set("angular_damping", f64::from(body.angular_damping))?;
     table.set("gravity_scale", f64::from(body.gravity_scale))?;
     table.set("lock_rotation", body.lock_rotation)?;
+    Ok(table)
+}
+
+/// Полное описание соединения: `set_joint` заменяет его целиком, поэтому пропущенные поля получают
+/// значения по умолчанию. `connected` читает вызывающий код.
+fn joint_from_table(table: &Table) -> mlua::Result<JointComponent> {
+    reject_unknown_fields(
+        table,
+        &[
+            "kind",
+            "connected",
+            "anchor",
+            "connected_anchor",
+            "axis",
+            "limits_deg",
+            "motor_speed_deg",
+            "motor_max_torque",
+            "min_distance",
+            "max_distance",
+            "rest_length",
+            "stiffness",
+            "damping",
+            "collide_connected",
+            "break_force",
+            "break_torque",
+        ],
+        "joint",
+    )?;
+    let mut joint = JointComponent::default();
+    if let Some(kind) = string_field(table, "kind")? {
+        joint.kind = JointType::parse(&kind).ok_or_else(|| {
+            LuaError::runtime("joint kind must be fixed, ball_socket, hinge, distance or spring")
+        })?;
+    }
+    joint.anchor = vector_field(table, "anchor")?.unwrap_or(joint.anchor);
+    joint.connected_anchor = vector_field(table, "connected_anchor")?;
+    joint.axis = vector_field(table, "axis")?.unwrap_or(joint.axis);
+    joint.limits_deg = match table.get::<Value>("limits_deg")? {
+        Value::Nil => None,
+        Value::Table(limits) if limits.raw_len() == 2 => {
+            let limit = |index: i64| finite_f32(limits.get::<f64>(index)?, "limits_deg");
+            Some([limit(1)?, limit(2)?])
+        }
+        _ => {
+            return Err(LuaError::runtime(
+                "limits_deg must be a list of two finite numbers",
+            ));
+        }
+    };
+    for (key, value) in [
+        ("motor_speed_deg", &mut joint.motor_speed_deg),
+        ("motor_max_torque", &mut joint.motor_max_torque),
+        ("min_distance", &mut joint.min_distance),
+        ("max_distance", &mut joint.max_distance),
+        ("rest_length", &mut joint.rest_length),
+        ("stiffness", &mut joint.stiffness),
+        ("damping", &mut joint.damping),
+    ] {
+        if let Some(number) = number_field(table, key)? {
+            *value = number;
+        }
+    }
+    joint.collide_connected = bool_field(table, "collide_connected")?.unwrap_or(false);
+    joint.break_force = number_field(table, "break_force")?;
+    joint.break_torque = number_field(table, "break_torque")?;
+    Ok(joint)
+}
+
+fn joint_table(lua: &Lua, joint: &JointComponent) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("kind", joint.kind.name())?;
+    table.set("anchor", vector_table(lua, joint.anchor)?)?;
+    if let Some(anchor) = joint.connected_anchor {
+        table.set("connected_anchor", vector_table(lua, anchor)?)?;
+    }
+    table.set("axis", vector_table(lua, joint.axis)?)?;
+    if let Some(limits) = joint.limits_deg {
+        table.set("limits_deg", limits.map(f64::from).to_vec())?;
+    }
+    table.set("motor_speed_deg", f64::from(joint.motor_speed_deg))?;
+    table.set("motor_max_torque", f64::from(joint.motor_max_torque))?;
+    table.set("min_distance", f64::from(joint.min_distance))?;
+    table.set("max_distance", f64::from(joint.max_distance))?;
+    table.set("rest_length", f64::from(joint.rest_length))?;
+    table.set("stiffness", f64::from(joint.stiffness))?;
+    table.set("damping", f64::from(joint.damping))?;
+    table.set("collide_connected", joint.collide_connected)?;
+    table.set("break_force", joint.break_force.map(f64::from))?;
+    table.set("break_torque", joint.break_torque.map(f64::from))?;
     Ok(table)
 }
 

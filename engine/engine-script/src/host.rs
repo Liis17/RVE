@@ -331,6 +331,7 @@ enum Phase {
     Coroutine,
     AnimationMarker,
     PhysicsEvent(ScriptPhysicsEvent),
+    JointBreak(ScriptJointBreak),
     /// Сетевое событие; его данные передаются в `call_instance` отдельно.
     Net,
     /// Событие UI; его данные передаются в `call_instance` отдельно.
@@ -344,6 +345,14 @@ struct ScriptPhysicsEvent {
     other: ObjectHandle,
     point: glam::Vec3,
     normal: glam::Vec3,
+}
+
+/// Разрыв соединения, в котором участвовал объект; `other = None` — якорь мира.
+#[derive(Clone, Copy)]
+struct ScriptJointBreak {
+    other: Option<ObjectHandle>,
+    force: f32,
+    torque: f32,
 }
 
 struct QueuedAnimationMarker {
@@ -1405,6 +1414,7 @@ impl ScriptHost {
             lifecycle
                 .destroys
                 .retain(|request| !doomed.contains(&request.handle));
+            lifecycle.joints.retain(|request| !owned(&request.source));
             let cancelled = queued_cancelled
                 .into_iter()
                 .chain(waiting_cancelled)
@@ -1973,6 +1983,43 @@ impl ScriptHost {
                 break;
             };
             self.process_spawn(world, &request);
+        }
+        self.apply_joint_requests(world);
+    }
+
+    /// Создаёт соединения, участники которых уже появились в мире. Заявка ждёт, пока участник
+    /// зарезервирован, и отменяется, когда его не стало: spawn отказан или объект удалён.
+    fn apply_joint_requests(&mut self, world: &mut World) {
+        let requests = std::mem::take(&mut self.lifecycle.borrow_mut().joints);
+        for mut request in requests {
+            let participants = [Some(request.owner), request.connected];
+            let mut participants = participants.into_iter().flatten();
+            if participants
+                .clone()
+                .any(|object| !world.is_alive(object) && !world.is_reserved(object))
+            {
+                self.events.borrow_mut().push(ScriptEvent {
+                    level: ScriptEventLevel::Warn,
+                    source: request.source,
+                    message: "joint was not created: one of its objects does not exist".to_owned(),
+                });
+                continue;
+            }
+            if participants.any(|object| world.is_reserved(object)) {
+                self.lifecycle.borrow_mut().joints.push(request);
+                continue;
+            }
+            request.joint.connected = request
+                .connected
+                .and_then(|object| world.object(object))
+                .map(|object| object.id.clone());
+            if let Err(error) = world.set_joint(request.owner, Some(request.joint)) {
+                self.events.borrow_mut().push(ScriptEvent {
+                    level: ScriptEventLevel::Error,
+                    source: request.source,
+                    message: error.to_string(),
+                });
+            }
         }
     }
 
@@ -2885,6 +2932,33 @@ impl ScriptHost {
         let events = self.physics.borrow_mut().take_events();
         for event in events {
             let endpoints = match event {
+                PhysicsEvent::JointBreak {
+                    body,
+                    connected,
+                    force,
+                    torque,
+                    ..
+                } => {
+                    let Some(owner) = self.body_object(world, body) else {
+                        continue;
+                    };
+                    let other = connected.and_then(|body| self.body_object(world, body));
+                    if connected.is_some() && other.is_none() {
+                        continue;
+                    }
+                    let phase = |other| {
+                        Phase::JointBreak(ScriptJointBreak {
+                            other,
+                            force,
+                            torque,
+                        })
+                    };
+                    self.deliver_physics_event(world, time, owner, phase(other));
+                    if let Some(other) = other {
+                        self.deliver_physics_event(world, time, other, phase(Some(owner)));
+                    }
+                    None
+                }
                 PhysicsEvent::CollisionEnter {
                     first,
                     second,
@@ -2932,23 +3006,23 @@ impl ScriptHost {
                 world,
                 time,
                 first_object,
-                ScriptPhysicsEvent {
+                Phase::PhysicsEvent(ScriptPhysicsEvent {
                     kind,
                     other: second_object,
                     point,
                     normal,
-                },
+                }),
             );
             self.deliver_physics_event(
                 world,
                 time,
                 second_object,
-                ScriptPhysicsEvent {
+                Phase::PhysicsEvent(ScriptPhysicsEvent {
                     kind,
                     other: first_object,
                     point,
                     normal: -normal,
-                },
+                }),
             );
         }
     }
@@ -2972,12 +3046,12 @@ impl ScriptHost {
                     world,
                     time,
                     object,
-                    ScriptPhysicsEvent {
+                    Phase::PhysicsEvent(ScriptPhysicsEvent {
                         kind: ScriptPhysicsEventKind::TriggerStay,
                         other,
                         point: glam::Vec3::ZERO,
                         normal: glam::Vec3::ZERO,
-                    },
+                    }),
                 );
             }
         }
@@ -3012,7 +3086,7 @@ impl ScriptHost {
         world: &mut World,
         time: ScriptTime,
         object: ObjectHandle,
-        event: ScriptPhysicsEvent,
+        phase: Phase,
     ) {
         let indexes = self
             .instances
@@ -3025,24 +3099,19 @@ impl ScriptHost {
                         instance.enabled
                             && instance.running
                             && instance.handle == object
-                            && accepts_physics_event(&instance.kind, event.kind)
+                            && match phase {
+                                Phase::PhysicsEvent(event) => {
+                                    accepts_physics_event(&instance.kind, event.kind)
+                                }
+                                _ => true,
+                            }
                     })
                     .map(|_| index)
             })
             .collect::<Vec<_>>();
         for index in indexes {
             match self.call_instance(
-                index,
-                world,
-                Phase::PhysicsEvent(event),
-                time,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                index, world, phase, time, None, None, None, None, None, None, None,
             ) {
                 CallOutcome::Committed => {}
                 CallOutcome::Interrupted => self.disable_instance(index),
@@ -3208,6 +3277,7 @@ impl ScriptHost {
                 let has_callback = match phase {
                     Phase::Message => lite_instance.has_message_callback(),
                     Phase::AnimationMarker => lite_instance.has_callback("on_animation_marker"),
+                    Phase::JointBreak(_) => lite_instance.has_callback("on_joint_break"),
                     Phase::Enable => lite_instance.has_callback("on_enable"),
                     Phase::Disable | Phase::TeardownDisable => {
                         lite_instance.has_callback("on_disable")
@@ -3256,6 +3326,14 @@ impl ScriptHost {
                                                 "missing animation marker data",
                                             )),
                                         },
+                                        Phase::JointBreak(event) => lite_instance
+                                            .invoke_joint_break(
+                                                lua,
+                                                active_call,
+                                                event.other,
+                                                event.force,
+                                                event.torque,
+                                            ),
                                         Phase::PhysicsEvent(event) => lite_instance
                                             .invoke_physics_event(
                                                 lua,
@@ -3541,6 +3619,19 @@ impl ScriptHost {
                     Phase::Update(dt) => script.invoke(AbiPhase::Update(dt), time, call),
                     Phase::FixedUpdate(dt) => script.invoke(AbiPhase::FixedUpdate(dt), time, call),
                     Phase::LateUpdate(dt) => script.invoke(AbiPhase::LateUpdate(dt), time, call),
+                    Phase::JointBreak(event) => {
+                        // SAFETY: only the handle conversion runs before the guest is called.
+                        let other = event
+                            .other
+                            .map(|other| unsafe { (*transaction_ptr).abi_handle(other) });
+                        let Some(other) = other.unwrap_or(Some(0)) else {
+                            return CallOutcome::Failed(
+                                "joint break object handle cannot be represented by the ABI"
+                                    .to_owned(),
+                            );
+                        };
+                        script.invoke_joint_break(time, other, event.force, event.torque, call)
+                    }
                     Phase::PhysicsEvent(event) => {
                         let Some(other) = (unsafe { (*transaction_ptr).abi_handle(event.other) })
                         else {
@@ -3675,6 +3766,7 @@ impl ScriptHost {
             !lifecycle.enabled_writes.is_empty()
                 || !lifecycle.queued.is_empty()
                 || !lifecycle.destroys.is_empty()
+                || !lifecycle.joints.is_empty()
                 || lifecycle.scheduled.values().any(|due| *due <= time.elapsed)
         };
         if !has_work {
@@ -4284,6 +4376,7 @@ impl ScriptHost {
         let (waiting, queued) = {
             let mut lifecycle = self.lifecycle.borrow_mut();
             lifecycle.destroys.clear();
+            lifecycle.joints.clear();
             lifecycle.scheduled.clear();
             (
                 std::mem::take(&mut lifecycle.waiting),
@@ -4647,6 +4740,7 @@ fn has_component(object: &engine_scene::WorldObject, component: &ComponentKind) 
         ComponentKind::Environment => object.environment.is_some(),
         ComponentKind::Collider => object.collider.is_some(),
         ComponentKind::RigidBody => object.rigid_body.is_some(),
+        ComponentKind::Joint => object.joint.is_some(),
         ComponentKind::CharacterController => object.character_controller.is_some(),
         ComponentKind::AudioSource => object.audio_source.is_some(),
         ComponentKind::AudioZone => object.audio_zone.is_some(),

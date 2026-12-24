@@ -1,8 +1,8 @@
 use crate::actions::{ActionFrame, ActionMutation, ActionValue};
 use crate::component_writes::{ComponentWrites, MAX_PARTICLE_COMMANDS_PER_CALL};
 use crate::lifecycle::{
-    DestroyRequest, Lifecycle, ObjectState, PrefabKind, PrefabRequest, PrefabStatus, SpawnArgs,
-    SpawnRequest, check_spawn_request, prefab_display, prefab_key,
+    DestroyRequest, JointRequest, Lifecycle, ObjectState, PrefabKind, PrefabRequest, PrefabStatus,
+    SpawnArgs, SpawnRequest, check_spawn_request, prefab_display, prefab_key,
 };
 use crate::lite::EventQueue;
 use crate::net::{MAX_NET_REQUESTS_PER_FRAME, NetObjectState, NetScriptState, networked_template};
@@ -27,11 +27,11 @@ use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
     AnimationMatch, AnimationRequest, AudioRequest, AudioSourceComponent, CameraSettings,
     CharacterControllerComponent, ColliderComponent, ColliderShape, ComponentKind,
-    DirectionalLightComponent, LAYER_COUNT, LocalTransform, MAX_MESSAGE_DEPTH,
+    DirectionalLightComponent, JointComponent, LAYER_COUNT, LocalTransform, MAX_MESSAGE_DEPTH,
     MAX_MESSAGE_ELEMENTS, MAX_MESSAGE_STRING_BYTES, MAX_SCREEN_SHADER_PARAMS, NetMode, NetRequest,
     NetTarget, ObjectEdit, ObjectHandle, ParamValue, PeerId, PointLightComponent,
     PostProcessSettings, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind, SERVER_PEER_ID,
-    SpotLightComponent, World,
+    SpotLightComponent, World, joint_problem,
 };
 use glam::{EulerRot, Quat, Vec3};
 use mlua::{Function, Thread};
@@ -348,6 +348,10 @@ pub(crate) struct ScriptTransaction {
     pending_colliders: HashMap<ObjectHandle, ColliderComponent>,
     pending_rigid_bodies: HashMap<ObjectHandle, RigidBodyComponent>,
     pending_controllers: HashMap<ObjectHandle, CharacterControllerComponent>,
+    /// Соединения живых объектов; `None` удаляет соединение.
+    pending_joints: HashMap<ObjectHandle, Option<JointComponent>>,
+    /// Соединения с объектами, которые ещё не созданы; переходят в [`Lifecycle`] при коммите.
+    pending_joint_requests: Vec<JointRequest>,
     /// Изменения привязок физики (тип тела, контроллер), которые применяются после коммита.
     pending_bindings: HashMap<ObjectHandle, BindingUpdate>,
     pending_vertical: HashMap<ObjectHandle, f32>,
@@ -830,6 +834,8 @@ impl Default for ScriptTransaction {
             pending_colliders: HashMap::new(),
             pending_rigid_bodies: HashMap::new(),
             pending_controllers: HashMap::new(),
+            pending_joints: HashMap::new(),
+            pending_joint_requests: Vec::new(),
             pending_bindings: HashMap::new(),
             pending_vertical: HashMap::new(),
             pending_action_mutations: Vec::with_capacity(2),
@@ -1929,6 +1935,8 @@ impl ScriptTransaction {
         self.pending_colliders.clear();
         self.pending_rigid_bodies.clear();
         self.pending_controllers.clear();
+        self.pending_joints.clear();
+        self.pending_joint_requests.clear();
         self.pending_bindings.clear();
         self.pending_vertical.clear();
     }
@@ -1936,7 +1944,8 @@ impl ScriptTransaction {
     fn has_component_writes(&self) -> bool {
         !(self.pending_colliders.is_empty()
             && self.pending_rigid_bodies.is_empty()
-            && self.pending_controllers.is_empty())
+            && self.pending_controllers.is_empty()
+            && self.pending_joints.is_empty())
     }
 
     /// Коллайдер с учётом заявок этого вызова.
@@ -2059,6 +2068,17 @@ impl ScriptTransaction {
         if let Ok(collider) = self.collider_component(object) {
             self.validate_body_candidate(object, &collider, Some(component))?;
         }
+        // Только уход из dynamic может оставить соединение без подвижного тела.
+        if component.kind != RigidBodyKind::Dynamic
+            && self.rigid_body_component(object)?.kind == RigidBodyKind::Dynamic
+        {
+            let mut kinds = self.pending_body_kinds();
+            kinds.insert(object, component.kind);
+            let world = self.world().ok_or("rigid body changes need a live world")?;
+            world
+                .check_joints(&self.live_joints(world), &kinds)
+                .map_err(|error| error.to_string())?;
+        }
         if let Some(binding) = binding {
             self.pending_physics_commands
                 .push(PhysicsCommand::SetBodyProperties {
@@ -2073,6 +2093,101 @@ impl ScriptTransaction {
             self.pending_bindings.entry(object).or_default().kind = Some(kind);
         }
         self.pending_rigid_bodies.insert(object, component);
+        Ok(())
+    }
+
+    fn pending_body_kinds(&self) -> HashMap<ObjectHandle, RigidBodyKind> {
+        self.pending_rigid_bodies
+            .iter()
+            .map(|(object, body)| (*object, body.kind))
+            .collect()
+    }
+
+    /// Соединение объекта и его второй участник с учётом заявок этого вызова. У объекта, который
+    /// ещё не создан, это соединение, ожидающее создания.
+    pub(crate) fn joint_component(
+        &self,
+        object: ObjectHandle,
+    ) -> Option<(JointComponent, Option<ObjectHandle>)> {
+        let requested = |requests: &[JointRequest]| {
+            requests
+                .iter()
+                .find(|request| request.owner == object)
+                .map(|request| (request.joint.clone(), request.connected))
+        };
+        if let Some(joint) = requested(&self.pending_joint_requests) {
+            return Some(joint);
+        }
+        let pending = self.pending_joints.get(&object);
+        let world = self.world()?;
+        if pending.is_none() && world.is_reserved(object) {
+            return requested(&self.lifecycle.borrow().joints);
+        }
+        let joint = match pending {
+            Some(joint) => joint.clone(),
+            None => world.joint(object).cloned(),
+        }?;
+        let connected = joint.connected.as_deref().and_then(|id| world.handle(id));
+        Some((joint, connected))
+    }
+
+    /// Создаёт или заменяет соединение объекта; `connected = None` закрепляет его в мире. Если один из
+    /// объектов ещё не создан, соединение появится после spawn. Оба объекта не должны быть мёртвыми.
+    pub(crate) fn set_joint_component(
+        &mut self,
+        object: ObjectHandle,
+        connected: Option<ObjectHandle>,
+        mut joint: JointComponent,
+    ) -> Result<(), String> {
+        self.require_writable("joint changes")?;
+        if let Some(problem) = joint_problem(&joint) {
+            return Err(problem.to_owned());
+        }
+        if connected == Some(object) {
+            return Err("joint cannot connect an object to itself".to_owned());
+        }
+        let world = self.world().ok_or("joint changes need a live world")?;
+        if world.is_reserved(object) || connected.is_some_and(|other| world.is_reserved(other)) {
+            joint.connected = None;
+            let request = JointRequest {
+                owner: object,
+                connected,
+                joint,
+                source: self.source.clone(),
+            };
+            self.pending_joint_requests
+                .retain(|request| request.owner != object);
+            self.pending_joint_requests.push(request);
+            return Ok(());
+        }
+        joint.connected = match connected {
+            Some(other) => Some(
+                world
+                    .object(other)
+                    .ok_or("joint connected object no longer exists")?
+                    .id
+                    .clone(),
+            ),
+            None => None,
+        };
+        world
+            .check_joints(
+                &HashMap::from([(object, Some(joint.clone()))]),
+                &self.pending_body_kinds(),
+            )
+            .map_err(|error| error.to_string())?;
+        self.pending_joint_requests
+            .retain(|request| request.owner != object);
+        self.pending_joints.insert(object, Some(joint));
+        Ok(())
+    }
+
+    /// Удаляет соединение объекта, в том числе ожидающее spawn; без соединения ничего не делает.
+    pub(crate) fn remove_joint_component(&mut self, object: ObjectHandle) -> Result<(), String> {
+        self.require_writable("joint changes")?;
+        self.pending_joint_requests
+            .retain(|request| request.owner != object);
+        self.pending_joints.insert(object, None);
         Ok(())
     }
 
@@ -2603,6 +2718,11 @@ impl ScriptTransaction {
                 .check_character_controller(*handle, controller)
                 .map_err(|error| error.to_string())?;
         }
+        if !self.pending_joints.is_empty() || !self.pending_rigid_bodies.is_empty() {
+            world
+                .check_joints(&self.live_joints(world), &self.pending_body_kinds())
+                .map_err(|error| error.to_string())?;
+        }
         for edit in &self.pending_edits {
             match edit {
                 ObjectEdit::SetTag { object, .. } | ObjectEdit::SetLayer { object, .. } => {
@@ -2626,6 +2746,15 @@ impl ScriptTransaction {
             }
         }
         Ok(())
+    }
+
+    /// Заявки соединений живых объектов. Удаление у ещё не созданного объекта лишь отменяет заявку.
+    fn live_joints(&self, world: &World) -> HashMap<ObjectHandle, Option<JointComponent>> {
+        self.pending_joints
+            .iter()
+            .filter(|(object, _)| !world.is_reserved(**object))
+            .map(|(object, joint)| (*object, joint.clone()))
+            .collect()
     }
 
     /// Ни один объект позы не является предком другого объекта позы в этом вызове.
@@ -2682,10 +2811,24 @@ impl ScriptTransaction {
                 .set_collider(*handle, collider.clone())
                 .map_err(|error| error.to_string())?;
         }
+        // Прежние соединения не должны мешать смене вида тела, а новым нужны уже новые виды.
+        let joints = self.live_joints(world);
+        for handle in joints.keys() {
+            world
+                .set_joint(*handle, None)
+                .map_err(|error| error.to_string())?;
+        }
         for (handle, body) in &self.pending_rigid_bodies {
             world
                 .set_rigid_body(*handle, *body)
                 .map_err(|error| error.to_string())?;
+        }
+        for (handle, joint) in joints {
+            if joint.is_some() {
+                world
+                    .set_joint(handle, joint)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         for (handle, controller) in &self.pending_controllers {
             world
@@ -3756,6 +3899,7 @@ impl ScriptTransaction {
         self.pending_colliders.clear();
         self.pending_rigid_bodies.clear();
         self.pending_controllers.clear();
+        self.pending_joints.clear();
 
         if !self.pending_messages.is_empty() || self.overflowed_messages != 0 {
             let mut dropped = self.overflowed_messages;
@@ -3856,6 +4000,15 @@ impl ScriptTransaction {
                 lifecycle.pending_ids.insert(id, handle);
             }
             lifecycle.destroys.append(&mut self.pending_destroys);
+            // Новая запись соединения отменяет ожидающую заявку того же владельца.
+            lifecycle.joints.retain(|request| {
+                !self.pending_joints.contains_key(&request.owner)
+                    && !self
+                        .pending_joint_requests
+                        .iter()
+                        .any(|pending| pending.owner == request.owner)
+            });
+            lifecycle.joints.append(&mut self.pending_joint_requests);
             for request in self.pending_prefab_requests.drain(..) {
                 lifecycle.apply_prefab_request(request);
             }

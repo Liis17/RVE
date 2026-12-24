@@ -656,6 +656,7 @@ pub(crate) fn compile_class(
         "on_trigger_enter",
         "on_trigger_exit",
         "on_trigger_stay",
+        "on_joint_break",
     ] {
         match class
             .get::<Value>(callback)
@@ -1231,6 +1232,33 @@ impl LuaInstance {
         } else {
             self.invoke(event.callback, (self.instance.clone(), other))
         }
+    }
+
+    /// `on_joint_break(self, other, force, torque)`; `other` — `nil`, если соединение держало мир.
+    pub(crate) fn invoke_joint_break(
+        &self,
+        lua: &Lua,
+        active_call: &ActiveCall,
+        other: Option<ObjectHandle>,
+        force: f32,
+        torque: f32,
+    ) -> mlua::Result<()> {
+        let other = match other {
+            Some(handle) => {
+                let identity = with_active_call(active_call, |transaction| {
+                    Ok(transaction.object_identity(handle))
+                })?;
+                let Some((id, name)) = identity else {
+                    return Ok(());
+                };
+                Some(object_table(lua, handle, id, name, active_call.clone())?)
+            }
+            None => None,
+        };
+        self.invoke(
+            "on_joint_break",
+            (self.instance.clone(), other, force, torque),
+        )
     }
 
     fn invoke<A>(&self, name: &str, args: A) -> mlua::Result<()>

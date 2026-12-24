@@ -4,13 +4,15 @@
 
 use super::{event_messages, sources, world};
 use crate::host::ScriptHost;
-use crate::{ScriptFrameTime, ScriptTime};
+use crate::{ScriptFrameTime, ScriptLibrary, ScriptTime};
 use engine_physics::{
     ModelGeometry, ModelMesh, PhysicsSceneDesc, PhysicsSceneSync, Pose, QueryFilter,
     QueryOverrides, Shape, ShapeCache, StepDriver,
 };
 use engine_scene::{LocalTransform, ObjectEdit, ObjectHandle, World};
 use glam::{Quat, Vec3};
+
+mod joints;
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -29,12 +31,21 @@ impl Loop {
     }
 
     fn with_models(scene: &str, scripts: &[(&str, &str)], models: &[ModelGeometry]) -> Self {
+        Self::build(scene, scripts, models, None)
+    }
+
+    fn build(
+        scene: &str,
+        scripts: &[(&str, &str)],
+        models: &[ModelGeometry],
+        library: Option<&ScriptLibrary>,
+    ) -> Self {
         let world = world(scene);
         let desc = PhysicsSceneDesc::from_world(&world, models, Vec3::new(0.0, -9.81, 0.0), 60, 8)
             .unwrap();
         let (driver, bindings) = desc.build().unwrap();
         let sync = PhysicsSceneSync::new(&world, bindings).unwrap();
-        let mut host = ScriptHost::load(&world, "scene", &sources(scripts), None).unwrap();
+        let mut host = ScriptHost::load(&world, "scene", &sources(scripts), library).unwrap();
         host.set_physics_snapshot(driver.world().query_snapshot().unwrap(), sync.bindings());
         Self {
             world,
@@ -56,10 +67,16 @@ impl Loop {
         let messages = event_messages(&mut self.host);
         let mut commands = self.host.drain_physics_commands();
         commands.extend(self.sync.sync_world_commands(&mut self.world).unwrap());
-        let result = self.driver.advance_step(DT, commands).unwrap();
+        let joints = self.sync.sync_joints(&self.world, false);
+        let result = self
+            .driver
+            .advance_step_with_changes(DT, joints, commands)
+            .unwrap();
         self.sync
             .apply_physics_poses(&mut self.world, &result.poses)
             .unwrap();
+        self.sync
+            .apply_joint_breaks(&mut self.world, &result.events);
         self.host.set_physics_snapshot(
             self.driver.world().query_snapshot().unwrap(),
             self.sync.bindings(),

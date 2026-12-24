@@ -6,7 +6,9 @@
 
 use engine_files::VirtualPath;
 use engine_physics::BodyHandle;
-use engine_scene::{ObjectHandle, PrefabTemplate, SceneReplacement, SpawnOptions, World};
+use engine_scene::{
+    JointComponent, ObjectHandle, PrefabTemplate, SceneReplacement, SpawnOptions, World,
+};
 use glam::Vec3;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -159,6 +161,16 @@ pub(crate) struct SpawnRequest {
     pub(crate) from_script: bool,
 }
 
+/// Соединение, участник которого ещё не создан: применяется, когда оба объекта живы, и отменяется,
+/// если spawn отказан. `joint.connected` заполняется при применении: id до него может быть неизвестен.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct JointRequest {
+    pub(crate) owner: ObjectHandle,
+    pub(crate) connected: Option<ObjectHandle>,
+    pub(crate) joint: JointComponent,
+    pub(crate) source: String,
+}
+
 /// Заявка на удаление поддерева. `due = None` — в конце текущей фазы.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DestroyRequest {
@@ -234,6 +246,8 @@ pub(crate) struct Lifecycle {
     /// Заявки, ждущие загрузки префаба.
     pub(crate) waiting: Vec<SpawnRequest>,
     pub(crate) destroys: Vec<DestroyRequest>,
+    /// Соединения, которые ждут создания своих объектов; не больше одного на владельца.
+    pub(crate) joints: Vec<JointRequest>,
     /// Закоммиченные `set_enabled`: серийный номер экземпляра и новый флаг. Хост применяет их
     /// в конце фазы, а переходы `on_enable` и `on_disable` выполняет на следующей фазе.
     pub(crate) enabled_writes: Vec<(u64, bool)>,
