@@ -333,7 +333,8 @@ impl NavGraph {
             let Some(t) = exit else {
                 return RaycastResult::Clear;
             };
-            if t >= 1.0 {
+            // Угол пути лежит на границе сетки: погрешность не должна выносить его за край.
+            if t >= 1.0 - EPSILON {
                 return RaycastResult::Clear;
             }
             let point = origin + delta * t;
