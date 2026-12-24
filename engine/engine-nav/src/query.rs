@@ -13,7 +13,10 @@ pub const MAX_PATH_POINTS: usize = 256;
 /// Максимальное число полигонов, раскрываемых одним поиском пути.
 pub const MAX_SEARCH_NODES: usize = 65_536;
 
+/// Наименьшая сторона корзины; у большой сетки она растёт, чтобы число корзин по оси не превысило
+/// `MAX_BUCKETS_PER_AXIS`.
 const BUCKET_SIZE: f32 = 4.0;
+const MAX_BUCKETS_PER_AXIS: f32 = 1024.0;
 const EPSILON: f32 = 1.0e-5;
 const PORTAL_EPSILON: f32 = 1.0e-4;
 const RAYCAST_PROBE: f32 = 1.0e-3;
@@ -26,9 +29,33 @@ pub enum PathStatus {
     Found,
     /// Цель недостижима или вне сетки; путь ведёт к ближайшей достижимой точке.
     Partial,
-    /// Старт вне сетки, путь длиннее `MAX_PATH_POINTS` или поиск исчерпал лимит без результата.
-    NoPath,
 }
+
+/// Причина, по которой путь не построен.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathError {
+    /// Координаты старта или цели не конечны.
+    InvalidPoint,
+    /// Под стартом нет сетки.
+    StartOffMesh,
+    /// Поиск раскрыл `MAX_SEARCH_NODES` полигонов и не выяснил, достижима ли цель.
+    SearchLimit,
+    /// Путь длиннее `MAX_PATH_POINTS`.
+    TooManyPoints,
+}
+
+impl std::fmt::Display for PathError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidPoint => "path points must be finite",
+            Self::StartOffMesh => "path start is outside the navigation mesh",
+            Self::SearchLimit => "path search exceeded the polygon limit",
+            Self::TooManyPoints => "path has too many points",
+        })
+    }
+}
+
+impl std::error::Error for PathError {}
 
 /// Путь и его статус; точки идут от старта к концу.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +90,7 @@ pub struct NavGraph {
     links: Vec<Vec<u32>>,
     centers: Vec<Vec3>,
     origin: Vec2,
+    bucket_size: f32,
     columns: usize,
     buckets: Vec<Vec<u32>>,
 }
@@ -88,8 +116,9 @@ impl NavGraph {
             .collect();
         let origin = mesh.bounds_min.xz();
         let size = (mesh.bounds_max.xz() - origin).max(Vec2::ZERO);
-        let columns = ((size.x / BUCKET_SIZE).ceil() as usize).max(1);
-        let rows = ((size.y / BUCKET_SIZE).ceil() as usize).max(1);
+        let bucket_size = BUCKET_SIZE.max(size.max_element() / MAX_BUCKETS_PER_AXIS);
+        let columns = ((size.x / bucket_size).ceil() as usize).max(1);
+        let rows = ((size.y / bucket_size).ceil() as usize).max(1);
         let mut buckets = vec![Vec::new(); columns * rows];
         for (index, polygon) in mesh.polygons.iter().enumerate() {
             let points = polygon
@@ -100,8 +129,8 @@ impl NavGraph {
                 (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
                 |(min, max), point| (min.min(point), max.max(point)),
             );
-            let (column0, row0) = bucket_coords(min, origin, columns, rows);
-            let (column1, row1) = bucket_coords(max, origin, columns, rows);
+            let (column0, row0) = bucket_coords(min, origin, bucket_size, columns, rows);
+            let (column1, row1) = bucket_coords(max, origin, bucket_size, columns, rows);
             for row in row0..=row1 {
                 for column in column0..=column1 {
                     buckets[row * columns + column].push(index as u32);
@@ -113,6 +142,7 @@ impl NavGraph {
             links,
             centers,
             origin,
+            bucket_size,
             columns,
             buckets,
         }
@@ -123,18 +153,20 @@ impl NavGraph {
     }
 
     /// Ищет путь от `from` к `to` с лимитом `MAX_SEARCH_NODES` раскрытых полигонов.
-    pub fn find_path(&self, from: Vec3, to: Vec3) -> PathResult {
+    pub fn find_path(&self, from: Vec3, to: Vec3) -> Result<PathResult, PathError> {
         self.find_path_limited(from, to, MAX_SEARCH_NODES)
     }
 
-    pub(crate) fn find_path_limited(&self, from: Vec3, to: Vec3, max_nodes: usize) -> PathResult {
-        let no_path = PathResult {
-            status: PathStatus::NoPath,
-            points: Vec::new(),
-        };
-        let Some((start, start_y)) = self.locate(from) else {
-            return no_path;
-        };
+    pub(crate) fn find_path_limited(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        max_nodes: usize,
+    ) -> Result<PathResult, PathError> {
+        if !from.is_finite() || !to.is_finite() {
+            return Err(PathError::InvalidPoint);
+        }
+        let (start, start_y) = self.locate(from).ok_or(PathError::StartOffMesh)?;
         let goal = self.locate(to);
         let polygon_count = self.mesh.polygons.len();
         let mut cost = vec![f32::INFINITY; polygon_count];
@@ -158,7 +190,7 @@ impl NavGraph {
                 break;
             }
             if expanded >= max_nodes {
-                break;
+                return Err(PathError::SearchLimit);
             }
             expanded += 1;
             closed[polygon] = true;
@@ -190,17 +222,14 @@ impl NavGraph {
                 (polygon, Vec3::new(to.x, goal_y, to.z), PathStatus::Found)
             }
             _ => {
-                let Some(polygon) = (0..polygon_count)
+                let (polygon, planar) = (0..polygon_count)
                     .filter(|&index| cost[index].is_finite())
-                    .min_by(|&a, &b| {
-                        let da = self.closest_planar(a, to.xz()).distance_squared(to.xz());
-                        let db = self.closest_planar(b, to.xz()).distance_squared(to.xz());
-                        da.total_cmp(&db)
+                    .map(|index| (index, self.closest_planar(index, to.xz())))
+                    .min_by(|(_, a), (_, b)| {
+                        a.distance_squared(to.xz())
+                            .total_cmp(&b.distance_squared(to.xz()))
                     })
-                else {
-                    return no_path;
-                };
-                let planar = self.closest_planar(polygon, to.xz());
+                    .expect("the start polygon always has a finite cost");
                 let y = self
                     .surface_height(polygon, planar)
                     .unwrap_or(self.centers[polygon].y);
@@ -241,9 +270,9 @@ impl NavGraph {
         sides.push((end, end));
         let points = dedupe(funnel(&sides));
         if points.len() > MAX_PATH_POINTS {
-            return no_path;
+            return Err(PathError::TooManyPoints);
         }
-        PathResult { status, points }
+        Ok(PathResult { status, points })
     }
 
     /// Ближайшая точка сетки: сама точка, если она над поверхностью, иначе ближайшая по 3D.
@@ -402,6 +431,7 @@ impl NavGraph {
         let (column, row) = bucket_coords(
             planar,
             self.origin,
+            self.bucket_size,
             self.columns,
             self.buckets.len() / self.columns,
         );
@@ -409,8 +439,14 @@ impl NavGraph {
     }
 }
 
-fn bucket_coords(point: Vec2, origin: Vec2, columns: usize, rows: usize) -> (usize, usize) {
-    let relative = (point - origin) / BUCKET_SIZE;
+fn bucket_coords(
+    point: Vec2,
+    origin: Vec2,
+    bucket_size: f32,
+    columns: usize,
+    rows: usize,
+) -> (usize, usize) {
+    let relative = (point - origin) / bucket_size;
     let column = relative.x.floor().clamp(0.0, (columns - 1) as f32) as usize;
     let row = relative.y.floor().clamp(0.0, (rows - 1) as f32) as usize;
     (column, row)
@@ -559,7 +595,9 @@ mod tests {
     #[test]
     fn open_floor_gives_straight_path_with_two_points() {
         let graph = graph(&floor(0.0, 10.0, 0.0, 2.0, 0.0));
-        let result = graph.find_path(Vec3::new(1.0, 0.0, 1.0), Vec3::new(9.0, 0.0, 1.0));
+        let result = graph
+            .find_path(Vec3::new(1.0, 0.0, 1.0), Vec3::new(9.0, 0.0, 1.0))
+            .unwrap();
         assert_eq!(result.status, PathStatus::Found);
         assert_eq!(result.points.len(), 2);
         assert!((length(&result.points) - 8.0).abs() < 1e-3);
@@ -570,7 +608,9 @@ mod tests {
         let mut triangles = floor(0.0, 10.0, 0.0, 2.0, 0.0);
         triangles.extend(floor(8.0, 10.0, 0.0, 10.0, 0.0));
         let graph = graph(&triangles);
-        let result = graph.find_path(Vec3::new(1.0, 0.0, 1.0), Vec3::new(9.0, 0.0, 9.0));
+        let result = graph
+            .find_path(Vec3::new(1.0, 0.0, 1.0), Vec3::new(9.0, 0.0, 9.0))
+            .unwrap();
         assert_eq!(result.status, PathStatus::Found);
         // Два вогнутых угла шва: (8.0, 1.8) и (8.2, 2.0); прямой путь через пустоту невозможен.
         assert_eq!(result.points.len(), 4, "points: {:?}", result.points);
@@ -583,7 +623,9 @@ mod tests {
         let mut triangles = floor(0.0, 4.0, 0.0, 4.0, 0.0);
         triangles.extend(floor(6.0, 10.0, 0.0, 4.0, 0.0));
         let graph = graph(&triangles);
-        let result = graph.find_path(Vec3::new(1.0, 0.0, 2.0), Vec3::new(9.0, 0.0, 2.0));
+        let result = graph
+            .find_path(Vec3::new(1.0, 0.0, 2.0), Vec3::new(9.0, 0.0, 2.0))
+            .unwrap();
         assert_eq!(result.status, PathStatus::Partial);
         let end = *result.points.last().unwrap();
         assert!((end.x - 3.8).abs() < 1e-3);
@@ -597,10 +639,14 @@ mod tests {
         let mut high = floor(0.0, 4.0, 0.0, 4.0, 0.0);
         high.extend(floor(4.0, 8.0, 0.0, 4.0, 0.6));
         let start = Vec3::new(1.0, 0.0, 2.0);
-        let found = graph(&low).find_path(start, Vec3::new(7.0, 0.2, 2.0));
+        let found = graph(&low)
+            .find_path(start, Vec3::new(7.0, 0.2, 2.0))
+            .unwrap();
         assert_eq!(found.status, PathStatus::Found);
         assert!((found.points.last().unwrap().y - 0.2).abs() < 1e-3);
-        let partial = graph(&high).find_path(start, Vec3::new(7.0, 0.6, 2.0));
+        let partial = graph(&high)
+            .find_path(start, Vec3::new(7.0, 0.6, 2.0))
+            .unwrap();
         assert_eq!(partial.status, PathStatus::Partial);
     }
 
@@ -615,7 +661,9 @@ mod tests {
         triangles.push(Triangle::new(a, c, b));
         triangles.push(Triangle::new(a, d, c));
         let graph = graph(&triangles);
-        let result = graph.find_path(Vec3::new(1.0, slope, 2.0), Vec3::new(7.0, slope * 7.0, 2.0));
+        let result = graph
+            .find_path(Vec3::new(1.0, slope, 2.0), Vec3::new(7.0, slope * 7.0, 2.0))
+            .unwrap();
         assert_eq!(result.status, PathStatus::Found);
         for point in &result.points {
             assert!((point.y - slope * point.x).abs() < 0.1);
@@ -628,31 +676,38 @@ mod tests {
         // Верхний этаж на 2.5 м, иначе он срезает нижний как потолок при agent_height 1.8.
         triangles.extend(floor(0.0, 4.0, 0.0, 4.0, 2.5));
         let graph = graph(&triangles);
-        let result = graph.find_path(Vec3::new(1.0, 0.0, 2.0), Vec3::new(1.0, 2.5, 2.0));
+        let result = graph
+            .find_path(Vec3::new(1.0, 0.0, 2.0), Vec3::new(1.0, 2.5, 2.0))
+            .unwrap();
         assert_eq!(result.status, PathStatus::Partial);
         assert!(result.points.iter().all(|point| point.y.abs() < 1e-3));
     }
 
     #[test]
-    fn start_outside_the_mesh_has_no_path() {
+    fn start_outside_the_mesh_and_invalid_points_are_errors() {
         let graph = graph(&floor(0.0, 4.0, 0.0, 4.0, 0.0));
         let result = graph.find_path(Vec3::new(-5.0, 0.0, 2.0), Vec3::new(1.0, 0.0, 2.0));
-        assert_eq!(result.status, PathStatus::NoPath);
-        assert!(result.points.is_empty());
+        assert_eq!(result, Err(PathError::StartOffMesh));
+        let invalid = graph.find_path(Vec3::new(1.0, 0.0, 2.0), Vec3::splat(f32::NAN));
+        assert_eq!(invalid, Err(PathError::InvalidPoint));
     }
 
     #[test]
-    fn search_node_limit_stops_the_search_with_a_partial_result() {
+    fn search_node_limit_is_an_error_and_not_a_partial_path() {
         let mut config = config();
         config.edge_max_len = 0.6;
         let graph =
             NavGraph::new(bake_navmesh(&floor(0.0, 20.0, 0.0, 4.0, 0.0), &[], config).unwrap());
         let start = Vec3::new(1.0, 0.0, 2.0);
         let goal = Vec3::new(18.0, 0.0, 2.0);
-        assert_eq!(graph.find_path(start, goal).status, PathStatus::Found);
-        let limited = graph.find_path_limited(start, goal, 2);
-        assert_eq!(limited.status, PathStatus::Partial);
-        assert!(limited.points.last().unwrap().x < 18.0);
+        assert_eq!(
+            graph.find_path(start, goal).unwrap().status,
+            PathStatus::Found
+        );
+        assert_eq!(
+            graph.find_path_limited(start, goal, 2),
+            Err(PathError::SearchLimit)
+        );
     }
 
     #[test]
@@ -665,7 +720,7 @@ mod tests {
         let graph = graph(&triangles);
         let from = Vec3::new(1.0, 0.0, 1.0);
         let to = Vec3::new(7.0, 0.0, 9.0);
-        let result = graph.find_path(from, to);
+        let result = graph.find_path(from, to).unwrap();
         assert_eq!(result.status, PathStatus::Found);
         assert!(result.points.len() >= 4, "points: {:?}", result.points);
         assert!(length(&result.points) >= from.distance(to));
