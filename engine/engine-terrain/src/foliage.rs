@@ -29,6 +29,8 @@ pub struct TerrainFoliageType {
     pub texture: Option<String>,
     pub model: Option<String>,
     pub materials: Vec<String>,
+    /// Distance in metres beyond which a mesh is drawn as a billboard; 0 disables billboards.
+    pub billboard_distance: f32,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -66,6 +68,14 @@ struct FoliageFields {
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     materials: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    billboard_distance: Option<f32>,
+}
+
+/// Generated trees are far too detailed to draw as meshes up to the horizon.
+pub fn default_billboard_distance(model: Option<&str>) -> f32 {
+    let tree = model.is_some_and(|path| path.to_ascii_lowercase().ends_with(".rvetree"));
+    if tree { 60.0 } else { 0.0 }
 }
 
 impl TerrainFoliageType {
@@ -94,7 +104,15 @@ impl TerrainFoliageType {
             texture: None,
             model: None,
             materials: Vec::new(),
+            billboard_distance: 0.0,
         }
+    }
+
+    /// Whether distant instances are billboards: a distance at or past `max_distance` leaves none.
+    pub fn has_billboards(&self) -> bool {
+        self.kind == Some(TerrainFoliageKind::Mesh)
+            && self.billboard_distance > 0.0
+            && self.billboard_distance < self.max_distance
     }
 
     fn error(&self, field: &str, message: &str) -> TerrainError {
@@ -121,6 +139,14 @@ impl TerrainFoliageType {
                 "fade_distance",
                 "must be finite and in [0.0, self.max_distance]",
             ));
+        }
+        if !self.billboard_distance.is_finite()
+            || !(0.0..=2000.0).contains(&self.billboard_distance)
+        {
+            return Err(self.error("billboard_distance", "must be finite and in [0.0, 2000.0]"));
+        }
+        if self.billboard_distance != 0.0 && self.kind != Some(TerrainFoliageKind::Mesh) {
+            return Err(self.error("billboard_distance", "is only allowed for mesh"));
         }
         if !self.wind_bend.is_finite() || !(0.0..=4.0).contains(&self.wind_bend) {
             return Err(self.error("wind_bend", "must be finite and in [0.0, 4.0]"));
@@ -198,8 +224,15 @@ impl TryFrom<FoliageFields> for TerrainFoliageType {
     type Error = TerrainError;
     fn try_from(raw: FoliageFields) -> Result<Self, Self::Error> {
         let mut value = Self::with_kind(raw.id, raw.name, raw.kind);
-        if raw.kind != Some(TerrainFoliageKind::Mesh) && raw.materials.is_some() {
-            return Err(value.error("materials", "is only allowed for mesh"));
+        if raw.kind != Some(TerrainFoliageKind::Mesh) {
+            for (field, present) in [
+                ("materials", raw.materials.is_some()),
+                ("billboard_distance", raw.billboard_distance.is_some()),
+            ] {
+                if present {
+                    return Err(value.error(field, "is only allowed for mesh"));
+                }
+            }
         }
         if raw.kind != Some(TerrainFoliageKind::Card) {
             for (field, present) in [
@@ -244,6 +277,9 @@ impl TryFrom<FoliageFields> for TerrainFoliageType {
             value.height = v;
         }
         value.texture = raw.texture;
+        value.billboard_distance = raw
+            .billboard_distance
+            .unwrap_or_else(|| default_billboard_distance(raw.model.as_deref()));
         value.model = raw.model;
         value.materials = raw.materials.unwrap_or_default();
         value.validate()?;
@@ -275,6 +311,9 @@ impl From<TerrainFoliageType> for FoliageFields {
                 .then_some(value.alpha_cutoff),
             width: (value.width != defaults.width).then_some(value.width),
             height: (value.height != defaults.height).then_some(value.height),
+            billboard_distance: (value.billboard_distance
+                != default_billboard_distance(value.model.as_deref()))
+            .then_some(value.billboard_distance),
             texture: value.texture,
             model: value.model,
             materials: (!value.materials.is_empty()).then_some(value.materials),

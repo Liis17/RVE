@@ -27,6 +27,7 @@ fn round_trip_defaults_and_legacy() {
             "alpha_cutoff",
             "width",
             "height",
+            "billboard_distance",
         ] {
             assert!(!output.contains(&format!("{field} =")), "{output}");
         }
@@ -69,6 +70,7 @@ fn reject_ranges() {
         ("max_distance", vec!["0.9", "2001.0", "inf"]),
         ("fade_distance", vec!["-0.1", "81.0", "nan"]),
         ("wind_bend", vec!["-0.1", "4.1", "inf"]),
+        ("billboard_distance", vec!["0.0", "60.0"]),
         ("alpha_cutoff", vec!["-0.1", "1.1", "nan"]),
         ("width", vec!["0.0", "20.1", "inf"]),
         ("height", vec!["0.0", "20.1", "nan"]),
@@ -82,6 +84,35 @@ fn reject_ranges() {
             assert!(error.contains("Grass") && error.contains(field), "{error}");
         }
     }
+}
+#[test]
+fn billboard_distance_follows_the_model() {
+    let load = |fields: &str| {
+        TerrainDesc::from_toml(&source(&format!("kind = \"mesh\"\n{fields}")))
+            .map(|desc| (desc.foliage_types[0].clone(), desc.to_toml().unwrap()))
+    };
+    for (model, default) in [("bush.fbx", 0.0), ("/trees/oak.RVETREE", 60.0)] {
+        let model = format!("model = \"{model}\"");
+        let (ty, output) = load(&model).unwrap();
+        assert_eq!(ty.billboard_distance, default);
+        assert_eq!(ty.has_billboards(), default > 0.0);
+        assert!(!output.contains("billboard_distance"));
+        for value in [0.0, 60.0, 2000.0] {
+            let (ty, output) = load(&format!("{model}\nbillboard_distance = {value:?}")).unwrap();
+            assert_eq!(ty.billboard_distance, value);
+            assert_eq!(output.contains("billboard_distance"), value != default);
+            assert_eq!(TerrainDesc::from_toml(&output).unwrap().foliage_types, [ty]);
+        }
+        for value in ["-0.1", "2000.1", "nan", "inf"] {
+            let error = load(&format!("{model}\nbillboard_distance = {value}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Grass") && error.contains("billboard_distance"));
+        }
+    }
+    let near = "model = \"a.fbx\"\nmax_distance = 80.0\nbillboard_distance = ";
+    assert!(load(&format!("{near}79.0")).unwrap().0.has_billboards());
+    assert!(!load(&format!("{near}80.0")).unwrap().0.has_billboards());
 }
 #[test]
 fn reject_paths_missing_and_incompatible_fields() {

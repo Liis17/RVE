@@ -26,4 +26,4 @@ pub use terrain::{LayerWeight, Terrain, quantize_height};
 /// Version of this crate, set in `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub use foliage::{TerrainFoliageKind, TerrainFoliageType};
+pub use foliage::{TerrainFoliageKind, TerrainFoliageType, default_billboard_distance};
