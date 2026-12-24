@@ -495,15 +495,38 @@ mod tests {
             naga::ShaderStage::Vertex,
             &[("TREE", "1")],
         );
-        let (bindings, attributes) = shadow_vertex_input(true);
+        let (bindings, attributes) = shadow_vertex_input(true, false);
         assert_eq!(
             input_locations(&shadow),
             attributes.iter().map(|a| a.location).collect::<Vec<_>>()
         );
         assert_eq!(attributes.last().unwrap().binding, SHADOW_TREE_BINDING);
         assert_eq!(bindings.last().unwrap().stride, 12);
-        let (bindings, attributes) = shadow_vertex_input(false);
+        let (bindings, attributes) = shadow_vertex_input(false, false);
         assert_eq!((bindings.len(), attributes.len()), (2, 6));
+
+        // Bindless-путь добавляет только номер материала из данных экземпляра.
+        for tree in [false, true] {
+            let mut defines = vec![("BINDLESS", "1")];
+            if tree {
+                defines.push(("TREE", "1"));
+            }
+            let shadow = parse(
+                include_str!("../shaders/shadow.vert"),
+                naga::ShaderStage::Vertex,
+                &defines,
+            );
+            let (_, attributes) = shadow_vertex_input(tree, true);
+            assert_eq!(
+                input_locations(&shadow),
+                attributes.iter().map(|a| a.location).collect::<Vec<_>>()
+            );
+            let material = attributes.last().unwrap();
+            assert_eq!(
+                (material.location, material.binding, material.offset),
+                (7, SHADOW_INSTANCE_BINDING, INSTANCE_MATERIAL_OFFSET as u32)
+            );
+        }
     }
 
     #[test]
@@ -685,7 +708,10 @@ mod tests {
             TREE_BLEND_FRAGMENT_SHADER,
             TREE_SHADOW_VERTEX_SHADER,
             TREE_LOCAL_SHADOW_VERTEX_SHADER,
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|shader| [shader.select(false), shader.select(true)])
+        {
             let words = ash::util::read_spv(&mut std::io::Cursor::new(shader)).unwrap();
             assert_eq!(words[0], 0x0723_0203);
         }
