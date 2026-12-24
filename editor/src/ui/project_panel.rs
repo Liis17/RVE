@@ -666,6 +666,9 @@ fn kind_label(entry: &AssetEntry) -> &'static str {
     if crate::asset_refs::is_generator(&entry.path) {
         return "TERRAIN GEN";
     }
+    if crate::assets_fs::is_geo_area(&entry.path) {
+        return "GEO AREA";
+    }
     match AssetKind::of(&entry.path) {
         AssetKind::Scene => "SCENE",
         AssetKind::Ui => "UI",

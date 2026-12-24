@@ -862,7 +862,9 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     fn terrain_manifest_chunks_and_layer_png_are_packed_with_the_scene() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-terrain").unwrap();
         let expected_chunk = create_terrain_project(project_root.path());
-        fs::write(project_root.path().join("Assets/terrain/island.rveterraingen"), "[base]\nkind = 'heightmap'\npath = '/heightmap.png'\nmin_height = 0\nmax_height = 10\n").unwrap();
+        fs::write(project_root.path().join("Assets/terrain/island.rveterraingen"), "[base]\nkind = 'heightmap'\npath = '/heightmap.png'\nmin_height = 0\nmax_height = 10\n[geo]\npath = '/area.rvegeo'\n").unwrap();
+        let area = project_root.path().join("Assets/area.rvegeo");
+        fs::write(&area, b"editor-only area").unwrap();
         fs::write(
             project_root.path().join("Assets/heightmap.png"),
             b"editor-only heightmap",
@@ -889,6 +891,18 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
                 .assets()
                 .contains_key(&VirtualPath::parse("/heightmap.png").unwrap())
         );
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/area.rvegeo").unwrap())
+        );
+        fs::remove_file(area).unwrap();
+        let project = prepare_project(project_root.path()).unwrap();
+        let without_area = project_root.path().join("out-without-area");
+        let rebuilt =
+            build_project_archives(&project, &without_area, BuildCompression::default(), None)
+                .unwrap();
+        assert_eq!(rebuilt.assets(), registry.assets());
 
         let archive = Archive::open_file(archives_dir.join("scene-main.rvepak")).unwrap();
         assert_eq!(archive.stat(&chunk_path).unwrap().codec, Codec::None);

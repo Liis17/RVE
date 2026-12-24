@@ -3110,11 +3110,12 @@ pub fn write_atomic(file: &Path, contents: &[u8]) -> Result<(), String> {
     let mut temporary_name = name.to_owned();
     temporary_name.push(".tmp");
     let temporary = file.with_file_name(temporary_name);
-    fs::write(&temporary, contents).map_err(describe)?;
-    fs::rename(&temporary, file).map_err(|error| {
-        let _ = fs::remove_file(&temporary);
-        describe(error)
-    })
+    fs::write(&temporary, contents)
+        .and_then(|()| fs::rename(&temporary, file))
+        .map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            describe(error)
+        })
 }
 
 fn find_object_mut<'a>(
@@ -6941,6 +6942,47 @@ mod tests {
             scene.terrain_for_object(&id).unwrap().generator(),
             &heightmap("new.png")
         );
+        let geo = |name: &str| {
+            GeneratorState::Loaded(GeneratorSettings {
+                geo: Some(Box::new(engine_terrain_gen::GeoSettings::new(path(name)))),
+                ..Default::default()
+            })
+        };
+        for settings in [geo("maps/a.rvegeo"), make(11)] {
+            scene
+                .set_terrain_generator_by_path("Terrain.rveterrain", settings, None)
+                .unwrap();
+        }
+        for (old, new, expected) in [
+            ("maps/a.rvegeo", "maps/b.rvegeo", "maps/b.rvegeo"),
+            ("maps", "real", "real/b.rvegeo"),
+        ] {
+            let remap = crate::asset_refs::PathRemap::new(old, new);
+            // In the history first, then in the open settings.
+            scene.remap_asset_paths(&remap, false).unwrap();
+            assert!(scene.undo());
+            assert_eq!(
+                scene.terrain_for_object(&id).unwrap().generator(),
+                &geo(expected)
+            );
+            assert!(scene.redo());
+        }
+        assert!(scene.undo());
+        let remap = crate::asset_refs::PathRemap::new("real", "area");
+        scene.remap_asset_paths(&remap, false).unwrap();
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &geo("area/b.rvegeo")
+        );
+        assert!(scene.undo());
+        assert_eq!(
+            scene.terrain_for_object(&id).unwrap().generator(),
+            &heightmap("new.png")
+        );
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", make(10), None)
+            .unwrap();
+        assert!(scene.undo());
         assert!(scene.redo());
         assert!(scene.undo());
         assert_eq!(

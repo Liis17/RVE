@@ -832,6 +832,8 @@ fn asset_header(ui: &mut egui::Ui, state: &EditorState, path: &str, kind: AssetK
                 "Tree"
             } else if crate::asset_refs::is_generator(path) {
                 "Terrain Generator Settings"
+            } else if crate::assets_fs::is_geo_area(path) {
+                "Real World Area"
             } else {
                 kind_title(kind)
             });

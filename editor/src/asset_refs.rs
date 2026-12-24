@@ -113,28 +113,30 @@ fn generator_references(
     let mut document = text
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| error.to_string())?;
-    let mut count = 0;
-    if document
+    let heightmap = document
         .get("base")
         .and_then(|base| base.get("kind"))
         .and_then(toml_edit::Item::as_str)
-        == Some("heightmap")
-        && let Some(value) = document
-            .get_mut("base")
-            .and_then(|base| base.get_mut("path"))
+        == Some("heightmap");
+    let mut count = 0;
+    for section in heightmap.then_some("base").into_iter().chain(["geo"]) {
+        if let Some(value) = document
+            .get_mut(section)
+            .and_then(|section| section.get_mut("path"))
             .and_then(toml_edit::Item::as_value_mut)
-        && let Some(path) = value.as_str()
-        && let Some(mapped) = if path.starts_with('/') {
-            remap.map(path)
-        } else {
-            remap.map_asset_path(path)
-        }
-    {
-        count = 1;
-        if replace {
-            let decor = value.decor().clone();
-            *value = mapped.into();
-            *value.decor_mut() = decor;
+            && let Some(path) = value.as_str()
+            && let Some(mapped) = if path.starts_with('/') {
+                remap.map(path)
+            } else {
+                remap.map_asset_path(path)
+            }
+        {
+            count += 1;
+            if replace {
+                let decor = value.decor().clone();
+                *value = mapped.into();
+                *value.decor_mut() = decor;
+            }
         }
     }
     let text_out = document.to_string();
@@ -759,6 +761,26 @@ mod tests {
             assert_eq!(
                 project.read("Assets/Island.rveterraingen"),
                 text.replace("old.png", "new.png")
+            );
+        }
+        let text = "[geo]\npath = \"maps/area.rvegeo\" # source\nscale = 0.5\n\n[base]\nkind = \"heightmap\"\npath = \"/maps/height.png\"\nmin_height = 0.0\nmax_height = 10.0\n";
+        for (from, to, count) in [
+            ("maps/area.rvegeo", "maps/new.rvegeo", 1),
+            ("maps", "real", 2),
+        ] {
+            let project = TempProject::new();
+            project.write("Assets/Island.rveterraingen", text);
+            project.write("Assets/maps/area.rvegeo", "area");
+            project.write("Assets/maps/height.png", "image");
+            let assets = project.assets();
+            let found = scan(&project.0, &assets, &PathRemap::new(from, to));
+            assert_eq!(found.references[0].count, count);
+            let name = to.rsplit('/').next().unwrap();
+            rename_with_references(&project.0, &assets, from, name, &found.references, true)
+                .unwrap();
+            assert_eq!(
+                project.read("Assets/Island.rveterraingen"),
+                text.replace(from, to)
             );
         }
         let remap = PathRemap::new("old.png", "new.png");
