@@ -11,7 +11,7 @@ Each Lua block is a standalone lite script. Save one as `Assets/scripts/renderin
 Component getters return a snapshot or nil. Setters take partial tables unless specified, preserve omitted fields and return success. Check for a live object and the matching component. Unsupported fields, invalid types or component constraints can raise errors.
 
 - `object:is_visible() → boolean?`, `object:set_visible(boolean)`, `object:set_material(path)`, `object:set_material_params(fields)` control meshes. Fields are vectors `base_color`, `emissive` and numbers `metallic`, `roughness`, `wetness`, `ripple_strength`.
-- `object:get_lod()` returns `distances` (numeric array) and optional `cull_distance`. `object:set_lod_distances(distances,cull_distance?)` supplies increasing switch distances and optional culling distance.
+- `object:get_lod()` returns `distances` (numeric array) and optional `cull_distance`. `object:set_lod_distances(distances,cull_distance?)` supplies increasing switch distances and optional culling distance. For a group with `mode = "screen_size"` the getter returns nil and the setter raises an error.
 - `object:particles_play()`, `object:particles_stop()`, `object:particles_restart()`, `object:particles_emit(count)` control emission (integer count). `object:particles_is_playing() → boolean?` reads playback.
 - `object:get_light()`, `object:set_light(fields)` expose `enabled`, `shadows` (booleans), `color` (vector) and read-only `kind`. Directional (`directional`) adds `ambient` vector, `shadow_distance`, `shadow_cascades`. `point` and `spot` add `intensity`, `range`. Spot adds `inner_angle`, `outer_angle` in degrees.
 - `object:get_environment()`, `object:set_environment(fields)` expose numeric `intensity` and optional `sky` with vectors `zenith_color`, `horizon_color`, `ground_color` and numbers `sun_size_deg`, `sun_intensity`.
@@ -405,7 +405,7 @@ return S
 | distances | number[] | Required | Increasing finite switch distances |
 | cull_distance | number | nil | Beyond final switch |
 
-Returns true after replacing the switches. This example uses two levels. Dead objects return false. Missing components or invalid settings can raise errors.
+Returns true after replacing the switches. This example uses two levels. Dead objects return false. Missing components, a group with `mode = "screen_size"` or invalid settings can raise errors.
 
 ```lua
 local S = {}

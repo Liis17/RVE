@@ -397,7 +397,8 @@ pub struct EditorState {
     pub icons: IconCache,
     pub viewport_texture: Option<egui::TextureId>,
     pub scene_view: SceneViewInfo,
-    pub(crate) scene_pick_lod: std::collections::HashMap<String, Option<usize>>,
+    pub(crate) scene_pick_lod:
+        std::collections::HashMap<String, crate::viewport::render::ScenePickLod>,
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
     pub(crate) placement_preview: Option<crate::viewport::placement::PlacementPreview>,
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
