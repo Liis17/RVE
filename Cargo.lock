@@ -4153,14 +4153,16 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.34.0"
+version = "0.35.0"
 dependencies = [
  "blake3",
  "engine-assets",
  "engine-audio",
  "engine-files",
  "engine-gui",
+ "engine-nav-scene",
  "engine-pak",
+ "engine-physics",
  "engine-project",
  "engine-render",
  "engine-resources",
