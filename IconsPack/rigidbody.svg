@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Rigidbody">
   <g fill="none" stroke="#718d56" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="m7.2 10.2 7-3.3 6 4.5-1.6 7.3-7.2 2-5.5-4.3Z" fill="#3a5038"/>
-    <path d="m8.6 11.3 5.2 2.7 4.7-2.1m-4.7 2.1-1.2 4.2" stroke="#d9eac9"/>
-    <path d="m3.1 5.2 5.2 1.2M2.1 8.8l2.2.5"/>
+    <path d="M15 4.5 21.495 8.25v7.5L15 19.5 8.505 15.75v-7.5Z" fill="#3a5038"/>
+    <path d="M8.505 8.25 15 12 21.495 8.25M15 12v7.5" stroke="#d9eac9"/>
+    <path d="M3 8.25h2.5M1.5 12h4M3 15.75h2.5"/>
   </g>
 </svg>
