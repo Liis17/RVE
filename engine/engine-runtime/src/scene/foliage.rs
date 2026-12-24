@@ -107,6 +107,7 @@ pub(super) fn upload(
                 let path = path.as_str().to_owned();
                 let object = ObjectModel {
                     levels: vec![(path.clone(), None)],
+                    sphere: None,
                     material: None,
                     material_slots: source
                         .materials

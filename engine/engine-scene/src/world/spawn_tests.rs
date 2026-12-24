@@ -359,10 +359,13 @@ fn spawn_applies_transform_overrides_and_composes_children_and_lod() {
 
     let fov = crate::LOD_REFERENCE_FOV;
     let mut selector = crate::LodSelector::default();
-    assert_eq!(selector.select(&world, root, Vec3::ZERO, fov), Some(1));
+    assert_eq!(
+        selector.select(&world, root, None, Vec3::ZERO, fov),
+        Some(1)
+    );
     let mut selector = crate::LodSelector::default();
     assert_eq!(
-        selector.select(&world, root, Vec3::new(12.0, 0.0, 0.0), fov),
+        selector.select(&world, root, None, Vec3::new(12.0, 0.0, 0.0), fov),
         Some(0)
     );
 }
