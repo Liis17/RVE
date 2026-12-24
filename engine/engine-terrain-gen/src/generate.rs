@@ -10,6 +10,14 @@ pub struct Progress {
     pub fraction: f32,
 }
 impl Plan {
+    fn prepared(&self, rect: Grid) -> Prepared<'_> {
+        Prepared::new(
+            &self.settings,
+            self.area.as_deref(),
+            self.desc.cell_size,
+            &coordinates(rect),
+        )
+    }
     /// Exact full-resolution preview, including layers and foliage.
     pub fn chunks(
         &self,
@@ -19,6 +27,7 @@ impl Plan {
         mut progress: impl FnMut(f32),
         cancel: &AtomicBool,
     ) -> Result<Vec<TerrainChunk>, Error> {
+        rect.validate()?;
         self.chunks_except(
             coarse,
             rect,
@@ -26,7 +35,7 @@ impl Plan {
             &mut progress,
             cancel,
             &BTreeMap::new(),
-            &Prepared::new(&self.settings),
+            &self.prepared(rect),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -38,7 +47,7 @@ impl Plan {
         mut progress: impl FnMut(f32),
         cancel: &AtomicBool,
         cached: &BTreeMap<ChunkCoord, TerrainChunk>,
-        prepared: &Prepared,
+        prepared: &Prepared<'_>,
     ) -> Result<Vec<TerrainChunk>, Error> {
         self.settings.validate_rules(&self.desc)?;
         let tile = self.tile(coarse, rect, threads, |p| progress(p * 0.8), cancel)?;
@@ -81,7 +90,7 @@ impl Plan {
             progress,
             cancel,
             &BTreeMap::new(),
-            &Prepared::new(&self.settings),
+            &self.prepared(rect),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -93,7 +102,7 @@ impl Plan {
         mut progress: impl FnMut(f32),
         cancel: &AtomicBool,
         cached: &BTreeMap<ChunkCoord, TerrainChunk>,
-        prepared: &Prepared,
+        prepared: &Prepared<'_>,
     ) -> Result<Vec<TerrainChunk>, Error> {
         let sample = |x: i64, z: i64| {
             tile.heights
@@ -219,7 +228,7 @@ impl Plan {
             fraction: 0.3,
         });
         let mut result = Vec::with_capacity(coords.len());
-        let prepared = &Prepared::new(&self.settings);
+        let prepared = &self.prepared(self.grid);
         // One step-one window and its quantized halo are live at a time.
         for z in (0..self.grid.size[1]).step_by(8) {
             for x in (0..self.grid.size[0]).step_by(8) {
@@ -321,9 +330,10 @@ impl Plan {
         let mut desc = self.desc.clone();
         // Preview cell spacing is sixteen times the source spacing.
         desc.chunks = coordinates(grid);
+        let prepared = &self.prepared(rect);
         let mut chunks = Vec::new();
         for coord in &desc.chunks {
-            chunks.push(crate::rules::chunk_at(
+            chunks.push(chunk_selected(
                 *coord,
                 &self.desc,
                 &self.settings,
@@ -332,6 +342,8 @@ impl Plan {
                 false,
                 preview_lo,
                 cancel,
+                true,
+                prepared,
             )?);
         }
         Ok(chunks)
@@ -380,7 +392,7 @@ mod tests {
                 engine_terrain::TerrainLayer::new(1, "sand", "sand.png"),
             ]);
             desc.foliage_types = vec![engine_terrain::TerrainFoliageType::new(0, "grass")];
-            let p = prepare(s, desc, None).unwrap();
+            let p = prepare(s, desc, None, None).unwrap();
             let cancel = AtomicBool::new(false);
             let draft = p.draft(2, |_| {}, &cancel).unwrap();
             let reduced = p.draft_chunks(&draft, &cancel).unwrap();
@@ -449,11 +461,11 @@ mod tests {
             );
             assert_eq!(
                 t,
-                crate::apply_layers(&t, &p.settings, 1, |_| {}, &cancel).unwrap()
+                crate::apply_layers(&t, &p.settings, None, 1, |_| {}, &cancel).unwrap()
             );
             assert_eq!(
                 t,
-                crate::apply_foliage(&t, &p.settings, 3, |_| {}, &cancel).unwrap()
+                crate::apply_foliage(&t, &p.settings, None, 3, |_| {}, &cancel).unwrap()
             );
             let parallel = p.generate(3, |_| {}, &cancel).unwrap();
             assert_eq!(t, parallel);

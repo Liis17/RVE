@@ -1,6 +1,6 @@
 //! Run with --release: preview <grid-side> [settings.rveterraingen] <output.png>.
 use engine_terrain::TerrainDesc;
-use engine_terrain_gen::{BaseSettings, GeneratorSettings, Grid, Heightmap, prepare};
+use engine_terrain_gen::{BaseSettings, GeneratorSettings, GeoArea, Grid, Heightmap, prepare};
 use std::{fs, io::BufWriter, sync::atomic::AtomicBool, time::Instant};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -30,6 +30,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let area = match &settings.geo {
+        Some(geo) => Some(GeoArea::decode(&fs::read(geo.path.as_str())?)?.into()),
+        None => None,
+    };
     let desc = TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
         0,
         "ground",
@@ -37,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )]);
     let height_step = desc.height_step;
     let cell = desc.cell_size;
-    let p = prepare(settings.clone(), desc, source)?;
+    let p = prepare(settings.clone(), desc, source, area)?;
     let cancel = AtomicBool::new(false);
     let threads = std::thread::available_parallelism()?.get();
     let start = Instant::now();
@@ -182,7 +186,7 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let threads = std::thread::available_parallelism()?.get();
     let cancel = AtomicBool::new(false);
     let generation_start = Instant::now();
-    let initial = prepare(settings.clone(), desc.clone(), None)?;
+    let initial = prepare(settings.clone(), desc.clone(), None, None)?;
     let coarse = initial.coarse(threads, |_| {}, &cancel)?;
     let min = coarse
         .heights()
@@ -222,7 +226,7 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
     ];
-    let p = prepare(settings.clone(), desc, None)?;
+    let p = prepare(settings.clone(), desc, None, None)?;
     let start = Instant::now();
     let mut stage = "chunks";
     let mut mark = start;
@@ -251,9 +255,9 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     for layers in [true, false] {
         let mark = Instant::now();
         let painted = if layers {
-            engine_terrain_gen::apply_layers(&terrain, &settings, threads, |_| {}, &cancel)?
+            engine_terrain_gen::apply_layers(&terrain, &settings, None, threads, |_| {}, &cancel)?
         } else {
-            engine_terrain_gen::apply_foliage(&terrain, &settings, threads, |_| {}, &cancel)?
+            engine_terrain_gen::apply_foliage(&terrain, &settings, None, threads, |_| {}, &cancel)?
         };
         eprintln!(
             "apply_{}: {:.3}s",

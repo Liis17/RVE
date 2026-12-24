@@ -1307,6 +1307,17 @@ mod tests {
             run(&mut app,"terrain_generate",json!({"object":id,"action":"set","settings":{"base":{"kind":"heightmap","path":"height.png","min_height":0,"max_height":100}}}),true).unwrap();
             let switched=run(&mut app,"terrain_generate",json!({"object":id,"action":"set","settings":{"base":{"kind":"noise","amplitude":20}}}),true).unwrap();
             assert_eq!(switched["settings"]["base"]["amplitude"], 20.0);
+            run(&mut app,"terrain_generate",json!({"object":id,"action":"set","settings":{"geo":{"path":"map.rvegeo"},"base":{"kind":"geo"},"layers":[{"layer":0,"areas":["forest"]}]}}),true).unwrap();
+            let status = run(
+                &mut app,
+                "terrain_generate_status",
+                json!({"object":id}),
+                true,
+            )
+            .unwrap();
+            assert_eq!(status["settings"]["geo"]["scale"], 1.0);
+            assert_eq!(status["settings"]["base"]["detail"], 0.0);
+            assert_eq!(status["settings"]["layers"][0]["areas"][0], "forest");
             app.mcp_state_mut().play_process = Some(
                 crate::play_process::PlayProcess::spawn(
                     crate::play_process::test_stub_launch("exit", Vec::new()),

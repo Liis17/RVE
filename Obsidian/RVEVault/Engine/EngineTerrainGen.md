@@ -21,15 +21,36 @@ Parent: [[Index]]
 
 ## Участок .rvegeo
 
-`GeoArea` (`src/geo.rs`) хранит участок реальной местности: центр WGS84, сторону квадрата 1–200 км, имена исходных файлов без путей, сетку высот f32 и объекты OSM. Высоты и OSM необязательны по отдельности, но хотя бы одно есть. Генератор участок пока не использует.
+`GeoArea` (`src/geo.rs`) хранит участок реальной местности: центр WGS84, сторону квадрата 1–200 км, имена исходных файлов без путей, сетку высот f32 и объекты OSM. Высоты и OSM необязательны по отдельности, но хотя бы одно есть.
 
 Координаты — реальные метры от центра: X — восток, −Z — север. Сетка высот построчная от северного края, сторона 2–8192, один шаг на обе оси, накрывает весь участок. Объект имеет класс `GeoClass` (14 классов, порядок `ALL` — коды файла) и форму: полигон из незамкнутых колец с заливкой even-odd либо линию с полной шириной и признаком моста. Точки объектов могут лежать за участком, вершин до 16 млн на файл.
 
 Файл: `RVGA`, версия u16 = 1, затем один кадр zstd с контрольной суммой; числа little-endian. `encode` и `decode` вызывают `validate`. При чтении размеры проверяются до выделения памяти, распаковка идёт потоком и не выходит за ожидаемое содержимое; лишние данные после него — ошибка. `validate_place` проверяет центр и сторону отдельно, до чтения исходных файлов.
 
+### Участок в генераторе
+
+`[geo]` (`GeoSettings`) задаёт путь и размещение: `scale` — игровых метров на реальный, `height_scale` (без него равен `scale`), `base_height` — реальная высота на Y = 0, `offset` — точка участка в реальных метрах, которая попадает в начало координат тирейна. Без `offset` там центр участка. `path` допускает только `.rvegeo`.
+
+`base.kind = "geo"` берёт высоты участка: та же бикубическая интерполяция Catmull-Rom, что у карты высот, `(H − base_height) · height_scale` и шум амплитудой `detail`. Дальше обычные шаги 16, 4, 1 и эрозия.
+
+Правила слоёв и растительности принимают `areas` и `exclude_areas` — списки классов участка; работают с любой базой и вместе с высотой, уклоном и coverage. Пустой `areas` — везде. Маски (`areas.rs`):
+
+- полигон заливается по even-odd, соседние полигоны с общим ребром не дают ни щели, ни перекрытия; линия — точки не дальше половины ширины от оси;
+- у линий road, track, path, railway ширина в метрах тирейна при любом `scale`; водотоки и полигоны масштабируются с участком;
+- линия не тоньше шага сетки, иначе она распалась бы на точки: в черновике дороги видны шириной 16 вершин;
+- мост маски не даёт;
+- `area_falloff` (0–64 м, только слои) действует наружу: внутри класса вес полный, снаружи плавно падает до нуля. У `exclude_areas` внутри класса ноль, снаружи вес растёт до полного;
+- слои проверяются в вершинах, растительность — в центрах ячеек.
+
+Индекс строится на одну операцию по её чанкам и классам из правил. Значение зависит только от глобальной точки, поэтому швы, частичное применение и число потоков результата не меняют.
+
+`prepare`, `apply_layers` и `apply_foliage` принимают загруженный `GeoArea`; он обязателен при наличии `[geo]`, даже если ничего его не использует. Ошибки: нет высот при базе geo, нет OSM при правилах с классами, изменяемые чанки выходят за участок (сообщение содержит нужную и имеющуюся сторону в реальных метрах).
+
+`GeneratorSettings::height_inputs()` — часть настроек, от которой зависят высоты: без правил, а `geo` остаётся только при базе geo. Пока она и высоты участка прежние, `Plan::replace_rules` меняет правила, размещение и сам участок без пересчёта эрозии.
+
 ## Erosion
 
-`prepare(settings, desc, source) -> Plan` validates settings, the terrain manifest and the required heightmap source. The caller resolves grid bounds before preparation. Plan owns all inputs; f32 heights are relative to its constant `height_offset()`.
+`prepare(settings, desc, source, area) -> Plan` validates settings, the terrain manifest and the required heightmap source and geo area. The caller resolves grid bounds before preparation. Plan owns all inputs; f32 heights are relative to its constant `height_offset()`.
 
 `Plan::draft(threads, progress, cancel)` computes step 16 only. `Draft::size()`, `step()` and `heights()` expose its relative heights. `Plan::continue_coarse_ref(&draft, threads, progress, cancel)` borrows the originating plan's draft and computes step 4 without repeating step 16. Both calls support cancellation and monotonic progress. `Plan::coarse(threads, progress, cancel)` runs both stages. `Coarse::heights()` and `size()` expose the step-four draft relative to the offset. `Plan::tile(coarse, chunks, threads, progress, cancel)` returns a Tile with global origin, dimensions and row-major i64 height quanta, including one extra vertex on every side. Use Coarse only with its originating Plan.
 
@@ -49,7 +70,7 @@ Cubic B-spline level transitions add the previous height delta to the new base. 
 
 Rules are validated against the descriptor before generation or repainting. Layers use central differences of quantized heights and tangent comparisons (90 degrees has no upper bound), smooth inward falloffs, eight-metre smooth noise shifting height bounds by up to noise * 8 metres and tangent bounds by noise * 0.25, and strength. Later rules overlay earlier ones; uncovered weight belongs to the first rule. Without rules the lowest layer id is used. Stable largest-remainder rounding produces exactly 255 total weight with at most eight palette entries. Foliage uses the mean and gradient of the four cell corners; the last matching rule wins. Rule seeds hash the seed and rule index independently. Tangent thresholds are prepared outside vertex loops. Noise zero preserves the original masks, including hard bounds. Coverage zero/one is exact, intermediate coverage thresholds smooth seed-based patch noise.
 
-`apply_layers` and `apply_foliage` accept current Terrain heights, settings, threads, a Progress callback and cancellation and return a new validated Terrain. Only the requested rules are evaluated, in scoped chunk workers; progress reports layers/foliage monotonically. Heights and the other component remain unchanged. Each worker reads a local height array with a one-vertex halo; missing boundaries inspect only adjacent chunks. Sparse terrain uses canonical global samples and continues the nearest available boundary when a neighbor is absent; coordinate order resolves distance ties. Shared vertices receive identical results.
+`apply_layers` and `apply_foliage` accept current Terrain heights, settings, the geo area, threads, a Progress callback and cancellation and return a new validated Terrain. Only the requested rules are evaluated, in scoped chunk workers; progress reports layers/foliage monotonically. Heights and the other component remain unchanged. Each worker reads a local height array with a one-vertex halo; missing boundaries inspect only adjacent chunks. Sparse terrain uses canonical global samples and continues the nearest available boundary when a neighbor is absent; coordinate order resolves distance ties. Shared vertices receive identical results.
 
 `preview --full <side> <default|mountains|hills> <layers.png>` runs full generation with four layer and two foliage rules, prints stage durations and total/mean encoded sizes, and writes layer colors over hillshade. Thresholds follow the actual coarse height range: grass base, sand lowlands, snow peaks and rock above 25 degrees. It also times both repaint operations; output `-` skips image encoding for benchmarks. The hills preset uses amplitude 60 and feature_size 500. Mountains selects ridges 0.6; other relief settings are unchanged. Measure peak resident memory from the parent process.
 
@@ -57,8 +78,8 @@ Rules are validated against the descriptor before generation or repainting. Laye
 
 Инициализация полей, как и итерации, соблюдает переданное число потоков; редактор передаёт число доступных процессоров минус один (минимум один worker).
 
-`Plan::replace_rules` validates replacement layer/foliage rules against the manifest and updates assembly settings without rebuilding height stages or decoding the source. It reports whether rules changed.
+`Plan::replace_rules` validates replacement settings and geo area against the manifest and updates assembly inputs without rebuilding height stages or decoding the source. It rejects different height settings, trusts the caller about equal area heights, and reports whether assembly inputs changed.
 
 `Plan::chunks_from_tile` assembles layer and foliage rules from a cached exact Tile of the same originating plan and rectangle. It validates rectangle, tile dimensions and rules; no height stage runs. Rule-only replacement preserves compatibility of the cached Tile.
 
-Пользовательский контракт настроек, пресетов и правил: `engine-docs/editor/terrain-generation.md`. Редактор выполняет полный конвейер: draft → exact предпросмотр, Generate All и частичные Apply Layers/Apply Foliage; библиотека не выполняет Save или GPU-публикацию. Пустой тирейн отклоняется в `Input::capture` даже при явной grid.
+Пользовательский контракт настроек, пресетов и правил: `engine-docs/editor/terrain-generation.md`. Редактор выполняет полный конвейер: draft → exact предпросмотр, Generate All и частичные Apply Layers/Apply Foliage; библиотека не выполняет Save или GPU-публикацию. Пустой тирейн без явной grid отклоняется в `Input::capture`; с явной grid работают предпросмотр и Generate All, а Apply Layers и Apply Foliage требуют существующих чанков.

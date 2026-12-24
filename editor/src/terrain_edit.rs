@@ -2317,7 +2317,7 @@ mod tests {
             &fs::read_to_string(root.join("terrain/generated.rveterraingen")).unwrap(),
         )
         .unwrap();
-        let plan = engine_terrain_gen::prepare(settings, desc, None).unwrap();
+        let plan = engine_terrain_gen::prepare(settings, desc, None, None).unwrap();
         let terrain = plan
             .generate(2, |_| {}, &std::sync::atomic::AtomicBool::new(false))
             .unwrap();

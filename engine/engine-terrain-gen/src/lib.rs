@@ -1,11 +1,15 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub type Error = String;
 
+mod areas;
 mod geo;
+#[cfg(test)]
+mod geo_tests;
 mod heightmap;
 mod noise;
 mod settings;
 
+pub(crate) use geo::check_area;
 pub use geo::*;
 pub use heightmap::Heightmap;
 pub use noise::Noise;

@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{Error, GeoClass};
 use engine_files::VirtualPath;
 use engine_terrain::TerrainDesc;
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,11 @@ pub struct LayerRule {
     pub slope_falloff: f64,
     pub noise: f64,
     pub strength: f64,
+    /// Classes of the geo area where the rule works; empty means everywhere.
+    pub areas: Vec<GeoClass>,
+    pub exclude_areas: Vec<GeoClass>,
+    /// Metres outside the class boundaries over which `areas` fade out and `exclude_areas` end.
+    pub area_falloff: f64,
 }
 impl Default for LayerRule {
     fn default() -> Self {
@@ -78,6 +83,9 @@ impl Default for LayerRule {
             slope_falloff: 0.0,
             noise: 0.0,
             strength: 1.0,
+            areas: Vec::new(),
+            exclude_areas: Vec::new(),
+            area_falloff: 0.0,
         }
     }
 }
@@ -90,6 +98,9 @@ pub struct FoliageRule {
     pub slope: [f64; 2],
     pub coverage: f64,
     pub patch_size: f64,
+    /// Classes of the geo area where the rule works; empty means everywhere.
+    pub areas: Vec<GeoClass>,
+    pub exclude_areas: Vec<GeoClass>,
 }
 impl Default for FoliageRule {
     fn default() -> Self {
@@ -100,6 +111,8 @@ impl Default for FoliageRule {
             slope: [0.0, 90.0],
             coverage: 1.0,
             patch_size: 1.0,
+            areas: Vec::new(),
+            exclude_areas: Vec::new(),
         }
     }
 }
@@ -146,11 +159,50 @@ pub struct HeightmapSettings {
     #[serde(default, skip_serializing_if = "is_little")]
     pub raw_endian: RawEndian,
 }
+/// Heights of the `[geo]` area.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GeoBase {
+    /// Amplitude of added noise in metres.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub detail: f64,
+}
+/// Placement of a `.rvegeo` area; its center lies at the terrain origin.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeoSettings {
+    #[serde(with = "virtual_path")]
+    pub path: VirtualPath,
+    /// Terrain metres per real metre.
+    #[serde(default = "one")]
+    pub scale: f64,
+    /// Equals `scale` when absent.
+    #[serde(default)]
+    pub height_scale: Option<f64>,
+    /// Real height placed at Y = 0.
+    #[serde(default)]
+    pub base_height: f64,
+    /// Local real metres X and Z of the area placed at the terrain origin.
+    #[serde(default)]
+    pub offset: [f64; 2],
+}
+impl GeoSettings {
+    pub fn new(path: VirtualPath) -> Self {
+        Self {
+            path,
+            scale: 1.0,
+            height_scale: None,
+            base_height: 0.0,
+            offset: [0.0; 2],
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum BaseSettings {
     Noise(NoiseSettings),
     Heightmap(HeightmapSettings),
+    Geo(GeoBase),
 }
 impl Default for BaseSettings {
     fn default() -> Self {
@@ -163,6 +215,7 @@ pub struct GeneratorSettings {
     pub version: u32,
     pub seed: u32,
     pub grid: Option<Grid>,
+    pub geo: Option<Box<GeoSettings>>,
     pub base: BaseSettings,
     pub erosion: ErosionSettings,
     pub layers: Vec<LayerRule>,
@@ -174,6 +227,7 @@ impl Default for GeneratorSettings {
             version: 1,
             seed: 0,
             grid: None,
+            geo: None,
             base: BaseSettings::default(),
             erosion: ErosionSettings::default(),
             layers: Vec::new(),
@@ -208,7 +262,25 @@ impl GeneratorSettings {
                 }
             }
         }
+        if let (Some(geo), Some(item)) = (&self.geo, value.get_mut("geo")) {
+            let mut defaults = toml::Value::try_from(GeoSettings::new(geo.path.clone()))
+                .map_err(|e| e.to_string())?;
+            defaults.as_table_mut().unwrap().remove("path");
+            omit_defaults(item, &defaults);
+        }
         toml::to_string_pretty(&value).map_err(|e| e.to_string())
+    }
+    /// The part that affects heights: without rules, and without `geo` unless it is the base.
+    pub fn height_inputs(&self) -> Self {
+        Self {
+            layers: Vec::new(),
+            foliage: Vec::new(),
+            geo: match self.base {
+                BaseSettings::Geo(_) => self.geo.clone(),
+                _ => None,
+            },
+            ..self.clone()
+        }
     }
     pub fn validate(&self) -> Result<(), Error> {
         if self.version != 1 {
@@ -246,6 +318,27 @@ impl GeneratorSettings {
                     return Err("base.path: expected PNG, RAW or R16".into());
                 }
             }
+            BaseSettings::Geo(b) => {
+                range("base.detail", b.detail, 0.0, 100.0)?;
+                if self.geo.is_none() {
+                    return Err("base.kind: \"geo\" requires the geo section".into());
+                }
+            }
+        }
+        if let Some(geo) = &self.geo {
+            if !geo.path.as_str().to_ascii_lowercase().ends_with(".rvegeo") {
+                return Err("geo.path: expected RVEGEO".into());
+            }
+            range("geo.scale", geo.scale, 0.01, 10.0)?;
+            if let Some(v) = geo.height_scale {
+                range("geo.height_scale", v, 0.01, 10.0)?;
+            }
+            range("geo.base_height", geo.base_height, -1e6, 1e6)?;
+            for v in geo.offset {
+                range("geo.offset", v, -100_000.0, 100_000.0)?;
+            }
+        } else if let Some(rule) = self.area_rule() {
+            return Err(format!("{rule}.areas: require the geo section"));
         }
         for (k, v, lo, hi) in [
             ("strength", self.erosion.strength, 0.0, 1.0),
@@ -275,6 +368,7 @@ impl GeneratorSettings {
             range(&format!("{k}.slope_falloff"), r.slope_falloff, 0.0, 90.0)?;
             range(&format!("{k}.noise"), r.noise, 0.0, 1.0)?;
             range(&format!("{k}.strength"), r.strength, 0.0, 1.0)?;
+            range(&format!("{k}.area_falloff"), r.area_falloff, 0.0, 64.0)?;
         }
         if self.foliage.len() > 255 {
             return Err("foliage: at most 255 rules".into());
@@ -294,6 +388,20 @@ impl GeneratorSettings {
             }
         }
         Ok(())
+    }
+    /// First rule that uses classes of the geo area.
+    pub(crate) fn area_rule(&self) -> Option<String> {
+        let layer = self
+            .layers
+            .iter()
+            .position(|r| !r.areas.is_empty() || !r.exclude_areas.is_empty());
+        let foliage = self
+            .foliage
+            .iter()
+            .position(|r| !r.areas.is_empty() || !r.exclude_areas.is_empty());
+        layer
+            .map(|i| format!("layers[{i}]"))
+            .or_else(|| foliage.map(|i| format!("foliage[{i}]")))
     }
     pub fn validate_rules(&self, desc: &TerrainDesc) -> Result<(), Error> {
         for (i, r) in self.layers.iter().enumerate() {
@@ -496,6 +604,9 @@ mod virtual_path {
     }
 }
 
+fn one() -> f64 {
+    1.0
+}
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }

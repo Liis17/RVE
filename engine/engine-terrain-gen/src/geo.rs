@@ -1,4 +1,5 @@
-use crate::{Error, range};
+use crate::{BaseSettings, Error, GeneratorSettings, heightmap::cubic, range};
+use serde::{Deserialize, Serialize};
 use std::io::{BufReader, Read, Write};
 
 const MAGIC: &[u8; 4] = b"RVGA";
@@ -40,7 +41,8 @@ pub struct HeightGrid {
     pub heights: Vec<f32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum GeoClass {
     Forest,
@@ -76,6 +78,66 @@ impl GeoClass {
         Self::Path,
         Self::Railway,
     ];
+}
+
+impl HeightGrid {
+    /// Bicubic height at local coordinates; the edge continues outside the grid.
+    pub(crate) fn sample(&self, x: f64, z: f64) -> f64 {
+        let [width, height] = self.size.map(|v| i64::from(v) - 1);
+        let u = ((x - self.origin[0]) / self.step).clamp(0.0, width as f64);
+        let v = ((z - self.origin[1]) / self.step).clamp(0.0, height as f64);
+        let ix = u.floor() as i64;
+        let iz = v.floor() as i64;
+        let row = |z: i64| {
+            let start = z.clamp(0, height) as usize * self.size[0] as usize;
+            let get = |x: i64| f64::from(self.heights[start + x.clamp(0, width) as usize]);
+            cubic(
+                [get(ix - 1), get(ix), get(ix + 1), get(ix + 2)],
+                u - ix as f64,
+            )
+        };
+        cubic(
+            [row(iz - 1), row(iz), row(iz + 1), row(iz + 2)],
+            v - iz as f64,
+        )
+    }
+}
+
+/// The loaded area must have everything the settings use and cover the vertices `lo..=hi`.
+pub(crate) fn check_area(
+    settings: &GeneratorSettings,
+    area: Option<&GeoArea>,
+    cell_size: f64,
+    lo: [i64; 2],
+    hi: [i64; 2],
+) -> Result<(), Error> {
+    let Some(geo) = &settings.geo else {
+        return Ok(());
+    };
+    let area = area.ok_or("geo.path: area source required")?;
+    if matches!(settings.base, BaseSettings::Geo(_)) && area.heights.is_none() {
+        return Err("base.kind: the geo area has no heights".into());
+    }
+    if area.osm.is_none()
+        && let Some(rule) = settings.area_rule()
+    {
+        return Err(format!("{rule}.areas: the geo area has no OSM objects"));
+    }
+    let mut reach = 0.0_f64;
+    for axis in 0..2 {
+        for v in [lo[axis], hi[axis]] {
+            reach = reach.max((v as f64 * cell_size / geo.scale + geo.offset[axis]).abs());
+        }
+    }
+    if reach > area.size * (0.5 + 1e-6) {
+        return Err(format!(
+            "geo.path: the terrain needs an area of {:.0} m, but the file covers {:.0} m; \
+             import a larger area, reduce the grid or increase geo.scale",
+            (reach * 2.0).ceil(),
+            area.size.floor()
+        ));
+    }
+    Ok(())
 }
 
 /// Points are local X and Z in metres and may lie outside the area.

@@ -2,20 +2,26 @@
 #[path = "drainage.rs"]
 mod drainage;
 use crate::{
-    BaseSettings, ErosionSettings, Error, GeneratorSettings, Grid, Heightmap, Noise, NoiseSettings,
+    BaseSettings, ErosionSettings, Error, GeneratorSettings, GeoArea, Grid, Heightmap, Noise,
+    NoiseSettings, check_area,
 };
 use engine_terrain::{TerrainDesc, quantize_height};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub const ITERATION_RADIUS: usize = 4;
 const HALO: i64 = 256;
 
-/// Immutable generation inputs. A heightmap source is required only for heightmap bases.
+/// Immutable generation inputs. A heightmap source is required only for heightmap bases,
+/// an area only for settings with `geo`.
 pub struct Plan {
     settings: GeneratorSettings,
     grid: Grid,
     desc: TerrainDesc,
     source: Option<Heightmap>,
+    area: Option<Arc<GeoArea>>,
     noise: Noise,
     offset: f64,
 }
@@ -50,6 +56,7 @@ pub fn prepare(
     settings: GeneratorSettings,
     desc: TerrainDesc,
     source: Option<Heightmap>,
+    area: Option<Arc<GeoArea>>,
 ) -> Result<Plan, Error> {
     settings.validate()?;
     desc.validate().map_err(|e| e.to_string())?;
@@ -70,32 +77,58 @@ pub fn prepare(
                 h.min_height,
             )
         }
+        BaseSettings::Geo(b) => (
+            NoiseSettings {
+                amplitude: b.detail,
+                ..Default::default()
+            },
+            0.0,
+        ),
     };
     let noise = Noise::new(noise_settings, settings.seed, desc.cell_size)?;
-    Ok(Plan {
+    let plan = Plan {
         settings,
         grid,
         desc,
         source,
+        area,
         noise,
         offset,
-    })
+    };
+    plan.check_area(&plan.settings, plan.area.as_deref())?;
+    Ok(plan)
 }
 impl Plan {
-    /// Replace assembly rules without invalidating height stages or decoding the source again.
+    /// Replace settings and the area without invalidating height stages or decoding the source
+    /// again. `GeneratorSettings::height_inputs` must stay equal, and so must the heights of the
+    /// area when they are the base. Reports whether assembled chunks changed.
     pub fn replace_rules(
         &mut self,
-        layers: Vec<crate::LayerRule>,
-        foliage: Vec<crate::FoliageRule>,
+        settings: GeneratorSettings,
+        area: Option<Arc<GeoArea>>,
     ) -> Result<bool, Error> {
-        let mut settings = self.settings.clone();
-        settings.layers = layers;
-        settings.foliage = foliage;
         settings.validate()?;
         settings.validate_rules(&self.desc)?;
-        let changed = settings != self.settings;
+        if settings.height_inputs() != self.settings.height_inputs() {
+            return Err("replace_rules: height settings differ".into());
+        }
+        self.check_area(&settings, area.as_deref())?;
+        let same_area = match (&self.area, &area) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let changed = !same_area || settings != self.settings;
         self.settings = settings;
+        self.area = area;
         Ok(changed)
+    }
+    fn check_area(
+        &self,
+        settings: &GeneratorSettings,
+        area: Option<&GeoArea>,
+    ) -> Result<(), Error> {
+        let (lo, hi) = self.bounds();
+        check_area(settings, area, self.desc.cell_size, lo, hi)
     }
     fn bounds(&self) -> ([i64; 2], [i64; 2]) {
         let lo = self.grid.origin.map(|v| i64::from(v) * 256);
@@ -122,6 +155,19 @@ impl Plan {
                         .sample(self.grid, x, z)
                         .expect("validated grid")
                         * (h.max_height - h.min_height)
+                    + self.noise.height(x, z)
+            }
+            BaseSettings::Geo(_) => {
+                let geo = self.settings.geo.as_ref().expect("validated geo");
+                let heights = self.area.as_ref().and_then(|a| a.heights.as_ref());
+                let real = |v: i64, axis: usize| {
+                    v as f64 * self.desc.cell_size / geo.scale + geo.offset[axis]
+                };
+                (heights
+                    .expect("validated heights")
+                    .sample(real(x, 0), real(z, 1))
+                    - geo.base_height)
+                    * geo.height_scale.unwrap_or(geo.scale)
                     + self.noise.height(x, z)
             }
         };
@@ -645,6 +691,7 @@ mod tests {
                 "ground.png",
             )]),
             None,
+            None,
         )
         .unwrap();
         let cancel = AtomicBool::new(false);
@@ -780,7 +827,7 @@ mod tests {
             "ground",
             "ground.png",
         )]);
-        let p = prepare(settings, desc, None).unwrap();
+        let p = prepare(settings, desc, None, None).unwrap();
         let cancel = AtomicBool::new(false);
         let coarse = p.coarse(2, |_| {}, &cancel).unwrap();
         let single = p.coarse(1, |_| {}, &cancel).unwrap();
@@ -861,6 +908,7 @@ mod tests {
                 "ground.png",
             )]),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(p.iterations(), [26, 26, 4]);
@@ -874,6 +922,7 @@ mod tests {
                     "ground",
                     "ground.png"
                 )]),
+                None,
                 None
             )
             .unwrap()
@@ -889,6 +938,7 @@ mod tests {
                     "ground",
                     "ground.png"
                 )]),
+                None,
                 None
             )
             .unwrap()

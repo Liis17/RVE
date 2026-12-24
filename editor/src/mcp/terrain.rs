@@ -154,10 +154,16 @@ pub(super) fn call(tool: &str, args: &Value, state: &mut EditorState) -> Result<
         }
         let effective = settings.as_ref().ok().map(|settings| {
             let mut value = serde_json::to_value(settings).unwrap();
-            if let engine_terrain_gen::BaseSettings::Heightmap(base) = &settings.base {
-                value["base"]["detail"] = json!(base.detail);
-                value["base"]["raw_size"] = json!(base.raw_size);
-                value["base"]["raw_endian"] = json!(base.raw_endian);
+            match &settings.base {
+                engine_terrain_gen::BaseSettings::Noise(_) => {}
+                engine_terrain_gen::BaseSettings::Heightmap(base) => {
+                    value["base"]["detail"] = json!(base.detail);
+                    value["base"]["raw_size"] = json!(base.raw_size);
+                    value["base"]["raw_endian"] = json!(base.raw_endian);
+                }
+                engine_terrain_gen::BaseSettings::Geo(base) => {
+                    value["base"]["detail"] = json!(base.detail);
+                }
             }
             if let Ok(input) = &input {
                 value["grid"] = json!(input.grid());

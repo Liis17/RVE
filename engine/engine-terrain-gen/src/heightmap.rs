@@ -92,7 +92,8 @@ impl Heightmap {
         Ok(cubic(rows, v - iz as f64).clamp(0.0, 1.0))
     }
 }
-fn cubic(p: [f64; 4], t: f64) -> f64 {
+/// Catmull-Rom interpolation between `p[1]` and `p[2]`.
+pub(crate) fn cubic(p: [f64; 4], t: f64) -> f64 {
     p[1] + 0.5
         * t
         * (p[2] - p[0]

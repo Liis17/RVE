@@ -1,4 +1,5 @@
-use crate::{Error, GeneratorSettings};
+use crate::areas::{Areas, Window};
+use crate::{Error, GeneratorSettings, GeoArea, check_area};
 use engine_terrain::{ChunkCoord, FoliageCell, Terrain, TerrainChunk, TerrainDesc};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -73,14 +74,22 @@ impl SlopeMask {
 fn slope_mask(v: f64, range: [f64; 2], falloff: f64) -> f64 {
     SlopeMask::new(range, falloff).mask(v)
 }
-pub(crate) struct Prepared {
+pub(crate) struct Prepared<'a> {
     layers: Vec<SlopeMask>,
     foliage: Vec<SlopeMask>,
     seeds: Vec<u32>,
+    areas: Option<Areas<'a>>,
 }
-impl Prepared {
-    pub(crate) fn new(settings: &GeneratorSettings) -> Self {
+impl<'a> Prepared<'a> {
+    /// `chunks` are the only ones assembled with the result.
+    pub(crate) fn new(
+        settings: &GeneratorSettings,
+        area: Option<&'a GeoArea>,
+        cell_size: f64,
+        chunks: &[ChunkCoord],
+    ) -> Self {
         Self {
+            areas: Areas::new(settings, area, cell_size, chunks),
             seeds: (0..settings.layers.len().max(settings.foliage.len()))
                 .map(|i| rule_seed(settings.seed, i))
                 .collect(),
@@ -135,19 +144,6 @@ pub(crate) fn chunk(
     foliage: bool,
     cancel: &AtomicBool,
 ) -> Result<TerrainChunk, Error> {
-    chunk_at(coord, desc, settings, sample, step, foliage, [0; 2], cancel)
-}
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn chunk_at(
-    coord: ChunkCoord,
-    desc: &TerrainDesc,
-    settings: &GeneratorSettings,
-    sample: &(impl Fn(i64, i64) -> i64 + Sync),
-    step: i64,
-    foliage: bool,
-    origin: [i64; 2],
-    cancel: &AtomicBool,
-) -> Result<TerrainChunk, Error> {
     chunk_selected(
         coord,
         desc,
@@ -155,10 +151,10 @@ pub(crate) fn chunk_at(
         sample,
         step,
         foliage,
-        origin,
+        [0; 2],
         cancel,
         true,
-        &Prepared::new(settings),
+        &Prepared::new(settings, None, desc.cell_size, &[]),
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -172,7 +168,7 @@ pub(crate) fn chunk_selected(
     origin: [i64; 2],
     cancel: &AtomicBool,
     layers: bool,
-    prepared: &Prepared,
+    prepared: &Prepared<'_>,
 ) -> Result<TerrainChunk, Error> {
     let mut palette = [255; 8];
     if settings.layers.is_empty() {
@@ -192,11 +188,35 @@ pub(crate) fn chunk_selected(
     let mut cells = Vec::with_capacity(256 * 256);
     let meters = desc.height_step;
     let distance = desc.cell_size * step as f64;
+    let window = Window {
+        origin: [
+            origin[0] + i64::from(coord.x) * 256 * step,
+            origin[1] + i64::from(coord.z) * 256 * step,
+        ],
+        step,
+    };
+    let mut layer_areas = vec![None; settings.layers.len()];
+    let mut foliage_areas = vec![None; settings.foliage.len()];
+    if let Some(areas) = &prepared.areas {
+        if layers {
+            let chunk = areas.chunk(window, false);
+            for (out, r) in layer_areas.iter_mut().zip(&settings.layers) {
+                check(cancel)?;
+                *out = chunk.weights(&r.areas, &r.exclude_areas, r.area_falloff);
+            }
+        }
+        if foliage {
+            let chunk = areas.chunk(window, true);
+            for (out, r) in foliage_areas.iter_mut().zip(&settings.foliage) {
+                *out = chunk.allowed(&r.areas, &r.exclude_areas);
+            }
+        }
+    }
     for z in 0..257 {
         check(cancel)?;
         for x in 0..257 {
-            let gx = origin[0] + (i64::from(coord.x) * 256 + x as i64) * step;
-            let gz = origin[1] + (i64::from(coord.z) * 256 + z as i64) * step;
+            let gx = window.origin[0] + x as i64 * step;
+            let gz = window.origin[1] + z as i64 * step;
             let q = sample(gx, gz);
             heights.push(q);
             if layers {
@@ -221,7 +241,10 @@ pub(crate) fn chunk_selected(
                             * r.noise
                     };
                     let mask = edge(q as f64 * meters + jitter * 8.0, r.height, r.height_falloff)
-                        * prepared.layers[i].mask((slope + jitter * 0.25).max(0.0));
+                        * prepared.layers[i].mask((slope + jitter * 0.25).max(0.0))
+                        * layer_areas[i]
+                            .as_ref()
+                            .map_or(1.0, |v| f64::from(v[z * 257 + x]));
                     let alpha = mask * r.strength;
                     for value in &mut w {
                         *value *= 1.0 - alpha;
@@ -267,6 +290,7 @@ pub(crate) fn chunk_selected(
                             && height <= r.height[1]
                             && slope >= prepared.foliage[i].low
                             && slope <= prepared.foliage[i].high
+                            && foliage_areas[i].as_ref().is_none_or(|v| v.get(x, z))
                             && r.coverage > 0.0
                             && (r.coverage == 1.0
                                 || patch(
@@ -289,29 +313,33 @@ pub(crate) fn chunk_selected(
     TerrainChunk::from_parts(coord, heights, palette, weights, cells).map_err(|e| e.to_string())
 }
 
-/// Repaint current heights; foliage remains byte-identical.
+/// Repaint current heights; foliage remains byte-identical. Settings with `geo` need the area.
 pub fn apply_layers(
     terrain: &Terrain,
     settings: &GeneratorSettings,
+    area: Option<&GeoArea>,
     threads: usize,
     progress: impl FnMut(crate::Progress),
     cancel: &AtomicBool,
 ) -> Result<Terrain, Error> {
-    apply(terrain, settings, threads, progress, cancel, true)
+    apply(terrain, settings, area, threads, progress, cancel, true)
 }
-/// Replace foliage from current heights; layers remain byte-identical.
+/// Replace foliage from current heights; layers remain byte-identical. Settings with `geo` need
+/// the area.
 pub fn apply_foliage(
     terrain: &Terrain,
     settings: &GeneratorSettings,
+    area: Option<&GeoArea>,
     threads: usize,
     progress: impl FnMut(crate::Progress),
     cancel: &AtomicBool,
 ) -> Result<Terrain, Error> {
-    apply(terrain, settings, threads, progress, cancel, false)
+    apply(terrain, settings, area, threads, progress, cancel, false)
 }
 fn apply(
     terrain: &Terrain,
     settings: &GeneratorSettings,
+    area: Option<&GeoArea>,
     threads: usize,
     mut progress: impl FnMut(crate::Progress),
     cancel: &AtomicBool,
@@ -319,13 +347,26 @@ fn apply(
 ) -> Result<Terrain, Error> {
     settings.validate()?;
     settings.validate_rules(terrain.desc())?;
+    let coords: Vec<_> = terrain.chunks().map(|(c, _)| *c).collect();
+    let mut lo = [i64::MAX; 2];
+    let mut hi = [i64::MIN; 2];
+    for c in &coords {
+        for (a, v) in [c.x, c.z].into_iter().enumerate() {
+            lo[a] = lo[a].min(i64::from(v) * 256);
+            hi[a] = hi[a].max(i64::from(v) * 256 + 256);
+        }
+    }
+    let cell_size = terrain.desc().cell_size;
+    if !coords.is_empty() {
+        check_area(settings, area, cell_size, lo, hi)?;
+    }
     check(cancel)?;
     let stage = if layers { "layers" } else { "foliage" };
     progress(crate::Progress {
         stage,
         fraction: 0.0,
     });
-    let prepared = &Prepared::new(settings);
+    let prepared = &Prepared::new(settings, area, cell_size, &coords);
     let entries: Vec<_> = terrain.chunks().collect();
     let mut chunks = Vec::new();
     for batch in entries.chunks(threads.max(1)) {
@@ -534,13 +575,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        let one = apply_layers(&t, &s, 1, |_| {}, &cancel).unwrap();
+        let one = apply_layers(&t, &s, None, 1, |_| {}, &cancel).unwrap();
         let mut previous = 0.0;
         assert_eq!(
             one,
             apply_layers(
                 &t,
                 &s,
+                None,
                 3,
                 |p| {
                     assert!(p.fraction >= previous);
@@ -552,8 +594,8 @@ mod tests {
         );
         assert_eq!(previous, 1.0);
         assert_eq!(
-            apply_foliage(&t, &s, 1, |_| {}, &cancel).unwrap(),
-            apply_foliage(&t, &s, 3, |_| {}, &cancel).unwrap()
+            apply_foliage(&t, &s, None, 1, |_| {}, &cancel).unwrap(),
+            apply_foliage(&t, &s, None, 3, |_| {}, &cancel).unwrap()
         );
         let c = one.chunk(ChunkCoord::new(0, 0)).unwrap();
         let value = |x, z| c.layer_weight(x, z, 1).unwrap();
@@ -574,7 +616,7 @@ mod tests {
             }
         }
         s.layers[1].noise = 0.0;
-        assert_ne!(one, apply_layers(&t, &s, 1, |_| {}, &cancel).unwrap());
+        assert_ne!(one, apply_layers(&t, &s, None, 1, |_| {}, &cancel).unwrap());
         for i in 0..8 {
             assert_ne!(rule_seed(10, i + 1), rule_seed(11, i));
         }
@@ -584,6 +626,7 @@ mod tests {
                 apply(
                     &t,
                     &s,
+                    None,
                     2,
                     |_| cancel.store(true, Ordering::Relaxed),
                     &cancel,
@@ -612,10 +655,10 @@ mod tests {
             ..Default::default()
         };
         let t = Terrain::new(d).unwrap();
-        let empty = apply_foliage(&t, &s, 2, |_| {}, &cancel).unwrap();
+        let empty = apply_foliage(&t, &s, None, 2, |_| {}, &cancel).unwrap();
         assert_eq!(empty, t);
         s.foliage[0].coverage = 0.5;
-        let half = apply_foliage(&t, &s, 2, |_| {}, &cancel).unwrap();
+        let half = apply_foliage(&t, &s, None, 2, |_| {}, &cancel).unwrap();
         let count = half
             .chunks()
             .flat_map(|(_, c)| {
@@ -629,7 +672,7 @@ mod tests {
             r#type: 1,
             ..Default::default()
         });
-        let full = apply_foliage(&t, &s, 2, |_| {}, &cancel).unwrap();
+        let full = apply_foliage(&t, &s, None, 2, |_| {}, &cancel).unwrap();
         assert!(
             full.chunks()
                 .all(|(_, c)| c.foliage_at(10, 10).unwrap().type_id == 1)
@@ -638,7 +681,7 @@ mod tests {
             layer: 2,
             ..Default::default()
         }];
-        let painted = apply_layers(&full, &s, 2, |_| {}, &cancel).unwrap();
+        let painted = apply_layers(&full, &s, None, 2, |_| {}, &cancel).unwrap();
         for (coord, c) in painted.chunks() {
             let old = full.chunk(*coord).unwrap();
             assert_eq!(c.height_offsets(), old.height_offsets());
@@ -646,8 +689,10 @@ mod tests {
             assert_eq!(c.layer_weight(0, 0, 2), Some(255));
         }
         s.foliage[0].r#type = 200;
-        assert!(apply_layers(&t, &s, 2, |_| {}, &cancel).is_err());
+        assert!(apply_layers(&t, &s, None, 2, |_| {}, &cancel).is_err());
         cancel.store(true, Ordering::Relaxed);
-        assert!(apply_foliage(&t, &GeneratorSettings::default(), 2, |_| {}, &cancel).is_err());
+        assert!(
+            apply_foliage(&t, &GeneratorSettings::default(), None, 2, |_| {}, &cancel).is_err()
+        );
     }
 }

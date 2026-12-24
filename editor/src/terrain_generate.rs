@@ -1,7 +1,9 @@
 //! CPU-only background terrain generation. All document mutations happen in poll.
 use crate::{scene_edit::EditorScene, terrain_edit::TerrainSnapshot};
 use engine_terrain::{ChunkCoord, Terrain, TerrainChunk, TerrainDesc};
-use engine_terrain_gen::{BaseSettings, Coarse, Draft, GeneratorSettings, Grid, Heightmap, Plan};
+use engine_terrain_gen::{
+    BaseSettings, Coarse, Draft, GeneratorSettings, GeoArea, Grid, Heightmap, Plan,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -127,22 +129,27 @@ impl Input {
                     && e.terrain().desc() == &self.desc
             })
     }
-    fn heightmap_changed(&self, changes: &crate::asset_watch::AssetChanges) -> bool {
-        let BaseSettings::Heightmap(heightmap) = &self.settings.base else {
-            return false;
+    /// Whether the heightmap or the geo area may have changed on disk.
+    fn sources_changed(&self, changes: &crate::asset_watch::AssetChanges) -> bool {
+        let heightmap = match &self.settings.base {
+            BaseSettings::Heightmap(heightmap) => Some(&heightmap.path),
+            _ => None,
         };
-        let source = heightmap.path.as_str().trim_start_matches('/');
-        changes.rescan
-            || changes
-                .paths
-                .iter()
-                .any(|path| path.as_str().trim_start_matches('/') == source)
-            || changes.directory_paths.iter().any(|path| {
-                let directory = path.as_str().trim_matches('/');
-                directory.is_empty()
-                    || source == directory
-                    || source.starts_with(&format!("{directory}/"))
-            })
+        let geo = self.settings.geo.as_ref().map(|geo| &geo.path);
+        heightmap.into_iter().chain(geo).any(|source| {
+            let source = source.as_str().trim_start_matches('/');
+            changes.rescan
+                || changes
+                    .paths
+                    .iter()
+                    .any(|path| path.as_str().trim_start_matches('/') == source)
+                || changes.directory_paths.iter().any(|path| {
+                    let directory = path.as_str().trim_matches('/');
+                    directory.is_empty()
+                        || source == directory
+                        || source.starts_with(&format!("{directory}/"))
+                })
+        })
     }
     pub fn grid(&self) -> Grid {
         self.settings.grid.unwrap()
@@ -244,6 +251,8 @@ impl Preview {
 struct Cache {
     key: String,
     fingerprint: Option<blake3::Hash>,
+    /// Decoded area with the hash of its file.
+    geo: Option<(blake3::Hash, Arc<GeoArea>)>,
     plan: Plan,
     draft: Option<Draft>,
     coarse: Option<Coarse>,
@@ -525,7 +534,7 @@ impl TerrainGenerateManager {
                 let settings = format!("{stem}.rveterraingen");
                 let chunks = format!("{stem}.chunks/");
                 changes.rescan
-                    || input.heightmap_changed(changes)
+                    || input.sources_changed(changes)
                     || changes.paths.iter().any(|path| {
                         let path = path.as_str().trim_start_matches('/');
                         path == manifest || path == settings || path.starts_with(&chunks)
@@ -546,7 +555,7 @@ impl TerrainGenerateManager {
             );
             return;
         }
-        if input.is_some_and(|input| input.heightmap_changed(changes)) {
+        if input.is_some_and(|input| input.sources_changed(changes)) {
             if self.session.is_some() {
                 self.cancel();
                 self.cache = None;
@@ -840,6 +849,11 @@ fn compute_cached(
     let threads =
         std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1));
     if let Some((kind, old, before)) = apply {
+        let area = match kind {
+            Kind::Generate => None,
+            _ => load_area(input, cache.as_deref())?,
+        };
+        let area = area.as_ref().map(|(_, area)| area.as_ref());
         let new = match kind {
             Kind::Generate => {
                 load_cache_retained(input, cache)?;
@@ -887,6 +901,7 @@ fn compute_cached(
             Kind::Layers => engine_terrain_gen::apply_layers(
                 &old,
                 &input.settings,
+                area,
                 threads,
                 |p| progress(p.stage, p.fraction),
                 cancel,
@@ -894,6 +909,7 @@ fn compute_cached(
             Kind::Foliage => engine_terrain_gen::apply_foliage(
                 &old,
                 &input.settings,
+                area,
                 threads,
                 |p| progress(p.stage, p.fraction),
                 cancel,
@@ -1012,6 +1028,25 @@ fn load_cache(input: &Input, mut cache: Option<Box<Cache>>) -> Result<Box<Cache>
     load_cache_retained(input, &mut cache)?;
     Ok(cache.unwrap())
 }
+/// Reads the geo area; an unchanged file is not decoded again.
+fn load_area(
+    input: &Input,
+    cache: Option<&Cache>,
+) -> Result<Option<(blake3::Hash, Arc<GeoArea>)>, String> {
+    let Some(geo) = &input.settings.geo else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(input.root.join(geo.path.as_str().trim_start_matches('/')))
+        .map_err(|e| format!("geo area {}: {e}", geo.path))?;
+    let hash = blake3::hash(&bytes);
+    if let Some((cached, area)) = cache.and_then(|c| c.geo.as_ref())
+        && *cached == hash
+    {
+        return Ok(Some((hash, area.clone())));
+    }
+    let area = GeoArea::decode(&bytes).map_err(|e| format!("{}: {e}", geo.path))?;
+    Ok(Some((hash, Arc::new(area))))
+}
 fn load_cache_retained(input: &Input, retained: &mut Option<Box<Cache>>) -> Result<(), String> {
     let bytes = match &input.settings.base {
         BaseSettings::Heightmap(h) => Some(
@@ -1021,21 +1056,31 @@ fn load_cache_retained(input: &Input, retained: &mut Option<Box<Cache>>) -> Resu
         _ => None,
     };
     let fingerprint = bytes.as_ref().map(|b| blake3::hash(b));
-    let mut heights = input.settings.clone();
-    heights.layers.clear();
-    heights.foliage.clear();
-    let key = format!("{}\n{:?}", heights.to_toml()?, input.desc);
+    let geo = load_area(input, retained.as_deref())?;
+    let area = geo.as_ref().map(|(_, area)| area.clone());
+    let key = format!(
+        "{}\n{:?}",
+        input.settings.height_inputs().to_toml()?,
+        input.desc
+    );
+    let same_geo_heights = |cache: &Cache| {
+        fn heights(
+            geo: &Option<(blake3::Hash, Arc<GeoArea>)>,
+        ) -> Option<&engine_terrain_gen::HeightGrid> {
+            geo.as_ref()?.1.heights.as_ref()
+        }
+        !matches!(input.settings.base, BaseSettings::Geo(_)) || heights(&cache.geo) == heights(&geo)
+    };
     if let Some(cache) = retained.as_mut()
         && cache.key == key
         && cache.fingerprint == fingerprint
+        && same_geo_heights(cache)
     {
-        if cache.plan.replace_rules(
-            input.settings.layers.clone(),
-            input.settings.foliage.clone(),
-        )? {
+        if cache.plan.replace_rules(input.settings.clone(), area)? {
             cache.exact = None;
             cache.draft_chunks = None;
         }
+        cache.geo = geo;
         return Ok(());
     }
     let source = match (&input.settings.base, bytes) {
@@ -1060,10 +1105,12 @@ fn load_cache_retained(input: &Input, retained: &mut Option<Box<Cache>>) -> Resu
         }
         _ => None,
     };
-    let plan = engine_terrain_gen::prepare(input.settings.clone(), input.desc.clone(), source)?;
+    let plan =
+        engine_terrain_gen::prepare(input.settings.clone(), input.desc.clone(), source, area)?;
     *retained = Some(Box::new(Cache {
         key,
         fingerprint,
+        geo,
         plan,
         draft: None,
         coarse: None,
@@ -2369,5 +2416,213 @@ mod upload_modal_tests {
         assert!(!super::wait_for_upload(Some(&scene), slot, false));
         assert!(!super::wait_for_upload(Some(&scene), u64::MAX, true));
         assert!(!super::wait_for_upload(None, slot, true));
+    }
+}
+
+#[cfg(test)]
+mod geo_tests {
+    use super::*;
+    use engine_files::VirtualPath;
+    use engine_terrain_gen::{GeoClass, GeoObject, GeoShape, HeightGrid, LatLon};
+
+    struct Project {
+        root: PathBuf,
+        scene: EditorScene,
+        input: Input,
+    }
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    /// Two layers and a foliage type; rules use the forest and the road of `map.rvegeo`.
+    fn project(name: &str, base: &str) -> Project {
+        let root = std::env::temp_dir().join(format!("rve-geo-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut desc = TerrainDesc::new(vec![
+            engine_terrain::TerrainLayer::new(0, "Ground", "a.png"),
+            engine_terrain::TerrainLayer::new(1, "Forest", "a.png"),
+        ]);
+        desc.foliage_types = vec![engine_terrain::TerrainFoliageType::new(0, "Grass")];
+        desc.chunks = vec![ChunkCoord::new(-1, 0)];
+        let mut scene = EditorScene::new_untitled().unwrap();
+        let slot = scene
+            .terrains_mut()
+            .add_loaded("Terrain.rveterrain".into(), Terrain::new(desc).unwrap())
+            .unwrap();
+        let settings = GeneratorSettings::from_toml(&format!(
+            "[geo]\npath='map.rvegeo'\nscale=0.5\n[base]\n{base}\n[erosion]\nenabled=false\n\
+             [[layers]]\nlayer=0\n[[layers]]\nlayer=1\nareas=['forest']\narea_falloff=4.0\n\
+             [[foliage]]\nexclude_areas=['road']"
+        ))
+        .unwrap();
+        scene
+            .set_terrain_generator_by_path(
+                "Terrain.rveterrain",
+                crate::terrain_edit::GeneratorState::Loaded(settings),
+                None,
+            )
+            .unwrap();
+        let input = Input::capture(&scene, slot, root.clone()).unwrap();
+        let project = Project { root, scene, input };
+        project.write(0.0, 200.0);
+        project
+    }
+    impl Project {
+        fn write(&self, height: f32, forest: f32) {
+            let area = GeoArea {
+                center: LatLon { lat: 1.0, lon: 2.0 },
+                size: 1100.0,
+                sources: Vec::new(),
+                heights: Some(HeightGrid {
+                    origin: [-550.0, -550.0],
+                    step: 275.0,
+                    size: [5, 5],
+                    heights: (0..25).map(|i| height + i as f32).collect(),
+                }),
+                osm: Some(vec![
+                    GeoObject {
+                        class: GeoClass::Forest,
+                        shape: GeoShape::Polygon(vec![vec![
+                            [-400.0, 40.0],
+                            [-400.0 + forest, 40.0],
+                            [-300.0, 400.0],
+                        ]]),
+                    },
+                    GeoObject {
+                        class: GeoClass::Road,
+                        shape: GeoShape::Line {
+                            points: vec![[-600.0, 100.0], [600.0, 300.0]],
+                            width: 8.0,
+                            bridge: false,
+                        },
+                    },
+                ]),
+            };
+            std::fs::write(self.root.join("map.rvegeo"), area.encode().unwrap()).unwrap();
+        }
+        fn terrain(&self) -> Terrain {
+            let entry = self.scene.terrains().by_slot(self.input.slot).unwrap();
+            entry.terrain().clone()
+        }
+        fn apply(&mut self, kind: Kind) -> Status {
+            let mut manager = TerrainGenerateManager::default();
+            let input = Input::capture(&self.scene, self.input.slot, self.root.clone()).unwrap();
+            manager.start(&mut self.scene, input, kind).unwrap();
+            manager.finish_for_tests(&mut self.scene);
+            manager.status().clone()
+        }
+        /// Height stages repeated by an exact preview with the cache.
+        fn heights_rebuilt(&self, cache: &mut Option<Box<Cache>>) -> (bool, Vec<TerrainChunk>) {
+            let mut rebuilt = false;
+            let output = compute_cached(
+                &self.input,
+                Some((self.input.grid(), true)),
+                None,
+                cache,
+                &AtomicBool::new(false),
+                |stage, _| rebuilt |= ["draft", "coarse", "tile"].contains(&stage),
+            )
+            .unwrap();
+            let Output::Preview(preview, new) = output else {
+                panic!()
+            };
+            *cache = Some(new);
+            (rebuilt, preview.chunks.to_vec())
+        }
+    }
+    #[test]
+    fn partial_applies_use_areas_over_noise_without_a_preview() {
+        let mut p = project("apply", "kind='noise'");
+        let blank = p.terrain();
+        for kind in [Kind::Layers, Kind::Foliage] {
+            assert!(matches!(p.apply(kind), Status::Done(_)));
+        }
+        let painted = p.terrain();
+        let c = painted.chunk(ChunkCoord::new(-1, 0)).unwrap();
+        // The forest corner is at (-200, 20) terrain metres, the road at (-256, 47..52).
+        assert_eq!(c.layer_weight(256 - 180, 40, 1), Some(255));
+        assert_eq!(c.layer_weight(256 - 40, 40, 1), Some(0));
+        assert_eq!(c.foliage_at(100, 200).unwrap().density, 1);
+        assert_eq!(c.foliage_at(256 - 100, 83).unwrap().density, 0);
+        assert_eq!(
+            c.height_offsets(),
+            blank
+                .chunk(ChunkCoord::new(-1, 0))
+                .unwrap()
+                .height_offsets()
+        );
+        assert!(matches!(p.apply(Kind::Generate), Status::Done(_)));
+        let generated = p.terrain();
+        for kind in [Kind::Layers, Kind::Foliage] {
+            assert!(matches!(p.apply(kind), Status::Done(_)));
+            assert_eq!(p.terrain(), generated);
+        }
+    }
+    #[test]
+    fn unreadable_area_fails_every_operation() {
+        let mut p = project("missing", "kind='noise'");
+        let before = p.terrain();
+        for bytes in [None, Some(b"broken")] {
+            let path = p.root.join("map.rvegeo");
+            std::fs::remove_file(&path).unwrap();
+            if let Some(bytes) = bytes {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            for kind in [Kind::Generate, Kind::Layers, Kind::Foliage] {
+                let status = p.apply(kind);
+                assert!(
+                    matches!(&status, Status::Failed(e) if e.contains("map.rvegeo")),
+                    "{status:?}"
+                );
+                assert_eq!(p.terrain(), before);
+            }
+            p.write(0.0, 200.0);
+        }
+    }
+    #[test]
+    fn changed_area_file_cancels_every_operation() {
+        for kind in [Kind::Generate, Kind::Layers, Kind::Foliage] {
+            let mut p = project(&format!("stale-{kind:?}"), "kind='noise'");
+            let before = p.terrain();
+            let mut manager = TerrainGenerateManager::default();
+            manager.start(&mut p.scene, p.input.clone(), kind).unwrap();
+            let changes = |path: &str| crate::asset_watch::AssetChanges {
+                paths: [VirtualPath::parse(path).unwrap()].into(),
+                ..Default::default()
+            };
+            manager.assets_changed(&changes("other.rvegeo"));
+            assert!(!matches!(manager.status(), Status::Failed(_)));
+            manager.assets_changed(&changes("map.rvegeo"));
+            assert!(matches!(manager.status(), Status::Failed(e) if e.contains("stale")));
+            manager.finish_for_tests(&mut p.scene);
+            assert_eq!(p.terrain(), before);
+        }
+    }
+    #[test]
+    fn only_height_inputs_rebuild_height_stages() {
+        for base in ["kind='noise'", "kind='geo'"] {
+            let geo_base = base.contains("geo");
+            let mut p = project(if geo_base { "cache" } else { "cache-noise" }, base);
+            let mut cache = None;
+            let (rebuilt, mut last) = p.heights_rebuilt(&mut cache);
+            assert!(rebuilt);
+            assert_eq!(p.heights_rebuilt(&mut cache), (false, last.clone()));
+            for step in 0..5 {
+                match step {
+                    0 => p.input.settings.layers[1].area_falloff = 9.0,
+                    1 => p.write(0.0, 300.0),
+                    2 => p.write(50.0, 300.0),
+                    3 => p.input.settings.geo.as_mut().unwrap().scale = 0.6,
+                    _ => p.input.settings.geo.as_mut().unwrap().offset = [10.0, 0.0],
+                }
+                let (rebuilt, chunks) = p.heights_rebuilt(&mut cache);
+                assert_eq!(rebuilt, geo_base && step >= 2, "{base} {step}");
+                // New heights of the file do not matter to noise.
+                assert_eq!(chunks != last, geo_base || step != 2, "{base} {step}");
+                assert_eq!(p.heights_rebuilt(&mut None).1, chunks, "{base} {step}");
+                last = chunks;
+            }
+        }
     }
 }

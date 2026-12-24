@@ -43,6 +43,7 @@ impl Settings {
         match &self.draft.base {
             BaseSettings::Noise(n) => self.noise = n.clone(),
             BaseSettings::Heightmap(h) => self.heightmap = h.clone(),
+            BaseSettings::Geo(_) => {}
         }
         self.draft.base = if noise {
             BaseSettings::Noise(self.noise.clone())
@@ -262,7 +263,11 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
         ui.horizontal(|ui| {
             for (noise, label) in [(true, "Noise"), (false, "Heightmap")] {
                 let r = ui.selectable_label(
-                    matches!(settings.draft.base, BaseSettings::Noise(_)) == noise,
+                    match settings.draft.base {
+                        BaseSettings::Noise(_) => noise,
+                        BaseSettings::Heightmap(_) => !noise,
+                        BaseSettings::Geo(_) => false,
+                    },
                     label,
                 );
                 if r.clicked() {
@@ -393,6 +398,10 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
                         }
                     });
                 }
+            }
+
+            BaseSettings::Geo(b) => {
+                number(ui, "Detail (m)", &mut b.detail, 0.0..=100.0, 0.1, &mut edit);
             }
         }
 
@@ -850,6 +859,42 @@ mod tests {
         settings.switch(false);
         assert!(matches!(&settings.draft.base,BaseSettings::Heightmap(h) if h.detail==12.0));
         assert_eq!(settings.published, GeneratorState::Missing);
+    }
+    #[test]
+    fn window_keeps_geo_settings() {
+        let settings = GeneratorSettings::from_toml(
+            "[geo]\npath='a.rvegeo'\nscale=0.5\n[base]\nkind='geo'\ndetail=2.0\n\
+             [[layers]]\nareas=['forest']\n[[foliage]]\nexclude_areas=['road']",
+        )
+        .unwrap();
+        let mut scene = crate::scene_edit::EditorScene::new_untitled().unwrap();
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0, "Ground", "a.png",
+        )]);
+        desc.foliage_types = vec![engine_terrain::TerrainFoliageType::new(0, "Grass")];
+        let slot = scene
+            .terrains_mut()
+            .add_loaded(
+                "Terrain.rveterrain".into(),
+                engine_terrain::Terrain::new(desc).unwrap(),
+            )
+            .unwrap();
+        let loaded = GeneratorState::Loaded(settings);
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", loaded.clone(), None)
+            .unwrap();
+        let mut state = EditorState::new(None);
+        state.scene = Some(scene);
+        state.terrain_generate.open(slot);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui.ctx(), &mut state));
+            output.textures_delta.clear();
+        }
+        let terrains = state.scene.as_ref().unwrap().terrains();
+        assert_eq!(terrains.by_slot(slot).unwrap().generator(), &loaded);
+        let window = state.terrain_generate.window_settings.as_ref().unwrap();
+        assert_eq!(window.draft, loaded.settings().unwrap());
     }
     #[test]
     fn rules_reorder_remove_and_invalid_grid_remains_draft() {
