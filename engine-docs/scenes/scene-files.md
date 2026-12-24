@@ -18,6 +18,7 @@ All three top-level arrays default to empty. Unknown fields, duplicate IDs, miss
 | `objects` | tables | [] | Scene hierarchy and components |
 | `instances` | tables | [] | Placed prefabs expanded before validation |
 | `wind` | table | absent | Scene wind; defaults below |
+| `navigation` | table | absent | Enables the [navigation mesh](navigation.md); forbidden in prefabs |
 
 ### `[wind]`
 
@@ -33,6 +34,10 @@ Scene wind is a scene-wide visual parameter. It has no network synchronization o
 Unknown fields, nonfinite values and values outside these ranges fail scene loading with the field name. `[wind]` is forbidden in prefabs, including an empty table. Prefab expansion preserves the containing scene's wind.
 
 Gust noise repeats every 256 noise cells along each world axis. Wind phases are computed at high precision before GPU upload, preserving smooth foliage and particle motion during long sessions and across phase wraps.
+
+### `[navigation]`
+
+Describes the agent and the precision of the scene's navigation mesh. An empty table enables it with defaults; an absent section means no mesh. The fields, their limits and baking are described in [Navigation mesh](navigation.md#navigation).
 
 ### `[[assets]]`
 
@@ -221,4 +226,4 @@ Request a scene change during an update callback. The loader checks the enabled 
 
 ## See also
 
-[Component catalog](components.md) · [Asset preparation](assets.md)
+[Component catalog](components.md) · [Navigation mesh](navigation.md) · [Asset preparation](assets.md)

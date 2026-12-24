@@ -18,7 +18,7 @@ All authenticated clients share the current permissions. Tools remain listed whe
 | Edit scene | `edit_scene` | Selection, object and component edits, history |
 | Write assets | `assets` | Save, replace or open documents and projects, import external files, change or delete assets |
 | Control Play | `play` | Launch, stop, pause, resume and console |
-| Build | `build` | Run script builds, export even outside the project, bake acoustics and read job status |
+| Build | `build` | Run script builds, export even outside the project, bake acoustics and navigation, and read job status |
 
 The four optional permissions start off. Grant only those the agent needs. Check the open project before enabling writes.
 
