@@ -5,7 +5,8 @@ use crate::{
     BaseSettings, ErosionSettings, Error, GeneratorSettings, GeoArea, Grid, Heightmap, Noise,
     NoiseSettings, check_area,
 };
-use engine_terrain::{TerrainDesc, quantize_height};
+use engine_terrain::{ChunkCoord, TerrainDesc, quantize_height};
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -45,11 +46,30 @@ impl Draft {
         &self.field.h
     }
 }
-/// Row-major quantized vertices, including one vertex around the chunk rectangle.
+/// Exact row-major heights before roads relative to Plan::height_offset, including one vertex
+/// around the chunk rectangle.
+pub struct Relief {
+    origin: [i64; 2],
+    size: [usize; 2],
+    heights: Vec<f32>,
+}
+/// Row-major quantized vertices with graded roads, including one vertex around the chunk
+/// rectangle.
 pub struct Tile {
     pub origin: [i64; 2],
     pub size: [usize; 2],
     pub heights: Vec<i64>,
+    /// Vertices of each chunk where the slope beside a road is steeper than its setting, because
+    /// the terrain is too far from the road at the end of `reach`.
+    pub steep: BTreeMap<ChunkCoord, u32>,
+}
+/// Results of a plan outdated by `Plan::replace_rules`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalidated {
+    Nothing,
+    Chunks,
+    /// Tiles with graded roads, and chunks.
+    Roads,
 }
 
 pub fn prepare(
@@ -101,12 +121,12 @@ pub fn prepare(
 impl Plan {
     /// Replace settings and the area without invalidating height stages or decoding the source
     /// again. `GeneratorSettings::height_inputs` must stay equal, and so must the heights of the
-    /// area when they are the base. Reports whether assembled chunks changed.
+    /// area when they are the base. Reports which results of the plan are outdated.
     pub fn replace_rules(
         &mut self,
         settings: GeneratorSettings,
         area: Option<Arc<GeoArea>>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Invalidated, Error> {
         settings.validate()?;
         settings.validate_rules(&self.desc)?;
         if settings.height_inputs() != self.settings.height_inputs() {
@@ -117,10 +137,22 @@ impl Plan {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         };
-        let changed = !same_area || settings != self.settings;
+        // Settings and placement of the roads that are graded.
+        let roads = |s: &GeneratorSettings| {
+            let geo = s.geo.as_ref().filter(|geo| geo.roads.enabled)?;
+            Some((geo.scale, geo.offset, geo.roads.clone()))
+        };
+        let new = roads(&settings);
+        let result = if new != roads(&self.settings) || !same_area && new.is_some() {
+            Invalidated::Roads
+        } else if !same_area || settings != self.settings {
+            Invalidated::Chunks
+        } else {
+            Invalidated::Nothing
+        };
         self.settings = settings;
         self.area = area;
-        Ok(changed)
+        Ok(result)
     }
     fn check_area(
         &self,
@@ -303,15 +335,27 @@ impl Plan {
         progress(1.0);
         Ok(Coarse { field })
     }
-    /// `chunks` must be contained in the prepared grid. Internally uses eight-chunk windows.
+    /// Exact heights with graded roads: `relief` followed by `grade`.
     pub fn tile(
+        &self,
+        coarse: &Coarse,
+        chunks: Grid,
+        threads: usize,
+        progress: impl FnMut(f32),
+        cancel: &AtomicBool,
+    ) -> Result<Tile, Error> {
+        let relief = self.relief(coarse, chunks, threads, progress, cancel)?;
+        self.grade(coarse, &relief, threads, cancel)
+    }
+    /// `chunks` must be contained in the prepared grid. Internally uses eight-chunk windows.
+    pub fn relief(
         &self,
         coarse: &Coarse,
         chunks: Grid,
         threads: usize,
         mut progress: impl FnMut(f32),
         cancel: &AtomicBool,
-    ) -> Result<Tile, Error> {
+    ) -> Result<Relief, Error> {
         self.tile_windows(coarse, chunks, 8, threads, &mut progress, cancel)
     }
     fn tile_windows(
@@ -322,7 +366,7 @@ impl Plan {
         threads: usize,
         progress: &mut impl FnMut(f32),
         cancel: &AtomicBool,
-    ) -> Result<Tile, Error> {
+    ) -> Result<Relief, Error> {
         chunks.validate()?;
         check(cancel)?;
         let (bound_lo, bound_hi) = self.bounds();
@@ -336,10 +380,10 @@ impl Plan {
         }
         let origin = [lo[0] - 1, lo[1] - 1];
         let size = [(hi[0] - lo[0] + 3) as usize, (hi[1] - lo[1] + 3) as usize];
-        let mut result = Tile {
+        let mut result = Relief {
             origin,
             size,
-            heights: vec![0; size[0] * size[1]],
+            heights: vec![0.0; size[0] * size[1]],
         };
         let span = i64::from(window) * 256;
         let mut z = lo[1];
@@ -364,11 +408,9 @@ impl Plan {
                                 gz.clamp(bound_lo[1], bound_hi[1]),
                             )
                             .unwrap();
-                        let q =
-                            quantize_height(f64::from(f.h[i]) + self.offset, self.desc.height_step)
-                                .map_err(|e| e.to_string())?;
                         result.heights
-                            [((gz - origin[1]) as usize) * size[0] + (gx - origin[0]) as usize] = q;
+                            [((gz - origin[1]) as usize) * size[0] + (gx - origin[0]) as usize] =
+                            f.h[i];
                     }
                 }
                 x = end_x;
@@ -464,6 +506,19 @@ impl Field {
         let iz = (z - self.origin[1]).div_euclid(self.step);
         let tx = (x - self.origin[0]).rem_euclid(self.step) as f32 / self.step as f32;
         let tz = (z - self.origin[1]).rem_euclid(self.step) as f32 / self.step as f32;
+        self.spline([ix, iz], [tx, tz], value)
+    }
+    /// Smooth height between vertices.
+    fn sample_at(&self, x: f64, z: f64) -> f32 {
+        let x = (x - self.origin[0] as f64) / self.step as f64;
+        let z = (z - self.origin[1] as f64) / self.step as f64;
+        self.spline(
+            [x.floor() as i64, z.floor() as i64],
+            [(x - x.floor()) as f32, (z - z.floor()) as f32],
+            |i| self.h[i],
+        )
+    }
+    fn spline(&self, [ix, iz]: [i64; 2], [tx, tz]: [f32; 2], value: impl Fn(usize) -> f32) -> f32 {
         let mut rows = [0.0; 4];
         for (r, row) in rows.iter_mut().enumerate() {
             let mut v = [0.0; 4];
@@ -841,7 +896,7 @@ mod tests {
         assert_eq!(whole.heights, split.heights);
         for origin in [[-1, -1], [0, -1], [-1, 0], [0, 0]] {
             let tile = p
-                .tile(
+                .relief(
                     &coarse,
                     Grid {
                         origin,
@@ -951,4 +1006,6 @@ mod tests {
 
 #[path = "generate.rs"]
 mod generate;
-pub use generate::Progress;
+#[path = "roads.rs"]
+mod roads;
+pub use generate::{Generated, Progress};

@@ -1247,6 +1247,8 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(uploading["state"], "uploading");
+                assert_eq!(uploading["steep_road_vertices"], 0);
+                assert_eq!(uploading["last_apply"]["steep_road_vertices"], 0);
                 assert_eq!(uploading["last_apply"]["finished"], false);
                 assert!(
                     run(

@@ -7,6 +7,8 @@ mod geo;
 mod geo_tests;
 mod heightmap;
 mod noise;
+#[cfg(test)]
+mod road_tests;
 mod settings;
 
 pub(crate) use geo::check_area;
@@ -17,7 +19,9 @@ pub use settings::*;
 pub(crate) use settings::{image_size, range};
 
 mod erosion;
-pub use erosion::{Coarse, Draft, ITERATION_RADIUS, Plan, Tile, prepare};
+pub use erosion::{
+    Coarse, Draft, Generated, ITERATION_RADIUS, Invalidated, Plan, Relief, Tile, prepare,
+};
 
 mod rules;
 pub use erosion::Progress;

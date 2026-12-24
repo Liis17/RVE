@@ -3,7 +3,7 @@ use crate::{Error, GeneratorSettings, GeoArea, check_area};
 use engine_terrain::{ChunkCoord, FoliageCell, Terrain, TerrainChunk, TerrainDesc};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-fn tangent(d: f64) -> f64 {
+pub(crate) fn tangent(d: f64) -> f64 {
     if d >= 90.0 {
         return f64::INFINITY;
     }

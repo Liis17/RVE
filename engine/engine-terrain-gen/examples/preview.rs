@@ -230,7 +230,7 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut stage = "chunks";
     let mut mark = start;
-    let terrain = p.generate_with_chunks(
+    let generated = p.generate_with_chunks(
         Vec::new(),
         Some(&coarse),
         std::thread::available_parallelism()?.get(),
@@ -243,6 +243,7 @@ fn full(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         },
         &AtomicBool::new(false),
     )?;
+    let terrain = generated.terrain;
     eprintln!(
         "{stage}: {:.3}s; total: {:.3}s",
         mark.elapsed().as_secs_f64(),

@@ -140,7 +140,7 @@ impl<'a> Areas<'a> {
                     let half = f64::from(*width) * 0.5;
                     // Roads keep their width in terrain metres, rivers scale with the area.
                     let half = match o.class {
-                        Road | Track | Path | Railway => half / cell,
+                        Road | Track | Path | Railway => half * geo.roads.width_scale / cell,
                         _ => half * areas.scale,
                     };
                     reach += half;

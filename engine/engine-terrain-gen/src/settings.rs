@@ -167,6 +167,31 @@ pub struct GeoBase {
     #[serde(skip_serializing_if = "is_zero")]
     pub detail: f64,
 }
+/// Grading of the terrain under roads of the area, in terrain metres.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoadSettings {
+    pub enabled: bool,
+    /// Multiplies the width of roads, tracks, paths and railways, also in the masks of rules.
+    pub width_scale: f64,
+    /// Distance along a road over which its height is averaged.
+    pub smoothing: f64,
+    /// Steepest side slope in degrees.
+    pub slope: f64,
+    /// Farthest changed point from the carriageway.
+    pub reach: f64,
+}
+impl Default for RoadSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            width_scale: 1.0,
+            smoothing: 40.0,
+            slope: 34.0,
+            reach: 48.0,
+        }
+    }
+}
 /// Placement of a `.rvegeo` area; its center lies at the terrain origin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +210,8 @@ pub struct GeoSettings {
     /// Local real metres X and Z of the area placed at the terrain origin.
     #[serde(default)]
     pub offset: [f64; 2],
+    #[serde(default)]
+    pub roads: RoadSettings,
 }
 impl GeoSettings {
     pub fn new(path: VirtualPath) -> Self {
@@ -194,6 +221,7 @@ impl GeoSettings {
             height_scale: None,
             base_height: 0.0,
             offset: [0.0; 2],
+            roads: RoadSettings::default(),
         }
     }
 }
@@ -270,13 +298,18 @@ impl GeneratorSettings {
         }
         toml::to_string_pretty(&value).map_err(|e| e.to_string())
     }
-    /// The part that affects heights: without rules, and without `geo` unless it is the base.
+    /// The part that affects heights before roads: without rules and roads, and without `geo`
+    /// unless it is the base.
     pub fn height_inputs(&self) -> Self {
+        let mut geo = self.geo.clone();
+        if let Some(geo) = &mut geo {
+            geo.roads = RoadSettings::default();
+        }
         Self {
             layers: Vec::new(),
             foliage: Vec::new(),
             geo: match self.base {
-                BaseSettings::Geo(_) => self.geo.clone(),
+                BaseSettings::Geo(_) => geo,
                 _ => None,
             },
             ..self.clone()
@@ -336,6 +369,14 @@ impl GeneratorSettings {
             range("geo.base_height", geo.base_height, -1e6, 1e6)?;
             for v in geo.offset {
                 range("geo.offset", v, -100_000.0, 100_000.0)?;
+            }
+            for (k, v, lo, hi) in [
+                ("width_scale", geo.roads.width_scale, 0.25, 4.0),
+                ("smoothing", geo.roads.smoothing, 0.0, 500.0),
+                ("slope", geo.roads.slope, 10.0, 60.0),
+                ("reach", geo.roads.reach, 0.0, 128.0),
+            ] {
+                range(&format!("geo.roads.{k}"), v, lo, hi)?;
             }
         } else if let Some(rule) = self.area_rule() {
             return Err(format!("{rule}.areas: require the geo section"));

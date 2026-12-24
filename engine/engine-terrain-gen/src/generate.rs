@@ -1,3 +1,4 @@
+use super::roads::Roads;
 use super::*;
 use crate::rules::{Prepared, check, chunk_selected};
 use engine_terrain::{ChunkCoord, Terrain, TerrainChunk};
@@ -9,6 +10,13 @@ pub struct Progress {
     pub stage: &'static str,
     pub fraction: f32,
 }
+/// Terrain with the total of `Tile::steep`.
+pub struct Generated {
+    pub terrain: Terrain,
+    pub steep: u64,
+}
+/// A chunk with its count from `Tile::steep`.
+type Counted = (TerrainChunk, u32);
 impl Plan {
     fn prepared(&self, rect: Grid) -> Prepared<'_> {
         Prepared::new(
@@ -28,30 +36,36 @@ impl Plan {
         cancel: &AtomicBool,
     ) -> Result<Vec<TerrainChunk>, Error> {
         rect.validate()?;
-        self.chunks_except(
+        let roads = self.roads(coarse, cancel)?;
+        let chunks = self.chunks_except(
             coarse,
+            roads.as_ref(),
             rect,
             threads,
             &mut progress,
             cancel,
             &BTreeMap::new(),
             &self.prepared(rect),
-        )
+        )?;
+        Ok(chunks.into_iter().map(|(chunk, _)| chunk).collect())
     }
     #[allow(clippy::too_many_arguments)]
     fn chunks_except(
         &self,
         coarse: &Coarse,
+        roads: Option<&Roads>,
         rect: Grid,
         threads: usize,
         mut progress: impl FnMut(f32),
         cancel: &AtomicBool,
-        cached: &BTreeMap<ChunkCoord, TerrainChunk>,
+        cached: &BTreeMap<ChunkCoord, Counted>,
         prepared: &Prepared<'_>,
-    ) -> Result<Vec<TerrainChunk>, Error> {
+    ) -> Result<Vec<Counted>, Error> {
         self.settings.validate_rules(&self.desc)?;
-        let tile = self.tile(coarse, rect, threads, |p| progress(p * 0.8), cancel)?;
-        self.assemble_tile(
+        let relief = self.relief(coarse, rect, threads, |p| progress(p * 0.8), cancel)?;
+        let tile = self.grade_with(roads, &relief, threads, cancel)?;
+        drop(relief);
+        let chunks = self.assemble_tile(
             &tile,
             rect,
             threads,
@@ -59,7 +73,14 @@ impl Plan {
             cancel,
             cached,
             prepared,
-        )
+        )?;
+        Ok(chunks
+            .into_iter()
+            .map(|chunk| {
+                let steep = tile.steep[&chunk.coord()];
+                (chunk, steep)
+            })
+            .collect())
     }
     /// Assemble rules using exact heights from this plan and rectangle, without height generation.
     pub fn chunks_from_tile(
@@ -101,7 +122,7 @@ impl Plan {
         threads: usize,
         mut progress: impl FnMut(f32),
         cancel: &AtomicBool,
-        cached: &BTreeMap<ChunkCoord, TerrainChunk>,
+        cached: &BTreeMap<ChunkCoord, Counted>,
         prepared: &Prepared<'_>,
     ) -> Result<Vec<TerrainChunk>, Error> {
         let sample = |x: i64, z: i64| {
@@ -156,23 +177,25 @@ impl Plan {
         cancel: &AtomicBool,
     ) -> Result<Terrain, Error> {
         self.generate_with_chunks(Vec::new(), None, threads, progress, cancel)
+            .map(|generated| generated.terrain)
     }
-    /// Reuse exact previews produced by this plan. Inputs must have matching settings.
+    /// Reuse exact previews produced by this plan together with their counts from `Tile::steep`.
+    /// Inputs must have matching settings.
     pub fn generate_with_chunks(
         &self,
-        ready: Vec<TerrainChunk>,
+        ready: Vec<(TerrainChunk, u32)>,
         coarse: Option<&Coarse>,
         threads: usize,
         mut progress: impl FnMut(Progress),
         cancel: &AtomicBool,
-    ) -> Result<Terrain, Error> {
+    ) -> Result<Generated, Error> {
         self.settings.validate_rules(&self.desc)?;
         check(cancel)?;
         let mut cached = BTreeMap::new();
         let coords = coordinates(self.grid);
         let allowed: std::collections::BTreeSet<_> = coords.iter().copied().collect();
         for c in ready {
-            if !allowed.contains(&c.coord()) || cached.insert(c.coord(), c).is_some() {
+            if !allowed.contains(&c.0.coord()) || cached.insert(c.0.coord(), c).is_some() {
                 return Err("ready chunks: duplicate or outside grid".into());
             }
         }
@@ -183,10 +206,7 @@ impl Plan {
                 fraction: 1.0,
             });
             check(cancel)?;
-            let mut desc = self.desc.clone();
-            desc.chunks = coords;
-            return Terrain::from_parts(desc, cached.into_values().collect())
-                .map_err(|e| e.to_string());
+            return self.finish(coords, cached.into_values().collect());
         }
         let computed;
         let coarse = if let Some(coarse) = coarse {
@@ -227,6 +247,7 @@ impl Plan {
             stage: "chunks",
             fraction: 0.3,
         });
+        let roads = self.roads(coarse, cancel)?;
         let mut result = Vec::with_capacity(coords.len());
         let prepared = &self.prepared(self.grid);
         // One step-one window and its quantized halo are live at a time.
@@ -248,6 +269,7 @@ impl Plan {
                     let count = window.len() as f32;
                     let fresh = self.chunks_except(
                         coarse,
+                        roads.as_ref(),
                         rect,
                         threads,
                         |p| {
@@ -270,9 +292,15 @@ impl Plan {
             }
         }
         check(cancel)?;
+        self.finish(coords, result)
+    }
+    fn finish(&self, coords: Vec<ChunkCoord>, chunks: Vec<Counted>) -> Result<Generated, Error> {
         let mut desc = self.desc.clone();
         desc.chunks = coords;
-        Terrain::from_parts(desc, result).map_err(|e| e.to_string())
+        let steep = chunks.iter().map(|(_, count)| u64::from(*count)).sum();
+        let chunks = chunks.into_iter().map(|(chunk, _)| chunk).collect();
+        let terrain = Terrain::from_parts(desc, chunks).map_err(|e| e.to_string())?;
+        Ok(Generated { terrain, steep })
     }
     /// Step-sixteen preview packed into chunks in the reduced coordinate grid.
     /// Unused cells at the far edge continue the terrain boundary. Foliage is empty.
@@ -443,21 +471,30 @@ mod tests {
                 .unwrap();
             assert_eq!(t.chunk(ChunkCoord::new(-1, -1)).unwrap(), &preview[0]);
             let reused = p
-                .generate_with_chunks(preview, Some(&coarse), 3, |_| {}, &cancel)
-                .unwrap();
+                .generate_with_chunks(
+                    preview.into_iter().map(|c| (c, 0)).collect(),
+                    Some(&coarse),
+                    3,
+                    |_| {},
+                    &cancel,
+                )
+                .unwrap()
+                .terrain;
             assert_eq!(t, reused);
-            let complete: Vec<_> = t.chunks().map(|(_, c)| c.clone()).collect();
+            let complete: Vec<_> = t.chunks().map(|(_, c)| (c.clone(), 0)).collect();
             let mut stages = Vec::new();
             assert_eq!(
                 t,
                 p.generate_with_chunks(complete, None, 2, |v| stages.push(v.stage), &cancel)
                     .unwrap()
+                    .terrain
             );
             assert_eq!(stages, ["chunks"]);
             assert_eq!(
                 t,
                 p.generate_with_chunks(Vec::new(), Some(&coarse), 2, |_| {}, &cancel)
                     .unwrap()
+                    .terrain
             );
             assert_eq!(
                 t,

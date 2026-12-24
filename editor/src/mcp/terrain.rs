@@ -123,6 +123,11 @@ pub(super) fn call(tool: &str, args: &Value, state: &mut EditorState) -> Result<
             Status::Done(_) => ("done", "done", 1.0, None),
             Status::Failed(error) => ("failed", "failed", 0.0, Some(error.as_str())),
         };
+        let steep = match current {
+            Status::PreviewReady { steep_vertices, .. } => Some(*steep_vertices),
+            Status::Done(summary) => Some(summary.steep_vertices),
+            _ => None,
+        };
         if let Some(message) = validation_error {
             status = "failed";
             stage = "validation";
@@ -171,7 +176,7 @@ pub(super) fn call(tool: &str, args: &Value, state: &mut EditorState) -> Result<
             value
         });
         return Ok(
-            json!({"settings":effective,"grid":input.as_ref().ok().map(Input::grid),"state":status,"stage":stage,"progress":progress.clamp(0.0,1.0),"last_error":error,"last_apply":if applies {json!({"job_id":manager.last_apply_id,"finished":manager.last_apply_result.is_some(),"result":manager.last_apply_result})} else {Value::Null}}),
+            json!({"settings":effective,"grid":input.as_ref().ok().map(Input::grid),"state":status,"stage":stage,"progress":progress.clamp(0.0,1.0),"last_error":error,"steep_road_vertices":steep,"last_apply":if applies {json!({"job_id":manager.last_apply_id,"finished":manager.last_apply_result.is_some(),"result":manager.last_apply_result,"steep_road_vertices":manager.last_apply_steep})} else {Value::Null}}),
         );
     }
     let settings = settings?;

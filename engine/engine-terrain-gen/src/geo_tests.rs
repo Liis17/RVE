@@ -11,7 +11,7 @@ fn object(class: GeoClass, rings: &[&[[f32; 2]]]) -> GeoObject {
         shape: GeoShape::Polygon(rings.iter().map(|r| r.to_vec()).collect()),
     }
 }
-fn line(class: GeoClass, points: &[[f32; 2]], width: f32) -> GeoObject {
+pub(crate) fn line(class: GeoClass, points: &[[f32; 2]], width: f32) -> GeoObject {
     GeoObject {
         class,
         shape: GeoShape::Line {
@@ -22,7 +22,7 @@ fn line(class: GeoClass, points: &[[f32; 2]], width: f32) -> GeoObject {
     }
 }
 /// A 6 km area; heights are a plane rising to the east and, slower, to the south.
-fn area(osm: Vec<GeoObject>) -> GeoArea {
+pub(crate) fn area(osm: Vec<GeoObject>) -> GeoArea {
     GeoArea {
         center: LatLon {
             lat: 43.0,
@@ -45,10 +45,10 @@ fn area(osm: Vec<GeoObject>) -> GeoArea {
         osm: Some(osm),
     }
 }
-fn settings(text: &str) -> GeneratorSettings {
+pub(crate) fn settings(text: &str) -> GeneratorSettings {
     GeneratorSettings::from_toml(text).unwrap()
 }
-fn desc() -> TerrainDesc {
+pub(crate) fn desc() -> TerrainDesc {
     let mut desc = TerrainDesc::new(vec![
         TerrainLayer::new(0, "ground", "ground.png"),
         TerrainLayer::new(1, "forest", "forest.png"),
@@ -452,9 +452,11 @@ fn rules_and_osm_change_without_new_heights() {
         origin: [-1, 0],
         size: [1, 1],
     };
-    let mut plan = prepare(s.clone(), desc(), None, Some(Arc::new(area(objects())))).unwrap();
+    let old_area = Arc::new(area(objects()));
+    let mut plan = prepare(s.clone(), desc(), None, Some(old_area.clone())).unwrap();
     let coarse = plan.coarse(4, |_| {}, &cancel).unwrap();
-    let tile = plan.tile(&coarse, rect, 4, |_| {}, &cancel).unwrap();
+    let relief = plan.relief(&coarse, rect, 4, |_| {}, &cancel).unwrap();
+    let tile = plan.grade(&coarse, &relief, 4, &cancel).unwrap();
     let before = plan
         .chunks_from_tile(&tile, rect, 4, |_| {}, &cancel)
         .unwrap();
@@ -464,15 +466,17 @@ fn rules_and_osm_change_without_new_heights() {
     )]));
     let mut new = s.clone();
     new.layers[1].area_falloff = 2.0;
-    assert!(
-        plan.replace_rules(new.clone(), Some(new_area.clone()))
-            .unwrap()
-    );
-    assert!(
-        !plan
-            .replace_rules(new.clone(), Some(new_area.clone()))
-            .unwrap()
-    );
+    for (area, expected) in [
+        (old_area.clone(), Invalidated::Chunks),
+        (new_area.clone(), Invalidated::Roads),
+        (new_area.clone(), Invalidated::Nothing),
+    ] {
+        assert_eq!(
+            plan.replace_rules(new.clone(), Some(area)).unwrap(),
+            expected
+        );
+    }
+    let tile = plan.grade(&coarse, &relief, 4, &cancel).unwrap();
     let warm = plan
         .chunks_from_tile(&tile, rect, 4, |_| {}, &cancel)
         .unwrap();
@@ -483,7 +487,7 @@ fn rules_and_osm_change_without_new_heights() {
         warm,
         cold.chunks(&cold_coarse, rect, 4, |_| {}, &cancel).unwrap()
     );
-    // With this base the placement of the area belongs to heights, with noise it does not.
+    // With this base the placement of the area belongs to heights, with noise only roads use it.
     new.geo.as_mut().unwrap().scale = 0.5;
     assert!(
         plan.replace_rules(new.clone(), Some(new_area.clone()))
@@ -492,7 +496,27 @@ fn rules_and_osm_change_without_new_heights() {
     new.base = BaseSettings::default();
     let mut plan = prepare(new.clone(), desc(), None, Some(new_area.clone())).unwrap();
     new.geo.as_mut().unwrap().scale = 1.0;
-    assert!(plan.replace_rules(new, Some(new_area)).unwrap());
+    assert_eq!(
+        plan.replace_rules(new.clone(), Some(new_area.clone()))
+            .unwrap(),
+        Invalidated::Roads
+    );
+    // Disabled roads leave only masks.
+    new.geo.as_mut().unwrap().roads.enabled = false;
+    assert_eq!(
+        plan.replace_rules(new.clone(), Some(new_area.clone()))
+            .unwrap(),
+        Invalidated::Roads
+    );
+    new.geo.as_mut().unwrap().roads.width_scale = 2.0;
+    assert_eq!(
+        plan.replace_rules(new.clone(), Some(new_area)).unwrap(),
+        Invalidated::Chunks
+    );
+    assert_eq!(
+        plan.replace_rules(new, Some(old_area)).unwrap(),
+        Invalidated::Chunks
+    );
 }
 #[test]
 fn unusable_areas_are_rejected() {
@@ -578,6 +602,15 @@ fn settings_ranges_and_round_trip() {
             format!("{geo}[[foliage]]\narea_falloff=1.0"),
             "area_falloff",
         ),
+        (format!("{geo}[geo.roads]\nwidth_scale=0.2"), "width_scale"),
+        (format!("{geo}[geo.roads]\nwidth_scale=4.1"), "width_scale"),
+        (format!("{geo}[geo.roads]\nsmoothing=-1.0"), "smoothing"),
+        (format!("{geo}[geo.roads]\nsmoothing=501.0"), "smoothing"),
+        (format!("{geo}[geo.roads]\nslope=9.0"), "geo.roads.slope"),
+        (format!("{geo}[geo.roads]\nslope=61.0"), "geo.roads.slope"),
+        (format!("{geo}[geo.roads]\nreach=nan"), "geo.roads.reach"),
+        (format!("{geo}[geo.roads]\nreach=129.0"), "geo.roads.reach"),
+        (format!("{geo}[geo.roads]\nunknown=1"), "unknown"),
     ] {
         let error = GeneratorSettings::from_toml(&text).unwrap_err();
         assert!(error.contains(message), "{text}: {error}");
@@ -596,6 +629,9 @@ fn settings_ranges_and_round_trip() {
         text,
         "[base]\nkind = \"geo\"\n\n[geo]\npath = \"maps/a.rvegeo\"\n"
     );
+    let roads = "[geo]\npath = \"maps/a.rvegeo\"\n\n[geo.roads]\nenabled = false\nreach = 0.0\n\
+                 slope = 60.0\nsmoothing = 0.0\nwidth_scale = 4.0\n";
+    assert_eq!(settings(roads).to_toml().unwrap(), roads);
     // Files of the previous version keep their exact text.
     let old = "seed = 5\n\n[base]\nkind = \"noise\"\nridges = 0.6\n\n[[foliage]]\ncoverage = 0.5\n\n\
                [[layers]]\nlayer = 1\nnoise = 0.1\n";

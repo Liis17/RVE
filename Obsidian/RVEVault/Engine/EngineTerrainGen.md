@@ -46,13 +46,40 @@ Parent: [[Index]]
 
 `prepare`, `apply_layers` и `apply_foliage` принимают загруженный `GeoArea`; он обязателен при наличии `[geo]`, даже если ничего его не использует. Ошибки: нет высот при базе geo, нет OSM при правилах с классами, изменяемые чанки выходят за участок (сообщение содержит нужную и имеющуюся сторону в реальных метрах).
 
-`GeneratorSettings::height_inputs()` — часть настроек, от которой зависят высоты: без правил, а `geo` остаётся только при базе geo. Пока она и высоты участка прежние, `Plan::replace_rules` меняет правила, размещение и сам участок без пересчёта эрозии.
+`GeneratorSettings::height_inputs()` — часть настроек, от которой зависят высоты: без правил, а `geo` остаётся только при базе geo. Дороги в неё не входят. Пока она и высоты участка прежние, `Plan::replace_rules` меняет правила, дороги, размещение и сам участок без пересчёта эрозии.
+
+### Дороги
+
+`[geo.roads]` (`RoadSettings`, `roads.rs`) выравнивает рельеф под линиями класса `road` при любой базе. Порядок: рельеф → эрозия → дороги → квантование → слои → растительность. Все длины в метрах тирейна:
+
+| Поле | Диапазон | По умолчанию | Смысл |
+|---|---|---|---|
+| `enabled` | | `true` | выравнивание; маски от него не зависят |
+| `width_scale` | 0,25–4 | 1 | множитель ширины полотна и масок road, track, path, railway |
+| `smoothing` | 0–500 | 40 | стандартное отклонение усреднения высоты вдоль дороги |
+| `slope` | 10–60 | 34 | предельный угол откоса в градусах |
+| `reach` | 0–128 | 48 | дальность от края полотна, за которой рельеф не меняется |
+
+Грунтовки, тропы, железные дороги, полигоны `road` и мосты не выравниваются.
+
+Профиль считается один раз на сетку по высотам шага 4. Отрезки линий образуют граф: одинаковые точки файла — общий узел, пересечение без общей точки перекрёстка не создаёт. Высоты узлов сглаживает неявная схема с не более чем 200 итерациями сопряжённых градиентов. Отрезки сортируются по координатам, поэтому порядок объектов и направление линий результата не меняют. Мост в граф не входит: подъезды кончаются у его начала горизонтально. Откос подъезда может изменить землю под краем моста в пределах `reach`.
+
+Граница сетки: дороги учитываются немного дальше `reach` за ней и там обрываются; высота за сеткой — высота ближайшей точки её края. Поэтому дорога подходит к краю без ступени, но соседний тирейн с другой сеткой профиль не продолжит.
+
+Каждая вершина считается отдельно, без запаса окна:
+
+- H — интеграл высоты по осям ближних дорог. Вес зависит от разности квадратов расстояний до точки оси и до ближайшего полотна: поперёк прямой дороги он постоянен, поэтому поперечного уклона нет, а на перекрёстках, между параллельными полотнами и внутри серпантина нет скачков;
+- полотно получает H; дальше высота ограничена отрезком H ± d·tan(`slope`), где d — расстояние до края полотна; на последней четверти `reach` она плавно возвращается к рельефу. При `reach = 0` меняется только полотно.
+
+Если перепад не умещается в `reach`, откос в последней четверти круче `slope`. Это не ошибка: `Tile::steep` и `Generated::steep` содержат число вершин, где возврат сдвинул высоту больше чем на шаг квантования. Вершина на границе относится к одному чанку, поэтому сумма не зависит от кеша. Переход между близкими дорогами разной высоты тоже бывает круче `slope`, но в число не входит.
+
+Черновик шага 16 показывает маски без выравнивания. `apply_layers` и `apply_foliage` дороги не перестраивают.
 
 ## Erosion
 
 `prepare(settings, desc, source, area) -> Plan` validates settings, the terrain manifest and the required heightmap source and geo area. The caller resolves grid bounds before preparation. Plan owns all inputs; f32 heights are relative to its constant `height_offset()`.
 
-`Plan::draft(threads, progress, cancel)` computes step 16 only. `Draft::size()`, `step()` and `heights()` expose its relative heights. `Plan::continue_coarse_ref(&draft, threads, progress, cancel)` borrows the originating plan's draft and computes step 4 without repeating step 16. Both calls support cancellation and monotonic progress. `Plan::coarse(threads, progress, cancel)` runs both stages. `Coarse::heights()` and `size()` expose the step-four draft relative to the offset. `Plan::tile(coarse, chunks, threads, progress, cancel)` returns a Tile with global origin, dimensions and row-major i64 height quanta, including one extra vertex on every side. Use Coarse only with its originating Plan.
+`Plan::draft(threads, progress, cancel)` computes step 16 only. `Draft::size()`, `step()` and `heights()` expose its relative heights. `Plan::continue_coarse_ref(&draft, threads, progress, cancel)` borrows the originating plan's draft and computes step 4 without repeating step 16. Both calls support cancellation and monotonic progress. `Plan::coarse(threads, progress, cancel)` runs both stages. `Coarse::heights()` and `size()` expose the step-four draft relative to the offset. `Plan::relief(coarse, chunks, threads, progress, cancel)` returns exact f32 heights before roads, including one extra vertex on every side. `Plan::grade(coarse, relief, threads, cancel)` grades roads and quantizes them to a Tile with global origin, dimensions, row-major i64 height quanta and steep vertex counts per chunk. `Plan::tile` does both. Use Coarse only with its originating Plan.
 
 Steps 16 and 4 run 1..50 iterations according to duration (default 26) over the entire grid. A deterministic eight-neighbor priority flood routes depressions to boundary outlets; drainage area accumulates in reverse topological order. Stream power uses sqrt(area) and an implicit downstream-first n=1 solve. Strength controls incision, rain scales water incision, thermal and talus_angle control eight-neighbor slope exchange. Spill barriers are lowered along receivers with a bounded cut per iteration. Removed material is distributed over a normalized footprint whose weights grow with sqrt(area); upstream sediment follows receivers and only a fraction can settle below spill height. Deposits cannot exceed incoming removed material; remaining sediment leaves at boundary outlets. Incision weakens on very small slopes. Weak symmetric diffusion widens incisions. Drainage is recomputed every four iterations; flood ties prefer lower original heights to avoid index-aligned paths across filled basins. Coarse::drainage_area() computes vertex-count drainage area of the completed step-four field.
 
@@ -64,7 +91,7 @@ Cubic B-spline level transitions add the previous height delta to the new base. 
 
 ## Rules and assembly
 
-`Plan::generate(threads, progress, cancel)` returns a validated Terrain declaring the prepared grid. `Progress` reports draft, coarse and chunks with a monotonic fraction. `generate_with_chunks(ready, coarse: Option<&Coarse>, threads, progress, cancel)` consumes exact previews from the same plan: cached windows skip fine generation, cached chunks skip assembly inside partially cached windows. A supplied Coarse skips draft/coarse computation; a complete set of ready chunks skips all height stages. Grid membership uses a tree set. Callers invalidate ready chunks when any inputs change; Coarse is invalidated when height inputs change, while rule-only changes may reuse it. Generation keeps one eight-by-eight fine window and its quantized halo at a time, not a second full-resolution height grid.
+`Plan::generate(threads, progress, cancel)` returns a validated Terrain declaring the prepared grid. `Progress` reports draft, coarse and chunks with a monotonic fraction. `generate_with_chunks(ready, coarse: Option<&Coarse>, threads, progress, cancel)` consumes exact preview chunks from the same plan paired with their counts from `Tile::steep` and returns `Generated` with the terrain and the total count: cached windows skip fine generation, cached chunks skip assembly inside partially cached windows. A supplied Coarse skips draft/coarse computation; a complete set of ready chunks skips all height stages. Grid membership uses a tree set. Callers invalidate ready chunks when any inputs change; Coarse is invalidated when height inputs change, while rule and road changes may reuse it. Generation keeps one eight-by-eight fine window with its exact and quantized heights at a time, not a second full-resolution height grid.
 
 `Plan::chunks(coarse, rect, threads, progress, cancel)` produces an exact full-resolution preview with layers and foliage. Assembly uses scoped threads in deterministic coordinate order. `draft_chunks` and `draft_chunks_rect` return step-sixteen chunks in a local reduced coordinate grid starting at zero; position them at the source rectangle origin with sixteen times the source cell spacing. Padding continues the actual terrain edge; foliage is empty. Reduced cell spacing exceeds the regular manifest limit, so these previews return chunk vectors rather than Terrain.
 
@@ -78,7 +105,7 @@ Rules are validated against the descriptor before generation or repainting. Laye
 
 Инициализация полей, как и итерации, соблюдает переданное число потоков; редактор передаёт число доступных процессоров минус один (минимум один worker).
 
-`Plan::replace_rules` validates replacement settings and geo area against the manifest and updates assembly inputs without rebuilding height stages or decoding the source. It rejects different height settings, trusts the caller about equal area heights, and reports whether assembly inputs changed.
+`Plan::replace_rules` validates replacement settings and geo area against the manifest and updates assembly inputs without rebuilding height stages or decoding the source. It rejects different height settings, trusts the caller about equal area heights, and returns `Invalidated`: `Roads` when tiles and chunks are outdated (road settings, or placement or contents of the area while roads are graded), `Chunks` when only chunks are, or `Nothing`. Relief stays valid in every case.
 
 `Plan::chunks_from_tile` assembles layer and foliage rules from a cached exact Tile of the same originating plan and rectangle. It validates rectangle, tile dimensions and rules; no height stage runs. Rule-only replacement preserves compatibility of the cached Tile.
 

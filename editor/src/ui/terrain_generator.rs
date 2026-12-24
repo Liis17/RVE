@@ -630,8 +630,17 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
                 ui.label(format!("{stage}: {:.0}%", fraction * 100.0));
             }
 
-            Status::PreviewReady { exact } => {
+            Status::PreviewReady {
+                exact,
+                steep_vertices,
+            } => {
                 ui.label(if *exact { "Exact" } else { "Draft" });
+                if *steep_vertices > 0 {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        crate::terrain_generate::steep_warning(*steep_vertices),
+                    );
+                }
             }
 
             Status::Failed(error) => {
@@ -820,6 +829,7 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                         "draft" => "Calculating draft relief",
                         "coarse" => "Calculating large terrain forms",
                         "tile" => "Calculating detailed relief",
+                        "roads" => "Grading roads",
                         "chunks" | "cached chunks" => "Building terrain chunks",
                         "snapshots" => "Preparing Undo snapshots",
                         "layers" => "Applying layer weights",
