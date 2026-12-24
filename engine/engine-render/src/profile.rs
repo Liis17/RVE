@@ -241,22 +241,6 @@ impl DrawStats {
     }
 }
 
-#[cfg(test)]
-mod draw_stats_tests {
-    use super::DrawStats;
-
-    #[test]
-    fn draw_stats_count_terrain_draw_calls_and_patch_instances() {
-        let mut stats = DrawStats::default();
-        stats.record_terrain_draw(3);
-        stats.record_terrain_draw(2);
-        assert_eq!(stats.terrain_draw_calls, 2);
-        assert_eq!(stats.terrain_patches, 5);
-        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5, 0, 0, 0, 0]);
-        assert_eq!(DrawStats::LABELS.len(), stats.values().len());
-    }
-}
-
 /// Запросы одного вида или вывода в пуле слота: `first` — начало, далее границы проходов.
 #[derive(Clone, Copy)]
 pub(crate) struct GpuMarks {
@@ -388,4 +372,20 @@ pub(crate) fn timestamp_duration(
     };
     let ticks = end.wrapping_sub(start) & mask;
     Duration::from_nanos((ticks as f64 * f64::from(period_ns)) as u64)
+}
+
+#[cfg(test)]
+mod draw_stats_tests {
+    use super::DrawStats;
+
+    #[test]
+    fn draw_stats_count_terrain_draw_calls_and_patch_instances() {
+        let mut stats = DrawStats::default();
+        stats.record_terrain_draw(3);
+        stats.record_terrain_draw(2);
+        assert_eq!(stats.terrain_draw_calls, 2);
+        assert_eq!(stats.terrain_patches, 5);
+        assert_eq!(stats.values(), [0, 0, 0, 0, 2, 5, 0, 0, 0, 0]);
+        assert_eq!(DrawStats::LABELS.len(), stats.values().len());
+    }
 }
