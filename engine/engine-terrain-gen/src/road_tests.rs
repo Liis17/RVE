@@ -212,6 +212,22 @@ fn junctions_and_parallel_roads_have_no_steps() {
     }
 }
 #[test]
+fn dead_ends_stay_on_the_ground_of_a_slope() {
+    let raw = tile(HILLS, vec![]);
+    let mut natural = 0.0_f64;
+    for x in (-200..=200).step_by(50) {
+        // A short road beside a street without a common point.
+        let ends = [[x as f32, -70.0], [x as f32, -30.0]];
+        let graded = tile(HILLS, vec![road(&ends, 5.0)]);
+        for z in [-70, -30] {
+            let gap = at(&graded, x, z) - at(&raw, x, z);
+            assert!(gap.abs() < 0.8, "{x},{z}: {gap}");
+        }
+        natural = natural.max((at(&raw, x, -70) - at(&raw, x, -30)).abs());
+    }
+    assert!(natural > 5.0, "{natural}");
+}
+#[test]
 fn bridges_and_other_classes_are_not_graded() {
     let raw = tile(HILLS, vec![]);
     let ends = [[-250.0, 0.0], [-100.0, 0.0], [100.0, 0.0], [250.0, 0.0]];

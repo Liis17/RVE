@@ -188,7 +188,8 @@ struct Edge {
 }
 
 /// Minimizes the squared change of `heights` plus `spread` times the squared grade, integrated
-/// along the roads. The road becomes level at free ends.
+/// along the roads. Free ends keep their heights: a level end would lift a short road on a slope
+/// off the ground.
 fn smooth(
     heights: &mut [f64],
     edges: &[Edge],
@@ -202,9 +203,17 @@ fn smooth(
         }
     }
     let mut diagonal = mass.clone();
+    let mut degree = vec![0; heights.len()];
     for e in edges {
         for n in e.nodes {
             diagonal[n] += spread / e.length;
+            degree[n] += 1;
+        }
+    }
+    for (d, degree) in diagonal.iter_mut().zip(degree) {
+        if degree == 1 {
+            // The solver never moves such a node.
+            *d = f64::INFINITY;
         }
     }
     let flow = |v: &[f64], out: &mut [f64]| {
