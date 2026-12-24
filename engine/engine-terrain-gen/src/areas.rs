@@ -410,6 +410,7 @@ impl Areas<'_> {
         let mut edge = |a: [f64; 2], b: [f64; 2], left: bool| {
             // The same order for both neighbours of a shared edge leaves no gap between them.
             let (a, b) = if a[1] <= b[1] { (a, b) } else { (b, a) };
+            #[allow(clippy::needless_range_loop)] // z is also a position in the window
             for z in window.first(1, a[1])..window.first(1, b[1]) {
                 let x = if left {
                     0
