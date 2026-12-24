@@ -16,6 +16,11 @@ const SPREAD: f64 = 2.0;
 const BLOCK: usize = 8;
 /// Side of a coarse bin of segments in vertices; a multiple of `BLOCK`.
 const BIN: usize = 64;
+/// Most edges of the profile. All of them take about 0.6 GB; dense streets of the largest grid at
+/// a scale of one need half of the limit.
+const MAX_EDGES: usize = 4_000_000;
+/// Most entries in the bins of one relief, 256 MB.
+const MAX_BIN_ENTRIES: usize = 32_000_000;
 
 struct Segment {
     a: [f64; 2],
@@ -282,13 +287,12 @@ impl Plan {
         let lo = lo.map(|v| v as f64 * cell);
         let hi = hi.map(|v| v as f64 * cell);
         let spacing = (s.smoothing / 4.0).clamp(4.0, 16.0);
-        let mut ends = HashMap::new();
-        let mut nodes: Vec<[f64; 2]> = Vec::new();
-        let mut edges: Vec<Edge> = Vec::new();
-        for piece in &pieces {
-            let point =
-                |i: usize| [0, 1].map(|a| (f64::from(piece[i + a]) - geo.offset[a]) * geo.scale);
-            let (a, b) = (point(0), point(2));
+        let point = |piece: &[f32; 5], i: usize| {
+            [0, 1].map(|a| (f64::from(piece[i + a]) - geo.offset[a]) * geo.scale)
+        };
+        // Division of a piece into edges and the range of nodes near the grid.
+        let divide = |piece: &[f32; 5]| {
+            let (a, b) = (point(piece, 0), point(piece, 2));
             let d = [b[0] - a[0], b[1] - a[1]];
             // The part near the grid; roads end behind it.
             let mut part = [0.0_f64, 1.0];
@@ -303,12 +307,36 @@ impl Plan {
                 }
             }
             if part[0] >= part[1] {
-                continue;
+                return None;
             }
             let length = (d[0] * d[0] + d[1] * d[1]).sqrt();
             let count = (length / spacing).ceil().max(1.0);
             let first = (part[0] * count).floor() as usize;
             let last = (part[1] * count).ceil() as usize;
+            Some((a, d, length, count, first, last))
+        };
+        let mut total = 0_usize;
+        for piece in &pieces {
+            check(cancel)?;
+            if let Some((.., first, last)) = divide(piece) {
+                total = total.saturating_add(last - first);
+            }
+        }
+        if total > MAX_EDGES {
+            return Err(format!(
+                "geo.roads: roads near the grid need {total} profile segments, the limit is \
+                 {MAX_EDGES}; increase geo.roads.smoothing (up to 64) or geo.scale, reduce the \
+                 grid or disable geo.roads"
+            ));
+        }
+        let mut ends = HashMap::new();
+        let mut nodes: Vec<[f64; 2]> = Vec::with_capacity(total);
+        let mut edges: Vec<Edge> = Vec::with_capacity(total);
+        for piece in &pieces {
+            check(cancel)?;
+            let Some((a, d, length, count, first, last)) = divide(piece) else {
+                continue;
+            };
             let mut node = |i: usize| {
                 // Roads meet at equal points of the file.
                 let end = match i {
@@ -323,7 +351,7 @@ impl Plan {
                 *ends
                     .entry([piece[end], piece[end + 1]].map(f32::to_bits))
                     .or_insert_with(|| {
-                        nodes.push(point(end));
+                        nodes.push(point(piece, end));
                         nodes.len() - 1
                     })
             };
@@ -400,7 +428,9 @@ impl Plan {
         cancel: &AtomicBool,
     ) -> Result<Tile, Error> {
         let [width, height] = relief.size;
-        let grading = roads.map(|roads| Grading::new(self, roads, relief));
+        let grading = roads
+            .map(|roads| Grading::new(self, roads, relief, cancel))
+            .transpose()?;
         let mut heights = vec![0; width * height];
         let work = Mutex::new(heights.chunks_mut(BLOCK * width).enumerate());
         let counts = std::thread::scope(|scope| {
@@ -464,28 +494,49 @@ struct Grading<'a> {
     bins: Vec<Vec<&'a Segment>>,
 }
 impl<'a> Grading<'a> {
-    fn new(plan: &Plan, roads: &'a Roads, relief: &Relief) -> Self {
+    fn new(
+        plan: &Plan,
+        roads: &'a Roads,
+        relief: &Relief,
+        cancel: &AtomicBool,
+    ) -> Result<Self, Error> {
         let (lo, hi) = plan.bounds();
         let cell = plan.desc.cell_size;
         let size = relief.size.map(|v| v.div_ceil(BIN));
-        let mut bins = vec![Vec::new(); size[0] * size[1]];
-        for s in &roads.segments {
+        let near = |s: &Segment| {
             // One vertex more for those around the grid.
             let radius = roads.radius + cell;
-            let [columns, rows] = [0, 1].map(|axis| {
+            [0, 1].map(|axis| {
                 let end = s.a[axis] + s.direction[axis] * s.length;
                 let index = |v: f64| (v / cell - relief.origin[axis] as f64) / BIN as f64;
                 let first = index(s.a[axis].min(end) - radius).max(0.0) as usize;
                 let last = index(s.a[axis].max(end) + radius).floor() + 1.0;
                 first..(last.max(0.0) as usize).min(size[axis])
-            });
+            })
+        };
+        let mut total = 0_usize;
+        for s in &roads.segments {
+            let [columns, rows] = near(s);
+            total = total.saturating_add(columns.len() * rows.len());
+        }
+        if total > MAX_BIN_ENTRIES {
+            return Err(
+                "geo.roads: too many wide roads in one place; reduce geo.roads.reach or \
+                 geo.roads.width_scale, or disable geo.roads"
+                    .into(),
+            );
+        }
+        check(cancel)?;
+        let mut bins = vec![Vec::new(); size[0] * size[1]];
+        for s in &roads.segments {
+            let [columns, rows] = near(s);
             for z in rows {
                 for x in columns.clone() {
                     bins[z * size[0] + x].push(s);
                 }
             }
         }
-        Self {
+        Ok(Self {
             roads,
             origin: relief.origin,
             width: relief.size[0],
@@ -495,7 +546,7 @@ impl<'a> Grading<'a> {
             step: plan.desc.height_step,
             columns: size[0],
             bins,
-        }
+        })
     }
     /// Position of a vertex; those around the grid repeat its edge.
     fn position(&self, axis: usize, i: usize) -> f64 {

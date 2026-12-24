@@ -149,14 +149,18 @@ fn polygon_masks_match_an_exact_test_at_all_chunks_and_steps() {
                 .iter()
                 .map(|c| (1, [i64::from(c.x) * 256, i64::from(c.z) * 256]))
                 .chain([(16, [-512, -512])]);
+            let cancel = AtomicBool::new(false);
             let mut seen = [0; 2];
             for (step, origin) in windows {
                 let window = Window { origin, step };
                 for (cells, shift) in [(false, 0.0), (true, 0.5)] {
-                    let chunk = masks.chunk(window, cells);
+                    let chunk = masks.chunk(window, cells, &cancel).unwrap();
                     let forest = chunk.allowed(&[GeoClass::Forest], &[]).unwrap();
                     let dry = chunk.allowed(&[], &[GeoClass::Water]).unwrap();
-                    let faded = chunk.weights(&[GeoClass::Forest], &[], 20.0).unwrap();
+                    let faded = chunk
+                        .weights(&[GeoClass::Forest], &[], 20.0)
+                        .unwrap()
+                        .unwrap();
                     for z in (0..257).step_by(3).chain([256]) {
                         for x in (0..257).step_by(3).chain([256]) {
                             let at = |axis: usize, i: usize| {
@@ -209,13 +213,12 @@ fn neighbouring_polygons_leave_no_gap_and_share_no_vertex() {
         "[geo]\npath='a.rvegeo'\n[[layers]]\nlayer=1\nareas=['forest']\nexclude_areas=['water']",
     );
     let masks = Areas::new(&s, Some(&area), 1.0, &[ChunkCoord::new(0, 0)]).unwrap();
-    let chunk = masks.chunk(
-        Window {
-            origin: [0, 0],
-            step: 1,
-        },
-        false,
-    );
+    let window = Window {
+        origin: [0, 0],
+        step: 1,
+    };
+    let cancel = AtomicBool::new(false);
+    let chunk = masks.chunk(window, false, &cancel).unwrap();
     let forest = chunk.allowed(&[GeoClass::Forest], &[]).unwrap();
     let water = chunk.allowed(&[GeoClass::Water], &[]).unwrap();
     for z in 0..200 {
@@ -223,6 +226,10 @@ fn neighbouring_polygons_leave_no_gap_and_share_no_vertex() {
             assert!(forest.get(x, z) ^ water.get(x, z), "{x},{z}");
         }
     }
+    // Millions of points in one chunk take minutes.
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(chunk.weights(&[GeoClass::Forest], &[], 9.0).is_err());
+    assert!(masks.chunk(window, false, &cancel).is_err());
 }
 
 /// Terrain of flat noise with layer 1 in the tested areas.

@@ -2,9 +2,9 @@
 //!
 //! Points are converted to global vertex units, and every value depends only on its own global
 //! position, so chunks share edges exactly whatever the order and number of threads.
-use crate::{GeneratorSettings, GeoArea, GeoClass, GeoShape};
+use crate::{Error, GeneratorSettings, GeoArea, GeoClass, GeoShape, rules::check};
 use engine_terrain::ChunkCoord;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, sync::atomic::AtomicBool};
 
 const SIDE: usize = 257;
 const WORDS: usize = SIDE.div_ceil(64);
@@ -201,7 +201,12 @@ impl<'a> Areas<'a> {
         [0, 1].map(|a| (f64::from(p[a]) - self.offset[a]) * self.scale - shift)
     }
     /// Classes at a chunk's points; `cells` moves them to the cell centers.
-    pub(crate) fn chunk(&self, window: Window, cells: bool) -> ChunkAreas<'_> {
+    pub(crate) fn chunk<'b>(
+        &'b self,
+        window: Window,
+        cells: bool,
+        cancel: &'b AtomicBool,
+    ) -> Result<ChunkAreas<'b>, Error> {
         let near = if window.step == 1 {
             let band = window.origin[1].div_euclid(256) as i32;
             self.bands.get(&band).map_or(Cow::default(), Cow::from)
@@ -215,9 +220,10 @@ impl<'a> Areas<'a> {
             near,
             shift: if cells { 0.5 } else { 0.0 },
             classes: vec![None; GeoClass::ALL.len()],
+            cancel,
         };
-        chunk.rasterize();
-        chunk
+        chunk.rasterize()?;
+        Ok(chunk)
     }
 }
 
@@ -228,9 +234,10 @@ pub(crate) struct ChunkAreas<'a> {
     near: Cow<'a, [usize]>,
     shift: f64,
     classes: Vec<Option<Bits>>,
+    cancel: &'a AtomicBool,
 }
 impl ChunkAreas<'_> {
-    fn rasterize(&mut self) {
+    fn rasterize(&mut self) -> Result<(), Error> {
         let window = self.window;
         let mut parity = Bits::new();
         let runs = &self.areas.runs;
@@ -249,6 +256,7 @@ impl ChunkAreas<'_> {
             }
             let bits = self.classes[runs[group[0]].class as usize].get_or_insert_with(Bits::new);
             for i in group {
+                check(self.cancel)?;
                 let run = &runs[*i];
                 if run.half.is_some() {
                     let half = reach - 1.0;
@@ -266,6 +274,7 @@ impl ChunkAreas<'_> {
                 parity.0.fill([0; WORDS]);
             }
         }
+        Ok(())
     }
     fn union(&self, classes: &[GeoClass]) -> Bits {
         let mut result = Bits::new();
@@ -300,30 +309,32 @@ impl ChunkAreas<'_> {
         areas: &[GeoClass],
         exclude: &[GeoClass],
         falloff: f64,
-    ) -> Option<Vec<f32>> {
-        let allowed = self.allowed(areas, exclude)?;
+    ) -> Result<Option<Vec<f32>>, Error> {
+        let Some(allowed) = self.allowed(areas, exclude) else {
+            return Ok(None);
+        };
         if falloff == 0.0 {
-            return Some(
+            return Ok(Some(
                 (0..SIDE * SIDE)
                     .map(|i| f32::from(u8::from(allowed.get(i % SIDE, i / SIDE))))
                     .collect(),
-            );
+            ));
         }
         let falloff = falloff / self.areas.cell;
         let mut result = if areas.is_empty() {
             vec![1.0; SIDE * SIDE]
         } else {
-            self.fade(areas, falloff)
+            self.fade(areas, falloff)?
         };
         if !exclude.is_empty() {
-            for (a, b) in result.iter_mut().zip(self.fade(exclude, falloff)) {
+            for (a, b) in result.iter_mut().zip(self.fade(exclude, falloff)?) {
                 *a *= 1.0 - b;
             }
         }
-        Some(result)
+        Ok(Some(result))
     }
     /// One inside the classes, zero from `falloff` vertices away.
-    fn fade(&self, classes: &[GeoClass], falloff: f64) -> Vec<f32> {
+    fn fade(&self, classes: &[GeoClass], falloff: f64) -> Result<Vec<f32>, Error> {
         let inside = self.union(classes);
         let mut distance: Vec<f32> = (0..SIDE * SIDE)
             .map(|i| {
@@ -356,6 +367,7 @@ impl ChunkAreas<'_> {
         let radius = (BLOCK as i64 * window.step) as f64 * std::f64::consts::FRAC_1_SQRT_2;
         let starts = || (0..SIDE).step_by(BLOCK);
         for [x0, z0] in starts().flat_map(|z| starts().map(move |x| [x, z])) {
+            check(self.cancel)?;
             let middle = [(0, x0), (1, z0)]
                 .map(|(a, i)| window.position(a, i) + (BLOCK as i64 * window.step) as f64 * 0.5);
             nearest.clear();
@@ -386,7 +398,7 @@ impl ChunkAreas<'_> {
             let t = (*v / falloff as f32).min(1.0);
             *v = 1.0 - t * t * (3.0 - 2.0 * t);
         }
-        distance
+        Ok(distance)
     }
 }
 impl Areas<'_> {

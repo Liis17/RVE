@@ -370,3 +370,46 @@ fn road_changes_regrade_kept_relief() {
         before = warm;
     }
 }
+#[test]
+fn too_many_roads_are_an_error_before_they_are_divided() {
+    let cancel = AtomicBool::new(false);
+    // A thousand lines of two points across 64 chunks.
+    let text = HILLS
+        .replace("origin=[-1,-1]", "origin=[-32,0]")
+        .replace("size=[2,2]", "size=[64,1]")
+        .replace("path='a.rvegeo'", "path='a.rvegeo'\nscale=10.0");
+    let objects = vec![road(&[[-2000.0, 1.0], [2000.0, 1.0]], 8.0); 1000];
+    let p = plan(&format!("{text}smoothing=0.0"), objects.clone());
+    let coarse = p.coarse(8, |_| {}, &cancel).unwrap();
+    let rect = Grid {
+        origin: [0, 0],
+        size: [1, 1],
+    };
+    let relief = p.relief(&coarse, rect, 8, |_| {}, &cancel).unwrap();
+    let e = p.grade(&coarse, &relief, 8, &cancel).err().unwrap();
+    assert!(
+        e.contains("profile segments") && e.contains("smoothing"),
+        "{e}"
+    );
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let e = p.grade(&coarse, &relief, 8, &cancel).err().unwrap();
+    assert!(e.contains("cancelled"), "{e}");
+    // The advice of the error helps.
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    let p = plan(&format!("{text}smoothing=64.0"), objects[..10].to_vec());
+    assert!(p.grade(&coarse, &relief, 8, &cancel).is_ok());
+}
+#[test]
+fn too_many_wide_roads_in_one_place_are_an_error() {
+    let text = format!("{HILLS}smoothing=0.0\nwidth_scale=4.0\nreach=128.0");
+    let objects = vec![road(&[[-2000.0, 1.0], [2000.0, 1.0]], GEO_MAX_LINE_WIDTH); 6000];
+    let desc = engine_terrain::TerrainDesc {
+        cell_size: 0.25,
+        ..desc()
+    };
+    let p = prepare(settings(&text), desc, None, Some(Arc::new(area(objects)))).unwrap();
+    let cancel = AtomicBool::new(false);
+    let coarse = p.coarse(8, |_| {}, &cancel).unwrap();
+    let e = p.tile(&coarse, RECT, 8, |_| {}, &cancel).err().unwrap();
+    assert!(e.contains("width_scale"), "{e}");
+}

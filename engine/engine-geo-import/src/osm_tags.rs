@@ -1,7 +1,10 @@
 //! Classes, shapes and widths of OSM objects by their tags.
 
 use crate::osm_source::Tags;
-use engine_terrain_gen::GeoClass::{self, *};
+use engine_terrain_gen::{
+    GEO_MAX_LINE_WIDTH,
+    GeoClass::{self, *},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Form {
@@ -110,5 +113,5 @@ fn line_width(tags: &Tags) -> Option<f32> {
     [width.parse().ok(), lanes.map(|v| v * 3.5)]
         .into_iter()
         .flatten()
-        .find(|v| (1.0..=60.0).contains(v))
+        .find(|v| (1.0..=GEO_MAX_LINE_WIDTH).contains(v))
 }

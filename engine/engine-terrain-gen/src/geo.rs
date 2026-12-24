@@ -6,6 +6,8 @@ const MAGIC: &[u8; 4] = b"RVGA";
 const FORMAT_VERSION: u16 = 1;
 pub const GEO_MAX_GRID_SIDE: u32 = 8192;
 pub const GEO_MAX_VERTICES: usize = 16_000_000;
+/// Widest line in metres.
+pub const GEO_MAX_LINE_WIDTH: f32 = 60.0;
 /// Sixteen height files and one OSM file.
 const MAX_SOURCES: usize = 17;
 const MAX_SOURCE_NAME: usize = 1024;
@@ -219,8 +221,10 @@ impl GeoArea {
                 }
                 GeoShape::Line { points, width, .. } => {
                     check(points, 2)?;
-                    if !width.is_finite() || *width <= 0.0 {
-                        return Err("osm.width: expected positive finite value".into());
+                    if !(*width > 0.0 && *width <= GEO_MAX_LINE_WIDTH) {
+                        return Err(format!(
+                            "osm.width: expected a positive value up to {GEO_MAX_LINE_WIDTH} m"
+                        ));
                     }
                 }
             }
@@ -545,7 +549,7 @@ mod tests {
         };
         let classes = GeoClass::ALL.map(|class| GeoObject {
             class,
-            shape: line(vec![[0.0, 0.0], [1.0, 1.0]], 1.0),
+            shape: line(vec![[0.0, 0.0], [1.0, 1.0]], GEO_MAX_LINE_WIDTH),
         });
         let classes = GeoArea {
             osm: Some(classes.to_vec()),
@@ -617,7 +621,7 @@ mod tests {
         fn shape(a: &mut GeoArea) -> &mut GeoShape {
             &mut a.osm.as_mut().unwrap()[1].shape
         }
-        let changes: [(&str, Change); 19] = [
+        let changes: [(&str, Change); 21] = [
             ("center.lat", |a| a.center.lat = 84.1),
             ("center.lon", |a| a.center.lon = f64::NAN),
             ("size", |a| a.size = 200_001.0),
@@ -636,6 +640,10 @@ mod tests {
             ("osm.width", |a| *shape(a) = line(vec![[0.0; 2]; 2], 0.0)),
             ("osm.width", |a| {
                 *shape(a) = line(vec![[0.0; 2]; 2], f32::NAN)
+            }),
+            ("osm.width", |a| *shape(a) = line(vec![[0.0; 2]; 2], 60.1)),
+            ("osm.width", |a| {
+                *shape(a) = line(vec![[0.0; 2]; 2], f32::MAX)
             }),
             ("without rings", |a| *shape(a) = GeoShape::Polygon(vec![])),
             ("osm.points", |a| {

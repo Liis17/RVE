@@ -199,14 +199,13 @@ pub(crate) fn chunk_selected(
     let mut foliage_areas = vec![None; settings.foliage.len()];
     if let Some(areas) = &prepared.areas {
         if layers {
-            let chunk = areas.chunk(window, false);
+            let chunk = areas.chunk(window, false, cancel)?;
             for (out, r) in layer_areas.iter_mut().zip(&settings.layers) {
-                check(cancel)?;
-                *out = chunk.weights(&r.areas, &r.exclude_areas, r.area_falloff);
+                *out = chunk.weights(&r.areas, &r.exclude_areas, r.area_falloff)?;
             }
         }
         if foliage {
-            let chunk = areas.chunk(window, true);
+            let chunk = areas.chunk(window, true, cancel)?;
             for (out, r) in foliage_areas.iter_mut().zip(&settings.foliage) {
                 *out = chunk.allowed(&r.areas, &r.exclude_areas);
             }
