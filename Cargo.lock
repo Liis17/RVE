@@ -1180,6 +1180,14 @@ name = "engine-files"
 version = "0.1.0"
 
 [[package]]
+name = "engine-geo-import"
+version = "0.1.0"
+dependencies = [
+ "engine-terrain-gen",
+ "tiff",
+]
+
+[[package]]
 name = "engine-gui"
 version = "0.4.1"
 dependencies = [
@@ -1430,13 +1438,14 @@ dependencies = [
 
 [[package]]
 name = "engine-terrain-gen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "engine-files",
  "engine-terrain",
  "png",
  "serde",
  "toml",
+ "zstd",
 ]
 
 [[package]]
