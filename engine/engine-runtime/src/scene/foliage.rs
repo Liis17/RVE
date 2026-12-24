@@ -186,19 +186,23 @@ mod tests {
         resources.shutdown().unwrap();
     }
     #[test]
-    fn terrain_reports_how_to_place_a_generated_tree() {
+    fn terrain_accepts_a_generated_tree() {
         with_resources(|resources| {
             let mut tree = ty(TerrainFoliageKind::Mesh);
-            tree.model = Some("/oak.RVETREE".into());
-            let error = prepare_type(
+            tree.model = Some("/oak.rvetree".into());
+            let mut set = RenderAssetSet::default();
+            prepare_type(
                 &resources,
                 &tree,
-                &mut RenderAssetSet::default(),
-                &mut |_| Ok(model()),
+                &mut set,
+                &mut |path| {
+                    assert_eq!(path, "oak.rvetree");
+                    Ok(model())
+                },
                 &mut |_| unreachable!(),
             )
-            .unwrap_err();
-            assert!(error.contains("Mesh Renderer"), "{error}");
+            .unwrap();
+            assert!(set.models.contains_key("oak.rvetree"));
         });
     }
 

@@ -2,7 +2,7 @@
 
 Parent: [[Index]]
 
-`engine/engine-scene-render/src/model.rs` переносит цвет, маску и данные ветра [[Engine/EngineTree]] в renderer. Растительность тирейна не принимает .rvetree, для деревьев нужен Mesh Renderer.
+`engine/engine-scene-render/src/model.rs` переносит цвет, маску и данные ветра [[Engine/EngineTree]] в renderer. Растительность тирейна принимает .rvetree наравне с FBX.
 
 ## Назначение
 
@@ -30,4 +30,4 @@ Parent: [[Index]]
 
 `particle_emitter_desc` forwards `wind_influence` unchanged; `scene_wind` translates runtime scene wind into the renderer frame contract.
 
-`foliage::prepare_type` выполняет общую CPU-проверку и подготовку PNG, статических FBX и Lit-материалов растительности для runtime и редактора через переданные загрузчики. `FoliageAssets` хранит модели, текстуры, материалы и пути normal maps; GPU upload и освобождение остаются у потребителей. Крейт также зависит от `engine-assets` (без FBX по умолчанию) и `engine-files`.
+`foliage::prepare_type` выполняет общую CPU-проверку и подготовку PNG, статических FBX, `.rvetree` и Lit-материалов растительности для runtime и редактора через переданные загрузчики. `FoliageAssets` хранит модели, текстуры, материалы и пути normal maps; GPU upload и освобождение остаются у потребителей. Крейт также зависит от `engine-assets` (без FBX по умолчанию) и `engine-files`.

@@ -1258,12 +1258,12 @@ fn record_terrain_dependencies(
     }
 
     for foliage in &terrain.desc().foliage_types {
-        for (source, extension) in foliage
+        for (source, extensions) in foliage
             .texture
             .iter()
-            .map(|p| (p, "png"))
-            .chain(foliage.model.iter().map(|p| (p, "fbx")))
-            .chain(foliage.materials.iter().map(|p| (p, "rvemat")))
+            .map(|p| (p, &["png"][..]))
+            .chain(foliage.model.iter().map(|p| (p, &["fbx", "rvetree"][..])))
+            .chain(foliage.materials.iter().map(|p| (p, &["rvemat"][..])))
         {
             let dependency = VirtualPath::parse(source).map_err(|error| {
                 BuildError::input(format!(
@@ -1271,13 +1271,17 @@ fn record_terrain_dependencies(
                     foliage.id
                 ))
             })?;
-            if !extension_is(dependency.as_str(), extension) {
+            if !extensions
+                .iter()
+                .any(|extension| extension_is(dependency.as_str(), extension))
+            {
                 return Err(BuildError::input(format!(
-                    "манифест тирейна /{path}, тип растительности {}: /{dependency} должен иметь расширение .{extension}",
-                    foliage.id
+                    "манифест тирейна /{path}, тип растительности {}: /{dependency} должен иметь расширение .{}",
+                    foliage.id,
+                    extensions.join(" или .")
                 )));
             }
-            if extension == "png" {
+            if extensions == ["png"] {
                 sources
                     .assets
                     .load_texture(&format!("/{dependency}"))

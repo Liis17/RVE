@@ -10,6 +10,7 @@ fn round_trip_defaults_and_legacy() {
         "",
         "kind = \"card\"\ntexture = \"grass.png\"",
         "kind = \"mesh\"\nmodel = \"bush.fbx\"",
+        "kind = \"mesh\"\nmodel = \"/trees/oak.rvetree\"",
     ] {
         let desc = TerrainDesc::from_toml(&source(fields)).unwrap();
         let output = desc.to_toml().unwrap();

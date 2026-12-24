@@ -392,14 +392,14 @@ fn prepare_foliage_type(
         },
         &mut |path| {
             dependencies.borrow_mut().insert(path.to_owned());
-            let model = project.assets.load_model(path).map_err(|e| e.to_string())?;
+            // Recorded before loading: a missing PNG must bring the tree back when it appears.
             if crate::assets_fs::is_tree(path) {
                 let textures = project.assets.model_dependencies(path);
                 dependencies
                     .borrow_mut()
                     .extend(textures.unwrap_or_default());
             }
-            Ok(model)
+            project.assets.load_model(path).map_err(|e| e.to_string())
         },
         &mut |path| {
             dependencies.borrow_mut().insert(path.to_owned());
@@ -5221,6 +5221,66 @@ mod tests {
         .unwrap();
         assert!(loaded.textures.contains_key("textures/shared.png"));
         assert_eq!(log.entries().count(), 1);
+    }
+
+    #[test]
+    fn foliage_trees_load_and_reload_with_their_textures() {
+        let root = std::env::temp_dir().join(format!("rve-foliage-tree-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Assets/trees")).unwrap();
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../examples/demo-game/project.rveproject"
+            ),
+            root.join("project.rveproject"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Assets/trees/oak.rvetree"),
+            "version = 1\nstyle = 'ps1'\n[leaves]\ntexture = '/trees/leaf.png'",
+        )
+        .unwrap();
+        let project = OpenProject::open(&root).unwrap();
+        let mut ty = engine_terrain::TerrainFoliageType::new(0, "Oak");
+        ty.kind = Some(engine_terrain::TerrainFoliageKind::Mesh);
+        ty.model = Some("/trees/oak.rvetree".into());
+        let mut log = ConsoleLog::default();
+        let mut load = || {
+            let mut dependencies = Default::default();
+            let assets =
+                prepare_foliage_type(&project, "a.rveterrain", &ty, &mut log, &mut dependencies);
+            (assets, dependencies)
+        };
+        let changed = |path| AssetChanges {
+            paths: [VirtualPath::parse(path).unwrap()].into_iter().collect(),
+            ..Default::default()
+        };
+        // Without its PNG the type is skipped, but still waits for the file.
+        let (assets, dependencies) = load();
+        assert!(assets.is_none());
+        assert!(foliage_matches_changes(
+            &dependencies,
+            &changed("trees/leaf.png")
+        ));
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../examples/demo-game/Assets/textures/shared.png"
+            ),
+            root.join("Assets/trees/leaf.png"),
+        )
+        .unwrap();
+        let (assets, dependencies) = load();
+        let model = &assets.unwrap().models["trees/oak.rvetree"];
+        assert!(model.meshes.iter().all(|mesh| mesh.tree.is_some()));
+        for path in ["trees/oak.rvetree", "trees/leaf.png"] {
+            assert!(foliage_matches_changes(&dependencies, &changed(path)));
+        }
+        assert!(!foliage_matches_changes(
+            &dependencies,
+            &changed("trees/pine.rvetree")
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

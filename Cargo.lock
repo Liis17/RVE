@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.60.0"
+version = "0.61.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1411,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene-render"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "engine-assets",
  "engine-files",
@@ -4138,7 +4138,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "blake3",
  "engine-assets",

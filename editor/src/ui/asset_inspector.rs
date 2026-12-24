@@ -697,11 +697,18 @@ fn foliage_fields(
             ui.end_row();
             ui.label("Wind Bend");
             let range = 0.0..=4.0;
-            let r = ui.add(
-                egui::DragValue::new(&mut value.wind_bend)
-                    .range(range)
-                    .speed(0.01),
-            );
+            let tree = value
+                .model
+                .as_deref()
+                .is_some_and(crate::assets_fs::is_tree);
+            let r = ui
+                .add_enabled(
+                    !tree,
+                    egui::DragValue::new(&mut value.wind_bend)
+                        .range(range)
+                        .speed(0.01),
+                )
+                .on_disabled_hover_text("A .rvetree bends by its own wind data");
             note_terrain_response(&r, changed, finished);
             ui.end_row();
             ui.label("Random Yaw");
