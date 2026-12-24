@@ -543,6 +543,8 @@ pub(crate) struct Draw {
     pub(crate) layout: vk::PipelineLayout,
     pub(crate) pipelines: [vk::Pipeline; 5],
     pub(crate) vertices: vk::Buffer,
+    /// Wind stream and cull mode of a part drawn by the tree shader.
+    pub(crate) tree: Option<(vk::Buffer, vk::CullModeFlags)>,
     pub(crate) indices: vk::Buffer,
 }
 #[cfg(test)]

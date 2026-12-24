@@ -5,6 +5,9 @@ layout(location=1) in vec3 in_normal;
 layout(location=2) in vec2 in_uv;
 layout(location=3) in vec3 in_color;
 layout(location=16) in vec4 in_tangent;
+#ifdef TREE
+layout(location=4) in vec3 in_tree; // Binding 1: bend, flutter, leaf phase.
+#endif
 layout(set = 0, binding = 0) uniform FrameUniforms {
     mat4 view_projection;
     mat4 inverse_view_projection;
@@ -21,7 +24,17 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 cluster_params;
     mat4 previous_view_projection;
     vec4 render_params;
+#ifdef TREE
+    vec4 water_time;
+    vec4 wind;
+    vec4 wind_time;
+    vec4 previous_wind;
+    vec4 previous_wind_time;
+#endif
 } frame;
+#ifdef TREE
+// TREE_WIND_SHARED
+#endif
 #ifdef LOCAL_SHADOW
 layout(set=0,binding=6,std430) readonly buffer LocalMatrices { mat4 matrices[MAX_LOCAL_SHADOW_LAYERS]; } local_matrices;
 #endif
@@ -48,6 +61,14 @@ void main() {
     vec3 forward = cross(right,up);
     vec3 local = in_position * inst.scale;
     float c=cos(inst.yaw), s=sin(inst.yaw);
+#ifdef TREE
+    // The same model matrix and wind as a Mesh Renderer; the wind bend of the type is not used.
+    mat3 linear=mat3(right,up,forward)*mat3(c,0.0,-s,0.0,1.0,0.0,s,0.0,c)*inst.scale;
+    mat4 model=mat4(vec4(linear[0],0.0),vec4(linear[1],0.0),vec4(linear[2],0.0),vec4(inst.position,1.0));
+    vec4 world=model*vec4(in_position+tree_wind(frame.wind,frame.wind_time,model,in_position,in_tree),1.0);
+    vec4 previous_world=model*vec4(in_position
+        +tree_wind(frame.previous_wind,frame.previous_wind_time,model,in_position,in_tree),1.0);
+#else
     vec3 rotated=vec3(c*local.x+s*local.z,local.y,-s*local.x+c*local.z);
     vec4 world=vec4(inst.position + right*rotated.x + up*rotated.y + forward*rotated.z,1.0);
     vec4 previous_world = world;
@@ -58,6 +79,7 @@ void main() {
     float instance_height = ty.wind_shape.w > 0.0 ? inst.scale / ty.wind_shape.w : 0.0;
     previous_world.xyz += foliage_wind(previous_type, inst.position, (in_position.y-ty.wind_shape.z)*ty.wind_shape.w, instance_height);
     world.xyz += foliage_wind(ty, inst.position, (in_position.y-ty.wind_shape.z)*ty.wind_shape.w, instance_height);
+#endif
     out_current_clip=frame.view_projection*world;
     out_previous_clip=frame.previous_view_projection*previous_world;
 #ifdef SHADOW
@@ -76,7 +98,11 @@ void main() {
     out_uv=in_uv;
     out_color=in_color;
     out_tangent=vec4(rotation*in_tangent.xyz,in_tangent.w);
+#ifdef TREE
+    out_instance_film=vec2(0.0); // Wetness and ripples come from the material.
+#else
     out_instance_film=vec2(1.0);
+#endif
     out_world_position=world.xyz;
     for (int i=0;i<4;i++) out_shadow_clip[i]=frame.shadow_view_projections[i]*world;
     out_distance=length(inst.position-frame.camera_position.xyz);

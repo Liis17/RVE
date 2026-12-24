@@ -420,10 +420,20 @@ mod tests {
     }
 
     fn parse(source: &str, stage: naga::ShaderStage, defines: &[(&str, &str)]) -> naga::Module {
-        let source = source.replace("// TREE_WIND_SHARED", TREE_WIND).replace(
-            "// SCENE_WIND_SHARED",
-            include_str!("../shaders/scene_wind.glsl"),
-        );
+        let source = source
+            .replace(
+                "// FOLIAGE_CARD_SHARED",
+                include_str!("../shaders/foliage_card.glsl"),
+            )
+            .replace(
+                "// FOLIAGE_CARD_LIT",
+                &include_str!("../shaders/mesh.frag").replacen("#version 450", "", 1),
+            )
+            .replace("// TREE_WIND_SHARED", TREE_WIND)
+            .replace(
+                "// SCENE_WIND_SHARED",
+                include_str!("../shaders/scene_wind.glsl"),
+            );
         let mut options = glsl::Options::from(stage);
         options.defines.extend(
             defines
@@ -533,6 +543,119 @@ mod tests {
             bytes[..80],
             material_uniform_bytes(&Material::default())[..80]
         );
+    }
+
+    #[test]
+    fn foliage_tree_shaders_match_the_vertex_streams_and_frame_uniforms() {
+        use terrain_foliage::mesh_gpu::vertex_input;
+        let source = include_str!("../shaders/foliage_mesh.vert");
+        let locations = |tree| {
+            let mut locations = vertex_input(tree)
+                .1
+                .iter()
+                .map(|attribute| attribute.location)
+                .collect::<Vec<_>>();
+            locations.sort_unstable();
+            locations
+        };
+        let layers = MAX_LOCAL_SHADOW_LAYERS.to_string();
+        for shadow in [
+            &[][..],
+            &[("SHADOW", "1")],
+            &[
+                ("SHADOW", "1"),
+                ("LOCAL_SHADOW", "1"),
+                ("MAX_LOCAL_SHADOW_LAYERS", layers.as_str()),
+            ],
+        ] {
+            let tree = parse(
+                source,
+                naga::ShaderStage::Vertex,
+                &[&[("TREE", "1")], shadow].concat(),
+            );
+            assert_eq!(input_locations(&tree), locations(true));
+            for (member, offset) in [
+                ("wind", 184 * 4),
+                ("wind_time", 188 * 4),
+                ("previous_wind", 192 * 4),
+                ("previous_wind_time", FRAME_UNIFORMS_SIZE as u32 - 16),
+            ] {
+                let field = tree.types.iter().find_map(|(_, ty)| match &ty.inner {
+                    naga::TypeInner::Struct { members, .. }
+                        if members
+                            .iter()
+                            .any(|m| m.name.as_deref() == Some("water_time")) =>
+                    {
+                        members.iter().find(|m| m.name.as_deref() == Some(member))
+                    }
+                    _ => None,
+                });
+                assert_eq!(field.unwrap().offset, offset, "{member}");
+            }
+            // Static models neither read the stream nor compile the tree wind.
+            let plain = parse(source, naga::ShaderStage::Vertex, shadow);
+            assert_eq!(input_locations(&plain), locations(false));
+            assert_eq!(uniform_offset(&plain, "water_time"), None);
+            assert!(
+                !plain
+                    .functions
+                    .iter()
+                    .any(|(_, f)| { f.name.as_deref() == Some("tree_wind") })
+            );
+        }
+        let (bindings, attributes) = vertex_input(true);
+        assert_eq!((bindings[1].binding, bindings[1].stride), (1, 12));
+        let stream = attributes.iter().find(|a| a.location == 4).unwrap();
+        assert_eq!((stream.binding, stream.offset), (1, 0));
+        assert_eq!(stream.format, vk::Format::R32G32B32_SFLOAT);
+        // Position comes from one module with an invariant output, so EQUAL depth holds.
+        assert!(source.contains("invariant gl_Position;"));
+    }
+
+    #[test]
+    fn foliage_tree_depth_tests_the_same_alpha_as_colour() {
+        let numbers = [
+            ("CLUSTER_GRID_X", CLUSTER_GRID_X.to_string()),
+            ("CLUSTER_GRID_Y", CLUSTER_GRID_Y.to_string()),
+            ("CLUSTER_GRID_Z", CLUSTER_GRID_Z.to_string()),
+            ("MAX_CLUSTER_LIGHTS", MAX_CLUSTER_LIGHTS.to_string()),
+            (
+                "MAX_LOCAL_SHADOW_LAYERS",
+                MAX_LOCAL_SHADOW_LAYERS.to_string(),
+            ),
+            (
+                "LOCAL_SHADOW_MAP_RESOLUTION",
+                LOCAL_SHADOW_MAP_RESOLUTION.to_string(),
+            ),
+        ];
+        let module = |defines: &[(&'static str, &'static str)]| {
+            let defines = defines
+                .iter()
+                .copied()
+                .chain(numbers.iter().map(|(name, value)| (*name, value.as_str())))
+                .collect::<Vec<_>>();
+            parse(
+                include_str!("../shaders/foliage_mesh.frag"),
+                naga::ShaderStage::Fragment,
+                &defines,
+            )
+        };
+        let has = |module: &naga::Module, function: &str| {
+            module
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some(function))
+        };
+        // Pixelated leaves snap to texel centres: a plain sample would leave holes in colour.
+        let colour = module(&[("TREE", "1")]);
+        let depth = module(&[("TREE", "1"), ("DEPTH_ONLY", "1")]);
+        for (module, outputs) in [(&colour, true), (&depth, false)] {
+            assert!(has(module, "tree_base_sample") && has(module, "foliage_coverage"));
+            assert_eq!(uniform_offset(module, "tree_parameters"), Some(20 * 4));
+            assert_eq!(module.entry_points[0].function.result.is_some(), outputs);
+        }
+        let plain = module(&[("DEPTH_ONLY", "1")]);
+        assert!(!has(&plain, "rve_default_surface"));
     }
 
     #[test]

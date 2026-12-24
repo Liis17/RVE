@@ -22,8 +22,10 @@ layout(location = 12) flat in uint in_terrain_lod;
 layout(location = 13) flat in uint in_terrain_chunk_slot;
 #endif
 
+#ifndef DEPTH_ONLY
 layout(location = 0) out vec4 out_color;
 layout(location = 1) out vec2 out_velocity;
+#endif
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
     mat4 view_projection;
@@ -1091,6 +1093,8 @@ void surface(inout Surface s) { }
 
 // CUSTOM_SURFACE_INSERTION_POINT
 
+// Depth variants keep the surface above and define their own main.
+#ifndef DEPTH_ONLY
 void main() {
 #ifdef FOLIAGE_MESH
     if (!foliage_coverage(1.0, in_foliage_distance, in_foliage_stable_id, in_foliage_type)) discard;
@@ -1363,3 +1367,4 @@ void main() {
     vec2 previous_uv = vec2(previous_ndc.x * 0.5 + 0.5, 0.5 - previous_ndc.y * 0.5);
     out_velocity = previous_uv - current_uv;
 }
+#endif

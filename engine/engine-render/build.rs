@@ -76,6 +76,24 @@ const SHADERS: &[ShaderBuild] = &[
         "foliage_mesh.shadow.local.vert.spv",
     ),
     (
+        "foliage_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("TREE", "1")],
+        "foliage_mesh.tree.vert.spv",
+    ),
+    (
+        "foliage_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("TREE", "1"), ("SHADOW", "1")],
+        "foliage_mesh.tree.shadow.vert.spv",
+    ),
+    (
+        "foliage_mesh.vert",
+        naga::ShaderStage::Vertex,
+        &[("TREE", "1"), ("SHADOW", "1"), ("LOCAL_SHADOW", "1")],
+        "foliage_mesh.tree.shadow.local.vert.spv",
+    ),
+    (
         "foliage_mesh.frag",
         naga::ShaderStage::Fragment,
         &[],
@@ -86,6 +104,18 @@ const SHADERS: &[ShaderBuild] = &[
         naga::ShaderStage::Fragment,
         &[("DEPTH_ONLY", "1")],
         "foliage_mesh.depth.frag.spv",
+    ),
+    (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("TREE", "1")],
+        "foliage_mesh.tree.frag.spv",
+    ),
+    (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("TREE", "1"), ("DEPTH_ONLY", "1")],
+        "foliage_mesh.tree.depth.frag.spv",
     ),
     (
         "foliage_cull_count.comp",

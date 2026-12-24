@@ -1,3 +1,6 @@
+// foliage_card.glsl and tree_wind.glsl both include this file.
+#ifndef SCENE_WIND_INCLUDED
+#define SCENE_WIND_INCLUDED
 uint foliage_hash(uint x) {
     x ^= x >> 16u; x *= 0x7feb352du;
     x ^= x >> 15u; x *= 0x846ca68bu;
@@ -17,3 +20,4 @@ vec3 scene_wind(vec4 wind, vec3 wind_time, vec3 position) {
     float amount = wind.z * (1.0 + wind.w * (2.0*noise-1.0));
     return vec3(wind.x,0.0,wind.y)*amount;
 }
+#endif

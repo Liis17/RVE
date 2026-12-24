@@ -509,7 +509,7 @@ pub(crate) enum PipelineChoice {
 }
 
 /// Буфер данных ветра, если draw рисует встроенный шейдер деревьев.
-fn tree_stream(material: &GpuMaterial, mesh: &MeshBuffers) -> Option<vk::Buffer> {
+pub(crate) fn tree_stream(material: &GpuMaterial, mesh: &MeshBuffers) -> Option<vk::Buffer> {
     tree::uses_tree_shader(material.tree, material.shader, mesh.tree.is_some())
         .then(|| mesh.tree.as_ref().map(|buffer| buffer.buffer))
         .flatten()
@@ -917,6 +917,10 @@ fn record_foliage_draws(
                 }],
             );
             device.cmd_bind_vertex_buffers(command, 0, &[draw.vertices], &[0]);
+            if let Some((stream, cull_mode)) = draw.tree {
+                device.cmd_bind_vertex_buffers(command, 1, &[stream], &[0]);
+                device.cmd_set_cull_mode(command, cull_mode);
+            }
             device.cmd_bind_index_buffer(command, draw.indices, 0, vk::IndexType::UINT32);
             device.cmd_bind_descriptor_sets(
                 command,

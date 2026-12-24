@@ -749,6 +749,7 @@ impl Renderer {
                                 layout: cards.layout.unwrap(),
                                 pipelines: cards.pipelines.as_slice().try_into().unwrap(),
                                 vertices: cards.geometry[0].buffer,
+                                tree: None,
                                 indices: cards.geometry[1].buffer,
                             });
                         }
@@ -764,6 +765,12 @@ impl Renderer {
                                     *mesh,
                                     *material,
                                 )?;
+                                let tree = tree_stream(material, mesh);
+                                let pipelines = if tree.is_some() {
+                                    &meshes.tree_pipelines
+                                } else {
+                                    &meshes.pipelines
+                                };
                                 view_draws.foliage.push(terrain_foliage::card_gpu::Draw {
                                     type_id: ty.id,
                                     casts_shadow: ty.casts_shadow,
@@ -775,8 +782,15 @@ impl Renderer {
                                     part_count: resource.foliage_parts.len(),
                                     command_index,
                                     layout: meshes.layout.unwrap(),
-                                    pipelines: meshes.pipelines.as_slice().try_into().unwrap(),
+                                    pipelines: pipelines.as_slice().try_into().unwrap(),
                                     vertices: mesh.vertex_buffer.buffer,
+                                    tree: tree.map(|stream| {
+                                        let (cull_mode, _) = draw_rasterization_state(
+                                            material.double_sided,
+                                            &IDENTITY_MATRIX,
+                                        );
+                                        (stream, cull_mode)
+                                    }),
                                     indices: mesh.index_buffer.buffer,
                                 });
                                 command_index += 1;
@@ -1314,6 +1328,9 @@ impl Renderer {
         }
         let mut foliage_types = desc.foliage_types.clone();
         let foliage_parts = terrain_foliage::mesh::resolve(self, &mut foliage_types);
+        if terrain_foliage::mesh::has_tree_parts(self, &foliage_types) {
+            self.ensure_foliage_tree_pipelines()?;
+        }
         let resource = TerrainResource {
             _card_materials: terrain_foliage::card_gpu::materials(self, &desc.foliage_types)?,
             _descriptor_pool: descriptor_pool,
