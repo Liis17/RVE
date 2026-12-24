@@ -2,7 +2,7 @@ use crate::{Error, guard, osm_source::attributes, projection::Crs};
 use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -370,8 +370,13 @@ fn check_metadata(xml: &str) -> Result<(), Error> {
         let text = match event {
             Event::Start(e) | Event::Empty(e) => {
                 let mut role = String::new();
+                // The parser would compare every pair of names.
+                let mut names = HashSet::new();
                 for attribute in attributes(&e) {
                     let (key, value) = attribute.map_err(|e| invalid(&e))?;
+                    if !names.insert(key.to_ascii_lowercase()) {
+                        return Err(invalid(&"duplicate attribute"));
+                    }
                     if key.eq_ignore_ascii_case(b"role") {
                         role = value.trim().to_ascii_lowercase();
                     }
@@ -479,6 +484,8 @@ mod tests {
             "<Item role='unittype",
             "<Item role=unittype>m</Item>",
             "<Item role>m</Item>",
+            "<Item role='unittype' role='ignored'>ft</Item>",
+            "<Item role='scale' name='SCALE' role='ignored'>0.1</Item>",
             "<Item role='&none;'>m</Item>",
             "<Item role='unittype'>&none;</Item>",
             "<Item role='unittype'>&#xFFFFFFFF;</Item>",
