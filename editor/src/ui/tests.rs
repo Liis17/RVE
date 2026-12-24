@@ -5817,8 +5817,10 @@ fn foliage_manifest_edits_validate_rebuild_and_group_history() {
     h.scene_mut()
         .set_terrain_manifest_by_path(path, desc.clone(), None)
         .unwrap();
+    desc.foliage_types[0].billboard_distance = 40.0;
     asset_inspector::set_foliage_kind(&mut desc.foliage_types[0], None);
     assert!(desc.foliage_types[0].model.is_none());
+    assert_eq!(desc.foliage_types[0].billboard_distance, 0.0);
     assert!(desc.foliage_types[0].materials.is_empty());
     h.scene_mut()
         .set_terrain_manifest_by_path(path, desc, None)

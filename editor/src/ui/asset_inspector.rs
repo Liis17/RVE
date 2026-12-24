@@ -593,6 +593,7 @@ pub(super) fn set_foliage_kind(
     value.texture = None;
     value.model = None;
     value.materials.clear();
+    value.billboard_distance = 0.0;
     value.alpha_cutoff = 0.5;
     value.width = 1.0;
     value.height = 1.0;
@@ -609,6 +610,7 @@ fn foliage_fields(
     discrete: &mut bool,
 ) {
     use engine_terrain::TerrainFoliageKind::{Card, Mesh};
+    use engine_terrain::default_billboard_distance;
     let before = value.kind;
     egui::ComboBox::from_id_salt("kind")
         .selected_text(match value.kind {
@@ -695,6 +697,21 @@ fn foliage_fields(
             );
             note_terrain_response(&r, changed, finished);
             ui.end_row();
+            if value.kind == Some(Mesh) {
+                ui.label("Billboard Distance");
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut value.billboard_distance)
+                            .range(0.0..=2000.0)
+                            .speed(0.1),
+                    )
+                    .on_hover_text(
+                        "Farther instances are drawn as two crossed pictures of the model. \
+                         0 or a value from Max Distance on turns them off",
+                    );
+                note_terrain_response(&r, changed, finished);
+                ui.end_row();
+            }
             ui.label("Wind Bend");
             let range = 0.0..=4.0;
             let tree = value
@@ -749,6 +766,7 @@ fn foliage_fields(
                 note_terrain_response(&r, changed, finished);
                 ui.end_row();
             }
+            let default_distance = default_billboard_distance(value.model.as_deref());
             let target = match value.kind {
                 Some(Card) => Some(("Texture", AssetKind::Texture, &mut value.texture)),
                 Some(Mesh) => Some(("Model", AssetKind::Model, &mut value.model)),
@@ -763,6 +781,10 @@ fn foliage_fields(
                     &state.assets_of_kind(kind),
                 ) {
                     *target = Some(selected);
+                    if value.kind == Some(Mesh) && value.billboard_distance == default_distance {
+                        value.billboard_distance =
+                            default_billboard_distance(value.model.as_deref());
+                    }
                     *changed = true;
                     *discrete = true;
                 }
