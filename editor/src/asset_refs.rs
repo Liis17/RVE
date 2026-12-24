@@ -113,28 +113,30 @@ fn generator_references(
     let mut document = text
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| error.to_string())?;
-    let mut count = 0;
-    if document
+    let heightmap = document
         .get("base")
         .and_then(|base| base.get("kind"))
         .and_then(toml_edit::Item::as_str)
-        == Some("heightmap")
-        && let Some(value) = document
-            .get_mut("base")
-            .and_then(|base| base.get_mut("path"))
+        == Some("heightmap");
+    let mut count = 0;
+    for section in heightmap.then_some("base").into_iter().chain(["geo"]) {
+        if let Some(value) = document
+            .get_mut(section)
+            .and_then(|section| section.get_mut("path"))
             .and_then(toml_edit::Item::as_value_mut)
-        && let Some(path) = value.as_str()
-        && let Some(mapped) = if path.starts_with('/') {
-            remap.map(path)
-        } else {
-            remap.map_asset_path(path)
-        }
-    {
-        count = 1;
-        if replace {
-            let decor = value.decor().clone();
-            *value = mapped.into();
-            *value.decor_mut() = decor;
+            && let Some(path) = value.as_str()
+            && let Some(mapped) = if path.starts_with('/') {
+                remap.map(path)
+            } else {
+                remap.map_asset_path(path)
+            }
+        {
+            count += 1;
+            if replace {
+                let decor = value.decor().clone();
+                *value = mapped.into();
+                *value.decor_mut() = decor;
+            }
         }
     }
     let text_out = document.to_string();
@@ -153,21 +155,18 @@ pub(crate) fn is_generator(path: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("rveterraingen"))
 }
 
-fn count_terrain_layer_references(text: &str, remap: &PathRemap) -> Result<usize, String> {
+fn count_terrain_references(text: &str, remap: &PathRemap) -> Result<usize, String> {
     let mut document = text
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| error.to_string())?;
-    Ok(rewrite_terrain_layer_paths(&mut document, remap, false))
+    Ok(rewrite_terrain_paths(&mut document, remap, false))
 }
 
-fn rewrite_terrain_layer_references(
-    text: &str,
-    remap: &PathRemap,
-) -> Result<Option<String>, String> {
+fn rewrite_terrain_references(text: &str, remap: &PathRemap) -> Result<Option<String>, String> {
     let mut document = text
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| error.to_string())?;
-    if rewrite_terrain_layer_paths(&mut document, remap, true) == 0 {
+    if rewrite_terrain_paths(&mut document, remap, true) == 0 {
         return Ok(None);
     }
     let rewritten = document.to_string();
@@ -178,40 +177,34 @@ fn rewrite_terrain_layer_references(
     }))
 }
 
-fn rewrite_terrain_layer_paths(
+/// Карты слоёв и ресурсы типов растительности манифеста.
+fn rewrite_terrain_paths(
     document: &mut toml_edit::DocumentMut,
     remap: &PathRemap,
     replace: bool,
 ) -> usize {
-    let Some(layers) = document
-        .as_table_mut()
-        .get_mut("layers")
-        .and_then(toml_edit::Item::as_array_of_tables_mut)
-    else {
-        return 0;
-    };
     let mut count = 0;
-    for layer in layers.iter_mut() {
-        for key in ["albedo", "normal", "height"] {
-            let Some(value) = layer.get_mut(key).and_then(toml_edit::Item::as_value_mut) else {
-                continue;
-            };
-            let Some(path) = value.as_str() else {
-                continue;
-            };
-            let mapped = if path.starts_with('/') {
-                remap.map(path)
-            } else {
-                remap.map_asset_path(path)
-            };
-            let Some(mapped) = mapped else {
-                continue;
-            };
-            count += 1;
-            if replace {
-                let decor = value.decor().clone();
-                *value = mapped.into();
-                *value.decor_mut() = decor;
+    for (section, keys) in [
+        ("layers", ["albedo", "normal", "height"]),
+        ("foliage_types", ["texture", "model", "materials"]),
+    ] {
+        let Some(entries) = document
+            .get_mut(section)
+            .and_then(toml_edit::Item::as_array_of_tables_mut)
+        else {
+            continue;
+        };
+        for entry in entries.iter_mut() {
+            for key in keys {
+                match entry.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+                    Some(toml_edit::Value::Array(paths)) => {
+                        for path in paths.iter_mut() {
+                            count += usize::from(remap_path(path, remap, replace));
+                        }
+                    }
+                    Some(path) => count += usize::from(remap_path(path, remap, replace)),
+                    None => {}
+                }
             }
         }
     }
@@ -262,7 +255,7 @@ pub fn scan(project_root: &Path, assets: &AssetsDir, remap: &PathRemap) -> ScanR
             .map_err(|error| error.to_string())
             .and_then(|text| match &source {
                 ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
-                    count_terrain_layer_references(&text, remap)
+                    count_terrain_references(&text, remap)
                 }
                 ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Material => {
                     let (_, count) = rewrite_material(&text, remap, false)?;
@@ -645,7 +638,7 @@ fn rewrite_source(
 ) -> Result<Option<String>, String> {
     Ok(match source {
         ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
-            rewrite_terrain_layer_references(original, remap)?
+            rewrite_terrain_references(original, remap)?
         }
         ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Material => {
             let (text, count) = rewrite_material(original, remap, true)?;
@@ -759,6 +752,26 @@ mod tests {
             assert_eq!(
                 project.read("Assets/Island.rveterraingen"),
                 text.replace("old.png", "new.png")
+            );
+        }
+        let text = "[geo]\npath = \"maps/area.rvegeo\" # source\nscale = 0.5\n\n[base]\nkind = \"heightmap\"\npath = \"/maps/height.png\"\nmin_height = 0.0\nmax_height = 10.0\n";
+        for (from, to, count) in [
+            ("maps/area.rvegeo", "maps/new.rvegeo", 1),
+            ("maps", "real", 2),
+        ] {
+            let project = TempProject::new();
+            project.write("Assets/Island.rveterraingen", text);
+            project.write("Assets/maps/area.rvegeo", "area");
+            project.write("Assets/maps/height.png", "image");
+            let assets = project.assets();
+            let found = scan(&project.0, &assets, &PathRemap::new(from, to));
+            assert_eq!(found.references[0].count, count);
+            let name = to.rsplit('/').next().unwrap();
+            rename_with_references(&project.0, &assets, from, name, &found.references, true)
+                .unwrap();
+            assert_eq!(
+                project.read("Assets/Island.rveterraingen"),
+                text.replace(from, to)
             );
         }
         let remap = PathRemap::new("old.png", "new.png");
@@ -938,6 +951,83 @@ mod tests {
         );
         assert_eq!(delete_references.references.len(), 2);
         assert!(delete_references.errors.is_empty());
+    }
+
+    #[test]
+    fn terrain_foliage_resources_are_references_and_follow_renames() {
+        let project = TempProject::new();
+        let assets = project.assets();
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0,
+            "Ground",
+            "/ground.png",
+        )]);
+        let mesh = Some(engine_terrain::TerrainFoliageKind::Mesh);
+        for (id, model) in ["/trees/oak.rvetree", "trees/oak.rvetree"]
+            .iter()
+            .enumerate()
+        {
+            let mut ty =
+                engine_terrain::TerrainFoliageType::with_kind(id as u8, format!("Oak {id}"), mesh);
+            ty.model = Some((*model).to_owned());
+            ty.materials = vec!["/trees/bark.rvemat".into(), "/trees/leaf.rvemat".into()];
+            desc.foliage_types.push(ty);
+        }
+        let mut grass = engine_terrain::TerrainFoliageType::with_kind(
+            2,
+            "Grass",
+            Some(engine_terrain::TerrainFoliageKind::Card),
+        );
+        grass.texture = Some("/trees/grass.png".into());
+        desc.foliage_types.push(grass);
+        project.write("Assets/World.rveterrain", &desc.to_toml().unwrap());
+        project.write("Assets/trees/oak.rvetree", "version = 1");
+
+        let remap = PathRemap::new("trees/oak.rvetree", "trees/elm.rvetree");
+        let found = scan(&project.0, &assets, &remap);
+        assert!(found.errors.is_empty());
+        assert_eq!(found.references.len(), 1);
+        assert_eq!(found.references[0].count, 2);
+        rename_with_references(
+            &project.0,
+            &assets,
+            "trees/oak.rvetree",
+            "elm.rvetree",
+            &found.references,
+            true,
+        )
+        .unwrap();
+        let read = || {
+            engine_terrain::TerrainDesc::from_toml(&project.read("Assets/World.rveterrain"))
+                .unwrap()
+                .foliage_types
+        };
+        let types = read();
+        assert_eq!(types[0].model.as_deref(), Some("/trees/elm.rvetree"));
+        assert_eq!(types[1].model.as_deref(), Some("trees/elm.rvetree"));
+
+        // Открытый тирейн в памяти следует тем же правилам, что и файл.
+        assert!(crate::terrain_edit::remap_terrain_desc_paths(
+            &mut desc, &remap
+        ));
+        assert_eq!(desc.foliage_types, types);
+
+        // Папка: материалы частей и PNG карточки.
+        let folder = PathRemap::new("trees", "forest");
+        assert_eq!(
+            scan(&project.0, &assets, &folder).references[0].count,
+            2 + 4 + 1
+        );
+        let text = project.read("Assets/World.rveterrain");
+        let moved = rewrite_terrain_references(&text, &folder).unwrap().unwrap();
+        assert!(!moved.contains("trees/"), "{moved}");
+        assert!(crate::terrain_edit::remap_terrain_desc_paths(
+            &mut desc, &folder
+        ));
+        assert_eq!(
+            engine_terrain::TerrainDesc::from_toml(&moved).unwrap(),
+            desc
+        );
     }
 
     #[test]

@@ -249,6 +249,35 @@ impl Renderer {
         Ok(TextureId(self.textures.len() - 1))
     }
 
+    /// Uploads an sRGB colour texture whose mip levels were built by the caller: tightly packed
+    /// RGBA8 levels, base first, down to one texel. Alpha is linear. A batch submission error is
+    /// reported as in `create_texture`.
+    pub fn create_color_texture_from_mips(
+        &mut self,
+        width: u32,
+        height: u32,
+        levels: &[u8],
+    ) -> Result<TextureId, RenderError> {
+        validate_texture_extent(width, height, self.max_texture_size)?;
+        let mip_levels = mip_level_count(width, height);
+        validate_mip_chain(width, height, levels.len())?;
+        let (image, upload_serial) = self.upload_image(
+            texture_format(TextureColorSpace::Srgb),
+            mip_levels,
+            width,
+            height,
+            levels,
+            // The role of data that already holds every level.
+            TextureRole::Normal,
+        )?;
+        self.textures.push(Some(Arc::new(Texture {
+            image,
+            color_space: TextureColorSpace::Srgb,
+            upload_serial,
+        })));
+        Ok(TextureId(self.textures.len() - 1))
+    }
+
     /// Uploads an equirectangular Radiance image or procedural sky and precomputes its IBL maps.
     pub fn create_environment(
         &mut self,

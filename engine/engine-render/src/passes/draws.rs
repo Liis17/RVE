@@ -509,7 +509,7 @@ pub(crate) enum PipelineChoice {
 }
 
 /// Буфер данных ветра, если draw рисует встроенный шейдер деревьев.
-fn tree_stream(material: &GpuMaterial, mesh: &MeshBuffers) -> Option<vk::Buffer> {
+pub(crate) fn tree_stream(material: &GpuMaterial, mesh: &MeshBuffers) -> Option<vk::Buffer> {
     tree::uses_tree_shader(material.tree, material.shader, mesh.tree.is_some())
         .then(|| mesh.tree.as_ref().map(|buffer| buffer.buffer))
         .flatten()
@@ -873,7 +873,7 @@ fn record_foliage_draws(
 ) {
     use terrain_foliage::{
         card,
-        card_gpu::{Variant, draw_route, select},
+        card_gpu::{Variant, draw_route, draws_part, select},
     };
     let variant = select(pass, prepass, false);
     let pipeline_index = match variant {
@@ -884,6 +884,9 @@ fn record_foliage_draws(
         Variant::Local => 4,
     };
     for draw in &terrain.foliage {
+        if !draws_part(pass, layer, &draw.cascades) {
+            continue;
+        }
         let Some((list, shadow_layer)) = draw_route(
             pass,
             true,
@@ -894,7 +897,12 @@ fn record_foliage_draws(
         ) else {
             continue;
         };
-        let pair = list * 256 + draw.type_id as usize;
+        let far = if draw.far {
+            terrain_foliage::cull::FAR_RANGE
+        } else {
+            0
+        };
+        let pair = far + list * 256 + draw.type_id as usize;
         let push = card::PushConstants {
             pass_index: shadow_layer as u32,
             type_id: draw.type_id as u32,
@@ -917,6 +925,12 @@ fn record_foliage_draws(
                 }],
             );
             device.cmd_bind_vertex_buffers(command, 0, &[draw.vertices], &[0]);
+            if let Some(stream) = draw.tree {
+                device.cmd_bind_vertex_buffers(command, 1, &[stream], &[0]);
+            }
+            if let Some(cull_mode) = draw.cull_mode {
+                device.cmd_set_cull_mode(command, cull_mode);
+            }
             device.cmd_bind_index_buffer(command, draw.indices, 0, vk::IndexType::UINT32);
             device.cmd_bind_descriptor_sets(
                 command,

@@ -43,6 +43,8 @@ objc2-app-kit = { version = "=0.2.2", default-features = false, features = ["std
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGSession"] }
 objc2 = { version = "=0.5.3", default-features = false, features = ["std"] }
 objc2-foundation = { version = "=0.2.2", default-features = false, features = ["std", "NSThread", "NSString", "NSURL", "NSError", "NSValue", "NSGeometry", "NSObjCRuntime"] }
+osmpbf = "=0.3.8"
+quick-xml = "=0.41.0"
 png = "=0.18.1"
 # Конвертация JPG, EXR и других растровых форматов в PNG в редакторе.
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "exr", "tga", "bmp", "tiff"] }
@@ -56,6 +58,7 @@ sha2 = "=0.10.9"
 sysinfo = { version = "=0.39.6", default-features = false, features = ["system"] }
 toml = "=0.8.23"
 toml_edit = "=0.22.27"
+tiff = { version = "=0.11.3", default-features = false, features = ["deflate", "lzw"] }
 tiny_http = "=0.12.0"
 ufbx = "=0.11.5"
 windows = { version = "=0.62.2", default-features = false, features = ["std", "Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }

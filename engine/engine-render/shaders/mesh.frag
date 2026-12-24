@@ -22,8 +22,10 @@ layout(location = 12) flat in uint in_terrain_lod;
 layout(location = 13) flat in uint in_terrain_chunk_slot;
 #endif
 
+#ifndef DEPTH_ONLY
 layout(location = 0) out vec4 out_color;
 layout(location = 1) out vec2 out_velocity;
+#endif
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
     mat4 view_projection;
@@ -183,7 +185,7 @@ layout(push_constant) uniform TerrainPushConstants {
     vec4 origin_cell_size;
     vec4 height_lod_camera_shadow;
 } terrain_push;
-#else
+#elif !defined(BILLBOARD_TRANSITION) // which reads the push block of foliage
 // params.x — уровень LOD для отладочного вида; одинаков у всех экземпляров вызова.
 layout(push_constant) uniform PushConstants {
     uvec4 params;
@@ -373,6 +375,46 @@ uint point_shadow_face_index(vec3 direction) {
     return direction.z >= 0.0 ? 4u : 5u;
 }
 
+#ifdef BILLBOARD_TRANSITION
+layout(location=15) flat in vec4 in_crown;
+// Share of the light left after one crown radius of leaves is exp(-CROWN_DENSITY).
+const float CROWN_DENSITY = 0.1;
+// Light that the leaves of a crown take from each other where it falls along the surface.
+const float LEAF_SHADE = 0.2;
+struct Crown { vec3 center; vec3 extent; };
+// The crown is an ellipsoid as high as the tree.
+Crown billboard_crown() {
+    CardType ty = card_types.values[card_push.type_id];
+    float scale = in_crown.w / ty.shape.x;
+    float half_height = ty.wind_shape.w > 0.0 ? 0.5 * scale / ty.wind_shape.w : in_crown.w;
+    return Crown(in_crown.xyz + vec3(0.0, scale * ty.wind_shape.z + half_height, 0.0),
+        vec3(in_crown.w, half_height, in_crown.w));
+}
+// Distance from a point to the edge of the crown or of one `size` times larger; zero outside.
+float crown_exit(Crown crown, vec3 position, vec3 direction, float size) {
+    vec3 from = (position - crown.center) / crown.extent;
+    vec3 step = direction / crown.extent;
+    float a = dot(step, step);
+    float b = dot(from, step);
+    float inside = b * b - a * (dot(from, from) - size * size);
+    return inside > 0.0 ? max((sqrt(inside) - b) / a, 0.0) : 0.0;
+}
+// The planes of a billboard must not cast hard shadows on each other, so they read shadow maps
+// where the ray to the light has left the whole tree: x is the way there. Other trees so close
+// lose their shadow on it. Instead y is the light that the leaves let through to the surface
+// shown by the picture, which bulges from the plane towards the viewer.
+vec2 crown_shadow(vec3 to_light) {
+    if (card_push.list_offset < FAR_RANGE) return vec2(0.0, 1.0);
+    Crown crown = billboard_crown();
+    vec3 view = normalize(frame.camera_position.xyz - in_world_position);
+    vec3 surface = in_world_position + view * crown_exit(crown, in_world_position, view, 1.0);
+    vec3 outward = normalize((surface - crown.center) / (crown.extent * crown.extent));
+    float leaves = 1.0 - LEAF_SHADE * smoothstep(0.0, 0.25, 1.0 - dot(outward, to_light));
+    return vec2(crown_exit(crown, in_world_position, to_light, 1.5),
+        leaves * exp(-CROWN_DENSITY * crown_exit(crown, surface, to_light, 1.0) / in_crown.w));
+}
+#endif
+
 float local_shadow_visibility(LocalLightData light, vec3 geometric_normal, vec3 to_light) {
     if (light.shadow_params.z == 0u || light.shadow_params.x >= uint(MAX_LOCAL_SHADOW_LAYERS)) {
         return 1.0;
@@ -386,8 +428,15 @@ float local_shadow_visibility(LocalLightData light, vec3 geometric_normal, vec3 
     if (layer >= uint(MAX_LOCAL_SHADOW_LAYERS)) {
         return 1.0;
     }
+#ifdef BILLBOARD_TRANSITION
+    vec2 crown = crown_shadow(to_light);
+    float light_distance = distance(in_world_position, light.position_range.xyz);
+    vec4 shadow_clip = local_shadow_matrix_buffer.matrices[layer]
+        * vec4(in_world_position + to_light * min(crown.x, 0.9 * light_distance), 1.0);
+#else
     vec4 shadow_clip = local_shadow_matrix_buffer.matrices[layer]
         * vec4(in_world_position, 1.0);
+#endif
     if (shadow_clip.w <= 0.0) {
         return 1.0;
     }
@@ -409,6 +458,9 @@ float local_shadow_visibility(LocalLightData light, vec3 geometric_normal, vec3 
             );
         }
     }
+#ifdef BILLBOARD_TRANSITION
+    visibility *= crown.y;
+#endif
     return visibility / 9.0;
 }
 
@@ -1044,8 +1096,18 @@ Surface rve_default_surface() {
     if (!gl_FrontFacing) {
         geometric_normal = -geometric_normal;
     }
+#ifdef BILLBOARD_TRANSITION
+    // The picture seen from behind is the mirrored model: only the depth of its normal turns.
+    bool billboard_back = card_push.list_offset >= FAR_RANGE && !gl_FrontFacing;
+    if (billboard_back) {
+        normal = reflect(-normal, geometric_normal);
+    }
+#endif
 #ifdef TREE
     // Leaves share the normal of the crown on both sides: undo the back-face flips above.
+#ifdef BILLBOARD_TRANSITION
+    if (!billboard_back)
+#endif
     if (material.tree_parameters.x > 0.5 && !gl_FrontFacing) {
         normal = -normal;
         geometric_normal = -geometric_normal;
@@ -1091,6 +1153,8 @@ void surface(inout Surface s) { }
 
 // CUSTOM_SURFACE_INSERTION_POINT
 
+// Depth variants keep the surface above and define their own main.
+#ifndef DEPTH_ONLY
 void main() {
 #ifdef FOLIAGE_MESH
     if (!foliage_coverage(1.0, in_foliage_distance, in_foliage_stable_id, in_foliage_type)) discard;
@@ -1176,6 +1240,9 @@ void main() {
 #ifdef TERRAIN
         vec3 color = lod_color(in_terrain_lod)
             * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
+#elif defined(BILLBOARD_TRANSITION)
+        vec3 color = lod_color(uint(card_push.list_offset >= FAR_RANGE))
+            * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
 #else
         vec3 color = lod_color(push_constants.params.x)
             * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
@@ -1187,8 +1254,16 @@ void main() {
     float shadow = 1.0;
     int selected_cascade = -1;
     if (frame.shadow_params.x > 0.5) {
+#ifdef BILLBOARD_TRANSITION
+        vec2 crown = crown_shadow(directional_light);
+#endif
         for (int cascade = 0; cascade < int(frame.shadow_params.z); ++cascade) {
             vec4 light_clip = in_shadow_clip[cascade];
+#ifdef BILLBOARD_TRANSITION
+            // A step along the light of an orthographic cascade changes only the depth.
+            light_clip.z = max(light_clip.z + (frame.shadow_view_projections[cascade]
+                * vec4(directional_light * crown.x, 0.0)).z, 0.0);
+#endif
             if (light_clip.w == 0.0) {
                 continue;
             }
@@ -1214,6 +1289,9 @@ void main() {
             shadow = cascade_shadow / 9.0;
             break;
         }
+#ifdef BILLBOARD_TRANSITION
+        shadow *= crown.y;
+#endif
     }
 
     vec3 direct = direct_brdf(
@@ -1363,3 +1441,4 @@ void main() {
     vec2 previous_uv = vec2(previous_ndc.x * 0.5 + 0.5, 0.5 - previous_ndc.y * 0.5);
     out_velocity = previous_uv - current_uv;
 }
+#endif

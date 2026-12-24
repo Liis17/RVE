@@ -1,6 +1,6 @@
 [package]
 name = "engine-terrain-gen"
-version = "0.1.0"
+version = "0.2.1"
 edition.workspace = true
 license.workspace = true
 
@@ -10,3 +10,4 @@ engine-files = { path = "../engine-files" }
 serde.workspace = true
 toml.workspace = true
 png.workspace = true
+zstd.workspace = true

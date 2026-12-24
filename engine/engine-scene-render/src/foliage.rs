@@ -35,14 +35,6 @@ pub fn prepare_type(
             let path = VirtualPath::parse(ty.model.as_deref().ok_or("missing foliage model")?)
                 .map_err(|error| error.to_string())?;
             let path = path.as_str();
-            if path
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("rvetree"))
-            {
-                return Err(format!(
-                    "{path}: use a Mesh Renderer for .rvetree, terrain foliage requires FBX"
-                ));
-            }
             let model = match set.models.get(path) {
                 Some(model) => model.clone(),
                 None => load_model(path)?,
@@ -85,6 +77,96 @@ pub fn prepare_type(
             }
             set.models.insert(path.into(), model);
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_assets::{ModelMaterial, ModelMesh, ModelTreeVertex, ModelVertex};
+
+    fn tree_type() -> TerrainFoliageType {
+        let mut ty = TerrainFoliageType::new(3, "Oak");
+        ty.kind = Some(TerrainFoliageKind::Mesh);
+        ty.model = Some("/trees/oak.RVETREE".into());
+        ty
+    }
+
+    fn tree_model() -> Model {
+        let mesh = ModelMesh {
+            vertices: vec![ModelVertex {
+                position: [0.0; 3],
+                normal: [0.0, 1.0, 0.0],
+                uv: [0.0; 2],
+                tangent: [0.0; 4],
+            }],
+            indices: vec![0, 0, 0],
+            material: ModelMaterial::default(),
+            skin: None,
+            tree: Some(vec![ModelTreeVertex {
+                color: [0.4, 0.8, 0.2],
+                bend: 0.5,
+                flutter: 0.1,
+                phase: 0.25,
+            }]),
+        };
+        let mut leaves = mesh.clone();
+        leaves.material.alpha_mode = ModelAlphaMode::Mask { cutoff: 0.5 };
+        Model {
+            meshes: vec![mesh, leaves],
+            textures: vec![],
+            skeleton: None,
+            animations: vec![],
+        }
+    }
+
+    fn prepare(ty: &TerrainFoliageType, model: &Model, material: &str) -> Result<Model, String> {
+        let mut set = FoliageAssets::default();
+        let result = prepare_type(
+            ty,
+            &mut set,
+            &mut |_| Ok(material.into()),
+            &mut |path| {
+                assert_eq!(path, "trees/oak.RVETREE");
+                Ok(model.clone())
+            },
+            &mut |_| unreachable!(),
+        );
+        result.map(|()| set.models.remove("trees/oak.RVETREE").unwrap())
+    }
+
+    #[test]
+    fn generated_trees_are_prepared_with_their_wind_data() {
+        let model = tree_model();
+        assert_eq!(prepare(&tree_type(), &model, "").unwrap(), model);
+        // A Lit override replaces the look; the wind data stays in the model.
+        let mut ty = tree_type();
+        ty.materials = vec!["/bark.rvemat".into()];
+        assert_eq!(prepare(&ty, &model, "").unwrap(), model);
+    }
+
+    #[test]
+    fn generated_trees_follow_the_limits_of_other_meshes() {
+        let mut skinned = tree_model();
+        skinned.skeleton = Some(Default::default());
+        assert_eq!(
+            prepare(&tree_type(), &skinned, "").unwrap_err(),
+            "skinned foliage is unsupported"
+        );
+        let mut blend = tree_model();
+        blend.meshes[1].material.alpha_mode = ModelAlphaMode::Blend;
+        assert_eq!(
+            prepare(&tree_type(), &blend, "").unwrap_err(),
+            "Blend foliage is unsupported"
+        );
+        let mut ty = tree_type();
+        ty.materials = vec!["/leaves.rvemat".into()];
+        for material in ["shader = '/wave.rveshader'", "alpha_mode = 'blend'"] {
+            assert_eq!(
+                prepare(&ty, &tree_model(), material).unwrap_err(),
+                "leaves.rvemat: only standard Lit Opaque/Mask foliage is supported"
+            );
         }
     }
 }

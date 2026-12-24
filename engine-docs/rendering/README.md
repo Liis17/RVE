@@ -8,7 +8,7 @@ The renderer selects visible geometry and levels of detail, prepares shadows and
 
 ## Reference
 
-- [Tree models](trees.md) covers tree files, geometry, textures and wind.
+- [Tree models](trees.md) covers tree files, geometry, textures, wind, forests in terrain foliage and their performance.
 - [Renderer settings](renderer-settings.md) covers GPU requirements, presentation, Reflex, render scale, AA, FSR and DLSS.
 - [Cameras](cameras.md) covers projection, asset selection, cursor flags and runtime effects.
 - [Lighting and environment](lighting-and-environment.md) covers light types, shadow budgets, sky and HDR lighting.

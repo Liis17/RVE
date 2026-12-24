@@ -104,14 +104,22 @@ pub(crate) fn remap_generator(
     state: &mut GeneratorState,
     remap: &crate::asset_refs::PathRemap,
 ) -> bool {
-    if let GeneratorState::Loaded(settings) = state
-        && let engine_terrain_gen::BaseSettings::Heightmap(base) = &mut settings.base
-        && let Some(mapped) = remap.map_asset_path(base.path.as_str())
-    {
-        base.path = VirtualPath::parse(&mapped).expect("remapped virtual path");
-        return true;
+    let GeneratorState::Loaded(settings) = state else {
+        return false;
+    };
+    let heightmap = match &mut settings.base {
+        engine_terrain_gen::BaseSettings::Heightmap(base) => Some(&mut base.path),
+        _ => None,
+    };
+    let geo = settings.geo.as_mut().map(|geo| &mut geo.path);
+    let mut changed = false;
+    for path in heightmap.into_iter().chain(geo) {
+        if let Some(mapped) = remap.map_asset_path(path.as_str()) {
+            *path = VirtualPath::parse(&mapped).expect("remapped virtual path");
+            changed = true;
+        }
     }
-    false
+    changed
 }
 
 /// Immutable encoded chunks; manifests stay separate so reference remaps need no decoding.
@@ -1124,18 +1132,28 @@ pub(crate) fn remap_terrain_desc_paths(
 ) -> bool {
     let mut changed = false;
     for layer in &mut desc.layers {
-        changed |= remap_terrain_layer_path(remap, &mut layer.albedo);
+        changed |= remap_terrain_path(remap, &mut layer.albedo);
         if let Some(path) = &mut layer.normal {
-            changed |= remap_terrain_layer_path(remap, path);
+            changed |= remap_terrain_path(remap, path);
         }
         if let Some(path) = &mut layer.height {
-            changed |= remap_terrain_layer_path(remap, path);
+            changed |= remap_terrain_path(remap, path);
+        }
+    }
+    for foliage in &mut desc.foliage_types {
+        for path in foliage
+            .texture
+            .iter_mut()
+            .chain(&mut foliage.model)
+            .chain(&mut foliage.materials)
+        {
+            changed |= remap_terrain_path(remap, path);
         }
     }
     changed
 }
 
-fn remap_terrain_layer_path(remap: &crate::asset_refs::PathRemap, path: &mut String) -> bool {
+fn remap_terrain_path(remap: &crate::asset_refs::PathRemap, path: &mut String) -> bool {
     let mapped = if path.starts_with('/') {
         remap.map(path)
     } else {
@@ -2317,7 +2335,7 @@ mod tests {
             &fs::read_to_string(root.join("terrain/generated.rveterraingen")).unwrap(),
         )
         .unwrap();
-        let plan = engine_terrain_gen::prepare(settings, desc, None).unwrap();
+        let plan = engine_terrain_gen::prepare(settings, desc, None, None).unwrap();
         let terrain = plan
             .generate(2, |_| {}, &std::sync::atomic::AtomicBool::new(false))
             .unwrap();

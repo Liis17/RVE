@@ -32,17 +32,47 @@ pub(crate) fn resolve(renderer: &Renderer, types: &mut [super::FoliageType]) -> 
             material.alpha_mode,
             material.shader.is_some(),
         )
-        .then_some((mesh.index_count, mesh.bounds?))
+        .then_some(Part {
+            index_count: mesh.index_count,
+            bounds: mesh.bounds?,
+            tree: tree_stream(material, mesh).is_some(),
+        })
     })
+}
+/// Whether any resolved type needs the tree pipelines.
+pub(crate) fn has_tree_parts(renderer: &Renderer, types: &[super::FoliageType]) -> bool {
+    types
+        .iter()
+        .filter(|ty| ty.kind == Some(super::FoliageKind::Mesh))
+        .flat_map(|ty| &ty.mesh_parts)
+        .any(|(mesh, material)| {
+            draw_part(&renderer.meshes, &renderer.materials, *mesh, *material)
+                .is_ok_and(|(mesh, material)| tree_stream(material, mesh).is_some())
+        })
+}
+#[derive(Clone, Copy)]
+struct Part {
+    index_count: u32,
+    bounds: LocalBounds,
+    /// Drawn by the tree shader, see `tree_stream`.
+    tree: bool,
 }
 fn resolve_with(
     types: &mut [super::FoliageType],
-    mut lookup: impl FnMut(MeshId, MaterialId) -> Option<(u32, LocalBounds)>,
+    mut lookup: impl FnMut(MeshId, MaterialId) -> Option<Part>,
 ) -> Vec<[u32; 4]> {
     // Keep the first 256 commands reserved for cards, preserving their type-id offsets.
     let mut parts = vec![[0; 4]; 256];
     for ty in types {
         parts[ty.id as usize][3] = ty.id as u32;
+        let billboard = ty
+            .billboard
+            .filter(|_| ty.billboard_distance < ty.max_distance)
+            .and_then(|(mesh, material)| lookup(mesh, material));
+        if billboard.is_none() || ty.kind != Some(super::FoliageKind::Mesh) {
+            ty.billboard = None;
+            ty.billboard_distance = 0.0;
+        }
         if ty.kind == Some(super::FoliageKind::Card) {
             parts[ty.id as usize][0] = 12;
         }
@@ -60,11 +90,32 @@ fn resolve_with(
                 ty.id
             );
             ty.kind = None;
+            ty.billboard = None;
+            ty.billboard_distance = 0.0;
             continue;
         };
-        ty.local_bounds = bounds(resolved.iter().map(|(_, b)| *b));
-        for (count, _) in resolved {
-            parts.push([count, 0, 0, ty.id as u32]);
+        let shadow: Option<Vec<_>> = ty
+            .shadow_parts
+            .iter()
+            .map(|&(mesh, material)| lookup(mesh, material).filter(|part| part.tree))
+            .collect();
+        let shadow = shadow
+            .filter(|_| ty.billboard.is_some())
+            .unwrap_or_else(|| {
+                ty.shadow_parts.clear();
+                Vec::new()
+            });
+        ty.local_bounds = bounds(resolved.iter().chain(&shadow).map(|part| part.bounds));
+        // Tree bounds already contain the bend of the tree itself, which replaces the type bend.
+        if resolved.iter().all(|part| part.tree) {
+            ty.wind_bend = 0.0;
+        }
+        for part in resolved.into_iter().chain(shadow) {
+            parts.push([part.index_count, 0, 0, ty.id as u32]);
+        }
+        if ty.billboard_distance > 0.0 {
+            let range = super::cull::FAR_RANGE as u32 + ty.id as u32;
+            parts.push([billboard.unwrap().index_count, 0, 0, range]);
         }
     }
     parts
@@ -127,14 +178,131 @@ mod tests {
             max: [4., 3., 2.],
         };
         let mut types = [ty.clone()];
-        let parts = resolve_with(&mut types, |mesh, _| Some((12 + mesh.0 as u32 * 6, b)));
+        let parts = resolve_with(&mut types, |mesh, _| {
+            Some(part(12 + mesh.0 as u32 * 6, b, false))
+        });
         assert_eq!(&parts[256..], &[[12, 0, 0, 7], [18, 0, 0, 7]]);
         assert_eq!(types[0].local_bounds, [b.min, b.max]);
         for missing in [(None, Some(MaterialId(0))), (Some(MeshId(0)), None)] {
             let mut types = [ty.clone()];
             types[0].mesh_parts[1] = missing;
-            assert_eq!(resolve_with(&mut types, |_, _| Some((12, b))).len(), 256);
+            assert_eq!(
+                resolve_with(&mut types, |_, _| Some(part(12, b, false))).len(),
+                256
+            );
             assert_eq!(types[0].kind, None);
+        }
+    }
+    #[test]
+    fn a_billboard_is_the_last_part_and_an_unusable_one_leaves_the_mesh_at_any_distance() {
+        let mut ty = super::super::tests::ty(7);
+        ty.kind = Some(super::super::FoliageKind::Mesh);
+        ty.mesh_parts = vec![(Some(MeshId(0)), Some(MaterialId(0)))];
+        ty.billboard_distance = 60.;
+        ty.billboard = Some((MeshId(1), MaterialId(1)));
+        let b = LocalBounds {
+            min: [-1.; 3],
+            max: [1.; 3],
+        };
+        let resolve = |mut ty: super::super::FoliageType, last: usize| {
+            let parts = resolve_with(std::slice::from_mut(&mut ty), |mesh, _| {
+                (mesh.0 <= last).then(|| part(12 + mesh.0 as u32 * 6, b, false))
+            });
+            (parts[256..].to_vec(), ty.billboard_distance)
+        };
+        let far = super::super::cull::FAR_RANGE as u32 + 7;
+        assert_eq!(
+            resolve(ty.clone(), 1),
+            (vec![[12, 0, 0, 7], [18, 0, 0, far]], 60.)
+        );
+        let mesh_only = (vec![[12, 0, 0, 7]], 0.);
+        assert_eq!(resolve(ty.clone(), 0), mesh_only);
+        let mut covered = ty.clone();
+        covered.max_distance = 60.;
+        assert_eq!(resolve(covered, 1), mesh_only);
+        ty.billboard = None;
+        assert_eq!(resolve(ty, 1), mesh_only);
+    }
+    #[test]
+    fn shadow_parts_need_a_billboard_and_tree_surfaces() {
+        let mut ty = super::super::tests::ty(7);
+        ty.kind = Some(super::super::FoliageKind::Mesh);
+        ty.mesh_parts = vec![(Some(MeshId(0)), Some(MaterialId(0)))];
+        ty.billboard_distance = 60.;
+        ty.billboard = Some((MeshId(1), MaterialId(1)));
+        ty.shadow_parts = vec![(MeshId(2), MaterialId(0))];
+        let bounds = |x: f32| LocalBounds {
+            min: [-x; 3],
+            max: [x; 3],
+        };
+        let resolve = |mut ty: super::super::FoliageType, tree: bool| {
+            let parts = resolve_with(std::slice::from_mut(&mut ty), |mesh, _| {
+                let side = 1. + mesh.0 as f32;
+                Some(part(12 + mesh.0 as u32 * 6, bounds(side), tree))
+            });
+            (parts[256..].to_vec(), ty)
+        };
+        let far = super::super::cull::FAR_RANGE as u32 + 7;
+        let (parts, resolved) = resolve(ty.clone(), true);
+        assert_eq!(parts, [[12, 0, 0, 7], [24, 0, 0, 7], [18, 0, 0, far]]);
+        assert_eq!(resolved.local_bounds, [[-3.; 3], [3.; 3]]);
+        let (parts, resolved) = resolve(ty.clone(), false);
+        assert_eq!(parts, [[12, 0, 0, 7], [18, 0, 0, far]]);
+        assert!(resolved.shadow_parts.is_empty());
+        ty.billboard = None;
+        let (parts, resolved) = resolve(ty, true);
+        assert_eq!(parts, [[12, 0, 0, 7]]);
+        assert!(resolved.shadow_parts.is_empty());
+    }
+    fn part(index_count: u32, bounds: LocalBounds, tree: bool) -> Part {
+        Part {
+            index_count,
+            bounds,
+            tree,
+        }
+    }
+    #[test]
+    fn tree_types_are_culled_by_their_own_bend_instead_of_the_type_bend() {
+        let vertices = [[0., 0., 0.], [1., 8., 0.]].map(|position| Vertex {
+            position,
+            ..Vertex::default()
+        });
+        let stream = [
+            TreeVertex::default(),
+            TreeVertex {
+                bend: 2.,
+                flutter: 0.5,
+                phase: 0.,
+            },
+        ];
+        let moving = crate::tree::wind_bounds(&vertices, &stream).unwrap();
+        let storm = Wind {
+            strength: 50.,
+            gust_strength: 1.,
+            ..Wind::default()
+        };
+        let mut ty = super::super::tests::ty(7);
+        ty.kind = Some(super::super::FoliageKind::Mesh);
+        ty.mesh_parts = vec![(Some(MeshId(0)), Some(MaterialId(0))); 2];
+        ty.scale = [1., 1.5];
+        let resolved = |trees: [bool; 2]| {
+            let mut types = [ty.clone()];
+            let mut trees = trees.into_iter();
+            resolve_with(&mut types, |_, _| {
+                Some(part(12, moving, trees.next().unwrap()))
+            });
+            types[0].clone()
+        };
+        let tree = resolved([true; 2]);
+        assert_eq!(tree.local_bounds, [moving.min, moving.max]);
+        assert_eq!(tree.wind_bend, 0.);
+        let radius = super::super::radius(&tree, storm);
+        assert_eq!(radius, super::super::radius(&tree, Wind::default()));
+        // The farthest vertex with its full bend stays inside at the largest scale.
+        assert!(radius >= 1.5 * ((1f32 + 2.5).powi(2) + (8f32 + 2.5).powi(2)).sqrt());
+        // A static part still needs the bend of the type.
+        for trees in [[false, true], [false, false]] {
+            assert_eq!(resolved(trees).wind_bend, ty.wind_bend);
         }
     }
     #[test]
@@ -170,13 +338,14 @@ mod draw_tests {
                 ty.kind = Some(crate::terrain_foliage::FoliageKind::Mesh);
                 ty.mesh_parts = vec![(Some(MeshId(0)), Some(MaterialId(0))); count];
                 let parts = resolve_with(&mut [ty], |_, _| {
-                    Some((
-                        36,
-                        LocalBounds {
+                    Some(Part {
+                        index_count: 36,
+                        bounds: LocalBounds {
                             min: [-1.; 3],
                             max: [1.; 3],
                         },
-                    ))
+                        tree: false,
+                    })
                 });
                 for (pass, early, expected) in [
                     (Pass::Prepass, true, count),

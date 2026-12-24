@@ -706,7 +706,7 @@ pub(super) fn optional_string<'a>(
     }
 }
 
-fn optional_bool(arguments: &Value, name: &str) -> Result<Option<bool>, String> {
+pub(super) fn optional_bool(arguments: &Value, name: &str) -> Result<Option<bool>, String> {
     match arguments.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),

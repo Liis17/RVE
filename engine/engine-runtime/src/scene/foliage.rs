@@ -1,4 +1,5 @@
 use super::*;
+use engine_scene_render::billboard::{BILLBOARD_SIZE, bake_billboard};
 use engine_terrain::{TerrainFoliageKind, TerrainFoliageType};
 
 #[allow(clippy::too_many_arguments)]
@@ -10,17 +11,21 @@ pub(super) fn prepare(
     load_model: &mut impl FnMut(&str) -> Result<Model, String>,
     load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
     interrupted: &dyn Fn() -> bool,
-) -> Result<HashSet<u8>, LoadError> {
+) -> Result<(HashSet<u8>, HashMap<u8, Billboard>), LoadError> {
     let mut disabled = HashSet::new();
+    let mut billboards = HashMap::new();
     for ty in &terrain.desc().foliage_types {
         check_scene_interrupted(interrupted)?;
-        if let Err(error) = prepare_type(resources, ty, set, load_model, load_texture) {
-            warn(ty, &error);
-            disabled.insert(ty.id);
+        match prepare_type(resources, ty, set, load_model, load_texture) {
+            Ok(billboard) => billboards.extend(billboard.map(|billboard| (ty.id, billboard))),
+            Err(error) => {
+                warn(ty, &error);
+                disabled.insert(ty.id);
+            }
         }
     }
     check_scene_interrupted(interrupted)?;
-    Ok(disabled)
+    Ok((disabled, billboards))
 }
 
 fn prepare_type(
@@ -29,7 +34,7 @@ fn prepare_type(
     set: &mut RenderAssetSet,
     load_model: &mut impl FnMut(&str) -> Result<Model, String>,
     load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
-) -> Result<(), String> {
+) -> Result<Option<Billboard>, String> {
     let mut assets = engine_scene_render::foliage::FoliageAssets {
         models: std::mem::take(&mut set.models),
         textures: std::mem::take(&mut set.textures),
@@ -42,7 +47,12 @@ fn prepare_type(
         &mut |path| read_utf8(resources, path),
         load_model,
         load_texture,
-    );
+    )
+    .map(|()| {
+        ty.has_billboards()
+            .then(|| bake_billboard(ty, &assets))
+            .flatten()
+    });
     set.models = assets.models;
     set.textures = assets.textures;
     set.material_assets = assets.material_assets;
@@ -54,6 +64,7 @@ fn prepare_type(
 pub(super) fn upload(
     renderer: &mut Renderer,
     assets: &PreparedRenderAssets,
+    key: &TerrainResourceKey,
     prepared: &PreparedTerrain,
     types: &mut [engine_render::terrain_foliage::FoliageType],
     gpu_models: &HashMap<String, Vec<(MeshId, MaterialId)>>,
@@ -63,6 +74,7 @@ pub(super) fn upload(
     error_material: &mut Option<MaterialId>,
     dependencies: &mut MaterialDependencyMap,
     texture_dependencies: &mut HashSet<TextureId>,
+    created: &mut SceneUploadResources<Renderer>,
 ) -> Result<crate::pipeline::GpuLevels, RenderError> {
     let mut levels = Vec::new();
     for (source, target) in prepared.terrain.desc().foliage_types.iter().zip(types) {
@@ -137,6 +149,46 @@ pub(super) fn upload(
                     levels.push(gpu_models[&path].clone());
                 }
                 levels.extend(uploaded);
+                if let Some(billboard) = prepared.billboards.get(&source.id) {
+                    let name = format!("{}#{}/billboard{}", key.path, key.owner, source.id);
+                    let albedo = get_or_insert_gpu(
+                        &mut texture_cache.scene,
+                        (name.clone(), TextureColorSpace::Srgb, TextureRole::Color),
+                        || {
+                            renderer.create_color_texture_from_mips(
+                                BILLBOARD_SIZE,
+                                BILLBOARD_SIZE,
+                                &billboard.albedo,
+                            )
+                        },
+                    )?;
+                    let normals = get_or_insert_gpu(
+                        &mut texture_cache.scene,
+                        (name, TextureColorSpace::Linear, TextureRole::Normal),
+                        || renderer.create_texture_from_mip_chain(&billboard.normals),
+                    )?;
+                    let material =
+                        renderer.create_material(&billboard.material(albedo, normals))?;
+                    created.materials.insert(material);
+                    dependencies.insert(
+                        material,
+                        MaterialResourceDependencies {
+                            textures: HashSet::from([albedo, normals]),
+                            shader: None,
+                        },
+                    );
+                    let mesh = create_model_mesh(renderer, &billboard.mesh)?;
+                    created.meshes.insert(mesh);
+                    target.billboard = Some((mesh, material));
+                    levels.push(vec![(mesh, material)]);
+                    for (shadow, (_, material)) in billboard.shadows.iter().zip(&target.mesh_parts)
+                    {
+                        let mesh = create_model_mesh(renderer, shadow)?;
+                        created.meshes.insert(mesh);
+                        target.shadow_parts.push((mesh, material.unwrap()));
+                    }
+                    levels.push(target.shadow_parts.clone());
+                }
             }
             None => target.kind = None,
         }
@@ -186,19 +238,69 @@ mod tests {
         resources.shutdown().unwrap();
     }
     #[test]
-    fn terrain_reports_how_to_place_a_generated_tree() {
+    fn terrain_accepts_a_generated_tree() {
         with_resources(|resources| {
             let mut tree = ty(TerrainFoliageKind::Mesh);
-            tree.model = Some("/oak.RVETREE".into());
-            let error = prepare_type(
+            tree.model = Some("/oak.rvetree".into());
+            let mut set = RenderAssetSet::default();
+            prepare_type(
                 &resources,
                 &tree,
-                &mut RenderAssetSet::default(),
-                &mut |_| Ok(model()),
+                &mut set,
+                &mut |path| {
+                    assert_eq!(path, "oak.rvetree");
+                    Ok(model())
+                },
                 &mut |_| unreachable!(),
             )
-            .unwrap_err();
-            assert!(error.contains("Mesh Renderer"), "{error}");
+            .unwrap();
+            assert!(set.models.contains_key("oak.rvetree"));
+        });
+    }
+
+    #[test]
+    fn distant_types_get_a_picture_of_the_model_loaded_last() {
+        with_resources(|resources| {
+            let mut near = ty(TerrainFoliageKind::Mesh);
+            near.texture = None;
+            near.billboard_distance = 60.;
+            near.max_distance = 60.;
+            let mut far = near.clone();
+            far.id = 1;
+            far.max_distance = 300.;
+            let layer = engine_terrain::TerrainLayer::new(0, "ground", "/ground.png");
+            let mut desc = TerrainDesc::new(vec![layer]);
+            desc.foliage_types = vec![near, far];
+            let terrain = Terrain::from_parts(desc, vec![]).unwrap();
+            let bake = |color: [f32; 3]| {
+                let mut tree = model();
+                let mesh = &mut tree.meshes[0];
+                let corner = mesh.vertices[0];
+                mesh.vertices = [[-1., 0., 0.], [1., 0., 0.], [0., 2., 0.]]
+                    .map(|position| ModelVertex { position, ..corner })
+                    .into();
+                mesh.indices = vec![0, 1, 2];
+                mesh.material.base_color = color;
+                let (disabled, mut billboards) = prepare(
+                    &resources,
+                    &terrain,
+                    &mut |_, error| panic!("{error}"),
+                    &mut RenderAssetSet::default(),
+                    &mut |_| Ok(tree.clone()),
+                    &mut |_| unreachable!(),
+                    &|| false,
+                )
+                .unwrap();
+                assert!(disabled.is_empty());
+                // Billboards from the maximum distance on would never be drawn.
+                assert_eq!(billboards.keys().collect::<Vec<_>>(), [&1]);
+                billboards.remove(&1).unwrap().albedo
+            };
+            let covers = |albedo: &[u8], color: [u8; 4]| albedo.chunks(4).any(|t| t == color);
+            let before = bake([1., 0., 0.]);
+            assert!(covers(&before, [255, 0, 0, 255]));
+            let after = bake([0., 0., 1.]);
+            assert!(covers(&after, [0, 0, 255, 255]) && !covers(&after, [255, 0, 0, 255]));
         });
     }
 
@@ -326,7 +428,7 @@ mod tests {
             let mut set = RenderAssetSet::default();
             let mut calls = 0;
             let mut warnings = Vec::new();
-            let disabled = prepare(
+            let (disabled, billboards) = prepare(
                 &resources,
                 &terrain,
                 &mut |ty, error| warnings.push((ty.id, error.to_owned())),
@@ -348,6 +450,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(disabled, HashSet::from([0]));
+            assert!(billboards.is_empty());
             assert_eq!(warnings, vec![(0, "missing".into())]);
             assert_eq!(calls, 2);
             assert_eq!(terrain.desc().foliage_types.len(), 2);

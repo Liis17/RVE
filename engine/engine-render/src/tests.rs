@@ -1337,6 +1337,8 @@ fn mip_chain_layout_packs_levels_densely_from_base() {
         .map(|(_, _, extent)| extent.width as usize * extent.height as usize * 4)
         .sum();
     assert_eq!(total, 84);
+    assert!(crate::validate_mip_chain(4, 4, total).is_ok());
+    assert!(crate::validate_mip_chain(4, 4, 64).is_err());
 }
 
 #[test]

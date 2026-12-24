@@ -2,7 +2,7 @@
 
 Parent: [[Index]]
 
-[[Engine/EngineTree]] описан в `engine-docs/rendering/trees.md`, окно Tree Generator — в `engine-docs/editor/tree-generator.md`.
+[[Engine/EngineTree]] описан в `engine-docs/rendering/trees.md` (там же деревья в растительности тирейна, дальние карточки и советы по производительности), окно Tree Generator — в `engine-docs/editor/tree-generator.md`.
 
 `engine-docs/` — публичная пользовательская документация на английском для SDK. Она нужна разработчикам игр и их AI-агентам, у которых нет исходников движка: в SDK из исходников попадает только гостевой API `rve-sdk/src`. Правила написания и обновления страниц находятся в `AGENTS.md`, раздел «Публичная документация — engine-docs».
 
@@ -30,4 +30,4 @@ Parent: [[Index]]
 | `ui/` | `engine-gui` (`.rveui`), UI-API скриптов; сплешскрины описаны в `project/` |
 | `console/` | `engine-console`, зарегистрированные консольные команды |
 | `networking/` | `engine-network`, сетевой режим `engine-runtime`, `rve-server` |
-| `editor/` | `rve-editor`, `engine-mcp`; `terrain-generation.md` — окно генератора, полный формат `.rveterraingen`, настройки и правила `engine-terrain-gen`; `mcp-tools.md` — генерация, статус и отмена |
+| `editor/` | `rve-editor`, `engine-mcp`; `terrain-generation.md` — окно генератора, полный формат `.rveterraingen`, настройки и правила `engine-terrain-gen`; `real-world-terrain.md` — импорт реальной местности: `engine-geo-import`, окно Import Real World, `[geo]` и дороги; `mcp-tools.md` — генерация, статус, отмена и импорт |

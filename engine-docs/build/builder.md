@@ -368,7 +368,7 @@ rve-build sdk --output FullSDK --rust-toolchain ../rust --vulkan-sdk ../VulkanSD
 
 ## Pitfalls
 
-Terrain manifests include foliage `texture` PNGs, `model` FBXs and per-part `materials` `.rvemat` files in their dependency graph. Material and model dependencies are included transitively and use the manifest owner archive. Missing files, invalid extensions, corrupt PNG/FBX data and invalid material files fail `check` and `build` with project error exit code 2.
+Terrain manifests include foliage `texture` PNGs, `model` files (`.fbx` or `.rvetree`) and per-part `materials` `.rvemat` files in their dependency graph. A `.rvetree` brings its own PNG textures. Generator settings (`.rveterraingen`), real-world areas (`.rvegeo`) and heightmaps used only for generation are editor-only and are not packed; a project builds without them. Material and model dependencies are included transitively and use the manifest owner archive. Missing files, invalid extensions, corrupt PNG, FBX or tree data and invalid material files fail `check` and `build` with project error exit code 2.
 
 Do not repeat builder flags or forward a second project or script path. Pass arguments containing spaces as one quoted shell argument. A passed check cannot establish GPU compatibility or Rust ABI compatibility.
 

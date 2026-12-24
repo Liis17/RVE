@@ -19,13 +19,13 @@ MCP set and apply actions cancel an active preview. An active apply or editor mo
 
 `terrain_generate(path?: string, object?: string, action: "set"/"apply"/"apply_layers"/"apply_foliage", settings?: object)`
 
-Requires `edit_scene`, stopped Play, an open project and scene. Supply exactly one `path` (terrain manifest relative to Assets, must resolve to an existing file) or `object` (scene object ID with a loaded terrain). The path target is loaded into the scene's terrain registry if needed. No additional arguments are allowed. New calls reject an active apply worker or editor modal. A preview worker is cancelled before applying.
+Requires `edit_scene`, stopped Play, an open project and scene. Supply exactly one `path` (terrain manifest relative to Assets, must resolve to an existing file) or `object` (scene object ID with a loaded terrain). The path target is loaded into the scene's terrain registry if needed. No additional arguments are allowed. New calls reject an active apply worker or editor modal. Apply actions also reject a running [real-world import](#terrain_geo_import) of any terrain. A preview worker is cancelled before applying.
 
-`set` requires `settings`, a partial JSON object using the complete [generator settings reference](terrain-generation.md#settings-file). Nested objects merge recursively, arrays replace entirely (empty arrays clear rules), and `grid: null` restores the current chunks' bounding rectangle. Changing `base.kind` replaces the base object rather than retaining fields from the previous kind; noise uses defaults, while heightmap requires path, min_height and max_height. Unknown fields, invalid ranges and IDs absent from the terrain manifest reject the entire update. A successful edit creates one Undo step and returns `{"settings": object}` with the accepted settings. It does not save files.
+`set` requires `settings`, a partial JSON object using the complete [generator settings reference](terrain-generation.md#settings-file). Nested objects merge recursively, arrays replace entirely (empty arrays clear rules), and `grid: null` restores the current chunks' bounding rectangle. Changing `base.kind` replaces the base object rather than retaining fields from the previous kind; noise uses defaults, heightmap requires path, min_height and max_height, and geo requires the `geo` section with an imported area. `geo: null` removes the area, which fails while the base or a rule uses it, and `geo.height_scale: null` makes heights follow `geo.scale`. Setting `base.kind` to geo does not change erosion, unlike the window and `terrain_geo_import`; set weaker erosion yourself. A `set` during a real-world import of the same terrain is accepted, but then the import leaves the settings alone. Unknown fields, invalid ranges and IDs absent from the terrain manifest reject the entire update. A successful edit creates one Undo step and returns `{"settings": object}` with the accepted settings. It does not save files.
 
 `apply` starts Generate All; `apply_layers` and `apply_foliage` require at least one corresponding rule. Apply uses current settings; supply a separate set call first (settings on an apply call is unused). No confirmation is shown. Success returns `job_id` (monotonically increasing integer), `overwritten`, `created`, `removed` (integer chunk counts) and `estimated_bytes` (integer, 80 KiB per output chunk). Acceptance is asynchronous; poll status before saving. Partial applies preserve existing heights and footprint.
 
-Errors set `result.isError`: missing permissions, project or scene, invalid target/path/object or action, Play, active apply/modal, invalid settings file, invalid update, missing rules, unsupported grid, source read/decode or generation preflight failure. Later worker and GPU errors appear in status. Invalid settings files must be repaired externally before set/apply.
+Errors set `result.isError`: missing permissions, project or scene, invalid target/path/object or action, Play, active apply/modal, invalid settings file, invalid update, missing rules, unsupported grid or a running import. Failures to read or decode the heightmap or the `.rvegeo` area appear in status. Later worker and GPU errors appear in status. Invalid settings files must be repaired externally before set/apply.
 
 Minimal: with a loaded terrain object `ground`, generate using its current defaults:
 
@@ -49,6 +49,12 @@ For PNG import use this complete replacement base; the source must exist in Asse
 {"jsonrpc":"2.0","id":113,"method":"tools/call","params":{"name":"terrain_generate","arguments":{"object":"ground","action":"set","settings":{"base":{"kind":"heightmap","path":"maps/height.png","min_height":0,"max_height":120},"erosion":{"enabled":false}}}}}
 ```
 
+For an imported area, set the relief, roads and rules by class. `ground` needs layers 0–2 and foliage type 0:
+
+```json
+{"jsonrpc":"2.0","id":119,"method":"tools/call","params":{"name":"terrain_generate","arguments":{"object":"ground","action":"set","settings":{"geo":{"path":"terrain/town.rvegeo","scale":0.5,"roads":{"smoothing":60,"reach":64}},"base":{"kind":"geo","detail":1.5},"erosion":{"strength":0.1,"duration":0.2,"rain":0.3,"thermal":0.1},"layers":[{"layer":0},{"layer":1,"areas":["forest"],"area_falloff":6},{"layer":2,"areas":["road"],"area_falloff":1}],"foliage":[{"type":0,"density":255,"areas":["forest"],"exclude_areas":["road","water"]}]}}}}
+```
+
 ### terrain_generate_status
 
 `terrain_generate_status(path?: string, object?: string)`
@@ -60,10 +66,23 @@ Requires `read`. Target arguments and errors for project/scene/path/object resol
 | settings | Effective settings object, or null if the settings file is invalid; includes resolved grid when validation succeeds |
 | grid | Resolved `{origin:[x,z],size:[width,depth]}`, or null on input validation failure |
 | state | idle, previewing, preview_ready, running, uploading, done or failed |
-| stage | idle, preview, draft, coarse, tile, chunks, cached chunks, prepare, snapshots, layers, foliage, cancelling, uploading, done, failed or validation, as applicable |
+| stage | idle, preview, draft, coarse, tile, roads, chunks, cached chunks, prepare, snapshots, layers, foliage, cancelling, uploading, done, failed or validation, as applicable |
 | progress | Number clamped to 0–1 for the current stage; not elapsed-time prediction; cancellation reports 0 |
-| last_error | Error string or null, including validation, worker and GPU errors |
-| last_apply | null for a terrain without a tracked last apply, otherwise `{job_id: integer, finished: boolean, result: null/"done"/"failed"/"cancelled"}` |
+| last_error | Error string or null, including validation, worker and GPU errors; import errors are in geo_import |
+| steep_road_vertices | Number of vertices beside graded roads that are steeper than `geo.roads.slope`, for the current preview or finished generation; 0 for a draft, null otherwise |
+| geo_import | null, or the running or last real-world import of this terrain, described below |
+| last_apply | null for a terrain without a tracked last apply, otherwise `{job_id: integer, finished: boolean, result: null/"done"/"failed"/"cancelled", steep_road_vertices: integer}` |
+
+| geo_import field | Meaning |
+|---|---|
+| job_id | Integer returned by terrain_geo_import; import jobs are numbered separately from generation jobs |
+| output | Path of the `.rvegeo` file relative to Assets |
+| state | running, cancelling, cancelled, failed or done |
+| progress | Number 0–1; 1 when done, 0 after cancellation or failure |
+| error | Error string when failed, otherwise null |
+| report | Only when done: `{filled_percent: number, skipped: integer, objects: {class: integer, ...}}` with all 14 classes |
+| settings_error | Only when done: null, or the reason why the file was saved but the generator settings were left alone |
+| attribution | Only when done: `"© OpenStreetMap contributors"` for OSM data, otherwise null. Credit it in the game |
 
 GPU failure reports state failed, stage uploading, preserving CPU data and Undo. A cancelled job can return to idle with last_apply.result cancelled. Only the most recent tracked apply is retained, not a history of job IDs. Hidden/unreferenced terrain may finish before deferred GPU publication.
 
@@ -83,7 +102,7 @@ Realistic polling request during the apply modal (repeat until last_apply.finish
 
 `terrain_generate_cancel(path?: string, object?: string)`
 
-Requires `edit_scene`, stopped Play and the same exactly-one-target arguments, with no additional fields. Available during the generation calculation modal; permission is rechecked before this modal exception. Only the targeted terrain's tracked running/cancelling calculation can be cancelled. Returns `{"cancel_requested": true, "job_id": integer}`. Poll status to observe completion. Finished work and GPU uploading fail with an error; cancellation is not Undo. Other failures include missing permission/project/scene, invalid target and Play. Other modifying tools remain blocked by modals.
+Requires `edit_scene`, stopped Play and the same exactly-one-target arguments, with no additional fields. Available during the generation calculation modal; permission is rechecked before this modal exception. It cancels a running real-world import of the terrain first, otherwise the tracked running/cancelling calculation of that terrain. An import that is already writing its file cannot be cancelled and returns an error; a cancelled import writes no file. Returns `{"cancel_requested": true, "job_id": integer}`. Poll status to observe completion. Finished work and GPU uploading fail with an error; cancellation is not Undo. Other failures include missing permission/project/scene, invalid target and Play. Other modifying tools remain blocked by modals.
 
 Minimal cancellation while ground is calculating:
 
@@ -99,6 +118,43 @@ Realistic cancellation after status shows running for the path target, followed 
 
 ```json
 {"jsonrpc":"2.0","id":118,"method":"tools/call","params":{"name":"terrain_generate_status","arguments":{"path":"terrain/island.rveterrain"}}}
+```
+
+### terrain_geo_import
+
+`terrain_geo_import(path?: string, object?: string, output: string, files?: [string], osm?: string, center?: {lat: number, lon: number}, size_km?: number, overwrite?: boolean)`
+
+Start a background import of GeoTIFF heights and OpenStreetMap objects into a `.rvegeo` file. Requires both `assets` and `edit_scene`, stopped Play, an open project and scene. Supply exactly one of `path` and `object`, as in terrain_generate. [Real-world terrain](real-world-terrain.md) describes supported files, classes and the resulting settings.
+
+| Field | JSON type and limits | Default |
+|---|---|---|
+| `output` | `string`, a `.rvegeo` path relative to Assets in an existing folder | required |
+| `files` | `[string]`, at most 16 absolute paths of GeoTIFF files in one coordinate system; where files overlap, the first one with data wins | none; `osm` is required then |
+| `osm` | `string`, absolute path of an `.osm` or `.osm.pbf` file, at most 2 GiB | none; `files` is required then |
+| `center` | `{lat, lon}` in WGS84 degrees, lat −80–84, lon −180–180 | Center of the height files; required without `files` |
+| `size_km` | `number` 1–200, side of the square area | Covers the terrain grid at the current `geo.scale` and `geo.offset` |
+| `overwrite` | `boolean`; allow replacing an existing file. Undo does not restore its old content | `false` |
+
+Returns `job_id` (integer) and `output` (string). Acceptance is asynchronous: poll `geo_import` in terrain_generate_status until its state is done, failed or cancelled, and cancel with terrain_generate_cancel. Source files are read in place and not copied.
+
+On success one Undo step sets `geo.path`. With heights it also sets `geo.base_height` to the lowest height of the area and `base.kind` to geo, and replaces erosion that still has its defaults with weaker values. If the scene, the terrain or its generator settings changed meanwhile, the file is kept and `settings_error` tells why the settings were left alone. The import saves no scene and generates nothing: call terrain_generate and save_scene next.
+
+Errors set `result.isError`: missing permission, project or scene, invalid target, Play, an active job, import or editor modal, no source files, a relative or missing source path, a symbolic link, center or size out of range, an output outside Assets or without the `.rvegeo` extension, and an existing output without `overwrite`. Errors in the contents of files appear in status.
+
+Minimal: import heights for the object `ground`. Center and size are chosen automatically.
+
+```json
+{"jsonrpc":"2.0","id":120,"method":"tools/call","params":{"name":"terrain_geo_import","arguments":{"object":"ground","files":["/data/dem.tif"],"output":"ground.rvegeo"}}}
+```
+
+Realistic: import a town with roads and land use, replacing an earlier import, then poll, set rules with the terrain_generate example above, apply and save.
+
+```json
+{"jsonrpc":"2.0","id":121,"method":"tools/call","params":{"name":"terrain_geo_import","arguments":{"path":"terrain/town.rveterrain","files":["/data/dem-west.tif","/data/dem-east.tif"],"osm":"/data/town.osm.pbf","center":{"lat":46.5,"lon":8.25},"size_km":4.1,"output":"terrain/town.rvegeo","overwrite":true}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":122,"method":"tools/call","params":{"name":"terrain_generate_status","arguments":{"path":"terrain/town.rveterrain"}}}
 ```
 
 ### terrain_brush

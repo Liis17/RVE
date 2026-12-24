@@ -2,20 +2,27 @@
 #[path = "drainage.rs"]
 mod drainage;
 use crate::{
-    BaseSettings, ErosionSettings, Error, GeneratorSettings, Grid, Heightmap, Noise, NoiseSettings,
+    BaseSettings, ErosionSettings, Error, GeneratorSettings, GeoArea, Grid, Heightmap, Noise,
+    NoiseSettings, check_area,
 };
-use engine_terrain::{TerrainDesc, quantize_height};
-use std::sync::atomic::{AtomicBool, Ordering};
+use engine_terrain::{ChunkCoord, TerrainDesc, quantize_height};
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub const ITERATION_RADIUS: usize = 4;
 const HALO: i64 = 256;
 
-/// Immutable generation inputs. A heightmap source is required only for heightmap bases.
+/// Immutable generation inputs. A heightmap source is required only for heightmap bases,
+/// an area only for settings with `geo`.
 pub struct Plan {
     settings: GeneratorSettings,
     grid: Grid,
     desc: TerrainDesc,
     source: Option<Heightmap>,
+    area: Option<Arc<GeoArea>>,
     noise: Noise,
     offset: f64,
 }
@@ -39,17 +46,37 @@ impl Draft {
         &self.field.h
     }
 }
-/// Row-major quantized vertices, including one vertex around the chunk rectangle.
+/// Exact row-major heights before roads relative to Plan::height_offset, including one vertex
+/// around the chunk rectangle.
+pub struct Relief {
+    origin: [i64; 2],
+    size: [usize; 2],
+    heights: Vec<f32>,
+}
+/// Row-major quantized vertices with graded roads, including one vertex around the chunk
+/// rectangle.
 pub struct Tile {
     pub origin: [i64; 2],
     pub size: [usize; 2],
     pub heights: Vec<i64>,
+    /// Vertices of each chunk where the slope beside a road is steeper than its setting, because
+    /// the terrain is too far from the road at the end of `reach`.
+    pub steep: BTreeMap<ChunkCoord, u32>,
+}
+/// Results of a plan outdated by `Plan::replace_rules`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalidated {
+    Nothing,
+    Chunks,
+    /// Tiles with graded roads, and chunks.
+    Roads,
 }
 
 pub fn prepare(
     settings: GeneratorSettings,
     desc: TerrainDesc,
     source: Option<Heightmap>,
+    area: Option<Arc<GeoArea>>,
 ) -> Result<Plan, Error> {
     settings.validate()?;
     desc.validate().map_err(|e| e.to_string())?;
@@ -70,32 +97,70 @@ pub fn prepare(
                 h.min_height,
             )
         }
+        BaseSettings::Geo(b) => (
+            NoiseSettings {
+                amplitude: b.detail,
+                ..Default::default()
+            },
+            0.0,
+        ),
     };
     let noise = Noise::new(noise_settings, settings.seed, desc.cell_size)?;
-    Ok(Plan {
+    let plan = Plan {
         settings,
         grid,
         desc,
         source,
+        area,
         noise,
         offset,
-    })
+    };
+    plan.check_area(&plan.settings, plan.area.as_deref())?;
+    Ok(plan)
 }
 impl Plan {
-    /// Replace assembly rules without invalidating height stages or decoding the source again.
+    /// Replace settings and the area without invalidating height stages or decoding the source
+    /// again. `GeneratorSettings::height_inputs` must stay equal, and so must the heights of the
+    /// area when they are the base. Reports which results of the plan are outdated.
     pub fn replace_rules(
         &mut self,
-        layers: Vec<crate::LayerRule>,
-        foliage: Vec<crate::FoliageRule>,
-    ) -> Result<bool, Error> {
-        let mut settings = self.settings.clone();
-        settings.layers = layers;
-        settings.foliage = foliage;
+        settings: GeneratorSettings,
+        area: Option<Arc<GeoArea>>,
+    ) -> Result<Invalidated, Error> {
         settings.validate()?;
         settings.validate_rules(&self.desc)?;
-        let changed = settings != self.settings;
+        if settings.height_inputs() != self.settings.height_inputs() {
+            return Err("replace_rules: height settings differ".into());
+        }
+        self.check_area(&settings, area.as_deref())?;
+        let same_area = match (&self.area, &area) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        // Settings and placement of the roads that are graded.
+        let roads = |s: &GeneratorSettings| {
+            let geo = s.geo.as_ref().filter(|geo| geo.roads.enabled)?;
+            Some((geo.scale, geo.offset, geo.roads.clone()))
+        };
+        let new = roads(&settings);
+        let result = if new != roads(&self.settings) || !same_area && new.is_some() {
+            Invalidated::Roads
+        } else if !same_area || settings != self.settings {
+            Invalidated::Chunks
+        } else {
+            Invalidated::Nothing
+        };
         self.settings = settings;
-        Ok(changed)
+        self.area = area;
+        Ok(result)
+    }
+    fn check_area(
+        &self,
+        settings: &GeneratorSettings,
+        area: Option<&GeoArea>,
+    ) -> Result<(), Error> {
+        let (lo, hi) = self.bounds();
+        check_area(settings, area, self.desc.cell_size, lo, hi)
     }
     fn bounds(&self) -> ([i64; 2], [i64; 2]) {
         let lo = self.grid.origin.map(|v| i64::from(v) * 256);
@@ -122,6 +187,19 @@ impl Plan {
                         .sample(self.grid, x, z)
                         .expect("validated grid")
                         * (h.max_height - h.min_height)
+                    + self.noise.height(x, z)
+            }
+            BaseSettings::Geo(_) => {
+                let geo = self.settings.geo.as_ref().expect("validated geo");
+                let heights = self.area.as_ref().and_then(|a| a.heights.as_ref());
+                let real = |v: i64, axis: usize| {
+                    v as f64 * self.desc.cell_size / geo.scale + geo.offset[axis]
+                };
+                (heights
+                    .expect("validated heights")
+                    .sample(real(x, 0), real(z, 1))
+                    - geo.base_height)
+                    * geo.height_scale.unwrap_or(geo.scale)
                     + self.noise.height(x, z)
             }
         };
@@ -257,15 +335,27 @@ impl Plan {
         progress(1.0);
         Ok(Coarse { field })
     }
-    /// `chunks` must be contained in the prepared grid. Internally uses eight-chunk windows.
+    /// Exact heights with graded roads: `relief` followed by `grade`.
     pub fn tile(
+        &self,
+        coarse: &Coarse,
+        chunks: Grid,
+        threads: usize,
+        progress: impl FnMut(f32),
+        cancel: &AtomicBool,
+    ) -> Result<Tile, Error> {
+        let relief = self.relief(coarse, chunks, threads, progress, cancel)?;
+        self.grade(coarse, &relief, threads, cancel)
+    }
+    /// `chunks` must be contained in the prepared grid. Internally uses eight-chunk windows.
+    pub fn relief(
         &self,
         coarse: &Coarse,
         chunks: Grid,
         threads: usize,
         mut progress: impl FnMut(f32),
         cancel: &AtomicBool,
-    ) -> Result<Tile, Error> {
+    ) -> Result<Relief, Error> {
         self.tile_windows(coarse, chunks, 8, threads, &mut progress, cancel)
     }
     fn tile_windows(
@@ -276,7 +366,7 @@ impl Plan {
         threads: usize,
         progress: &mut impl FnMut(f32),
         cancel: &AtomicBool,
-    ) -> Result<Tile, Error> {
+    ) -> Result<Relief, Error> {
         chunks.validate()?;
         check(cancel)?;
         let (bound_lo, bound_hi) = self.bounds();
@@ -290,10 +380,10 @@ impl Plan {
         }
         let origin = [lo[0] - 1, lo[1] - 1];
         let size = [(hi[0] - lo[0] + 3) as usize, (hi[1] - lo[1] + 3) as usize];
-        let mut result = Tile {
+        let mut result = Relief {
             origin,
             size,
-            heights: vec![0; size[0] * size[1]],
+            heights: vec![0.0; size[0] * size[1]],
         };
         let span = i64::from(window) * 256;
         let mut z = lo[1];
@@ -318,11 +408,9 @@ impl Plan {
                                 gz.clamp(bound_lo[1], bound_hi[1]),
                             )
                             .unwrap();
-                        let q =
-                            quantize_height(f64::from(f.h[i]) + self.offset, self.desc.height_step)
-                                .map_err(|e| e.to_string())?;
                         result.heights
-                            [((gz - origin[1]) as usize) * size[0] + (gx - origin[0]) as usize] = q;
+                            [((gz - origin[1]) as usize) * size[0] + (gx - origin[0]) as usize] =
+                            f.h[i];
                     }
                 }
                 x = end_x;
@@ -418,6 +506,19 @@ impl Field {
         let iz = (z - self.origin[1]).div_euclid(self.step);
         let tx = (x - self.origin[0]).rem_euclid(self.step) as f32 / self.step as f32;
         let tz = (z - self.origin[1]).rem_euclid(self.step) as f32 / self.step as f32;
+        self.spline([ix, iz], [tx, tz], value)
+    }
+    /// Smooth height between vertices.
+    fn sample_at(&self, x: f64, z: f64) -> f32 {
+        let x = (x - self.origin[0] as f64) / self.step as f64;
+        let z = (z - self.origin[1] as f64) / self.step as f64;
+        self.spline(
+            [x.floor() as i64, z.floor() as i64],
+            [(x - x.floor()) as f32, (z - z.floor()) as f32],
+            |i| self.h[i],
+        )
+    }
+    fn spline(&self, [ix, iz]: [i64; 2], [tx, tz]: [f32; 2], value: impl Fn(usize) -> f32) -> f32 {
         let mut rows = [0.0; 4];
         for (r, row) in rows.iter_mut().enumerate() {
             let mut v = [0.0; 4];
@@ -645,6 +746,7 @@ mod tests {
                 "ground.png",
             )]),
             None,
+            None,
         )
         .unwrap();
         let cancel = AtomicBool::new(false);
@@ -780,7 +882,7 @@ mod tests {
             "ground",
             "ground.png",
         )]);
-        let p = prepare(settings, desc, None).unwrap();
+        let p = prepare(settings, desc, None, None).unwrap();
         let cancel = AtomicBool::new(false);
         let coarse = p.coarse(2, |_| {}, &cancel).unwrap();
         let single = p.coarse(1, |_| {}, &cancel).unwrap();
@@ -794,7 +896,7 @@ mod tests {
         assert_eq!(whole.heights, split.heights);
         for origin in [[-1, -1], [0, -1], [-1, 0], [0, 0]] {
             let tile = p
-                .tile(
+                .relief(
                     &coarse,
                     Grid {
                         origin,
@@ -861,6 +963,7 @@ mod tests {
                 "ground.png",
             )]),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(p.iterations(), [26, 26, 4]);
@@ -874,6 +977,7 @@ mod tests {
                     "ground",
                     "ground.png"
                 )]),
+                None,
                 None
             )
             .unwrap()
@@ -889,6 +993,7 @@ mod tests {
                     "ground",
                     "ground.png"
                 )]),
+                None,
                 None
             )
             .unwrap()
@@ -901,4 +1006,6 @@ mod tests {
 
 #[path = "generate.rs"]
 mod generate;
-pub use generate::Progress;
+#[path = "roads.rs"]
+mod roads;
+pub use generate::{Generated, Progress};

@@ -9,6 +9,8 @@ The project root holds configuration. Project paths in the asset browser begin i
 
 Terrain manifests may have an optional `.rveterraingen` settings sibling; see [Terrain generation](terrain-generation.md). Project rename/move/delete keeps this editor-only file with its manifest and chunks.
 
+A `.rvegeo` file is an imported [real-world area](real-world-terrain.md), another editor-only source of the terrain generator. Generator settings refer to it by path, so rename or move it with **Update references** enabled. Create it with the generator's Import… button rather than Project import.
+
 ## Reference
 
 ### File and Project actions

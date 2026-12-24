@@ -862,7 +862,9 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     fn terrain_manifest_chunks_and_layer_png_are_packed_with_the_scene() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-terrain").unwrap();
         let expected_chunk = create_terrain_project(project_root.path());
-        fs::write(project_root.path().join("Assets/terrain/island.rveterraingen"), "[base]\nkind = 'heightmap'\npath = '/heightmap.png'\nmin_height = 0\nmax_height = 10\n").unwrap();
+        fs::write(project_root.path().join("Assets/terrain/island.rveterraingen"), "[base]\nkind = 'heightmap'\npath = '/heightmap.png'\nmin_height = 0\nmax_height = 10\n[geo]\npath = '/area.rvegeo'\n").unwrap();
+        let area = project_root.path().join("Assets/area.rvegeo");
+        fs::write(&area, b"editor-only area").unwrap();
         fs::write(
             project_root.path().join("Assets/heightmap.png"),
             b"editor-only heightmap",
@@ -889,6 +891,18 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
                 .assets()
                 .contains_key(&VirtualPath::parse("/heightmap.png").unwrap())
         );
+        assert!(
+            !registry
+                .assets()
+                .contains_key(&VirtualPath::parse("/area.rvegeo").unwrap())
+        );
+        fs::remove_file(area).unwrap();
+        let project = prepare_project(project_root.path()).unwrap();
+        let without_area = project_root.path().join("out-without-area");
+        let rebuilt =
+            build_project_archives(&project, &without_area, BuildCompression::default(), None)
+                .unwrap();
+        assert_eq!(rebuilt.assets(), registry.assets());
 
         let archive = Archive::open_file(archives_dir.join("scene-main.rvepak")).unwrap();
         assert_eq!(archive.stat(&chunk_path).unwrap().codec, Codec::None);
@@ -941,6 +955,61 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
                 !archive.read_all(&path).unwrap().is_empty() || path.as_str().ends_with("rvemat")
             );
         }
+    }
+
+    #[test]
+    fn terrain_foliage_trees_are_packed_with_their_textures() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-foliage-tree").unwrap();
+        create_terrain_project(root.path());
+        let assets = root.path().join("Assets");
+        let manifest = assets.join("terrain/island.rveterrain");
+        let source = fs::read_to_string(&manifest).unwrap();
+        let attach = |model: &str| {
+            let mut desc = TerrainDesc::from_toml(&source).unwrap();
+            let mut tree = engine_terrain::TerrainFoliageType::new(0, "Oak");
+            tree.kind = Some(engine_terrain::TerrainFoliageKind::Mesh);
+            tree.model = Some(model.into());
+            desc.foliage_types = vec![tree];
+            fs::write(&manifest, desc.to_toml().unwrap()).unwrap();
+        };
+        attach("/oak.obj");
+        let error = prepare_project(root.path()).unwrap_err().to_string();
+        assert!(error.contains(".fbx или .rvetree"), "{error}");
+
+        attach("/oak.rvetree");
+        fs::write(
+            assets.join("oak.rvetree"),
+            "version = 1\nstyle = 'ps1'\n[leaves]\ntexture = '/leaf.png'",
+        )
+        .unwrap();
+        let error = prepare_project(root.path()).unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(error.to_string().contains("leaf.png"), "{error}");
+
+        write_png(&assets.join("leaf.png"), 2, 2, [90, 140, 10, 255]);
+        let project = prepare_project(root.path()).unwrap();
+        let output = root.path().join("out");
+        let registry =
+            build_project_archives(&project, &output, BuildCompression::default(), None).unwrap();
+        for path in ["/oak.rvetree", "/leaf.png"] {
+            assert_eq!(
+                registry.assets()[&VirtualPath::parse(path).unwrap()],
+                "scene-main"
+            );
+        }
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: output,
+            source_mode: SourceMode::Registry,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            Assets::with_resources(resources.handle())
+                .load_model("/oak.rvetree")
+                .unwrap(),
+            Assets::new(&assets).load_model("/oak.rvetree").unwrap()
+        );
+        resources.shutdown().unwrap();
     }
 
     #[test]

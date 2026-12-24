@@ -117,6 +117,7 @@ pub fn project_file_icon(path: &str) -> &'static str {
         ("rvepadpreset", "pad-preset"),
         ("rvetchunk", "terrain"),
         ("rveterraingen", "terrain"),
+        ("rvegeo", "terrain"),
         ("rveprefabs", "prefab"),
         ("rveproject", "project-settings"),
         ("rves", "project-settings"),

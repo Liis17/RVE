@@ -16,6 +16,12 @@ pub fn is_tree(path: &str) -> bool {
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case(engine_tree::TREE_EXTENSION))
 }
 
+/// Участок местности `.rvegeo`: исходник генератора тирейна.
+pub fn is_geo_area(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("rvegeo"))
+}
+
 /// Папка или файл каталога ресурсов.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssetEntry {

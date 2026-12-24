@@ -2,15 +2,24 @@ use crate::{
     state::EditorState,
     terrain_edit::GeneratorState,
     terrain_generate::{Input, Kind, Status},
+    terrain_geo_import::{Form, Target, use_geo_base, weak_erosion},
 };
 use engine_terrain_gen::{
-    BaseSettings, GeneratorSettings, Grid, HeightmapSettings, NoiseSettings, RawEndian,
+    BaseSettings, ErosionSettings, GeneratorSettings, GeoBase, GeoClass, GeoSettings, Grid,
+    HeightmapSettings, NoiseSettings, RawEndian,
 };
+#[derive(Clone, Copy, PartialEq)]
+enum Base {
+    Noise,
+    Heightmap,
+    Geo,
+}
 pub(crate) struct Settings {
     draft: GeneratorSettings,
     published: GeneratorState,
     noise: NoiseSettings,
     heightmap: HeightmapSettings,
+    geo: GeoBase,
     gesture: u64,
 }
 impl Settings {
@@ -31,24 +40,35 @@ impl Settings {
                 raw_endian: RawEndian::Little,
             },
         };
+        let geo = match &draft.base {
+            BaseSettings::Geo(b) => b.clone(),
+            _ => GeoBase::default(),
+        };
         Self {
             draft,
             published,
             noise,
             heightmap,
+            geo,
             gesture: 0,
         }
     }
-    fn switch(&mut self, noise: bool) {
+    fn switch(&mut self, base: Base) {
         match &self.draft.base {
             BaseSettings::Noise(n) => self.noise = n.clone(),
             BaseSettings::Heightmap(h) => self.heightmap = h.clone(),
+            BaseSettings::Geo(b) => {
+                self.geo = b.clone();
+                if base != Base::Geo && self.draft.erosion == weak_erosion() {
+                    self.draft.erosion = ErosionSettings::default();
+                }
+            }
         }
-        self.draft.base = if noise {
-            BaseSettings::Noise(self.noise.clone())
-        } else {
-            BaseSettings::Heightmap(self.heightmap.clone())
-        };
+        match base {
+            Base::Noise => self.draft.base = BaseSettings::Noise(self.noise.clone()),
+            Base::Heightmap => self.draft.base = BaseSettings::Heightmap(self.heightmap.clone()),
+            Base::Geo => use_geo_base(&mut self.draft, self.geo.clone()),
+        }
     }
 }
 fn number<T: egui::emath::Numeric>(
@@ -168,6 +188,8 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
     let mut open = true;
     let mut cancel = false;
     let mut apply = None;
+    let mut import = false;
+    let importing = state.terrain_geo_import.is_running();
     let rect = state.scene_view.rect.unwrap_or(ctx.content_rect());
     let window = egui::Window::new("Terrain Generator")
         .open(&mut open)
@@ -260,13 +282,19 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
 
         ui.heading("Base");
         ui.horizontal(|ui| {
-            for (noise, label) in [(true, "Noise"), (false, "Heightmap")] {
-                let r = ui.selectable_label(
-                    matches!(settings.draft.base, BaseSettings::Noise(_)) == noise,
-                    label,
-                );
+            let current = match settings.draft.base {
+                BaseSettings::Noise(_) => Base::Noise,
+                BaseSettings::Heightmap(_) => Base::Heightmap,
+                BaseSettings::Geo(_) => Base::Geo,
+            };
+            for (base, label) in [
+                (Base::Noise, "Noise"),
+                (Base::Heightmap, "Heightmap"),
+                (Base::Geo, "Real World"),
+            ] {
+                let r = ui.selectable_label(current == base, label);
                 if r.clicked() {
-                    settings.switch(noise);
+                    settings.switch(base);
                     edit = Some(r.id);
                 }
             }
@@ -332,7 +360,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
 
             BaseSettings::Heightmap(h) => {
                 let mut options = Vec::new();
-                heightmaps(&state.asset_tree, &mut options);
+                files(&state.asset_tree, &[".png", ".raw", ".r16"], &mut options);
 
                 if let Some(path) = super::inspector::asset_picker(
                     ui,
@@ -394,7 +422,14 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
                     });
                 }
             }
+
+            BaseSettings::Geo(b) => {
+                number(ui, "Detail (m)", &mut b.detail, 0.0..=100.0, 0.1, &mut edit);
+                ui.label("Heights come from the real world area below.");
+            }
         }
+
+        import |= geo_area(ui, &state.asset_tree, &mut settings.draft, importing, &mut edit);
 
         ui.heading("Erosion");
         let e = &mut settings.draft.erosion;
@@ -422,6 +457,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
 
         ui.label("Thermal controls loose material sliding above the talus angle.");
 
+        let has_area = settings.draft.geo.is_some();
         ui.heading("Layers");
         let count = settings.draft.layers.len();
         let mut action = None;
@@ -473,6 +509,16 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
                     );
                     number(ui, "Noise", &mut r.noise, 0.0..=1.0, 0.01, &mut edit);
                     number(ui, "Strength", &mut r.strength, 0.0..=1.0, 0.01, &mut edit);
+                    if areas(ui, has_area, &mut r.areas, &mut r.exclude_areas, &mut edit) {
+                        number(
+                            ui,
+                            "Area falloff (m)",
+                            &mut r.area_falloff,
+                            0.0..=64.0,
+                            0.1,
+                            &mut edit,
+                        );
+                    }
                     buttons(ui, i, count, &mut action, &mut edit);
                 });
             });
@@ -535,6 +581,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
                         0.1,
                         &mut edit,
                     );
+                    areas(ui, has_area, &mut r.areas, &mut r.exclude_areas, &mut edit);
                     buttons(ui, i, count, &mut action, &mut edit);
                 });
             });
@@ -621,8 +668,17 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
                 ui.label(format!("{stage}: {:.0}%", fraction * 100.0));
             }
 
-            Status::PreviewReady { exact } => {
+            Status::PreviewReady {
+                exact,
+                steep_vertices,
+            } => {
                 ui.label(if *exact { "Exact" } else { "Draft" });
+                if *steep_vertices > 0 {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        crate::terrain_generate::steep_warning(*steep_vertices),
+                    );
+                }
             }
 
             Status::Failed(error) => {
@@ -638,7 +694,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
             && settings.draft.validate().is_ok() && settings.draft.validate_rules(&desc).is_ok();
         ui.horizontal(|ui| {
             for (kind, label, useful) in [(Kind::Generate, "Generate All", true), (Kind::Layers, "Apply Layers", !coords.is_empty() && !settings.draft.layers.is_empty()), (Kind::Foliage, "Apply Foliage", !coords.is_empty() && !settings.draft.foliage.is_empty())] {
-                if ui.add_enabled(valid && useful, egui::Button::new(label)).on_disabled_hover_text("Valid settings and at least one rule are required for partial application.").clicked() { apply = Some(kind); }
+                if ui.add_enabled(valid && useful && !importing, egui::Button::new(label)).on_disabled_hover_text(if importing { "Wait for the real-world import to finish." } else { "Valid settings and at least one rule are required for partial application." }).clicked() { apply = Some(kind); }
             }
         });
         if let Some(entry) = state.scene.as_mut().and_then(|s| s.terrains_mut().iter_mut().find(|e| e.slot() == slot))
@@ -671,6 +727,19 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
     if let Some(kind) = apply {
         state.terrain_generate.confirmation = Some(kind);
     }
+    if import {
+        let scene = state.scene.as_ref().unwrap();
+        let form = &mut state.terrain_geo_import.form;
+        if form
+            .as_ref()
+            .is_none_or(|form| form.target != Target::new(scene, slot))
+        {
+            match Form::new(scene, slot) {
+                Ok(new) => *form = Some(new),
+                Err(message) => state.log.error(message),
+            }
+        }
+    }
     if !open {
         state.terrain_generate.close();
     } else if cancel {
@@ -678,11 +747,185 @@ pub(super) fn show(ctx: &egui::Context, state: &mut EditorState) {
     }
 }
 
-fn heightmaps(entries: &[crate::assets_fs::AssetEntry], paths: &mut Vec<String>) {
+/// Placement of a `.rvegeo` area and roads. Returns true when Import… is clicked.
+fn geo_area(
+    ui: &mut egui::Ui,
+    tree: &[crate::assets_fs::AssetEntry],
+    draft: &mut GeneratorSettings,
+    importing: bool,
+    edit: &mut Option<egui::Id>,
+) -> bool {
+    ui.heading("Real World Area");
+    let mut import = false;
+    ui.horizontal(|ui| {
+        let mut options = Vec::new();
+        files(tree, &[".rvegeo"], &mut options);
+        let current = draft.geo.as_ref().map_or("None", |geo| geo.path.as_str());
+        if let Some(path) = super::inspector::asset_picker(ui, "generator_geo", current, &options)
+            && crate::assets_fs::is_geo_area(&path)
+            && let Ok(path) = engine_files::VirtualPath::parse(&path)
+        {
+            match &mut draft.geo {
+                Some(geo) => geo.path = path,
+                None => draft.geo = Some(Box::new(GeoSettings::new(path))),
+            }
+            *edit = Some(ui.id().with("geo"));
+        }
+        import = ui
+            .add_enabled(!importing, egui::Button::new("Import…"))
+            .clicked();
+    });
+    let is_base = matches!(draft.base, BaseSettings::Geo(_));
+    let Some(geo) = &mut draft.geo else {
+        if is_base {
+            error(ui, "Import an area or select a .rvegeo file");
+        } else {
+            ui.label("Import real heights and OpenStreetMap objects, or select a .rvegeo file.");
+        }
+        return import;
+    };
+
+    number(ui, "Scale", &mut geo.scale, 0.01..=10.0, 0.01, edit);
+    let mut height_scale = geo.height_scale.unwrap_or(geo.scale);
+    let shown = height_scale;
+    ui.horizontal(|ui| {
+        number(
+            ui,
+            "Height scale",
+            &mut height_scale,
+            0.01..=10.0,
+            0.01,
+            edit,
+        );
+        if height_scale != shown {
+            geo.height_scale = Some(height_scale);
+        }
+        if geo.height_scale.is_none() {
+            ui.weak("same as Scale");
+        } else {
+            let r = ui.button("Follow Scale");
+            if r.clicked() {
+                geo.height_scale = None;
+                *edit = Some(r.id);
+            }
+        }
+    });
+    number(
+        ui,
+        "Base height (m)",
+        &mut geo.base_height,
+        -1e6..=1e6,
+        1.0,
+        edit,
+    );
+    for (axis, label) in ["Offset X (m)", "Offset Z (m)"].iter().enumerate() {
+        number(
+            ui,
+            label,
+            &mut geo.offset[axis],
+            -100_000.0..=100_000.0,
+            1.0,
+            edit,
+        );
+    }
+    ui.label("Base height and offset are real metres.").on_hover_text("Base height is the real height placed at Y = 0. Offset is the point of the area, east and south of its center, placed at the terrain origin.");
+
+    let roads = &mut geo.roads;
+    let r = ui.checkbox(&mut roads.enabled, "Grade roads");
+    if r.changed() {
+        *edit = Some(r.id);
+    }
+    number(
+        ui,
+        "Road width scale",
+        &mut roads.width_scale,
+        0.25..=4.0,
+        0.01,
+        edit,
+    );
+    number(
+        ui,
+        "Road smoothing (m)",
+        &mut roads.smoothing,
+        0.0..=500.0,
+        1.0,
+        edit,
+    );
+    number(
+        ui,
+        "Roadside slope (°)",
+        &mut roads.slope,
+        10.0..=60.0,
+        0.1,
+        edit,
+    );
+    number(
+        ui,
+        "Roadside reach (m)",
+        &mut roads.reach,
+        0.0..=128.0,
+        1.0,
+        edit,
+    );
+    let r = ui
+        .add_enabled(!is_base, egui::Button::new("Remove Area"))
+        .on_disabled_hover_text("Choose another base first.");
+    if r.clicked() {
+        draft.geo = None;
+        *edit = Some(r.id);
+    }
+    import
+}
+
+/// Class lists of a rule; shown when there is an area or they are not empty.
+fn areas(
+    ui: &mut egui::Ui,
+    has_area: bool,
+    inside: &mut Vec<GeoClass>,
+    except: &mut Vec<GeoClass>,
+    edit: &mut Option<egui::Id>,
+) -> bool {
+    if !has_area && inside.is_empty() && except.is_empty() {
+        return false;
+    }
+    for (label, empty, list) in [
+        ("Inside", "everywhere", inside),
+        ("Except", "nothing", except),
+    ] {
+        let names = if list.is_empty() {
+            empty.to_owned()
+        } else {
+            let names: Vec<_> = list.iter().map(|class| format!("{class:?}")).collect();
+            names.join(", ")
+        };
+        egui::CollapsingHeader::new(format!("{label}: {names}"))
+            .id_salt(label)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for class in GeoClass::ALL {
+                        let mut on = list.contains(&class);
+                        let r = ui.checkbox(&mut on, format!("{class:?}"));
+                        if r.changed() {
+                            if on {
+                                list.push(class);
+                                list.sort();
+                            } else {
+                                list.retain(|v| *v != class);
+                            }
+                            *edit = Some(r.id);
+                        }
+                    }
+                });
+            });
+    }
+    true
+}
+
+fn files(entries: &[crate::assets_fs::AssetEntry], extensions: &[&str], paths: &mut Vec<String>) {
     for entry in entries {
         if entry.is_dir {
-            heightmaps(&entry.children, paths);
-        } else if [".png", ".raw", ".r16"]
+            files(&entry.children, extensions, paths);
+        } else if extensions
             .iter()
             .any(|ext| entry.path.to_ascii_lowercase().ends_with(ext))
         {
@@ -811,6 +1054,7 @@ pub(crate) fn modal(ctx: &egui::Context, state: &mut EditorState) {
                         "draft" => "Calculating draft relief",
                         "coarse" => "Calculating large terrain forms",
                         "tile" => "Calculating detailed relief",
+                        "roads" => "Grading roads",
                         "chunks" | "cached chunks" => "Building terrain chunks",
                         "snapshots" => "Preparing Undo snapshots",
                         "layers" => "Applying layer weights",
@@ -841,15 +1085,78 @@ mod tests {
         if let BaseSettings::Noise(n) = &mut settings.draft.base {
             n.amplitude = 345.0;
         }
-        settings.switch(false);
+        settings.switch(Base::Heightmap);
         if let BaseSettings::Heightmap(h) = &mut settings.draft.base {
             h.detail = 12.0;
         }
-        settings.switch(true);
+        settings.switch(Base::Noise);
         assert!(matches!(&settings.draft.base,BaseSettings::Noise(n) if n.amplitude==345.0));
-        settings.switch(false);
+        settings.switch(Base::Heightmap);
         assert!(matches!(&settings.draft.base,BaseSettings::Heightmap(h) if h.detail==12.0));
         assert_eq!(settings.published, GeneratorState::Missing);
+        settings.switch(Base::Geo);
+        assert_eq!(settings.draft.erosion, weak_erosion());
+        if let BaseSettings::Geo(b) = &mut settings.draft.base {
+            b.detail = 3.0;
+        }
+        settings.switch(Base::Noise);
+        assert_eq!(settings.draft.erosion, ErosionSettings::default());
+        settings.draft.erosion.rain = 0.9;
+        let custom = settings.draft.erosion.clone();
+        settings.switch(Base::Geo);
+        assert!(matches!(&settings.draft.base, BaseSettings::Geo(b) if b.detail == 3.0));
+        assert_eq!(settings.draft.erosion, custom);
+        settings.switch(Base::Noise);
+        assert_eq!(settings.draft.erosion, custom);
+    }
+    #[test]
+    fn window_keeps_loaded_settings() {
+        keeps(
+            "[geo]\npath='a.rvegeo'\nscale=0.5\n[base]\nkind='geo'\ndetail=2.0\n\
+             [[layers]]\nareas=['forest']\n[[foliage]]\nexclude_areas=['road']",
+        );
+        // Written before geo areas existed.
+        let old = "seed = 7\n\n[grid]\norigin = [-1, 0]\nsize = [2, 1]\n\n[base]\n\
+                   kind = \"heightmap\"\npath = \"height.png\"\nmin_height = 0.0\n\
+                   max_height = 80.0\n\n[erosion]\nrain = 0.7\n\n[[layers]]\nnoise = 0.2\n\n\
+                   [[foliage]]\ndensity = 9\n";
+        let saved = keeps(old).to_toml().unwrap();
+        assert_eq!(
+            saved.parse::<toml::Table>().unwrap(),
+            old.parse::<toml::Table>().unwrap()
+        );
+    }
+    fn keeps(text: &str) -> GeneratorSettings {
+        let settings = GeneratorSettings::from_toml(text).unwrap();
+        let mut scene = crate::scene_edit::EditorScene::new_untitled().unwrap();
+        let mut desc = engine_terrain::TerrainDesc::new(vec![engine_terrain::TerrainLayer::new(
+            0, "Ground", "a.png",
+        )]);
+        desc.foliage_types = vec![engine_terrain::TerrainFoliageType::new(0, "Grass")];
+        let slot = scene
+            .terrains_mut()
+            .add_loaded(
+                "Terrain.rveterrain".into(),
+                engine_terrain::Terrain::new(desc).unwrap(),
+            )
+            .unwrap();
+        let loaded = GeneratorState::Loaded(settings);
+        scene
+            .set_terrain_generator_by_path("Terrain.rveterrain", loaded.clone(), None)
+            .unwrap();
+        let mut state = EditorState::new(None);
+        state.scene = Some(scene);
+        state.terrain_generate.open(slot);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui.ctx(), &mut state));
+            output.textures_delta.clear();
+        }
+        let terrains = state.scene.as_ref().unwrap().terrains();
+        assert_eq!(terrains.by_slot(slot).unwrap().generator(), &loaded);
+        let window = state.terrain_generate.window_settings.as_ref().unwrap();
+        assert_eq!(window.draft, loaded.settings().unwrap());
+        window.draft.clone()
     }
     #[test]
     fn rules_reorder_remove_and_invalid_grid_remains_draft() {

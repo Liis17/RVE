@@ -1,6 +1,7 @@
 //! 3D-вьюпорт редактора.
 
 pub mod animation;
+mod billboards;
 pub mod camera;
 pub mod colliders;
 pub mod component_wires;

@@ -14,7 +14,7 @@ The scene object references a terrain manifest. Chunk data and layer textures li
 
 ### Terrain Generator
 
-Select a terrain outside Play and choose **Terrain Tools → Generate…** for noise or heightmap generation, preview and ordered layer/foliage rules. See [Terrain generation](terrain-generation.md) for all settings, application, Save, Undo and MCP workflows. Brushes and Edit Chunks are blocked while preview is active. Cancel/Esc stops preview while keeping its settings window; Generate All overwrites brush edits in replaced data.
+Select a terrain outside Play and choose **Terrain Tools → Generate…** for noise, heightmap or real-world generation, preview and ordered layer/foliage rules. See [Terrain generation](terrain-generation.md) for all settings, application, Save, Undo and MCP workflows, and [Real-world terrain](real-world-terrain.md) for importing GeoTIFF heights and OpenStreetMap data. Brushes and Edit Chunks are blocked while preview is active. Cancel/Esc stops preview while keeping its settings window; Generate All overwrites brush edits in replaced data.
 
 ### Scene Terrain Tools
 
@@ -64,19 +64,22 @@ The Inspector exposes the following schema fields. Numeric edits accept only fin
 | Max Distance | 1–2000 m; 80 for card, 300 for mesh |
 | Fade Distance | 0–Max Distance; 10% of Max Distance |
 | Casts Shadow | Boolean; false for card, true for mesh |
-| Wind Bend | 0–4; 1 for card, 0.3 for mesh |
+| Billboard Distance (mesh) | 0–2000 m; 60 for `.rvetree`, 0 for FBX. Farther instances are drawn as two crossed pictures of the model; 0 or a value from Max Distance on turns them off |
+| Wind Bend | 0–4; 1 for card, 0.3 for mesh. Disabled for `.rvetree`, which bends by its own wind data |
 | Texture (card) | Required PNG asset path |
 | Alpha Cutoff (card) | 0–1; 0.5 |
 | Width / Height (card) | 0.01–20 m; 1 / 1 |
-| Model (mesh) | Required static FBX asset path |
+| Model (mesh) | Required static FBX or `.rvetree` asset path |
 | Material Part N (mesh) | Ordered material overrides; empty list uses model materials |
 
-Changing Kind clears the previous kind's asset and card-only fields. Choose the required Texture or Model to complete the change; until then the draft is invalid and the scene keeps the previous manifest. New types use schema defaults. A type without Kind shows a warning; resource loading failures reported by the renderer also appear beside the type.
+Changing Kind clears the previous kind's asset and card-only fields. Choose the required Texture or Model to complete the change; until then the draft is invalid and the scene keeps the previous manifest. New types use schema defaults. Selecting another Model updates Billboard Distance to that model's default unless you have changed it. A type without Kind shows a warning; resource loading failures reported by the renderer also appear beside the type.
 
-For a minimal card, add a type, choose Card and select a grass PNG in Texture. For a tree, choose Mesh, select a static tree FBX, then use Add Part Material in part order to override its materials and adjust Scale Min / Max to 0.8 / 1.2.
+For a minimal card, add a type, choose Card and select a grass PNG in Texture. For an FBX tree, choose Mesh, select the static model, then use Add Part Material in part order to override its materials and adjust Scale Min / Max to 0.8 / 1.2.
+
+For a forest, create a tree with [Tree Generator](tree-generator.md), add a type, choose Mesh and select the `.rvetree` in Model. Set Density to 0.04 (one tree per 25 m² at full painted density) and Max Distance to 1500, and keep Billboard Distance at 60. Trees farther than Max Distance are not drawn, so raise it for a forest seen from afar. See [performance advice](../rendering/trees.md#performance).
 
 
-Scene and Game render foliage directly from the terrain map: card types use their PNG texture, and mesh types use their static FBX model and standard Lit Opaque/Mask material slots. A type with missing or unsupported resources is skipped with a warning in Console. Set its resource paths in the terrain manifest before painting. Changes to types or reloaded PNG, FBX and material assets recreate the terrain renderer resource.
+Scene and Game render foliage directly from the terrain map: card types use their PNG texture, and mesh types use their static FBX or `.rvetree` model and standard Lit Opaque/Mask material slots. A type with missing or unsupported resources is skipped with a warning in Console. Set its resource paths in the terrain manifest before painting. Changes to types or reloaded PNG, FBX, `.rvetree` and material assets recreate the terrain renderer resource. The pictures for distant billboards are prepared in the background; until they are ready the previous foliage stays visible, and a newly opened terrain appears after them. Foliage has no collision.
 
 ### Collision settings
 
@@ -141,4 +144,4 @@ An unloaded asset cannot be edited. Use unoccupied coordinates. Chunk edits shar
 
 ## See also
 
-[Scene editing](scene-editing.md), [Shortcuts](shortcuts.md), [MCP tools](mcp-tools.md#terrain_brush)
+[Terrain generation](terrain-generation.md), [Real-world terrain](real-world-terrain.md), [Tree models](../rendering/trees.md), [Scene editing](scene-editing.md), [Shortcuts](shortcuts.md), [MCP tools](mcp-tools.md#terrain_brush)

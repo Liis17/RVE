@@ -3,13 +3,14 @@
 use crate::asset_watch::AssetChanges;
 use crate::console::ConsoleLog;
 use crate::materials::MaterialLibrary;
-use crate::project::OpenProject;
+use crate::project::{OpenProject, read_resource_text};
 use crate::scene_edit::EditorScene;
 use crate::state::{MaterialPreviewPrimitive, SceneMaterialDrag};
 use crate::terrain_edit::{EditorTerrain, EditorTerrains, MAX_TERRAIN_CHUNKS, TerrainRegistryId};
 use crate::viewport::animation::{
     AnimationPreview, EditorAnimation, PreviewStatus, project_preview_bridge,
 };
+use crate::viewport::billboards::{BillboardCache, Loaded};
 use crate::viewport::image_loader::{DecodedImage, ImageKind, ImageLoader};
 use crate::viewport::model_loader::ModelLoader;
 use crate::viewport::placement::{PlacementCache, PlacementPreview};
@@ -30,6 +31,7 @@ use engine_render::{
     ColorLutId, SCREEN_SHADER_PARAM_COUNT, ScreenShaderId, ScreenShaderPass, ScreenShaderStage,
     ScreenShaders,
 };
+use engine_resources::ResourceHandle;
 use engine_scene::camera::Camera;
 use engine_scene::document::{LodGroup, MaterialOverride, MeshRenderer};
 use engine_scene::light::{
@@ -45,6 +47,7 @@ use engine_scene::{
 };
 use engine_scene::{CubeLut, PostProcessSettings};
 use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
+use engine_scene_render::billboard::{BILLBOARD_SIZE, Billboard};
 use engine_scene_render::{
     TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMaps, create_model_mesh,
     model_alpha_mode, model_tree_surface, model_vertices, particle_emitter_desc,
@@ -138,6 +141,11 @@ impl<Id> TerrainResources<Id> {
     fn needs_redraw(&self) -> bool {
         !self.uploads.is_empty() || self.retired.values().any(|retired| !retired.is_empty())
     }
+    fn awaits_creation(&self) -> bool {
+        self.uploads
+            .values()
+            .any(|upload| upload.resource.is_none())
+    }
     /// Uploaded chunks, total chunks, and whether creation waits for GPU retirement.
     fn upload_progress(&self, key: TerrainKey) -> Option<(usize, usize, bool)> {
         self.uploads
@@ -170,12 +178,13 @@ struct GpuTerrain<Id> {
 trait TerrainResourcePublisher {
     type Id: Copy;
 
+    /// `None` while resources are prepared in the background; the caller asks again.
     fn create(
         &mut self,
         entry: &EditorTerrain,
         capacity: u32,
         log: &mut ConsoleLog,
-    ) -> Result<Self::Id, RenderError>;
+    ) -> Result<Option<Self::Id>, RenderError>;
     fn publish(
         &mut self,
         id: Self::Id,
@@ -199,13 +208,19 @@ fn terrain_capacity(chunk_count: usize) -> u32 {
 struct FoliageGpuResources {
     dependencies: std::collections::HashSet<String>,
     models: Vec<GpuModel>,
+    meshes: Vec<MeshId>,
     textures: Vec<TextureId>,
     materials: Vec<MaterialId>,
+    /// Keeps the baked pictures for the next creation of the terrain.
+    billboards: Vec<Arc<Billboard>>,
 }
 impl FoliageGpuResources {
     fn destroy(self, renderer: &mut Renderer) -> Result<(), RenderError> {
         for model in self.models {
             destroy_model(renderer, model)?;
+        }
+        for mesh in self.meshes {
+            renderer.destroy_mesh(mesh)?;
         }
         for material in self.materials {
             renderer.destroy_material(material)?;
@@ -221,6 +236,7 @@ struct RendererTerrainPublisher<'a> {
     renderer: &'a mut Renderer,
     project: &'a OpenProject,
     foliage: &'a mut HashMap<TerrainId, FoliageGpuResources>,
+    billboards: &'a mut BillboardCache,
 }
 
 impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
@@ -231,8 +247,15 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         entry: &EditorTerrain,
         capacity: u32,
         log: &mut ConsoleLog,
-    ) -> Result<TerrainId, RenderError> {
+    ) -> Result<Option<TerrainId>, RenderError> {
         let desc = entry.terrain().desc();
+        if !self.billboards.ready(
+            &self.project.assets,
+            &self.project.resource_handle(),
+            &desc.foliage_types,
+        ) {
+            return Ok(None);
+        }
         let maps = load_terrain_maps(self.project, entry).map_err(RenderError::InvalidTerrain)?;
         for warning in &maps.warnings {
             log.warn(format!("{}: {warning}", entry.path()));
@@ -251,6 +274,7 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
             {
                 let Some(assets) = prepare_foliage_type(
                     self.project,
+                    self.billboards,
                     entry.path(),
                     source,
                     log,
@@ -325,6 +349,33 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
                             resources.materials.push(id);
                             target.mesh_parts[index].1 = Some(id);
                         }
+                        if let Some(billboard) = self.billboards.get(source) {
+                            let albedo = self.renderer.create_color_texture_from_mips(
+                                BILLBOARD_SIZE,
+                                BILLBOARD_SIZE,
+                                &billboard.albedo,
+                            )?;
+                            resources.textures.push(albedo);
+                            let normals = self
+                                .renderer
+                                .create_texture_from_mip_chain(&billboard.normals)?;
+                            resources.textures.push(normals);
+                            let material = self
+                                .renderer
+                                .create_material(&billboard.material(albedo, normals))?;
+                            resources.materials.push(material);
+                            let mesh = create_model_mesh(self.renderer, &billboard.mesh)?;
+                            resources.meshes.push(mesh);
+                            target.billboard = Some((mesh, material));
+                            for (shadow, (_, material)) in
+                                billboard.shadows.iter().zip(&target.mesh_parts)
+                            {
+                                let mesh = create_model_mesh(self.renderer, shadow)?;
+                                resources.meshes.push(mesh);
+                                target.shadow_parts.push((mesh, material.unwrap()));
+                            }
+                            resources.billboards.push(billboard);
+                        }
                     }
                     None => {}
                 }
@@ -334,7 +385,7 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         match result {
             Ok(id) => {
                 self.foliage.insert(id, resources);
-                Ok(id)
+                Ok(Some(id))
             }
             Err(error) => {
                 resources.destroy(self.renderer)?;
@@ -374,47 +425,68 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
     }
 }
 
-fn prepare_foliage_type(
+pub(super) fn prepare_foliage_type(
     project: &OpenProject,
+    billboards: &BillboardCache,
     terrain_path: &str,
     source: &engine_terrain::TerrainFoliageType,
     log: &mut ConsoleLog,
     dependencies: &mut std::collections::HashSet<String>,
-) -> Option<engine_scene_render::foliage::FoliageAssets> {
-    let mut assets = engine_scene_render::foliage::FoliageAssets::default();
-    let dependencies = std::cell::RefCell::new(dependencies);
-    match engine_scene_render::foliage::prepare_type(
-        source,
-        &mut assets,
-        &mut |path| {
-            dependencies.borrow_mut().insert(path.to_owned());
-            project.read_text(path)
-        },
-        &mut |path| {
-            dependencies.borrow_mut().insert(path.to_owned());
-            let model = project.assets.load_model(path).map_err(|e| e.to_string())?;
-            if crate::assets_fs::is_tree(path) {
-                let textures = project.assets.model_dependencies(path);
-                dependencies
-                    .borrow_mut()
-                    .extend(textures.unwrap_or_default());
-            }
-            Ok(model)
-        },
-        &mut |path| {
-            dependencies.borrow_mut().insert(path.to_owned());
-            project.assets.load_texture(path).map_err(|e| e.to_string())
-        },
-    ) {
-        Ok(()) => Some(assets),
-        Err(error) => {
+) -> Option<Arc<engine_scene_render::foliage::FoliageAssets>> {
+    let loaded: Loaded = if let Some((loaded, files)) = billboards.assets(source) {
+        dependencies.extend(files.iter().cloned());
+        loaded
+    } else {
+        prepare_foliage_assets(
+            &project.assets,
+            &project.resource_handle(),
+            source,
+            dependencies,
+        )
+        .map(Arc::new)
+    };
+    loaded
+        .inspect_err(|error| {
             log.warn(format!(
                 "{terrain_path}: foliage type {} ({}): {error}; skipped",
                 source.id, source.name
             ));
-            None
-        }
-    }
+        })
+        .ok()
+}
+
+pub(super) fn prepare_foliage_assets(
+    project_assets: &Assets,
+    project_resources: &ResourceHandle,
+    source: &engine_terrain::TerrainFoliageType,
+    dependencies: &mut std::collections::HashSet<String>,
+) -> Result<engine_scene_render::foliage::FoliageAssets, String> {
+    let mut assets = engine_scene_render::foliage::FoliageAssets::default();
+    let dependencies = std::cell::RefCell::new(dependencies);
+    engine_scene_render::foliage::prepare_type(
+        source,
+        &mut assets,
+        &mut |path| {
+            dependencies.borrow_mut().insert(path.to_owned());
+            read_resource_text(project_resources, path)
+        },
+        &mut |path| {
+            dependencies.borrow_mut().insert(path.to_owned());
+            // Recorded before loading: a missing PNG must bring the tree back when it appears.
+            if crate::assets_fs::is_tree(path) {
+                let textures = project_assets.model_dependencies(path);
+                dependencies
+                    .borrow_mut()
+                    .extend(textures.unwrap_or_default());
+            }
+            project_assets.load_model(path).map_err(|e| e.to_string())
+        },
+        &mut |path| {
+            dependencies.borrow_mut().insert(path.to_owned());
+            project_assets.load_texture(path).map_err(|e| e.to_string())
+        },
+    )?;
+    Ok(assets)
 }
 
 fn load_terrain_maps(
@@ -642,6 +714,27 @@ fn cancel_terrain_upload<P: TerrainResourcePublisher>(
     }
     Ok(())
 }
+/// Creates the terrain anew at the next publication; the visible one is drawn until then.
+fn restart_terrain_upload<P: TerrainResourcePublisher>(
+    publisher: &mut P,
+    resources: &mut TerrainResources<P::Id>,
+    key: TerrainKey,
+) -> Result<(), RenderError> {
+    cancel_terrain_upload(publisher, resources, key)?;
+    // The unknown revision is replaced by that of the terrain.
+    resources.uploads.insert(
+        key,
+        TerrainUpload {
+            revision: u64::MAX,
+            resource: None,
+            remaining: BTreeSet::new(),
+            total: 0,
+            started: Instant::now(),
+            max_batch: Duration::ZERO,
+        },
+    );
+    Ok(())
+}
 fn prepare_preview_budget<P: TerrainResourcePublisher>(
     publisher: &mut P,
     real: &mut TerrainResources<P::Id>,
@@ -720,7 +813,8 @@ fn advance_terrain_upload<P: TerrainResourcePublisher>(
             return Ok(TerrainPublication::Deferred);
         }
         let id = match publisher.create(entry, capacity, log) {
-            Ok(id) => id,
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(TerrainPublication::Deferred),
             Err(error) => {
                 resources.uploads.remove(&key);
                 return Err(error);
@@ -994,6 +1088,7 @@ pub struct SceneRenderer {
     preview_origin: [f32; 3],
     preview_visible_origin: [f32; 3],
     foliage_resources: HashMap<TerrainId, FoliageGpuResources>,
+    billboards: BillboardCache,
     texture_revisions: HashMap<EditorTextureKey, u64>,
     next_texture_revision: u64,
     asset_materials: HashMap<String, GpuAssetMaterial>,
@@ -1183,6 +1278,7 @@ impl SceneRenderer {
             preview_origin: [0.0; 3],
             preview_visible_origin: [0.0; 3],
             foliage_resources: HashMap::new(),
+            billboards: BillboardCache::default(),
             images: ImageLoader::default(),
             images_root: None,
             texture_wants: HashMap::new(),
@@ -1334,6 +1430,7 @@ impl SceneRenderer {
         for (_, resources) in self.foliage_resources.drain() {
             resources.destroy(renderer)?;
         }
+        self.billboards.clear();
         self.texture_revisions.clear();
         self.reported_material_errors.clear();
         self.reported_material_warnings.clear();
@@ -1575,6 +1672,7 @@ impl SceneRenderer {
             renderer,
             project,
             foliage: &mut self.foliage_resources,
+            billboards: &mut self.billboards,
         };
         let wanted = source.map(|(slot, _)| (scene.terrains().registry_id, slot));
         let stale: HashSet<_> = self
@@ -1739,6 +1837,7 @@ impl SceneRenderer {
                 renderer,
                 project,
                 foliage: &mut self.foliage_resources,
+                billboards: &mut self.billboards,
             },
             &mut self.terrains,
             scene.terrains_mut(),
@@ -1747,6 +1846,9 @@ impl SceneRenderer {
             active_stroke,
             frame_time,
         )?;
+        if !self.terrains.awaits_creation() && !self.terrain_preview.awaits_creation() {
+            self.billboards.prune();
+        }
         Ok(terrain_draws(&self.terrains, scene.terrains(), instances)
             .map(|(id, instance)| TerrainFrame {
                 id,
@@ -1880,6 +1982,8 @@ impl SceneRenderer {
         log: &mut ConsoleLog,
         screen_errors: &mut HashMap<String, String>,
     ) -> Result<(), RenderError> {
+        self.billboards
+            .reload(|dependencies| foliage_matches_changes(dependencies, changes));
         let uploading: Vec<_> = self.terrains.uploads.keys().copied().collect();
         {
             let mut publisher = RendererTerrainPublisher {
@@ -1887,9 +1991,10 @@ impl SceneRenderer {
                 renderer,
                 project,
                 foliage: &mut self.foliage_resources,
+                billboards: &mut self.billboards,
             };
             for key in uploading {
-                cancel_terrain_upload(&mut publisher, &mut self.terrains, key)?;
+                restart_terrain_upload(&mut publisher, &mut self.terrains, key)?;
             }
         }
         let changed_terrains = self
@@ -1899,7 +2004,7 @@ impl SceneRenderer {
                 self.foliage_resources
                     .get(&terrain.id)
                     .filter(|resources| foliage_matches_changes(&resources.dependencies, changes))
-                    .map(|_| (*key, terrain.id))
+                    .map(|_| *key)
             })
             .collect::<Vec<_>>();
         let mut publisher = RendererTerrainPublisher {
@@ -1907,12 +2012,10 @@ impl SceneRenderer {
             renderer,
             project,
             foliage: &mut self.foliage_resources,
+            billboards: &mut self.billboards,
         };
-        for (key, id) in changed_terrains {
-            cancel_terrain_upload(&mut publisher, &mut self.terrains, key)?;
-            let capacity = self.terrains[&key].capacity;
-            retire_terrain(&mut publisher, &mut self.terrains, key, id, capacity)?;
-            self.terrains.remove(&key);
+        for key in changed_terrains {
+            restart_terrain_upload(&mut publisher, &mut self.terrains, key)?;
         }
         if changes.rescan || changes.tree_changed || changes.prefab_paths().next().is_some() {
             self.placement = PlacementCache::default();
@@ -5190,6 +5293,7 @@ mod tests {
         assert!(
             prepare_foliage_type(
                 &project,
+                &Default::default(),
                 "ground.rveterrain",
                 &ty,
                 &mut log,
@@ -5213,6 +5317,7 @@ mod tests {
         ty.texture = Some("/textures/shared.png".into());
         let loaded = prepare_foliage_type(
             &project,
+            &Default::default(),
             "ground.rveterrain",
             &ty,
             &mut log,
@@ -5221,6 +5326,72 @@ mod tests {
         .unwrap();
         assert!(loaded.textures.contains_key("textures/shared.png"));
         assert_eq!(log.entries().count(), 1);
+    }
+
+    #[test]
+    fn foliage_trees_load_and_reload_with_their_textures() {
+        let root = std::env::temp_dir().join(format!("rve-foliage-tree-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Assets/trees")).unwrap();
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../examples/demo-game/project.rveproject"
+            ),
+            root.join("project.rveproject"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Assets/trees/oak.rvetree"),
+            "version = 1\nstyle = 'ps1'\n[leaves]\ntexture = '/trees/leaf.png'",
+        )
+        .unwrap();
+        let project = OpenProject::open(&root).unwrap();
+        let mut ty = engine_terrain::TerrainFoliageType::new(0, "Oak");
+        ty.kind = Some(engine_terrain::TerrainFoliageKind::Mesh);
+        ty.model = Some("/trees/oak.rvetree".into());
+        let mut log = ConsoleLog::default();
+        let mut load = || {
+            let mut dependencies = Default::default();
+            let assets = prepare_foliage_type(
+                &project,
+                &Default::default(),
+                "a.rveterrain",
+                &ty,
+                &mut log,
+                &mut dependencies,
+            );
+            (assets, dependencies)
+        };
+        let changed = |path| AssetChanges {
+            paths: [VirtualPath::parse(path).unwrap()].into_iter().collect(),
+            ..Default::default()
+        };
+        // Without its PNG the type is skipped, but still waits for the file.
+        let (assets, dependencies) = load();
+        assert!(assets.is_none());
+        assert!(foliage_matches_changes(
+            &dependencies,
+            &changed("trees/leaf.png")
+        ));
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../examples/demo-game/Assets/textures/shared.png"
+            ),
+            root.join("Assets/trees/leaf.png"),
+        )
+        .unwrap();
+        let (assets, dependencies) = load();
+        let model = &assets.unwrap().models["trees/oak.rvetree"];
+        assert!(model.meshes.iter().all(|mesh| mesh.tree.is_some()));
+        for path in ["trees/oak.rvetree", "trees/leaf.png"] {
+            assert!(foliage_matches_changes(&dependencies, &changed(path)));
+        }
+        assert!(!foliage_matches_changes(
+            &dependencies,
+            &changed("trees/pine.rvetree")
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6421,6 +6592,7 @@ range = 10
         groups: Vec<usize>,
         uploaded: std::collections::BTreeMap<[i32; 2], TerrainChunkBuffers>,
         fail_create: bool,
+        not_ready: bool,
         live: std::collections::BTreeMap<usize, u32>,
         retired: Vec<(usize, usize)>,
         release_delay: usize,
@@ -6437,7 +6609,10 @@ range = 10
             _: &EditorTerrain,
             capacity: u32,
             _: &mut ConsoleLog,
-        ) -> Result<usize, RenderError> {
+        ) -> Result<Option<usize>, RenderError> {
+            if self.not_ready {
+                return Ok(None);
+            }
             self.capacities.push(capacity);
             if self.fail_create {
                 return Err(RenderError::InvalidTerrain("create failed".into()));
@@ -6447,7 +6622,7 @@ range = 10
             self.peak = self.peak.max(slots);
             self.live.insert(self.capacities.len(), capacity);
             self.free = capacity as usize;
-            Ok(self.capacities.len())
+            Ok(Some(self.capacities.len()))
         }
 
         fn publish(
@@ -6607,6 +6782,7 @@ range = 10
                     256,
                     &mut ConsoleLog::default(),
                 )
+                .unwrap()
                 .unwrap();
             retire_terrain(&mut test.publisher, &mut preview, key, id, 256).unwrap();
             // Full replacement retires the preview first; its capacity remains charged.
@@ -6710,6 +6886,7 @@ range = 10
                 800,
                 &mut ConsoleLog::default(),
             )
+            .unwrap()
             .unwrap();
         retire_terrain(&mut test.publisher, &mut test.resources, key, retired, 800).unwrap();
         assert!(
@@ -7012,6 +7189,7 @@ active = true
                 498,
                 &mut ConsoleLog::default(),
             )
+            .unwrap()
             .unwrap();
         retire_terrain(&mut test.publisher, &mut test.resources, key, preview, 498).unwrap();
         let before = test.terrains.by_slot(0).unwrap().terrain().desc().clone();
@@ -7096,6 +7274,30 @@ active = true
             test.sync();
         }
         assert!(test.publisher.live.is_empty());
+    }
+
+    #[test]
+    fn changed_foliage_files_keep_the_old_terrain_until_the_new_one_is_prepared() {
+        let mut test = TerrainTest::new();
+        let key = *test.resources.keys().next().unwrap();
+        assert_eq!(test.resources[&key].id, 1);
+        test.publisher.not_ready = true;
+        // A second change while the pictures are baked must not lose the first.
+        for _ in 0..2 {
+            restart_terrain_upload(&mut test.publisher, &mut test.resources, key).unwrap();
+            test.sync();
+            test.sync();
+            assert_eq!(test.resources[&key].id, 1);
+            assert!(test.resources.needs_redraw());
+            // The prepared assets are kept until then.
+            assert!(test.resources.awaits_creation());
+            assert!(test.publisher.destroyed.is_empty());
+        }
+        test.publisher.not_ready = false;
+        test.sync();
+        assert_eq!(test.resources[&key].id, 2);
+        assert_eq!(test.publisher.destroyed, [1]);
+        assert!(test.resources.uploads.is_empty());
     }
 
     #[test]

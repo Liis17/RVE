@@ -19,7 +19,7 @@ A virtual path selects the same resource in loose development files and packed g
 
 ### Terrain assets
 
-A terrain uses a `.rveterrain` manifest and a sibling `<stem>.chunks/` folder of `.rvetchunk` files. Optional `<stem>.rveterraingen` stores editor-only generation settings. Manage the group through Project; builds use saved chunks and exclude the settings file. See [Terrain generation](../editor/terrain-generation.md) for the complete settings format and workflows.
+A terrain uses a `.rveterrain` manifest and a sibling `<stem>.chunks/` folder of `.rvetchunk` files. Optional `<stem>.rveterraingen` stores editor-only generation settings. The settings can refer to an editor-only `.rvegeo` file, an imported [real-world area](../editor/real-world-terrain.md), and to a heightmap. Manage the group through Project; builds use saved chunks and exclude the settings file, the area and heightmaps used only for generation. See [Terrain generation](../editor/terrain-generation.md) for the complete settings format and workflows.
 
 ### Virtual paths
 
@@ -30,7 +30,7 @@ scripts/jump.lua
 
 New Project supplies `Assets/scenes/main.rvescene`, `Assets/models/cube.fbx`, `Assets/cameras/default.camerasettings`, `Assets/cameras/default.postprocess` and `Assets/scripts/jump.lua`. The Rust crate has `Scripts/Cargo.toml` and `Scripts/src/lib.rs`. A project using `HeavyScripts/` instead sets `heavy_scripts = "HeavyScripts"`. This is a disk directory relative to the project. Generated files include `.rve/sdk/rve-sdk/`, `.rve/target/`, `.rve/cargo-home/` and model and acoustics caches.
 
-[Tree models](../rendering/trees.md) use `.rvetree` files under `Assets/`. Reference them as models in a Mesh Renderer. The build includes their external PNG dependencies.
+[Tree models](../rendering/trees.md) use `.rvetree` files under `Assets/`. Reference them as models in a Mesh Renderer or in a mesh foliage type of a [terrain](../scenes/terrain.md). The build includes their external PNG dependencies.
 
 ### `[[prefabs]]`
 

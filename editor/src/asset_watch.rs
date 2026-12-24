@@ -255,6 +255,7 @@ fn classify(
         event.kind,
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
     );
+    let content_event = matches!(event.kind, EventKind::Modify(_)) && !tree_event;
     let mut paths = HashSet::new();
     let mut directory_paths = HashSet::new();
     let mut inside_assets = false;
@@ -275,6 +276,11 @@ fn classify(
         let Some(components) = components else {
             continue;
         };
+        // Windows сообщает об изменении папки при записи любого файла в ней. Само изменение придёт
+        // отдельным событием файла, а путь папки задел бы все ресурсы внутри неё.
+        if content_event && path_is_directory(path) == Some(true) {
+            continue;
+        }
         if let Ok(virtual_path) = VirtualPath::parse(&components.join("/")) {
             inside_assets = true;
             let is_directory = match event.kind {
@@ -312,7 +318,9 @@ fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{CreateKind, Flag, ModifyKind, RemoveKind, RenameMode};
+    use notify::event::{
+        CreateKind, DataChange, Flag, MetadataKind, ModifyKind, RemoveKind, RenameMode,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -495,6 +503,42 @@ mod tests {
             folder
                 .directory_paths
                 .contains(&VirtualPath::parse("textures/world").unwrap())
+        );
+    }
+
+    #[test]
+    fn modified_directories_are_ignored_but_their_files_and_renames_are_not() {
+        let root = TempRoot::new();
+        let roots = root.roots();
+        let directory = root.0.join("terrain");
+        let file = directory.join("area.rvegeo");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&file, "area").unwrap();
+        for kind in [
+            ModifyKind::Any,
+            ModifyKind::Data(DataChange::Any),
+            ModifyKind::Metadata(MetadataKind::WriteTime),
+        ] {
+            assert!(changes(event(EventKind::Modify(kind), &[&directory]), &roots).is_empty());
+            let result = changes(event(EventKind::Modify(kind), &[&directory, &file]), &roots);
+            assert_eq!(
+                result.paths,
+                HashSet::from([VirtualPath::parse("terrain/area.rvegeo").unwrap()])
+            );
+            assert!(!result.tree_changed);
+        }
+        let renamed = changes(
+            event(
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                &[&directory],
+            ),
+            &roots,
+        );
+        assert!(
+            renamed.tree_changed
+                && renamed
+                    .directory_paths
+                    .contains(&VirtualPath::parse("terrain").unwrap())
         );
     }
 

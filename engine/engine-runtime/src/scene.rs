@@ -26,6 +26,7 @@ use engine_scene::{
     World, expand,
 };
 use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_process};
+use engine_scene_render::billboard::Billboard;
 use engine_scene_render::particle_emitter_desc;
 use engine_scene_render::{
     TerrainImage, TerrainLayerImages, TerrainLayerMaps, create_model_mesh, model_alpha_mode,
@@ -89,6 +90,8 @@ pub(crate) struct PreparedTerrain {
     pub terrain: Terrain,
     pub layer_maps: TerrainLayerMaps,
     pub disabled_foliage: HashSet<u8>,
+    /// Far billboards by foliage type id.
+    pub billboards: HashMap<u8, Billboard>,
 }
 
 #[derive(Default)]
@@ -978,7 +981,7 @@ fn prepare_terrain_assets(
         for warning in &layer_maps.warnings {
             log::warn!("[terrain] {label}: {warning}");
         }
-        let disabled_foliage = if graphical && !terrain.desc().chunks.is_empty() {
+        let (disabled_foliage, billboards) = if graphical && !terrain.desc().chunks.is_empty() {
             foliage::prepare(
                 resources,
                 &terrain,
@@ -995,7 +998,7 @@ fn prepare_terrain_assets(
                 interrupted,
             )?
         } else {
-            HashSet::new()
+            Default::default()
         };
         prepared.insert(
             path,
@@ -1003,6 +1006,7 @@ fn prepare_terrain_assets(
                 terrain,
                 layer_maps,
                 disabled_foliage,
+                billboards,
             },
         );
     }
@@ -2780,9 +2784,14 @@ fn upload_terrain_resources(
             &mut layer_descs,
         )
         .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
+        let key = TerrainResourceKey {
+            owner: cache_owner,
+            path: path.clone(),
+        };
         let levels = foliage::upload(
             renderer,
             assets,
+            &key,
             prepared,
             &mut render_desc.foliage_types,
             gpu_models,
@@ -2792,6 +2801,7 @@ fn upload_terrain_resources(
             error_material,
             dependencies,
             texture_dependencies,
+            created,
         )?;
         terrain_meshes.insert(path.clone(), levels);
         let id = renderer
@@ -2814,16 +2824,7 @@ fn upload_terrain_resources(
         renderer
             .set_terrain_chunks(id, &chunks)
             .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
-        terrains.insert(
-            path.clone(),
-            (
-                TerrainResourceKey {
-                    owner: cache_owner,
-                    path: path.clone(),
-                },
-                id,
-            ),
-        );
+        terrains.insert(path.clone(), (key, id));
     }
     Ok(terrains)
 }
