@@ -14,6 +14,7 @@ use engine_scene::{
     ParticleShapeComponent,
 };
 
+pub mod billboard;
 pub mod foliage;
 mod model;
 mod terrain;
