@@ -1360,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "engine-resources"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
  "engine-files",
@@ -1370,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.61.0"
+version = "0.62.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1383,6 +1383,8 @@ dependencies = [
  "engine-files",
  "engine-gui",
  "engine-input",
+ "engine-nav",
+ "engine-nav-scene",
  "engine-network",
  "engine-physics",
  "engine-platform",
@@ -1434,11 +1436,12 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.41.1"
+version = "0.42.0"
 dependencies = [
  "engine-console",
  "engine-files",
  "engine-gui",
+ "engine-nav",
  "engine-physics",
  "engine-platform",
  "engine-project",
@@ -4253,7 +4256,7 @@ dependencies = [
 
 [[package]]
 name = "rve-sdk"
-version = "0.35.0"
+version = "0.36.0"
 
 [[package]]
 name = "rve-server"

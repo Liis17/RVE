@@ -3140,6 +3140,10 @@ impl ScriptTransaction {
         self.scene_state = state;
     }
 
+    pub(crate) fn navigation(&self) -> Option<Arc<engine_nav::NavGraph>> {
+        self.scene_state.borrow().navigation.clone()
+    }
+
     /// Запрос загрузки сцены: путь должен быть объявлен и включён в проекте. Запрос последнего
     /// успешного вызова кадра отдаёт хост после конца кадра.
     pub(crate) fn request_scene_load(&mut self, path: &str) -> Result<(), String> {

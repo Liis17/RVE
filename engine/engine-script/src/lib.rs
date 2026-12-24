@@ -12,6 +12,7 @@ mod library;
 mod lifecycle;
 mod lite;
 mod math_lua;
+mod navigation;
 mod net;
 mod physics;
 mod platform;

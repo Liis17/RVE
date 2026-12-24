@@ -1236,6 +1236,13 @@ impl ScriptHost {
         Ok(())
     }
 
+    /// Задаёт навигационную сетку текущей сцены для `rve.nav` и `ctx.navigation()`; `None` убирает
+    /// прежнюю. Вызывающий код меняет её сразу после создания хоста и после успешного
+    /// [`Self::replace_scene`]: старые `on_destroy` видят прежнюю сетку, новые `on_start` — новую.
+    pub fn set_navigation(&mut self, graph: Option<Arc<engine_nav::NavGraph>>) {
+        self.scene_state.borrow_mut().navigation = graph;
+    }
+
     /// Имя текущей сцены: путь, с которым она загружена или на который заменена.
     pub fn current_scene(&self) -> String {
         self.scene_state.borrow().current.clone()
@@ -4747,6 +4754,9 @@ mod component_tests;
 mod keep_on_load_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+#[path = "host/navigation_tests.rs"]
+mod navigation_tests;
 #[cfg(test)]
 mod net_tests;
 #[cfg(test)]
