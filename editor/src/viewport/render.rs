@@ -10,7 +10,7 @@ use crate::terrain_edit::{EditorTerrain, EditorTerrains, MAX_TERRAIN_CHUNKS, Ter
 use crate::viewport::animation::{
     AnimationPreview, EditorAnimation, PreviewStatus, project_preview_bridge,
 };
-use crate::viewport::billboards::BillboardCache;
+use crate::viewport::billboards::{BillboardCache, Loaded};
 use crate::viewport::image_loader::{DecodedImage, ImageKind, ImageLoader};
 use crate::viewport::model_loader::ModelLoader;
 use crate::viewport::placement::{PlacementCache, PlacementPreview};
@@ -141,6 +141,11 @@ impl<Id> TerrainResources<Id> {
     fn needs_redraw(&self) -> bool {
         !self.uploads.is_empty() || self.retired.values().any(|retired| !retired.is_empty())
     }
+    fn awaits_creation(&self) -> bool {
+        self.uploads
+            .values()
+            .any(|upload| upload.resource.is_none())
+    }
     /// Uploaded chunks, total chunks, and whether creation waits for GPU retirement.
     fn upload_progress(&self, key: TerrainKey) -> Option<(usize, usize, bool)> {
         self.uploads
@@ -269,6 +274,7 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
             {
                 let Some(assets) = prepare_foliage_type(
                     self.project,
+                    self.billboards,
                     entry.path(),
                     source,
                     log,
@@ -379,7 +385,6 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
         match result {
             Ok(id) => {
                 self.foliage.insert(id, resources);
-                self.billboards.prune();
                 Ok(Some(id))
             }
             Err(error) => {
@@ -420,26 +425,34 @@ impl TerrainResourcePublisher for RendererTerrainPublisher<'_> {
     }
 }
 
-fn prepare_foliage_type(
+pub(super) fn prepare_foliage_type(
     project: &OpenProject,
+    billboards: &BillboardCache,
     terrain_path: &str,
     source: &engine_terrain::TerrainFoliageType,
     log: &mut ConsoleLog,
     dependencies: &mut std::collections::HashSet<String>,
-) -> Option<engine_scene_render::foliage::FoliageAssets> {
-    prepare_foliage_assets(
-        &project.assets,
-        &project.resource_handle(),
-        source,
-        dependencies,
-    )
-    .inspect_err(|error| {
-        log.warn(format!(
-            "{terrain_path}: foliage type {} ({}): {error}; skipped",
-            source.id, source.name
-        ));
-    })
-    .ok()
+) -> Option<Arc<engine_scene_render::foliage::FoliageAssets>> {
+    let loaded: Loaded = if let Some((loaded, files)) = billboards.assets(source) {
+        dependencies.extend(files.iter().cloned());
+        loaded
+    } else {
+        prepare_foliage_assets(
+            &project.assets,
+            &project.resource_handle(),
+            source,
+            dependencies,
+        )
+        .map(Arc::new)
+    };
+    loaded
+        .inspect_err(|error| {
+            log.warn(format!(
+                "{terrain_path}: foliage type {} ({}): {error}; skipped",
+                source.id, source.name
+            ));
+        })
+        .ok()
 }
 
 pub(super) fn prepare_foliage_assets(
@@ -1833,6 +1846,9 @@ impl SceneRenderer {
             active_stroke,
             frame_time,
         )?;
+        if !self.terrains.awaits_creation() && !self.terrain_preview.awaits_creation() {
+            self.billboards.prune();
+        }
         Ok(terrain_draws(&self.terrains, scene.terrains(), instances)
             .map(|(id, instance)| TerrainFrame {
                 id,
@@ -5277,6 +5293,7 @@ mod tests {
         assert!(
             prepare_foliage_type(
                 &project,
+                &Default::default(),
                 "ground.rveterrain",
                 &ty,
                 &mut log,
@@ -5300,6 +5317,7 @@ mod tests {
         ty.texture = Some("/textures/shared.png".into());
         let loaded = prepare_foliage_type(
             &project,
+            &Default::default(),
             "ground.rveterrain",
             &ty,
             &mut log,
@@ -5334,8 +5352,14 @@ mod tests {
         let mut log = ConsoleLog::default();
         let mut load = || {
             let mut dependencies = Default::default();
-            let assets =
-                prepare_foliage_type(&project, "a.rveterrain", &ty, &mut log, &mut dependencies);
+            let assets = prepare_foliage_type(
+                &project,
+                &Default::default(),
+                "a.rveterrain",
+                &ty,
+                &mut log,
+                &mut dependencies,
+            );
             (assets, dependencies)
         };
         let changed = |path| AssetChanges {
@@ -7265,6 +7289,8 @@ active = true
             test.sync();
             assert_eq!(test.resources[&key].id, 1);
             assert!(test.resources.needs_redraw());
+            // The prepared assets are kept until then.
+            assert!(test.resources.awaits_creation());
             assert!(test.publisher.destroyed.is_empty());
         }
         test.publisher.not_ready = false;
