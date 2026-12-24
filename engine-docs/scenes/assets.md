@@ -4,7 +4,7 @@ Keep source files under `Assets/` and reference them by virtual path. A scene de
 
 ## Concepts
 
-A mesh renderer draws FBX parts with imported materials or [tree models](../rendering/trees.md) with generated bark and foliage. Use a base-color override for a shared model with different artwork. An environment supplies lighting and can also draw a skybox.
+A mesh renderer draws FBX parts with imported materials or [tree models](../rendering/trees.md) with generated bark and foliage. Mesh foliage types of a [terrain](terrain.md) accept the same two model formats. Use a base-color override for a shared model with different artwork. An environment supplies lighting and can also draw a skybox.
 
 ## Reference
 
