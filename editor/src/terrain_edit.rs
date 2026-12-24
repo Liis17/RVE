@@ -1132,18 +1132,28 @@ pub(crate) fn remap_terrain_desc_paths(
 ) -> bool {
     let mut changed = false;
     for layer in &mut desc.layers {
-        changed |= remap_terrain_layer_path(remap, &mut layer.albedo);
+        changed |= remap_terrain_path(remap, &mut layer.albedo);
         if let Some(path) = &mut layer.normal {
-            changed |= remap_terrain_layer_path(remap, path);
+            changed |= remap_terrain_path(remap, path);
         }
         if let Some(path) = &mut layer.height {
-            changed |= remap_terrain_layer_path(remap, path);
+            changed |= remap_terrain_path(remap, path);
+        }
+    }
+    for foliage in &mut desc.foliage_types {
+        for path in foliage
+            .texture
+            .iter_mut()
+            .chain(&mut foliage.model)
+            .chain(&mut foliage.materials)
+        {
+            changed |= remap_terrain_path(remap, path);
         }
     }
     changed
 }
 
-fn remap_terrain_layer_path(remap: &crate::asset_refs::PathRemap, path: &mut String) -> bool {
+fn remap_terrain_path(remap: &crate::asset_refs::PathRemap, path: &mut String) -> bool {
     let mapped = if path.starts_with('/') {
         remap.map(path)
     } else {
