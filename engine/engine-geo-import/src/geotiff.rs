@@ -1,4 +1,7 @@
-use crate::{Error, guard, projection::Crs};
+use crate::{Error, guard, osm_source::attributes, projection::Crs};
+use quick_xml::Reader;
+use quick_xml::escape::resolve_xml_entity;
+use quick_xml::events::Event;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -357,20 +360,136 @@ fn coordinate_system(keys: &HashMap<u16, u16>) -> Result<(u32, Crs), Error> {
 
 /// GDAL keeps the unit of the band and its scaling in XML items with these roles.
 fn check_metadata(xml: &str) -> Result<(), Error> {
-    let item = |role: &str| {
-        let rest = xml.split_once(&format!("role=\"{role}\""))?.1;
-        Some(rest.split_once('>')?.1.split_once('<')?.0.trim())
-    };
-    if let Some(unit) = item("unittype")
-        && !["", "m", "metre", "metres", "meter", "meters"]
-            .contains(&unit.to_ascii_lowercase().as_str())
-    {
-        return Err(format!("heights must be in metres, found {unit:?}"));
-    }
-    for (role, neutral) in [("scale", 1.0), ("offset", 0.0)] {
-        if item(role).is_some_and(|v| v.parse() != Ok(neutral)) {
-            return Err(format!("band {role} is not supported"));
+    let invalid = |e: &dyn std::fmt::Display| format!("invalid GDAL_METADATA: {e}");
+    let mut reader = Reader::from_str(xml);
+    // Role and text of every open element.
+    let mut open: Vec<(String, String)> = Vec::new();
+    loop {
+        let event = reader.read_event().map_err(|e| invalid(&e))?;
+        let closed = matches!(event, Event::Empty(_) | Event::End(_));
+        let text = match event {
+            Event::Start(e) | Event::Empty(e) => {
+                let mut role = String::new();
+                for attribute in attributes(&e) {
+                    let (key, value) = attribute.map_err(|e| invalid(&e))?;
+                    if key.eq_ignore_ascii_case(b"role") {
+                        role = value.trim().to_ascii_lowercase();
+                    }
+                }
+                open.push((role, String::new()));
+                String::new()
+            }
+            Event::Text(e) => e.decode().map_err(|e| invalid(&e))?.into(),
+            Event::CData(e) => e.decode().map_err(|e| invalid(&e))?.into(),
+            Event::GeneralRef(e) => match e.resolve_char_ref().map_err(|e| invalid(&e))? {
+                Some(c) => c.into(),
+                None => {
+                    let name = e.decode().map_err(|e| invalid(&e))?;
+                    resolve_xml_entity(&name)
+                        .ok_or_else(|| invalid(&format!("unknown entity {name:?}")))?
+                        .into()
+                }
+            },
+            Event::Eof if open.is_empty() => return Ok(()),
+            Event::Eof => return Err(invalid(&"unclosed element")),
+            _ => String::new(),
+        };
+        if let Some((_, value)) = open.last_mut() {
+            value.push_str(&text);
+        }
+        if closed && let Some((role, value)) = open.pop() {
+            check_item(&role, value.trim())?;
         }
     }
+}
+fn check_item(role: &str, value: &str) -> Result<(), Error> {
+    let neutral = match role {
+        "unittype" => {
+            let metres = ["", "m", "metre", "metres", "meter", "meters"];
+            if !metres.contains(&value.to_ascii_lowercase().as_str()) {
+                return Err(format!("heights must be in metres, found {value:?}"));
+            }
+            return Ok(());
+        }
+        "scale" => 1.0,
+        "offset" => 0.0,
+        _ => return Ok(()),
+    };
+    if value.parse() != Ok(neutral) {
+        return Err(format!("band {role} is not supported"));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_metadata;
+
+    #[test]
+    fn metadata_items_are_found_in_any_valid_spelling() {
+        let feet = [
+            "<Item role=\"unittype\">ft</Item>",
+            "<Item role='unittype'>ft</Item>",
+            "<Item\n\trole = \"unittype\"  >\n ft </Item>",
+            "<Item role='unittype' sample='0' name='UNITTYPE'>ft</Item>",
+            "<Item name='UNITTYPE' sample='0' role='UnitType'>ft</Item>",
+            "<Item role='&#117;nittype'>ft</Item>",
+            "<Item role='unittype'>f&#116;</Item>",
+            "<Item role='unittype'>f<!-- -->t</Item>",
+            "<Item role='unittype'><![CDATA[ft]]></Item>",
+            // Every band and every item counts.
+            "<Item role='unittype' sample='0'>m</Item><Item role='unittype' sample='1'>ft</Item>",
+            "<Item name='a'>role=\"unittype\">m</Item><Item role='unittype'>ft</Item>",
+        ];
+        for items in feet {
+            let e = check_metadata(&format!("<GDALMetadata>{items}</GDALMetadata>")).unwrap_err();
+            assert_eq!(e, "heights must be in metres, found \"ft\"", "{items}");
+        }
+        let e = check_metadata("<Item role='unittype'>&lt;ft&gt;</Item>").unwrap_err();
+        assert!(e.contains("\"<ft>\""), "{e}");
+        for (items, role) in [
+            ("<Item sample='0' role='scale'>0.1</Item>", "scale"),
+            ("<Item role='offset' sample='0'>-5</Item>", "offset"),
+            (
+                "<Item role='scale'>1</Item><Item role='scale'>2</Item>",
+                "scale",
+            ),
+            ("<Item role='scale'>one</Item>", "scale"),
+            ("<Item role='offset'/>", "offset"),
+        ] {
+            let e = check_metadata(items).unwrap_err();
+            assert_eq!(e, format!("band {role} is not supported"), "{items}");
+        }
+        for items in [
+            "",
+            "<GDALMetadata/>",
+            "<?xml version='1.0'?><GDALMetadata><Item name='AREA'>&amp; ft</Item></GDALMetadata>",
+            "<Item role='unittype'> Metre </Item><Item role='unittype'/>",
+            "<Item role='scale'>1.0</Item><Item role='offset'> 0e0 </Item>",
+            "<!-- <Item role=\"unittype\">ft</Item> -->",
+        ] {
+            check_metadata(items).unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_metadata_is_an_error() {
+        for xml in [
+            "<Item role='unittype'>m",
+            "<Item role='unittype",
+            "<Item role=unittype>m</Item>",
+            "<Item role>m</Item>",
+            "<Item role='&none;'>m</Item>",
+            "<Item role='unittype'>&none;</Item>",
+            "<Item role='unittype'>&#xFFFFFFFF;</Item>",
+            "<Item role='unittype'>m & m</Item>",
+            "<Item role='unittype'>m</Other>",
+            "</Item>",
+            "<!-- ",
+            "<![CDATA[",
+        ] {
+            let e = check_metadata(xml).unwrap_err();
+            assert!(e.starts_with("invalid GDAL_METADATA: "), "{xml}: {e}");
+        }
+    }
 }

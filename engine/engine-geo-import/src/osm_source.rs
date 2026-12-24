@@ -456,7 +456,7 @@ fn add_xml(e: &BytesStart, item: &mut Item) -> Result<(), Error> {
 
 /// Names and unescaped values. Only the five predefined entities are known, so entities of a
 /// document type are errors and never expand.
-fn attributes<'a>(
+pub(crate) fn attributes<'a>(
     e: &'a BytesStart,
 ) -> impl Iterator<Item = Result<(&'a [u8], Cow<'a, str>), Error>> {
     let mut attributes = e.attributes();
