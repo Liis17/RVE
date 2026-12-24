@@ -4187,6 +4187,7 @@ dependencies = [
  "engine-console",
  "engine-core",
  "engine-files",
+ "engine-geo-import",
  "engine-gui",
  "engine-input",
  "engine-mcp",

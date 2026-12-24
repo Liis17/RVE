@@ -1,4 +1,4 @@
-mod assets;
+pub(crate) mod assets;
 mod build;
 pub(crate) mod capture;
 mod edit;
@@ -349,9 +349,10 @@ pub(crate) fn dispatch(
     permissions: Permissions,
 ) -> Result<Value, String> {
     match tool {
-        "terrain_generate" | "terrain_generate_status" | "terrain_generate_cancel" => {
-            terrain::call(tool, arguments, app.mcp_state_mut())
-        }
+        "terrain_generate"
+        | "terrain_generate_status"
+        | "terrain_generate_cancel"
+        | "terrain_geo_import" => terrain::call(tool, arguments, app.mcp_state_mut(), permissions),
         "editor_status"
         | "list_assets"
         | "list_project_files"
@@ -561,7 +562,7 @@ mod tests {
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 54);
+        assert_eq!(names.len(), 55);
         assert!(names.contains(&"editor_status"));
         assert!(names.contains(&"get_console_log"));
         assert!(names.contains(&"capture_view"));
@@ -572,6 +573,7 @@ mod tests {
             ("set_static", Permission::EditScene),
             ("undo", Permission::EditScene),
             ("write_text_file", Permission::Assets),
+            ("terrain_geo_import", Permission::Assets),
             ("open_project", Permission::Assets),
             ("play_start", Permission::Play),
             ("console_command", Permission::Play),
@@ -953,6 +955,7 @@ mod tests {
                 permission,
                 Permissions {
                     edit_scene: allowed,
+                    assets: allowed,
                     ..Permissions::default()
                 },
                 app.mcp_state_mut().mcp_generation,
@@ -1293,6 +1296,89 @@ mod tests {
                 );
                 clean(parent, app);
             }
+        }
+        #[test]
+        fn geo_import_reports_through_status_and_cancel() {
+            use crate::terrain_geo_import::fixtures;
+            let (parent, mut app, id) = fixture();
+            let source = |name: &str| parent.join(name).to_str().unwrap().to_owned();
+            std::fs::write(source("a.tif"), fixtures::geotiff()).unwrap();
+            std::fs::write(source("map.osm"), fixtures::OSM).unwrap();
+            let status = |app: &mut EditorApp| {
+                run(app, "terrain_generate_status", json!({"object":id}), false).unwrap()
+            };
+            let finish = |app: &mut EditorApp| {
+                let state = app.mcp_state_mut();
+                let scene = state.scene.as_mut();
+                state.terrain_geo_import.finish_for_tests(scene, false);
+            };
+            assert_eq!(status(&mut app)["geo_import"], Value::Null);
+            let args = json!({"object":id,"files":[source("a.tif")],"osm":source("map.osm"),"center":{"lat":43.35,"lon":42.45},"size_km":1.5,"output":"map.rvegeo"});
+            let with = |name: &str, value: Value| {
+                let mut args = args.clone();
+                args[name] = value;
+                args
+            };
+            for (args, text) in [
+                (with("files", json!(["a.tif"])), "absolute"),
+                (with("files", json!([1])), "path string"),
+                (with("center", json!({"lat":1})), "center.lon"),
+                (with("size_km", json!(0.5)), "size"),
+                (with("output", json!("../map.rvegeo")), "traversal"),
+                (with("output", json!("map.png")), ".rvegeo"),
+                (with("path", json!("test.rveterrain")), "exactly one"),
+            ] {
+                let error = run(&mut app, "terrain_geo_import", args, true).unwrap_err();
+                assert!(error.contains(text), "{text}: {error}");
+            }
+            let permissions = Permissions {
+                assets: true,
+                ..Permissions::default()
+            };
+            let denied = crate::mcp::dispatch(&mut app, "terrain_geo_import", &args, permissions);
+            assert!(denied.unwrap_err().contains("edit_scene"));
+
+            let started = run(&mut app, "terrain_geo_import", args.clone(), true).unwrap();
+            assert_eq!(started["output"], "map.rvegeo");
+            assert_eq!(status(&mut app)["geo_import"]["job_id"], started["job_id"]);
+            for (name, args) in [
+                ("terrain_geo_import", args.clone()),
+                ("terrain_generate", json!({"object":id,"action":"apply"})),
+            ] {
+                assert!(
+                    run(&mut app, name, args, true)
+                        .unwrap_err()
+                        .contains("running")
+                );
+            }
+            finish(&mut app);
+            let done = status(&mut app);
+            assert_eq!(done["settings"]["base"]["kind"], "geo");
+            assert_eq!(done["settings"]["geo"]["path"], "map.rvegeo");
+            let import = &done["geo_import"];
+            assert_eq!(import["state"], "done", "{import}");
+            assert_eq!(import["report"]["objects"]["forest"], 1);
+            assert_eq!(import["settings_error"], Value::Null);
+            assert_eq!(import["attribution"], "© OpenStreetMap contributors");
+            run(&mut app, "undo", json!({}), true).unwrap();
+            assert_eq!(status(&mut app)["settings"]["geo"], Value::Null);
+
+            let error = run(&mut app, "terrain_geo_import", args.clone(), true).unwrap_err();
+            assert!(error.contains("already exists"));
+            run(
+                &mut app,
+                "terrain_geo_import",
+                with("overwrite", json!(true)),
+                true,
+            )
+            .unwrap();
+            let cancel = json!({"object":id});
+            // The worker may already be writing its file.
+            let cancelled = run(&mut app, "terrain_generate_cancel", cancel, true).is_ok();
+            finish(&mut app);
+            let state = if cancelled { "cancelled" } else { "done" };
+            assert_eq!(status(&mut app)["geo_import"]["state"], state);
+            clean(parent, app);
         }
         #[test]
         fn targeting_base_switch_and_play_errors_are_reported() {

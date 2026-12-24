@@ -2,34 +2,51 @@ use crate::{
     state::EditorState,
     terrain_edit::GeneratorState,
     terrain_generate::{Input, Kind, Status},
+    terrain_geo_import::{self, Status as ImportStatus, Target},
 };
-use engine_mcp::{Permission, ToolSpec};
+use engine_mcp::{Permission, Permissions, ToolSpec};
+use engine_terrain_gen::{GeoClass, LatLon};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 pub(super) fn tool_specs() -> Vec<ToolSpec> {
     let target = json!({"path":{"type":"string","description":"Terrain manifest path relative to Assets; mutually exclusive with object."},"object":{"type":"string","description":"Scene object id with a loaded terrain; mutually exclusive with path."}});
     let mut apply = target.clone();
     apply["action"] =
         json!({"type":"string","enum":["set","apply","apply_layers","apply_foliage"]});
-    apply["settings"] = json!({"type":"object","description":"Partial GeneratorSettings JSON. Objects merge recursively; layers and foliage replace whole arrays (empty clears). grid:null restores the bounding grid of existing chunks. Changing base.kind replaces the base object, using defaults for omitted fields; heightmap requires path. Unknown fields and invalid values reject the entire update. One Undo step."});
+    let mut import = target.clone();
+    import["files"] = json!({"type":"array","items":{"type":"string"},"maxItems":16,"description":"Absolute paths of GeoTIFF height files in one coordinate system. Where files overlap, the first one with data wins. May be omitted when osm is given."});
+    import["osm"] =
+        json!({"type":"string","description":"Absolute path of an .osm or .osm.pbf file."});
+    import["center"] = json!({"type":"object","properties":{"lat":{"type":"number","minimum":-80,"maximum":84},"lon":{"type":"number","minimum":-180,"maximum":180}},"required":["lat","lon"],"additionalProperties":false,"description":"Center of the area in WGS84 degrees. Default: center of the height files."});
+    import["size_km"] = json!({"type":"number","minimum":1,"maximum":200,"description":"Side of the square area in kilometres. Default: covers the terrain grid at the current geo.scale and geo.offset."});
+    import["output"] = json!({"type":"string","description":"Path of the .rvegeo file relative to Assets; its folder must exist."});
+    import["overwrite"] = json!({"type":"boolean","description":"Allow replacing an existing file; Undo does not restore its old content. Default: false."});
+    apply["settings"] = json!({"type":"object","description":"Partial GeneratorSettings JSON. Objects merge recursively; layers and foliage replace whole arrays (empty clears). grid:null restores the bounding grid of existing chunks. Changing base.kind replaces the base object, using defaults for omitted fields; heightmap requires path, and geo requires the geo section. geo places a .rvegeo area made by terrain_geo_import: path, scale (terrain metres per real metre), height_scale (null follows scale), base_height (real height at Y = 0), offset [x, z] in real metres and roads {enabled, width_scale, smoothing, slope, reach}; geo:null removes it. Rules accept areas and exclude_areas, lists of forest, scrub, grass, farmland, water, wetland, sand, rock, urban, building, road, track, path and railway; layer rules also accept area_falloff in metres. Unknown fields and invalid values reject the entire update. One Undo step."});
     vec![
         ToolSpec::new(
             "terrain_generate",
-            "Atomically set generator settings or start an asynchronous apply without confirmation. Requires EditScene and stopped Play. Rejects active jobs and modals; partial applies require rules. Returns a job id and overwritten/created/removed counts with estimated bytes.",
+            "Atomically set generator settings or start an asynchronous apply without confirmation. Requires EditScene and stopped Play. Rejects active jobs and modals, and applies during a real-world import; partial applies require rules. Returns a job id and overwritten/created/removed counts with estimated bytes.",
             json!({"type":"object","properties":apply,"required":["action"],"additionalProperties":false,"oneOf":[{"required":["path"]},{"required":["object"]}]}),
             Permission::EditScene,
         ),
         ToolSpec::new(
             "terrain_generate_status",
-            "Read effective settings, resolved grid, generation state, stage, progress and the last apply id and result. Available during modals. Supply exactly one terrain path or object id.",
+            "Read effective settings, resolved grid, generation state, stage, progress and the last apply id and result. steep_road_vertices counts vertices beside graded roads that are steeper than geo.roads.slope. geo_import is null or the running or last terrain_geo_import of this terrain: job_id, output, state (running, cancelling, cancelled, failed or done), progress, error, and after success report (filled_percent, skipped, objects per class), settings_error when the generator settings were left alone, and the required attribution of OSM data. Available during modals. Supply exactly one terrain path or object id.",
             json!({"type":"object","properties":target,"additionalProperties":false,"oneOf":[{"required":["path"]},{"required":["object"]}]}),
             Permission::Read,
         ),
         ToolSpec::new(
             "terrain_generate_cancel",
-            "Cancel calculation for the supplied terrain. Available during the progress modal with EditScene permission. Cannot cancel GPU uploading or completed work.",
+            "Cancel a real-world import or calculation for the supplied terrain. Available during the progress modal with EditScene permission. Cannot cancel GPU uploading, an import that is already writing its file, or completed work.",
             json!({"type":"object","properties":target,"additionalProperties":false,"oneOf":[{"required":["path"]},{"required":["object"]}]}),
             Permission::EditScene,
+        ),
+        ToolSpec::new(
+            "terrain_geo_import",
+            "Start an asynchronous import of real heights and OpenStreetMap objects from local files into a .rvegeo asset. Requires Assets and EditScene and stopped Play; rejects active jobs and modals. Source files are not copied. On success one Undo step sets geo.path and, with heights, geo.base_height to the lowest point and base.kind to geo, with weaker erosion if erosion had its defaults. If the scene, terrain or generator settings change meanwhile, the file is kept and the settings are left alone. Returns a job id; poll terrain_generate_status and cancel with terrain_generate_cancel.",
+            json!({"type":"object","properties":import,"required":["output"],"additionalProperties":false,"oneOf":[{"required":["path"]},{"required":["object"]}]}),
+            Permission::Assets,
         ),
     ]
 }
@@ -48,7 +65,88 @@ fn merge(base: &mut Value, patch: &Value) {
     }
 }
 
-pub(super) fn call(tool: &str, args: &Value, state: &mut EditorState) -> Result<Value, String> {
+/// Description of the running or the last import for the status tool.
+fn import_status(state: &EditorState, target: Target) -> Value {
+    let Some(current) = state.terrain_geo_import.current_for(target) else {
+        return Value::Null;
+    };
+    let (name, progress, error) = match &current.status {
+        ImportStatus::Running(progress) => ("running", *progress, None),
+        ImportStatus::Cancelling => ("cancelling", 0.0, None),
+        ImportStatus::Cancelled => ("cancelled", 0.0, None),
+        ImportStatus::Failed(error) => ("failed", 0.0, Some(error)),
+        ImportStatus::Done { .. } => ("done", 1.0, None),
+    };
+    let mut value = json!({"job_id":current.id,"output":current.output.as_str(),"state":name,"progress":progress,"error":error});
+    if let ImportStatus::Done {
+        report,
+        osm,
+        settings_error,
+        ..
+    } = &current.status
+    {
+        let objects: serde_json::Map<_, _> = GeoClass::ALL
+            .iter()
+            .zip(report.objects)
+            .map(|(class, count)| (format!("{class:?}").to_lowercase(), json!(count)))
+            .collect();
+        value["report"] = json!({"filled_percent":report.filled_percent,"skipped":report.skipped,"objects":objects});
+        value["settings_error"] = json!(settings_error);
+        value["attribution"] = json!(osm.then_some("© OpenStreetMap contributors"));
+    }
+    value
+}
+
+fn import_request(args: &Value) -> Result<terrain_geo_import::Request, String> {
+    let heights = match args.get("files") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(files) => files
+            .as_array()
+            .ok_or("files must be an array")?
+            .iter()
+            .map(|file| file.as_str().map(PathBuf::from))
+            .collect::<Option<_>>()
+            .ok_or("each files item must be a path string")?,
+    };
+    let center = match args.get("center") {
+        None | Some(Value::Null) => None,
+        Some(center) => {
+            let axis = |name: &str| {
+                let value = center.get(name).and_then(Value::as_f64);
+                value.ok_or_else(|| format!("center.{name} must be a number"))
+            };
+            Some(LatLon {
+                lat: axis("lat")?,
+                lon: axis("lon")?,
+            })
+        }
+    };
+    let size_km = match args.get("size_km") {
+        None | Some(Value::Null) => None,
+        Some(size) => Some(size.as_f64().ok_or("size_km must be a number")?),
+    };
+    Ok(terrain_geo_import::Request {
+        heights,
+        osm: super::read::optional_string(args, "osm")?.map(PathBuf::from),
+        center,
+        size_km,
+        output: super::read::required_string(args, "output")?.to_owned(),
+        overwrite: super::read::optional_bool(args, "overwrite")?.unwrap_or(false),
+    })
+}
+
+pub(super) fn call(
+    tool: &str,
+    args: &Value,
+    state: &mut EditorState,
+    permissions: Permissions,
+) -> Result<Value, String> {
+    if tool == "terrain_geo_import" && !permissions.allows(Permission::EditScene) {
+        return Err(format!(
+            "permission '{}' is disabled",
+            Permission::EditScene.flag()
+        ));
+    }
     state.terrain_generate.finish_tracking();
     let project = state.project.as_ref().ok_or("no project is open")?;
     let root = project.assets_dir.root().to_owned();
@@ -78,7 +176,23 @@ pub(super) fn call(tool: &str, args: &Value, state: &mut EditorState) -> Result<
     }
     let scene = state.scene.as_mut().ok_or("no scene is open")?;
     let slot = scene.load_terrain_path(&root, &path)?;
+    let target = Target::new(scene, slot);
+    if tool == "terrain_geo_import" {
+        let id = terrain_geo_import::start(state, slot, import_request(args)?)?;
+        let current = state.terrain_geo_import.current_for(target).unwrap();
+        return Ok(json!({"job_id":id,"output":current.output.as_str()}));
+    }
     if tool == "terrain_generate_cancel" {
+        let import = &mut state.terrain_geo_import;
+        if import.is_running()
+            && let Some(id) = import.current_for(target).map(|current| current.id)
+        {
+            return if import.cancel() {
+                Ok(json!({"cancel_requested":true,"job_id":id}))
+            } else {
+                Err("nothing to cancel: the import is already cancelled or writing its file".into())
+            };
+        }
         if state.terrain_generate.last_apply_slot != Some(slot) {
             return Err("no calculation is running for this terrain".into());
         }
@@ -176,7 +290,7 @@ pub(super) fn call(tool: &str, args: &Value, state: &mut EditorState) -> Result<
             value
         });
         return Ok(
-            json!({"settings":effective,"grid":input.as_ref().ok().map(Input::grid),"state":status,"stage":stage,"progress":progress.clamp(0.0,1.0),"last_error":error,"steep_road_vertices":steep,"last_apply":if applies {json!({"job_id":manager.last_apply_id,"finished":manager.last_apply_result.is_some(),"result":manager.last_apply_result,"steep_road_vertices":manager.last_apply_steep})} else {Value::Null}}),
+            json!({"settings":effective,"grid":input.as_ref().ok().map(Input::grid),"state":status,"stage":stage,"progress":progress.clamp(0.0,1.0),"last_error":error,"steep_road_vertices":steep,"geo_import":import_status(state, target),"last_apply":if applies {json!({"job_id":manager.last_apply_id,"finished":manager.last_apply_result.is_some(),"result":manager.last_apply_result,"steep_road_vertices":manager.last_apply_steep})} else {Value::Null}}),
         );
     }
     let settings = settings?;
@@ -214,6 +328,9 @@ pub(super) fn call(tool: &str, args: &Value, state: &mut EditorState) -> Result<
             Ok(json!({"settings":settings}))
         }
         action @ ("apply" | "apply_layers" | "apply_foliage") => {
+            if state.terrain_geo_import.is_running() {
+                return Err("a real-world import is running".into());
+            }
             let kind = match action {
                 "apply_layers" => Kind::Layers,
                 "apply_foliage" => Kind::Foliage,

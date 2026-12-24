@@ -20,6 +20,7 @@ pub mod project_tags;
 pub mod scene_assets;
 pub mod scene_view;
 pub(crate) mod terrain_generator;
+mod terrain_geo_import;
 pub mod toolbar;
 pub mod tree_editor;
 pub(crate) mod workspace_chrome;
@@ -272,6 +273,7 @@ fn show_workspace(
         return; // Other dialogs must not steal input or replace the build modal.
     }
     terrain_generator::show(ui.ctx(), state);
+    terrain_geo_import::show(ui.ctx(), state);
     show_unsaved_prompt(ui.ctx(), state);
     show_apply_prompt(ui.ctx(), state);
     show_recovery_prompt(ui.ctx(), state);

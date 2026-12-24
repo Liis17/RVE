@@ -6269,6 +6269,215 @@ fn terrain_generator_invalid_source_is_read_only() {
     drop(fixture);
 }
 
+/// Scrolls the panel until the label is visible and returns its center.
+fn scroll_to(h: &mut Harness, label: &str, panel: Panel) -> Pos2 {
+    for _ in 0..60 {
+        let labels = h.labels(Vec::new(), panel);
+        let footer = labels.iter().find(|(text, _)| text == "Preview");
+        let bottom = footer.map_or(SCREEN.bottom(), |(_, rect)| rect.top() - 20.0);
+        if let Some((_, rect)) = labels
+            .iter()
+            .find(|(text, rect)| text == label && rect.top() > 40.0 && rect.bottom() < bottom)
+        {
+            return rect.center();
+        }
+        h.panel(
+            vec![
+                Event::PointerMoved(pos2(450.0, 200.0)),
+                Event::MouseWheel {
+                    phase: egui::TouchPhase::Move,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -60.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            panel,
+        );
+        // Smooth scrolling ends before positions are used.
+        for _ in 0..10 {
+            h.panel(Vec::new(), panel);
+        }
+    }
+    panic!("{label} is not shown");
+}
+
+#[test]
+fn terrain_generator_edits_geo_settings_with_one_undo_each() {
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    let settings = |h: &Harness| {
+        let entry = h.scene().terrains().by_path("Terrain.rveterrain").unwrap();
+        entry.generator().settings().unwrap()
+    };
+    let mut h = terrain_brush_harness();
+    let before = engine_terrain_gen::GeneratorSettings::from_toml(
+        "[geo]\npath='map.rvegeo'\n[[layers]]\nlayer=0",
+    )
+    .unwrap();
+    h.scene_mut()
+        .set_terrain_generator_by_path(
+            "Terrain.rveterrain",
+            crate::terrain_edit::GeneratorState::Loaded(before.clone()),
+            None,
+        )
+        .unwrap();
+    let slot = h
+        .scene()
+        .terrains()
+        .by_path("Terrain.rveterrain")
+        .unwrap()
+        .slot();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), panel);
+    let value = |h: &mut Harness, label: &str| {
+        let row = scroll_to(h, label, panel);
+        let labels = h.labels(Vec::new(), panel);
+        let row = labels
+            .iter()
+            .filter(|(_, rect)| (rect.center().y - row.y).abs() < 4.0 && rect.left() > row.x)
+            .min_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        row.unwrap().1.center()
+    };
+
+    let at = value(&mut h, "Height scale");
+    h.drag(at, at + vec2(35.0, 0.0), PointerButton::Primary, panel);
+    let changed = settings(&h).geo.unwrap();
+    assert!(changed.height_scale.unwrap() > 1.0 && changed.scale == 1.0);
+    let at = scroll_to(&mut h, "Follow Scale", panel);
+    h.click(at, panel);
+    assert_eq!(settings(&h), before);
+    assert!(h.scene_mut().undo());
+    assert_eq!(settings(&h).geo.unwrap(), changed);
+    assert!(h.scene_mut().undo());
+    assert_eq!(settings(&h), before);
+
+    let at = value(&mut h, "Roadside reach (m)");
+    h.drag(at, at - vec2(20.0, 0.0), PointerButton::Primary, panel);
+    assert!(settings(&h).geo.unwrap().roads.reach < 48.0);
+    assert!(h.scene_mut().undo());
+    assert_eq!(settings(&h), before);
+
+    let at = scroll_to(&mut h, "Except: nothing", panel);
+    h.click(at, panel);
+    for _ in 0..10 {
+        h.panel(Vec::new(), panel);
+    }
+    for class in ["Water", "Forest"] {
+        let at = scroll_to(&mut h, class, panel);
+        h.click(at, panel);
+    }
+    use engine_terrain_gen::GeoClass;
+    let rule = settings(&h).layers.remove(0);
+    assert_eq!(rule.exclude_areas, [GeoClass::Forest, GeoClass::Water]);
+    assert!(rule.areas.is_empty());
+    let labels = h.labels(Vec::new(), panel);
+    for label in [
+        "Except: Forest, Water",
+        "Inside: everywhere",
+        "Area falloff (m)",
+    ] {
+        assert!(labels.iter().any(|(text, _)| text == label), "{label}");
+    }
+    assert!(h.scene_mut().undo());
+    assert!(h.scene_mut().undo());
+    assert_eq!(settings(&h), before);
+}
+
+#[test]
+fn terrain_import_window_asks_before_overwriting_and_reports_the_result() {
+    use crate::terrain_geo_import::{Form, fixtures};
+    fn panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_geo_import::show(ui.ctx(), state);
+    }
+    fn generator(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::terrain_generator::show(ui.ctx(), state);
+    }
+    fn click(h: &mut Harness, label: &str) {
+        let labels = h.labels(Vec::new(), panel);
+        let at = labels.iter().find(|(text, _)| text == label).unwrap().1;
+        h.click(at.center(), panel);
+    }
+    let mut h = terrain_brush_harness();
+    let project = TemporaryAudioProject::with_events(&mut h, &[("map.rvegeo", "old")]);
+    let sources = ["a.tif", "map.osm"].map(|name| project.0.join(name));
+    std::fs::write(&sources[0], fixtures::geotiff()).unwrap();
+    std::fs::write(&sources[1], fixtures::OSM).unwrap();
+    let slot = h
+        .scene()
+        .terrains()
+        .by_path("Terrain.rveterrain")
+        .unwrap()
+        .slot();
+    h.state.terrain_generate.open(slot);
+    h.panel(Vec::new(), generator);
+    let at = scroll_to(&mut h, "Import…", generator);
+    h.click(at, generator);
+    let form: &mut Form = h.state.terrain_geo_import.form.as_mut().unwrap();
+    form.heights.push(sources[0].clone());
+    form.osm = Some(sources[1].clone());
+    form.center = fixtures::CENTER;
+    form.output = "map.rvegeo".into();
+    // Opening the window again keeps its contents.
+    h.click(at, generator);
+    let form = h.state.terrain_geo_import.form.as_ref().unwrap();
+    assert_eq!(form.heights.len(), 1);
+
+    h.panel(Vec::new(), panel);
+    click(&mut h, "Import");
+    assert!(!h.state.terrain_geo_import.is_running());
+    let file = h
+        .state
+        .project
+        .as_ref()
+        .unwrap()
+        .assets_dir
+        .root()
+        .join("map.rvegeo");
+    let labels = h.labels(Vec::new(), panel);
+    assert!(
+        labels
+            .iter()
+            .any(|(text, _)| text.contains("Undo does not restore"))
+    );
+    click(&mut h, "Keep File");
+    assert_eq!(std::fs::read(&file).unwrap(), b"old");
+    click(&mut h, "Import");
+    click(&mut h, "Overwrite");
+    assert!(h.state.terrain_geo_import.is_running());
+    let labels = h.labels(Vec::new(), panel);
+    assert!(labels.iter().any(|(text, _)| text == "Cancel"));
+    let state = &mut h.state;
+    state
+        .terrain_geo_import
+        .finish_for_tests(state.scene.as_mut(), false);
+    let labels = h.labels(Vec::new(), panel);
+    for label in [
+        "Imported map.rvegeo",
+        "Filled holes: 0.0%",
+        "Skipped objects: 0",
+        "Objects: Forest 1 · Road 1",
+        "© OpenStreetMap contributors",
+    ] {
+        assert!(
+            labels.iter().any(|(text, _)| text == label),
+            "{label}: {labels:?}"
+        );
+    }
+    assert!(h.scene_mut().undo());
+    let entry = h.scene().terrains().by_slot(slot).unwrap();
+    assert_eq!(
+        entry.generator(),
+        &crate::terrain_edit::GeneratorState::Missing
+    );
+
+    // Without its terrain an unused window closes.
+    h.state.terrain_geo_import.form = Some(Form::new(h.scene(), slot).unwrap());
+    h.state.scene = Some(EditorScene::new_untitled().unwrap());
+    h.panel(Vec::new(), panel);
+    assert!(h.state.terrain_geo_import.form.is_none());
+}
+
 #[test]
 fn terrain_generator_reports_missing_id_at_rule() {
     fn panel(ui: &mut egui::Ui, state: &mut EditorState) {

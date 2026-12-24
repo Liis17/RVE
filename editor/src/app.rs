@@ -917,6 +917,7 @@ impl EditorApp {
     fn cancel_project_jobs(&mut self) {
         self.state.build_settings = None;
         self.state.terrain_generate.reset();
+        self.state.terrain_geo_import.close();
         self.acoustic_bake.reset();
         if let Some(job) = self.state.build.take() {
             job.kill();
@@ -2016,6 +2017,7 @@ impl EditorApp {
 
     fn start_play_now(&mut self) {
         self.state.terrain_generate.close();
+        self.state.terrain_geo_import.close();
         self.state.stop_pad_preset_test();
         if self.state.project.is_none() {
             return;
@@ -4237,6 +4239,15 @@ impl WindowHandler for EditorApp {
             }
         }
         self.state.terrain_generate.finish_tracking();
+        let geo_import_pending = self.state.terrain_geo_import.needs_poll();
+        if let Some((level, message)) = self
+            .state
+            .terrain_geo_import
+            .poll(self.state.scene.as_mut(), playing)
+        {
+            self.state.log.push(level, message);
+            self.refresh_tree_only();
+        }
         let acoustic_bake_changed = self.acoustic_bake.poll();
         self.sync_acoustic_bake_state();
         let background_pending = self.background_pending();
@@ -4253,6 +4264,7 @@ impl WindowHandler for EditorApp {
             || acoustic_bake_changed
             || terrain_preview_pending
             || self.state.terrain_generate.needs_poll()
+            || geo_import_pending
             || background_pending
         {
             window.request_redraw();
@@ -4261,8 +4273,10 @@ impl WindowHandler for EditorApp {
     }
 
     fn next_wakeup(&mut self) -> Option<Instant> {
-        let preview = (self.background_pending() || self.state.terrain_generate.needs_poll())
-            .then(|| Instant::now() + PREVIEW_POLL);
+        let preview = (self.background_pending()
+            || self.state.terrain_generate.needs_poll()
+            || self.state.terrain_geo_import.needs_poll())
+        .then(|| Instant::now() + PREVIEW_POLL);
         let build = self
             .state
             .build
