@@ -380,7 +380,7 @@ MoltenVK (Apache-2.0).
 
 ## Пример и ограничения
 
-`examples/demo-game/` содержит три включённые сцены (`physics`, `main`, `second`), общую FBX-модель с внешней
+`examples/demo-game/` содержит включённые сцены `physics`, `main`, `second`, `terrain` и `joints`, общую FBX-модель с внешней
 текстурой, явный архив `props`, Lua lite script и отдельный `HeavyScripts` crate,
 который зависит от `rve-sdk`, собирается как `cdylib` и экспортирует Rust-скрипт
 `Bobber`. Draft-сцена отключена, а лишний файл проверяет исключение неиспользуемых

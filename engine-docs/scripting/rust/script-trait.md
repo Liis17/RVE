@@ -229,6 +229,19 @@ fn on_collision_exit(&mut self, _ctx: &mut Context<'_>, _other: Object);
 | `_ctx` | `&mut Context<'_>` | Current callback only |
 | `_other` | `Object` | Other object in this pair |
 
+### Script::on_joint_break
+
+Called when a joint between this object and another body or the world breaks. Runs on both objects. The joint is already removed. Libraries built with an ABI older than 36 do not receive it.
+
+```rust
+fn on_joint_break(&mut self, _ctx: &mut Context<'_>, _event: JointBreak);
+```
+
+| Parameter | Type | Requirement |
+|---|---|---|
+| `_ctx` | `&mut Context<'_>` | Current callback only |
+| `_event` | `JointBreak` | Other object, force and torque. See [JointBreak](physics.md#jointbreak) |
+
 ### Script::on_trigger_enter
 
 Called when this object begins overlapping a trigger.

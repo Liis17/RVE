@@ -10,6 +10,7 @@ A collider defines geometry. A rigid body determines how the simulation moves it
 
 - [Simulation and components](simulation.md) covers timing, layers, shapes, bodies, controllers and physical materials.
 - [Movement, queries and contacts](scripting.md) covers Lua and Rust scripts, filters and event callbacks.
+- [Joints](joints.md) covers hinges, ball sockets, springs, distance limits, motors and breaking.
 - [Terrain collision](terrain-collision.md) covers chunk bodies, limits, materials, seams and query ownership.
 
 ## Examples

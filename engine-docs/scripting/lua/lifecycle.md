@@ -132,6 +132,18 @@ Reports first contact with point and normal vectors. Return values are ignored. 
 
 Reports separation. Return values are ignored. Uncaught errors disable the instance.
 
+### `S:on_joint_break`
+
+`S:on_joint_break(other, force, torque)`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| `other` | object or nil | required | second participant, nil for the world |
+| `force` | number | required | newtons |
+| `torque` | number | required | newton metres |
+
+Reports a broken [joint](../../physics/joints.md#breaking) to both participants. The joint is already removed. Return values are ignored. Uncaught errors disable the instance.
+
 ### `S:on_trigger_enter`
 
 `S:on_trigger_enter(other)`
@@ -345,6 +357,7 @@ function S:on_message(sender,name,value)
 end
 function S:on_collision_enter(other,contact) print(other.name,contact.normal.y) end
 function S:on_collision_exit(other) print(other.name) end
+function S:on_joint_break(other,force,torque) print(other and other.name or "world",force,torque) end
 function S:on_trigger_enter(other) print(other.name) end
 function S:on_trigger_stay(other) self.nearby = other.name end
 function S:on_trigger_exit(other) self.nearby = nil end

@@ -11,7 +11,7 @@ An enabled script on an active object enters `on_enable`, then `on_start` once i
 ### Frame order
 
 1. The host snapshots due work and queued messages and animation markers. It runs zero or more `on_fixed_update` steps using the fixed simulation delta.
-2. At the start of the update phase the host delivers physics collision and trigger events (including trigger stay), then UI events, then network events. After that `on_update` receives the frame delta in seconds. Run frame-based controls here. Do not count fixed callbacks as rendered frames.
+2. At the start of the update phase the host delivers physics collision and trigger events (including trigger stay) and [joint breaks](../physics/joints.md#breaking), then UI events, then network events. After that `on_update` receives the frame delta in seconds. Run frame-based controls here. Do not count fixed callbacks as rendered frames.
 3. Due Lua coroutines resume, then animation markers, queued messages and timers are delivered in that order. New messages wait for a later delivery batch. Sending does not call the receiver recursively.
 4. `on_late_update` runs before save changes are persisted. Use it for work that depends on earlier phases.
 
