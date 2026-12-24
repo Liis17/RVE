@@ -244,6 +244,7 @@ impl ScatterBuffers {
             buffers[2].buffer,
             buffers[1].buffer,
             terrain.foliage_parts.len(),
+            super::has_billboards(&terrain.foliage_types),
         )?;
         let card = super::card_gpu::CardSet::new(
             renderer,

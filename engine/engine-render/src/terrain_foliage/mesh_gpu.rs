@@ -10,6 +10,8 @@ pub(crate) struct MeshPipelines {
     pub(crate) pipelines: Vec<vk::Pipeline>,
     /// Same variants for parts drawn by the tree shader; empty until a terrain needs them.
     pub(crate) tree_pipelines: Vec<vk::Pipeline>,
+    /// Static and tree variants for types with billboards, for their meshes and billboards.
+    pub(crate) transition: [Vec<vk::Pipeline>; 2],
 }
 impl MeshPipelines {
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
@@ -19,6 +21,7 @@ impl MeshPipelines {
                 .pipelines
                 .drain(..)
                 .chain(self.tree_pipelines.drain(..))
+                .chain(self.transition.iter_mut().flat_map(|p| p.drain(..)))
             {
                 device.destroy_pipeline(p, None);
             }
@@ -37,8 +40,12 @@ struct FoliageMeshShaders {
     local: &'static [u8],
     fragment: &'static [u8],
     prepass: &'static [u8],
+    /// Fragment stage of both shadow passes.
+    shadow: &'static [u8],
     /// Reads the [`TreeVertex`] stream from binding 1.
     tree: bool,
+    /// Set per draw instead of drawing both sides.
+    dynamic_cull: bool,
 }
 const STATIC_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
     vertex: include_bytes!(concat!(env!("OUT_DIR"), "/foliage_mesh.vert.spv")),
@@ -49,7 +56,9 @@ const STATIC_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
     )),
     fragment: include_bytes!(concat!(env!("OUT_DIR"), "/foliage_mesh.frag.spv")),
     prepass: SHADOW_MASK_SHADER,
+    shadow: SHADOW_MASK_SHADER,
     tree: false,
+    dynamic_cull: false,
 };
 const TREE_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
     vertex: include_bytes!(concat!(env!("OUT_DIR"), "/foliage_mesh.tree.vert.spv")),
@@ -66,8 +75,42 @@ const TREE_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
         env!("OUT_DIR"),
         "/foliage_mesh.tree.depth.frag.spv"
     )),
+    shadow: SHADOW_MASK_SHADER,
     tree: true,
+    dynamic_cull: true,
 };
+/// Vertex stages are shared; the fragment stage dithers between the mesh and its billboard.
+const TRANSITION_SHADERS: [FoliageMeshShaders; 2] = [
+    FoliageMeshShaders {
+        fragment: include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/foliage_mesh.transition.frag.spv"
+        )),
+        prepass: include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/foliage_mesh.transition.depth.frag.spv"
+        )),
+        shadow: TRANSITION_SHADOW_SHADER,
+        dynamic_cull: true,
+        ..STATIC_SHADERS
+    },
+    FoliageMeshShaders {
+        fragment: include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/foliage_mesh.transition.tree.frag.spv"
+        )),
+        prepass: include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/foliage_mesh.transition.tree.depth.frag.spv"
+        )),
+        shadow: TRANSITION_SHADOW_SHADER,
+        ..TREE_SHADERS
+    },
+];
+const TRANSITION_SHADOW_SHADER: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/foliage_mesh.transition.shadow.frag.spv"
+));
 /// Coverage and a plain alpha test, the same in the shadows of a Mesh Renderer tree.
 const SHADOW_MASK_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/foliage_mesh.depth.frag.spv"));
@@ -165,6 +208,17 @@ impl Renderer {
         Ok(())
     }
 
+    /// Same rule as for trees: created with the first terrain that has billboards.
+    pub(crate) fn ensure_foliage_transition_pipelines(&mut self) -> Result<(), RenderError> {
+        for (index, shaders) in TRANSITION_SHADERS.iter().enumerate() {
+            if self.terrains.meshes.transition[index].is_empty() {
+                self.terrains.meshes.transition[index] =
+                    self.build_foliage_mesh_pipelines(shaders)?;
+            }
+        }
+        Ok(())
+    }
+
     /// One pipeline per `card_gpu::Variant`, in its order.
     fn build_foliage_mesh_pipelines(
         &self,
@@ -181,7 +235,7 @@ impl Renderer {
         let local = ShaderModule::new(device, shaders.local)?;
         let fragment = ShaderModule::new(device, shaders.fragment)?;
         let prepass = ShaderModule::new(device, shaders.prepass)?;
-        let shadow_mask = ShaderModule::new(device, SHADOW_MASK_SHADER)?;
+        let shadow_mask = ShaderModule::new(device, shaders.shadow)?;
         let (bindings, attributes) = vertex_input(shaders.tree);
         let input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
@@ -193,13 +247,14 @@ impl Renderer {
             .scissor_count(1);
         let samples = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        // Bark is single-sided and leaves are double-sided, so trees set the cull mode per draw.
+        // Bark is single-sided and leaves are double-sided, so trees set the cull mode per draw;
+        // both sides of a billboard are separate planes with their own normals.
         let states = [
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::CULL_MODE,
         ];
-        let states = &states[..if shaders.tree { 3 } else { 2 }];
+        let states = &states[..if shaders.dynamic_cull { 3 } else { 2 }];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(states);
         let mut created = Vec::new();
         for pass in [
@@ -309,5 +364,14 @@ mod tests {
             assert_ne!(plain, tree);
         }
         assert_eq!(STATIC_SHADERS.prepass, SHADOW_MASK_SHADER);
+        for (transition, plain) in TRANSITION_SHADERS
+            .iter()
+            .zip([&STATIC_SHADERS, &TREE_SHADERS])
+        {
+            assert_eq!(set(transition)[..3], set(plain)[..3]);
+            assert_ne!(transition.fragment, plain.fragment);
+            assert_ne!(transition.prepass, plain.prepass);
+            assert_ne!(transition.shadow, plain.shadow);
+        }
     }
 }

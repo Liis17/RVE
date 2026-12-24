@@ -13,6 +13,8 @@ use crate::{Frustum, RenderError, TerrainChunkData};
 
 pub const CANDIDATE_BUDGET: u32 = 1_048_576;
 pub const LIST_BUDGET: u32 = 4 * CANDIDATE_BUDGET;
+/// Metres behind `billboard_distance` in which the billboard replaces the mesh pixel by pixel.
+pub const BILLBOARD_BAND: f32 = 10.0;
 pub const TILE_CELLS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +61,14 @@ pub struct FoliageType {
     pub height: f32,
     pub alpha_cutoff: f32,
     pub local_bounds: [[f32; 3]; 2],
+    /// Distance to the main camera from which mesh instances are billboards; 0 keeps the mesh.
+    pub billboard_distance: f32,
+    /// Crossed planes in the space of the mesh. Without them the mesh is drawn at any distance.
+    pub billboard: Option<(crate::MeshId, crate::MaterialId)>,
+}
+/// Whether any resolved type has far lists.
+pub(crate) fn has_billboards(types: &[FoliageType]) -> bool {
+    types.iter().any(|ty| ty.billboard_distance > 0.0)
 }
 /// RG8 sentinel is empty irrespective of its stored density. Unknown ids are rejected,
 /// including zero-density cells, before an atomic group allocates publication slots.
@@ -464,6 +474,8 @@ pub fn tile_visible(tile: &Tile, types: &[FoliageType], pass: Pass) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PassRange {
     pub pass: u32,
+    /// Billboards instead of meshes.
+    pub far: bool,
     pub type_id: u8,
     pub offset: u32,
     pub count: u32,
@@ -474,7 +486,41 @@ pub struct Lists {
     pub ranges: Vec<PassRange>,
     pub dropped: u32,
 }
+/// Whether a cascade needs the shadow of a sphere: the sphere is swept along the light to the end
+/// of the cascade and must reach the view of the first pass. Shaders read the first cascade around
+/// a point, so inside the previous cascade the sweep starts at its end. Always true for passes
+/// that are not cascades.
+fn shadow_reaches_view(position: [f32; 3], radius: f32, passes: &[Pass], index: usize) -> bool {
+    let planes = |pass: Pass| Frustum::from_view_projection(pass.view_projection).planes;
+    let pass = passes[index];
+    let (true, None, Some(cascade), Some(main)) =
+        (pass.shadow, pass.light, planes(pass), planes(passes[0]))
+    else {
+        return true;
+    };
+    let dot = |a: [f32; 4], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let length = |plane: [f32; 4]| dot(plane, [plane[0], plane[1], plane[2]]).sqrt();
+    let distance = |plane: [f32; 4]| (dot(plane, position) + plane[3]) / length(plane);
+    let light = [0, 1, 2].map(|axis| cascade[4][axis] / length(cascade[4]));
+    let to = distance(cascade[5]).max(0.) + radius;
+    // The neighbour texels read by the shadow filter.
+    let radius = radius + 0.02 / length(cascade[0]).min(length(cascade[2]));
+    let previous = (index > 1).then(|| planes(passes[index - 1])).flatten();
+    let from = match previous {
+        Some(previous) if previous[..5].iter().all(|&p| distance(p) >= radius) => {
+            (distance(previous[5]) - radius).max(0.)
+        }
+        _ => 0.,
+    };
+    // A degenerate matrix gives NaN and rejects nothing.
+    !main.into_iter().any(|plane| {
+        let slope = dot(plane, light) / length(plane);
+        distance(plane) + (slope * from).max(slope * to) < -radius
+    })
+}
+
 /// Pass order is main, cascades, then local layers as supplied by the caller;
+/// inside a pass near lists precede the far lists of types with billboards;
 /// type order is ascending stable id. Tail overflow preserves the same prefix.
 pub fn cull(
     instances: &[Instance],
@@ -492,7 +538,9 @@ pub fn cull(
     let mut ordered: Vec<_> = types.iter().collect();
     ordered.sort_by_key(|t| t.id);
     for (p, pass) in passes.iter().enumerate() {
-        for t in &ordered {
+        let near = ordered.iter().map(|t| (t, false));
+        let far = ordered.iter().filter(|t| t.billboard_distance > 0.);
+        for (t, far) in near.chain(far.map(|t| (t, true))) {
             let offset = out.indices.len() as u32;
             let r = radius(t, wind);
             for (i, instance) in instances.iter().enumerate() {
@@ -507,6 +555,18 @@ pub fn cull(
                     || pass.light.is_some_and(|(pos, range)| {
                         distance(pos, instance.position) > (range + r).powi(2)
                     })
+                    || !shadow_reaches_view(instance.position, r, passes, p)
+                {
+                    continue;
+                }
+                // Both forms are in the lists inside the transition.
+                let to_eye = distance(instance.position, eye);
+                if t.billboard_distance > 0.
+                    && if far {
+                        to_eye < t.billboard_distance.powi(2)
+                    } else {
+                        to_eye > (t.billboard_distance + BILLBOARD_BAND).powi(2)
+                    }
                 {
                     continue;
                 }
@@ -518,6 +578,7 @@ pub fn cull(
             }
             out.ranges.push(PassRange {
                 pass: p as u32,
+                far,
                 type_id: t.id,
                 offset,
                 count: out.indices.len() as u32 - offset,
@@ -535,6 +596,7 @@ pub(crate) fn validate_type(t: &FoliageType) -> Result<(), RenderError> {
         || !range(t.align_to_normal, 0., 1.)
         || !range(t.max_distance, 1., 2000.)
         || !range(t.fade_distance, 0., t.max_distance)
+        || !range(t.billboard_distance, 0., 2000.)
         || !range(t.wind_bend, 0., 4.)
         || !range(t.alpha_cutoff, 0., 1.)
         || !range(t.width, 0.01, 20.)
@@ -582,6 +644,8 @@ mod tests {
             height: 4.,
             alpha_cutoff: 0.5,
             local_bounds: [[-0.5, 0., -0.5], [0.5, 4., 0.5]],
+            billboard_distance: 0.,
+            billboard: None,
         }
     }
     fn chunk<'a>(heights: &'a [i32], map: &'a [[u8; 2]]) -> TerrainChunkData<'a> {
@@ -960,6 +1024,158 @@ mod tests {
             4,
         );
         assert_eq!(lists.indices, [0, 0, 0, 0]);
+    }
+    fn instance(position: [f32; 3], type_id: u32) -> Instance {
+        Instance {
+            position,
+            yaw: 0.,
+            scale: 1.,
+            normal: 0,
+            type_id,
+            stable_id: 1,
+        }
+    }
+    const EVERYWHERE: Pass = Pass {
+        view_projection: [[f32::NAN; 4]; 4],
+        shadow: false,
+        light: None,
+    };
+    fn listed(lists: &Lists, pass: u32, type_id: u8, far: bool) -> Vec<u32> {
+        let range = lists
+            .ranges
+            .iter()
+            .find(|r| (r.pass, r.type_id, r.far) == (pass, type_id, far))
+            .unwrap();
+        lists.indices[range.offset as usize..(range.offset + range.count) as usize].to_vec()
+    }
+    #[test]
+    fn instances_have_both_forms_only_inside_the_billboard_transition() {
+        let mut trees = ty(3);
+        trees.billboard_distance = 60.;
+        let distances = [0., 59.9, 60., 65., 70., 70.1, 1999.];
+        // Listed by the camera, not by the light the pass is drawn for.
+        let light = [0., 0., 500.];
+        let instances: Vec<_> = distances
+            .iter()
+            .flat_map(|&x| [instance([x, 0., 0.], 3), instance([x, 0., 0.], 1)])
+            .collect();
+        let cascade = Pass {
+            shadow: true,
+            ..EVERYWHERE
+        };
+        let local = Pass {
+            light: Some((light, 5000.)),
+            ..cascade
+        };
+        let passes = [EVERYWHERE, cascade, cascade, cascade, cascade, local];
+        let lists = cull(
+            &instances,
+            &[ty(1), trees.clone()],
+            &passes,
+            [0.; 3],
+            Wind::default(),
+            LIST_BUDGET,
+        );
+        for pass in 0..passes.len() as u32 {
+            assert_eq!(listed(&lists, pass, 3, false), [0, 2, 4, 6, 8]);
+            assert_eq!(listed(&lists, pass, 3, true), [4, 6, 8, 10, 12]);
+            assert_eq!(listed(&lists, pass, 1, false).len(), distances.len());
+        }
+        // A type without billboards has no second list.
+        assert!(lists.ranges.iter().all(|r| !r.far || r.type_id == 3));
+
+        // The far lists follow the near lists of their pass and lose the tail first.
+        let short = cull(
+            &instances,
+            &[ty(1), trees],
+            &passes[..1],
+            [0.; 3],
+            Wind::default(),
+            14,
+        );
+        assert_eq!(listed(&short, 0, 1, false).len(), 7);
+        assert_eq!(listed(&short, 0, 3, false).len(), 5);
+        assert_eq!(listed(&short, 0, 3, true), [4, 6]);
+        assert_eq!(short.dropped, 3);
+    }
+    #[test]
+    fn cascades_keep_every_caster_whose_shadow_is_read_in_the_view() {
+        // A camera at the origin that looks along +Z.
+        let (near, far) = (0.1, 300.);
+        let depth = far / (far - near);
+        let main = Pass {
+            view_projection: [
+                [0.6, 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., depth, 1.],
+                [0., 0., -near * depth, 0.],
+            ],
+            ..EVERYWHERE
+        };
+        // Orthonormal axes of the light: right, up and the direction of the light.
+        let axes = [[0.8, 0.6, 0.], [0., 0., 1.], [0.6, -0.8, 0.]];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cascade = |radius: f32| {
+            let center = [0., 0., radius * 0.6];
+            let [x, y, z] = axes;
+            let length = radius + 150.;
+            Pass {
+                view_projection: [
+                    [x[0] / radius, y[0] / radius, z[0] / length, 0.],
+                    [x[1] / radius, y[1] / radius, z[1] / length, 0.],
+                    [x[2] / radius, y[2] / radius, z[2] / length, 0.],
+                    [
+                        -dot(x, center) / radius,
+                        -dot(y, center) / radius,
+                        (150. - dot(z, center)) / length,
+                        1.,
+                    ],
+                ],
+                shadow: true,
+                light: None,
+            }
+        };
+        let passes = [main, cascade(20.), cascade(60.), cascade(150.)];
+        let inside = |pass: Pass, p: [f32; 3]| {
+            Frustum::from_view_projection(pass.view_projection).intersects_sphere(p, 0.)
+        };
+        let radius = 4.;
+        let mut state = 1;
+        let mut random = |range: f32| {
+            state = hash(state);
+            (unit(state) * 2. - 1.) * range
+        };
+        let (mut rejected, mut kept) = (0, 0);
+        for _ in 0..4000 {
+            let caster = [random(150.), random(60.), random(150.)];
+            for index in 1..passes.len() {
+                if !Frustum::from_view_projection(passes[index].view_projection)
+                    .intersects_sphere(caster, radius)
+                {
+                    continue;
+                }
+                if shadow_reaches_view(caster, radius, &passes, index) {
+                    kept += 1;
+                    continue;
+                }
+                rejected += 1;
+                // No shaded point of the view may read this cascade.
+                for _ in 0..200 {
+                    let offset = [random(1.), random(1.), random(1.)];
+                    if dot(offset, offset) > 1. {
+                        continue;
+                    }
+                    let along = (random(0.5) + 0.5) * 330.;
+                    let point: [f32; 3] = std::array::from_fn(|axis| {
+                        caster[axis] + offset[axis] * radius + axes[2][axis] * along
+                    });
+                    let first = (1..passes.len()).find(|&i| inside(passes[i], point));
+                    assert!(!inside(main, point) || first != Some(index), "{caster:?}");
+                }
+            }
+        }
+        assert!(rejected > 1000 && kept > 1000, "{rejected} {kept}");
+        assert!(shadow_reaches_view([-500.; 3], radius, &passes, 0));
     }
     #[test]
     fn surface_matches_both_triangle_planes() {

@@ -92,9 +92,10 @@ impl CullBuffers {
         candidates: vk::Buffer,
         ranges: vk::Buffer,
         parts: usize,
+        billboards: bool,
     ) -> Result<Self, RenderError> {
         let device = renderer.device()?;
-        let sizes = buffer_sizes(parts);
+        let sizes = buffer_sizes(parts, billboards);
         let counters = HostBuffer::new(
             renderer.instance()?,
             device,
@@ -203,9 +204,10 @@ pub(crate) fn dispatch_groups(
     tile_count: usize,
     pass_count: usize,
     type_count: usize,
+    billboards: bool,
 ) -> Option<[u32; 4]> {
     (tile_count > 0 && pass_count > 0).then(|| {
-        let pairs = (pass_count * type_count) as u32;
+        let pairs = (pass_count * type_count * (1 + usize::from(billboards))) as u32;
         [pairs * 64, pairs, 1, pairs * 64]
     })
 }
@@ -251,11 +253,12 @@ impl CullPipelines {
         for ty in types {
             type_params[ty.id as usize] = TypeGpu::new(ty, wind);
         }
+        let billboards = super::has_billboards(types);
         let counts = buffers.counters.read_bytes(16)?;
         let completed = u32::from_ne_bytes(counts[..4].try_into().unwrap());
         Ok(CullPass {
             set: buffers.set,
-            groups: dispatch_groups(tiles.len(), passes.len(), type_count),
+            groups: dispatch_groups(tiles.len(), passes.len(), type_count, billboards),
             uploads: vec![
                 (buffers.buffers[0].buffer, bytes(&selected.indices)),
                 (buffers.buffers[1].buffer, bytes(&params)),
@@ -270,7 +273,7 @@ impl CullPipelines {
                     passes.len() as u32,
                     parts.len() as u32,
                     type_count as u32,
-                    0,
+                    u32::from(billboards) << 1,
                 ],
             },
             layout: self
@@ -324,7 +327,7 @@ pub(crate) fn record(device: &ash::Device, command: vk::CommandBuffer, pass: &Cu
                 vk::PipelineBindPoint::COMPUTE,
                 pass.pipelines[[0, 1, 1, 2][index]],
             );
-            let mode = u32::from(index == 2);
+            let mode = pass.push.counts[3] | u32::from(index == 2);
             device.cmd_push_constants(
                 command,
                 pass.layout,
@@ -362,7 +365,7 @@ pub(crate) fn record(device: &ash::Device, command: vk::CommandBuffer, pass: &Cu
             );
         }
         let copy = [vk::BufferCopy::default()
-            .src_offset((MAX_PASSES * TYPE_COUNT * 16) as u64)
+            .src_offset((RANGE_COUNT * 16) as u64)
             .size(16)];
         device.cmd_copy_buffer(command, pass.counts, pass.readback, &copy);
         let host = [vk::MemoryBarrier2::default()
@@ -382,9 +385,10 @@ mod dispatch_tests {
     use super::*;
     #[test]
     fn stages_and_shadow_pass_tiles() {
-        assert_eq!(dispatch_groups(0, 5, 256), None);
-        assert_eq!(dispatch_groups(1, 0, 256), None);
-        assert_eq!(dispatch_groups(1, 5, 2), Some([640, 10, 1, 640]));
+        assert_eq!(dispatch_groups(0, 5, 256, false), None);
+        assert_eq!(dispatch_groups(1, 0, 256, true), None);
+        assert_eq!(dispatch_groups(1, 5, 2, false), Some([640, 10, 1, 640]));
+        assert_eq!(dispatch_groups(1, 5, 2, true), Some([1280, 20, 1, 1280]));
         let mut ty = super::super::FoliageType {
             texture: None,
             mesh_parts: Vec::new(),
@@ -402,6 +406,8 @@ mod dispatch_tests {
             height: 1.,
             alpha_cutoff: 0.5,
             local_bounds: [[0.; 3], [1.; 3]],
+            billboard_distance: 0.,
+            billboard: None,
         };
         ty.id = 0;
         let tile = super::super::Tile {

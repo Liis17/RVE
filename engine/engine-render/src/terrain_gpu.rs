@@ -750,6 +750,8 @@ impl Renderer {
                                 pipelines: cards.pipelines.as_slice().try_into().unwrap(),
                                 vertices: cards.geometry[0].buffer,
                                 tree: None,
+                                cull_mode: None,
+                                far: false,
                                 indices: cards.geometry[1].buffer,
                             });
                         }
@@ -758,18 +760,29 @@ impl Renderer {
                             if ty.kind != Some(terrain_foliage::FoliageKind::Mesh) {
                                 continue;
                             }
-                            for (mesh, material) in &ty.mesh_parts {
+                            let billboards = ty.billboard_distance > 0.0;
+                            let near = ty.mesh_parts.iter().map(|part| (*part, false));
+                            let far = ty
+                                .billboard
+                                .map(|(mesh, material)| ((Some(mesh), Some(material)), true));
+                            for ((mesh, material), far) in near.chain(far) {
                                 let (mesh, material) = terrain_foliage::mesh::draw_part(
                                     &self.meshes,
                                     &self.materials,
-                                    *mesh,
-                                    *material,
+                                    mesh,
+                                    material,
                                 )?;
                                 let tree = tree_stream(material, mesh);
-                                let pipelines = if tree.is_some() {
-                                    &meshes.tree_pipelines
+                                let pipelines = match (billboards, tree.is_some()) {
+                                    (true, tree) => &meshes.transition[usize::from(tree)],
+                                    (false, true) => &meshes.tree_pipelines,
+                                    (false, false) => &meshes.pipelines,
+                                };
+                                let cull_mode = if tree.is_some() || far {
+                                    let double_sided = material.double_sided;
+                                    Some(draw_rasterization_state(double_sided, &IDENTITY_MATRIX).0)
                                 } else {
-                                    &meshes.pipelines
+                                    billboards.then_some(vk::CullModeFlags::NONE)
                                 };
                                 view_draws.foliage.push(terrain_foliage::card_gpu::Draw {
                                     type_id: ty.id,
@@ -784,13 +797,9 @@ impl Renderer {
                                     layout: meshes.layout.unwrap(),
                                     pipelines: pipelines.as_slice().try_into().unwrap(),
                                     vertices: mesh.vertex_buffer.buffer,
-                                    tree: tree.map(|stream| {
-                                        let (cull_mode, _) = draw_rasterization_state(
-                                            material.double_sided,
-                                            &IDENTITY_MATRIX,
-                                        );
-                                        (stream, cull_mode)
-                                    }),
+                                    tree,
+                                    cull_mode,
+                                    far,
                                     indices: mesh.index_buffer.buffer,
                                 });
                                 command_index += 1;
@@ -1330,6 +1339,9 @@ impl Renderer {
         let foliage_parts = terrain_foliage::mesh::resolve(self, &mut foliage_types);
         if terrain_foliage::mesh::has_tree_parts(self, &foliage_types) {
             self.ensure_foliage_tree_pipelines()?;
+        }
+        if terrain_foliage::has_billboards(&foliage_types) {
+            self.ensure_foliage_transition_pipelines()?;
         }
         let resource = TerrainResource {
             _card_materials: terrain_foliage::card_gpu::materials(self, &desc.foliage_types)?,

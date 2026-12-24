@@ -364,6 +364,24 @@ pub(crate) fn validate_texture_extent(
     Ok(())
 }
 
+/// Byte count of a tightly packed RGBA8 mip chain down to one texel.
+pub(crate) fn validate_mip_chain(
+    width: u32,
+    height: u32,
+    byte_count: usize,
+) -> Result<(), RenderError> {
+    let expected: usize = mip_chain_layout(width, height, mip_level_count(width, height))
+        .iter()
+        .map(|(_, _, extent)| extent.width as usize * extent.height as usize * 4)
+        .sum();
+    if expected != byte_count {
+        return Err(RenderError::InvalidTexture(format!(
+            "the mip chain of {width}x{height} needs {expected} bytes, got {byte_count}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn texture_staging_size(width: u32, height: u32) -> Option<usize> {
     (width as usize)
         .checked_mul(height as usize)

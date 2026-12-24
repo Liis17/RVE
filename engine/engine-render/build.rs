@@ -118,6 +118,44 @@ const SHADERS: &[ShaderBuild] = &[
         "foliage_mesh.tree.depth.frag.spv",
     ),
     (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("BILLBOARD_TRANSITION", "1")],
+        "foliage_mesh.transition.frag.spv",
+    ),
+    (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("BILLBOARD_TRANSITION", "1"), ("DEPTH_ONLY", "1")],
+        "foliage_mesh.transition.depth.frag.spv",
+    ),
+    (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[("BILLBOARD_TRANSITION", "1"), ("TREE", "1")],
+        "foliage_mesh.transition.tree.frag.spv",
+    ),
+    (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[
+            ("BILLBOARD_TRANSITION", "1"),
+            ("TREE", "1"),
+            ("DEPTH_ONLY", "1"),
+        ],
+        "foliage_mesh.transition.tree.depth.frag.spv",
+    ),
+    (
+        "foliage_mesh.frag",
+        naga::ShaderStage::Fragment,
+        &[
+            ("BILLBOARD_TRANSITION", "1"),
+            ("SHADOW_MASK", "1"),
+            ("DEPTH_ONLY", "1"),
+        ],
+        "foliage_mesh.transition.shadow.frag.spv",
+    ),
+    (
         "foliage_cull_count.comp",
         naga::ShaderStage::Compute,
         &[],

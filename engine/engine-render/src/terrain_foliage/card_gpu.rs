@@ -346,10 +346,13 @@ impl CardSet {
             old_phase[0],
             old_phase[1],
             previous.wind.gust_frequency,
-            0.,
         ];
-        let bytes: Vec<u8> = old.into_iter().flat_map(f32::to_ne_bytes).collect();
         for ty in types {
+            let bytes: Vec<u8> = old
+                .into_iter()
+                .chain([ty.billboard_distance])
+                .flat_map(f32::to_ne_bytes)
+                .collect();
             self._types
                 .write_at(ty.id as usize * size_of::<card::TypeGpu>() + 64, &bytes)?;
         }
@@ -417,7 +420,7 @@ impl CardSet {
             (candidates, super::scatter::CANDIDATE_BYTES),
             (list, super::cull::ARENA_BYTES),
             (types.buffer, bytes.len()),
-            (ranges, super::cull::buffer_sizes(256)[3]),
+            (ranges, super::cull::RANGE_COUNT * 16),
         ]
         .into_iter()
         .enumerate()
@@ -543,8 +546,12 @@ pub(crate) struct Draw {
     pub(crate) layout: vk::PipelineLayout,
     pub(crate) pipelines: [vk::Pipeline; 5],
     pub(crate) vertices: vk::Buffer,
-    /// Wind stream and cull mode of a part drawn by the tree shader.
-    pub(crate) tree: Option<(vk::Buffer, vk::CullModeFlags)>,
+    /// Wind stream of a part drawn by the tree shader.
+    pub(crate) tree: Option<vk::Buffer>,
+    /// Set for pipelines with a dynamic cull mode.
+    pub(crate) cull_mode: Option<vk::CullModeFlags>,
+    /// The billboard of the type, drawn from its far list.
+    pub(crate) far: bool,
     pub(crate) indices: vk::Buffer,
 }
 #[cfg(test)]

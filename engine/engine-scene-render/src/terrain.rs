@@ -546,6 +546,8 @@ fn render_foliage_type(
         width: t.width,
         height: t.height,
         alpha_cutoff: t.alpha_cutoff,
+        billboard_distance: t.billboard_distance,
+        billboard: None,
         local_bounds: if t.kind == Some(engine_terrain::TerrainFoliageKind::Card) {
             [
                 [-t.width * 0.5, 0., -t.width * 0.5],

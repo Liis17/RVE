@@ -65,6 +65,14 @@ fn resolve_with(
     let mut parts = vec![[0; 4]; 256];
     for ty in types {
         parts[ty.id as usize][3] = ty.id as u32;
+        let billboard = ty
+            .billboard
+            .filter(|_| ty.billboard_distance < ty.max_distance)
+            .and_then(|(mesh, material)| lookup(mesh, material));
+        if billboard.is_none() || ty.kind != Some(super::FoliageKind::Mesh) {
+            ty.billboard = None;
+            ty.billboard_distance = 0.0;
+        }
         if ty.kind == Some(super::FoliageKind::Card) {
             parts[ty.id as usize][0] = 12;
         }
@@ -82,6 +90,8 @@ fn resolve_with(
                 ty.id
             );
             ty.kind = None;
+            ty.billboard = None;
+            ty.billboard_distance = 0.0;
             continue;
         };
         ty.local_bounds = bounds(resolved.iter().map(|part| part.bounds));
@@ -91,6 +101,10 @@ fn resolve_with(
         }
         for part in resolved {
             parts.push([part.index_count, 0, 0, ty.id as u32]);
+        }
+        if ty.billboard_distance > 0.0 {
+            let range = super::cull::FAR_RANGE as u32 + ty.id as u32;
+            parts.push([billboard.unwrap().index_count, 0, 0, range]);
         }
     }
     parts
@@ -167,6 +181,36 @@ mod tests {
             );
             assert_eq!(types[0].kind, None);
         }
+    }
+    #[test]
+    fn a_billboard_is_the_last_part_and_an_unusable_one_leaves_the_mesh_at_any_distance() {
+        let mut ty = super::super::tests::ty(7);
+        ty.kind = Some(super::super::FoliageKind::Mesh);
+        ty.mesh_parts = vec![(Some(MeshId(0)), Some(MaterialId(0)))];
+        ty.billboard_distance = 60.;
+        ty.billboard = Some((MeshId(1), MaterialId(1)));
+        let b = LocalBounds {
+            min: [-1.; 3],
+            max: [1.; 3],
+        };
+        let resolve = |mut ty: super::super::FoliageType, last: usize| {
+            let parts = resolve_with(std::slice::from_mut(&mut ty), |mesh, _| {
+                (mesh.0 <= last).then(|| part(12 + mesh.0 as u32 * 6, b, false))
+            });
+            (parts[256..].to_vec(), ty.billboard_distance)
+        };
+        let far = super::super::cull::FAR_RANGE as u32 + 7;
+        assert_eq!(
+            resolve(ty.clone(), 1),
+            (vec![[12, 0, 0, 7], [18, 0, 0, far]], 60.)
+        );
+        let mesh_only = (vec![[12, 0, 0, 7]], 0.);
+        assert_eq!(resolve(ty.clone(), 0), mesh_only);
+        let mut covered = ty.clone();
+        covered.max_distance = 60.;
+        assert_eq!(resolve(covered, 1), mesh_only);
+        ty.billboard = None;
+        assert_eq!(resolve(ty, 1), mesh_only);
     }
     fn part(index_count: u32, bounds: LocalBounds, tree: bool) -> Part {
         Part {

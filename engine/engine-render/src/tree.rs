@@ -654,6 +654,18 @@ mod tests {
             assert_eq!(uniform_offset(module, "tree_parameters"), Some(20 * 4));
             assert_eq!(module.entry_points[0].function.result.is_some(), outputs);
         }
+        // One dither decides between a mesh and its billboard in depth, colour and shadows.
+        for defines in [
+            &[("TREE", "1")][..],
+            &[("TREE", "1"), ("DEPTH_ONLY", "1")],
+            &[],
+            &[("DEPTH_ONLY", "1")],
+            &[("DEPTH_ONLY", "1"), ("SHADOW_MASK", "1")],
+        ] {
+            assert!(!has(&module(defines), "billboard_transition"));
+            let defines = [defines, &[("BILLBOARD_TRANSITION", "1")]].concat();
+            assert!(has(&module(&defines), "billboard_transition"));
+        }
         let plain = module(&[("DEPTH_ONLY", "1")]);
         assert!(!has(&plain, "rve_default_surface"));
     }

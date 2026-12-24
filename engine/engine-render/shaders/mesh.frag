@@ -185,7 +185,7 @@ layout(push_constant) uniform TerrainPushConstants {
     vec4 origin_cell_size;
     vec4 height_lod_camera_shadow;
 } terrain_push;
-#else
+#elif !defined(BILLBOARD_TRANSITION) // which reads the push block of foliage
 // params.x — уровень LOD для отладочного вида; одинаков у всех экземпляров вызова.
 layout(push_constant) uniform PushConstants {
     uvec4 params;
@@ -1046,8 +1046,18 @@ Surface rve_default_surface() {
     if (!gl_FrontFacing) {
         geometric_normal = -geometric_normal;
     }
+#ifdef BILLBOARD_TRANSITION
+    // The picture seen from behind is the mirrored model: only the depth of its normal turns.
+    bool billboard_back = card_push.list_offset >= FAR_RANGE && !gl_FrontFacing;
+    if (billboard_back) {
+        normal = reflect(-normal, geometric_normal);
+    }
+#endif
 #ifdef TREE
     // Leaves share the normal of the crown on both sides: undo the back-face flips above.
+#ifdef BILLBOARD_TRANSITION
+    if (!billboard_back)
+#endif
     if (material.tree_parameters.x > 0.5 && !gl_FrontFacing) {
         normal = -normal;
         geometric_normal = -geometric_normal;
@@ -1179,6 +1189,9 @@ void main() {
     if (debug_view == 4) {
 #ifdef TERRAIN
         vec3 color = lod_color(in_terrain_lod)
+            * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
+#elif defined(BILLBOARD_TRANSITION)
+        vec3 color = lod_color(uint(card_push.list_offset >= FAR_RANGE))
             * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
 #else
         vec3 color = lod_color(push_constants.params.x)

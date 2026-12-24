@@ -3,7 +3,7 @@
 layout(location=12) flat in float in_foliage_distance;
 layout(location=13) flat in uint in_foliage_stable_id;
 layout(location=14) flat in uint in_foliage_type;
-#if defined(DEPTH_ONLY) && !defined(TREE)
+#if defined(DEPTH_ONLY) && (defined(SHADOW_MASK) || (!defined(TREE) && !defined(BILLBOARD_TRANSITION)))
 layout(location=1) in vec2 in_uv;
 layout(set=1,binding=0) uniform MaterialUniforms { vec4 base_color; vec4 parameters; vec4 emissive; vec4 alpha_parameters; } material;
 layout(set=1,binding=1) uniform texture2D card_texture;

@@ -23,7 +23,7 @@ pub struct TypeGpu {
     /// Advected noise phase x/z, local minimum y, inverse local height.
     pub wind_shape: [f32; 4],
     pub previous_wind: [f32; 4],
-    /// Previous phase x/z, gust frequency, reserved.
+    /// Previous phase x/z, gust frequency, billboard distance.
     pub previous_time: [f32; 4],
 }
 impl From<&FoliageType> for TypeGpu {

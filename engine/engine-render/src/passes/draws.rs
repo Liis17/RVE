@@ -894,7 +894,12 @@ fn record_foliage_draws(
         ) else {
             continue;
         };
-        let pair = list * 256 + draw.type_id as usize;
+        let far = if draw.far {
+            terrain_foliage::cull::FAR_RANGE
+        } else {
+            0
+        };
+        let pair = far + list * 256 + draw.type_id as usize;
         let push = card::PushConstants {
             pass_index: shadow_layer as u32,
             type_id: draw.type_id as u32,
@@ -917,8 +922,10 @@ fn record_foliage_draws(
                 }],
             );
             device.cmd_bind_vertex_buffers(command, 0, &[draw.vertices], &[0]);
-            if let Some((stream, cull_mode)) = draw.tree {
+            if let Some(stream) = draw.tree {
                 device.cmd_bind_vertex_buffers(command, 1, &[stream], &[0]);
+            }
+            if let Some(cull_mode) = draw.cull_mode {
                 device.cmd_set_cull_mode(command, cull_mode);
             }
             device.cmd_bind_index_buffer(command, draw.indices, 0, vk::IndexType::UINT32);
