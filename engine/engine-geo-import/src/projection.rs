@@ -89,6 +89,10 @@ impl Local {
     pub fn to_geographic(self, [x, z]: [f64; 2]) -> LatLon {
         self.projection.inverse([x, self.northing - z])
     }
+    pub fn to_local(self, p: LatLon) -> [f64; 2] {
+        let [x, y] = self.projection.forward(p);
+        [x, self.northing - y]
+    }
 }
 
 /// Coordinate systems of height files. ETRS89 and NAD83 are treated as WGS84.

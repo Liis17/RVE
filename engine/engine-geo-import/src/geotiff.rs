@@ -1,8 +1,7 @@
-use crate::{Error, projection::Crs};
+use crate::{Error, guard, projection::Crs};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use tiff::TiffResult;
 use tiff::decoder::ifd::Value;
@@ -30,14 +29,6 @@ pub(crate) struct Raster {
     decoder: Decoder<BufReader<File>>,
     /// Decoded blocks, empty when not loaded; missing samples are NaN.
     blocks: Vec<Vec<f32>>,
-}
-
-/// The decoder has arithmetic that overflows on hostile headers in builds with overflow checks.
-fn guard<T>(read: impl FnOnce() -> TiffResult<T>) -> Result<T, Error> {
-    match catch_unwind(AssertUnwindSafe(read)) {
-        Ok(result) => result.map_err(|e| e.to_string()),
-        Err(_) => Err("damaged TIFF structure".into()),
-    }
 }
 
 impl Raster {

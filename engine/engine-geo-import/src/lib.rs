@@ -4,17 +4,27 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub type Error = String;
 
 mod geotiff;
+mod osm;
+mod osm_source;
+mod osm_tags;
+#[cfg(test)]
+mod osm_tests;
 mod projection;
 #[cfg(test)]
 mod tests;
 
-use engine_terrain_gen::{GEO_MAX_GRID_SIDE, GeoArea, HeightGrid, LatLon, validate_place};
+use engine_terrain_gen::{
+    GEO_MAX_GRID_SIDE, GeoArea, GeoClass, HeightGrid, LatLon, validate_place,
+};
 use geotiff::{Raster, sample};
 use projection::{Crs, Local};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_FILES: usize = 16;
+/// Memory of the OSM references and nodes in use.
+const MAX_OSM_MEMORY: usize = 2_000_000_000;
 /// Grid rows sampled together; only blocks under them stay decoded.
 const BAND_ROWS: usize = 64;
 const MAX_BAND_MEMORY: usize = 2 * 1024 * 1024 * 1024;
@@ -25,7 +35,10 @@ const TOO_DETAILED: &str = "the files are too detailed for this area; reduce it 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportRequest {
     /// GeoTIFF files in one coordinate system; the first with data at a point wins.
-    pub files: Vec<PathBuf>,
+    /// May be empty when there is an OSM file.
+    pub heights: Vec<PathBuf>,
+    /// An `.osm` or `.osm.pbf` file.
+    pub osm: Option<PathBuf>,
     pub center: LatLon,
     /// Side of the area in metres.
     pub size: f64,
@@ -34,8 +47,16 @@ pub struct ImportRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Import {
     pub area: GeoArea,
+    pub report: Report,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
     /// Share of height samples filled from their neighbours, 0..=100.
     pub filled_percent: f64,
+    /// OSM objects at the area lost as a whole or in part: broken rings, missing ways or nodes.
+    pub skipped: usize,
+    /// Imported OSM objects by the order of `GeoClass::ALL`.
+    pub objects: [usize; GeoClass::ALL.len()],
 }
 
 /// Bounds of height files in WGS84 degrees.
@@ -85,16 +106,81 @@ pub fn inspect(files: &[PathBuf]) -> Result<Extent, Error> {
     })
 }
 
-/// Resamples the files to local metres around the center. The caller encodes and stores the area.
+/// Converts the files to local metres around the center. The caller encodes and stores the area.
 pub fn import(
     request: &ImportRequest,
     threads: usize,
+    progress: impl FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<Import, Error> {
+    import_with(request, threads, MAX_OSM_MEMORY, progress, cancel)
+}
+
+fn import_with(
+    request: &ImportRequest,
+    threads: usize,
+    osm_memory: usize,
     mut progress: impl FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Import, Error> {
     check(cancel)?;
     validate_place(request.center, request.size)?;
-    let mut rasters = open(&request.files)?;
+    if request.heights.is_empty() && request.osm.is_none() {
+        return Err("expected height files or an OSM file".into());
+    }
+    let mut area = GeoArea {
+        center: request.center,
+        size: request.size,
+        sources: Vec::new(),
+        heights: None,
+        osm: None,
+    };
+    let mut report = Report {
+        filled_percent: 0.0,
+        skipped: 0,
+        objects: [0; GeoClass::ALL.len()],
+    };
+    let mut done = 0.0;
+    if !request.heights.is_empty() {
+        let share = if request.osm.is_some() { 0.5 } else { 1.0 };
+        let progress = |v: f32| progress(v * share);
+        import_heights(request, threads, progress, cancel, &mut area, &mut report)?;
+        done = share;
+    }
+    if let Some(path) = &request.osm {
+        let name = path
+            .file_name()
+            .map(|v| v.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("{}: not a file", path.display()))?;
+        let progress = |v: f32| progress(done + v * (1.0 - done));
+        let (objects, skipped) = osm::read(path, &area, osm_memory, progress, cancel)
+            .map_err(|e| format!("{name}: {e}"))?;
+        if objects.is_empty() && area.heights.is_none() {
+            return Err(format!("{name}: no supported objects in the area"));
+        }
+        for object in &objects {
+            report.objects[object.class as usize] += 1;
+        }
+        report.skipped = skipped;
+        area.sources.push(name);
+        area.osm = Some(objects);
+    }
+    check(cancel)?;
+    area.validate()?;
+    progress(1.0);
+    Ok(Import { area, report })
+}
+
+/// Resamples the height files to a grid over the area.
+fn import_heights(
+    request: &ImportRequest,
+    threads: usize,
+    mut progress: impl FnMut(f32),
+    cancel: &AtomicBool,
+    area: &mut GeoArea,
+    report: &mut Report,
+) -> Result<(), Error> {
+    let mut rasters = open(&request.heights)?;
     let map = Mapping {
         local: Local::new(request.center),
         crs: rasters[0].crs,
@@ -138,24 +224,23 @@ pub fn import(
         return Err("the files have no height data in the area".into());
     }
     fill_holes([side; 2], &mut heights);
-    let area = GeoArea {
-        center: request.center,
-        size: request.size,
-        sources: rasters.into_iter().map(|r| r.name).collect(),
-        heights: Some(HeightGrid {
-            origin: [-half; 2],
-            step,
-            size: [side as u32; 2],
-            heights,
-        }),
-        osm: None,
-    };
-    area.validate()?;
-    progress(1.0);
-    Ok(Import {
-        filled_percent: holes as f64 / (side * side) as f64 * 100.0,
-        area,
-    })
+    area.sources = rasters.into_iter().map(|r| r.name).collect();
+    area.heights = Some(HeightGrid {
+        origin: [-half; 2],
+        step,
+        size: [side as u32; 2],
+        heights,
+    });
+    report.filled_percent = holes as f64 / (side * side) as f64 * 100.0;
+    Ok(())
+}
+
+/// Parsers have arithmetic that overflows on hostile files in builds with overflow checks.
+fn guard<T, E: ToString>(read: impl FnOnce() -> Result<T, E>) -> Result<T, Error> {
+    match catch_unwind(AssertUnwindSafe(read)) {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Err("damaged file structure".into()),
+    }
 }
 
 fn check(cancel: &AtomicBool) -> Result<(), Error> {

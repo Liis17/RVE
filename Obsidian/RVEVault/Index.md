@@ -27,7 +27,7 @@ RVE — игровой движок на Rust с рабочим оконным �
 | [[Engine/EnginePhysics]] | Геометрия, столкновения, тела-чанки тирейна, solver и fixed-step physics world |
 | [[Engine/EngineNav]] | CPU-конвейер запекания навигационной сетки и бюджет его heightfield-стадий |
 | [[Engine/EngineTerrainGen]] | Генератор тирейна: настройки, шум, эрозия, импорт карты высот и правила |
-| [[Engine/EngineGeoImport]] | Импорт реальной местности: высоты GeoTIFF, проекции, участок `.rvegeo` |
+| [[Engine/EngineGeoImport]] | Импорт реальной местности: высоты GeoTIFF, объекты OSM, проекции, участок `.rvegeo` |
 | [[Engine/EngineTerrain]] | CPU-модель тирейна, manifest v2 и чанки v1, палитры слоёв, области и выборка поверхности |
 | [[Engine/EngineScene]] | Формат сцен `.rvescene`, runtime-граф `World`, префабы и физические, аудио- и акустические компоненты |
 | [[Engine/EngineSceneRender]] | CPU-мост компонентов сцены и тирейна к renderer descriptors и upload buffers |

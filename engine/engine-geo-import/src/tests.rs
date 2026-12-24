@@ -7,9 +7,9 @@ use tiff::encoder::TiffEncoder;
 use tiff::encoder::compression::{CompressionAlgorithm, Deflate, Lzw};
 use tiff::tags::Tag;
 
-struct Folder(PathBuf);
+pub(crate) struct Folder(pub PathBuf);
 impl Folder {
-    fn new() -> Self {
+    pub fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
             "rve-geo-import-{}-{}",
@@ -19,7 +19,7 @@ impl Folder {
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
-    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+    pub fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.0.join(name);
         fs::write(&path, bytes).unwrap();
         path
@@ -57,6 +57,8 @@ struct Geo {
     nodata: Option<&'static str>,
     metadata: Option<&'static str>,
     extra_keys: Vec<[u16; 4]>,
+    /// Most entries written to the lists of block offsets and byte counts.
+    entries: [usize; 2],
 }
 impl Geo {
     fn new(size: [u32; 2], height: impl Fn(u32, u32) -> f64) -> Self {
@@ -79,6 +81,7 @@ impl Geo {
             nodata: None,
             metadata: None,
             extra_keys: Vec::new(),
+            entries: [usize::MAX; 2],
         }
     }
     /// UTM raster of 30 m samples around the center used by `request`.
@@ -195,6 +198,8 @@ impl Geo {
                 (Tag::TileOffsets, Tag::TileByteCounts)
             }
         };
+        offsets.truncate(self.entries[0]);
+        counts.truncate(self.entries[1]);
         dir.write_tag(offset_tag, &offsets[..]).unwrap();
         dir.write_tag(count_tag, &counts[..]).unwrap();
         let [i, j, x, y] = self.tie;
@@ -232,7 +237,7 @@ impl Geo {
     }
 }
 
-const CENTER: LatLon = LatLon {
+pub(crate) const CENTER: LatLon = LatLon {
     lat: 43.35,
     lon: 42.45,
 };
@@ -241,7 +246,8 @@ const UTM: [f64; 2] = [293333.2859, 4802840.9330];
 
 fn request(files: &[PathBuf]) -> ImportRequest {
     ImportRequest {
-        files: files.to_vec(),
+        heights: files.to_vec(),
+        osm: None,
         center: CENTER,
         size: 1000.0,
     }
@@ -253,7 +259,7 @@ fn import_one(geo: &Geo) -> Result<Import, Error> {
     let folder = Folder::new();
     run(&request(&[folder.file("a.tif", &geo.encode())]))
 }
-fn grid(import: &Import) -> &HeightGrid {
+pub(crate) fn grid(import: &Import) -> &HeightGrid {
     import.area.heights.as_ref().unwrap()
 }
 /// Northwest, northeast, southwest and southeast corners.
@@ -369,12 +375,13 @@ fn control_points_of_every_projection() {
                 ..Geo::new(size, |x, y| f64::from([x, y][axis]) * step * metres)
             };
             let result = run(&ImportRequest {
-                files: vec![folder.file("ramp.tif", &geo.encode())],
+                heights: vec![folder.file("ramp.tif", &geo.encode())],
+                osm: None,
                 center: LatLon { lat, lon },
                 size: 20_000.0,
             })
             .unwrap();
-            assert_eq!(result.filled_percent, 0.0);
+            assert_eq!(result.report.filled_percent, 0.0);
             for (height, point) in corners(&result).into_iter().zip(expected) {
                 let distance = (point[axis] - origin[axis]).abs() * metres;
                 assert!(
@@ -404,7 +411,8 @@ fn antimeridian_tiles_join_without_a_step() {
     ];
     for lon in [179.98, -179.98] {
         let result = run(&ImportRequest {
-            files: files.to_vec(),
+            heights: files.to_vec(),
+            osm: None,
             center: LatLon { lat: -16.8, lon },
             size: 20_000.0,
         })
@@ -516,7 +524,7 @@ fn mosaic_of_different_resolution() {
     for files in [[&coarse, &fine], [&fine, &coarse]] {
         let result = run(&request(&files.map(Clone::clone))).unwrap();
         assert!(close(grid(&result).step, 10.0, 0.15));
-        assert_eq!(result.filled_percent, 0.0);
+        assert_eq!(result.report.filled_percent, 0.0);
         for (a, b) in corners(&result).into_iter().zip(corners(&flat)) {
             assert!(close(a, b, 0.01));
         }
@@ -563,8 +571,8 @@ fn missing_data_values() {
         with(-9999.9, FLOAT, 64, Some("-9999.9")),
     ];
     for (i, result) in missing.iter().enumerate() {
-        assert!(result.filled_percent > 0.0, "case {i}");
-        assert!(result.filled_percent < 0.2, "case {i}");
+        assert!(result.report.filled_percent > 0.0, "case {i}");
+        assert!(result.report.filled_percent < 0.2, "case {i}");
         assert!(
             grid(result)
                 .heights
@@ -579,7 +587,7 @@ fn missing_data_values() {
         with(-32768.0, INT, 32, None),
         with(-32768.0, FLOAT, 32, None),
     ] {
-        assert_eq!(result.filled_percent, 0.0);
+        assert_eq!(result.report.filled_percent, 0.0);
         assert!(grid(&result).heights.iter().any(|v| *v < -1000.0));
     }
 }
@@ -600,12 +608,12 @@ fn holes_follow_their_neighbours_or_the_next_file() {
     let expected = run(&request(std::slice::from_ref(&whole))).unwrap();
     let filled = run(&request(std::slice::from_ref(&hole))).unwrap();
     // 11 x 11 of the 35 x 35 grid samples.
-    assert!(close(filled.filled_percent, 121.0 / 12.25, 0.5));
+    assert!(close(filled.report.filled_percent, 121.0 / 12.25, 0.5));
     for (a, b) in grid(&filled).heights.iter().zip(&grid(&expected).heights) {
         assert!((a - b).abs() < 60.0, "{a} {b}");
     }
     let both = run(&request(&[hole, whole])).unwrap();
-    assert_eq!(both.filled_percent, 0.0);
+    assert_eq!(both.report.filled_percent, 0.0);
     for (a, b) in grid(&both).heights.iter().zip(&grid(&expected).heights) {
         assert!((a - b).abs() < 0.01, "{a} {b}");
     }
@@ -635,7 +643,7 @@ fn omitted_blocks_are_missing_or_zero() {
             }
         });
         let result = run(&request(&[folder.file("a.tif", &bytes)])).unwrap();
-        assert_eq!(result.filled_percent > 0.0, filled);
+        assert_eq!(result.report.filled_percent > 0.0, filled);
         let zero = grid(&result).heights.contains(&0.0);
         assert_eq!(zero, !filled);
     }
@@ -771,7 +779,8 @@ fn unsupported_files_are_explained() {
         let bad = ImportRequest {
             center: LatLon { lat, lon: 42.0 },
             size,
-            files: vec![a.clone()],
+            heights: vec![a.clone()],
+            osm: None,
         };
         assert!(run(&bad).is_err());
     }
@@ -912,6 +921,22 @@ fn hostile_headers_are_errors() {
     }
 }
 
+/// The image has 12 strips or 36 tiles, and the area needs blocks in its middle.
+#[test]
+fn short_block_lists_are_errors() {
+    const ALL: usize = usize::MAX;
+    for blocks in [Blocks::Strips(7), Blocks::Tiles(16, 16)] {
+        for entries in [[ALL, 1], [ALL, 3], [1, 1], [3, 3], [3, ALL]] {
+            let geo = Geo {
+                blocks,
+                entries,
+                ..Geo::local(|_, _| 1.0)
+            };
+            assert!(import_one(&geo).is_err(), "{entries:?}");
+        }
+    }
+}
+
 #[test]
 fn coarse_grids_average_their_sources() {
     assert_eq!(resolution(1000.0, 30.0).unwrap(), (34, 1));
@@ -993,4 +1018,8 @@ fn extent_of_projected_files() {
     // 81 samples of 30 m are 2430 m, plus the turn of the zone axes against north.
     let height = (extent.max.lat - extent.min.lat) * 111_100.0;
     assert!((2430.0..2560.0).contains(&height), "{height}");
+}
+
+pub(crate) fn flat_raster() -> Vec<u8> {
+    Geo::local(|_, _| 100.0).encode()
 }
