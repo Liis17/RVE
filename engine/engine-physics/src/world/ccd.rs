@@ -48,6 +48,15 @@ impl<'a> Motion<'a> {
     fn angular_speed(&self) -> f32 {
         self.radius * self.body.angular_velocity.length()
     }
+    fn relative_speed(&self, other: &Self) -> f32 {
+        (self.body.linear_velocity - other.body.linear_velocity).length()
+            + self.angular_speed()
+            + other.angular_speed()
+    }
+    // For every point within radius r, n·(ω×p) is bounded by r|n×ω|.
+    fn angular_bound(&self, normal: Vec3) -> f32 {
+        self.radius * self.body.angular_velocity.cross(normal).length()
+    }
     fn initiates(&self, path: f32) -> bool {
         self.body.kind == BodyKind::Dynamic
             && match self.body.ccd {
@@ -139,12 +148,6 @@ impl Sweep<'_> {
         )
     }
 
-    fn speed(&self) -> f32 {
-        (self.a.body.linear_velocity - self.b.body.linear_velocity).length()
-            + self.a.angular_speed()
-            + self.b.angular_speed()
-    }
-
     fn approaching(&self, t: f32, d: DistanceResult) -> bool {
         let velocity = |m: &Motion<'_>, point: Vec3| {
             m.body.linear_velocity
@@ -162,7 +165,7 @@ impl Sweep<'_> {
         dt: f32,
         intervals: &mut Vec<(f32, f32)>,
     ) -> Result<(), QueryError> {
-        let speed = self.speed();
+        let speed = self.a.relative_speed(self.b);
         let mut t = 0.;
         let mut distance = self.distance(t)?.distance;
         let mut enter = (distance <= EPS).then_some(t);
@@ -230,7 +233,8 @@ impl Sweep<'_> {
                 return Err(QueryError::InvalidCast);
             }
             let remaining = (end - t) * sign;
-            let closing = v.dot(d.normal) + angular;
+            let closing =
+                v.dot(d.normal) + self.a.angular_bound(d.normal) + self.b.angular_bound(d.normal);
             let step = if d.distance <= skin + EPS {
                 if trigger || start == end {
                     return Ok(Some((t, d)));
@@ -254,7 +258,7 @@ impl Sweep<'_> {
                     }
                     return Ok(Some((hi, self.distance(hi)?)));
                 }
-                if angular == 0. {
+                if angular == 0. || closing * remaining <= EPS {
                     return Ok(None);
                 }
                 // A separating witness may become closing before the end of the
@@ -264,7 +268,7 @@ impl Sweep<'_> {
                 } else {
                     d.distance
                 };
-                clearance.max(EPS) / self.speed()
+                clearance.max(EPS) / self.a.relative_speed(self.b)
             } else {
                 if closing <= 0. {
                     return Ok(None);
@@ -477,6 +481,7 @@ impl PhysicsWorld {
         remaining: f32,
         broad: &mut BroadPhase,
         budget: &mut usize,
+        stopped: &HashSet<BodyHandle>,
     ) -> Result<Segment, PhysicsWorldError> {
         let mut segment = Segment::default();
         let motions = self
@@ -511,10 +516,7 @@ impl PhysicsWorld {
             for candidate in output.pairs {
                 let a = &motions[candidate.first];
                 let b = &motions[candidate.second];
-                let path = ((a.body.linear_velocity - b.body.linear_velocity).length()
-                    + a.angular_speed()
-                    + b.angular_speed())
-                    * remaining;
+                let path = a.relative_speed(b) * remaining;
                 if (a.body.collider.trigger && b.body.collider.trigger)
                     || !layers_collide(&self.collision_matrix, a.body.layer, b.body.layer)
                     || filtered.contains(&PairKey::new(a.body.handle.0, b.body.handle.0))
@@ -526,7 +528,10 @@ impl PhysicsWorld {
                 }
                 // Keep the dependency even if co-moving bodies have zero relative
                 // velocity: stopping just one of them would change that trajectory.
-                if !(a.initiates(path) || b.initiates(path)) {
+                if stopped.contains(&a.body.handle)
+                    || stopped.contains(&b.body.handle)
+                    || !(a.initiates(path) || b.initiates(path))
+                {
                     continue;
                 }
                 if segment.pair(a, b, remaining).is_err() {
@@ -542,10 +547,11 @@ impl PhysicsWorld {
         &mut self,
         dt: f32,
         events: &mut Vec<PhysicsEvent>,
+        budget: &mut usize,
     ) -> Result<HashSet<BodyHandle>, PhysicsWorldError> {
         let mut remaining = dt;
         let mut broad = BroadPhase::default();
-        let mut budget = self.broad.comparison_limit;
+        let mut stopped = HashSet::new();
         if !self
             .bodies
             .values()
@@ -557,20 +563,25 @@ impl PhysicsWorld {
             return Ok(HashSet::new());
         }
         for iteration in 0..=MAX_IMPACTS {
-            let mut segment = self.next_segment(remaining, &mut broad, &mut budget)?;
+            let mut segment = self.next_segment(remaining, &mut broad, budget, &stopped)?;
+            segment.blocked.extend(stopped);
             let exhausted = iteration == MAX_IMPACTS && !segment.hits.is_empty();
             if exhausted {
                 self.skipped_pairs += 1;
-            }
-            if exhausted || !segment.blocked.is_empty() {
                 for (key, _) in segment.hits.keys() {
                     segment
                         .blocked
                         .extend([BodyHandle(key.first), BodyHandle(key.second)]);
                 }
-                segment.hits.clear();
-                segment.expand_blocked(self);
             }
+            if !segment.blocked.is_empty() {
+                segment.expand_blocked(self);
+                segment.hits.retain(|(key, _), _| {
+                    !segment.blocked.contains(&BodyHandle(key.first))
+                        && !segment.blocked.contains(&BodyHandle(key.second))
+                });
+            }
+            stopped = segment.blocked;
             let time = segment
                 .hits
                 .values()
@@ -581,8 +592,8 @@ impl PhysicsWorld {
                 .triggers
                 .sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
             for (t, enter, key) in segment.triggers {
-                if segment.blocked.contains(&BodyHandle(key.first))
-                    || segment.blocked.contains(&BodyHandle(key.second))
+                if stopped.contains(&BodyHandle(key.first))
+                    || stopped.contains(&BodyHandle(key.second))
                 {
                     continue;
                 }
@@ -607,12 +618,12 @@ impl PhysicsWorld {
                 }
             }
             for body in self.bodies.values_mut() {
-                if !segment.blocked.contains(&body.handle) {
+                if !stopped.contains(&body.handle) {
                     body.integrate_position(time);
                 }
             }
             if segment.hits.is_empty() {
-                return Ok(segment.blocked);
+                return Ok(stopped);
             }
             remaining -= time;
             let mut touched = HashSet::new();
@@ -637,12 +648,12 @@ impl PhysicsWorld {
                     ));
                 }
             }
-            events.extend(self.refresh_at(Some((&mut budget, &contacts)))?);
+            events.extend(self.refresh_at(Some((budget, &contacts)))?);
             let mut islands = self.islands_for_step();
             islands.retain(|island| island.bodies.iter().any(|h| touched.contains(h)));
             self.solve_islands(dt, &islands, false, events);
             if remaining <= 0. {
-                return Ok(HashSet::new());
+                return Ok(stopped);
             }
         }
         unreachable!()

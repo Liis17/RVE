@@ -987,7 +987,8 @@ impl PhysicsWorld {
         }
         let islands = self.islands_for_step();
         self.solve_islands(dt, &islands, true, &mut events);
-        let stopped = self.advance_ccd(dt, &mut events)?;
+        let mut budget = self.broad.comparison_limit;
+        let stopped = self.advance_ccd(dt, &mut events, &mut budget)?;
         if !targets.is_empty() {
             for (handle, target) in targets {
                 if stopped.contains(&handle) {
@@ -997,7 +998,7 @@ impl PhysicsWorld {
                 body.pose = target;
                 body.mark_pose_changed();
             }
-            events.extend(self.refresh_pairs()?);
+            events.extend(self.refresh_at(Some((&mut budget, &BTreeMap::new())))?);
         }
         crate::solver::correct_positions(&mut self.bodies, &self.active_pairs);
         self.correct_joints();
@@ -1387,6 +1388,7 @@ impl PhysicsWorld {
                         Ok(None) => continue,
                         Err(_) => {
                             self.skipped_pairs += 1;
+                            current.insert(key, self.active_pairs[&key].clone());
                             continue;
                         }
                     }
@@ -4397,11 +4399,11 @@ mod tests {
         free.ccd = engine_scene::CcdMode::Off;
         let free = world.insert_body(free).unwrap();
         world.bodies.get_mut(&free).unwrap().linear_velocity = Vec3::X * 30.;
-        world.broad.comparison_limit = 0;
+        let mut budget = 0;
         let mut events = Vec::new();
         assert!(
             world
-                .advance_ccd(1. / 30., &mut events)
+                .advance_ccd(1. / 30., &mut events, &mut budget)
                 .unwrap()
                 .contains(&bullet)
         );
@@ -4445,11 +4447,91 @@ mod tests {
         let target = Pose::new(Vec3::X * 11., Quat::IDENTITY).unwrap();
         world.bodies.get_mut(&wall).unwrap().kinematic_target = Some(start);
         world.bodies.get_mut(&free).unwrap().kinematic_target = Some(target);
-        world.step_fixed(0.1).unwrap();
-        assert!(world.skipped_pairs > 0);
+        // A separate projectile still reaches its verified impact. The first
+        // trajectory must remain blocked when the remaining time is swept.
+        let mut other_wall = thin_box_wall();
+        other_wall.pose.position = Vec3::X * 20.;
+        let other_wall = world.insert_body(other_wall).unwrap();
+        let other = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::sphere(0.1).unwrap(),
+                Pose::new(Vec3::new(20., 0., 1.), Quat::IDENTITY).unwrap(),
+                1.,
+            ))
+            .unwrap();
+        world.bodies.get_mut(&other).unwrap().linear_velocity = -Vec3::Z * 20.;
+        let events = world.step_fixed(0.1).unwrap();
+        assert_eq!(world.skipped_pairs, 1);
+        assert!(
+            matches!(events.as_slice(),[PhysicsEvent::CollisionEnter{first,second,..}] if *first==other_wall && *second==other),
+            "{events:?}"
+        );
+        assert!((world.body_pose(other).unwrap().position.z - 0.15).abs() < 0.01);
+        assert!(world.body_velocity(other).unwrap().z > -0.01);
         assert_eq!(world.body_pose(h), Some(start));
         assert_eq!(world.body_pose(wall), Some(Pose::IDENTITY));
         assert_eq!(world.body_pose(free), Some(target));
+    }
+
+    #[test]
+    fn spinning_cube_can_slide_along_its_support() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        world.insert_body(floor_desc()).unwrap();
+        let mut desc = BodyDesc::dynamic(
+            box_shape(0.5),
+            Pose::new(Vec3::Y * 0.5, Quat::IDENTITY).unwrap(),
+            1.,
+        );
+        desc.angular_damping = 0.;
+        let cube = world.insert_body(desc).unwrap();
+        let body = world.bodies.get_mut(&cube).unwrap();
+        body.angular_velocity = Vec3::Y * 10.;
+        body.linear_velocity = Vec3::X * 5.;
+        let events = world.step_fixed(0.1).unwrap();
+        assert_eq!(collision_enters(&events), 1);
+        assert_eq!(world.skipped_pairs, 0);
+        let pose = world.body_pose(cube).unwrap();
+        assert!((pose.position.x - 0.5).abs() < 1.0e-5);
+        assert!(pose.rotation.dot(Quat::from_rotation_y(1.)).abs() > 0.99999);
+    }
+
+    #[test]
+    fn kinematic_final_refresh_preserves_unchecked_pairs_after_ccd_spends_budget() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        let at = |x| Pose::new(Vec3::X * x, Quat::IDENTITY).unwrap();
+        let mut sensor = BodyDesc::new(
+            BodyKind::Kinematic,
+            at(0.),
+            ColliderDesc::new(box_shape(0.1)),
+        );
+        sensor.collider.trigger = true;
+        let sensor = world.insert_body(sensor).unwrap();
+        let old = world
+            .insert_body(BodyDesc::static_collider(box_shape(0.1), at(0.)))
+            .unwrap();
+        world
+            .insert_body(BodyDesc::static_collider(box_shape(0.1), at(2.)))
+            .unwrap();
+        let mut gate = BodyDesc::static_collider(box_shape(0.1), at(10.5));
+        gate.collider.trigger = true;
+        world.insert_body(gate).unwrap();
+        let bullet = world
+            .insert_body(BodyDesc::dynamic(Shape::sphere(0.05).unwrap(), at(10.), 1.))
+            .unwrap();
+        world.refresh_pairs().unwrap();
+        world.bodies.get_mut(&sensor).unwrap().kinematic_target = Some(at(2.05));
+        world.bodies.get_mut(&bullet).unwrap().linear_velocity = Vec3::X * 10.;
+        world.broad.comparison_limit = 1;
+        let events = world.step_fixed(0.1).unwrap();
+        assert_eq!(world.broadphase_truncations, 1);
+        assert!(
+            world
+                .active_pairs
+                .contains_key(&super::PairKey::new(sensor.0, old.0))
+        );
+        assert!(!events.iter().any(|e|matches!(e,PhysicsEvent::TriggerExit{first,second} if *first==sensor || *second==sensor)));
+        world.broad.comparison_limit = MAX_BROADPHASE_COMPARISONS;
+        assert!(world.refresh_pairs().unwrap().iter().any(|e|matches!(e,PhysicsEvent::TriggerExit{first,second} if *first==sensor && *second==old)));
     }
 
     #[test]
