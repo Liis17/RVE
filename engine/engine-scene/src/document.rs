@@ -982,11 +982,28 @@ pub enum RigidBodyKind {
     Dynamic,
 }
 
+/// Continuous collision detection policy for a dynamic body.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CcdMode {
+    #[default]
+    Auto,
+    Off,
+    On,
+}
+impl CcdMode {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 /// Body settings attached to an object with a collider.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RigidBodyComponent {
     pub kind: RigidBodyKind,
+    #[serde(skip_serializing_if = "CcdMode::is_auto")]
+    pub ccd: CcdMode,
     pub mass: f32,
     pub linear_damping: f32,
     pub angular_damping: f32,
@@ -998,6 +1015,7 @@ impl Default for RigidBodyComponent {
     fn default() -> Self {
         Self {
             kind: RigidBodyKind::Dynamic,
+            ccd: CcdMode::Auto,
             mass: 1.0,
             linear_damping: 0.0,
             angular_damping: 0.05,
@@ -3830,6 +3848,32 @@ scale=[1.0,1.0,0.0]
             round_trip.objects[2].character_controller,
             document.objects[2].character_controller
         );
+    }
+
+    #[test]
+    fn ccd_defaults_are_omitted_and_explicit_modes_round_trip() {
+        let body = "[[objects]]\nid='ball'\n[objects.collider]\n[objects.rigid_body]\n";
+        for mode in ["", "ccd='auto'", "ccd='on'", "ccd='off'"] {
+            let input = format!("{body}{mode}");
+            let scene = parse(&format!("{VALID}{input}")).unwrap();
+            let prefab = SceneDocument::parse_prefab("ball.rveprefab", &input).unwrap();
+            let text = scene.to_toml().unwrap();
+            assert_eq!(
+                text.contains("ccd ="),
+                matches!(mode, "ccd='on'" | "ccd='off'")
+            );
+            assert_eq!(parse(&text).unwrap().objects, scene.objects);
+            let serialized = prefab.to_toml().unwrap();
+            assert_eq!(
+                SceneDocument::parse_prefab("ball.rveprefab", &serialized)
+                    .unwrap()
+                    .objects,
+                prefab.objects
+            );
+        }
+        for mode in ["true", "'always'", "2"] {
+            assert!(parse(&format!("{VALID}{body}ccd={mode}")).is_err());
+        }
     }
 
     #[test]

@@ -1942,6 +1942,7 @@ impl ScriptTransaction {
             desc.mass = rigid.mass;
             desc.linear_damping = rigid.linear_damping;
             desc.angular_damping = rigid.angular_damping;
+            desc.ccd = rigid.ccd;
             desc.gravity_scale = rigid.gravity_scale;
             desc.lock_rotation = rigid.lock_rotation;
         }
@@ -2104,6 +2105,7 @@ impl ScriptTransaction {
                     mass: component.mass,
                     linear_damping: component.linear_damping,
                     angular_damping: component.angular_damping,
+                    ccd: component.ccd,
                     gravity_scale: component.gravity_scale,
                     lock_rotation: component.lock_rotation,
                 });

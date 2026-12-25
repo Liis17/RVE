@@ -1,4 +1,4 @@
-//! Сплайны для Rust-скриптов, ABI v38. От физики не зависят.
+//! Сплайны для Rust-скриптов, ABI v39. От физики не зависят.
 
 use super::{AbiCallContext, finish_staged, guarded, live_object};
 use crate::transaction::{SplineParameter, SplinePointEdit};

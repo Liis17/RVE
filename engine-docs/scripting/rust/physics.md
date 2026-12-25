@@ -90,6 +90,26 @@ pub enum BodyKind {
 }
 ```
 
+### CcdMode
+
+`CcdMode::Auto` (default), `CcdMode::Off` and `CcdMode::On` select [continuous collision detection](../../physics/simulation.md#continuous-collision-detection). The mode is separate from `RigidBody`. Editing mass or kind keeps it.
+
+### Object::get_ccd
+
+```rust
+pub fn get_ccd(&self, ctx: &Context<'_>) -> Result<CcdMode, PhysicsError>;
+```
+
+Reads the current mode including staged writes. Unknown codes return `InvalidInput`.
+
+### Object::set_ccd
+
+```rust
+pub fn set_ccd(&self, ctx: &mut Context<'_>, mode: CcdMode) -> Result<(), PhysicsError>;
+```
+
+For a projectile, call `ctx.object().set_ccd(ctx, rve_sdk::CcdMode::On)?` in a function returning a physics result. Both calls require ABI 38. A missing callback returns `Unavailable` and a refused operation returns `Rejected`. Changes roll back with a failed callback.
+
 ### RigidBody
 
 Rigid body component values. Appended in ABI v18.

@@ -175,6 +175,24 @@ pub(crate) struct JointImpulses {
     upper: f32,
 }
 
+#[cfg(test)]
+impl JointImpulses {
+    pub(crate) fn bits(self) -> [u32; 9] {
+        [
+            self.linear.x,
+            self.linear.y,
+            self.linear.z,
+            self.angular.x,
+            self.angular.y,
+            self.angular.z,
+            self.drive,
+            self.lower,
+            self.upper,
+        ]
+        .map(f32::to_bits)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Joint {
     pub(crate) desc: JointDesc,

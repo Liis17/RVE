@@ -747,12 +747,22 @@ fn rigid_body_from_table(
             "mass",
             "linear_damping",
             "angular_damping",
+            "ccd",
             "gravity_scale",
             "lock_rotation",
         ],
         "rigid_body",
     )?;
     let mut body = current;
+    use engine_scene::CcdMode;
+    if let Some(mode) = string_field(table, "ccd")? {
+        body.ccd = match mode.as_str() {
+            "auto" => CcdMode::Auto,
+            "off" => CcdMode::Off,
+            "on" => CcdMode::On,
+            _ => return Err(LuaError::runtime("ccd must be auto, off or on")),
+        };
+    }
     if let Some(kind) = string_field(table, "kind")? {
         body.kind = match kind.as_str() {
             "static" => RigidBodyKind::Static,
@@ -796,6 +806,15 @@ fn rigid_body_table(lua: &Lua, body: RigidBodyComponent) -> mlua::Result<Table> 
     table.set("mass", f64::from(body.mass))?;
     table.set("linear_damping", f64::from(body.linear_damping))?;
     table.set("angular_damping", f64::from(body.angular_damping))?;
+    use engine_scene::CcdMode;
+    table.set(
+        "ccd",
+        match body.ccd {
+            CcdMode::Auto => "auto",
+            CcdMode::Off => "off",
+            CcdMode::On => "on",
+        },
+    )?;
     table.set("gravity_scale", f64::from(body.gravity_scale))?;
     table.set("lock_rotation", body.lock_rotation)?;
     Ok(table)

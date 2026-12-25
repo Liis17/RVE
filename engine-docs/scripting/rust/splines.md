@@ -4,7 +4,7 @@ Read and edit the spline of an object and find places along it.
 
 ## Concepts
 
-See [splines](../../scenes/splines.md) for kinds, `t`, distance and limits. Points are local to the object. Queries return world positions and metres. The same calls work on a dedicated server. Needs script ABI 38. On an older host every method returns `SplineError::Unavailable`.
+See [splines](../../scenes/splines.md) for kinds, `t`, distance and limits. Points are local to the object. Queries return world positions and metres. The same calls work on a dedicated server. Needs script ABI 39. On an older host every method returns `SplineError::Unavailable`.
 
 Point indices start at 0. Edits are visible to later calls in the same callback. A query uses the object's current transform, including changes from callbacks that already finished. An object spawned in the same callback cannot be used yet.
 

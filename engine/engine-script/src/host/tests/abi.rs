@@ -7191,7 +7191,7 @@ impl Script for WindProbe {
 #[test]
 fn abi34_wind_read_partial_update_and_atomic_validation() {
     let _guard = test_lock();
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 38);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 39);
     let mut world = world("[[objects]]\nid='wind'\n[[objects.heavy_scripts]]\nname='WindProbe'");
     let library = library();
     let mut host = load_host(&world, &library);

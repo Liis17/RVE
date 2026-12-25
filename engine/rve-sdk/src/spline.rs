@@ -1,4 +1,4 @@
-//! Spline component of an object and world-space queries along it (ABI v38).
+//! Spline component of an object and world-space queries along it (ABI v39).
 
 use crate::abi::{
     RVE_SPLINE_BEZIER, RVE_SPLINE_BY_DISTANCE, RVE_SPLINE_BY_T, RVE_SPLINE_CATMULL_ROM,
@@ -80,7 +80,7 @@ pub struct SplineSample {
 /// Reason a spline call failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplineError {
-    /// The host is older than ABI 38.
+    /// The host is older than ABI 39.
     Unavailable,
     /// The object is not alive, a value or an index is invalid, or the callback is read-only.
     Rejected,

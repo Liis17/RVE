@@ -841,6 +841,16 @@ fn collider_from_abi(value: RveColliderValue) -> Result<Collider, PhysicsError> 
     })
 }
 
+/// Continuous collision detection policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum CcdMode {
+    #[default]
+    Auto = 0,
+    Off = 1,
+    On = 2,
+}
+
 fn rigid_body_to_abi(value: RigidBody) -> RveRigidBodyValue {
     RveRigidBodyValue {
         kind: match value.kind {
@@ -3095,6 +3105,31 @@ impl Object {
         rigid_body_from_abi(value)
     }
 
+    /// Reads the current CCD policy (ABI 38).
+    pub fn get_ccd(&self, ctx: &Context<'_>) -> Result<CcdMode, PhysicsError> {
+        let callback = ctx.host.physics_get_ccd.ok_or(PhysicsError::Unavailable)?;
+        let mut code = 0;
+        // SAFETY: output storage remains live throughout the call.
+        if !unsafe { callback(ctx.host.call_ctx(), self.handle, &mut code) } {
+            return Err(PhysicsError::Rejected);
+        }
+        match code {
+            0 => Ok(CcdMode::Auto),
+            1 => Ok(CcdMode::Off),
+            2 => Ok(CcdMode::On),
+            _ => Err(PhysicsError::InvalidInput),
+        }
+    }
+    /// Stages a change to the CCD policy (ABI 38).
+    pub fn set_ccd(&self, ctx: &mut Context<'_>, mode: CcdMode) -> Result<(), PhysicsError> {
+        let callback = ctx.host.physics_set_ccd.ok_or(PhysicsError::Unavailable)?;
+        // SAFETY: the context is valid during this callback.
+        if unsafe { callback(ctx.host.call_ctx(), self.handle, mode as u32) } {
+            Ok(())
+        } else {
+            Err(PhysicsError::Rejected)
+        }
+    }
     /// Reads the rigid body component. This name mirrors Lua's `get_rigid_body` method.
     pub fn get_rigid_body(&self, ctx: &Context<'_>) -> Result<RigidBody, PhysicsError> {
         self.rigid_body(ctx)
