@@ -498,6 +498,7 @@ pub(crate) struct MeshBuffers {
     pub(crate) skin: Option<skin::SkinnedMesh>,
     /// Данные ветра [`TreeVertex`]; `Some` только у мешей, созданных через `create_tree_mesh`.
     pub(crate) tree: Option<DeviceBuffer>,
+    pub(crate) leaves: Option<Box<crate::leaves::Source>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

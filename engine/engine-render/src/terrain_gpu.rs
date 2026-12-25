@@ -209,6 +209,7 @@ pub(crate) struct TerrainLayerInfo {
 
 pub(crate) struct TerrainChunk {
     heights_q: Vec<i32>,
+    pub(crate) leaf_sources: Vec<terrain_foliage::Instance>,
     _foliage_masks: [[u64; 4]; 64],
     height_ranges: terrain::TerrainHeightPyramid,
     palette: [u8; TERRAIN_PALETTE_SLOTS],
@@ -1544,6 +1545,16 @@ impl Renderer {
             let terrain = self.terrain_resource(id)?;
             (terrain.cell_size, terrain.height_step)
         };
+        let mut leaf_types = [None; 256];
+        for ty in &self.terrain_resource(id)?.foliage_types {
+            if ty
+                .mesh_parts
+                .iter()
+                .any(|(mesh, _)| mesh.and_then(|id| self.leaf_source(id)).is_some())
+            {
+                leaf_types[ty.id as usize] = Some(ty);
+            }
+        }
         for (index, (coord, chunk)) in chunks.iter().enumerate() {
             let base = terrain::chunk_base(chunk.heights_q).ok_or_else(|| {
                 RenderError::InvalidTerrain("terrain chunk has no heights".to_owned())
@@ -1565,6 +1576,13 @@ impl Renderer {
                 *coord,
                 TerrainChunk {
                     heights_q: chunk.heights_q.to_vec(),
+                    leaf_sources: terrain_foliage::leaf_sources(
+                        *coord,
+                        *chunk,
+                        &leaf_types,
+                        cell_size,
+                        height_step,
+                    ),
                     _foliage_masks: terrain_foliage::tile_masks(chunk.foliage),
                     height_ranges,
                     palette: chunk.palette,

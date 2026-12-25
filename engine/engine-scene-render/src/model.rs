@@ -38,7 +38,26 @@ pub fn model_tree_vertices(mesh: &ModelMesh) -> Option<Vec<TreeVertex>> {
 pub fn create_model_mesh(renderer: &mut Renderer, mesh: &ModelMesh) -> Result<MeshId, RenderError> {
     let vertices = model_vertices(mesh);
     match model_tree_vertices(mesh) {
-        Some(tree) => renderer.create_tree_mesh(&vertices, &tree, &mesh.indices),
+        Some(tree) => {
+            let id = renderer.create_tree_mesh(&vertices, &tree, &mesh.indices)?;
+            if let Some(fall) = mesh.material.tree.and_then(|surface| surface.fall)
+                && let Err(error) = renderer.attach_leaves(
+                    id,
+                    &vertices,
+                    engine_render::leaves::Settings {
+                        rate: fall.rate,
+                        lifetime: fall.lifetime,
+                        collisions: fall.collisions,
+                        size: fall.size,
+                        atlas: fall.atlas,
+                    },
+                )
+            {
+                renderer.destroy_mesh(id)?;
+                return Err(error);
+            }
+            Ok(id)
+        }
         None => renderer.create_mesh(&vertices, &mesh.indices),
     }
 }
@@ -99,6 +118,7 @@ mod tests {
             3
         ]);
         mesh.material.tree = Some(ModelTreeSurface {
+            fall: None,
             kind: ModelTreeKind::Leaves,
             pixelated: true,
             translucency: 0.4,

@@ -1667,6 +1667,7 @@ mod tests {
         })
         .unwrap();
         let levels = vec![Some(ObjectModel {
+            leaf_collision_levels: Vec::new(),
             levels: models
                 .iter()
                 .map(|(path, _)| ((*path).to_owned(), overridden.then(|| "tex.png".to_owned())))
