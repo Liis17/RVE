@@ -2,6 +2,34 @@
 
 use super::*;
 
+pub(super) fn update_scripts_and_animation(
+    scripts: &mut ScriptHost,
+    world: &mut World,
+    animation: &mut AnimationBridge,
+    frame_time: ScriptFrameTime,
+) {
+    scripts.update_frame_with_animation(world, frame_time, |scripts, world| {
+        animation.apply(scripts.drain_animation_requests());
+        let events = animation.advance(frame_time.dt);
+        let mut finished = Vec::new();
+        let mut markers = Vec::new();
+        for event in events {
+            match event {
+                AnimationEvent::Finished { object, motion } => finished.push((object, motion)),
+                AnimationEvent::Marker {
+                    object,
+                    motion,
+                    clip,
+                    marker,
+                } => markers.push((object, motion, clip, marker)),
+            }
+        }
+        scripts.queue_animation_events(world, finished);
+        scripts.set_animation_matches(animation.matches());
+        markers
+    });
+}
+
 pub(crate) fn start_scripts(
     modules: &mut ModuleHost,
     world: World,
@@ -579,7 +607,7 @@ pub(crate) fn scripts_thread(
         scripts.set_input(input_frame);
         platform.before_update(&mut scripts);
         let update_started = Instant::now();
-        scripts.update_frame(&mut world, frame_time);
+        update_scripts_and_animation(&mut scripts, &mut world, &mut animation, frame_time);
         platform.after_update(&mut scripts);
         if scripts.take_quit_request() {
             break;
@@ -628,25 +656,7 @@ pub(crate) fn scripts_thread(
         if let Some(audio) = audio.as_mut() {
             audio.apply(scripts.drain_audio_requests(), &world);
         }
-        animation.apply(scripts.drain_animation_requests());
         particle_commands.extend(scripts.drain_particle_commands());
-        let events = animation.advance(dt);
-        let mut finished = Vec::new();
-        let mut markers = Vec::new();
-        for event in events {
-            match event {
-                AnimationEvent::Finished { object, motion } => finished.push((object, motion)),
-                AnimationEvent::Marker {
-                    object,
-                    motion,
-                    clip,
-                    marker,
-                } => markers.push((object, motion, clip, marker)),
-            }
-        }
-        scripts.queue_animation_events(&world, finished);
-        scripts.queue_animation_markers(&world, markers);
-        scripts.set_animation_matches(animation.matches());
         log_animation_warnings(&mut animation);
         let world_changes_started = Instant::now();
         net::apply(&mut network, &mut world, &mut scripts);

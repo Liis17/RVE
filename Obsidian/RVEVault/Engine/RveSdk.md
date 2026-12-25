@@ -137,7 +137,7 @@ ABI v27 дописывает в хвост `RveHost` после аудио-хв�
 
 ABI v28 дописывает `RveAnimationMarkerFn` в конец `RveScriptDesc` после `set_property`; в `RveHost` новых полей нет. `RveAnimationMarker` содержит call-scoped `RveStr` для `marker`, `motion` и `clip`. Loader читает ABI v22–v27 по сохранённому layout `RveScriptDescV22` и нормализует callback в `None`; ветки v1–v21 не меняются. SDK `descriptor()` и `script_module!` записывают callback для ABI v28.
 
-Гостевой Rust API — `AnimationMarker { marker, motion, clip }` с owned-строками и `Script::on_animation_marker(&mut self, ctx, marker)`. Реализация по умолчанию ничего не делает. Порядок callback и ограничения доставки описаны в [[Engine/EngineScript#Rust ABI]].
+Гостевой Rust API — `AnimationMarker { marker, motion, clip }` с owned-строками и `Script::on_animation_marker(&mut self, ctx, marker)`. Реализация по умолчанию ничего не делает. В runtime и Play метод вызывается после `on_late_update` в кадре пересечения, сообщение об окончании приходит на следующем шаге. Порядок callback и ограничения доставки описаны в [[Engine/EngineScript#Rust ABI]].
 
 ## Звуковые события (ABI v29)
 

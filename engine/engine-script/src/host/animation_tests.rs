@@ -1,5 +1,5 @@
 use super::ScriptHost;
-use crate::{ScriptEventLevel, ScriptTime};
+use crate::{ScriptEventLevel, ScriptFrameTime, ScriptTime};
 use engine_scene::{AnimationRequest, SceneDocument, World};
 use std::collections::BTreeMap;
 
@@ -242,37 +242,107 @@ return Script
 }
 
 #[test]
-fn animation_marker_errors_roll_back_script_requests() {
+fn current_markers_skip_destroyed_targets_and_keep_committed_commands() {
+    let (mut world, mut host) = load_both(
+        r#"
+local S = {}
+function S:on_animation_marker(marker)
+  rve.log_info(marker)
+  rve.find("hero"):set_animation_speed(3)
+  assert(rve.destroy("silent"))
+  assert(rve.destroy("hero"))
+end
+return S
+"#,
+        r#"return {on_animation_marker = function() rve.log_info("removed") end}"#,
+    );
+    let hero = world.handle("hero").unwrap();
+    let silent = world.handle("silent").unwrap();
+    host.update_frame_with_animation(&mut world, ScriptFrameTime::default(), |_, _| {
+        [(hero, "first"), (silent, "second"), (hero, "third")]
+            .map(|(target, name)| (target, "walk".into(), "walk.fbx".into(), name.into()))
+            .into()
+    });
+    assert_eq!(
+        host.drain_events()
+            .into_iter()
+            .map(|event| event.message)
+            .collect::<Vec<_>>(),
+        ["first"]
+    );
+    assert!(world.object(hero).is_none() && world.object(silent).is_none());
+    assert_eq!(host.drain_animation_requests().len(), 1);
+}
+
+#[test]
+fn current_and_deferred_markers_share_one_budget_without_replaying() {
     let (mut world, mut host) = load(
+        r#"
+local S = { count = 0 }
+function S:on_animation_marker(marker)
+  self.count = self.count + 1
+  if marker ~= "queued" then rve.log_info(marker .. self.count) end
+end
+return S
+"#,
+    );
+    let hero = world.handle("hero").unwrap();
+    let marker = |name: &str| (hero, "walk".into(), "walk.fbx".into(), name.to_owned());
+    host.queue_animation_markers(&world, (0..1023).map(|_| marker("queued")));
+    host.update_frame_with_animation(&mut world, ScriptFrameTime::default(), |host, world| {
+        host.queue_animation_markers(world, [marker("next")]);
+        vec![marker("now"), marker("overflow"), marker("overflow")]
+    });
+    let events = host.drain_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].message, "now1024");
+    assert_eq!(events[1].level, ScriptEventLevel::Warn);
+    assert_eq!(
+        events[1].message,
+        "dropped 2 animation marker event(s); limit is 1024 per frame"
+    );
+    host.update(&mut world, 0.0, ScriptTime::default());
+    assert_eq!(
+        host.drain_events()
+            .into_iter()
+            .map(|event| event.message)
+            .collect::<Vec<_>>(),
+        ["next1025"]
+    );
+}
+
+#[test]
+fn animation_marker_errors_roll_back_script_requests() {
+    let (mut world, mut host) = load_both(
         r#"
 local Script = {}
 function Script:on_animation_marker()
   rve.find("hero"):set_animation_speed(3)
+  rve.destroy("silent")
   error("marker failed")
 end
 return Script
 "#,
+        r#"return {on_animation_marker = function() rve.log_info("survived") end}"#,
     );
     let hero = world.handle("hero").unwrap();
-    host.queue_animation_markers(
-        &world,
-        [(
-            hero,
-            "walk".to_owned(),
-            "walk.fbx".to_owned(),
-            "footstep".to_owned(),
-        )],
-    );
-
-    host.update(&mut world, 1.0 / 60.0, ScriptTime::default());
-
+    let silent = world.handle("silent").unwrap();
+    host.update_frame_with_animation(&mut world, ScriptFrameTime::default(), |_, _| {
+        [hero, silent]
+            .map(|object| (object, "walk".into(), "walk.fbx".into(), "footstep".into()))
+            .into()
+    });
     assert!(host.drain_animation_requests().is_empty());
+    let events = host.drain_events();
     assert!(
-        host.drain_events()
+        events
             .iter()
             .any(|event| event.level == ScriptEventLevel::Error
                 && event.message.contains("marker failed"))
     );
+    assert_eq!(events.last().unwrap().message, "survived");
+    host.update(&mut world, 0.0, ScriptTime::default());
+    assert!(host.drain_events().is_empty());
 }
 
 #[test]

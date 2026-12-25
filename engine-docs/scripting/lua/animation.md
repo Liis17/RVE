@@ -202,7 +202,7 @@ return S
 | motion | string | Required | Animator motion name |
 | clip | string | Required | Clip name |
 
-Runs when playback crosses a marker. No return value is consumed.
+Runs after `on_late_update` in the script frame that crosses the marker. Animation commands from this callback take effect on the next animation step. A matching `animation_finished` message is queued for the next frame. No return value is consumed.
 
 ```lua
 local S = {}
