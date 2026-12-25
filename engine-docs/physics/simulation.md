@@ -4,7 +4,7 @@ The player integrates dynamic bodies at a fixed frequency. A static collider can
 
 ## Concepts
 
-Distances are in metres, time in seconds and Y points up. The simulation accumulates elapsed time and takes up to the configured number of steps per update. Rendering interpolates dynamic poses between steps. Fast dynamic bodies automatically use continuous collision detection for translation. Resting groups of bodies connected by contacts or [joints](joints.md) can sleep together.
+Distances are in metres, time in seconds and Y points up. The simulation accumulates elapsed time and takes up to the configured number of steps per update. Rendering interpolates dynamic poses between steps. Dynamic bodies default to automatic continuous collision detection. Resting groups of bodies connected by contacts or [joints](joints.md) can sleep together.
 
 ## Reference
 
@@ -249,3 +249,24 @@ A prefab collider override replaces the whole component. Include the material ag
 ## See also
 
 [Movement, queries and contacts](scripting.md)
+
+## Continuous collision detection
+
+Only a dynamic body can request a sweep. With `auto`, the relative linear travel plus the two angular travel bounds must exceed half the smallest local half-extent of the requesting collider. This is the default for existing scenes, which can now get additional collisions and trigger events. With `on`, any relative motion qualifies. With `off`, the body still participates in discrete contacts and can be hit by another body's sweep. Static and kinematic bodies retain their setting when changing kind.
+
+For a projectile that must detect slow moving doors too, set the mode on its prefab.
+
+```toml
+[[objects]]
+id = "projectile"
+[objects.collider]
+shape = "sphere"
+radius = 0.05
+[objects.rigid_body]
+ccd = "on"
+gravity_scale = 0.0
+```
+
+The world advances to each earliest impact and solves the affected contact and joint islands within the same fixed step. The remaining motion uses the new velocities. Layer masks and connected-body exclusions still apply. Triggers report entry and exit along the travelled path without blocking it. Two triggers ignore each other.
+
+The solver handles up to eight impact groups per step and holds bodies still facing a further impact at the last verified pose. If the sweep comparison budget runs out, the remaining motion is suspended. Numeric and mesh candidate limits can skip pairs. Rapid rotation and grazing contacts are approximate. The fixed callback count and network packet layouts are unchanged. Apply runtime mode changes on the authority, as the mode has no separate replication field.

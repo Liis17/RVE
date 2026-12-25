@@ -459,6 +459,7 @@ Dynamic bodies require a root and exclude triangle meshes. Static objects allow 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `kind` | string | dynamic | dynamic, static or kinematic |
+| `ccd` | string | auto | [Continuous collision detection](../physics/simulation.md#continuous-collision-detection) accepts auto, off or on. Scene and prefab writers omit auto. |
 | `mass` | number | 1 | Positive body mass |
 | `linear_damping` | number | 0 | Nonnegative translation damping |
 | `angular_damping` | number | 0.05 | Nonnegative spin damping |
