@@ -231,9 +231,11 @@ pub(crate) fn mesh_vertex_attributes() -> Vec<vk::VertexInputAttributeDescriptio
     .collect()
 }
 
-/// Вершинный вход shadow-пайплайна; дерево добавляет поток [`TreeVertex`].
+/// Вершинный вход shadow-пайплайна; дерево добавляет поток [`TreeVertex`], bindless-путь — номер
+/// материала.
 pub(crate) fn shadow_vertex_input(
     tree: bool,
+    bindless: bool,
 ) -> (
     Vec<vk::VertexInputBindingDescription>,
     Vec<vk::VertexInputAttributeDescription>,
@@ -276,6 +278,15 @@ pub(crate) fn shadow_vertex_input(
                 .offset(0),
         );
     }
+    if bindless {
+        attributes.push(
+            vk::VertexInputAttributeDescription::default()
+                .location(7)
+                .binding(SHADOW_INSTANCE_BINDING)
+                .format(vk::Format::R32_SFLOAT)
+                .offset(INSTANCE_MATERIAL_OFFSET as u32),
+        );
+    }
     (bindings, attributes)
 }
 
@@ -283,11 +294,12 @@ pub(crate) fn create_shadow_graphics_pipeline(
     device: &ash::Device,
     cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
-    vertex_shader: &[u8],
+    vertex_shader: MaterialShader,
     tree: bool,
+    bindless: bool,
 ) -> Result<vk::Pipeline, RenderError> {
-    let vertex_module = ShaderModule::new(device, vertex_shader)?;
-    let fragment_module = ShaderModule::new(device, SHADOW_FRAGMENT_SHADER)?;
+    let vertex_module = ShaderModule::new(device, vertex_shader.select(bindless))?;
+    let fragment_module = ShaderModule::new(device, SHADOW_FRAGMENT_SHADER.select(bindless))?;
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
@@ -298,7 +310,7 @@ pub(crate) fn create_shadow_graphics_pipeline(
             .module(fragment_module.handle)
             .name(c"main"),
     ];
-    let (vertex_bindings, vertex_attributes) = shadow_vertex_input(tree);
+    let (vertex_bindings, vertex_attributes) = shadow_vertex_input(tree, bindless);
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&vertex_bindings)
         .vertex_attribute_descriptions(&vertex_attributes);

@@ -10,6 +10,8 @@ pub struct PushConstants {
     pub type_id: u32,
     /// Index of the GPU cull range; indirect first_instance must be zero.
     pub list_offset: u32,
+    /// Record in the shared material table; only the bindless shaders read it.
+    pub material_index: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -89,9 +91,10 @@ mod tests {
     #[test]
     fn draw_shader_layout() {
         assert_eq!(STORAGE_BINDINGS, [0, 1, 2, 3]);
-        assert_eq!(size_of::<PushConstants>(), 12);
+        assert_eq!(size_of::<PushConstants>(), 16);
         assert_eq!(offset_of!(PushConstants, type_id), 4);
         assert_eq!(offset_of!(PushConstants, list_offset), 8);
+        assert_eq!(offset_of!(PushConstants, material_index), 12);
         assert_eq!(size_of::<TypeGpu>(), 96);
         assert_eq!(offset_of!(TypeGpu, wind_shape), 48);
         assert_eq!(offset_of!(TypeGpu, previous_wind), 64);

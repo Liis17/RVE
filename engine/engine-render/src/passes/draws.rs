@@ -110,7 +110,7 @@ pub(crate) fn record_draws(
             index,
             SceneDrawKey {
                 pipeline,
-                material_set: material.set,
+                material_set: material.set(),
                 vertex_buffers,
                 index_buffer: mesh.index_buffer.buffer,
                 index_count: mesh.index_count,
@@ -125,6 +125,7 @@ pub(crate) fn record_draws(
     }
     let mut bound_pipeline = None;
     let mut rasterization_state = None;
+    let mut bound_material_set = None;
     for batch in batch_draws(visible) {
         let key = batch.key;
         if bound_pipeline != Some(key.pipeline) {
@@ -146,17 +147,18 @@ pub(crate) fn record_draws(
             }
             rasterization_state = Some(key.rasterization);
         }
-        let push_constants = push_constant_bytes(key.lod_level, 0);
-        // SAFETY: mesh buffers and material descriptors stay alive until this frame's fence completes.
-        unsafe {
-            device.cmd_bind_descriptor_sets(
+        if bound_material_set != Some(key.material_set) {
+            bind_material_set(
+                device,
                 command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
                 scene.pipeline_layout,
-                1,
-                &[key.material_set],
-                &[],
+                key.material_set,
             );
+            bound_material_set = Some(key.material_set);
+        }
+        let push_constants = push_constant_bytes(key.lod_level, 0);
+        // SAFETY: mesh buffers stay alive until this frame's fence completes.
+        unsafe {
             device.cmd_bind_vertex_buffers(command_buffer, 0, &key.vertex_buffers, &[0, 0]);
             device.cmd_bind_index_buffer(
                 command_buffer,
@@ -185,6 +187,26 @@ pub(crate) fn record_draws(
             }
         }
         update_stats(scene.stats, |stats| stats.scene_draw_calls += 1);
+    }
+}
+
+/// Привязывает set 1. Bindless-путь делает это один раз за проход: набор у материалов общий.
+fn bind_material_set(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    layout: vk::PipelineLayout,
+    set: vk::DescriptorSet,
+) {
+    // SAFETY: the set matches the layout and stays alive until this frame's fence completes.
+    unsafe {
+        device.cmd_bind_descriptor_sets(
+            command_buffer,
+            vk::PipelineBindPoint::GRAPHICS,
+            layout,
+            1,
+            &[set],
+            &[],
+        );
     }
 }
 
@@ -698,7 +720,7 @@ pub(crate) fn record_shadow_draws(
             index,
             ShadowDrawKey {
                 pipeline,
-                material_set: material.set,
+                material_set: material.set(),
                 vertex_buffer,
                 tree_buffer,
                 index_buffer: mesh.index_buffer.buffer,
@@ -721,6 +743,7 @@ pub(crate) fn record_shadow_draws(
     }
     let mut bound_pipeline = None;
     let mut rasterization_state = None;
+    let mut bound_material_set = None;
     for batch in batch_draws(visible) {
         let key = batch.key;
         if bound_pipeline != Some(key.pipeline) {
@@ -742,16 +765,17 @@ pub(crate) fn record_shadow_draws(
             }
             rasterization_state = Some(key.rasterization);
         }
-        // SAFETY: draw ids were checked before recording; material descriptors and buffers stay alive.
-        unsafe {
-            device.cmd_bind_descriptor_sets(
+        if bound_material_set != Some(key.material_set) {
+            bind_material_set(
+                device,
                 command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
                 shadow.pipeline_layout,
-                1,
-                &[key.material_set],
-                &[],
+                key.material_set,
             );
+            bound_material_set = Some(key.material_set);
+        }
+        // SAFETY: draw ids were checked before recording; the buffers stay alive.
+        unsafe {
             device.cmd_bind_vertex_buffers(command_buffer, 0, &[key.vertex_buffer], &[0]);
             if let Some(buffer) = key.tree_buffer {
                 device.cmd_bind_vertex_buffers(
@@ -825,9 +849,11 @@ pub(crate) fn push_constant_bytes(lod_level: u8, shadow_layer: u32) -> [u8; PUSH
 /// Упаковывает данные экземпляров всех видов подряд в порядке draw'ов.
 ///
 /// Возвращает байты и для каждого вида индекс экземпляра его первого draw'а:
-/// draw `i` вида `v` читает экземпляр `bases[v] + i`.
+/// draw `i` вида `v` читает экземпляр `bases[v] + i`. `material_index` даёт номер записи
+/// материала для bindless-пути; он меньше 2^24, поэтому `f32` хранит его точно.
 pub(crate) fn pack_instances<'a>(
     views: impl IntoIterator<Item = &'a [DrawCommand]>,
+    material_index: impl Fn(&DrawCommand) -> u32,
 ) -> (Vec<u8>, Vec<u32>) {
     let mut bytes = Vec::new();
     let mut bases = Vec::new();
@@ -845,6 +871,7 @@ pub(crate) fn pack_instances<'a>(
             };
             normal_from_model[0][3] = live_factor(draw.wetness);
             normal_from_model[1][3] = live_factor(draw.ripple_strength);
+            normal_from_model[2][3] = material_index(draw) as f32;
             bytes.extend_from_slice(&float_bytes::<64>(draw.model.as_flattened()));
             bytes.extend_from_slice(&float_bytes::<48>(normal_from_model[..3].as_flattened()));
             bytes.extend_from_slice(&float_bytes::<64>(
@@ -907,6 +934,7 @@ fn record_foliage_draws(
             pass_index: shadow_layer as u32,
             type_id: draw.type_id as u32,
             list_offset: pair as u32,
+            material_index: draw.material_index,
         };
         // SAFETY: resources live through the frame fence; cull publishes commands and ranges.
         unsafe {

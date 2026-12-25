@@ -40,10 +40,10 @@ struct FoliageMeshShaders {
     vertex: &'static [u8],
     sun: &'static [u8],
     local: &'static [u8],
-    fragment: &'static [u8],
-    prepass: &'static [u8],
+    fragment: MaterialShader,
+    prepass: MaterialShader,
     /// Fragment stage of both shadow passes.
-    shadow: &'static [u8],
+    shadow: MaterialShader,
     /// Reads the [`TreeVertex`] stream from binding 1.
     tree: bool,
     /// Set per draw instead of drawing both sides.
@@ -58,7 +58,7 @@ const STATIC_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
         env!("OUT_DIR"),
         "/foliage_mesh.shadow.local.vert.spv"
     )),
-    fragment: include_bytes!(concat!(env!("OUT_DIR"), "/foliage_mesh.frag.spv")),
+    fragment: material_shader!("foliage_mesh.frag"),
     prepass: SHADOW_MASK_SHADER,
     shadow: SHADOW_MASK_SHADER,
     tree: false,
@@ -75,11 +75,8 @@ const TREE_SHADERS: FoliageMeshShaders = FoliageMeshShaders {
         env!("OUT_DIR"),
         "/foliage_mesh.tree.shadow.local.vert.spv"
     )),
-    fragment: include_bytes!(concat!(env!("OUT_DIR"), "/foliage_mesh.tree.frag.spv")),
-    prepass: include_bytes!(concat!(
-        env!("OUT_DIR"),
-        "/foliage_mesh.tree.depth.frag.spv"
-    )),
+    fragment: material_shader!("foliage_mesh.tree.frag"),
+    prepass: material_shader!("foliage_mesh.tree.depth.frag"),
     shadow: SHADOW_MASK_SHADER,
     tree: true,
     dynamic_cull: true,
@@ -92,14 +89,8 @@ const TRANSITION_SHADERS: [FoliageMeshShaders; 2] = [
             env!("OUT_DIR"),
             "/foliage_mesh.transition.vert.spv"
         )),
-        fragment: include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/foliage_mesh.transition.frag.spv"
-        )),
-        prepass: include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/foliage_mesh.transition.depth.frag.spv"
-        )),
+        fragment: material_shader!("foliage_mesh.transition.frag"),
+        prepass: material_shader!("foliage_mesh.transition.depth.frag"),
         shadow: TRANSITION_SHADOW_SHADER,
         dynamic_cull: true,
         ..STATIC_SHADERS
@@ -109,14 +100,8 @@ const TRANSITION_SHADERS: [FoliageMeshShaders; 2] = [
             env!("OUT_DIR"),
             "/foliage_mesh.transition.tree.vert.spv"
         )),
-        fragment: include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/foliage_mesh.transition.tree.frag.spv"
-        )),
-        prepass: include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/foliage_mesh.transition.tree.depth.frag.spv"
-        )),
+        fragment: material_shader!("foliage_mesh.transition.tree.frag"),
+        prepass: material_shader!("foliage_mesh.transition.tree.depth.frag"),
         shadow: TRANSITION_SHADOW_SHADER,
         shadow_part: Some(include_bytes!(concat!(
             env!("OUT_DIR"),
@@ -125,13 +110,10 @@ const TRANSITION_SHADERS: [FoliageMeshShaders; 2] = [
         ..TREE_SHADERS
     },
 ];
-const TRANSITION_SHADOW_SHADER: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/foliage_mesh.transition.shadow.frag.spv"
-));
+const TRANSITION_SHADOW_SHADER: MaterialShader =
+    material_shader!("foliage_mesh.transition.shadow.frag");
 /// Coverage and a plain alpha test, the same in the shadows of a Mesh Renderer tree.
-const SHADOW_MASK_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/foliage_mesh.depth.frag.spv"));
+const SHADOW_MASK_SHADER: MaterialShader = material_shader!("foliage_mesh.depth.frag");
 
 pub(crate) fn vertex_input(
     tree: bool,
@@ -248,12 +230,13 @@ impl Renderer {
             .meshes
             .layout
             .ok_or(RenderError::InvalidState("foliage mesh layout missing"))?;
+        let bindless = self.bindless.is_some();
         let vertex = ShaderModule::new(device, shaders.vertex)?;
         let sun = ShaderModule::new(device, shaders.sun)?;
         let local = ShaderModule::new(device, shaders.local)?;
-        let fragment = ShaderModule::new(device, shaders.fragment)?;
-        let prepass = ShaderModule::new(device, shaders.prepass)?;
-        let shadow_mask = ShaderModule::new(device, shaders.shadow)?;
+        let fragment = ShaderModule::new(device, shaders.fragment.select(bindless))?;
+        let prepass = ShaderModule::new(device, shaders.prepass.select(bindless))?;
+        let shadow_mask = ShaderModule::new(device, shaders.shadow.select(bindless))?;
         let shadow_part = shaders
             .shadow_part
             .map(|code| ShaderModule::new(device, code))
@@ -381,24 +364,38 @@ mod tests {
     use super::*;
     #[test]
     fn static_and_tree_variants_are_distinct_spirv() {
-        let set = |s: &FoliageMeshShaders| [s.vertex, s.sun, s.local, s.fragment, s.prepass];
-        for (plain, tree) in set(&STATIC_SHADERS).into_iter().zip(set(&TREE_SHADERS)) {
-            for shader in [plain, tree] {
-                let words = ash::util::read_spv(&mut std::io::Cursor::new(shader)).unwrap();
-                assert_eq!(words[0], 0x0723_0203);
+        for bindless in [false, true] {
+            let set = |s: &FoliageMeshShaders| {
+                [
+                    s.vertex,
+                    s.sun,
+                    s.local,
+                    s.fragment.select(bindless),
+                    s.prepass.select(bindless),
+                ]
+            };
+            for (plain, tree) in set(&STATIC_SHADERS).into_iter().zip(set(&TREE_SHADERS)) {
+                for shader in [plain, tree] {
+                    let words = ash::util::read_spv(&mut std::io::Cursor::new(shader)).unwrap();
+                    assert_eq!(words[0], 0x0723_0203);
+                }
+                assert_ne!(plain, tree);
             }
-            assert_ne!(plain, tree);
-        }
-        assert_eq!(STATIC_SHADERS.prepass, SHADOW_MASK_SHADER);
-        for (transition, plain) in TRANSITION_SHADERS
-            .iter()
-            .zip([&STATIC_SHADERS, &TREE_SHADERS])
-        {
-            assert_ne!(transition.vertex, plain.vertex);
-            assert_eq!(set(transition)[1..3], set(plain)[1..3]);
-            assert_ne!(transition.fragment, plain.fragment);
-            assert_ne!(transition.prepass, plain.prepass);
-            assert_ne!(transition.shadow, plain.shadow);
+            let shadow_mask = SHADOW_MASK_SHADER.select(bindless);
+            assert_eq!(STATIC_SHADERS.prepass.select(bindless), shadow_mask);
+            for (transition, plain) in TRANSITION_SHADERS
+                .iter()
+                .zip([&STATIC_SHADERS, &TREE_SHADERS])
+            {
+                assert_eq!(set(transition)[1..3], set(plain)[1..3]);
+                for stage in [0, 3, 4] {
+                    assert_ne!(set(transition)[stage], set(plain)[stage]);
+                }
+                assert_ne!(
+                    transition.shadow.select(bindless),
+                    plain.shadow.select(bindless)
+                );
+            }
         }
     }
 }
