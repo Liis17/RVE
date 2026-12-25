@@ -303,8 +303,14 @@ fn load_checks_the_hash_and_the_format() {
         NavSceneError::Format(NavFormatError::Truncated)
     );
     assert_eq!(
-        error(b"not a mesh", None).to_string(),
-        NavSceneError::Format(NavFormatError::InvalidMagic).to_string()
+        error(b"not a mesh", None),
+        NavSceneError::Format(NavFormatError::Truncated)
+    );
+    let mut foreign = bytes.clone();
+    foreign[0] ^= 0xff;
+    assert_eq!(
+        error(&foreign, None),
+        NavSceneError::Format(NavFormatError::InvalidMagic)
     );
 }
 
