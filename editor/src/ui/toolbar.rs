@@ -97,6 +97,10 @@ pub fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) {
     if pressed(Key::F2) {
         rename_selection(state);
     }
+    if pressed(Key::Escape) && scene_view::spline_tools::active(state) {
+        scene_view::spline_tools::hide(state);
+        return;
+    }
     if pressed(Key::Escape) && state.terrain_generate.session_open() {
         state.terrain_generate.cancel_preview();
         return;
@@ -132,11 +136,13 @@ pub fn rename_selection(state: &mut EditorState) {
 pub fn undo(state: &mut EditorState) {
     state.edit_scene(|scene| Ok(scene.undo()));
     state.gizmo_drag = None;
+    scene_view::spline_tools::cancel_drag(state);
 }
 
 pub fn redo(state: &mut EditorState) {
     state.edit_scene(|scene| Ok(scene.redo()));
     state.gizmo_drag = None;
+    scene_view::spline_tools::cancel_drag(state);
 }
 
 /// Текст для буфера обмена ОС с выделенными поддеревьями; `None` — выделения нет.
@@ -169,7 +175,12 @@ pub fn paste_objects(state: &mut EditorState, text: &str) {
     }
 }
 
+/// Удаляет выделенные объекты, а в режиме Edit Points — выбранную точку сплайна.
 pub fn delete_selection(state: &mut EditorState) {
+    if scene_view::spline_tools::active(state) {
+        scene_view::spline_tools::delete_selected(state);
+        return;
+    }
     state.edit_scene(|scene| scene.delete_selection());
 }
 

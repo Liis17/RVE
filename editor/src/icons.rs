@@ -170,6 +170,7 @@ pub fn component_icon(kind: ComponentKind) -> &'static str {
         ComponentKind::NetworkIdentity => "network-identity",
         ComponentKind::NetworkTransform => "network-transform",
         ComponentKind::UiCanvas => "ui-canvas",
+        ComponentKind::Spline => "spline",
         ComponentKind::Terrain => "terrain",
         ComponentKind::LodGroup => "lod-group",
         ComponentKind::Environment => "environment",
@@ -214,6 +215,7 @@ pub fn object_icon(object: &SceneObject) -> &'static str {
         network_identity,
         network_transform,
         ui_canvas,
+        spline,
         lite_scripts,
         heavy_scripts,
         keep_on_load: _,
@@ -266,6 +268,7 @@ pub fn object_icon(object: &SceneObject) -> &'static str {
         (network_identity.is_some(), ComponentKind::NetworkIdentity),
         (network_transform.is_some(), ComponentKind::NetworkTransform),
         (ui_canvas.is_some(), ComponentKind::UiCanvas),
+        (spline.is_some(), ComponentKind::Spline),
     ] {
         if present {
             return component_icon(kind);
@@ -516,6 +519,7 @@ mod tests {
             NetworkIdentity,
             NetworkTransform,
             UiCanvas,
+            Spline,
         ];
         let mut component_names = std::collections::HashSet::new();
         for kind in all {

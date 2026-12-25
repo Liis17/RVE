@@ -62,7 +62,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "set_component",
         "Merge component JSON over its current value by default, validate, and store one undoable edit.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -82,7 +82,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas","spline"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -437,6 +437,7 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
         ComponentKind::Animator => scene.remove_animator(id)?,
         ComponentKind::ParticleEmitter => scene.remove_particle_emitter(id)?,
         ComponentKind::VolumetricFog => scene.remove_volumetric_fog(id)?,
+        ComponentKind::Spline => scene.remove_spline(id)?,
         ComponentKind::NetworkIdentity => scene.remove_network_identity(id)?,
         ComponentKind::NetworkTransform => scene.remove_network_transform(id)?,
         ComponentKind::UiCanvas => scene.edit_object(id, None, |o| {
@@ -632,6 +633,7 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
         ComponentKind::NetworkIdentity => parse!(NetworkIdentityComponent, NetworkIdentity),
         ComponentKind::NetworkTransform => parse!(NetworkTransformComponent, NetworkTransform),
         ComponentKind::UiCanvas => parse!(engine_scene::UiCanvasComponent, UiCanvas),
+        ComponentKind::Spline => parse!(engine_scene::SplineComponent, Spline),
     }
 }
 
@@ -749,6 +751,56 @@ mod tests {
                 .unwrap()
                 .terrain_stroke_active()
         );
+    }
+
+    #[test]
+    fn spline_is_added_merged_validated_and_removed() {
+        let mut fixture = TempProject::new();
+        let created = call(
+            "create_object",
+            &json!({"kind": "empty"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        let spline = |fixture: &TempProject| {
+            let scene = fixture.state.scene.as_ref().unwrap();
+            scene.object(&id).unwrap().spline.clone()
+        };
+        let set = |merge: bool, value: Value, fixture: &mut TempProject| {
+            call(
+                "set_component",
+                &json!({"id": id, "kind": "spline", "merge": merge, "value": value}),
+                &mut fixture.state,
+            )
+        };
+        set(
+            false,
+            json!({"kind": "linear", "points": [{"position": [0.0, 0.0, 0.0]},
+                {"position": [3.0, 0.0, 0.0]}]}),
+            &mut fixture,
+        )
+        .unwrap();
+        set(true, json!({"closed": true}), &mut fixture).unwrap();
+        let edited = engine_scene::SplineComponent {
+            kind: engine_scene::SplineKind::Linear,
+            closed: true,
+            points: [[0.0; 3], [3.0, 0.0, 0.0]]
+                .map(engine_scene::SplinePoint::new)
+                .to_vec(),
+        };
+        assert_eq!(spline(&fixture), Some(edited.clone()));
+        let too_long = vec![json!({"position": [0.0, 0.0, 0.0]}); 1025];
+        set(true, json!({"points": too_long}), &mut fixture).unwrap_err();
+        set(true, json!({"kind": "cubic"}), &mut fixture).unwrap_err();
+        assert_eq!(spline(&fixture), Some(edited));
+        call(
+            "remove_component",
+            &json!({"id": id, "kind": "spline"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        assert_eq!(spline(&fixture), None);
     }
 
     #[test]

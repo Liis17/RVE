@@ -1,5 +1,6 @@
 //! Панель Scene: изображение сцены, камера редактора, выделение и гизмо.
 
+pub(crate) mod spline_tools;
 pub(crate) mod terrain_tools;
 mod transform_handles;
 use transform_handles::{Projected, View as HandleView};
@@ -209,6 +210,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 ui.checkbox(&mut state.scene_view.show_colliders, "Colliders");
                 ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
                 ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
+                let mut splines = !state.scene_view.hide_splines;
+                ui.checkbox(&mut splines, "Splines");
+                state.scene_view.hide_splines = !splines;
             });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             camera_settings(ui, state)
@@ -255,6 +259,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let [width, height] = state.scene_view.size;
     if state.editor_modal_open() {
         terrain_tools::hide(state);
+        spline_tools::hide(state);
         return;
     }
 
@@ -267,11 +272,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     speed_overlay(ui, state, rect, old_speed);
     if state.is_playing() {
         terrain_tools::hide(state);
+        spline_tools::hide(state);
         return;
     }
     let view_projection = state.camera.camera().view_projection(width, height);
     let Some(markers) = collect_markers(state) else {
         terrain_tools::hide(state);
+        spline_tools::hide(state);
         return;
     };
     let brush_taken = terrain_tools::show(ui, state, &response, &markers, view_projection, rect);
@@ -288,9 +295,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     });
     draw_colliders(ui, &wires, view_projection, rect);
     draw_component_wires(ui, state, view_projection, rect);
+    spline_tools::draw(ui, state, view_projection, rect);
     let gizmo_taken = brush_taken
         || asset_owns_pointer
         || chunk_marker_taken
+        || spline_tools::show(ui, state, &response, view_projection, rect)
         || handle_gizmo(ui, state, &response, view_projection, rect);
     if !gizmo_taken
         && response.clicked()

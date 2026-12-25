@@ -3,9 +3,10 @@
 use crate::assets_fs::AssetKind;
 use crate::icons;
 use crate::scene_edit::{
-    Component, ComponentKind, OverrideField, default_environment, default_light,
+    Component, ComponentKind, OverrideField, default_environment, default_light, default_spline,
 };
 use crate::state::{Action, AssetDrag, EditorState, ObjectDrag};
+use crate::ui::scene_view;
 use engine_files::VirtualPath;
 use engine_scene::ComponentKind as ScriptComponentKind;
 use engine_scene::{
@@ -20,8 +21,8 @@ use engine_scene::{
     MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS, NetAuthority,
     NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
     ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind,
-    SceneObject, SceneTransform, SpotLightComponent, acoustic_probes_problem,
-    acoustic_shape_problem,
+    SceneObject, SceneTransform, SplineComponent, SplineKind, SplinePoint, SpotLightComponent,
+    acoustic_probes_problem, acoustic_shape_problem,
 };
 use engine_terrain::ChunkCoord;
 use std::collections::BTreeMap;
@@ -422,6 +423,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
     if let Some(fog) = object.volumetric_fog {
         show_volumetric_fog(ui, state, id, fog);
+    }
+    if let Some(spline) = &object.spline {
+        show_spline(ui, state, id, spline);
     }
     if let Some(environment) = &object.environment {
         show_environment(ui, state, id, environment);
@@ -3941,6 +3945,181 @@ fn fog_quality_mode_label(
     }
 }
 
+const SPLINE_KINDS: [(SplineKind, &str); 3] = [
+    (SplineKind::Linear, "Linear"),
+    (SplineKind::CatmullRom, "Catmull-Rom"),
+    (SplineKind::Bezier, "Bezier"),
+];
+
+/// Высота видимой части списка точек; остальные строки не строятся.
+const SPLINE_LIST_HEIGHT: f32 = 220.0;
+
+fn show_spline(ui: &mut egui::Ui, state: &mut EditorState, id: &str, spline: &SplineComponent) {
+    let field = OverrideField::Spline;
+    let menu = component_menu(state, id, ComponentKind::Spline);
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Spline",
+            icon: component_icon(state, ComponentKind::Spline),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(menu),
+        true,
+        |ui| {
+            egui::Grid::new("spline").num_columns(2).show(ui, |ui| {
+                choice_row(
+                    ui,
+                    state,
+                    id,
+                    "Kind",
+                    spline.kind,
+                    &SPLINE_KINDS,
+                    |object, kind| {
+                        if let Some(spline) = &mut object.spline {
+                            spline.convert_kind(kind);
+                        }
+                    },
+                );
+                ui.label("Closed");
+                let mut closed = spline.closed;
+                if ui.checkbox(&mut closed, "").changed() {
+                    edit_spline(state, id, |spline| spline.closed = closed);
+                }
+                ui.end_row();
+                ui.label("Length");
+                let length = state.world_mut().and_then(|world| {
+                    let handle = world.object_by_id(id)?.handle;
+                    spline.length(world.world_matrix(handle)?).ok()?
+                });
+                ui.label(length.map_or_else(|| "—".to_owned(), |length| format!("{length:.3} m")))
+                    .on_hover_text("World length, with the scale of the object and its parents");
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                let editing = scene_view::spline_tools::active(state);
+                let button = egui::Button::new("Edit Points").selected(editing);
+                if ui
+                    .add(button)
+                    .on_hover_text("Move, insert and delete points in Scene. Esc leaves the mode")
+                    .clicked()
+                {
+                    scene_view::spline_tools::toggle(state);
+                }
+                if ui
+                    .button("Add")
+                    .on_hover_text("Add a point to the end")
+                    .clicked()
+                {
+                    edit_spline(state, id, |spline| {
+                        let point = next_spline_point(spline);
+                        spline.points.push(point);
+                    });
+                }
+                ui.weak(format!("{} points", spline.points.len()));
+            });
+            show_spline_points(ui, state, id, spline);
+        },
+    );
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_spline(id));
+    }
+    run_menu_action(state, id, ComponentKind::Spline, action);
+}
+
+/// Список точек. У Bézier точка занимает три строки: положение и две ручки.
+fn show_spline_points(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    id: &str,
+    spline: &SplineComponent,
+) {
+    let lines = if spline.kind == SplineKind::Bezier {
+        3
+    } else {
+        1
+    };
+    let height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical()
+        .id_salt("spline_points")
+        .max_height(SPLINE_LIST_HEIGHT)
+        .auto_shrink([false, true])
+        .show_rows(ui, height, spline.points.len() * lines, |ui, rows| {
+            for row in rows {
+                let (index, line) = (row / lines, row % lines);
+                ui.push_id(row, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut point = spline.points[index];
+                        let (label, value) = match line {
+                            0 => (format!("{index}"), &mut point.position),
+                            1 => ("In".to_owned(), &mut point.in_tangent),
+                            _ => ("Out".to_owned(), &mut point.out_tangent),
+                        };
+                        ui.add_sized([24.0, height], egui::Label::new(label));
+                        let response = axis_fields(ui, value, 0.02, f32::MIN..=f32::MAX, "");
+                        commit(state, id, "spline", &response, |object| {
+                            if let Some(spline) = &mut object.spline {
+                                spline.points[index] = point;
+                            }
+                        });
+                        if line > 0 {
+                            return;
+                        }
+                        let insert = egui::Button::new("+").small();
+                        if ui
+                            .add_enabled(index < spline.segment_count(), insert)
+                            .on_hover_text("Insert a point after this one")
+                            .clicked()
+                        {
+                            edit_spline(state, id, |spline| {
+                                spline.split_segment(index, 0.5);
+                            });
+                        }
+                        if ui.small_button("×").on_hover_text("Delete point").clicked() {
+                            edit_spline(state, id, |spline| {
+                                spline.points.remove(index);
+                            });
+                        }
+                    });
+                });
+            }
+        });
+}
+
+/// Отдельная запись истории с правкой сплайна объекта.
+fn edit_spline(state: &mut EditorState, id: &str, change: impl FnOnce(&mut SplineComponent)) {
+    commit_list_change(state, id, |object| {
+        if let Some(spline) = &mut object.spline {
+            change(spline);
+        }
+    });
+}
+
+/// Точка для кнопки Add: продолжает последний отрезок, у Bézier — с ручками вдоль него.
+fn next_spline_point(spline: &SplineComponent) -> SplinePoint {
+    let position = |index: usize| glam::Vec3::from_array(spline.points[index].position);
+    let count = spline.points.len();
+    if count == 0 {
+        return SplinePoint::default();
+    }
+    let step = if count > 1 {
+        position(count - 1) - position(count - 2)
+    } else {
+        glam::Vec3::X
+    };
+    let mut point = SplinePoint::new((position(count - 1) + step).to_array());
+    if spline.kind == SplineKind::Bezier {
+        point.in_tangent = (step / -3.0).to_array();
+        point.out_tangent = (step / 3.0).to_array();
+    }
+    point
+}
+
 /// Применяет добавление или удаление элемента отдельной записью истории: правка без ключа
 /// объединения не сливается с предыдущим перетаскиванием и завершает его.
 fn commit_list_change(state: &mut EditorState, id: &str, change: impl FnOnce(&mut SceneObject)) {
@@ -5781,6 +5960,7 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::NetworkIdentity => object.network_identity.is_some(),
         ScriptComponentKind::NetworkTransform => object.network_transform.is_some(),
         ScriptComponentKind::UiCanvas => object.ui_canvas.is_some(),
+        ScriptComponentKind::Spline => object.spline.is_some(),
         ScriptComponentKind::Script(script) => {
             object
                 .lite_scripts
@@ -5920,6 +6100,9 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                     Component::VolumetricFog(engine_scene::VolumetricFogComponent::default()),
                 )
             });
+        }
+        if object.spline.is_none() && ui.button("Spline").clicked() {
+            state.edit_scene(|scene| scene.set_component(id, Component::Spline(default_spline())));
         }
         if object.audio_source.is_none() {
             ui.menu_button("Audio Source", |ui| {

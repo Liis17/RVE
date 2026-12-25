@@ -8,6 +8,7 @@ mod appearance_tests;
 mod backdrop_tests;
 mod dock_pins;
 mod material_form;
+mod spline_tools;
 mod workflow_panels;
 mod workspace_panels;
 
@@ -4380,7 +4381,14 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
     assert!(h.state.scene_view.show_grid);
     let labels = h.labels(Vec::new(), scene_view::show);
     assert!(!labels.iter().any(|(text, _)| text == "Colliders"));
-    for name in ["Overlays", "Grid", "Colliders", "Audio Zones", "Acoustics"] {
+    for name in [
+        "Overlays",
+        "Grid",
+        "Colliders",
+        "Audio Zones",
+        "Acoustics",
+        "Splines",
+    ] {
         let labels = h.labels(Vec::new(), scene_view::show);
         let (_, rect) = labels
             .iter()
@@ -4392,6 +4400,7 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
     assert!(h.state.scene_view.show_colliders);
     assert!(h.state.scene_view.show_audio_zones);
     assert!(h.state.scene_view.show_acoustics);
+    assert!(h.state.scene_view.hide_splines);
     let labels = h.labels(Vec::new(), scene_view::show);
     assert!(labels.iter().any(|(text, _)| text == "Acoustics"));
     assert!(!labels.iter().any(|(text, _)| text == "Foliage"));
