@@ -468,17 +468,14 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                     label,
                     model: object.mesh_renderer.as_ref().and_then(|mesh| {
                         let group = object.lod_group.as_ref();
-                        let level = match group {
-                            None => 0,
-                            Some(group) => {
-                                let distance = world.lod_distance(
-                                    object.handle,
-                                    camera.position,
-                                    camera.fov_narrow,
-                                )?;
-                                group.select_level(distance, drawn_lod.get(&object.id).copied())?
-                            }
-                        };
+                        let drawn = drawn_lod.get(&object.id).copied().unwrap_or_default();
+                        let level = world.select_lod(
+                            object.handle,
+                            drawn.sphere,
+                            camera.position,
+                            camera.fov_narrow,
+                            drawn.level,
+                        )?;
                         crate::viewport::render::lod_model_path(mesh, group, level)
                             .map(str::to_owned)
                     }),

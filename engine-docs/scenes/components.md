@@ -179,15 +179,25 @@ roughness = 0.6
 
 ### `lod_group`
 
-The base mesh covers near views. Switching uses 10% hysteresis. See [rendering](../rendering/README.md).
+The base mesh covers near views and `levels` replace it one after another as the object gets smaller. Returning to a finer level needs a 10% margin past the threshold, so an object on a boundary does not flicker. See [rendering](../rendering/README.md).
+
+`mode` selects the metric:
+
+- `distance` compares the distance from the camera to the object position, divided by the largest world scale and corrected for the field of view. A threshold is the distance for an object of scale 1 and a 45 degree camera.
+- `screen_size` compares the size of the base model on screen: `radius / (distance × tan(fov / 2))`. The sphere surrounds the bounding box of the base model, `distance` goes to the center of the sphere and `fov` is the narrower field of view. The value is the fraction of the narrower viewport side that the sphere covers, so 0.5 means half of the view. The model pivot does not matter. A camera inside the sphere always sees the base mesh.
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
+| `mode` | string | `distance` | `distance` or `screen_size` |
 | `levels` | tables | required | 1–6 increasingly distant models |
 | `levels.model` | path | required | Replacement FBX or [tree model](../rendering/trees.md) |
-| `levels.distance` | number | required | Positive strictly increasing threshold |
+| `levels.distance` | number | required in `distance` mode | Positive strictly increasing threshold. The level starts at this distance |
+| `levels.screen_size` | number | required in `screen_size` mode | Positive strictly decreasing threshold. The level starts below this size |
 | `levels.texture` | path | absent | PNG replacement |
-| `cull_distance` | number | absent | Hide beyond this distance above final threshold |
+| `cull_distance` | number | absent | `distance` mode. Hide at this distance and beyond. Must exceed the last threshold |
+| `cull_screen_size` | number | absent | `screen_size` mode. Hide below this positive size. Must be less than the last threshold |
+
+Thresholds of the other mode are an error, and the scene does not load. The sphere uses the base model in its bind pose and does not follow animation. Scripts cannot read or change `screen_size` thresholds.
 
 ```toml
 [objects.mesh_renderer]
@@ -209,6 +219,20 @@ distance = 20.0
 [[objects.lod_group.levels]]
 model = "/models/distant.fbx"
 distance = 60.0
+```
+
+```toml
+[objects.mesh_renderer]
+model = "/models/cube.fbx"
+[objects.lod_group]
+mode = "screen_size"
+cull_screen_size = 0.01
+[[objects.lod_group.levels]]
+model = "/models/far.fbx"
+screen_size = 0.3
+[[objects.lod_group.levels]]
+model = "/models/distant.fbx"
+screen_size = 0.1
 ```
 
 ### `terrain`

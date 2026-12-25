@@ -1379,6 +1379,50 @@ mod tests {
     }
 
     #[test]
+    fn lod_group_switches_to_screen_size_and_refuses_mixed_thresholds() {
+        let mut fixture = TempProject::new();
+        let model = "models/cube.fbx";
+        for (kind, value) in [
+            ("mesh_renderer", json!({"model": model})),
+            (
+                "lod_group",
+                json!({"levels": [{"model": model, "distance": 10.0}], "cull_distance": 20.0}),
+            ),
+        ] {
+            call(
+                "set_component",
+                &json!({"id": "camera", "kind": kind, "value": value}),
+                &mut fixture.state,
+            )
+            .unwrap();
+        }
+        let screen = json!({
+            "mode": "screen_size",
+            "levels": [{"model": model, "screen_size": 0.5}],
+            "cull_screen_size": 0.1
+        });
+        // Слияние сохраняет cull_distance прежнего режима.
+        let error = call(
+            "set_component",
+            &json!({"id": "camera", "kind": "lod_group", "value": screen.clone()}),
+            &mut fixture.state,
+        )
+        .unwrap_err();
+        assert!(error.contains("cull_distance"), "{error}");
+        call(
+            "set_component",
+            &json!({"id": "camera", "kind": "lod_group", "merge": false, "value": screen}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let scene = fixture.state.scene.as_ref().unwrap();
+        let group = scene.object("camera").unwrap().lod_group.clone().unwrap();
+        assert_eq!(group.mode, engine_scene::LodMode::ScreenSize);
+        assert_eq!(group.levels[0].screen_size, Some(0.5));
+        assert_eq!(group.cull_distance, None);
+    }
+
+    #[test]
     fn audio_zone_merge_replaces_a_shape_when_its_kind_changes() {
         let mut fixture = TempProject::new();
         call(

@@ -40,7 +40,7 @@ pub use components::{
     point_light_problem, procedural_sky_problem, spot_light_problem,
 };
 pub use hierarchy::{ObjectEdit, quat_from_yxz_degrees, yxz_degrees_from_quat};
-pub use lod::{LOD_REFERENCE_FOV, LodSelector};
+pub use lod::{LOD_REFERENCE_FOV, LodSelector, LodSphere};
 
 /// Наибольшее поколение слота. Слот, поколение которого исчерпано, больше не переиспользуется.
 pub const MAX_GENERATION: u32 = i32::MAX as u32;
@@ -2666,13 +2666,19 @@ parent="rig"
         let camera = world.handle("camera").unwrap();
         let fov = crate::LOD_REFERENCE_FOV;
         let mut selector = crate::LodSelector::default();
-        assert_eq!(selector.select(&world, mesh, Vec3::ZERO, fov), Some(1));
+        assert_eq!(
+            selector.select(&world, mesh, None, Vec3::ZERO, fov),
+            Some(1)
+        );
         let mut selector = crate::LodSelector::default();
         assert_eq!(
-            selector.select(&world, mesh, Vec3::new(10.0, 0.0, 4.0), fov),
+            selector.select(&world, mesh, None, Vec3::new(10.0, 0.0, 4.0), fov),
             Some(0)
         );
-        assert_eq!(selector.select(&world, camera, Vec3::ZERO, fov), Some(0));
+        assert_eq!(
+            selector.select(&world, camera, None, Vec3::ZERO, fov),
+            Some(0)
+        );
     }
 
     #[test]
@@ -2703,17 +2709,77 @@ parent="rig"
         let fov = crate::LOD_REFERENCE_FOV;
         let at = |distance: f32| Vec3::new(0.0, 0.0, distance);
         let mut selector = crate::LodSelector::default();
-        assert_eq!(selector.select(&world, mesh, at(10.5), fov), Some(1));
+        assert_eq!(selector.select(&world, mesh, None, at(10.5), fov), Some(1));
         selector.finish_frame();
-        assert_eq!(selector.select(&world, mesh, at(9.5), fov), Some(1));
+        assert_eq!(selector.select(&world, mesh, None, at(9.5), fov), Some(1));
         selector.finish_frame();
-        assert_eq!(selector.select(&world, mesh, at(8.5), fov), Some(0));
+        assert_eq!(selector.select(&world, mesh, None, at(8.5), fov), Some(0));
         selector.finish_frame();
-        assert_eq!(selector.select(&world, mesh, at(10.5), fov), Some(1));
+        assert_eq!(selector.select(&world, mesh, None, at(10.5), fov), Some(1));
         selector.finish_frame();
         // Кадр без выбора объекта сбрасывает его историю.
         selector.finish_frame();
-        assert_eq!(selector.select(&world, mesh, at(9.5), fov), Some(0));
+        assert_eq!(selector.select(&world, mesh, None, at(9.5), fov), Some(0));
+    }
+
+    /// Объект со сферой, смещённой от pivot, в точке (10, 0, 0) с масштабом 2 и `lod_group`.
+    fn screen_lod_world(cull: &str) -> (World, ObjectHandle, crate::LodSphere) {
+        let scene = format!(
+            "[[assets]]\npath=\"/base.fbx\"\n[[assets]]\npath=\"/lod.fbx\"\n{CAMERA_SCENE}\n[[objects]]\nid=\"mesh\"\n[objects.transform]\nposition=[10.0,0.0,0.0]\nscale=[2.0,1.0,1.0]\n[objects.mesh_renderer]\nmodel=\"/base.fbx\"\n[objects.lod_group]\nmode=\"screen_size\"\n{cull}\n[[objects.lod_group.levels]]\nmodel=\"/lod.fbx\"\nscreen_size=0.5\n"
+        );
+        let world = World::from_document(&parse(&scene)).unwrap();
+        let mesh = world.handle("mesh").unwrap();
+        // Радиус 0.5, центр (5, 0, 0): в мире радиус 1 и центр (20, 0, 0).
+        let sphere = crate::LodSphere::from_bounds([4.5, 0.0, 0.0], [5.5, 0.0, 0.0]);
+        (world, mesh, sphere)
+    }
+
+    #[test]
+    fn lod_screen_size_uses_world_sphere_center_scale_and_field_of_view() {
+        let (world, mesh, sphere) = screen_lod_world("");
+        // tan(fov / 2) = 1.
+        let fov = std::f32::consts::FRAC_PI_2;
+        let size = |z: f32, fov: f32| {
+            world
+                .lod_screen_size(mesh, sphere, Vec3::new(20.0, 0.0, z), fov)
+                .unwrap()
+        };
+        assert!((size(10.0, fov) - 0.1).abs() < 1e-5);
+        // Вдвое меньший тангенс половины угла увеличивает объект вдвое.
+        assert!((size(10.0, 2.0 * 0.5_f32.atan()) - 0.2).abs() < 1e-5);
+        assert!((size(10.0, f32::NAN) - size(10.0, crate::LOD_REFERENCE_FOV)).abs() < 1e-5);
+        assert_eq!(size(0.5, fov), f32::INFINITY);
+    }
+
+    #[test]
+    fn screen_size_selector_ignores_pivot_and_applies_hysteresis_and_cull() {
+        let (world, mesh, sphere) = screen_lod_world("cull_screen_size=0.1");
+        let fov = std::f32::consts::FRAC_PI_2;
+        let mut selector = crate::LodSelector::default();
+        let mut select = |z: f32| {
+            let level = selector.select(&world, mesh, Some(sphere), Vec3::new(20.0, 0.0, z), fov);
+            selector.finish_frame();
+            level
+        };
+        // Размер равен 1 / z.
+        assert_eq!(select(0.0), Some(0));
+        assert_eq!(select(1.9), Some(0));
+        assert_eq!(select(2.1), Some(1));
+        assert_eq!(select(1.9), Some(1));
+        assert_eq!(select(1.8), Some(0));
+        assert_eq!(select(10.5), None);
+        assert_eq!(select(9.5), None);
+        assert_eq!(select(9.0), Some(1));
+    }
+
+    #[test]
+    fn screen_size_selector_uses_level_zero_until_bounds_are_known() {
+        let (world, mesh, sphere) = screen_lod_world("cull_screen_size=0.1");
+        let far = Vec3::new(20.0, 0.0, 100.0);
+        let mut selector = crate::LodSelector::default();
+        assert_eq!(selector.select(&world, mesh, None, far, 1.0), Some(0));
+        selector.finish_frame();
+        assert_eq!(selector.select(&world, mesh, Some(sphere), far, 1.0), None);
     }
 
     #[test]

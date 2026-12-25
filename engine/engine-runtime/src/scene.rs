@@ -19,9 +19,9 @@ use engine_render::{
 use engine_resources::{ResourceErrorKind, ResourceHandle};
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
-    AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, MIX_SNAPSHOT_EXTENSION,
-    MaterialAlphaMode, MaterialAsset, MaterialOverride, MeshRenderer, ObjectHandle,
-    ParticleEmitterComponent, PrefabTemplate, SceneDocument, SceneError, ShaderAsset,
+    AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, LodMode, LodSphere,
+    MIX_SNAPSHOT_EXTENSION, MaterialAlphaMode, MaterialAsset, MaterialOverride, MeshRenderer,
+    ObjectHandle, ParticleEmitterComponent, PrefabTemplate, SceneDocument, SceneError, ShaderAsset,
     ShaderColorSpace, ShaderLighting, ShaderPropertyKind, SoundEventCatalog, TextureFallback,
     World, expand,
 };
@@ -48,6 +48,9 @@ const MAX_TERRAIN_CHUNKS: usize = 1024;
 #[derive(Clone, Debug)]
 pub(crate) struct ObjectModel {
     pub levels: Vec<(String, Option<String>)>,
+    /// Сфера модели уровня 0 для выбора LOD по экранному размеру; `None` — группа не использует
+    /// этот режим или у модели нет вершин.
+    pub sphere: Option<LodSphere>,
     pub material: Option<MaterialOverride>,
     /// Per-FBX-part `.rvemat` paths; `None` retains the FBX material.
     pub material_slots: Vec<Option<String>>,
@@ -1156,8 +1159,15 @@ impl RenderAssetSet {
                     entry.insert(texture);
                 }
             }
+            // Обход вершин нужен только группе, которая выбирает уровень по сфере.
+            let sphere = parts
+                .lod_group
+                .filter(|group| group.mode == LodMode::ScreenSize)
+                .and_then(|_| self.models.get(mesh.model.as_str())?.bounds())
+                .map(|(min, max)| LodSphere::from_bounds(min, max));
             model_object = Some(ObjectModel {
                 levels,
+                sphere,
                 material,
                 material_slots: mesh
                     .materials
@@ -4888,6 +4898,61 @@ distance = 10.0
             prepared.render_assets.objects[1].1.levels,
             [("models/lod.fbx".to_owned(), None)]
         );
+    }
+
+    #[test]
+    fn screen_size_group_keeps_the_sphere_of_level_zero_and_other_objects_skip_it() {
+        let screen = INTERRUPTIBLE_ASSET_SCENE
+            .replace(
+                "[objects.lod_group]",
+                "[objects.lod_group]\nmode = \"screen_size\"",
+            )
+            .replace("distance = 10.0", "screen_size = 0.5");
+        for (scene, expected) in [
+            (screen.as_str(), Some((glam::Vec3::new(2.0, 0.0, 0.0), 1.0))),
+            (INTERRUPTIBLE_ASSET_SCENE, None),
+        ] {
+            let project = TempProject::new();
+            let resources = LooseResources::new(project.root());
+            let document = SceneDocument::parse("scene.rvescene", scene).unwrap();
+            let prepared = prepare_scene_with_loaders_interruptible(
+                &resources.system.handle(),
+                &resources.assets,
+                "scene.rvescene",
+                World::from_document(&document).unwrap(),
+                PreparedPrefabs::default(),
+                [0; 32],
+                false,
+                &|| false,
+                |path| {
+                    // У модели уровня другой размер: сфера берётся только из базовой.
+                    let far = if path == "models/base.fbx" { 3.0 } else { 9.0 };
+                    let vertices = [1.0, far].map(|x| engine_assets::ModelVertex {
+                        position: [x, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        uv: [0.0; 2],
+                        tangent: [0.0; 4],
+                    });
+                    Ok(Model {
+                        meshes: vec![ModelMesh {
+                            vertices: vertices.to_vec(),
+                            indices: Vec::new(),
+                            skin: None,
+                            tree: None,
+                            material: ModelMaterial::default(),
+                        }],
+                        ..empty_model()
+                    })
+                },
+                |_| Ok(rgba_texture(4, 4)),
+            )
+            .unwrap();
+            let sphere = prepared.render_assets.objects[0].1.sphere;
+            assert_eq!(
+                sphere.map(|sphere| (sphere.center, sphere.radius)),
+                expected
+            );
+        }
     }
 
     #[test]

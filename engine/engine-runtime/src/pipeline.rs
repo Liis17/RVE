@@ -57,8 +57,8 @@ use engine_scene::light::{
 use engine_scene::world::ParticleCommand;
 use engine_scene::{
     AntiAliasing, AudioRequest, CameraSettings, EnvironmentState, LightState, LocalLightState,
-    LodSelector, NetMode, ObjectHandle, PostProcessSettings, PrefabTemplate, Tonemapper, VoiceId,
-    World, activity_audio_requests,
+    LodSelector, LodSphere, NetMode, ObjectHandle, PostProcessSettings, PrefabTemplate, Tonemapper,
+    VoiceId, World, activity_audio_requests,
 };
 use engine_scene_render::{fog_volume, particle_emitter_desc};
 #[cfg(feature = "dev-console")]

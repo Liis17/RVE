@@ -571,6 +571,7 @@ distance=2.0
             &mut lod,
             &world,
             object,
+            None,
             eye,
             engine_scene::LOD_REFERENCE_FOV,
             &level_meshes,
@@ -1810,6 +1811,7 @@ fn next_material_request(requests: &Receiver<RenderResourceRequest>) -> Box<Mate
 fn material_source() -> ObjectModel {
     ObjectModel {
         levels: vec![("models/crate.fbx".to_owned(), None)],
+        sphere: None,
         material: None,
         material_slots: vec![None, None],
         animated: false,
@@ -2006,6 +2008,49 @@ fn set_material_path_reaches_the_request_and_a_refused_reply_keeps_the_levels() 
 }
 
 #[test]
+fn snapshot_selects_screen_size_level_by_the_sphere_of_level_zero() {
+    let scene = MATERIAL_LOD_SCENE
+        .replace(
+            "[objects.lod_group]",
+            "[objects.lod_group]\nmode = \"screen_size\"",
+        )
+        .replace("distance = ", "screen_size = ");
+    let document = SceneDocument::parse("materials.rvescene", &scene).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let crate_handle = world.handle("crate").unwrap();
+    let mut gpu_scene = GpuSceneTable::default();
+    gpu_scene.by_object.insert(
+        crate_handle,
+        vec![material_levels(10).remove(0), material_levels(20).remove(0)],
+    );
+    let coarse = vec![fake_material_id(21), fake_material_id(23)];
+    let fine = vec![fake_material_id(11), fake_material_id(13)];
+
+    // Сфера неизвестна: уровень 0.
+    gpu_scene
+        .material_sources
+        .insert(crate_handle, material_source());
+    assert_eq!(
+        snapshot_materials(&mut world, &gpu_scene, crate_handle),
+        fine
+    );
+    for (radius, expected) in [(1e-4, &coarse), (1e6, &fine)] {
+        gpu_scene
+            .material_sources
+            .get_mut(&crate_handle)
+            .unwrap()
+            .sphere = Some(engine_scene::LodSphere {
+            center: Vec3::new(0.0, 0.0, -10.0),
+            radius,
+        });
+        assert_eq!(
+            &snapshot_materials(&mut world, &gpu_scene, crate_handle),
+            expected
+        );
+    }
+}
+
+#[test]
 fn set_material_path_covers_parts_from_every_lod_level() {
     let document = SceneDocument::parse("materials.rvescene", MATERIAL_LOD_SCENE).unwrap();
     let mut world = World::from_document(&document).unwrap();
@@ -2027,6 +2072,7 @@ fn set_material_path_covers_parts_from_every_lod_level() {
                 ("models/crate.fbx".to_owned(), None),
                 ("models/crate_lod.fbx".to_owned(), None),
             ],
+            sphere: None,
             material: None,
             material_slots: vec![None; 2],
             animated: false,

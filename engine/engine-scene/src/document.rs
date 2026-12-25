@@ -514,21 +514,10 @@ impl SceneDocument {
                         format!("lod_group должен содержать от 1 до {MAX_LOD_LEVELS} уровней"),
                     ));
                 }
-                let mut previous_distance = 0.0;
-                for (index, level) in group.levels.iter().enumerate() {
-                    if !level.distance.is_finite()
-                        || level.distance <= 0.0
-                        || level.distance <= previous_distance
-                    {
-                        return Err(SceneError::new(
-                            source,
-                            Some(&object.id),
-                            format!(
-                                "lod_group.levels[{index}].distance должен быть конечным, положительным и строго возрастать"
-                            ),
-                        ));
-                    }
-                    previous_distance = level.distance;
+                if let Some(problem) = group.threshold_problem() {
+                    return Err(SceneError::new(source, Some(&object.id), problem));
+                }
+                for level in &group.levels {
                     let model =
                         parse_lod_path(source, &object.id, &level.model, "lod_group.levels.model")?;
                     require_asset_path(source, &object.id, &asset_paths, &model, "модель LOD")?;
@@ -549,15 +538,6 @@ impl SceneDocument {
                         )?;
                         require_extension(source, &object.id, &texture, "png", "текстура LOD")?;
                     }
-                }
-                if let Some(cull_distance) = group.cull_distance
-                    && (!cull_distance.is_finite() || cull_distance <= previous_distance)
-                {
-                    return Err(SceneError::new(
-                        source,
-                        Some(&object.id),
-                        "lod_group.cull_distance должен быть конечным и больше последнего distance",
-                    ));
                 }
             }
             for script in &object.lite_scripts {
@@ -1178,74 +1158,160 @@ pub fn mesh_collider_model(
 
 pub const MAX_LOD_LEVELS: usize = 6;
 
-/// Доля порога, на которую метрика LOD должна опуститься ниже него, чтобы вернуть более
-/// детальный уровень: без этого запаса объект на границе уровней мерцает между ними.
+/// Доля порога, на которую метрика LOD должна отойти от него, чтобы вернуть более детальный
+/// уровень: без этого запаса объект на границе уровней мерцает между ними.
 pub const LOD_HYSTERESIS: f32 = 0.1;
 
-/// Дополнительные уровни модели, выбираемые по расстоянию до объекта.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Метрика, по которой `lod_group` выбирает уровень.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LodMode {
+    /// Расстояние до мировой позиции объекта с поправкой на масштаб и угол обзора.
+    #[default]
+    Distance,
+    /// Экранный размер ограничивающей сферы модели уровня 0.
+    ScreenSize,
+}
+
+impl LodMode {
+    fn is_distance(&self) -> bool {
+        *self == Self::Distance
+    }
+}
+
+/// Дополнительные уровни модели, выбираемые по расстоянию до объекта или его экранному размеру.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LodGroup {
+    #[serde(default, skip_serializing_if = "LodMode::is_distance")]
+    pub mode: LodMode,
     #[serde(default)]
     pub levels: Vec<LodLevel>,
+    /// Дистанция отсечения; только для [`LodMode::Distance`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cull_distance: Option<f32>,
+    /// Экранный размер, ниже которого объект не рисуется; только для [`LodMode::ScreenSize`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_screen_size: Option<f32>,
 }
 
 impl LodGroup {
-    /// Возвращает индекс уровня: 0 — `mesh_renderer`, 1.. — записи `levels`.
-    pub fn level_for_distance(&self, distance: f32) -> Option<usize> {
-        if self.cull_distance.is_some_and(|limit| distance >= limit) {
-            return None;
+    /// Порог начала уровня `rank`: 1.. — записи `levels`, следующий за ними — отсечение.
+    /// У уровня 0 и у выключенного отсечения порога нет.
+    fn threshold(&self, rank: usize) -> Option<f32> {
+        let level = self.levels.get(rank.checked_sub(1)?);
+        match self.mode {
+            LodMode::Distance => level.map_or(self.cull_distance, |level| level.distance),
+            LodMode::ScreenSize => level.map_or(self.cull_screen_size, |level| level.screen_size),
         }
-        Some(
-            self.levels
-                .iter()
-                .take_while(|level| distance >= level.distance)
-                .count(),
-        )
     }
 
-    /// Выбирает уровень с гистерезисом. `previous` — выбор прошлого кадра: `None` — его нет,
+    /// Пройден ли порог уровня `rank` метрикой, если сдвинуть его к камере на долю `margin`.
+    fn passed(&self, rank: usize, metric: f32, margin: f32) -> bool {
+        self.threshold(rank)
+            .is_some_and(|threshold| match self.mode {
+                LodMode::Distance => metric >= threshold * (1.0 - margin),
+                LodMode::ScreenSize => metric < threshold * (1.0 + margin),
+            })
+    }
+
+    /// Выбирает уровень по метрике режима `mode`: 0 — `mesh_renderer`, 1.. — записи `levels`,
+    /// `None` — объект отсечён. `previous` — выбор прошлого кадра: `None` — его нет,
     /// `Some(None)` — объект был отсечён. Переход на более дальний уровень происходит ровно на
-    /// пороге, а возврат на более детальный — только когда `distance` опустится ниже начала
-    /// прошлого уровня на [`LOD_HYSTERESIS`].
-    pub fn select_level(&self, distance: f32, previous: Option<Option<usize>>) -> Option<usize> {
-        let current = self.level_for_distance(distance);
-        let Some(previous) = previous else {
-            return current;
-        };
-        let culled_rank = self.levels.len() + 1;
-        let rank = |level: Option<usize>| level.unwrap_or(culled_rank);
+    /// пороге, а возврат на более детальный — только когда метрика отойдёт от начала прошлого
+    /// уровня на [`LOD_HYSTERESIS`].
+    pub fn select_level(&self, metric: f32, previous: Option<Option<usize>>) -> Option<usize> {
+        let culled = self.levels.len() + 1;
+        let current = (1..=culled)
+            .take_while(|&rank| self.passed(rank, metric, 0.0))
+            .count();
         // Прошлый выбор от другой конфигурации группы игнорируется.
-        let previous_valid = match previous {
-            Some(level) => level <= self.levels.len(),
-            None => self.cull_distance.is_some(),
+        let previous = previous.filter(|level| level.is_none_or(|level| level < culled));
+        let rank = match previous.map(|level| level.unwrap_or(culled)) {
+            Some(previous)
+                if previous > current && self.passed(previous, metric, LOD_HYSTERESIS) =>
+            {
+                previous
+            }
+            _ => current,
         };
-        if !previous_valid || rank(current) >= rank(previous) {
-            return current;
+        (rank < culled).then_some(rank)
+    }
+
+    /// Причина отказа для порогов группы; число уровней и модели здесь не проверяются.
+    pub fn threshold_problem(&self) -> Option<String> {
+        let screen = self.mode == LodMode::ScreenSize;
+        let foreign_level = self.levels.iter().any(|level| {
+            if screen {
+                level.distance.is_some()
+            } else {
+                level.screen_size.is_some()
+            }
+        });
+        if screen && (foreign_level || self.cull_distance.is_some()) {
+            return Some(
+                "lod_group с mode = \"screen_size\" не принимает distance и cull_distance"
+                    .to_owned(),
+            );
         }
-        let start = match previous {
-            Some(0) => 0.0,
-            Some(level) => self.levels[level - 1].distance,
-            None => self.cull_distance.unwrap_or(f32::INFINITY),
-        };
-        if distance >= start * (1.0 - LOD_HYSTERESIS) {
-            previous
-        } else {
-            current
+        if !screen && (foreign_level || self.cull_screen_size.is_some()) {
+            return Some(
+                "lod_group.screen_size и cull_screen_size требуют mode = \"screen_size\""
+                    .to_owned(),
+            );
+        }
+        let mut previous = if screen { f32::INFINITY } else { 0.0 };
+        for index in 0..self.levels.len() {
+            let valid = self.threshold(index + 1).is_some_and(|value| {
+                value.is_finite()
+                    && value > 0.0
+                    && if screen {
+                        value < previous
+                    } else {
+                        value > previous
+                    }
+            });
+            if !valid {
+                return Some(if screen {
+                    format!(
+                        "lod_group.levels[{index}].screen_size должен быть конечным, положительным и строго убывать"
+                    )
+                } else {
+                    format!(
+                        "lod_group.levels[{index}].distance должен быть конечным, положительным и строго возрастать"
+                    )
+                });
+            }
+            previous = self.threshold(index + 1).unwrap_or(previous);
+        }
+        match self.threshold(self.levels.len() + 1) {
+            Some(cull) if screen && !(cull.is_finite() && cull > 0.0 && cull < previous) => Some(
+                "lod_group.cull_screen_size должен быть конечным, положительным и меньше последнего screen_size"
+                    .to_owned(),
+            ),
+            Some(cull) if !screen && !(cull.is_finite() && cull > previous) => Some(
+                "lod_group.cull_distance должен быть конечным и больше последнего distance"
+                    .to_owned(),
+            ),
+            _ => None,
         }
     }
 }
 
-/// Модель замены и её порог расстояния; `texture = None` наследует текстуру.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Модель замены и порог её начала; `texture = None` наследует текстуру. Заполнен только порог
+/// режима группы.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LodLevel {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<String>,
-    pub distance: f32,
+    /// Дистанция, начиная с которой рисуется уровень.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f32>,
+    /// Экранный размер, ниже которого рисуется уровень.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_size: Option<f32>,
 }
 
 /// Режим обработки альфа-канала в переопределении материала.
@@ -2476,8 +2542,8 @@ pub(crate) mod option_virtual_path_serde {
 mod tests {
     use super::ScreenShaderStage;
     use super::{
-        CharacterControllerComponent, ColliderComponent, LodGroup, LodLevel, MAX_LOD_LEVELS,
-        MaterialAlphaMode, ParamValue, RigidBodyComponent, SceneDocument,
+        CharacterControllerComponent, ColliderComponent, LodGroup, LodLevel, LodMode,
+        MAX_LOD_LEVELS, MaterialAlphaMode, ParamValue, RigidBodyComponent, SceneDocument,
     };
     use engine_files::VirtualPath;
 
@@ -2730,7 +2796,7 @@ id = "camera"
         assert!(!serialized.contains("double_sided"), "{serialized}");
         assert_eq!(
             round_trip.objects[1].lod_group.as_ref().unwrap().levels[1].distance,
-            20.0
+            Some(20.0)
         );
         assert!(parse(VALID).unwrap().objects[0].lod_group.is_none());
     }
@@ -2742,22 +2808,25 @@ id = "camera"
                 LodLevel {
                     model: "/models/lod0.fbx".to_owned(),
                     texture: None,
-                    distance: 10.0,
+                    distance: Some(10.0),
+                    ..LodLevel::default()
                 },
                 LodLevel {
                     model: "/models/lod1.fbx".to_owned(),
                     texture: None,
-                    distance: 20.0,
+                    distance: Some(20.0),
+                    ..LodLevel::default()
                 },
             ],
             cull_distance: Some(30.0),
+            ..LodGroup::default()
         };
-        assert_eq!(group.level_for_distance(0.0), Some(0));
-        assert_eq!(group.level_for_distance(9.99), Some(0));
-        assert_eq!(group.level_for_distance(10.0), Some(1));
-        assert_eq!(group.level_for_distance(20.0), Some(2));
-        assert_eq!(group.level_for_distance(29.99), Some(2));
-        assert_eq!(group.level_for_distance(30.0), None);
+        assert_eq!(group.select_level(0.0, None), Some(0));
+        assert_eq!(group.select_level(9.99, None), Some(0));
+        assert_eq!(group.select_level(10.0, None), Some(1));
+        assert_eq!(group.select_level(20.0, None), Some(2));
+        assert_eq!(group.select_level(29.99, None), Some(2));
+        assert_eq!(group.select_level(30.0, None), None);
     }
 
     #[test]
@@ -2767,15 +2836,18 @@ id = "camera"
                 LodLevel {
                     model: "/models/lod1.fbx".to_owned(),
                     texture: None,
-                    distance: 10.0,
+                    distance: Some(10.0),
+                    ..LodLevel::default()
                 },
                 LodLevel {
                     model: "/models/lod2.fbx".to_owned(),
                     texture: None,
-                    distance: 20.0,
+                    distance: Some(20.0),
+                    ..LodLevel::default()
                 },
             ],
             cull_distance: Some(30.0),
+            ..LodGroup::default()
         };
         // Без истории и при удалении выбор совпадает с порогами.
         assert_eq!(group.select_level(9.99, None), Some(0));
@@ -2831,6 +2903,96 @@ id = "camera"
                 "cull_distance должен быть конечным и больше последнего distance",
             );
         }
+    }
+
+    fn screen_lod_group(sizes: &[&str], cull: Option<&str>) -> String {
+        lod_group(sizes, cull)
+            .replace(
+                "[objects.lod_group]\n",
+                "[objects.lod_group]\nmode=\"screen_size\"\n",
+            )
+            .replace("\ndistance=", "\nscreen_size=")
+            .replace("cull_distance=", "cull_screen_size=")
+    }
+
+    #[test]
+    fn screen_size_lod_group_round_trips_and_selects_smaller_sizes_with_hysteresis() {
+        let input = lod_scene(&screen_lod_group(&["0.5", "0.2"], Some("0.05")), true);
+        let document = parse(&input).unwrap();
+        let group = document.objects[1].lod_group.clone().unwrap();
+        assert_eq!(group.mode, LodMode::ScreenSize);
+        assert_eq!(group.levels[1].screen_size, Some(0.2));
+        let round_trip = parse(&document.to_toml().unwrap()).unwrap();
+        assert_eq!(round_trip.objects[1].lod_group.as_ref(), Some(&group));
+
+        // Порог принадлежит более детальному уровню: переход происходит ниже него.
+        assert_eq!(group.select_level(f32::INFINITY, None), Some(0));
+        assert_eq!(group.select_level(0.5, None), Some(0));
+        assert_eq!(group.select_level(0.49, None), Some(1));
+        assert_eq!(group.select_level(0.19, None), Some(2));
+        assert_eq!(group.select_level(0.049, None), None);
+        // Возврат на детальный уровень — только после роста размера на 10% выше порога.
+        assert_eq!(group.select_level(0.54, Some(Some(1))), Some(1));
+        assert_eq!(group.select_level(0.56, Some(Some(1))), Some(0));
+        assert_eq!(group.select_level(0.054, Some(None)), None);
+        assert_eq!(group.select_level(0.056, Some(None)), Some(2));
+        assert_eq!(group.select_level(0.9, Some(None)), Some(0));
+    }
+
+    #[test]
+    fn screen_sizes_must_be_finite_positive_and_strictly_descending() {
+        for sizes in [
+            vec!["0.0"],
+            vec!["-1.0"],
+            vec!["nan"],
+            vec!["inf"],
+            vec!["0.5", "0.5"],
+            vec!["0.2", "0.5"],
+        ] {
+            error(
+                &lod_scene(&screen_lod_group(&sizes, None), true),
+                "screen_size должен быть конечным, положительным и строго убывать",
+            );
+        }
+        for cull in ["0.5", "0.6", "0.0", "-0.1", "nan"] {
+            error(
+                &lod_scene(&screen_lod_group(&["0.5"], Some(cull)), true),
+                "cull_screen_size должен быть конечным, положительным и меньше последнего screen_size",
+            );
+        }
+    }
+
+    #[test]
+    fn lod_modes_reject_thresholds_of_the_other_mode_and_missing_thresholds() {
+        let distance = lod_group(&["10.0"], None);
+        let screen = screen_lod_group(&["0.5"], None);
+        for group in [
+            screen.replace("screen_size=0.5", "screen_size=0.5\ndistance=10.0"),
+            screen.replace("\"\n\n", "\"\ncull_distance=20.0\n\n"),
+        ] {
+            error(&lod_scene(&group, true), "не принимает distance");
+        }
+        for group in [
+            distance.replace("distance=10.0", "distance=10.0\nscreen_size=0.5"),
+            distance.replace(
+                "[objects.lod_group]",
+                "[objects.lod_group]\ncull_screen_size=0.1",
+            ),
+        ] {
+            error(&lod_scene(&group, true), "требуют mode = \"screen_size\"");
+        }
+        error(
+            &lod_scene(&distance.replace("distance=10.0\n", ""), true),
+            "levels[0].distance должен быть",
+        );
+        error(
+            &lod_scene(&screen.replace("screen_size=0.5\n", ""), true),
+            "levels[0].screen_size должен быть",
+        );
+        error(
+            &lod_scene(&screen.replace("\"screen_size\"", "\"pixels\""), true),
+            "unknown variant",
+        );
     }
 
     #[test]
