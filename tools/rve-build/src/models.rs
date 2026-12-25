@@ -171,7 +171,7 @@ pub(crate) fn prune_navigation_cache(project_dir: &Path, max_bytes: u64) -> io::
     )
 }
 
-fn prune_cache_at(
+pub(crate) fn prune_cache_at(
     root: &Path,
     cache_extension: &str,
     max_bytes: u64,
@@ -300,7 +300,7 @@ impl ModelCache {
         let bytes = convert(assets, source)?;
         if self.writable
             && !self.write_disabled
-            && let Err(error) = self.write_entry(&path, &key, &bytes)
+            && let Err(error) = write_entry(&path, &key, &bytes)
         {
             self.warn_unavailable(&error);
             self.write_disabled = true;
@@ -333,45 +333,6 @@ impl ModelCache {
             Ok(()) => CacheRead::Hit(payload),
             Err(_) => CacheRead::Rejected,
         }
-    }
-
-    fn write_entry(&mut self, path: &Path, key: &[u8; 32], payload: &[u8]) -> io::Result<()> {
-        if payload.len() > PREBUILT_MODEL_MAX_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "готовая модель превышает предел 256 MiB",
-            ));
-        }
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("путь кеша без родительского каталога"))?;
-        fs::create_dir_all(parent)?;
-        let temp = parent.join(format!(
-            ".{}.tmp-{}-{}",
-            path.file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("model"),
-            std::process::id(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
-            file.write_all(CACHE_MAGIC)?;
-            file.write_all(&CACHE_SCHEMA_VERSION.to_le_bytes())?;
-            file.write_all(key)?;
-            file.write_all(&(payload.len() as u64).to_le_bytes())?;
-            file.write_all(blake3::hash(payload).as_bytes())?;
-            file.write_all(payload)?;
-            file.sync_all()?;
-            fs::rename(&temp, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
     }
 
     fn entry_path(&self, key: &[u8; 32]) -> PathBuf {
@@ -429,7 +390,46 @@ fn hash_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn read_cache_record(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn write_entry(path: &Path, key: &[u8; 32], payload: &[u8]) -> io::Result<()> {
+    if payload.len() > PREBUILT_MODEL_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "готовая модель превышает предел 256 MiB",
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("путь кеша без родительского каталога"))?;
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        path.file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("model"),
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(CACHE_MAGIC)?;
+        file.write_all(&CACHE_SCHEMA_VERSION.to_le_bytes())?;
+        file.write_all(key)?;
+        file.write_all(&(payload.len() as u64).to_le_bytes())?;
+        file.write_all(blake3::hash(payload).as_bytes())?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+pub(crate) fn read_cache_record(path: &Path) -> io::Result<Vec<u8>> {
     let file = File::open(path)?;
     let length = file.metadata()?.len();
     if length > MAX_CACHE_RECORD_BYTES {
@@ -461,7 +461,7 @@ fn read_cache_record(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_cache_record(mut record: Vec<u8>, key: &[u8; 32]) -> Option<Vec<u8>> {
+pub(crate) fn decode_cache_record(mut record: Vec<u8>, key: &[u8; 32]) -> Option<Vec<u8>> {
     if record.len() < CACHE_HEADER_BYTES || &record[..8] != CACHE_MAGIC {
         return None;
     }
@@ -735,7 +735,7 @@ Connections: {
         for version in [PREBUILT_MODEL_VERSION - 1, PREBUILT_MODEL_VERSION + 1] {
             let mut other = current.clone();
             other[8..12].copy_from_slice(&version.to_le_bytes());
-            cache.write_entry(&entry, &key, &other).unwrap();
+            super::write_entry(&entry, &key, &other).unwrap();
             let (rebuilt, outcome) = cache.prepare(&assets, &source).unwrap();
             assert_eq!(outcome, super::CacheOutcome::Rejected);
             assert_eq!(rebuilt, current);

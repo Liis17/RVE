@@ -1769,6 +1769,7 @@ mod tests {
             #[cfg(windows)]
             icon: None,
             heavy_scripts: Vec::new(),
+            _prepared_lit: None,
             _prepared_model_temp: None,
             _prepared_audio_temp: None,
             model_preparation_mode: crate::models::ModelPreparationMode::Direct,

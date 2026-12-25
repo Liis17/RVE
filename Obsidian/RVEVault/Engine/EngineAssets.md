@@ -120,3 +120,7 @@ Parent: [[Index]]
 - Части модели со скелетом, не привязанные к костям, получают rigid-привязку к своему узлу (вес 1, `inverse_bind = inverse(node_to_world)`), поэтому узлы без skin (например, оружие в руке) анимируются клипом. Модели без скелета и клипов загружаются прежним путём.
 - Поддерживаются base color, metallic-roughness, tangent-space normal, emissive, occlusion и opacity для описанных выше ufbx map fields; остальные PBR-свойства, bump и normal-map mip filtering не реализованы. Alpha mask не выводится из FBX: загрузчик задаёт Opaque или Blend, а cutoff mask задаётся сценой.
 - `engine-assets` загружает ресурсы синхронно и не хранит кэш между вызовами. Готовая модель в release RVEPAK пропускает разбор FBX и glTF при запуске; её генерация и дисковый кэш относятся к [[Engine/RveBuild]].
+
+## Текстуры Lit в релизе
+
+В `engine/engine-assets/src/lit.rs` профиль KTX2 ограничен полной 2D-цепочкой BC4, BC5 или BC7 без supercompression. В режиме Registry таблица `/rve/lit/v1/<source>.maps` связывает слот исходного меша RVEMODEL v3 и роль с BLAKE3 содержимого. Для графического пути `lit_model` исключает заменённые источники из рецепта и сохраняет Auto alpha. Индексы ModelMaterial.lit_slots адресуют записи таблицы. Обычные load_model и load_texture сохраняют прежний CPU-контракт.

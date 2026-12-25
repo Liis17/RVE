@@ -43,6 +43,7 @@ const LITE_PROPERTIES_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectBuild {
+    pub(crate) _prepared_lit: Option<Arc<TempDir>>,
     pub(crate) project_dir: PathBuf,
     pub(crate) bootstrap_path: PathBuf,
     pub(crate) settings: ProjectSettings,
@@ -115,6 +116,7 @@ struct AssetWalk<'trace, 'preparers> {
 }
 
 struct AssetPreparers {
+    lit: crate::lit::Cooker,
     models: ModelPreparer,
     audio: AudioPreparer,
     acoustics: AcousticPreparer,
@@ -314,6 +316,14 @@ fn prepare_with_resources(
         assets_dir: &assets_dir,
     };
     let mut preparers = AssetPreparers {
+        lit: crate::lit::Cooker::new(
+            project_dir.join(".rve/texture-cache"),
+            if acoustic_mode == AcousticPreparationMode::ServerOnly {
+                ModelPreparationMode::Direct
+            } else {
+                model_mode
+            },
+        ),
         models: ModelPreparer::new(&project_dir, model_mode),
         audio: AudioPreparer::new(&project_dir, model_mode),
         acoustics: AcousticPreparer::new(
@@ -365,6 +375,7 @@ fn prepare_with_resources(
         })
         .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
         let document = expansion.document;
+        preparers.lit.objects(&document.objects);
         let sidecar = if preparers.acoustics.needs_scene_snapshot() {
             let world = World::from_document(&document).map_err(|error| {
                 BuildError::input(format!("ошибка мира сцены /{path}: {error}"))
@@ -435,6 +446,7 @@ fn prepare_with_resources(
             .map(|asset| asset.path.clone())
             .collect::<Vec<_>>();
         scene_assets.extend(unused_prefab_assets(
+            &mut preparers.lit,
             &path,
             &unused_prefabs,
             &handle,
@@ -508,6 +520,7 @@ fn prepare_with_resources(
             &owner,
             trace.as_deref_mut(),
         )?;
+        preparers.lit.objects(template.objects());
         template.check_spawnable().map_err(|error| {
             BuildError::input(format!("тяжёлый префаб /{path} нельзя заспавнить: {error}"))
         })?;
@@ -604,7 +617,7 @@ fn prepare_with_resources(
         base_reasons.insert(table, ArchiveReason::StringTable { language });
     }
 
-    let files = usages
+    let mut files = usages
         .keys()
         .chain(base_paths.iter())
         .collect::<BTreeSet<_>>()
@@ -631,8 +644,15 @@ fn prepare_with_resources(
         .into_iter()
         .flatten()
         .collect::<BTreeMap<_, _>>();
-    let (assignments, reasons) =
+    let (mut assignments, mut reasons) =
         assign_archives(&enabled_scenes, &usages, &base_paths, &base_reasons)?;
+    preparers.lit.finish(
+        &assets,
+        &mut files,
+        &mut assignments,
+        &mut reasons,
+        trace.as_deref_mut(),
+    )?;
     if let Some(trace) = trace {
         trace.reasons = reasons;
     }
@@ -643,6 +663,7 @@ fn prepare_with_resources(
     let prepared_model_temp = preparers.models.into_temp_dir();
     let prepared_audio_temp = preparers.audio.into_temp_dir();
     Ok(ProjectBuild {
+        _prepared_lit: preparers.lit.temp,
         project_dir,
         bootstrap_path,
         settings,
@@ -663,7 +684,9 @@ fn prepare_with_resources(
 /// `.rveprefab` из `[[assets]]` сцены, которого нет среди её экземпляров. Раскрытый документ
 /// его не содержит, поэтому шаблон даёт ресурсы, lite- и heavy-скрипты для spawn. Возвращает
 /// ресурсы шаблона, включая вложенные префабы.
+#[allow(clippy::too_many_arguments)]
 fn unused_prefab_assets(
+    lit: &mut crate::lit::Cooker,
     scene: &VirtualPath,
     unused: &[VirtualPath],
     handle: &ResourceHandle,
@@ -683,6 +706,7 @@ fn unused_prefab_assets(
             owner,
             trace.as_deref_mut(),
         )?;
+        lit.objects(template.objects());
         extra.extend(template.assets().iter().cloned());
     }
     Ok(extra)
@@ -1087,6 +1111,23 @@ fn record_asset_recursive(
         let source = read_asset_text(sources, path, "материал")?;
         let material = MaterialAsset::parse(format!("/{path}"), &source)
             .map_err(|error| BuildError::input(error.to_string()))?;
+        if material.shader.is_none() {
+            for (v, map) in material
+                .resolve(&engine_scene::ShaderSchema::lit())
+                .textures
+                .into_iter()
+                .zip(engine_assets::lit::SLOTS)
+            {
+                if let Some((path, _)) = v {
+                    walk.preparers
+                        .lit
+                        .roles
+                        .entry(path)
+                        .or_default()
+                        .insert(map);
+                }
+            }
+        }
         for dependency in material.dependencies() {
             note_dependency(
                 walk.trace.as_deref_mut(),
@@ -1150,6 +1191,7 @@ fn record_asset_recursive(
                     .preparers
                     .models
                     .prepare(sources.assets, path, source_bytes)?;
+                walk.preparers.lit.model(sources.assets, path, &prepared)?;
                 let dependencies = sources
                     .assets
                     .model_dependencies_from_bytes(&asset_path, &prepared)
