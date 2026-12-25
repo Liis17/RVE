@@ -873,24 +873,26 @@ fn component_header(
                 egui::Label::new(marked_text(title.text, mark.overridden))
                     .sense(egui::Sense::click()),
             );
-            if let Some(menu) = menu {
-                label.context_menu(|ui| {
-                    if ui
-                        .add_enabled(menu.reset, egui::Button::new("Reset"))
-                        .clicked()
-                    {
-                        action = HeaderAction::Reset;
-                    }
-                    if ui.button("Copy").clicked() {
-                        action = HeaderAction::Copy;
-                    }
-                    if ui
-                        .add_enabled(menu.paste, egui::Button::new("Paste"))
-                        .clicked()
-                    {
-                        action = HeaderAction::Paste;
-                    }
-                });
+            if let Some(menu) = menu
+                && let Some(chosen) = super::context_menu::show(&label, || {
+                    use super::context_menu::Entry::*;
+                    vec![
+                        if menu.reset {
+                            Item("Reset", HeaderAction::Reset)
+                        } else {
+                            Disabled("Reset", "Cannot reset this component")
+                        },
+                        Separator,
+                        Item("Copy", HeaderAction::Copy),
+                        if menu.paste {
+                            Item("Paste", HeaderAction::Paste)
+                        } else {
+                            Disabled("Paste", "Copy a compatible component first")
+                        },
+                    ]
+                })
+            {
+                action = chosen;
             }
             if removable {
                 let remove = ui

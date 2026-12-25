@@ -44,6 +44,13 @@ Focus determines the shortcut target. View changes move the editor camera, also 
 
 **Edit → Scene Navigation** defaults to Auto. Point scrolling orbits, Shift pans, line scrolling zooms. In Trackpad mode swipe to orbit, Shift+swipe to pan, pinch or Mod+swipe to zoom. Mouse forces wheel zoom outside right-button flight.
 
+### Context menus
+
+Right-click an object or empty space in Hierarchy, an asset or folder in Project, a component header in Inspector, or a dock tab. Windows menus show command icons when the system icon font is available. macOS uses native menus.
+
+- Right-click an object in Hierarchy and choose **Lights → Point Light** to add a child.
+- Right-click a folder in Project and choose **Create → Material** to create a material there.
+
 ### Scene camera and overlays
 
 **Camera** on the right of the Scene toolbar controls the editor camera, including during Play. **Speed** ranges from 0.1 to 200 world units per second (default 6). **FOV** ranges from 10° to 150° on the narrower axis (default 60°). Each wheel line during flight multiplies or divides Speed by 1.2.

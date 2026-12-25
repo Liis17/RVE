@@ -4283,10 +4283,6 @@ fn material_preview_without_a_selected_asset_shows_a_hint_instead_of_an_old_imag
     assert!(labels.iter().all(|(text, _)| text != hint), "{labels:?}");
 }
 
-fn create_panel(ui: &mut egui::Ui, state: &mut EditorState) {
-    crate::ui::project_panel::create_menu(ui, state, String::new());
-}
-
 #[test]
 fn scene_camera_button_opens_editor_controls_on_the_right() {
     let mut h = Harness::new();
@@ -4326,14 +4322,23 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
 #[test]
 fn create_menu_opens_material_and_shader_items_without_a_second_create_level() {
     let mut harness = Harness::new();
-    let labels = harness.labels(Vec::new(), create_panel);
+    let labels = project_panel_frame(&mut harness, Vec::new());
+    let root = last_position_of(&labels, "Assets");
+    for event in [
+        Event::PointerMoved(root),
+        button(root, PointerButton::Secondary, true),
+        button(root, PointerButton::Secondary, false),
+    ] {
+        project_panel_frame(&mut harness, vec![event]);
+    }
+    let labels = harness.labels(Vec::new(), project_panel::show);
     let button = labels
         .iter()
         .find(|(text, _)| text == "Create")
         .map(|(_, rect)| rect.center())
         .expect("кнопка Create в шапке");
-    harness.click(button, create_panel);
-    let labels = harness.labels(Vec::new(), create_panel);
+    harness.click(button, project_panel::show);
+    let labels = harness.labels(Vec::new(), project_panel::show);
     let count = |name: &str| labels.iter().filter(|(text, _)| text == name).count();
     assert_eq!(count("Create"), 1, "{labels:?}");
     assert_eq!(count("Material"), 1, "{labels:?}");
