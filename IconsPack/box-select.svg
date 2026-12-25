@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" role="img" aria-label="RVE Box Select">
   <g fill="none" stroke="#778799" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M4 8V4h4m4 0h3m5 0v4M4 12v3m0 5h4m4 0h2"/>
-    <path d="m12.7 10.4 8.4 6.7-4.3.8-1.9 3.7Z" fill="#334456"/>
+    <path d="M3 7V3h4m8 0h4v4M3 15v4h4m3-16h2M3 10v2"/>
+    <path d="M11 11 21.5 15.5 17 17 15.5 21.5Z" fill="#334456"/>
   </g>
 </svg>
