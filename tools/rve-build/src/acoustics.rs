@@ -281,12 +281,12 @@ fn cache_file_is_valid(path: &Path, input_hash: [u8; 32]) -> io::Result<bool> {
 }
 
 #[cfg(not(windows))]
-fn atomic_replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn atomic_replace_file(temp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
 #[cfg(windows)]
-fn atomic_replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn atomic_replace_file(temp: &Path, path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -355,10 +355,13 @@ fn current_sidecar(
     }
 }
 
-fn require_sidecar_file(assets_dir: &Path, path: &VirtualPath) -> Result<PathBuf, BuildError> {
+pub(crate) fn require_sidecar_file(
+    assets_dir: &Path,
+    path: &VirtualPath,
+) -> Result<PathBuf, BuildError> {
     let file = assets_dir.join(path.as_str());
     let metadata = fs::symlink_metadata(&file)
-        .map_err(|error| BuildError::input(format!("запечённая акустика /{path}: {error}")))?;
+        .map_err(|error| BuildError::input(format!("ресурс /{path}: {error}")))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(BuildError::input(format!(
             "ресурс /{path} должен быть обычным файлом без symlink"

@@ -5,6 +5,7 @@ use crate::prefabs::LoadError;
 use engine_animation::PaletteRemap;
 use engine_assets::{Assets, Model, ModelAnimation, ModelMaterial, ModelSkin, TextureData};
 use engine_files::VirtualPath;
+use engine_nav::NavGraph;
 use engine_physics::{
     ModelGeometry, ModelMesh as PhysicsModelMesh, PhysicsSceneDesc, PhysicsSceneSync, ShapeCache,
     StepDriver,
@@ -16,7 +17,7 @@ use engine_render::{
     SurfaceProperty, SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback, TerrainId,
     TextureColorSpace, TextureId, TextureRole, TreeSurface,
 };
-use engine_resources::{ResourceErrorKind, ResourceHandle};
+use engine_resources::{ResourceErrorKind, ResourceHandle, SourceMode};
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
     AnimatorComponent, EnvironmentComponent, LiteScript, LodGroup, LodMode, LodSphere,
@@ -301,6 +302,8 @@ pub(crate) struct PreparedScene {
     pub sources: BTreeMap<String, String>,
     pub render_assets: PreparedRenderAssets,
     pub physics_shapes: ShapeCache,
+    /// Навигационная сетка; `None`, если сцена её не использует или файл непригоден.
+    pub navigation: Option<Arc<NavGraph>>,
     pub prefabs: PreparedPrefabs,
     /// Документы `.rveui` сцены и быстрых префабов с их ассетами.
     pub ui: PreparedUi,
@@ -476,6 +479,8 @@ pub(crate) fn load_scene_interruptible(
         &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
     )?;
     prepared.sound_events = sound_events;
+    check_scene_interrupted(interrupted)?;
+    prepared.navigation = load_navigation(resources, scene_path, &prepared);
     check_scene_interrupted(interrupted)?;
     prepared.render_assets.ui_images = ui.images.clone();
     prepared.ui = ui;
@@ -832,6 +837,7 @@ fn prepare_scene_with_loaders_interruptible(
 
     Ok(PreparedScene {
         physics_shapes,
+        navigation: None,
         world,
         sound_events: SoundEventCatalog::default(),
         name: scene_path.to_owned(),
@@ -857,6 +863,51 @@ fn prepare_scene_with_loaders_interruptible(
         },
         prefabs,
     })
+}
+
+/// Читает `.rvenav` рядом со сценой. Непригодная сетка не мешает загрузке: в лог идёт
+/// предупреждение, а запросы пути возвращают ошибку. Хеш входов сверяется только с исходными
+/// файлами проекта; в релизной сборке его гарантирует `rve-build`.
+fn load_navigation(
+    resources: &ResourceHandle,
+    scene_path: &str,
+    prepared: &PreparedScene,
+) -> Option<Arc<NavGraph>> {
+    prepared.world.navigation()?;
+    let sidecar = engine_nav_scene::sidecar_path(Path::new(scene_path))?;
+    let sidecar = sidecar.to_string_lossy();
+    let load = || -> Result<NavGraph, String> {
+        let bytes = resources
+            .read_all(&sidecar)
+            .and_then(|request| request.wait())
+            .map_err(|error| error.to_string())?;
+        let expected = if *resources.source_mode() == SourceMode::Registry {
+            None
+        } else {
+            let assets = &prepared.render_assets;
+            let models = engine_nav_scene::collider_models(&prepared.world)
+                .iter()
+                .filter_map(|path| Some(model_geometry(path, assets.models.get(path)?)))
+                .collect::<Vec<_>>();
+            let hash = engine_nav_scene::input_hash(engine_nav_scene::NavInputs {
+                world: &prepared.world,
+                models: &models,
+                terrain: &|path| Some(&assets.terrains.get(path)?.terrain),
+            })
+            .map_err(|error| error.to_string())?;
+            Some(hash)
+        };
+        engine_nav_scene::load(&bytes, expected).map_err(|error| error.to_string())
+    };
+    match load() {
+        Ok(graph) => Some(Arc::new(graph)),
+        Err(error) => {
+            log::warn!(
+                "[navigation] {sidecar}: {error}; bake the scene in the editor to use path queries"
+            );
+            None
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

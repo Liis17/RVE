@@ -4,12 +4,15 @@ use crate::acoustics::{
 use crate::audio::{AudioPreparer, source_exceeds_prepared_limit};
 use crate::error::BuildError;
 use crate::models::{ModelPreparationMode, ModelPreparer};
+use crate::navigation::NavigationPreparer;
 use crate::temporary::TempDir;
 use crate::trace::{ArchiveReason, BuildTrace};
-use engine_assets::{AssetError, Assets};
+use engine_assets::{AssetError, Assets, Model};
 use engine_files::{VirtualPath, strip_windows_verbatim_prefix};
 use engine_gui::document::UiDocument;
 use engine_gui::strings::StringTable;
+use engine_nav_scene::NavInputs;
+use engine_physics::{ModelGeometry, ModelMesh};
 use engine_project::{
     BootstrapConfig, PREFAB_CATALOG_FILE_NAME, PrefabCatalogFile, ProjectSettings, SplashMedia,
 };
@@ -115,6 +118,7 @@ struct AssetPreparers {
     models: ModelPreparer,
     audio: AudioPreparer,
     acoustics: AcousticPreparer,
+    navigation: NavigationPreparer,
 }
 
 #[derive(Clone)]
@@ -318,6 +322,7 @@ fn prepare_with_resources(
             acoustic_mode,
             acoustic_backend,
         )?,
+        navigation: NavigationPreparer::new(&project_dir, model_mode),
     };
     let mut enabled_scenes = Vec::new();
     let mut heavy_scripts = Vec::new();
@@ -387,6 +392,13 @@ fn prepare_with_resources(
             usages.entry(sidecar.clone()).or_default().add_owner(&owner);
             if let Some(trace) = trace.as_deref_mut() {
                 trace.add_dependency(&owner, &path, &sidecar, "запечённая акустика");
+            }
+        }
+        if document.navigation.is_some() && preparers.navigation.is_enabled() {
+            let sidecar = prepare_navigation(&path, &document, &sources, &mut preparers)?;
+            usages.entry(sidecar.clone()).or_default().add_owner(&owner);
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.add_dependency(&owner, &path, &sidecar, "навигационная сетка");
             }
         }
         validate_lite_params(
@@ -604,7 +616,11 @@ fn prepare_with_resources(
                 source.to_path_buf()
             } else if let Some(source) = preparers.acoustics.file_for(path) {
                 source.to_path_buf()
-            } else if preparers.acoustics.is_implicit_path(path) {
+            } else if let Some(source) = preparers.navigation.file_for(path) {
+                source.to_path_buf()
+            } else if preparers.acoustics.is_implicit_path(path)
+                || preparers.navigation.is_implicit_path(path)
+            {
                 return Ok(None);
             } else {
                 require_asset_file(&assets_dir, path)?
@@ -1187,15 +1203,11 @@ fn record_asset_recursive(
     Ok(())
 }
 
-fn record_terrain_dependencies(
-    usages: &mut BTreeMap<VirtualPath, AssetUsage>,
+/// Читает тирейн со всеми чанками; второе значение — пути чанков.
+fn load_terrain(
     sources: &AssetSources<'_>,
     path: &VirtualPath,
-    owner: &Owner,
-    list_archive: Option<&str>,
-    visited: &mut BTreeSet<VirtualPath>,
-    walk: &mut AssetWalk<'_, '_>,
-) -> Result<(), BuildError> {
+) -> Result<(Terrain, Vec<VirtualPath>), BuildError> {
     let stem = TerrainDesc::manifest_stem(path)
         .map_err(|_| BuildError::input(format!("неверный путь манифеста тирейна /{path}")))?;
     let journal = VirtualPath::parse(&format!("{stem}.chunks/.save-journal"))
@@ -1240,6 +1252,76 @@ fn record_terrain_dependencies(
     }
     let terrain = Terrain::from_parts(desc, chunks)
         .map_err(|error| BuildError::input(format!("манифест тирейна /{path}: {error}")))?;
+    Ok((terrain, chunk_paths))
+}
+
+/// Собирает входы навигационной сетки раскрытой сцены и готовит её файл.
+fn prepare_navigation(
+    scene_path: &VirtualPath,
+    document: &SceneDocument,
+    sources: &AssetSources<'_>,
+    preparers: &mut AssetPreparers,
+) -> Result<VirtualPath, BuildError> {
+    let context = format!("навигация сцены /{scene_path}");
+    let parse = |path: &str| {
+        VirtualPath::parse(path).map_err(|error| BuildError::input(format!("{context}: {error}")))
+    };
+    let world = World::from_document(document)
+        .map_err(|error| BuildError::input(format!("ошибка мира сцены /{scene_path}: {error}")))?;
+    let mut models = Vec::new();
+    for path in engine_nav_scene::collider_models(&world) {
+        let model = sources
+            .assets
+            .load_model(&format!("/{}", parse(&path)?))
+            .map_err(|error| asset_error(&format!("{context}, модель /{path}"), error))?;
+        models.push(model_geometry(&path, &model));
+    }
+    let mut terrains = BTreeMap::new();
+    for path in engine_nav_scene::collider_terrains(&world) {
+        let (terrain, _) =
+            load_terrain(sources, &parse(&path)?).map_err(|error| error.context(&context))?;
+        terrains.insert(path, terrain);
+    }
+    let inputs = NavInputs {
+        world: &world,
+        models: &models,
+        terrain: &|path| terrains.get(path),
+    };
+    preparers
+        .navigation
+        .prepare(scene_path, inputs, sources.assets_dir)
+}
+
+/// Геометрия частей модели, участвующих в столкновениях, — та же, что получает физика игрока.
+pub(crate) fn model_geometry(path: &str, model: &Model) -> ModelGeometry {
+    ModelGeometry {
+        path: path.to_owned(),
+        meshes: model
+            .meshes
+            .iter()
+            .filter(|mesh| mesh.is_solid())
+            .map(|mesh| ModelMesh {
+                positions: mesh
+                    .vertices
+                    .iter()
+                    .map(|vertex| vertex.position.into())
+                    .collect(),
+                indices: mesh.indices.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn record_terrain_dependencies(
+    usages: &mut BTreeMap<VirtualPath, AssetUsage>,
+    sources: &AssetSources<'_>,
+    path: &VirtualPath,
+    owner: &Owner,
+    list_archive: Option<&str>,
+    visited: &mut BTreeSet<VirtualPath>,
+    walk: &mut AssetWalk<'_, '_>,
+) -> Result<(), BuildError> {
+    let (terrain, chunk_paths) = load_terrain(sources, path)?;
 
     for chunk_path in chunk_paths {
         note_dependency(

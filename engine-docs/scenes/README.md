@@ -18,6 +18,7 @@ A scene owns objects and declares assets. Prefabs package reusable object hierar
 | [Assets](assets.md) | Prepare models, textures and environment maps. |
 | [Animation](animation.md) | Bind clips, blend motions and place markers. |
 | [Terrain](terrain.md) | Connect a terrain manifest to its chunks, layers and foliage types. |
+| [Navigation mesh](navigation.md) | Bake the walkable surface and find paths from scripts. |
 
 ## Examples
 

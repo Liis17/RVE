@@ -520,6 +520,7 @@ struct PendingScene {
     ui: PreparedUi,
     physics_geometry: Vec<engine_physics::ModelGeometry>,
     physics_shapes: engine_physics::ShapeCache,
+    navigation: Option<Arc<engine_nav::NavGraph>>,
 }
 
 /// Всё, что нужно для применения замены на scripts thread.
@@ -609,6 +610,7 @@ impl SceneSwitch {
             sound_events,
             render_assets,
             physics_shapes,
+            navigation,
             prefabs,
             ui,
             ..
@@ -624,6 +626,7 @@ impl SceneSwitch {
                 ui,
                 physics_geometry,
                 physics_shapes,
+                navigation,
             },
         ));
         Ok(Some(SceneUpload {
@@ -735,6 +738,7 @@ impl SceneSwitch {
             &pending.path,
             ctx.time,
         )?;
+        ctx.scripts.set_navigation(pending.navigation);
         if let Some(added) = staged_added {
             debug_assert_eq!(added, replacement.added);
         }
@@ -1396,6 +1400,98 @@ return Script
         assert!(
             !messages.iter().any(|message| message == "player destroy"),
             "сохраняемый экземпляр не уничтожается: {messages:?}"
+        );
+    }
+
+    /// Пишет сцену с полом на высоте `y` и скриптом, который ищет путь в `on_start` и `on_destroy`.
+    /// `baked` — высота пола, по которой запечён `.rvenav`; `None` не создаёт файл.
+    fn write_nav_scene(dir: &TempDir, name: &str, y: f32, extra: &str, baked: Option<f32>) {
+        let scene = |y: f32| {
+            format!(
+                "[navigation]\n[[assets]]\npath = \"scripts/nav.lua\"\n\
+                 [[objects]]\nid = \"camera_n\"\n[objects.camera]\nactive = true\n\
+                 [[objects]]\nid = \"floor\"\n[objects.transform]\nposition = [0.0, {y:?}, 0.0]\n\
+                 [objects.collider]\nshape = \"box\"\nhalf_extents = [4.0, 0.5, 4.0]\noffset = [0.0, -0.5, 0.0]\n\
+                 [[objects]]\nid = \"probe\"\n[[objects.lite_scripts]]\npath = \"scripts/nav.lua\"\n{extra}"
+            )
+        };
+        dir.write(&format!("levels/{name}.rvescene"), &scene(y));
+        if let Some(y) = baked {
+            let document = engine_scene::SceneDocument::parse(name, &scene(y)).unwrap();
+            let world = World::from_document(&document).unwrap();
+            let inputs = engine_nav_scene::NavInputs {
+                world: &world,
+                models: &[],
+                terrain: &|_| None,
+            };
+            let mesh = engine_nav_scene::bake(inputs, &|| false).unwrap();
+            dir.write_bytes(&format!("levels/{name}.rvenav"), &mesh.to_bytes().unwrap());
+        }
+    }
+
+    #[test]
+    fn scene_switch_replaces_the_navigation_mesh_only_after_success() {
+        const NAV: &str = r#"
+local Script = {}
+local function height()
+  local failure
+  for _, y in ipairs({0, 50}) do
+    local path, reason = rve.nav.find_path({x=0, y=y, z=0}, {x=1, y=y, z=0})
+    if path then return tostring(y) end
+    failure = reason
+  end
+  return failure
+end
+function Script:on_start() rve.log("nav start " .. height()) end
+function Script:on_destroy() rve.log("nav destroy " .. height()) end
+return Script
+"#;
+        let mut rig = Rig::start("levels/c.rvescene");
+        rig._dir.write("scripts/nav.lua", NAV);
+        write_nav_scene(&rig._dir, "nav_a", 0.0, "", Some(0.0));
+        write_nav_scene(&rig._dir, "nav_b", 50.0, "", Some(50.0));
+        let missing = "[[objects.heavy_scripts]]\nname = \"Missing\"\n";
+        write_nav_scene(&rig._dir, "nav_rejected", 50.0, missing, Some(50.0));
+        write_nav_scene(&rig._dir, "nav_stale", 0.0, "", Some(50.0));
+        write_nav_scene(&rig._dir, "nav_missing", 0.0, "", None);
+
+        let mut switch = |name: &str| {
+            rig.load(&format!("levels/{name}.rvescene")).unwrap();
+            let failures = rig.commit();
+            rig.frame_update();
+            let mut messages = rig.messages();
+            messages.retain(|message| message.starts_with("nav "));
+            (failures.len(), messages)
+        };
+        assert_eq!(switch("nav_a"), (0, vec!["nav start 0".to_owned()]));
+        assert_eq!(switch("nav_rejected"), (1, Vec::new()));
+        assert_eq!(
+            switch("nav_b"),
+            (
+                0,
+                vec!["nav destroy 0".to_owned(), "nav start 50".to_owned()]
+            )
+        );
+        assert_eq!(
+            switch("nav_stale"),
+            (
+                0,
+                vec![
+                    "nav destroy 50".to_owned(),
+                    "nav start unavailable".to_owned()
+                ]
+            )
+        );
+        switch("nav_a");
+        assert_eq!(
+            switch("nav_missing"),
+            (
+                0,
+                vec![
+                    "nav destroy 0".to_owned(),
+                    "nav start unavailable".to_owned()
+                ]
+            )
         );
     }
 

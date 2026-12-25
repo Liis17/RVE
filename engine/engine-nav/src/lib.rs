@@ -11,7 +11,7 @@ pub use heightfield::{CompactHeightfield, Heightfield, MAX_GRID_CELLS, MAX_SPANS
 pub use navmesh::{MAX_DETAIL_TRIANGLES, MAX_NAV_POLYGONS, NavMesh, NavPolygon, NavPortal};
 pub use navmesh_format::{NAV_FORMAT_VERSION, NavFormatError};
 pub use query::{
-    MAX_PATH_POINTS, MAX_SEARCH_NODES, NavGraph, NearestPoint, PathResult, PathStatus,
+    MAX_PATH_POINTS, MAX_SEARCH_NODES, NavGraph, NearestPoint, PathError, PathResult, PathStatus,
     RaycastResult,
 };
 
@@ -170,6 +170,53 @@ pub enum BakeError {
     SpanBudgetExceeded,
     PolygonBudgetExceeded,
     DetailTriangleBudgetExceeded,
+    /// Вызывающий код отменил запекание.
+    Cancelled,
+}
+
+impl std::fmt::Display for BakeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidConfig => formatter.write_str("navigation parameters are out of range"),
+            Self::InvalidGeometry => {
+                formatter.write_str("navigation geometry contains non-finite coordinates")
+            }
+            Self::InvalidVolume => formatter.write_str("navigation exclusion volume is invalid"),
+            Self::EmptyGeometry => {
+                formatter.write_str("there is no static surface the agent can walk on")
+            }
+            Self::GridTooLarge => formatter.write_str(
+                "geometry needs more than 4096 cells along one axis; increase cell_size",
+            ),
+            Self::SpanBudgetExceeded => write!(
+                formatter,
+                "geometry covers more than {MAX_SPANS} cell surfaces; increase cell_size"
+            ),
+            Self::PolygonBudgetExceeded => write!(
+                formatter,
+                "navigation mesh needs more than {MAX_NAV_POLYGONS} polygons; increase cell_size"
+            ),
+            Self::DetailTriangleBudgetExceeded => write!(
+                formatter,
+                "navigation mesh needs more than {MAX_DETAIL_TRIANGLES} detail triangles; \
+                 increase cell_size"
+            ),
+            Self::Cancelled => formatter.write_str("navigation bake was cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for BakeError {}
+
+/// Мировая геометрия одного запекания.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BakeInput<'a> {
+    /// Поверхности без объёма: треугольные сетки и рельеф.
+    pub triangles: &'a [Triangle],
+    /// Выпуклые тела, каждое — своя замкнутая поверхность. Внутри тела проходимых мест нет.
+    pub solids: &'a [Vec<Triangle>],
+    /// Объёмы, из которых проходимая поверхность вырезается.
+    pub exclusions: &'a [ConvexVolume],
 }
 
 /// Растеризует треугольники, фильтрует непроходимые области, применяет статику и эрозию.
@@ -178,21 +225,60 @@ pub fn bake_compact_heightfield(
     exclusions: &[ConvexVolume],
     config: NavConfig,
 ) -> Result<CompactHeightfield, BakeError> {
-    config.validate()?;
-    for volume in exclusions {
-        volume.validate()?;
-    }
-    Heightfield::rasterize(triangles, config)?.compact(exclusions, config)
+    let input = BakeInput {
+        triangles,
+        exclusions,
+        ..BakeInput::default()
+    };
+    bake_field(input, config, &|| false)
 }
 
-/// Запекает компактное поле в полигоны с detail mesh.
+fn bake_field(
+    input: BakeInput<'_>,
+    config: NavConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CompactHeightfield, BakeError> {
+    config.validate()?;
+    for volume in input.exclusions {
+        volume.validate()?;
+    }
+    let field = Heightfield::rasterize_input(input, config, cancelled)?;
+    if cancelled() {
+        return Err(BakeError::Cancelled);
+    }
+    field.compact(input.exclusions, config)
+}
+
+/// Запекает треугольники в полигоны с detail mesh.
 pub fn bake_navmesh(
     triangles: &[Triangle],
     exclusions: &[ConvexVolume],
     config: NavConfig,
 ) -> Result<NavMesh, BakeError> {
-    let compact = bake_compact_heightfield(triangles, exclusions, config)?;
-    NavMesh::bake(compact, config)
+    let input = BakeInput {
+        triangles,
+        exclusions,
+        ..BakeInput::default()
+    };
+    bake_navmesh_cancellable(input, config, &|| false)
+}
+
+/// Запекает геометрию в полигоны с detail mesh. `cancelled` опрашивается между треугольниками и
+/// стадиями; отмена возвращает [`BakeError::Cancelled`].
+pub fn bake_navmesh_cancellable(
+    input: BakeInput<'_>,
+    config: NavConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<NavMesh, BakeError> {
+    let compact = bake_field(input, config, cancelled)?;
+    if cancelled() {
+        return Err(BakeError::Cancelled);
+    }
+    let mesh = NavMesh::bake(compact, config)?;
+    if cancelled() {
+        return Err(BakeError::Cancelled);
+    }
+    Ok(mesh)
 }
 
 #[cfg(test)]
@@ -312,5 +398,179 @@ mod tests {
             bake_compact_heightfield(&[], &[], config()),
             Err(BakeError::EmptyGeometry)
         ));
+    }
+
+    /// Грани бокса: 12 треугольников.
+    fn box_triangles(min: Vec3, max: Vec3) -> Vec<Triangle> {
+        let corner = |x: bool, y: bool, z: bool| {
+            Vec3::new(
+                if x { max.x } else { min.x },
+                if y { max.y } else { min.y },
+                if z { max.z } else { min.z },
+            )
+        };
+        let quad = |a, b, c, d| [Triangle::new(a, b, c), Triangle::new(a, c, d)];
+        let mut triangles = Vec::new();
+        for side in [false, true] {
+            triangles.extend(quad(
+                corner(side, false, false),
+                corner(side, true, false),
+                corner(side, true, true),
+                corner(side, false, true),
+            ));
+            triangles.extend(quad(
+                corner(false, side, false),
+                corner(true, side, false),
+                corner(true, side, true),
+                corner(false, side, true),
+            ));
+            triangles.extend(quad(
+                corner(false, false, side),
+                corner(true, false, side),
+                corner(true, true, side),
+                corner(false, true, side),
+            ));
+        }
+        triangles
+    }
+
+    /// Независимая от сетки проверка: пересекает ли отрезок треугольник.
+    fn segment_hits(from: Vec3, to: Vec3, triangle: &Triangle) -> bool {
+        let direction = to - from;
+        let edge1 = triangle.b - triangle.a;
+        let edge2 = triangle.c - triangle.a;
+        let p = direction.cross(edge2);
+        let determinant = edge1.dot(p);
+        if determinant.abs() < 1.0e-9 {
+            return false;
+        }
+        let offset = from - triangle.a;
+        let u = offset.dot(p) / determinant;
+        let q = offset.cross(edge1);
+        let v = direction.dot(q) / determinant;
+        let t = edge2.dot(q) / determinant;
+        u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&t)
+    }
+
+    /// Две перегородки с проходами у противоположных краёв.
+    fn maze_walls() -> [Vec<Triangle>; 2] {
+        [
+            box_triangles(Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 3.0, 7.0)),
+            box_triangles(Vec3::new(6.0, 0.0, 3.0), Vec3::new(7.0, 3.0, 10.0)),
+        ]
+    }
+
+    fn bake_input(triangles: &[Triangle], solids: &[Vec<Triangle>], cfg: NavConfig) -> NavMesh {
+        let input = BakeInput {
+            triangles,
+            solids,
+            ..BakeInput::default()
+        };
+        bake_navmesh_cancellable(input, cfg, &|| false).unwrap()
+    }
+
+    #[test]
+    fn paths_go_around_walls_given_as_solids_and_as_open_triangles() {
+        let cfg = NavConfig {
+            agent_radius: 0.2,
+            ..config()
+        };
+        let floor = rectangle(0.0, 10.0, 0.0, 10.0, 0.0);
+        let walls = maze_walls();
+        let wall_triangles = walls.concat();
+        let open = [&floor[..], &wall_triangles[..]].concat();
+        let from = Vec3::new(1.0, 0.0, 1.0);
+        let to = Vec3::new(9.0, 0.0, 9.0);
+        for mesh in [bake_input(&floor, &walls, cfg), bake_input(&open, &[], cfg)] {
+            let graph = NavGraph::new(mesh);
+            let result = graph.find_path(from, to).unwrap();
+            assert_eq!(result.status, PathStatus::Found);
+            assert!(result.points.len() > 3, "points: {:?}", result.points);
+            for pair in result.points.windows(2) {
+                assert_eq!(graph.raycast(pair[0], pair[1]), RaycastResult::Clear);
+                let raised = [pair[0] + Vec3::Y * 0.5, pair[1] + Vec3::Y * 0.5];
+                assert!(
+                    !wall_triangles
+                        .iter()
+                        .any(|wall| segment_hits(raised[0], raised[1], wall)),
+                    "segment {pair:?} crosses a wall"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thin_wall_blocks_the_passage_on_a_cell_border_and_inside_a_cell() {
+        // x = 2.0 — граница клеток сетки с шагом 0.2; 2.1 — середина клетки.
+        for x in [2.0, 2.1] {
+            let mut geometry = rectangle(0.0, 4.0, 0.0, 4.0, 0.0).to_vec();
+            let a = Vec3::new(x, 0.0, 0.0);
+            let b = Vec3::new(x, 3.0, 0.0);
+            let c = Vec3::new(x, 3.0, 4.0);
+            let d = Vec3::new(x, 0.0, 4.0);
+            geometry.extend([Triangle::new(a, b, c), Triangle::new(a, c, d)]);
+            let graph = NavGraph::new(bake_navmesh(&geometry, &[], config()).unwrap());
+            let result = graph
+                .find_path(Vec3::new(1.0, 0.0, 2.0), Vec3::new(3.0, 0.0, 2.0))
+                .unwrap();
+            assert_eq!(result.status, PathStatus::Partial, "wall at x = {x}");
+        }
+    }
+
+    #[test]
+    fn solid_interior_is_blocked_and_its_top_stays_walkable() {
+        let floor = rectangle(0.0, 8.0, 0.0, 8.0, 0.0);
+        let solids = [box_triangles(
+            Vec3::new(2.0, 0.0, 2.0),
+            Vec3::new(6.0, 3.0, 6.0),
+        )];
+        let input = BakeInput {
+            triangles: &floor,
+            solids: &solids,
+            ..BakeInput::default()
+        };
+        let field = bake_field(input, config(), &|| false).unwrap();
+        assert!(!field.has_walkable_height(4.0, 4.0, 0.0, 0.15));
+        assert!(field.has_walkable_height(4.0, 4.0, 3.0, 0.15));
+        assert!(field.has_walkable_height(1.0, 1.0, 0.0, 0.15));
+    }
+
+    #[test]
+    fn box_step_within_climb_is_crossed_and_a_higher_one_is_not() {
+        let floor = rectangle(0.0, 8.0, 0.0, 4.0, 0.0);
+        for (height, status) in [(0.2, PathStatus::Found), (0.6, PathStatus::Partial)] {
+            let step = box_triangles(Vec3::new(4.0, 0.0, 0.0), Vec3::new(8.0, height, 4.0));
+            let open = [&floor[..], &step[..]].concat();
+            for mesh in [
+                bake_input(&floor, std::slice::from_ref(&step), config()),
+                bake_input(&open, &[], config()),
+            ] {
+                let result = NavGraph::new(mesh)
+                    .find_path(Vec3::new(1.0, 0.0, 2.0), Vec3::new(7.0, height, 2.0))
+                    .unwrap();
+                assert_eq!(result.status, status, "step {height}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_bakes_are_byte_identical() {
+        let floor = rectangle(0.0, 10.0, 0.0, 10.0, 0.0);
+        let walls = maze_walls();
+        let bytes = || bake_input(&floor, &walls, config()).to_bytes().unwrap();
+        assert_eq!(bytes(), bytes());
+    }
+
+    #[test]
+    fn cancelled_bake_returns_an_error() {
+        let floor = rectangle(0.0, 10.0, 0.0, 10.0, 0.0);
+        let input = BakeInput {
+            triangles: &floor,
+            ..BakeInput::default()
+        };
+        assert_eq!(
+            bake_navmesh_cancellable(input, config(), &|| true).unwrap_err(),
+            BakeError::Cancelled
+        );
     }
 }

@@ -80,6 +80,11 @@ impl HeightField {
         self.bounds
     }
 
+    /// Треугольники поверхности в локальных координатах чанка, по два на клетку.
+    pub fn triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+        (0..(self.cells_x * self.cells_z * 2) as u32).map(|id| self.triangle(id))
+    }
+
     pub(crate) fn triangle(&self, id: u32) -> [Vec3; 3] {
         let cell = id as usize / 2;
         let x = cell % self.cells_x;
