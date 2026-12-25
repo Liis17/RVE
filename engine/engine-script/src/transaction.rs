@@ -2818,7 +2818,13 @@ impl ScriptTransaction {
                 .set_joint(*handle, None)
                 .map_err(|error| error.to_string())?;
         }
-        for (handle, body) in &self.pending_rigid_bodies {
+        // Сначала тела, которые становятся dynamic: соединение, верное после всех заявок, не должно
+        // отклонить промежуточный шаг. Порядок обхода карты не определён.
+        let (dynamic, other): (Vec<_>, Vec<_>) = self
+            .pending_rigid_bodies
+            .iter()
+            .partition(|(_, body)| body.kind == RigidBodyKind::Dynamic);
+        for (handle, body) in dynamic.into_iter().chain(other) {
             world
                 .set_rigid_body(*handle, *body)
                 .map_err(|error| error.to_string())?;

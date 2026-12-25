@@ -481,3 +481,76 @@ fn guests_from_abi28_to_abi35_run_both_scripts_without_the_break_callback() {
         assert!(scene_loop.world.joint(base).is_none());
     }
 }
+
+/// Сцена с парами `a1`/`b1`…: `a` — dynamic владелец соединения, `b` — kinematic цель.
+fn swap_scene(pairs: usize) -> String {
+    let mut scene = String::from(
+        "[[assets]]\npath = \"/joint.lua\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n\
+[[objects.lite_scripts]]\npath = \"/joint.lua\"\n",
+    );
+    for index in 1..=pairs {
+        let x = index as f32 * 4.0;
+        scene.push_str(&format!(
+            "[[objects]]\nid = \"b{index}\"\n[objects.transform]\nposition = [{x:.1}, 2.0, 0.0]\n\
+[objects.collider]\n[objects.rigid_body]\nkind = \"kinematic\"\n\
+[[objects]]\nid = \"a{index}\"\n[objects.transform]\nposition = [{x:.1}, 0.0, 0.0]\n{DYNAMIC}\
+[objects.joint]\nconnected = \"b{index}\"\n"
+        ));
+    }
+    scene
+}
+
+#[test]
+fn swapping_the_dynamic_body_of_a_joint_in_one_callback_does_not_depend_on_map_order() {
+    // Порядок HashMap случаен: на 16 парах прежний код почти наверняка встречал неверный.
+    const PAIRS: usize = 16;
+    let script = r#"
+local Script = {}
+local done = false
+function Script:on_update()
+  if done then return end
+  done = true
+  for index = 1, 16 do
+    assert(rve.find("b" .. index):set_rigid_body({ kind = "dynamic" }))
+    assert(rve.find("a" .. index):set_rigid_body({ kind = "kinematic" }))
+  end
+  rve.log("swapped")
+end
+return Script
+"#;
+    let mut scene_loop = Loop::new(&swap_scene(PAIRS), &[("joint.lua", script)]);
+    assert_eq!(scene_loop.step(), ["swapped"]);
+    for index in 1..=PAIRS {
+        let (a, b) = (
+            scene_loop.handle(&format!("a{index}")),
+            scene_loop.handle(&format!("b{index}")),
+        );
+        assert!(!scene_loop.world.object(a).unwrap().is_dynamic_body());
+        assert!(scene_loop.world.object(b).unwrap().is_dynamic_body());
+        assert!(scene_loop.world.joint(a).is_some());
+    }
+    assert_eq!(scene_loop.driver.world().joint_count(), PAIRS);
+}
+
+#[test]
+fn a_swap_that_leaves_no_dynamic_body_changes_nothing() {
+    let script = r#"
+local Script = {}
+local done = false
+function Script:on_update()
+  if done then return end
+  done = true
+  assert(rve.find("b1"):set_rigid_body({ kind = "dynamic" }))
+  assert(rve.find("a1"):set_rigid_body({ kind = "kinematic" }))
+  rve.find("b1"):set_rigid_body({ kind = "kinematic" })
+end
+return Script
+"#;
+    let mut scene_loop = Loop::new(&swap_scene(1), &[("joint.lua", script)]);
+    scene_loop.step();
+    let (a, b) = (scene_loop.handle("a1"), scene_loop.handle("b1"));
+    assert!(scene_loop.world.object(a).unwrap().is_dynamic_body());
+    assert!(!scene_loop.world.object(b).unwrap().is_dynamic_body());
+    assert!(scene_loop.world.joint(a).is_some());
+    assert_eq!(scene_loop.driver.world().joint_count(), 1);
+}
