@@ -559,6 +559,49 @@ mod tests {
     }
 
     #[test]
+    fn release_preserves_a_reduced_grid_lod_without_the_sidecar() {
+        let root = temp_dir("rve-grid-lod");
+        let assets = Assets::new(root.path());
+        let path = root.path().join("grid.fbx");
+        let settings = root.path().join("grid.fbx.lod.toml");
+        fs::write(
+            &path,
+            r#"; FBX 7.4.0 project file
+FBXHeaderExtension: { FBXHeaderVersion: 1003 FBXVersion: 7400 }
+GlobalSettings: { Version: 1000 }
+Objects: {
+ Geometry: 1000, "Geometry::Grid", "Mesh" {
+  Vertices: *27 { a: 0,0,0, 1,0,0, 2,0,0, 0,1,0, 1,1,0, 2,1,0, 0,2,0, 1,2,0, 2,2,0 }
+  PolygonVertexIndex: *16 { a: 0,1,4,-4, 1,2,5,-5, 3,4,7,-7, 4,5,8,-8 }
+  GeometryVersion: 124
+ }
+ Model: 2000, "Model::Grid", "Mesh" { Version: 232 }
+}
+Connections: {
+ C: "OO",1000,2000
+ C: "OO",2000,0
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &settings,
+            "levels=[{screen_size=0.5,ratio=0.5,max_error=1.0}]",
+        )
+        .unwrap();
+        let loose = assets.load_model("/grid.fbx").unwrap();
+        assert_eq!(loose.lods.len(), 1);
+        let indices = &loose.lods[0].parts[0];
+        assert!(!indices.is_empty() && indices.len() < loose.meshes[0].indices.len());
+
+        let bytes = assets.convert_model("/grid.fbx").unwrap();
+        fs::remove_file(settings).unwrap();
+        fs::write(path, bytes).unwrap();
+        let release = assets.load_model("/grid.fbx").unwrap();
+        assert_eq!(release.lods, loose.lods);
+    }
+
+    #[test]
     fn cache_key_tracks_path_and_fbx_bytes() {
         let assets = Assets::new("unused");
         let key = |path: &str, bytes: &[u8]| {
