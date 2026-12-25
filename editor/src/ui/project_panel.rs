@@ -301,10 +301,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                     select_current_folder(state);
                 }
                 folder_drop(ui, state, &root_response, "");
-                root_response.context_menu(|ui| {
-                    create_menu(ui, state, String::new());
-                    folder_actions(ui, state, "");
-                });
+                project_menu(&root_response, state, None, "");
                 let tree = std::mem::take(&mut state.asset_tree);
                 let mut rows = Vec::new();
                 let tree_id = ui.make_persistent_id("project_folder");
@@ -411,10 +408,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                         state.project_files.marquee = None;
                     }
                     folder_drop(ui, state, &background, &state.current_folder.clone());
-                    background.context_menu(|ui| {
-                        create_menu(ui, state, state.current_folder.clone());
-                        folder_actions(ui, state, &state.current_folder.clone());
-                    });
+                    project_menu(&background, state, None, &state.current_folder.clone());
                     state.asset_tree = tree;
                 });
         });
@@ -608,9 +602,7 @@ fn folder_tree<'a>(
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
                 .show_header(ui, |ui| {
                     let response = folder_button(ui, state, &entry.name, has_children, selected);
-                    response.context_menu(|ui| {
-                        entry_menu(ui, state, entry);
-                    });
+                    project_menu(&response, state, Some(entry), "");
                     rows.push((entry, response));
                 })
                 .body(|ui| folder_tree(ui, state, &entry.children, tree_id, rows));
@@ -621,9 +613,7 @@ fn folder_tree<'a>(
                     folder_button(ui, state, &entry.name, has_children, selected)
                 })
                 .inner;
-            response.context_menu(|ui| {
-                entry_menu(ui, state, entry);
-            });
+            project_menu(&response, state, Some(entry), "");
             rows.push((entry, response));
         }
     }
@@ -967,32 +957,8 @@ fn tile(
         }
     }
     entry_interaction(ui, state, entry, &response, ordered);
-    response.context_menu(|ui| entry_menu(ui, state, entry));
+    project_menu(&response, state, Some(entry), "");
     rect
-}
-
-fn entry_menu(ui: &mut egui::Ui, state: &mut EditorState, entry: &AssetEntry) {
-    let target = create_target(Some(entry), &state.current_folder);
-    create_menu(ui, state, target.clone());
-    folder_actions(ui, state, &target);
-    ui.separator();
-    if ui.button("Rename").clicked() {
-        let references = find_references(state, &entry.path);
-        state.project_dialog = Some(ProjectDialog::Rename {
-            path: entry.path.clone(),
-            name: entry.name.clone(),
-            update_references: !references.is_empty(),
-            references,
-        });
-    }
-    if ui.button("Delete").clicked() {
-        let paths = if state.project_files.paths.contains(&entry.path) {
-            state.project_files.paths.iter().cloned().collect()
-        } else {
-            vec![entry.path.clone()]
-        };
-        request_delete(state, paths);
-    }
 }
 
 /// Снимок выбранных ресурсов и их ссылок для общего диалога корзины.
@@ -1058,124 +1024,166 @@ pub fn create_target(entry: Option<&AssetEntry>, current_folder: &str) -> String
     }
 }
 
-/// Подменю «Create» с пунктами создания ресурсов в `folder`; используется и в шапке, и в контекстных меню.
-/// Пункты контекстного меню для папки `folder`: показать её в файловом менеджере ОС
-/// и импортировать в неё файлы.
-fn folder_actions(ui: &mut egui::Ui, state: &mut EditorState, folder: &str) {
-    if ui
-        .add_enabled(
-            state.project.is_some(),
-            egui::Button::new(FILE_MANAGER_BUTTON),
-        )
-        .on_hover_text("Open the folder in the system file manager")
-        .clicked()
-    {
-        open_folder(state, folder);
-        ui.close();
-    }
-    if ui
-        .add_enabled(state.project.is_some(), egui::Button::new("Import…"))
-        .clicked()
-    {
-        // Импорт кладёт файлы в текущую папку Project.
-        navigate(state, folder);
-        state.action(Action::ImportDialog);
-        ui.close();
-    }
+enum ProjectMenu {
+    Create(ProjectDialog),
+    Reveal,
+    Import,
+    Rename,
+    Delete,
 }
 
-pub(super) fn create_menu(ui: &mut egui::Ui, state: &mut EditorState, folder: String) {
-    ui.menu_button("Create", |ui| {
-        if ui.button("Folder").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewFolder {
-                folder: folder.clone(),
-                name: "New Folder".into(),
-            });
-            ui.close();
+fn project_menu(
+    response: &egui::Response,
+    state: &mut EditorState,
+    entry: Option<&AssetEntry>,
+    current: &str,
+) {
+    use super::context_menu::Entry::*;
+    let chosen = super::context_menu::show(response, || {
+        let folder = create_target(entry, current);
+        let mut items = vec![
+            Group(
+                "Create",
+                vec![
+                    Item(
+                        "Folder",
+                        ProjectMenu::Create(ProjectDialog::NewFolder {
+                            folder: folder.clone(),
+                            name: "New Folder".into(),
+                        }),
+                    ),
+                    Separator,
+                    Item(
+                        "Scene",
+                        ProjectMenu::Create(ProjectDialog::NewScene {
+                            folder: folder.clone(),
+                            name: "New Scene".into(),
+                        }),
+                    ),
+                    Item(
+                        "Terrain",
+                        ProjectMenu::Create(ProjectDialog::NewTerrain {
+                            folder: folder.clone(),
+                            name: "New Terrain".into(),
+                            with_object: false,
+                        }),
+                    ),
+                    Item(
+                        "Camera Settings",
+                        ProjectMenu::Create(ProjectDialog::NewCameraSettings {
+                            folder: folder.clone(),
+                            name: "New Camera Settings".into(),
+                        }),
+                    ),
+                    Item(
+                        "Post Processing",
+                        ProjectMenu::Create(ProjectDialog::NewPostProcess {
+                            folder: folder.clone(),
+                            name: "New Post Processing".into(),
+                        }),
+                    ),
+                    Item(
+                        "Physics Material",
+                        ProjectMenu::Create(ProjectDialog::NewPhysicsMaterial {
+                            folder: folder.clone(),
+                            name: "New Physics Material".into(),
+                        }),
+                    ),
+                    Item(
+                        "Acoustic Material",
+                        ProjectMenu::Create(ProjectDialog::NewAcousticMaterial {
+                            folder: folder.clone(),
+                            name: "New Acoustic Material".into(),
+                            draft: super::asset_inspector::AcousticMaterialDraft::Preset(
+                                AcousticMaterialPreset::Generic,
+                            ),
+                        }),
+                    ),
+                    Item(
+                        "Material",
+                        ProjectMenu::Create(ProjectDialog::NewMaterial {
+                            folder: folder.clone(),
+                            name: "New Material".to_owned(),
+                        }),
+                    ),
+                    Item(
+                        "Shader",
+                        ProjectMenu::Create(ProjectDialog::NewShader {
+                            folder: folder.clone(),
+                            name: "New Shader".to_owned(),
+                        }),
+                    ),
+                    Item(
+                        "Tree",
+                        ProjectMenu::Create(ProjectDialog::NewTree {
+                            folder: folder.clone(),
+                            name: "New Tree".into(),
+                        }),
+                    ),
+                    Item(
+                        "Pad Preset",
+                        ProjectMenu::Create(ProjectDialog::NewPadPreset {
+                            folder: folder.clone(),
+                            name: "New Pad Preset".into(),
+                        }),
+                    ),
+                    Item(
+                        "UI Canvas",
+                        ProjectMenu::Create(ProjectDialog::NewUi {
+                            folder,
+                            name: "Canvas".into(),
+                        }),
+                    ),
+                ],
+            ),
+            Separator,
+        ];
+        if state.project.is_some() {
+            items.extend([
+                Item(FILE_MANAGER_BUTTON, ProjectMenu::Reveal),
+                Item("Import…", ProjectMenu::Import),
+            ]);
+        } else {
+            items.extend([
+                Disabled(FILE_MANAGER_BUTTON, "Open a project first"),
+                Disabled("Import…", "Open a project first"),
+            ]);
         }
-        ui.separator();
-        if ui.button("Scene").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewScene {
-                folder: folder.clone(),
-                name: "New Scene".into(),
-            });
-            ui.close();
+        if entry.is_some() {
+            items.extend([
+                Separator,
+                Item("Rename", ProjectMenu::Rename),
+                Item("Delete", ProjectMenu::Delete),
+            ]);
         }
-        if ui.button("Terrain").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewTerrain {
-                folder: folder.clone(),
-                name: "New Terrain".into(),
-                with_object: false,
-            });
-            ui.close();
-        }
-        if ui.button("Camera Settings").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewCameraSettings {
-                folder: folder.clone(),
-                name: "New Camera Settings".into(),
-            });
-            ui.close();
-        }
-        if ui.button("Post Processing").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewPostProcess {
-                folder: folder.clone(),
-                name: "New Post Processing".into(),
-            });
-            ui.close();
-        }
-        if ui.button("Physics Material").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewPhysicsMaterial {
-                folder: folder.clone(),
-                name: "New Physics Material".into(),
-            });
-            ui.close();
-        }
-        if ui.button("Acoustic Material").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewAcousticMaterial {
-                folder: folder.clone(),
-                name: "New Acoustic Material".into(),
-                draft: super::asset_inspector::AcousticMaterialDraft::Preset(
-                    AcousticMaterialPreset::Generic,
-                ),
-            });
-            ui.close();
-        }
-        if ui.button("Material").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewMaterial {
-                folder: folder.clone(),
-                name: "New Material".to_owned(),
-            });
-            ui.close();
-        }
-        if ui.button("Shader").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewShader {
-                folder: folder.clone(),
-                name: "New Shader".to_owned(),
-            });
-            ui.close();
-        }
-        if ui.button("Tree").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewTree {
-                folder: folder.clone(),
-                name: "New Tree".into(),
-            });
-            ui.close();
-        }
-        if ui.button("Pad Preset").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewPadPreset {
-                folder: folder.clone(),
-                name: "New Pad Preset".into(),
-            });
-            ui.close();
-        }
-        if ui.button("UI Canvas").clicked() {
-            state.project_dialog = Some(ProjectDialog::NewUi {
-                folder,
-                name: "Canvas".into(),
-            });
-            ui.close();
-        }
+        items
     });
+    match (chosen, entry) {
+        (Some(ProjectMenu::Create(dialog)), _) => state.project_dialog = Some(dialog),
+        (Some(ProjectMenu::Reveal), _) => open_folder(state, &create_target(entry, current)),
+        (Some(ProjectMenu::Import), _) => {
+            navigate(state, &create_target(entry, current));
+            state.action(Action::ImportDialog);
+        }
+        (Some(ProjectMenu::Rename), Some(entry)) => {
+            let references = find_references(state, &entry.path);
+            state.project_dialog = Some(ProjectDialog::Rename {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+                update_references: !references.is_empty(),
+                references,
+            });
+        }
+        (Some(ProjectMenu::Delete), Some(entry)) => {
+            let paths = if state.project_files.paths.contains(&entry.path) {
+                state.project_files.paths.iter().cloned().collect()
+            } else {
+                vec![entry.path.clone()]
+            };
+            request_delete(state, paths);
+        }
+        _ => {}
+    }
 }
 
 /// Показывает модальный диалог файловой операции и выполняет её при подтверждении.

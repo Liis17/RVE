@@ -31,7 +31,7 @@ const ACTIVE_COLOR: Color32 = Color32::from_rgb(250, 220, 90);
 /// Длина ручки — доля расстояния до камеры: гизмо сохраняет размер на экране.
 const HANDLE_SCREEN_FRACTION: f32 = 0.18;
 const MARKER_HIT_POINTS: f32 = 12.0;
-const FLY_UNITS_PER_SECOND: f32 = 6.0;
+
 /// Брошенная модель ложится на пол не дальше этого числа расстояний до цели камеры.
 const MAX_DROP_DISTANCE_FACTOR: f32 = 10.0;
 
@@ -39,6 +39,37 @@ const MAX_DROP_DISTANCE_FACTOR: f32 = 10.0;
 fn to_screen(view_projection: Mat4, rect: Rect, point: Vec3) -> Option<Pos2> {
     let [u, v] = project_point(view_projection, point)?;
     Some(rect.min + Vec2::new(u * rect.width(), v * rect.height()))
+}
+
+// Clip before dividing by w so a frustum edge remains visible when one end is behind the eye.
+fn wire_segment(vp: Mat4, rect: Rect, a: Vec3, b: Vec3) -> Option<[Pos2; 2]> {
+    let mut a = vp * a.extend(1.0);
+    let mut b = vp * b.extend(1.0);
+    for plane in [
+        glam::Vec4::W + glam::Vec4::X,
+        glam::Vec4::W - glam::Vec4::X,
+        glam::Vec4::W + glam::Vec4::Y,
+        glam::Vec4::W - glam::Vec4::Y,
+        glam::Vec4::Z,
+    ] {
+        let (da, db) = (plane.dot(a), plane.dot(b));
+        if da < 0.0 && db < 0.0 {
+            return None;
+        }
+        if da < 0.0 {
+            a = a.lerp(b, da / (da - db));
+        } else if db < 0.0 {
+            b = b.lerp(a, db / (db - da));
+        }
+    }
+    if a.w <= 0.0 || b.w <= 0.0 {
+        return None;
+    }
+    Some(
+        [a, b].map(|p| {
+            rect.center() + Vec2::new(p.x * rect.width(), -p.y * rect.height()) * (0.5 / p.w)
+        }),
+    )
 }
 
 fn pointer_ray(view_projection: Mat4, rect: Rect, pointer: Pos2) -> Option<Ray> {
@@ -75,11 +106,92 @@ fn distance_to_segment(point: Pos2, a: Pos2, b: Pos2) -> f32 {
     point.distance(a + segment * t)
 }
 
+fn post_groups(paths: Vec<String>, folder: &str, query: &str) -> (Vec<String>, Vec<String>) {
+    let query = query.trim().to_lowercase();
+    paths
+        .into_iter()
+        .filter(|path| path.to_lowercase().contains(&query))
+        .partition(|path| path.rsplit_once('/').map_or("", |(parent, _)| parent) == folder)
+}
+
+fn camera_settings(ui: &mut egui::Ui, state: &mut EditorState) {
+    use crate::viewport::camera::{FOV, SPEED};
+    let button = ui.button("Camera");
+    let mut drop = button.dnd_release_payload::<AssetDrag>();
+    let mut selected = state.scene_post_path.clone();
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(290.0);
+            ui.add(
+                egui::Slider::new(&mut state.camera.speed, SPEED)
+                    .logarithmic(true)
+                    .text("Speed"),
+            );
+            ui.add(
+                egui::Slider::new(&mut state.camera.fov_degrees, FOV)
+                    .suffix("°")
+                    .text("FOV"),
+            );
+            ui.separator();
+            ui.label("Post Process");
+            let area = ui.scope(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.scene_post_search)
+                        .hint_text("Search post effects")
+                        .desired_width(f32::INFINITY),
+                );
+                let (local, other) = post_groups(
+                    state.assets_of_kind(AssetKind::PostProcess),
+                    &state.current_folder,
+                    &state.scene_post_search,
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        ui.selectable_value(&mut selected, None, "None");
+                        for (name, paths) in [("Current folder", local), ("Other folders", other)] {
+                            if !paths.is_empty() {
+                                ui.strong(name);
+                                for path in paths {
+                                    if ui
+                                        .selectable_label(selected.as_ref() == Some(&path), &path)
+                                        .clicked()
+                                    {
+                                        selected = Some(path);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+            drop = drop
+                .take()
+                .or_else(|| area.response.dnd_release_payload::<AssetDrag>());
+        });
+    if let Some(asset) = drop
+        && AssetKind::of(&asset.0) == AssetKind::PostProcess
+    {
+        selected = Some(asset.0.clone());
+        state.scene_post_search.clear();
+    }
+    if state.scene_post_path != selected {
+        state.scene_post_path = selected;
+        state.reload_scene_post();
+    }
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
+    let old_speed = state.camera.speed;
     state.scene_material_drag = None;
     state.placement_preview = None;
     ui.horizontal(|ui| {
         ui.label("View");
+        if !state.wireframe_supported
+            && state.scene_view.debug_view == engine_render::DebugView::Wireframe
+        {
+            state.scene_view.debug_view = engine_render::DebugView::Lit;
+        }
         super::debug_view::picker(
             ui,
             "scene_debug_view",
@@ -98,6 +210,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
                 ui.checkbox(&mut state.scene_view.show_audio_zones, "Audio Zones");
                 ui.checkbox(&mut state.scene_view.show_acoustics, "Acoustics");
             });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            camera_settings(ui, state)
+        });
     });
     if let Some(scene) = &mut state.scene {
         for entry in scene.terrains_mut().iter_mut() {
@@ -143,15 +258,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         return;
     }
 
+    if !state.is_playing() {
+        cancel_lost_asset_drag(ui.ctx(), state);
+    }
+    if state.is_playing() || !egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ui.ctx()) {
+        handle_camera(ui, state, &response, rect);
+    }
+    speed_overlay(ui, state, rect, old_speed);
     if state.is_playing() {
         terrain_tools::hide(state);
-        handle_camera(ui, state, &response, rect);
         return;
-    }
-
-    cancel_lost_asset_drag(ui.ctx(), state);
-    if !egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ui.ctx()) {
-        handle_camera(ui, state, &response, rect);
     }
     let view_projection = state.camera.camera().view_projection(width, height);
     let Some(markers) = collect_markers(state) else {
@@ -181,7 +297,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         && let Some(pointer) = response.interact_pointer_pos()
     {
         let modifiers = ui.input(|input| input.modifiers);
-        pick(state, &markers, view_projection, rect, pointer, modifiers);
+        let pick = ScenePick {
+            markers,
+            view_projection,
+            rect,
+            pointer,
+            modifiers,
+        };
+        if state.viewport_texture.is_some()
+            && !matches!(
+                state.scene_view.debug_view,
+                engine_render::DebugView::Overdraw | engine_render::DebugView::Wireframe
+            )
+        {
+            // GPU доступен сразу после UI, до записи следующего кадра.
+            state.pending_pick = Some(pick);
+        } else {
+            pick.apply(state, None);
+        }
     }
 }
 
@@ -268,7 +401,7 @@ fn scene_asset_drag(
     if !file_exists {
         return true;
     }
-    let hit = nearest_geometry(state, markers, ray);
+    let hit = nearest_geometry(state, markers, ray, |_, _, _| true);
     if released && response.dnd_release_payload::<AssetDrag>().is_none() {
         return true;
     }
@@ -366,6 +499,30 @@ fn placement_position(
     }
 }
 
+fn speed_overlay(ui: &egui::Ui, state: &mut EditorState, rect: Rect, old_speed: f32) {
+    let now = ui.input(|i| i.time);
+    if state.camera.speed != old_speed {
+        state.speed_until = now + 2.0;
+    }
+    if now >= state.speed_until {
+        return;
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs_f64(state.speed_until - now));
+    let painter = ui.painter_at(rect);
+    let ratio = state.camera.speed / crate::viewport::camera::BASE_SPEED;
+    let text = format!("{ratio:.2}");
+    let text = format!("{}×", text.trim_end_matches('0').trim_end_matches('.'));
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(21.0), Color32::WHITE);
+    let bounds = Rect::from_center_size(rect.center(), galley.size());
+    painter.rect_filled(
+        bounds.expand2(egui::vec2(18.0, 9.0)),
+        9,
+        Color32::from_black_alpha(175),
+    );
+    painter.galley(bounds.min, galley, Color32::WHITE);
+}
+
 fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Response, rect: Rect) {
     let delta = response.drag_delta();
     let secondary = response.dragged_by(egui::PointerButton::Secondary);
@@ -384,12 +541,33 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             input.stable_dt.min(0.1),
         )
     });
-    if state.scene_camera_flying || secondary {
+    let flying = state.scene_camera_flying || secondary;
+    if flying {
+        let lines = ui.input(|input| {
+            input
+                .raw
+                .events
+                .iter()
+                .map(|event| match event {
+                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                        egui::MouseWheelUnit::Point => delta.y / 50.0,
+                        _ => delta.y,
+                    },
+                    _ => 0.0,
+                })
+                .sum::<f32>()
+        });
+        if lines != 0.0 {
+            use crate::viewport::camera::SPEED;
+            state.speed_scroll = true;
+            state.camera.speed =
+                (state.camera.speed * 1.2_f32.powf(-lines)).clamp(*SPEED.start(), *SPEED.end());
+        }
         if secondary {
             state.camera.look(delta.x, delta.y);
         }
         if forward != 0.0 || right != 0.0 || up != 0.0 {
-            let step = FLY_UNITS_PER_SECOND * dt;
+            let step = state.camera.speed * dt;
             state.camera.fly(forward * step, right * step, up * step);
             ui.ctx().request_repaint();
         }
@@ -400,7 +578,7 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
     } else if middle {
         state.camera.pan(delta.x, delta.y, rect.height());
     }
-    if response.contains_pointer() {
+    if !flying && response.contains_pointer() {
         let line_points = ui
             .ctx()
             .options(|options| options.input_options.line_scroll_speed);
@@ -408,7 +586,13 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             ui.input(|input| crate::gestures::wheel_gestures(&input.raw.events, line_points));
         if let Some(trackpad) = gestures.trackpad {
             state.last_wheel_trackpad = trackpad;
+            state.speed_scroll = false;
         }
+        // Не превращаем хвост сглаженной прокрутки в зум после отпускания ПКМ.
+        if state.speed_scroll && ui.input(|i| i.smooth_scroll_delta.y != 0.0) {
+            return;
+        }
+        state.speed_scroll = false;
         let trackpad = match state.scroll_navigation {
             crate::gestures::ScrollNavigation::Auto => state.last_wheel_trackpad,
             crate::gestures::ScrollNavigation::Trackpad => true,
@@ -434,6 +618,7 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
 
 /// Объект сцены с данными, нужными для выбора и маркеров.
 struct Marker {
+    handle: engine_scene::world::ObjectHandle,
     id: String,
     world: Mat4,
     label: Option<&'static str>,
@@ -463,6 +648,7 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                     None
                 };
                 Some(Marker {
+                    handle: object.handle,
                     id: object.id.clone(),
                     world: matrix,
                     label,
@@ -862,11 +1048,8 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
         let draw = |segments: Vec<[Vec3; 2]>, color: Color32| {
             let stroke = Stroke::new(if is_selected { 1.4 } else { 1.0 }, color);
             for [a, b] in segments {
-                if let (Some(a), Some(b)) = (
-                    to_screen(view_projection, rect, a),
-                    to_screen(view_projection, rect, b),
-                ) {
-                    painter.line_segment([a, b], stroke);
+                if let Some(line) = wire_segment(view_projection, rect, a, b) {
+                    painter.line_segment(line, stroke);
                 }
             }
         };
@@ -967,40 +1150,91 @@ fn draw_selection_bounds(
     }
 }
 
-fn pick(
-    state: &mut EditorState,
-    markers: &[Marker],
+pub(crate) struct ScenePick {
+    markers: Vec<Marker>,
     view_projection: Mat4,
     rect: Rect,
     pointer: Pos2,
     modifiers: egui::Modifiers,
-) {
-    // Маркеры камеры и света не имеют геометрии и имеют приоритет: они рисуются поверх сцены.
-    let marker = markers
-        .iter()
-        .filter(|marker| marker.label.is_some())
-        .filter_map(|marker| {
-            let position = to_screen(view_projection, rect, marker.world.w_axis.truncate())?;
-            let distance = position.distance(pointer);
-            (distance <= MARKER_HIT_POINTS).then_some((marker.id.clone(), distance))
+}
+
+// Расстояние от ближней плоскости по тому же лучу, что и у CPU BVH.
+fn depth_distance(view_projection: Mat4, uv: [f32; 2], depth: f32, ray: Ray) -> f32 {
+    let ndc = Vec3::new(2.0 * uv[0] - 1.0, 1.0 - 2.0 * uv[1], depth);
+    let point = view_projection.inverse().project_point3(ndc);
+    (point - ray.origin).dot(ray.direction)
+}
+
+impl ScenePick {
+    pub(crate) fn apply(
+        self,
+        state: &mut EditorState,
+        gpu: Option<(
+            &crate::viewport::render::SceneRenderer,
+            &engine_render::Renderer,
+        )>,
+    ) {
+        let Self {
+            markers,
+            view_projection,
+            rect,
+            pointer,
+            modifiers,
+        } = self;
+        // Маркеры камеры и света не имеют геометрии и имеют приоритет: они рисуются поверх сцены.
+        let marker = markers
+            .iter()
+            .filter(|marker| marker.label.is_some())
+            .filter_map(|marker| {
+                let position = to_screen(view_projection, rect, marker.world.w_axis.truncate())?;
+                let distance = position.distance(pointer);
+                (distance <= MARKER_HIT_POINTS).then_some((marker.id.clone(), distance))
+            });
+        let marker_selected = nearest_hit(marker);
+        let ray = pointer_ray(view_projection, rect, pointer);
+        let mut chunk_hit = None;
+        let selected = marker_selected.or_else(|| {
+            let ray = ray?;
+            let local = (pointer - rect.min) / rect.size();
+            let uv = [local.x, local.y];
+            let mut sampled = None;
+            let mut error = None;
+            let hit = nearest_geometry(state, &markers, ray, |marker, part, distance| {
+                let Some((scene, renderer)) = gpu else {
+                    return true;
+                };
+                if !scene.scene_masks.contains(&(marker.handle, part)) {
+                    return true;
+                }
+                let depth = sampled.get_or_insert_with(|| {
+                    match renderer.viewport_depth(scene.viewport, uv) {
+                        Ok(depth) => depth.map(|d| depth_distance(view_projection, uv, d, ray)),
+                        Err(e) => {
+                            error = Some(e.to_string());
+                            None
+                        }
+                    }
+                });
+                // Допуск на округление D32 и разницу между курсором и центром пикселя.
+                depth.is_none_or(|surface| distance + (distance * 0.001).max(0.002) >= surface)
+            });
+            if let Some(message) = error {
+                state.log.error(message);
+            }
+            let hit = hit?;
+            chunk_hit = hit.terrain.map(|(path, coord)| (path.to_owned(), coord));
+            Some(hit.marker.id.clone())
         });
-    let marker_selected = nearest_hit(marker);
-    let ray = pointer_ray(view_projection, rect, pointer);
-    let mut chunk_hit = None;
-    let selected = marker_selected.or_else(|| {
-        let hit = nearest_geometry(state, markers, ray?)?;
-        chunk_hit = hit.terrain.map(|(path, coord)| (path.to_owned(), coord));
-        Some(hit.marker.id.clone())
-    });
-    if let Some(scene) = &mut state.scene {
-        state.inspected_asset = None;
-        apply_click_selection(scene, selected.as_deref(), modifiers);
+        if let Some(scene) = &mut state.scene {
+            state.inspected_asset = None;
+            apply_click_selection(scene, selected.as_deref(), modifiers);
+        }
+        state.selected_terrain_chunk = if state.terrain_chunk_editing {
+            chunk_hit
+        } else {
+            None
+        };
     }
-    state.selected_terrain_chunk = if state.terrain_chunk_editing {
-        chunk_hit
-    } else {
-        None
-    };
 }
 
 #[derive(Clone, Copy)]
@@ -1015,6 +1249,7 @@ fn nearest_geometry<'a>(
     state: &mut EditorState,
     markers: &'a [Marker],
     ray: Ray,
+    mut visible: impl FnMut(&Marker, usize, f32) -> bool,
 ) -> Option<GeometryHit<'a>> {
     let max_t = state.camera.camera().far;
     let models = &state.models;
@@ -1030,8 +1265,14 @@ fn nearest_geometry<'a>(
     for marker in markers {
         if let Some(key) = marker.model.as_deref()
             && let Some(model) = models.get(key)
-            && let Some((distance, part)) =
-                ray_model_part_cached(pick_cache, key, model, ray, marker.world)
+            && let Some((distance, part)) = ray_model_part_cached(
+                pick_cache,
+                key,
+                model,
+                ray,
+                marker.world,
+                |distance, part| visible(marker, part, distance),
+            )
         {
             consider(GeometryHit {
                 marker,
@@ -1300,6 +1541,31 @@ mod tests {
     use crate::viewport::camera::EditorCamera;
 
     #[test]
+    fn wire_crossing_the_eye_keeps_its_visible_part() {
+        let vp = EditorCamera::default().camera().projection(100, 100);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        let [a, b] = wire_segment(vp, rect, Vec3::new(1.0, 0.0, 1.0), -Vec3::Z).unwrap();
+        assert!((a.x - 100.0).abs() < 0.001);
+        assert_eq!(b, rect.center());
+        assert!(wire_segment(vp, rect, Vec3::Z, Vec3::Z * 2.0).is_none());
+    }
+
+    #[test]
+    fn post_search_groups_only_direct_children_and_matches_case_insensitively() {
+        let paths = [
+            "A/Fog.postprocess",
+            "A/Sub/fog.postprocess",
+            "A/Clear.postprocess",
+            "Fog.postprocess",
+        ]
+        .map(String::from);
+        let (local, others) = post_groups(paths.to_vec(), "A", " FOG ");
+        assert_eq!(local, ["A/Fog.postprocess"]);
+        assert_eq!(others, ["A/Sub/fog.postprocess", "Fog.postprocess"]);
+        assert_eq!(post_groups(paths.to_vec(), "", "").0, ["Fog.postprocess"]);
+    }
+
+    #[test]
     fn segment_distance_clamps_to_endpoints() {
         let a = egui::pos2(0.0, 0.0);
         let b = egui::pos2(10.0, 0.0);
@@ -1377,6 +1643,9 @@ mod tests {
         let along = (point - ray.origin).dot(ray.direction);
         let closest = ray.origin + ray.direction * along;
         assert!(closest.distance(point) < 1e-2);
+        let uv = project_point(view_projection, point).unwrap();
+        let depth = view_projection.project_point3(point).z;
+        assert!((depth_distance(view_projection, uv, depth, ray) - along).abs() < 0.001);
     }
 
     #[test]

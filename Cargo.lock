@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "ash",
  "engine-platform",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -4212,6 +4212,7 @@ dependencies = [
  "image",
  "libc",
  "notify",
+ "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
  "png",

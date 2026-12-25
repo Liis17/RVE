@@ -265,7 +265,9 @@ impl OffscreenTarget {
             physical_device,
             extent,
             DEPTH_FORMAT,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC,
             depth_subresource_range(),
         )?;
         let (depth_pool, depth_set) = allocate_depth_set(device, depth_set_layout, depth.view)?;

@@ -15,6 +15,7 @@ Select the initial viewpoint independently of object activity. See [rendering](.
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
 | `settings` | path | absent | .camerasettings projection and view |
+| `far` | number | inherited | [Far clipping distance](../rendering/cameras.md) in scene units. Must be finite and greater than the effective near plane |
 | `post_process` | path | absent | .postprocess effects |
 | `active` | bool | false | Select exactly one if multiple cameras exist |
 | `cursor` | table | {} | Startup cursor policy |
@@ -32,6 +33,7 @@ Select the initial viewpoint independently of object activity. See [rendering](.
 
 ```toml
 [objects.camera]
+far = 250.0
 active = true
 [objects.camera.cursor]
 hide_on_start = true
