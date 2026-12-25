@@ -24,6 +24,7 @@ use crate::particles::ParticleEmitterComponent;
 use crate::physics_material::{resolve_collider_material, resolve_material};
 use crate::post_process::PostProcessSettings;
 use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate, remap_object_refs};
+use crate::spline::{SplineComponent, spline_problem};
 use crate::terrain::{TerrainComponent, TerrainInstance};
 use crate::ui_canvas::UiCanvasComponent;
 use engine_files::VirtualPath;
@@ -286,6 +287,7 @@ pub struct WorldObject {
     pub network_identity: Option<NetworkIdentityComponent>,
     pub network_transform: Option<NetworkTransformComponent>,
     pub ui_canvas: Option<UiCanvasComponent>,
+    pub spline: Option<SplineComponent>,
     pub lite_scripts: Vec<LiteScript>,
     pub heavy_scripts: Vec<HeavyScript>,
     /// Runtime-состояние, которое меняют скрипты: не сохраняется в сцену и при загрузке равно
@@ -1419,6 +1421,25 @@ impl World {
         Ok(())
     }
 
+    /// Сплайн объекта; `None`, если его нет или хендл не жив.
+    pub fn spline(&self, handle: ObjectHandle) -> Option<&SplineComponent> {
+        self.object(handle)?.spline.as_ref()
+    }
+
+    /// Проверяет и заменяет сплайн объекта; `None` удаляет его.
+    pub fn set_spline(
+        &mut self,
+        handle: ObjectHandle,
+        spline: Option<SplineComponent>,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        if let Some(problem) = spline.as_ref().and_then(spline_problem) {
+            return Err(self.component_error(index, &problem));
+        }
+        self.objects[index].spline = spline;
+        Ok(())
+    }
+
     /// Проверяет character controller существующего объекта без записи.
     pub fn check_character_controller(
         &self,
@@ -2394,6 +2415,7 @@ fn world_object(
         network_identity: object.network_identity,
         network_transform: object.network_transform,
         ui_canvas: object.ui_canvas.clone(),
+        spline: object.spline.clone(),
         lite_scripts: object.lite_scripts.clone(),
         heavy_scripts: object.heavy_scripts.clone(),
         mesh_visible: true,
