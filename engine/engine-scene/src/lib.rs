@@ -11,6 +11,10 @@ pub mod camera_settings;
 pub mod color_lut;
 pub mod document;
 pub mod fog;
+pub mod reflection_probe;
+pub use reflection_probe::{
+    ProbeBlend, ReflectionProbeComponent, ReflectionProbeInstance, select_probes,
+};
 pub mod joint;
 pub mod light;
 pub mod material_asset;

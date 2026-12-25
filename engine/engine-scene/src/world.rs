@@ -26,6 +26,7 @@ use crate::post_process::PostProcessSettings;
 use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate, remap_object_refs};
 use crate::terrain::{TerrainComponent, TerrainInstance};
 use crate::ui_canvas::UiCanvasComponent;
+use crate::{ReflectionProbeComponent, ReflectionProbeInstance};
 use engine_files::VirtualPath;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use std::cell::RefCell;
@@ -283,6 +284,7 @@ pub struct WorldObject {
     pub animator: Option<AnimatorComponent>,
     pub particle_emitter: Option<ParticleEmitterComponent>,
     pub volumetric_fog: Option<VolumetricFogComponent>,
+    pub reflection_probe: Option<ReflectionProbeComponent>,
     pub network_identity: Option<NetworkIdentityComponent>,
     pub network_transform: Option<NetworkTransformComponent>,
     pub ui_canvas: Option<UiCanvasComponent>,
@@ -404,6 +406,7 @@ pub struct SceneFrame {
     pub particle_emitters: Vec<ParticleEmitterInstance>,
     /// Объёмы тумана активных объектов в порядке сцены.
     pub fog_volumes: Vec<FogVolumeInstance>,
+    pub reflection_probes: Vec<ReflectionProbeInstance>,
     /// Active terrain objects in scene order.
     pub terrains: Vec<TerrainInstance>,
 }
@@ -474,6 +477,7 @@ pub struct World {
     last_valid_local_lights: Vec<LastValidLocalLights>,
     last_valid_environment: Option<EnvironmentState>,
     invalid_basis_reported: HashSet<ObjectHandle>,
+    invalid_probe_reported: HashSet<ObjectHandle>,
     /// Номер для генерации id `<stem>@<serial>`.
     spawn_serial: u64,
     /// Объекты, у которых действующая активность изменилась; см. [`World::take_activity_changes`].
@@ -610,6 +614,7 @@ impl World {
             last_valid_light: LightState::default(),
             last_valid_local_lights: vec![LastValidLocalLights::default(); object_count],
             invalid_basis_reported: HashSet::new(),
+            invalid_probe_reported: HashSet::new(),
             last_valid_environment: None,
             spawn_serial: 0,
             activity_changes: Vec::new(),
@@ -809,6 +814,7 @@ impl World {
             }
             self.indices_by_id.insert(object.id.clone(), object.handle);
             self.invalid_basis_reported.remove(&object.handle);
+            self.invalid_probe_reported.remove(&object.handle);
             self.last_valid_local_lights
                 .push(previous.last_valid_local_lights[source_index]);
             self.world_matrices.push(Mat4::IDENTITY);
@@ -1168,6 +1174,10 @@ impl World {
     /// Объёмный туман объекта, если у него есть `volumetric_fog`.
     pub fn volumetric_fog(&self, handle: ObjectHandle) -> Option<&VolumetricFogComponent> {
         self.object(handle)?.volumetric_fog.as_ref()
+    }
+
+    pub fn reflection_probe(&self, handle: ObjectHandle) -> Option<&ReflectionProbeComponent> {
+        self.object(handle)?.reflection_probe.as_ref()
     }
 
     /// Сетевой идентификатор объекта, если у него есть `network_identity`.
@@ -1806,6 +1816,26 @@ impl World {
                 model: self.world_matrices[index],
             })
             .collect();
+        let mut reflection_probes = Vec::new();
+        for (index, object) in self.objects.iter().enumerate() {
+            let Some(probe) = object.reflection_probe else {
+                continue;
+            };
+            if !active[index] {
+                continue;
+            }
+            match probe.instance(object.handle, self.world_matrices[index]) {
+                Ok(instance) => reflection_probes.push(instance),
+                Err(problem) if self.invalid_probe_reported.insert(object.handle) => {
+                    warnings.push(SceneWarning {
+                        source: self.source_label.clone(),
+                        object_id: object.id.clone(),
+                        message: problem.into(),
+                    })
+                }
+                Err(_) => (),
+            }
+        }
         let fog_volumes = self
             .objects
             .iter()
@@ -1878,6 +1908,7 @@ impl World {
                 meshes,
                 particle_emitters,
                 fog_volumes,
+                reflection_probes,
                 terrains,
             },
             warnings,
@@ -2240,6 +2271,7 @@ impl World {
             }
             self.indices_by_id.remove(&object.id);
             self.invalid_basis_reported.remove(&object.handle);
+            self.invalid_probe_reported.remove(&object.handle);
             if object.directional_light.is_some() {
                 self.last_valid_light = LightState::default();
             }
@@ -2391,6 +2423,7 @@ fn world_object(
         animator: object.animator.clone(),
         particle_emitter: object.particle_emitter.clone(),
         volumetric_fog: object.volumetric_fog,
+        reflection_probe: object.reflection_probe,
         network_identity: object.network_identity,
         network_transform: object.network_transform,
         ui_canvas: object.ui_canvas.clone(),

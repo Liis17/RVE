@@ -5825,6 +5825,7 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::Animator => object.animator.is_some(),
         ScriptComponentKind::ParticleEmitter => object.particle_emitter.is_some(),
         ScriptComponentKind::VolumetricFog => object.volumetric_fog.is_some(),
+        ScriptComponentKind::ReflectionProbe => object.reflection_probe.is_some(),
         ScriptComponentKind::NetworkIdentity => object.network_identity.is_some(),
         ScriptComponentKind::NetworkTransform => object.network_transform.is_some(),
         ScriptComponentKind::UiCanvas => object.ui_canvas.is_some(),

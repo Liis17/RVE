@@ -1544,3 +1544,21 @@ fn world_maps_objects_to_their_nearest_enclosing_prefab_instance_root() {
     assert_eq!(nearest("main.north.wall"), Some(handle("main.north")));
     assert_eq!(nearest("main.south.wall"), Some(handle("main.south")));
 }
+
+#[test]
+fn probe_override_and_distinct_instances() {
+    let prefab = "[[objects]]\nid='probe'\n[objects.reflection_probe]\nshape='sphere'\nradius=1.0";
+    let library = Library::new(&[("prefabs/test.rveprefab", prefab)]);
+    let text = format!(
+        "[[assets]]\npath='/prefabs/test.rveprefab'\n{CAMERA}[[instances]]\nid='a'\nprefab='/prefabs/test.rveprefab'\n[[instances.overrides]]\ntarget='probe'\nreflection_probe={{shape='box',size=[2.0,2.0,2.0]}}\n[[instances]]\nid='b'\nprefab='/prefabs/test.rveprefab'"
+    );
+    let doc = library.expand(&scene(&text)).unwrap().document;
+    let probes = crate::World::from_document(&doc)
+        .unwrap()
+        .build_frame()
+        .0
+        .reflection_probes;
+    assert_eq!(probes.len(), 2);
+    assert_ne!(probes[0].object, probes[1].object);
+    assert_ne!(probes[0].sphere, probes[1].sphere);
+}

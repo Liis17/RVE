@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.50.0"
+version = "0.51.0"
 dependencies = [
  "blake3",
  "engine-files",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.46.0"
+version = "0.46.1"
 dependencies = [
  "engine-console",
  "engine-files",
@@ -4243,7 +4243,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "blake3",
  "engine-assets",
@@ -4281,7 +4281,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.107.0"
+version = "0.108.0"
 dependencies = [
  "base64",
  "blake3",

@@ -19,6 +19,7 @@ use crate::network::{
 use crate::particles::{ParticleEmitterComponent, validate_particle_emitter};
 use crate::physics_material::PhysicsMaterialSettings;
 use crate::prefab::{PREFAB_EXTENSION, PrefabInstance};
+use crate::reflection_probe::{ReflectionProbeComponent, validate_reflection_probe};
 use crate::terrain::TerrainComponent;
 use crate::ui_canvas::{UiCanvasComponent, validate_ui_canvas};
 use crate::world::{LocalTransform, calculate_world_matrices};
@@ -506,6 +507,9 @@ impl SceneDocument {
             if let Some(fog) = &object.volumetric_fog {
                 validate_volumetric_fog(source, &object.id, fog)?;
             }
+            if let Some(probe) = &object.reflection_probe {
+                validate_reflection_probe(source, &object.id, probe)?;
+            }
             if let Some(mesh) = &object.mesh_renderer {
                 require_asset_path(source, &object.id, &asset_paths, &mesh.model, "модель")?;
                 require_model_extension(source, &object.id, &mesh.model, "модель")?;
@@ -844,6 +848,8 @@ pub struct SceneObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volumetric_fog: Option<VolumetricFogComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_probe: Option<ReflectionProbeComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_identity: Option<NetworkIdentityComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_transform: Option<NetworkTransformComponent>,
@@ -887,6 +893,7 @@ impl Default for SceneObject {
             animator: None,
             particle_emitter: None,
             volumetric_fog: None,
+            reflection_probe: None,
             network_identity: None,
             network_transform: None,
             ui_canvas: None,

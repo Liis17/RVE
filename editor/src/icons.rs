@@ -212,6 +212,7 @@ pub fn object_icon(object: &SceneObject) -> &'static str {
 
         particle_emitter,
         volumetric_fog,
+        reflection_probe: _,
         network_identity,
         network_transform,
         ui_canvas,
