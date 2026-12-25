@@ -607,3 +607,51 @@ return Script
     let joint = world.joint(world.handle("base").unwrap()).unwrap();
     assert_eq!(joint.connected.as_deref(), Some("arm"));
 }
+
+#[test]
+fn removing_the_joint_of_a_reserved_object_also_removes_the_one_from_its_prefab() {
+    let script = r#"
+local Script = {}
+local done = false
+function Script:on_update()
+  if done or self.object.id ~= "base" then return end
+  done = true
+  local plain = rve.spawn("prefabs/link.rveprefab", { id = "plain" })
+  assert(plain:remove_joint())
+  assert(plain:get_joint() == nil)
+  local cancelled = rve.spawn("prefabs/link.rveprefab", { id = "cancelled" })
+  assert(cancelled:set_joint({ kind = "hinge", connected = self.object }))
+  assert(cancelled:remove_joint())
+  assert(cancelled:get_joint() == nil)
+  local replaced = rve.spawn("prefabs/link.rveprefab", { id = "replaced" })
+  assert(replaced:remove_joint())
+  assert(replaced:set_joint({ kind = "hinge", connected = self.object }))
+  rve.spawn("prefabs/link.rveprefab", { id = "kept" })
+end
+return Script
+"#;
+    let text =
+        format!("[[objects]]\nid = \"root\"\n{DYNAMIC}[objects.joint]\nkind = \"ball_socket\"\n");
+    // Быстрый префаб создаётся в той же фазе, тяжёлый ждёт загрузки.
+    for heavy in [false, true] {
+        let mut world = world(&pair_scene(""));
+        let mut host = prefab_host(&world, script, (!heavy).then_some(text.as_str()));
+        host.update(&mut world, DT, ScriptTime::default());
+        if heavy {
+            assert!(world.handle("plain").is_none());
+            host.register_prefab(&world, PREFAB, template(&text), &sources(&[]))
+                .unwrap();
+            host.update(&mut world, DT, ScriptTime::default());
+        }
+        assert!(event_messages(&mut host).is_empty());
+        let kind = |id: &str| {
+            world
+                .joint(world.handle(id).unwrap())
+                .map(|joint| joint.kind)
+        };
+        assert_eq!(kind("plain"), None);
+        assert_eq!(kind("cancelled"), None);
+        assert_eq!(kind("replaced"), Some(JointType::Hinge));
+        assert_eq!(kind("kept"), Some(JointType::BallSocket));
+    }
+}

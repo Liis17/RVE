@@ -2076,7 +2076,7 @@ impl ScriptTransaction {
             kinds.insert(object, component.kind);
             let world = self.world().ok_or("rigid body changes need a live world")?;
             world
-                .check_joints(&self.live_joints(world), &kinds)
+                .check_joints(&self.pending_joints, &kinds)
                 .map_err(|error| error.to_string())?;
         }
         if let Some(binding) = binding {
@@ -2113,15 +2113,18 @@ impl ScriptTransaction {
             requests
                 .iter()
                 .find(|request| request.owner == object)
-                .map(|request| (request.joint.clone(), request.connected))
+                .map(|request| {
+                    let joint = request.joint.clone()?;
+                    Some((joint, request.connected))
+                })
         };
         if let Some(joint) = requested(&self.pending_joint_requests) {
-            return Some(joint);
+            return joint;
         }
         let pending = self.pending_joints.get(&object);
         let world = self.world()?;
         if pending.is_none() && world.is_reserved(object) {
-            return requested(&self.lifecycle.borrow().joints);
+            return requested(&self.lifecycle.borrow().joints).flatten();
         }
         let joint = match pending {
             Some(joint) => joint.clone(),
@@ -2152,7 +2155,7 @@ impl ScriptTransaction {
             let request = JointRequest {
                 owner: object,
                 connected,
-                joint,
+                joint: Some(joint),
                 source: self.source.clone(),
             };
             self.pending_joint_requests
@@ -2183,11 +2186,21 @@ impl ScriptTransaction {
     }
 
     /// Удаляет соединение объекта, в том числе ожидающее spawn; без соединения ничего не делает.
+    /// У ещё не созданного объекта удаление ждёт spawn: соединение может быть в его префабе.
     pub(crate) fn remove_joint_component(&mut self, object: ObjectHandle) -> Result<(), String> {
         self.require_writable("joint changes")?;
         self.pending_joint_requests
             .retain(|request| request.owner != object);
-        self.pending_joints.insert(object, None);
+        if self.world().is_some_and(|world| world.is_reserved(object)) {
+            self.pending_joint_requests.push(JointRequest {
+                owner: object,
+                connected: None,
+                joint: None,
+                source: self.source.clone(),
+            });
+        } else {
+            self.pending_joints.insert(object, None);
+        }
         Ok(())
     }
 
@@ -2720,7 +2733,7 @@ impl ScriptTransaction {
         }
         if !self.pending_joints.is_empty() || !self.pending_rigid_bodies.is_empty() {
             world
-                .check_joints(&self.live_joints(world), &self.pending_body_kinds())
+                .check_joints(&self.pending_joints, &self.pending_body_kinds())
                 .map_err(|error| error.to_string())?;
         }
         for edit in &self.pending_edits {
@@ -2746,15 +2759,6 @@ impl ScriptTransaction {
             }
         }
         Ok(())
-    }
-
-    /// Заявки соединений живых объектов. Удаление у ещё не созданного объекта лишь отменяет заявку.
-    fn live_joints(&self, world: &World) -> HashMap<ObjectHandle, Option<JointComponent>> {
-        self.pending_joints
-            .iter()
-            .filter(|(object, _)| !world.is_reserved(**object))
-            .map(|(object, joint)| (*object, joint.clone()))
-            .collect()
     }
 
     /// Ни один объект позы не является предком другого объекта позы в этом вызове.
@@ -2812,8 +2816,7 @@ impl ScriptTransaction {
                 .map_err(|error| error.to_string())?;
         }
         // Прежние соединения не должны мешать смене вида тела, а новым нужны уже новые виды.
-        let joints = self.live_joints(world);
-        for handle in joints.keys() {
+        for handle in self.pending_joints.keys() {
             world
                 .set_joint(*handle, None)
                 .map_err(|error| error.to_string())?;
@@ -2829,10 +2832,10 @@ impl ScriptTransaction {
                 .set_rigid_body(*handle, *body)
                 .map_err(|error| error.to_string())?;
         }
-        for (handle, joint) in joints {
+        for (handle, joint) in &self.pending_joints {
             if joint.is_some() {
                 world
-                    .set_joint(handle, joint)
+                    .set_joint(*handle, joint.clone())
                     .map_err(|error| error.to_string())?;
             }
         }

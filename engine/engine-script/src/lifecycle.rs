@@ -163,11 +163,12 @@ pub(crate) struct SpawnRequest {
 
 /// Соединение, участник которого ещё не создан: применяется, когда оба объекта живы, и отменяется,
 /// если spawn отказан. `joint.connected` заполняется при применении: id до него может быть неизвестен.
+/// `joint = None` удаляет соединение, которое объект получит из своего префаба.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct JointRequest {
     pub(crate) owner: ObjectHandle,
     pub(crate) connected: Option<ObjectHandle>,
-    pub(crate) joint: JointComponent,
+    pub(crate) joint: Option<JointComponent>,
     pub(crate) source: String,
 }
 

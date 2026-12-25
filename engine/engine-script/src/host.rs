@@ -1992,8 +1992,8 @@ impl ScriptHost {
         self.apply_joint_requests(world);
     }
 
-    /// Создаёт соединения, участники которых уже появились в мире. Заявка ждёт, пока участник
-    /// зарезервирован, и отменяется, когда его не стало: spawn отказан или объект удалён.
+    /// Создаёт и удаляет соединения, участники которых уже появились в мире. Заявка ждёт, пока
+    /// участник зарезервирован, и отменяется, когда его не стало: spawn отказан или объект удалён.
     fn apply_joint_requests(&mut self, world: &mut World) {
         let requests = std::mem::take(&mut self.lifecycle.borrow_mut().joints);
         for mut request in requests {
@@ -2003,6 +2003,9 @@ impl ScriptHost {
                 .clone()
                 .any(|object| !world.is_alive(object) && !world.is_reserved(object))
             {
+                if request.joint.is_none() {
+                    continue;
+                }
                 self.events.borrow_mut().push(ScriptEvent {
                     level: ScriptEventLevel::Warn,
                     source: request.source,
@@ -2014,11 +2017,13 @@ impl ScriptHost {
                 self.lifecycle.borrow_mut().joints.push(request);
                 continue;
             }
-            request.joint.connected = request
-                .connected
-                .and_then(|object| world.object(object))
-                .map(|object| object.id.clone());
-            if let Err(error) = world.set_joint(request.owner, Some(request.joint)) {
+            if let Some(joint) = &mut request.joint {
+                joint.connected = request
+                    .connected
+                    .and_then(|object| world.object(object))
+                    .map(|object| object.id.clone());
+            }
+            if let Err(error) = world.set_joint(request.owner, request.joint) {
                 self.events.borrow_mut().push(ScriptEvent {
                     level: ScriptEventLevel::Error,
                     source: request.source,
