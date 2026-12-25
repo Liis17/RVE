@@ -768,6 +768,7 @@ impl Renderer {
             &instance,
             &device,
             self.physical_device,
+            &self.materials,
             rendered.iter().map(|entry| entry.1.draws),
         )?;
         let shadow_image = self

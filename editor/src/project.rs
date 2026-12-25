@@ -524,7 +524,7 @@ impl OpenProject {
         for camera in &cameras {
             if let Some(path) = &camera.settings {
                 world
-                    .set_camera_settings(camera.handle, settings_by_path[path])
+                    .set_camera_asset_settings(camera.handle, settings_by_path[path])
                     .map_err(|error| error.to_string())?;
             }
         }
@@ -601,8 +601,9 @@ impl OpenProject {
         for camera in &cameras {
             if let Some(path) = &camera.settings
                 && let Some(settings) = settings_by_path.get(path)
+                && let Err(error) = world.set_camera_asset_settings(camera.handle, *settings)
             {
-                let _ = world.set_camera_settings(camera.handle, *settings);
+                errors.push(error.to_string());
             }
             let settings = world
                 .camera_settings(camera.handle)

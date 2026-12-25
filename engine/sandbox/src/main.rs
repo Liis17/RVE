@@ -45,7 +45,7 @@ use terrain_scene::{TerrainShowcase, TerrainTiling};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx|/путь.gltf|/путь.glb|/путь.rvetree] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--benchmark-json /путь.json] [--warmup-frames N]";
+const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx|/путь.gltf|/путь.glb|/путь.rvetree] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--no-bindless] [--benchmark-json /путь.json] [--warmup-frames N]";
 const RESIZE_SIZE: PhysicalSize<u32> = PhysicalSize::new(960, 540);
 const RESTORE_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 720);
 
@@ -63,6 +63,8 @@ struct Options {
     environment: Option<EnvironmentMode>,
     /// Показывать панель FPS, памяти и загрузки CPU/GPU.
     debug_overlay: bool,
+    /// Рисовать материалы обычным путём, даже если GPU поддерживает bindless.
+    no_bindless: bool,
     /// Альтернативный вид renderer; применяется к сцене terrain.
     debug_view: DebugView,
     terrain_tiling: TerrainTiling,
@@ -96,6 +98,7 @@ where
     let mut texture = None;
     let mut environment = None;
     let mut debug_overlay = false;
+    let mut no_bindless = false;
     let mut debug_view = None;
     let mut terrain_tiling = None;
     let mut terrain_variation_projections = None;
@@ -187,6 +190,12 @@ where
                     return Err("флаг --debug-overlay указан повторно".to_owned());
                 }
                 debug_overlay = true;
+            }
+            "--no-bindless" => {
+                if no_bindless {
+                    return Err("флаг --no-bindless указан повторно".to_owned());
+                }
+                no_bindless = true;
             }
             "--debug-view" => {
                 if debug_view.is_some() {
@@ -409,6 +418,7 @@ where
         texture,
         environment,
         debug_overlay,
+        no_bindless,
         debug_view: debug_view.unwrap_or(DebugView::Lit),
         terrain_tiling: terrain_tiling.unwrap_or_default(),
         terrain_variation_projections: terrain_variation_projections.unwrap_or_default(),
@@ -1114,6 +1124,7 @@ impl WindowHandler for Sandbox {
                 Some(BootstrapReflexMode::Off) | None => LowLatencyMode::Off,
             },
             pipeline_cache: self.pipeline_cache.clone(),
+            disable_bindless_materials: self.options.no_bindless,
             ..RendererConfig::default()
         };
         match Renderer::new(Arc::clone(&window), size.width, size.height, config) {
@@ -1123,14 +1134,15 @@ impl WindowHandler for Sandbox {
                 let api_major = (capabilities.api_version >> 22) & 0x7f;
                 let api_minor = (capabilities.api_version >> 12) & 0x3ff;
                 println!(
-                    "GPU: {} (vendor 0x{:04x}), Vulkan {}.{}, discrete: {}, tessellation: {}, transfer queue: {}",
+                    "GPU: {} (vendor 0x{:04x}), Vulkan {}.{}, discrete: {}, tessellation: {}, transfer queue: {}, bindless materials: {}",
                     capabilities.device_name,
                     capabilities.vendor_id,
                     api_major,
                     api_minor,
                     capabilities.discrete,
                     capabilities.tessellation_shader,
-                    capabilities.transfer_queue
+                    capabilities.transfer_queue,
+                    capabilities.bindless_materials
                 );
                 if self.content.motion == Scene::Particles {
                     match create_particle_emitters(&mut renderer) {
@@ -1958,6 +1970,13 @@ mod tests {
     }
 
     #[test]
+    fn no_bindless_flag_is_off_by_default_and_rejects_repetition() {
+        assert!(!parse_args(["--scene", "stress"]).unwrap().no_bindless);
+        assert!(parse_args(["--no-bindless"]).unwrap().no_bindless);
+        assert!(parse_args(["--no-bindless", "--no-bindless"]).is_err());
+    }
+
+    #[test]
     fn rejects_negative_overflowing_and_malformed_values() {
         for arguments in [
             vec!["--frames", "-1"],
@@ -2008,6 +2027,7 @@ mod tests {
             texture: None,
             environment: None,
             debug_overlay: false,
+            no_bindless: false,
             debug_view: DebugView::Lit,
             terrain_tiling: TerrainTiling::default(),
             terrain_variation_projections: TerrainVariationProjections::default(),

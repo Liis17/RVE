@@ -7,6 +7,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+#[path = "src/bindless_shader.rs"]
+mod bindless_shader;
+
 const CLUSTER_GRID_X: u32 = 16;
 const CLUSTER_GRID_Y: u32 = 9;
 const CLUSTER_GRID_Z: u32 = 24;
@@ -489,6 +492,18 @@ const SHADERS: &[ShaderBuild] = &[
     ),
 ];
 
+/// Шейдеры, которые читают материал или передают его слот: у них есть второй вариант с define
+/// `BINDLESS` и суффиксом `.bindless.spv`.
+fn has_bindless_variant(name: &str, defines: &[(&str, &str)]) -> bool {
+    match name {
+        "mesh.frag" => !defines.contains(&("TERRAIN", "1")),
+        "mesh.vert" | "shadow.vert" | "shadow.frag" | "foliage_card.frag" | "foliage_mesh.frag" => {
+            true
+        }
+        _ => false,
+    }
+}
+
 /// GLSL `barrier()` lowers to a barrier with subgroup scope, which naga validates only
 /// with subgroup capabilities. Renderer shaders need just workgroup synchronisation,
 /// so the subgroup bit is removed before validation.
@@ -570,7 +585,13 @@ fn main() {
     )
     .expect("не удалось записать constants renderer");
     let mut frontend = glsl::Frontend::default();
-    for &(name, stage, defines, output) in SHADERS {
+    let variants = SHADERS.iter().flat_map(|&shader| {
+        let bindless = has_bindless_variant(shader.0, shader.2);
+        [(shader, false), (shader, true)]
+            .into_iter()
+            .take(1 + usize::from(bindless))
+    });
+    for ((name, stage, defines, output), bindless) in variants {
         let path = PathBuf::from("shaders").join(name);
         println!("cargo::rerun-if-changed={}", path.display());
         let source = fs::read_to_string(&path)
@@ -617,7 +638,17 @@ fn main() {
             "// SCENE_WIND_SHARED",
             &fs::read_to_string("shaders/scene_wind.glsl").expect("scene wind"),
         );
+        println!("cargo::rerun-if-changed=shaders/bindless_material.glsl");
+        let source = source.replace(
+            "// BINDLESS_MATERIAL_SHARED",
+            &fs::read_to_string("shaders/bindless_material.glsl").expect("bindless material"),
+        );
         let mut shader_options = glsl::Options::from(stage);
+        if bindless {
+            shader_options
+                .defines
+                .insert("BINDLESS".to_owned(), "1".to_owned());
+        }
         shader_options.defines.extend(
             defines
                 .iter()
@@ -710,7 +741,15 @@ fn main() {
         for (_, function) in module.functions.iter_mut() {
             drop_subgroup_barriers(&mut function.body);
         }
-        let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
+        let samples_materials = bindless && stage == naga::ShaderStage::Fragment;
+        let capabilities = if samples_materials {
+            bindless_shader::lower_bindless_textures(&mut module)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            bindless_shader::bindless_capabilities()
+        } else {
+            Capabilities::IMMEDIATES
+        };
+        let info = Validator::new(ValidationFlags::all(), capabilities)
             .validate(&module)
             .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(&source)));
         // Координаты не переворачиваются: шейдер следует соглашениям Vulkan,
@@ -719,13 +758,21 @@ fn main() {
             flags: spv::Options::default().flags - spv::WriterFlags::ADJUST_COORDINATE_SPACE,
             ..spv::Options::default()
         };
-        let words = spv::write_vec(&module, &info, &options, None)
+        let mut words = spv::write_vec(&module, &info, &options, None)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
+        if samples_materials {
+            words = bindless_shader::complete_non_uniform_spirv(&words);
+        }
+        let output = if bindless {
+            output.replace(".spv", ".bindless.spv")
+        } else {
+            output.to_owned()
+        };
         let bytes = words
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect::<Vec<_>>();
-        fs::write(out_dir.join(output), bytes)
+        fs::write(out_dir.join(&output), bytes)
             .unwrap_or_else(|error| panic!("не удалось записать {output}: {error}"));
     }
 }

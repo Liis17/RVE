@@ -111,6 +111,7 @@ pub struct DockPins {
     // widget IDs, not hover coordinates (which move, clip and overlap in floating panes).
     header_ids: Vec<egui::Id>,
     locked_drag: Option<egui::Id>,
+    menu: Option<(Tab, egui::Response)>,
 }
 
 /// Disable docking only for a drag whose source was a pinned tab. egui_dock starts a
@@ -136,8 +137,47 @@ pub fn show_dock(ui: &mut egui::Ui, state: &mut EditorState, dock: &mut DockStat
     pins.header_ids.clear();
     DockArea::new(dock)
         .style(style)
+        .tab_context_menus(false)
         .draggable_tabs(!locked_drag)
         .show_inside(ui, &mut EditorTabs { state });
+    if let Some((tab, response)) = state.dock_pins.menu.take()
+        && let Some(path) = dock.find_tab(&tab)
+    {
+        use ui::context_menu::Entry::*;
+        enum Action {
+            Pin,
+            Eject,
+            Close,
+        }
+        let pins = &mut state.dock_pins.tabs;
+        let pinned = pins.contains(&tab);
+        let action = ui::context_menu::show(&response, || {
+            let mut entries = vec![Item(if pinned { "Unpin" } else { "Pin" }, Action::Pin)];
+            if !pinned && (path.surface.is_main() || dock[path.surface].num_tabs() > 1) {
+                entries.push(Item("Eject", Action::Eject));
+            }
+            entries.extend([Separator, Item("Close", Action::Close)]);
+            entries
+        });
+        match action {
+            Some(Action::Pin) => {
+                if !pins.remove(&tab) {
+                    pins.insert(tab);
+                }
+            }
+            Some(Action::Eject) => {
+                let rect = dock[path.node_path()].rect().unwrap_or(ui.max_rect());
+                dock.detach_tab(
+                    path,
+                    egui::Rect::from_min_size(response.rect.left_bottom(), rect.size()),
+                );
+            }
+            Some(Action::Close) => {
+                dock.remove_tab(path);
+            }
+            None => {}
+        }
+    }
     if locked_drag {
         ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
     }
@@ -196,27 +236,10 @@ impl TabViewer for EditorTabs<'_> {
         }
     }
 
-    fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Tab, _: egui_dock::NodePath) {
-        let pins = &mut self.state.dock_pins.tabs;
-        let pinned = pins.contains(tab);
-        if ui
-            .add(
-                self.state
-                    .icons
-                    .button(ui, "pin", if pinned { "Unpin" } else { "Pin" }),
-            )
-            .clicked()
-        {
-            if pinned {
-                pins.remove(tab);
-            } else {
-                pins.insert(*tab);
-            }
-            ui.close();
-        }
-    }
-
     fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if response.secondary_clicked() || egui::Popup::context_menu(response).is_open() {
+            self.state.dock_pins.menu = Some((*tab, response.clone()));
+        }
         if self.state.dock_pins.tabs.contains(tab) {
             self.state.dock_pins.header_ids.push(response.id);
             if response.hovered() {

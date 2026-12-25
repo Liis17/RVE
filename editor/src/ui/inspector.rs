@@ -873,24 +873,26 @@ fn component_header(
                 egui::Label::new(marked_text(title.text, mark.overridden))
                     .sense(egui::Sense::click()),
             );
-            if let Some(menu) = menu {
-                label.context_menu(|ui| {
-                    if ui
-                        .add_enabled(menu.reset, egui::Button::new("Reset"))
-                        .clicked()
-                    {
-                        action = HeaderAction::Reset;
-                    }
-                    if ui.button("Copy").clicked() {
-                        action = HeaderAction::Copy;
-                    }
-                    if ui
-                        .add_enabled(menu.paste, egui::Button::new("Paste"))
-                        .clicked()
-                    {
-                        action = HeaderAction::Paste;
-                    }
-                });
+            if let Some(menu) = menu
+                && let Some(chosen) = super::context_menu::show(&label, || {
+                    use super::context_menu::Entry::*;
+                    vec![
+                        if menu.reset {
+                            Item("Reset", HeaderAction::Reset)
+                        } else {
+                            Disabled("Reset", "Cannot reset this component")
+                        },
+                        Separator,
+                        Item("Copy", HeaderAction::Copy),
+                        if menu.paste {
+                            Item("Paste", HeaderAction::Paste)
+                        } else {
+                            Disabled("Paste", "Copy a compatible component first")
+                        },
+                    ]
+                })
+            {
+                action = chosen;
             }
             if removable {
                 let remove = ui
@@ -942,6 +944,21 @@ fn show_camera(ui: &mut egui::Ui, state: &mut EditorState, id: &str, camera: &Ca
                         state.edit_scene(|scene| scene.set_camera_settings(id, settings));
                     }
                 }
+                ui.end_row();
+                ui.label("Far").on_hover_text("Far clipping plane. Reset to inherit Camera Settings.");
+                ui.horizontal(|ui| {
+                    let projection = state.camera_settings_for(id).unwrap_or_default().projection;
+                    let mut far = camera.far.unwrap_or(projection.far);
+                    let response = ui.add(egui::DragValue::new(&mut far).speed(0.5).range(projection.near.next_up()..=f32::MAX));
+                    let reset = camera.far.is_some() && ui.small_button("Reset").clicked();
+                    if response.changed() || reset {
+                        state.edit_scene(|scene| scene.edit_object(id, (!reset).then_some("camera/far"), |object| {
+                            object.camera.as_mut().ok_or("Missing camera")?.far = (!reset).then_some(far);
+                            Ok(())
+                        }));
+                    }
+                    finish_edit(state, &response);
+                });
                 ui.end_row();
                 ui.label("Post Process");
                 let mut post_options = vec!["Default".to_owned()];

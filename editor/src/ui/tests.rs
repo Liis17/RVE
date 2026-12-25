@@ -2514,6 +2514,76 @@ fn hierarchy_marks_prefab_instances_and_does_not_drag_their_objects() {
 }
 
 #[test]
+fn speed_overlay_shows_a_centered_multiplier_then_expires() {
+    let mut h = Harness::new();
+    h.state.scene_camera_flying = true;
+    h.panel(vec![Event::PointerMoved(SCREEN.center())], scene_view::show);
+    let wheel = Event::MouseWheel {
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -1.0),
+        modifiers: Modifiers::NONE,
+    };
+    let labels = h.labels(vec![wheel], scene_view::show);
+    let (_, bounds) = labels.iter().find(|(text, _)| text == "1.2×").unwrap();
+    assert!(
+        bounds
+            .center()
+            .distance(h.state.scene_view.rect.unwrap().center())
+            < 2.0
+    );
+    h.time += 1.0;
+    assert!(
+        h.labels(vec![], scene_view::show)
+            .iter()
+            .any(|(text, _)| text == "1.2×")
+    );
+    h.time += 1.0;
+    assert!(
+        !h.labels(vec![], scene_view::show)
+            .iter()
+            .any(|(text, _)| text == "1.2×")
+    );
+}
+
+#[test]
+fn scene_flight_wheel_changes_speed_without_zoom_even_after_release() {
+    let (mut h, mut dock, _) = play_beside_scene();
+    let point = h.state.scene_view.rect.unwrap().center();
+    let revision = h.scene().revision();
+    let before = h.state.camera;
+    full_frame(
+        &mut h,
+        &mut dock,
+        vec![
+            Event::PointerMoved(point),
+            button(point, PointerButton::Secondary, true),
+        ],
+    );
+    let wheel = |y| Event::MouseWheel {
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, y),
+        modifiers: Modifiers::NONE,
+    };
+    full_frame(&mut h, &mut dock, vec![wheel(1.0)]);
+    assert!(h.state.camera.speed < before.speed);
+    full_frame(&mut h, &mut dock, vec![wheel(1000.0)]);
+    assert_eq!(
+        h.state.camera.speed,
+        *crate::viewport::camera::SPEED.start()
+    );
+    full_frame(
+        &mut h,
+        &mut dock,
+        vec![button(point, PointerButton::Secondary, false)],
+    );
+    full_frame(&mut h, &mut dock, Vec::new());
+    assert_eq!(h.state.camera.distance, before.distance);
+    assert_eq!(h.scene().revision(), revision);
+}
+
+#[test]
 fn scene_scroll_modes_and_native_gestures() {
     use crate::gestures::ScrollNavigation as Mode;
     use egui::MouseWheelUnit as Unit;
@@ -4275,8 +4345,17 @@ fn material_preview_without_a_selected_asset_shows_a_hint_instead_of_an_old_imag
     assert!(labels.iter().all(|(text, _)| text != hint), "{labels:?}");
 }
 
-fn create_panel(ui: &mut egui::Ui, state: &mut EditorState) {
-    crate::ui::project_panel::create_menu(ui, state, String::new());
+#[test]
+fn scene_camera_button_opens_editor_controls_on_the_right() {
+    let mut h = Harness::new();
+    let labels = h.labels(Vec::new(), scene_view::show);
+    let button = labels.iter().find(|(name, _)| name == "Camera").unwrap().1;
+    assert!(button.center().x > SCREEN.center().x);
+    h.click(button.center(), scene_view::show);
+    let labels = h.labels(Vec::new(), scene_view::show);
+    for field in ["Speed", "FOV", "Post Process", "None"] {
+        assert!(labels.iter().any(|(text, _)| text == field), "{field}");
+    }
 }
 
 #[test]
@@ -4305,14 +4384,23 @@ fn scene_overlays_toggle_independently_without_reopening_the_menu() {
 #[test]
 fn create_menu_opens_material_and_shader_items_without_a_second_create_level() {
     let mut harness = Harness::new();
-    let labels = harness.labels(Vec::new(), create_panel);
+    let labels = project_panel_frame(&mut harness, Vec::new());
+    let root = last_position_of(&labels, "Assets");
+    for event in [
+        Event::PointerMoved(root),
+        button(root, PointerButton::Secondary, true),
+        button(root, PointerButton::Secondary, false),
+    ] {
+        project_panel_frame(&mut harness, vec![event]);
+    }
+    let labels = harness.labels(Vec::new(), project_panel::show);
     let button = labels
         .iter()
         .find(|(text, _)| text == "Create")
         .map(|(_, rect)| rect.center())
         .expect("кнопка Create в шапке");
-    harness.click(button, create_panel);
-    let labels = harness.labels(Vec::new(), create_panel);
+    harness.click(button, project_panel::show);
+    let labels = harness.labels(Vec::new(), project_panel::show);
     let count = |name: &str| labels.iter().filter(|(text, _)| text == name).count();
     assert_eq!(count("Create"), 1, "{labels:?}");
     assert_eq!(count("Material"), 1, "{labels:?}");

@@ -84,6 +84,9 @@ layout(set = 0, binding = 8) uniform texture2D ao_image;
 #endif
 
 #ifndef TERRAIN
+#ifdef BINDLESS
+// BINDLESS_MATERIAL_SHARED
+#else
 layout(set = 1, binding = 0) uniform MaterialUniforms {
     vec4 base_color;
     vec4 parameters;
@@ -104,7 +107,6 @@ layout(set = 1, binding = 7) uniform UserMaterialUniforms {
     vec4 values[16];
     vec4 uv_scales[2];
 } rve_user;
-float rve_texture_scale(int slot) { return rve_user.uv_scales[slot / 4][slot % 4]; }
 layout(set = 1, binding = 8) uniform texture2D rve_user_texture0;
 layout(set = 1, binding = 9) uniform texture2D rve_user_texture1;
 layout(set = 1, binding = 10) uniform texture2D rve_user_texture2;
@@ -119,6 +121,35 @@ layout(set = 1, binding = 15) uniform texture2D rve_lit_height_texture;
 #endif
 layout(set = 1, binding = 16) uniform texture2D roughness_texture;
 layout(set = 1, binding = 17) uniform texture2D metallic_texture;
+#define RVE_MATERIAL material
+#define RVE_USER_VALUES rve_user.values
+#define RVE_UV_SCALES rve_user.uv_scales
+#define RVE_TEXTURE texture2D
+#define RVE_SAMPLE(map, uv, bias) texture(sampler2D(map, material_sampler), uv, bias)
+#define RVE_SAMPLE_LOD(map, uv, level) textureLod(sampler2D(map, material_sampler), uv, level)
+#define RVE_SAMPLE_GRAD(map, uv, grad_x, grad_y) textureGrad(sampler2D(map, material_sampler), uv, grad_x, grad_y)
+#define RVE_TEXTURE_SIZE(map) vec2(textureSize(map, 0))
+#define RVE_BASE_COLOR_TEXTURE base_color_texture
+#define RVE_METALLIC_ROUGHNESS_TEXTURE metallic_roughness_texture
+#define RVE_NORMAL_TEXTURE normal_texture
+#define RVE_EMISSIVE_TEXTURE emissive_texture
+#define RVE_OCCLUSION_TEXTURE occlusion_texture
+#define RVE_ROUGHNESS_TEXTURE roughness_texture
+#define RVE_METALLIC_TEXTURE metallic_texture
+#define RVE_USER_TEXTURE0 rve_user_texture0
+#define RVE_USER_TEXTURE1 rve_user_texture1
+#define RVE_USER_TEXTURE2 rve_user_texture2
+#define RVE_USER_TEXTURE3 rve_user_texture3
+#define RVE_USER_TEXTURE4 rve_user_texture4
+#define RVE_USER_TEXTURE5 rve_user_texture5
+#define RVE_USER_TEXTURE6 rve_user_texture6
+#ifdef CUSTOM_SURFACE
+#define RVE_USER_TEXTURE7 rve_user_texture7
+#else
+#define RVE_USER_TEXTURE7 rve_lit_height_texture
+#endif
+#endif
+float rve_texture_scale(int slot) { return RVE_UV_SCALES[slot / 4][slot % 4]; }
 #else
 layout(set = 1, binding = 0) uniform utexture2DArray terrain_chunk_heights;
 layout(set = 1, binding = 1) uniform texture2DArray terrain_chunk_normals;
@@ -185,7 +216,7 @@ layout(push_constant) uniform TerrainPushConstants {
     vec4 origin_cell_size;
     vec4 height_lod_camera_shadow;
 } terrain_push;
-#elif !defined(BILLBOARD_TRANSITION) // which reads the push block of foliage
+#elif !defined(BILLBOARD_TRANSITION) && !(defined(FOLIAGE) && defined(BINDLESS)) // which read the push block of foliage
 // params.x — уровень LOD для отладочного вида; одинаков у всех экземпляров вызова.
 layout(push_constant) uniform PushConstants {
     uvec4 params;
@@ -290,7 +321,7 @@ vec3 leaf_direct(
     float through = clamp(-dot(view, safe_normalize(light + 0.3 * normal, light)), 0.0, 1.0);
     float brightest = max(max(diffuse_color.r, diffuse_color.g), max(diffuse_color.b, 1e-4));
     vec3 transmitted = diffuse_color * diffuse_color
-        * (material.tree_parameters.z * through * through * through / brightest);
+        * (RVE_MATERIAL.tree_parameters.z * through * through * through / brightest);
     return diffuse_color * (wrapped * wrapped) + transmitted
         + specular * (LEAF_SPECULAR * max(normal_dot_light, 0.0) * PI);
 }
@@ -324,7 +355,7 @@ vec3 direct_brdf(
     vec3 specular = distribution * visibility * fresnel;
     vec3 substrate = (diffuse + specular) * normal_dot_light * PI;
 #ifdef TREE
-    if (material.tree_parameters.x > 0.5) {
+    if (RVE_MATERIAL.tree_parameters.x > 0.5) {
         substrate = leaf_direct(light, normal, view, diffuse_color, specular);
     }
 #endif
@@ -994,14 +1025,14 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
         : safe_normalize(frame.camera_position.xyz - in_world_position, n);
     float facing = min(abs(dot(view, n)), 1.0);
     vec2 travel = vec2(dot(view, t), -dot(view, b))
-        * (material.emissive.w * smoothstep(0.0, 0.12, facing) / max(facing, 0.20));
+        * (RVE_MATERIAL.emissive.w * smoothstep(0.0, 0.12, facing) / max(facing, 0.20));
     if (dot(travel, travel) < 1e-14) return in_uv;
 
     int layers = int(mix(32.0, 8.0, facing));
     float layer_step = 1.0 / float(layers);
     float height_tiling = rve_texture_scale(7);
     vec2 height_grad_x = grad_x * height_tiling, height_grad_y = grad_y * height_tiling;
-    float prev_gap = textureGrad(sampler2D(rve_lit_height_texture, material_sampler),
+    float prev_gap = RVE_SAMPLE_GRAD(RVE_USER_TEXTURE7,
         in_uv * height_tiling, height_grad_x, height_grad_y).r - 1.0;
     if (prev_gap >= 0.0) return in_uv;
     // First ray/height crossing: refine between the last two layers. Explicit
@@ -1009,8 +1040,8 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
     for (int i = 1; i <= layers; ++i) {
         float depth = min(float(i) * layer_step, 1.0);
         vec2 uv = in_uv - travel * depth;
-        float gap = depth - (1.0 - textureGrad(sampler2D(rve_lit_height_texture,
-            material_sampler), uv * height_tiling, height_grad_x, height_grad_y).r);
+        float gap = depth - (1.0 - RVE_SAMPLE_GRAD(RVE_USER_TEXTURE7,
+            uv * height_tiling, height_grad_x, height_grad_y).r);
         if (gap >= 0.0) {
             float weight = clamp(-prev_gap / max(gap - prev_gap, 1e-8), 0.0, 1.0);
             return in_uv - travel * ((float(i - 1) + weight) * layer_step);
@@ -1021,21 +1052,21 @@ vec2 rve_parallax_uv(vec2 grad_x, vec2 grad_y) {
 }
 #endif
 
-vec4 rve_lit_sample(texture2D map, vec2 uv, vec2 grad_x, vec2 grad_y, int slot) {
+vec4 rve_lit_sample(RVE_TEXTURE map, vec2 uv, vec2 grad_x, vec2 grad_y, int slot) {
 #ifndef CUSTOM_SURFACE
     float tiling = rve_texture_scale(slot);
     uv *= tiling;
-    if (material.emissive.w > 0.0) {
-        return textureGrad(sampler2D(map, material_sampler), uv, grad_x * tiling, grad_y * tiling);
+    if (RVE_MATERIAL.emissive.w > 0.0) {
+        return RVE_SAMPLE_GRAD(map, uv, grad_x * tiling, grad_y * tiling);
     }
 #endif
     // Keep the old implicit-LOD path for legacy materials and user surface shaders.
-    return texture(sampler2D(map, material_sampler), uv, frame.render_params.z);
+    return RVE_SAMPLE(map, uv, frame.render_params.z);
 }
 #ifndef CUSTOM_SURFACE
 // Shared with height-aware shading effects: sample the same displaced UV at the
 // height texture's frequency, including when parallax itself is switched off.
-vec4 rve_lit_sample(texture2D height_map, vec2 uv, vec2 grad_x, vec2 grad_y) {
+vec4 rve_lit_sample(RVE_TEXTURE height_map, vec2 uv, vec2 grad_x, vec2 grad_y) {
     return rve_lit_sample(height_map, uv, grad_x, grad_y, 7);
 }
 #endif
@@ -1045,17 +1076,17 @@ vec4 rve_lit_sample(texture2D height_map, vec2 uv, vec2 grad_x, vec2 grad_y) {
 // Nearest-texel albedo without a second sampler: UV snaps to the texel centre, and the mip level
 // comes from the smooth UV. An explicit level also avoids anisotropic blending of neighbours.
 vec4 tree_base_sample(vec2 uv, vec2 grad_x, vec2 grad_y) {
-    if (material.tree_parameters.y < 0.5) {
-        return rve_lit_sample(base_color_texture, uv, grad_x, grad_y, 0);
+    if (RVE_MATERIAL.tree_parameters.y < 0.5) {
+        return rve_lit_sample(RVE_BASE_COLOR_TEXTURE, uv, grad_x, grad_y, 0);
     }
     float tiling = rve_texture_scale(0);
-    vec2 size = vec2(textureSize(base_color_texture, 0));
+    vec2 size = RVE_TEXTURE_SIZE(RVE_BASE_COLOR_TEXTURE);
     vec2 texel_x = dFdx(in_uv) * tiling * size;
     vec2 texel_y = dFdy(in_uv) * tiling * size;
     float footprint = max(max(dot(texel_x, texel_x), dot(texel_y, texel_y)), 1e-12);
     float level = max(0.5 * log2(footprint) + frame.render_params.z, 0.0);
     vec2 snapped = (floor(uv * tiling * size) + vec2(0.5)) / size;
-    return textureLod(sampler2D(base_color_texture, material_sampler), snapped, level);
+    return RVE_SAMPLE_LOD(RVE_BASE_COLOR_TEXTURE, snapped, level);
 }
 #endif
 
@@ -1066,7 +1097,7 @@ Surface rve_default_surface() {
     vec2 uv = in_uv;
     vec2 grad_x = vec2(0.0), grad_y = vec2(0.0);
 #ifndef CUSTOM_SURFACE
-    if (material.emissive.w > 0.0) {
+    if (RVE_MATERIAL.emissive.w > 0.0) {
         float mip_scale = exp2(frame.render_params.z);
         grad_x = dFdx(in_uv) * mip_scale;
         grad_y = dFdy(in_uv) * mip_scale;
@@ -1076,19 +1107,19 @@ Surface rve_default_surface() {
 #ifdef TREE
     vec4 base_sample = tree_base_sample(uv, grad_x, grad_y);
 #else
-    vec4 base_sample = rve_lit_sample(base_color_texture, uv, grad_x, grad_y, 0);
+    vec4 base_sample = rve_lit_sample(RVE_BASE_COLOR_TEXTURE, uv, grad_x, grad_y, 0);
 #endif
-    vec4 metallic_roughness_sample = rve_lit_sample(metallic_roughness_texture, uv, grad_x, grad_y, 1);
-    float roughness_sample = rve_lit_sample(roughness_texture, uv, grad_x, grad_y, 5).r;
-    float metallic_sample = rve_lit_sample(metallic_texture, uv, grad_x, grad_y, 6).r;
-    vec3 normal_sample = rve_lit_sample(normal_texture, uv, grad_x, grad_y, 2).rgb;
-    vec3 emissive_sample = rve_lit_sample(emissive_texture, uv, grad_x, grad_y, 3).rgb;
-    float occlusion = rve_lit_sample(occlusion_texture, uv, grad_x, grad_y, 4).r;
+    vec4 metallic_roughness_sample = rve_lit_sample(RVE_METALLIC_ROUGHNESS_TEXTURE, uv, grad_x, grad_y, 1);
+    float roughness_sample = rve_lit_sample(RVE_ROUGHNESS_TEXTURE, uv, grad_x, grad_y, 5).r;
+    float metallic_sample = rve_lit_sample(RVE_METALLIC_TEXTURE, uv, grad_x, grad_y, 6).r;
+    vec3 normal_sample = rve_lit_sample(RVE_NORMAL_TEXTURE, uv, grad_x, grad_y, 2).rgb;
+    vec3 emissive_sample = rve_lit_sample(RVE_EMISSIVE_TEXTURE, uv, grad_x, grad_y, 3).rgb;
+    float occlusion = rve_lit_sample(RVE_OCCLUSION_TEXTURE, uv, grad_x, grad_y, 4).r;
     vec3 geometric_normal = safe_normalize(in_normal, vec3(0.0, 0.0, 1.0));
     vec3 normal = geometric_normal;
-    if (material.parameters.w > 0.5) {
+    if (RVE_MATERIAL.parameters.w > 0.5) {
         vec3 tangent_normal = normal_sample * 2.0 - 1.0;
-        tangent_normal.xy *= material.parameters.z;
+        tangent_normal.xy *= RVE_MATERIAL.parameters.z;
         normal = rve_perturb_normal(tangent_normal);
     } else if (!gl_FrontFacing) {
         normal = -normal;
@@ -1108,21 +1139,21 @@ Surface rve_default_surface() {
 #ifdef BILLBOARD_TRANSITION
     if (!billboard_back)
 #endif
-    if (material.tree_parameters.x > 0.5 && !gl_FrontFacing) {
+    if (RVE_MATERIAL.tree_parameters.x > 0.5 && !gl_FrontFacing) {
         normal = -normal;
         geometric_normal = -geometric_normal;
     }
 #endif
     Surface result;
     result.uv = uv;
-    result.albedo = base_sample.rgb * material.base_color.rgb * in_color;
+    result.albedo = base_sample.rgb * RVE_MATERIAL.base_color.rgb * in_color;
 #ifdef RVE_LIT_WATER_FILM
-    float fill = in_instance_film.x >= 1.0 ? in_instance_film.x - 1.0 : material.film_parameters.x;
+    float fill = in_instance_film.x >= 1.0 ? in_instance_film.x - 1.0 : RVE_MATERIAL.film_parameters.x;
     result.water_coverage = fill;
     // Exactly dry/full and no-map materials take no extra texture sample. R = elevation,
     // the opposite of POM ray depth. Sample the visible point, not the undisplaced UV.
-    if (fill > 0.0 && fill < 1.0 && material.film_parameters.y > 0.5) {
-        float height = clamp(rve_lit_sample(rve_lit_height_texture, uv, grad_x, grad_y).r, 0.0, 1.0);
+    if (fill > 0.0 && fill < 1.0 && RVE_MATERIAL.film_parameters.y > 0.5) {
+        float height = clamp(rve_lit_sample(RVE_USER_TEXTURE7, uv, grad_x, grad_y).r, 0.0, 1.0);
         const float band = 0.08;
         float start = height * (1.0 - band);
         result.water_coverage = smoothstep(start, start + band, fill);
@@ -1132,17 +1163,17 @@ Surface rve_default_surface() {
     }
 #endif
     result.position = in_world_position;
-    result.opacity = base_sample.a * material.alpha_parameters.x;
+    result.opacity = base_sample.a * RVE_MATERIAL.alpha_parameters.x;
     result.geometric_normal = geometric_normal;
     result.normal = normal;
     result.metallic = clamp(
-        material.parameters.x * metallic_roughness_sample.b * metallic_sample, 0.0, 1.0
+        RVE_MATERIAL.parameters.x * metallic_roughness_sample.b * metallic_sample, 0.0, 1.0
     );
     result.roughness = clamp(
-        material.parameters.y * metallic_roughness_sample.g * roughness_sample, 0.0, 1.0
+        RVE_MATERIAL.parameters.y * metallic_roughness_sample.g * roughness_sample, 0.0, 1.0
     );
-    result.occlusion = mix(1.0, occlusion, material.alpha_parameters.w);
-    result.emissive = material.emissive.rgb * emissive_sample;
+    result.occlusion = mix(1.0, occlusion, RVE_MATERIAL.alpha_parameters.w);
+    result.emissive = RVE_MATERIAL.emissive.rgb * emissive_sample;
     return result;
 #endif
 }
@@ -1181,10 +1212,10 @@ void main() {
 #endif
     float surface_alpha = surface_data.opacity;
 #ifdef FOLIAGE_MESH
-    if (material.alpha_parameters.z > 0.5 && material.alpha_parameters.z < 1.5 && surface_alpha < material.alpha_parameters.y) discard;
+    if (RVE_MATERIAL.alpha_parameters.z > 0.5 && RVE_MATERIAL.alpha_parameters.z < 1.5 && surface_alpha < RVE_MATERIAL.alpha_parameters.y) discard;
 #endif
 #ifdef ALPHA_MASK
-    if (surface_alpha < material.alpha_parameters.y) {
+    if (surface_alpha < RVE_MATERIAL.alpha_parameters.y) {
         discard;
     }
     float output_alpha = 1.0;
@@ -1213,7 +1244,7 @@ void main() {
     vec3 view = safe_normalize(frame.camera_position.xyz - in_world_position, geometric_normal);
     float normal_dot_view = max(dot(normal, view), 1e-4);
 #ifdef TREE
-    if (material.tree_parameters.x > 0.5) {
+    if (RVE_MATERIAL.tree_parameters.x > 0.5) {
         normal_dot_view = max(abs(dot(normal, view)), LEAF_MIN_FACING);
     }
 #endif
@@ -1226,7 +1257,7 @@ void main() {
         coat_normal = safe_normalize(mix(normal, geometric_normal, 0.75), geometric_normal);
         ripple_normal = coat_normal;
         float strength = in_instance_film.y >= 1.0
-            ? in_instance_film.y - 1.0 : material.film_parameters.z;
+            ? in_instance_film.y - 1.0 : RVE_MATERIAL.film_parameters.z;
         if (strength > 0.0) {
             float amount = coverage * strength * mix(0.5, 1.0, strength);
             ripple_normal = water_ripple_normal(coat_normal, amount, position_dx, position_dy);
@@ -1242,6 +1273,9 @@ void main() {
             * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
 #elif defined(BILLBOARD_TRANSITION)
         vec3 color = lod_color(uint(card_push.list_offset >= FAR_RANGE))
+            * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
+#elif defined(FOLIAGE) && defined(BINDLESS)
+        vec3 color = lod_color(card_push.pass_index)
             * (0.2 + 0.8 * max(dot(normal, directional_light), 0.0));
 #else
         vec3 color = lod_color(push_constants.params.x)
@@ -1389,7 +1423,7 @@ void main() {
     vec3 indirect_diffuse = irradiance * diffuse_color / PI;
     vec3 indirect_specular = prefiltered * (f0 * brdf.x + brdf.y);
 #ifdef TREE
-    if (material.tree_parameters.x > 0.5) {
+    if (RVE_MATERIAL.tree_parameters.x > 0.5) {
         indirect_specular *= LEAF_SPECULAR;
     }
 #endif

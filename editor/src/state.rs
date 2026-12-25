@@ -294,6 +294,11 @@ pub struct EditorState {
     pub space: GizmoSpace,
     pub snap: SnapSettings,
     pub camera: EditorCamera,
+    pub scene_post_path: Option<String>,
+    pub scene_post: engine_scene::PostProcessSettings,
+    pub scene_post_search: String,
+    pub speed_scroll: bool,
+    pub speed_until: f64,
     /// Команды numpad для камеры Scene, ожидающие применения в начале кадра.
     pub view_commands: Vec<ViewCommand>,
     pub scroll_navigation: crate::gestures::ScrollNavigation,
@@ -397,6 +402,7 @@ pub struct EditorState {
     pub icons: IconCache,
     pub viewport_texture: Option<egui::TextureId>,
     pub scene_view: SceneViewInfo,
+    pub(crate) pending_pick: Option<crate::ui::scene_view::ScenePick>,
     pub(crate) scene_pick_lod:
         std::collections::HashMap<String, crate::viewport::render::ScenePickLod>,
     pub(crate) scene_material_drag: Option<SceneMaterialDrag>,
@@ -498,6 +504,11 @@ impl EditorState {
             space: GizmoSpace::Global,
             snap: SnapSettings::default(),
             camera: EditorCamera::default(),
+            scene_post_path: None,
+            scene_post: Default::default(),
+            scene_post_search: String::new(),
+            speed_scroll: false,
+            speed_until: 0.0,
             view_commands: Vec::new(),
             scroll_navigation: Default::default(),
             last_wheel_trackpad: false,
@@ -565,6 +576,7 @@ impl EditorState {
             icons: IconCache::default(),
             viewport_texture: None,
             placement_preview_bounds: None,
+            pending_pick: None,
             scene_pick_lod: Default::default(),
             scene_material_drag: None,
             placement_preview: None,
@@ -936,9 +948,16 @@ impl EditorState {
             self.log.error("Назначьте камере ресурс .camerasettings");
             return;
         };
-        let Some(mut settings) = self.camera_settings_for(id) else {
-            self.log.error(format!("камера {id:?} не найдена в мире"));
-            return;
+        // The world projection can include a per-camera far plane. Never write it to a shared asset.
+        let Some(project) = &self.project else { return };
+        let mut settings = match project.read_text(path.as_str()).and_then(|source| {
+            CameraSettings::parse(path.as_str(), &source).map_err(|error| error.to_string())
+        }) {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.log.error(error);
+                return;
+            }
         };
         settings.render.anti_aliasing = anti_aliasing;
         self.save_camera_settings(&path, settings);
@@ -976,7 +995,7 @@ impl EditorState {
             .unwrap_or_default();
         if let Some(world) = self.world_mut() {
             for handle in handles {
-                let _ = world.set_camera_settings(handle, settings);
+                let _ = world.set_camera_asset_settings(handle, settings);
             }
         }
         self.log.info(format!("Сохранены настройки камеры {path}"));
@@ -1583,6 +1602,12 @@ settings = "/cameras/problem.camerasettings"
                 Some(VirtualPath::parse("/cameras/valid.camerasettings").unwrap()),
             )
         });
+        state.edit_scene(|scene| {
+            scene.edit_object("camera-a", None, |object| {
+                object.camera.as_mut().unwrap().far = Some(75.0);
+                Ok(())
+            })
+        });
         state.set_camera_anti_aliasing("camera-a", AntiAliasing::Taa);
 
         let settings = CameraSettings::parse(
@@ -1591,6 +1616,23 @@ settings = "/cameras/problem.camerasettings"
         )
         .unwrap();
         assert_eq!(settings.render.anti_aliasing, AntiAliasing::Taa);
+        assert_eq!(settings.projection.far, 250.0);
+        assert_eq!(
+            state
+                .camera_settings_for("camera-a")
+                .unwrap()
+                .projection
+                .far,
+            75.0
+        );
+        assert_eq!(
+            state
+                .camera_settings_for("camera-b")
+                .unwrap()
+                .projection
+                .far,
+            250.0
+        );
         assert_eq!(
             state
                 .camera_settings_for("camera-a")
