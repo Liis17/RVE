@@ -77,7 +77,7 @@ pub enum NavError {
 | `StartOffMesh` | No surface under `from` within the baked agent height |
 | `SearchLimit` | The search visited 65,536 polygons without an answer |
 | `PathTooLong` | The path needs more than 256 points |
-| `InvalidPoint` | A coordinate is not finite |
+| `InvalidPoint` | A coordinate is not finite. The host checks both points before looking for a mesh |
 
 Implements `std::error::Error` and `Display`.
 

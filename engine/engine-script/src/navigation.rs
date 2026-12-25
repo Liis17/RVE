@@ -45,6 +45,9 @@ impl ScriptTransaction {
     /// Ищет путь по сетке текущей сцены. При создании скриптов новой сцены действует ещё прежняя
     /// сетка, поэтому до `on_start` запрос недоступен.
     pub(crate) fn find_path(&self, from: Vec3, to: Vec3) -> Result<PathResult, NavFailure> {
+        if !from.is_finite() || !to.is_finite() {
+            return Err(NavFailure::Path(PathError::InvalidPoint));
+        }
         let graph = self
             .writable()
             .then(|| self.navigation())

@@ -62,6 +62,10 @@ impl Script for NavProbe {
         let origin = rve_sdk::Vec3::ZERO;
         let invalid = rve_sdk::Vec3::new(f32::NAN, 0.0, 0.0);
         assert_eq!(
+            ctx.navigation().find_path(origin, invalid),
+            Err(NavError::InvalidPoint)
+        );
+        assert_eq!(
             ctx.navigation().find_path(invalid, origin),
             Err(NavError::InvalidPoint)
         );
