@@ -115,6 +115,7 @@ struct IslandSolver {
 }
 
 struct IslandWork {
+    warm: bool,
     order: usize,
     constraint_count: usize,
     solver: IslandSolver,
@@ -252,8 +253,10 @@ impl IslandSolver {
         index
     }
 
-    fn solve(&mut self) {
-        self.warm_start();
+    fn solve(&mut self, warm: bool) {
+        if warm {
+            self.warm_start();
+        }
         for _ in 0..SOLVER_ITERATIONS {
             // Контакты решаются последними: соединение не должно оставить скорость сквозь опору.
             for joint in &mut self.joints {
@@ -413,6 +416,7 @@ pub(crate) fn solve(
     islands: &[Island],
     threads: NonZeroUsize,
     parallel_min_constraints: usize,
+    warm: bool,
 ) -> bool {
     let SolverState {
         bodies,
@@ -433,6 +437,7 @@ pub(crate) fn solve(
         }
         total_constraints += constraint_count;
         work.push(IslandWork {
+            warm,
             order,
             constraint_count,
             solver,
@@ -484,7 +489,7 @@ pub(crate) fn solve(
         }
     } else {
         for work in &mut work {
-            work.solver.solve();
+            work.solver.solve(work.warm);
         }
         for work in work {
             work.solver.write_back(bodies, pairs, joints);
@@ -502,7 +507,7 @@ pub(crate) fn solve(
 
 fn solve_worker(mut work: Vec<IslandWork>) -> Vec<IslandWork> {
     for task in &mut work {
-        task.solver.solve();
+        task.solver.solve(task.warm);
     }
     work
 }

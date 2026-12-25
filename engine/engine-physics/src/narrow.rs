@@ -1209,7 +1209,7 @@ fn invert_manifold(mut manifold: ContactManifold) -> ContactManifold {
     manifold
 }
 
-fn single_contact(
+pub(crate) fn single_contact(
     normal: Vec3,
     point_a: Vec3,
     point_b: Vec3,

@@ -1127,6 +1127,7 @@ mod tests {
                     mass: 0.0,
                     linear_damping: 0.0,
                     angular_damping: 0.0,
+                    ccd: Default::default(),
                     gravity_scale: 1.0,
                     lock_rotation: false,
                 }],

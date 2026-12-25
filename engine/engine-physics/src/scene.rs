@@ -808,6 +808,7 @@ fn apply_rigid_body(desc: &mut BodyDesc, component: Option<RigidBodyComponent>) 
         desc.mass = component.mass;
         desc.linear_damping = component.linear_damping;
         desc.angular_damping = component.angular_damping;
+        desc.ccd = component.ccd;
         desc.gravity_scale = component.gravity_scale;
         desc.lock_rotation = component.lock_rotation;
     }
@@ -1556,6 +1557,7 @@ mod tests {
             mass: 1.0,
             linear_damping: 0.0,
             angular_damping: 0.0,
+            ccd: Default::default(),
             gravity_scale: 1.0,
             lock_rotation: false,
         }
