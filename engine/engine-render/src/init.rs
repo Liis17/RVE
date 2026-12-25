@@ -538,7 +538,15 @@ impl Renderer {
             .iter()
             .map(|name| name.as_ptr())
             .collect::<Vec<_>>();
+        // SAFETY: the selected physical device belongs to this instance.
+        let bc = unsafe {
+            self.instance()?
+                .get_physical_device_features(self.physical_device)
+        }
+        .texture_compression_bc
+            != 0;
         let features = vk::PhysicalDeviceFeatures::default()
+            .texture_compression_bc(bc)
             .tessellation_shader(self.capabilities.tessellation_shader)
             .fill_mode_non_solid(self.capabilities.wireframe)
             .shader_storage_image_extended_formats(true)
