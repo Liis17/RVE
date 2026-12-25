@@ -13,6 +13,7 @@ fbx = ["dep:meshopt", "dep:toml", "dep:log", "dep:serde", "dep:bevy_mikktspace",
 gltf = ["dep:meshopt", "dep:toml", "dep:log", "dep:base64", "dep:bevy_mikktspace", "dep:glam", "dep:gltf", "dep:serde", "dep:serde_json", "dep:zune-jpeg"]
 
 [dependencies]
+blake3.workspace = true
 bcdec_rs = "=0.2.1"
 meshopt = { version = "=0.7.0", optional = true }
 toml = { workspace = true, optional = true }

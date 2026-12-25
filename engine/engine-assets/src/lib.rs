@@ -113,6 +113,8 @@ pub enum ModelAlphaMode {
 /// Линейные факторы, двусторонность и индексы текстур материала модели.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelMaterial {
+    /// Manifest indices in lit::SLOTS order for prepared graphical releases only.
+    pub lit_slots: [Option<usize>; 5],
     pub base_color: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
@@ -139,6 +141,7 @@ pub struct ModelMaterial {
 impl Default for ModelMaterial {
     fn default() -> Self {
         Self {
+            lit_slots: [None; 5],
             base_color: [1.0; 3],
             metallic: 0.0,
             roughness: 1.0,
@@ -2272,6 +2275,7 @@ impl ModelMaterialLoader<'_> {
             }
         };
         Ok(ModelMaterial {
+            lit_slots: [None; 5],
             base_color: recipe.base_color,
             metallic: recipe.metallic,
             roughness: recipe.roughness,

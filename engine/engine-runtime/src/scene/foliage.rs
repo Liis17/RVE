@@ -41,6 +41,20 @@ fn prepare_type(
         material_assets: std::mem::take(&mut set.material_assets),
         normal_scene_paths: std::mem::take(&mut set.normal_scene_paths),
     };
+    // Billboard baking needs the original RGBA, even for a mesh shared with the scene.
+    let original = ty
+        .model
+        .as_deref()
+        .and_then(|s| VirtualPath::parse(s).ok())
+        .filter(|_| ty.has_billboards())
+        .filter(|p| {
+            assets.models.get(p.as_str()).is_some_and(|m| {
+                m.meshes
+                    .iter()
+                    .any(|part| part.material.lit_slots.iter().any(Option::is_some))
+            })
+        })
+        .and_then(|p| assets.models.remove_entry(p.as_str()));
     let result = engine_scene_render::foliage::prepare_type(
         ty,
         &mut assets,
@@ -53,6 +67,9 @@ fn prepare_type(
             .then(|| bake_billboard(ty, &assets))
             .flatten()
     });
+    if let Some((path, model)) = original {
+        assets.models.insert(path, model);
+    }
     set.models = assets.models;
     set.textures = assets.textures;
     set.material_assets = assets.material_assets;

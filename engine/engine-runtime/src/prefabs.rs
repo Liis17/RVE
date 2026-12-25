@@ -207,6 +207,10 @@ pub(crate) trait GpuResources {
         color_space: TextureColorSpace,
         role: TextureRole,
     ) -> Result<Self::Texture, RenderError>;
+    fn create_lit(
+        &mut self,
+        t: &engine_assets::lit::LitTexture,
+    ) -> Result<Self::Texture, RenderError>;
     /// Normal map из mip-цепочки, построенной при подготовке префаба.
     fn create_texture_from_chain(
         &mut self,
@@ -255,6 +259,12 @@ impl GpuResources for Renderer {
         )
     }
 
+    fn create_lit(
+        &mut self,
+        t: &engine_assets::lit::LitTexture,
+    ) -> Result<Self::Texture, RenderError> {
+        self.create_lit_texture(t)
+    }
     fn create_texture_from_chain(
         &mut self,
         chain: &NormalMipChain,
@@ -328,6 +338,7 @@ impl GpuResources for Renderer {
 /// Ключ GPU-текстуры: текстура модели по индексу или текстура сцены по пути.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum TextureKey {
+    Cooked([u8; 32]),
     Model {
         model: String,
         index: usize,
@@ -723,6 +734,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             base_color: self.acquire_slot(
                 gpu,
                 sources,
+                Some(engine_assets::lit::SLOTS[0]),
                 resolved.base_color_texture.as_ref(),
                 TextureColorSpace::Srgb,
                 TextureRole::Color,
@@ -731,6 +743,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             metallic_roughness: self.acquire_slot(
                 gpu,
                 sources,
+                Some(engine_assets::lit::SLOTS[1]),
                 resolved.metallic_roughness_texture.as_ref(),
                 TextureColorSpace::Linear,
                 TextureRole::Color,
@@ -739,6 +752,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             normal: self.acquire_slot(
                 gpu,
                 sources,
+                Some(engine_assets::lit::SLOTS[2]),
                 resolved.normal_texture.as_ref(),
                 TextureColorSpace::Linear,
                 normal_texture_role(resolved),
@@ -747,6 +761,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             emissive: self.acquire_slot(
                 gpu,
                 sources,
+                Some(engine_assets::lit::SLOTS[3]),
                 resolved.emissive_texture.as_ref(),
                 TextureColorSpace::Srgb,
                 TextureRole::Color,
@@ -755,6 +770,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             occlusion: self.acquire_slot(
                 gpu,
                 sources,
+                Some(engine_assets::lit::SLOTS[4]),
                 resolved.occlusion_texture.as_ref(),
                 TextureColorSpace::Linear,
                 TextureRole::Color,
@@ -763,6 +779,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             roughness: self.acquire_slot(
                 gpu,
                 sources,
+                None,
                 resolved.roughness_texture.as_ref(),
                 TextureColorSpace::Linear,
                 TextureRole::Color,
@@ -771,6 +788,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             metallic: self.acquire_slot(
                 gpu,
                 sources,
+                None,
                 resolved.metallic_texture.as_ref(),
                 TextureColorSpace::Linear,
                 TextureRole::Color,
@@ -779,6 +797,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             height: self.acquire_slot(
                 gpu,
                 sources,
+                None,
                 available_height(resolved.height_texture.as_ref(), |path| {
                     sources.scene.contains_key(path)
                 }),
@@ -793,6 +812,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             user_textures[slot] = self.acquire_slot(
                 gpu,
                 sources,
+                None,
                 Some(&MaterialTextureSource::Scene(source.path.clone())),
                 source.color_space,
                 TextureRole::Color,
@@ -885,10 +905,12 @@ impl<G: GpuResources> PrefabGpu<G> {
         Ok(material)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn acquire_slot(
         &mut self,
         gpu: &mut G,
         sources: &TextureSources<'_>,
+        map: Option<engine_assets::lit::LitMap>,
         source: Option<&MaterialTextureSource>,
         color_space: TextureColorSpace,
         role: TextureRole,
@@ -897,7 +919,23 @@ impl<G: GpuResources> PrefabGpu<G> {
         let Some(source) = source else {
             return Ok(None);
         };
+        if let Some((hash, t)) = sources.chains.cooked.get(sources.model_path, source, map) {
+            let key = TextureKey::Cooked(hash);
+            let shared = match self.textures.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(v) => v.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => v.insert(SharedTexture {
+                    id: gpu.create_lit(t)?,
+                    refs: 0,
+                }),
+            };
+            shared.refs += 1;
+            keys.push(key);
+            return Ok(Some(shared.id));
+        }
         let (key, data) = match source {
+            MaterialTextureSource::Cooked(_) => {
+                return Err(RenderError::InvalidState("missing cooked Lit texture"));
+            }
             MaterialTextureSource::Model(index) => {
                 let data = sources.model.textures.get(*index).ok_or_else(|| {
                     RenderError::InvalidTexture(format!(
@@ -1510,6 +1548,7 @@ mod tests {
         materials_created: usize,
         texture_roles: Vec<TextureRole>,
         chains_created: usize,
+        cooked: usize,
         /// Карты roughness и metallic каждого созданного материала.
         lit_maps: Vec<(Option<u32>, Option<u32>)>,
         height_maps: Vec<(Option<u32>, f32, f32)>,
@@ -1547,6 +1586,11 @@ mod tests {
             Ok(self.id())
         }
 
+        fn create_lit(&mut self, _: &engine_assets::lit::LitTexture) -> Result<u32, RenderError> {
+            self.created += 1;
+            self.cooked += 1;
+            Ok(self.id())
+        }
         fn create_texture_from_chain(&mut self, _: &NormalMipChain) -> Result<u32, RenderError> {
             self.created += 1;
             self.chains_created += 1;
@@ -1632,6 +1676,7 @@ mod tests {
                     skin: None,
                     tree: None,
                     material: ModelMaterial {
+                        lit_slots: [None; 5],
                         base_color: [1.0; 3],
                         metallic: 0.0,
                         roughness: 1.0,
@@ -1959,6 +2004,45 @@ mod tests {
         assert!(gpu.live.is_empty());
     }
 
+    #[test]
+    fn cooked_maps_survive_retry_and_release_without_rgba() {
+        use engine_assets::lit::{LitMap, LitTexture};
+        let mut gpu = FakeGpu::default();
+        let mut state = PrefabGpu::default();
+        for generation in 1..=2 {
+            let mut m = model(1);
+            m.textures.clear();
+            let mat = &mut m.meshes[0].material;
+            mat.base_color_texture = None;
+            mat.lit_slots[1] = Some(0);
+            mat.lit_slots[4] = Some(1);
+            let load = token("prefabs/maps.rveprefab", generation);
+            let mut loaded = prefab(load.clone(), &[("m.fbx", m)], false);
+            let c = &mut Arc::get_mut(&mut loaded.material_assets)
+                .unwrap()
+                .normal_chains
+                .cooked;
+            for (i, map) in [LitMap::MetallicRoughness, LitMap::Occlusion]
+                .into_iter()
+                .enumerate()
+            {
+                c.insert_test_model(
+                    "m.fbx",
+                    i,
+                    LitTexture::new(map, 1, 1, vec![0; map.block()]).unwrap(),
+                );
+            }
+            state.submit(loaded);
+            assert!(matches!(
+                run_to_completion(&mut state, &mut gpu).as_slice(),
+                [PrefabReplyOf::Ready(_)]
+            ));
+            state.release(&mut gpu, &load);
+            assert!(gpu.live.is_empty());
+        }
+        assert_eq!(gpu.cooked, 4);
+        assert!(gpu.texture_roles.is_empty());
+    }
     #[test]
     fn one_png_in_normal_and_metallic_roughness_slots_makes_two_textures() {
         let mut gpu = FakeGpu::default();

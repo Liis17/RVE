@@ -1159,6 +1159,7 @@ dependencies = [
  "base64",
  "bcdec_rs",
  "bevy_mikktspace",
+ "blake3",
  "engine-files",
  "engine-pak",
  "engine-resources",
@@ -1387,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.66.2"
+version = "0.67.0"
 dependencies = [
  "crash-handler",
  "egui",

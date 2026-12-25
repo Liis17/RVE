@@ -1,5 +1,5 @@
 //! Canonical 2D KTX2 profile shared by the packer and player.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub enum LitMap {
     Base,
     Emissive,
@@ -222,6 +222,179 @@ impl LitTexture {
             }
         }
         out
+    }
+}
+
+use super::{
+    AssetError, Assets, Model, ModelAlphaMode, assemble_model, decode_prebuilt,
+    is_missing_texture_candidate,
+};
+use std::sync::atomic::AtomicBool;
+
+// One manifest per original file. Model parts share their material across AutoLOD levels.
+pub const SLOTS: [LitMap; 5] = [
+    LitMap::Base,
+    LitMap::MetallicRoughness,
+    LitMap::Normal,
+    LitMap::Emissive,
+    LitMap::Occlusion,
+];
+pub fn manifest_path(source: &str) -> String {
+    format!("/rve/lit/v1/{}.maps", source.trim_start_matches('/'))
+}
+pub fn payload_path(owner: &str, hash: &[u8; 32]) -> String {
+    format!(
+        "/rve/lit/v1/{owner}/{}.ktx2",
+        blake3::Hash::from_bytes(*hash)
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub part: u32,
+    pub map: LitMap,
+    pub blend: bool,
+    pub hash: [u8; 32],
+}
+impl Entry {
+    pub fn append(&self, bytes: &mut Vec<u8>) {
+        bytes.extend(self.part.to_le_bytes());
+        bytes.push(SLOTS.iter().position(|m| *m == self.map).unwrap() as u8);
+        bytes.push(self.blend as u8);
+        bytes.extend(self.hash)
+    }
+}
+
+pub struct Manifest {
+    pub owner: String,
+    pub entries: Vec<Entry>,
+}
+
+impl Assets {
+    pub fn lit_manifest(&self, source: &str) -> Result<Option<Manifest>, String> {
+        if !self
+            .resources
+            .as_ref()
+            .is_some_and(|r| matches!(r.source_mode(), engine_resources::SourceMode::Registry))
+        {
+            return Ok(None);
+        }
+        let name = manifest_path(source);
+        let path = self.resolve(&name).map_err(|e| e.to_string())?;
+        let bytes = match self.read_asset(&name, &path) {
+            Ok(b) => b,
+            Err(e) if is_missing_texture_candidate(&e) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let bad = || format!("invalid Lit table {name}");
+        let end = bytes.iter().position(|b| *b == 0).ok_or_else(bad)?;
+        let (owner, records) = (&bytes[..end], &bytes[end + 1..]);
+        let owner = std::str::from_utf8(owner).map_err(|_| bad())?;
+        if owner.is_empty()
+            || owner.contains(['/', ':', '\\'])
+            || records.is_empty()
+            || !records.len().is_multiple_of(38)
+        {
+            return Err(bad());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for row in records.as_chunks::<38>().0 {
+            let part = word(row, 0);
+            let map = *SLOTS.get(row[4] as usize).ok_or_else(bad)?;
+            if row[5] > 1 || !seen.insert((part, map)) {
+                return Err(bad());
+            }
+            entries.push(Entry {
+                part,
+                map,
+                blend: row[5] != 0,
+                hash: row[6..].try_into().unwrap(),
+            })
+        }
+        Ok(Some(Manifest {
+            owner: owner.into(),
+            entries,
+        }))
+    }
+
+    pub fn lit_payload(&self, owner: &str, entry: &Entry) -> Result<LitTexture, String> {
+        let name = payload_path(owner, &entry.hash);
+        let path = self.resolve(&name).map_err(|e| e.to_string())?;
+        let bytes = self
+            .read_asset(&name, &path)
+            .map_err(|e| format!("{name} {:?}: {e}", entry.map))?;
+        if blake3::hash(&bytes).as_bytes() != &entry.hash {
+            return Err(format!("{name} {:?}: checksum mismatch", entry.map));
+        }
+        LitTexture::parse(entry.map, &bytes).map_err(|e| format!("{name}: {e}"))
+    }
+
+    /// Resolve final pixels from exactly the staged RVEMODEL, including opacity and ORM recipes.
+    pub fn staged_model(&self, source: &str, bytes: &[u8]) -> Result<Option<Model>, AssetError> {
+        let path = self.resolve(source)?;
+        let prepared = decode_prebuilt(bytes, &path)?;
+        if prepared.meshes.is_none() {
+            return Ok(None);
+        }
+        assemble_model(
+            prepared,
+            &path,
+            &super::virtual_asset_path(source),
+            self,
+            &AtomicBool::new(false),
+        )
+        .map(Some)
+    }
+
+    /// Only for graphical preparation. Cooked slots refer to manifest entries, never RGBA indices.
+    pub fn lit_model(&self, source: &str, entries: &[Entry]) -> Result<Model, AssetError> {
+        let path = self.resolve(source)?;
+        let bytes = self.read_model_asset(source, &path)?;
+        let mut prepared = decode_prebuilt(&bytes, &path)?;
+        for entry in entries {
+            let recipe = &mut prepared
+                .meshes
+                .as_mut()
+                .and_then(|m| m.get_mut(entry.part as usize))
+                .ok_or_else(|| AssetError::Decode {
+                    path: path.clone(),
+                    message: "invalid Lit model slot".into(),
+                })?
+                .material;
+            match entry.map {
+                LitMap::Base => {
+                    recipe.base_color_source = None;
+                    recipe.opacity_source = None;
+                    if matches!(recipe.alpha, super::prebuilt::AlphaRecipe::Auto) {
+                        recipe.alpha = super::prebuilt::AlphaRecipe::Explicit(if entry.blend {
+                            ModelAlphaMode::Blend
+                        } else {
+                            ModelAlphaMode::Opaque
+                        });
+                    }
+                }
+                LitMap::Normal => recipe.normal_source = None,
+                LitMap::MetallicRoughness => {
+                    recipe.roughness_source = None;
+                    recipe.metalness_source = None;
+                }
+                LitMap::Emissive => recipe.emissive_source = None,
+                LitMap::Occlusion => recipe.occlusion_source = None,
+            }
+        }
+        let mut model = assemble_model(
+            prepared,
+            &path,
+            &super::virtual_asset_path(source),
+            self,
+            &AtomicBool::new(false),
+        )?;
+        for (i, entry) in entries.iter().enumerate() {
+            let m = &mut model.meshes[entry.part as usize].material;
+            m.lit_slots[SLOTS.iter().position(|m| *m == entry.map).unwrap()] = Some(i)
+        }
+        Ok(model)
     }
 }
 #[cfg(test)]

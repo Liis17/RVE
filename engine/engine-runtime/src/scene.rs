@@ -3,6 +3,7 @@ use crate::game_ui::{PreparedUi, UiImageData, load_ui};
 use crate::pipeline::{GpuSceneTable, SkinLevel, TerrainResourceKey};
 use crate::prefabs::LoadError;
 use engine_animation::PaletteRemap;
+use engine_assets::lit::{LitMap, LitTexture, SLOTS};
 use engine_assets::{Assets, Model, ModelAnimation, ModelMaterial, TextureData};
 use engine_files::VirtualPath;
 use engine_nav::NavGraph;
@@ -119,6 +120,7 @@ pub(crate) struct PreparedMaterialAssets {
 /// идёт по inline-пути.
 #[derive(Default)]
 pub(crate) struct NormalChains {
+    pub(crate) cooked: Cooked,
     slots: Mutex<NormalChainSlots>,
 }
 
@@ -137,6 +139,7 @@ impl NormalChains {
     ) -> Option<NormalMipChain> {
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         match source {
+            MaterialTextureSource::Cooked(_) => None,
             MaterialTextureSource::Model(index) => slots.models.get_mut(model_path)?.remove(index),
             MaterialTextureSource::Scene(path) => slots.scene.remove(path),
         }
@@ -193,6 +196,7 @@ impl NormalChains {
         }
         Some(Self {
             slots: Mutex::new(chains),
+            ..Self::default()
         })
     }
 }
@@ -583,6 +587,8 @@ fn load_prefab(
 /// общие: объект сцены и префаб с одним FBX загружают его один раз.
 #[derive(Default)]
 struct RenderAssetSet {
+    graphical: bool,
+    cooked: Cooked,
     models: HashMap<String, Model>,
     textures: HashMap<String, TextureData>,
     material_paths: BTreeSet<String>,
@@ -708,7 +714,10 @@ fn prepare_scene_with_loaders_interruptible(
             .map_err(|error| LoadError::Failed(error.to_string()))?;
     }
 
-    let mut set = RenderAssetSet::default();
+    let mut set = RenderAssetSet {
+        graphical,
+        ..Default::default()
+    };
     let mut objects = Vec::new();
     let mut particles = Vec::new();
     for object in world.objects() {
@@ -779,7 +788,13 @@ fn prepare_scene_with_loaders_interruptible(
             set.material_paths.insert(path.as_str().to_owned());
         }
     }
-    set.load_surface_assets_interruptible(resources, scene_path, interrupted, &mut load_texture)?;
+    set.load_surface_assets_interruptible(
+        assets,
+        resources,
+        scene_path,
+        interrupted,
+        &mut load_texture,
+    )?;
     let terrains = prepare_terrain_assets(
         resources,
         &world,
@@ -790,7 +805,12 @@ fn prepare_scene_with_loaders_interruptible(
         graphical,
     )?;
     check_scene_interrupted(interrupted)?;
-    let normal_chains = NormalChains::build(
+    set.normal_scene_paths.retain(|path| {
+        !set.cooked
+            .scene
+            .contains_key(&(path.clone(), LitMap::Normal))
+    });
+    let mut normal_chains = NormalChains::build(
         graphical,
         &set.models,
         &set.textures,
@@ -800,7 +820,11 @@ fn prepare_scene_with_loaders_interruptible(
     .ok_or(LoadError::Interrupted)?;
     check_scene_interrupted(interrupted)?;
 
+    normal_chains.cooked = set.cooked;
+
     let RenderAssetSet {
+        graphical: _,
+        cooked: _,
         models,
         textures,
         material_assets,
@@ -1069,7 +1093,93 @@ fn prepare_terrain_assets(
     Ok(prepared)
 }
 
+#[derive(Default)]
+pub(crate) struct Cooked {
+    checked: HashSet<String>,
+    scene: HashMap<(String, LitMap), [u8; 32]>,
+    model: HashMap<(String, usize), [u8; 32]>,
+    payloads: HashMap<[u8; 32], LitTexture>,
+}
+impl Cooked {
+    #[cfg(test)]
+    pub(crate) fn insert_test_model(&mut self, path: &str, index: usize, t: LitTexture) {
+        let hash = [index as u8; 32];
+        self.model.insert((path.to_owned(), index), hash);
+        self.payloads.insert(hash, t);
+    }
+
+    pub(crate) fn get(
+        &self,
+        path: &str,
+        source: &MaterialTextureSource,
+        map: Option<LitMap>,
+    ) -> Option<([u8; 32], &LitTexture)> {
+        let map = map?;
+        let id = match source {
+            MaterialTextureSource::Model(_) => None,
+            MaterialTextureSource::Cooked(i) => self.model.get(&(path.to_owned(), *i)),
+            MaterialTextureSource::Scene(s) => self.scene.get(&(s.clone(), map)),
+        }?;
+        Some((*id, self.payloads.get(id)?))
+    }
+
+    fn read(
+        &mut self,
+        assets: &Assets,
+        path: &str,
+        stop: &dyn Fn() -> bool,
+        model: bool,
+    ) -> Result<Option<Model>, LoadError> {
+        if !self.checked.insert(path.to_owned()) {
+            return Ok(None);
+        }
+        let Some(table) = assets.lit_manifest(path).map_err(LoadError::Failed)? else {
+            return Ok(None);
+        };
+        let loaded = if model {
+            Some(
+                assets
+                    .lit_model(path, &table.entries)
+                    .map_err(|e| LoadError::Failed(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        for (i, entry) in table.entries.iter().enumerate() {
+            check_scene_interrupted(stop)?;
+            if let std::collections::hash_map::Entry::Vacant(v) = self.payloads.entry(entry.hash) {
+                v.insert(
+                    assets
+                        .lit_payload(&table.owner, entry)
+                        .map_err(LoadError::Failed)?,
+                );
+            }
+            if loaded.is_some() {
+                self.model.insert((path.to_owned(), i), entry.hash);
+            } else {
+                self.scene.insert((path.to_owned(), entry.map), entry.hash);
+            }
+        }
+        Ok(loaded)
+    }
+}
+
 impl RenderAssetSet {
+    fn covered(
+        &mut self,
+        assets: &Assets,
+        path: &str,
+        map: Option<LitMap>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, LoadError> {
+        if !self.graphical {
+            return Ok(false);
+        }
+        let Some(map) = map else { return Ok(false) };
+        self.cooked.read(assets, path, stop, false)?;
+        Ok(self.cooked.scene.contains_key(&(path.to_owned(), map)))
+    }
+
     /// Готовит ресурсы одного объекта: HDR-окружение, модели уровней LOD, текстуры материалов и
     /// Lua-исходники. Возвращает модель только для объекта с мешом.
     fn add_object(
@@ -1175,8 +1285,14 @@ impl RenderAssetSet {
                     return Err(LoadError::Interrupted);
                 }
                 if !self.models.contains_key(model_path) {
-                    let model = load_model(model_path)
-                        .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?;
+                    let model = if self.graphical
+                        && let Some(m) = self.cooked.read(assets, model_path, interrupted, true)?
+                    {
+                        m
+                    } else {
+                        load_model(model_path)
+                            .map_err(|error| LoadError::Failed(format!("{scene_path}: {error}")))?
+                    };
                     if interrupted() {
                         return Err(LoadError::Interrupted);
                     }
@@ -1185,7 +1301,7 @@ impl RenderAssetSet {
             }
             let scene_texture_paths = levels
                 .iter()
-                .filter_map(|(_, texture)| texture.clone())
+                .filter_map(|(_, texture)| texture.clone().map(|p| (p, LitMap::Base)))
                 .chain(material.iter().flat_map(|material| {
                     [
                         material.metallic_roughness_texture.as_ref(),
@@ -1194,11 +1310,14 @@ impl RenderAssetSet {
                         material.occlusion_texture.as_ref(),
                     ]
                     .into_iter()
-                    .flatten()
-                    .map(|path| path.as_str().to_owned())
+                    .zip(&SLOTS[1..])
+                    .filter_map(|(p, m)| p.map(|p| (p.as_str().to_owned(), *m)))
                 }))
                 .collect::<Vec<_>>();
-            for path in scene_texture_paths {
+            for (path, map) in scene_texture_paths {
+                if self.covered(assets, &path, Some(map), interrupted)? {
+                    continue;
+                }
                 if interrupted() {
                     return Err(LoadError::Interrupted);
                 }
@@ -1311,15 +1430,9 @@ impl RenderAssetSet {
         }))
     }
 
-    fn load_surface_assets(&mut self, resources: &ResourceHandle, assets: &Assets, owner: &str) {
-        self.load_surface_assets_interruptible(resources, owner, &|| false, &mut |path: &str| {
-            assets.load_texture(path).map_err(|error| error.to_string())
-        })
-        .expect("uninterruptible scene asset preparation cannot stop");
-    }
-
     fn load_surface_assets_interruptible(
         &mut self,
+        assets: &Assets,
         resources: &ResourceHandle,
         owner: &str,
         interrupted: &dyn Fn() -> bool,
@@ -1389,11 +1502,25 @@ impl RenderAssetSet {
                 resolved
                     .textures
                     .into_iter()
-                    .flatten()
-                    .map(|(path, _)| path.as_str().to_owned()),
+                    .enumerate()
+                    .filter_map(|(i, v)| {
+                        v.map(|(path, _)| {
+                            (
+                                path.as_str().to_owned(),
+                                if material.shader.is_none() {
+                                    SLOTS.get(i).copied()
+                                } else {
+                                    None
+                                },
+                            )
+                        })
+                    }),
             );
         }
-        for path in texture_paths {
+        for (path, map) in texture_paths {
+            if self.covered(assets, &path, map, interrupted)? {
+                continue;
+            }
             if interrupted() {
                 return Err(LoadError::Interrupted);
             }
@@ -1430,6 +1557,7 @@ pub(crate) fn available_height(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MaterialTextureSource {
+    Cooked(usize),
     Model(usize),
     Scene(String),
 }
@@ -1483,6 +1611,7 @@ pub(crate) struct MaterialUploadCaches {
 }
 
 pub(crate) struct GpuTextureCache<T> {
+    cooked: HashMap<[u8; 32], T>,
     model: HashMap<(String, usize, TextureColorSpace, TextureRole), T>,
     scene: HashMap<(String, TextureColorSpace, TextureRole), T>,
 }
@@ -1490,6 +1619,7 @@ pub(crate) struct GpuTextureCache<T> {
 impl<T> Default for GpuTextureCache<T> {
     fn default() -> Self {
         Self {
+            cooked: HashMap::new(),
             model: HashMap::new(),
             scene: HashMap::new(),
         }
@@ -1642,11 +1772,13 @@ where
         self.model
             .values()
             .chain(self.scene.values())
+            .chain(self.cooked.values())
             .copied()
             .collect()
     }
 
     fn remove_id(&mut self, id: T) {
+        self.cooked.retain(|_, v| *v != id);
         self.model.retain(|_, cached| *cached != id);
         self.scene.retain(|_, cached| *cached != id);
     }
@@ -1820,7 +1952,12 @@ pub(crate) fn resolve_material(
             .unwrap_or(model.double_sided),
         base_color_texture: replacement_texture
             .map(|path| MaterialTextureSource::Scene(path.to_owned()))
-            .or_else(|| model.base_color_texture.map(MaterialTextureSource::Model)),
+            .or_else(|| {
+                model
+                    .base_color_texture
+                    .map(MaterialTextureSource::Model)
+                    .or_else(|| model.lit_slots[0].map(MaterialTextureSource::Cooked))
+            }),
         metallic_roughness_texture: override_texture(
             override_material.and_then(|material| material.metallic_roughness_texture.as_ref()),
         )
@@ -1828,19 +1965,35 @@ pub(crate) fn resolve_material(
             model
                 .metallic_roughness_texture
                 .map(MaterialTextureSource::Model)
+                .or_else(|| model.lit_slots[1].map(MaterialTextureSource::Cooked))
         }),
         normal_texture: override_texture(
             override_material.and_then(|material| material.normal_texture.as_ref()),
         )
-        .or_else(|| model.normal_texture.map(MaterialTextureSource::Model)),
+        .or_else(|| {
+            model
+                .normal_texture
+                .map(MaterialTextureSource::Model)
+                .or_else(|| model.lit_slots[2].map(MaterialTextureSource::Cooked))
+        }),
         emissive_texture: override_texture(
             override_material.and_then(|material| material.emissive_texture.as_ref()),
         )
-        .or_else(|| model.emissive_texture.map(MaterialTextureSource::Model)),
+        .or_else(|| {
+            model
+                .emissive_texture
+                .map(MaterialTextureSource::Model)
+                .or_else(|| model.lit_slots[3].map(MaterialTextureSource::Cooked))
+        }),
         occlusion_texture: override_texture(
             override_material.and_then(|material| material.occlusion_texture.as_ref()),
         )
-        .or_else(|| model.occlusion_texture.map(MaterialTextureSource::Model)),
+        .or_else(|| {
+            model
+                .occlusion_texture
+                .map(MaterialTextureSource::Model)
+                .or_else(|| model.lit_slots[4].map(MaterialTextureSource::Cooked))
+        }),
         roughness_texture: None,
         metallic_texture: None,
         height_texture: None,
@@ -2134,7 +2287,10 @@ pub(crate) fn prepare_template(
 ) -> Result<PreparedTemplate, String> {
     const STOPPED: &str = "подготовка префаба прервана";
     warn_unsupported_prefab_animators(label, template);
-    let mut set = RenderAssetSet::default();
+    let mut set = RenderAssetSet {
+        graphical: build_normal_chains,
+        ..Default::default()
+    };
     let mut levels = Vec::with_capacity(template.objects().len());
     let mut particles = Vec::with_capacity(template.objects().len());
     for object in template.objects() {
@@ -2170,8 +2326,16 @@ pub(crate) fn prepare_template(
             set.material_paths.insert(asset.path.as_str().to_owned());
         }
     }
-    set.load_surface_assets(resources, assets, label);
-    let normal_chains = NormalChains::build(
+    set.load_surface_assets_interruptible(assets, resources, label, stop, &mut |p| {
+        assets.load_texture(p).map_err(|e| e.to_string())
+    })
+    .map_err(load_error_text)?;
+    set.normal_scene_paths.retain(|path| {
+        !set.cooked
+            .scene
+            .contains_key(&(path.clone(), LitMap::Normal))
+    });
+    let mut normal_chains = NormalChains::build(
         build_normal_chains,
         &set.models,
         &set.textures,
@@ -2179,7 +2343,11 @@ pub(crate) fn prepare_template(
         stop,
     )
     .ok_or_else(|| STOPPED.to_owned())?;
+    normal_chains.cooked = set.cooked;
+
     let RenderAssetSet {
+        graphical: _,
+        cooked: _,
         models,
         textures,
         material_assets,
@@ -3072,6 +3240,7 @@ fn upload_resolved_material(
     }
     let base_color_texture = upload_material_texture(
         renderer,
+        Some(SLOTS[0]),
         resolved.base_color_texture.as_ref(),
         TextureColorSpace::Srgb,
         TextureRole::Color,
@@ -3082,6 +3251,7 @@ fn upload_resolved_material(
     )?;
     let metallic_roughness_texture = upload_material_texture(
         renderer,
+        Some(SLOTS[1]),
         resolved.metallic_roughness_texture.as_ref(),
         TextureColorSpace::Linear,
         TextureRole::Color,
@@ -3092,6 +3262,7 @@ fn upload_resolved_material(
     )?;
     let normal_texture = upload_material_texture(
         renderer,
+        Some(SLOTS[2]),
         resolved.normal_texture.as_ref(),
         TextureColorSpace::Linear,
         normal_texture_role(resolved),
@@ -3102,6 +3273,7 @@ fn upload_resolved_material(
     )?;
     let emissive_texture = upload_material_texture(
         renderer,
+        Some(SLOTS[3]),
         resolved.emissive_texture.as_ref(),
         TextureColorSpace::Srgb,
         TextureRole::Color,
@@ -3112,6 +3284,7 @@ fn upload_resolved_material(
     )?;
     let occlusion_texture = upload_material_texture(
         renderer,
+        Some(SLOTS[4]),
         resolved.occlusion_texture.as_ref(),
         TextureColorSpace::Linear,
         TextureRole::Color,
@@ -3122,6 +3295,7 @@ fn upload_resolved_material(
     )?;
     let roughness_texture = upload_material_texture(
         renderer,
+        None,
         resolved.roughness_texture.as_ref(),
         TextureColorSpace::Linear,
         TextureRole::Color,
@@ -3132,6 +3306,7 @@ fn upload_resolved_material(
     )?;
     let metallic_texture = upload_material_texture(
         renderer,
+        None,
         resolved.metallic_texture.as_ref(),
         TextureColorSpace::Linear,
         TextureRole::Color,
@@ -3142,6 +3317,7 @@ fn upload_resolved_material(
     )?;
     let height_texture = upload_material_texture(
         renderer,
+        None,
         available_height(resolved.height_texture.as_ref(), |path| {
             assets.texture(path).is_some()
         }),
@@ -3344,6 +3520,7 @@ pub(crate) fn normal_texture_role(resolved: &ResolvedMaterial) -> TextureRole {
 #[allow(clippy::too_many_arguments)]
 fn upload_material_texture(
     renderer: &mut Renderer,
+    map: Option<LitMap>,
     source: Option<&MaterialTextureSource>,
     color_space: TextureColorSpace,
     role: TextureRole,
@@ -3355,8 +3532,26 @@ fn upload_material_texture(
     let Some(source) = source else {
         return Ok(None);
     };
+    if let Some((key, t)) = assets
+        .normal_chains
+        .cooked
+        .get(model_path, source, map)
+        .or_else(|| {
+            assets
+                .fallback
+                .and_then(|a| a.normal_chains.cooked.get(model_path, source, map))
+        })
+    {
+        return get_or_insert_gpu(&mut texture_cache.cooked, key, || {
+            renderer.create_lit_texture(t)
+        })
+        .map(Some);
+    }
     // Цепочка забирается только при создании GPU-текстуры (промах кэша).
     let texture_id = match source {
+        MaterialTextureSource::Cooked(_) => {
+            return Err(RenderError::InvalidState("missing cooked Lit texture"));
+        }
         MaterialTextureSource::Model(index) => {
             let key = (model_path.to_owned(), *index, color_space, role);
             let texture = model.textures.get(*index).ok_or_else(|| {
@@ -5030,6 +5225,7 @@ distance = 10.0
     #[test]
     fn material_resolution_keeps_fbx_defaults_and_applies_only_specified_overrides() {
         let model = ModelMaterial {
+            lit_slots: [None; 5],
             base_color: [0.2, 0.4, 0.6],
             metallic: 0.7,
             roughness: 0.3,
