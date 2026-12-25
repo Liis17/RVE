@@ -397,6 +397,8 @@ pub(crate) enum PairKind {
 pub(crate) struct ActivePair {
     pub(crate) kind: PairKind,
     pub(crate) manifold: Option<ContactManifold>,
+    /// Additional simultaneous mesh normals, valid only for this impact solve.
+    pub(crate) additional: Vec<ContactManifold>,
 }
 
 pub(crate) struct Body {
@@ -510,9 +512,9 @@ impl Body {
     }
 
     /// Двигает позу по скорости, уже решённой солвером; вызывается после контактов.
-    fn integrate_position(&mut self, dt: f32) {
-        if self.kind == BodyKind::Static || self.sleeping {
-            return;
+    fn predicted_pose(&self, dt: f32) -> Pose {
+        if self.kind == BodyKind::Static || self.sleeping || dt == 0. {
+            return self.pose;
         }
         let center = self.center_of_mass_world() + self.linear_velocity * dt;
         let angular_speed = self.angular_velocity.length();
@@ -523,10 +525,16 @@ impl Body {
         } else {
             self.pose.rotation
         };
-        self.pose = Pose {
+        Pose {
             position: center - rotation * self.center_of_mass_local,
             rotation,
-        };
+        }
+    }
+    fn integrate_position(&mut self, dt: f32) {
+        if self.kind == BodyKind::Static || self.sleeping || dt == 0. {
+            return;
+        }
+        self.pose = self.predicted_pose(dt);
         self.mark_pose_changed();
     }
 
@@ -979,8 +987,12 @@ impl PhysicsWorld {
         }
         let islands = self.islands_for_step();
         self.solve_islands(dt, &islands, true, &mut events);
-        if self.advance_ccd(dt, &mut events)? && !targets.is_empty() {
+        let stopped = self.advance_ccd(dt, &mut events)?;
+        if !targets.is_empty() {
             for (handle, target) in targets {
+                if stopped.contains(&handle) {
+                    continue;
+                }
                 let body = self.bodies.get_mut(&handle).unwrap();
                 body.pose = target;
                 body.mark_pose_changed();
@@ -1238,7 +1250,7 @@ impl PhysicsWorld {
     }
     fn refresh_at(
         &mut self,
-        impact: Option<(&mut usize, &BTreeMap<PairKey, ContactManifold>)>,
+        impact: Option<(&mut usize, &BTreeMap<PairKey, Vec<ContactManifold>>)>,
     ) -> Result<Vec<PhysicsEvent>, PhysicsWorldError> {
         self.wake_sleepers_under_changed_statics()?;
         let mut proxies = Vec::new();
@@ -1397,6 +1409,7 @@ impl PhysicsWorld {
                     key,
                     ActivePair {
                         kind: pair_kind,
+                        additional: vec![],
                         manifold: Some(manifold),
                     },
                 );
@@ -1405,6 +1418,7 @@ impl PhysicsWorld {
                     key,
                     ActivePair {
                         kind: pair_kind,
+                        additional: vec![],
                         manifold: None,
                     },
                 );
@@ -1419,12 +1433,13 @@ impl PhysicsWorld {
                     key,
                     self.bodies[&a].collider_pose(),
                     self.bodies[&b].collider_pose(),
-                    contact.clone(),
+                    contact[0].clone(),
                 )?;
                 current.insert(
                     key,
                     ActivePair {
                         kind: PairKind::Collision,
+                        additional: contact[1..].to_vec(),
                         manifold: Some(manifold),
                     },
                 );
@@ -4374,12 +4389,139 @@ mod tests {
         let (mut driver, bullet) = bullet_world(thin_box_wall());
         let world = driver.world_mut();
         let start = world.body_pose(bullet);
+        let mut free = BodyDesc::dynamic(
+            box_shape(0.1),
+            Pose::new(Vec3::Y * 50., Quat::IDENTITY).unwrap(),
+            1.,
+        );
+        free.ccd = engine_scene::CcdMode::Off;
+        let free = world.insert_body(free).unwrap();
+        world.bodies.get_mut(&free).unwrap().linear_velocity = Vec3::X * 30.;
         world.broad.comparison_limit = 0;
         let mut events = Vec::new();
-        assert!(!world.advance_ccd(1. / 30., &mut events).unwrap());
+        assert!(
+            world
+                .advance_ccd(1. / 30., &mut events)
+                .unwrap()
+                .contains(&bullet)
+        );
         assert!(events.is_empty());
         assert_eq!(world.body_pose(bullet), start);
+        assert!((world.body_pose(free).unwrap().position.x - 1.).abs() < 1.0e-5);
         assert_eq!(world.broadphase_truncations, 1);
+    }
+
+    #[test]
+    fn mesh_candidate_failure_holds_bullet_and_only_its_kinematic_target() {
+        let mesh = TriMesh::new(
+            vec![
+                Vec3::new(-2., -2., 0.),
+                Vec3::new(2., -2., 0.),
+                Vec3::new(0., 2., 0.),
+            ],
+            vec![[0, 1, 2]; crate::narrow::MAX_MESH_CANDIDATES + 1],
+        )
+        .unwrap();
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        let wall = world
+            .insert_body(BodyDesc::new(
+                BodyKind::Kinematic,
+                Pose::IDENTITY,
+                ColliderDesc::new(Shape::TriMesh(Arc::new(mesh))),
+            ))
+            .unwrap();
+        let free = world
+            .insert_body(BodyDesc::new(
+                BodyKind::Kinematic,
+                Pose::new(Vec3::X * 10., Quat::IDENTITY).unwrap(),
+                ColliderDesc::new(box_shape(0.1)),
+            ))
+            .unwrap();
+        let start = Pose::new(Vec3::Z, Quat::IDENTITY).unwrap();
+        let h = world
+            .insert_body(BodyDesc::dynamic(Shape::sphere(0.1).unwrap(), start, 1.))
+            .unwrap();
+        world.bodies.get_mut(&h).unwrap().linear_velocity = -Vec3::Z * 20.;
+        let target = Pose::new(Vec3::X * 11., Quat::IDENTITY).unwrap();
+        world.bodies.get_mut(&wall).unwrap().kinematic_target = Some(start);
+        world.bodies.get_mut(&free).unwrap().kinematic_target = Some(target);
+        world.step_fixed(0.1).unwrap();
+        assert!(world.skipped_pairs > 0);
+        assert_eq!(world.body_pose(h), Some(start));
+        assert_eq!(world.body_pose(wall), Some(Pose::IDENTITY));
+        assert_eq!(world.body_pose(free), Some(target));
+    }
+
+    #[test]
+    fn simultaneous_mesh_corner_solves_both_normals() {
+        let mesh = TriMesh::new(
+            vec![
+                Vec3::new(-2., -2., 0.),
+                Vec3::new(2., -2., 0.),
+                Vec3::new(0., 2., 0.),
+                Vec3::new(0., -2., -2.),
+                Vec3::new(0., -2., 2.),
+                Vec3::new(0., 2., 0.),
+            ],
+            vec![[0, 1, 2], [3, 4, 5]],
+        )
+        .unwrap();
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        world
+            .insert_body(BodyDesc::static_collider(
+                Shape::TriMesh(Arc::new(mesh)),
+                Pose::IDENTITY,
+            ))
+            .unwrap();
+        let dir = Vec3::X + Vec3::Z;
+        let h = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::sphere(0.1).unwrap(),
+                Pose::new(dir, Quat::IDENTITY).unwrap(),
+                1.,
+            ))
+            .unwrap();
+        world.bodies.get_mut(&h).unwrap().linear_velocity = -dir * 20.;
+        let events = world.step_fixed(0.1).unwrap();
+        assert_eq!(collision_enters(&events), 1);
+        let velocity = world.body_velocity(h).unwrap();
+        assert!(velocity.x > -0.01 && velocity.z > -0.01, "{velocity:?}");
+        let pose = world.body_pose(h).unwrap();
+        assert!(pose.position.x > 0.09 && pose.position.z > 0.09);
+    }
+
+    #[test]
+    fn impact_cap_keeps_unrelated_trigger_transitions() {
+        let mut wall = thin_box_wall();
+        wall.collider.material = PhysicsMaterial::from_friction_restitution(0., 1.);
+        let (mut driver, bullet) = bullet_world(wall.clone());
+        let world = driver.world_mut();
+        wall.pose.position.z = 1.;
+        world.insert_body(wall).unwrap();
+        world.bodies.get_mut(&bullet).unwrap().linear_velocity = -Vec3::Z * 120.;
+        let mut gate = thin_box_wall();
+        gate.pose.position = Vec3::Y * 10.;
+        gate.collider.trigger = true;
+        world.insert_body(gate).unwrap();
+        let h = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::sphere(0.05).unwrap(),
+                Pose::new(Vec3::new(0., 10., 1.), Quat::IDENTITY).unwrap(),
+                1.,
+            ))
+            .unwrap();
+        world.bodies.get_mut(&h).unwrap().linear_velocity = -Vec3::Z * 12.;
+        let events = world.step_fixed(0.1).unwrap();
+        assert!(world.skipped_pairs > 0);
+        assert_eq!(
+            count_events(&events, |e| matches!(e, PhysicsEvent::TriggerEnter { .. })),
+            1
+        );
+        assert_eq!(
+            count_events(&events, |e| matches!(e, PhysicsEvent::TriggerExit { .. })),
+            1
+        );
+        assert!(world.body_pose(h).unwrap().position.z < -0.1);
     }
 
     #[test]
@@ -5171,6 +5313,90 @@ mod parallel_solver_tests {
         }
     }
 
+    #[test]
+    fn ccd_break_motor_and_sleeping_stack_match_bitwise() {
+        use crate::{HingeMotor, JointKind};
+        let run = |threads| {
+            let (mut driver, stack) = sleeping_stack(threads, 0);
+            for _ in 0..300 {
+                driver.advance_step(driver.fixed_dt(), []).unwrap();
+            }
+            let world = driver.world_mut();
+            assert!(stack.iter().all(|h| world.bodies[h].sleeping));
+            let sleeping = body_motion(world, &stack);
+            let impulses = manifold_impulses_for_bodies(world, &stack);
+            let pose = |x| Pose::new(Vec3::new(x, 10., 0.), Quat::IDENTITY).unwrap();
+            let mut ball = |x| {
+                world
+                    .insert_body(BodyDesc::dynamic(Shape::sphere(0.25).unwrap(), pose(x), 1.))
+                    .unwrap()
+            };
+            let lead = ball(-1.);
+            let tail = ball(-2.);
+            let wheel = ball(5.);
+            let mut fixed = JointDesc::from_poses(
+                JointKind::Fixed,
+                (lead, pose(-1.)),
+                Some((tail, pose(-2.))),
+                -Vec3::X * 0.5,
+                Vec3::Y,
+            );
+            fixed.break_force = Some(1.);
+            world.insert_joint(JointHandle(1), fixed).unwrap();
+            let motor = JointKind::Hinge {
+                limits: None,
+                motor: Some(HingeMotor {
+                    speed: 5.,
+                    max_torque: 0.1,
+                }),
+            };
+            world
+                .insert_joint(
+                    JointHandle(2),
+                    JointDesc::from_poses(motor, (wheel, pose(5.)), None, Vec3::ZERO, Vec3::Y),
+                )
+                .unwrap();
+            world
+                .insert_body(BodyDesc::static_collider(
+                    Shape::cuboid(Vec3::new(0.01, 2., 2.)).unwrap(),
+                    pose(0.),
+                ))
+                .unwrap();
+            for h in [lead, tail] {
+                world.bodies.get_mut(&h).unwrap().linear_velocity = Vec3::X * 100.;
+            }
+            world.parallel_solver_runs = 0;
+            let events = world.step_fixed(1. / 60.).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, PhysicsEvent::JointBreak { .. }))
+                    .count(),
+                1
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, PhysicsEvent::CollisionEnter { .. }))
+            );
+            if threads > 1 {
+                assert!(world.parallel_solver_runs > 0);
+            }
+            assert_body_motion_bits(world, &sleeping);
+            assert_eq!(impulses, manifold_impulses_for_bodies(world, &stack));
+            let motor_bits = world.joint_impulses(JointHandle(2)).bits();
+            assert_ne!(motor_bits[6], 0);
+            (driver, events, motor_bits)
+        };
+        let (reference, events, motor) = run(1);
+        for threads in [1, 2, 4, 7, 4] {
+            let (candidate, actual, impulse) = run(threads);
+            assert_world_bits(reference.world(), candidate.world());
+            assert_events_bits(&events, &actual);
+            assert_eq!(motor, impulse);
+        }
+    }
+
     fn bits3(value: Vec3) -> [u32; 3] {
         value.to_array().map(f32::to_bits)
     }
@@ -5235,6 +5461,25 @@ mod parallel_solver_tests {
                         second: second_b,
                     },
                 ) => assert_eq!((first_a, first_b), (second_a, second_b)),
+                (
+                    PhysicsEvent::JointBreak {
+                        joint: a,
+                        body: b,
+                        connected: c,
+                        force: f,
+                        torque: t,
+                    },
+                    PhysicsEvent::JointBreak {
+                        joint: x,
+                        body: y,
+                        connected: z,
+                        force: g,
+                        torque: u,
+                    },
+                ) => assert_eq!(
+                    (a, b, c, f.to_bits(), t.to_bits()),
+                    (x, y, z, g.to_bits(), u.to_bits())
+                ),
                 _ => panic!("event kinds differ: {first:?} != {second:?}"),
             }
         }
