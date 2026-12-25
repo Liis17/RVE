@@ -1119,6 +1119,7 @@ pub struct SceneRenderer {
     grid_material: Option<MaterialId>,
     grid_shader: Option<ShaderId>,
     scene_draws: Vec<DrawCommand>,
+    pub(crate) scene_masks: HashSet<(ObjectHandle, usize)>,
     game_draws: Vec<DrawCommand>,
     /// Viewport захвата с отдельной камерой; создаётся только на время `capture_view`.
     capture_viewport: Option<ViewportId>,
@@ -1316,6 +1317,7 @@ impl SceneRenderer {
             grid_material: None,
             grid_shader: None,
             scene_draws: Vec::new(),
+            scene_masks: HashSet::new(),
             game_draws: Vec::new(),
             capture_viewport: None,
             capture_draws: Vec::new(),
@@ -2922,6 +2924,7 @@ impl SceneRenderer {
                     .map(|(_, material)| (path.to_owned(), *material))
             });
         self.scene_draws.clear();
+        self.scene_masks.clear();
         self.game_draws.clear();
         self.capture_draws.clear();
         self.sync_particles(renderer, world, frame, particle_commands, particle_dt)?;
@@ -2951,6 +2954,7 @@ impl SceneRenderer {
                 &mut resources,
                 &mut self.motion_history,
                 &mut self.scene_draws,
+                Some(&mut self.scene_masks),
                 scene_material_drag,
             )?;
             append_world_draws(
@@ -2963,6 +2967,7 @@ impl SceneRenderer {
                 &mut self.motion_history,
                 &mut self.game_draws,
                 None,
+                None,
             )?;
             if let Some(camera) = capture_camera {
                 append_world_draws(
@@ -2974,6 +2979,7 @@ impl SceneRenderer {
                     &mut resources,
                     &mut self.motion_history,
                     &mut self.capture_draws,
+                    None,
                     None,
                 )?;
             }
@@ -3009,6 +3015,7 @@ impl SceneRenderer {
                 &mut placement_resources,
                 &mut MotionHistory::default(),
                 &mut self.scene_draws,
+                None,
                 None,
             )?;
             used_placement_materials = placement_resources.used_object_materials;
@@ -3953,6 +3960,7 @@ fn append_world_draws(
     resources: &mut DrawResources<'_>,
     motion_history: &mut MotionHistory,
     draws: &mut Vec<DrawCommand>,
+    mut masks: Option<&mut HashSet<(ObjectHandle, usize)>>,
     scene_material_drag: Option<&SceneMaterialDrag>,
 ) -> Result<(), RenderError> {
     let models = resources.models;
@@ -4062,6 +4070,11 @@ fn append_world_draws(
                     occlusion_texture,
                 )
             };
+            if let Some(masks) = masks.as_deref_mut()
+                && matches!(resolved.alpha_mode, AlphaMode::Mask { .. })
+            {
+                masks.insert((instance.object, mesh_index));
+            }
             let material_id = if resolved == shared_material {
                 base_material_id
             } else {

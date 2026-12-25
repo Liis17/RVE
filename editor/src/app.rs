@@ -604,8 +604,10 @@ impl EditorApp {
         let last = crate::editor_session::last_scene(&project.root);
         UserSettings::remember_project(&mut self.state.recent_projects, project.root.clone());
         self.state.advance_mcp_generation();
+        self.state.save_scene_preferences();
         self.state.project = Some(project);
         self.state.project_replaced();
+        self.state.load_scene_preferences();
         self.save_settings();
         self.reset_project_assets();
         self.watch_project_assets();
@@ -1188,6 +1190,7 @@ impl EditorApp {
             });
         if camera_settings_changed {
             self.state.camera_settings_changed();
+            self.state.reload_scene_post();
         }
 
         if let Some(project) = &self.state.project
@@ -2761,6 +2764,9 @@ impl EditorApp {
             }
             state.text_focused_last_frame = ui.ctx().egui_wants_keyboard_input();
         });
+        if let Some(pick) = self.state.pending_pick.take() {
+            pick.apply(&mut self.state, Some((&gpu.scene, &gpu.renderer)));
+        }
         // После интерфейса: правка этого кадра сразу уходит в сборку, а скрытое окно не собирает.
         if self.state.tree_preview.view.visible
             && let (Some(document), Some(project)) =
@@ -3514,6 +3520,7 @@ fn render_scene_frame(
             &mut state.screen_shader_errors,
         );
         scene.sync_color_lut(renderer, project, &game_post, &mut state.log);
+        scene.sync_color_lut(renderer, project, &state.scene_post, &mut state.log);
     }
     if let Some((center, radius)) = frame_target
         && state.camera.needs_framing(center, radius)
@@ -3546,7 +3553,7 @@ fn render_scene_frame(
     // Scene и в Play смотрит камерой редактора: игровую камеру показывает только Game.
     let scene_camera = state.camera.camera();
     let scene_settings = CameraSettings::default();
-    let scene_post = engine_scene::PostProcessSettings::default();
+    let scene_post = state.scene_post.clone();
 
     let particle_commands = state
         .play
@@ -4422,6 +4429,7 @@ impl WindowHandler for EditorApp {
         if let Some(job) = self.state.scripts_job.take() {
             job.kill();
         }
+        self.state.save_scene_preferences();
         self.save_settings();
         // Экземпляры скиннинга освобождаются явно до уничтожения renderer.
         if let Some(gpu) = &mut self.gpu
@@ -4563,6 +4571,47 @@ mod tests {
         )
         .unwrap();
         root
+    }
+
+    #[test]
+    fn scene_preferences_survive_reopen_without_leaking_to_another_project() {
+        let a = project_without_bootstrap("view-a");
+        let b = project_without_bootstrap("view-b");
+        let mut one = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        one.open_project(&a, false).unwrap();
+        one.state.camera.speed = 18.0;
+        one.state.camera.fov_degrees = 90.0;
+        std::fs::write(a.join("Assets/look.postprocess"), "[exposure]\nev = 2.0").unwrap();
+        one.state.scene_post_path = Some("look.postprocess".into());
+        one.state.scene_view.show_grid = false;
+        one.state.scene_view.show_colliders = true;
+        one.state.scene_view.hide_component_wires = true;
+        one.state.scene_view.show_audio_zones = true;
+        one.state.scene_view.show_acoustics = true;
+        one.state.scene_view.debug_view = engine_render::DebugView::Normals;
+        one.open_project(&b, false).unwrap();
+        assert!(one.state.scene_view.show_grid);
+        assert!(one.state.scene_post_path.is_none());
+        assert_eq!(one.state.camera.speed, 6.0);
+        let mut two = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        two.open_project(&a, false).unwrap();
+        assert_eq!(two.state.camera.speed, 18.0);
+        assert_eq!(
+            two.state.camera.camera().fov_narrow,
+            std::f32::consts::FRAC_PI_2
+        );
+        assert_eq!(two.state.scene_post.exposure.ev, 2.0);
+        let view = two.state.scene_view;
+        assert!(!view.show_grid && view.show_colliders && view.hide_component_wires);
+        assert!(view.show_audio_zones && view.show_acoustics);
+        assert_eq!(view.debug_view, engine_render::DebugView::Normals);
+        assert_eq!(
+            two.state.game_view.debug_view,
+            engine_render::DebugView::Lit
+        );
+        drop((one, two));
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
     }
 
     #[test]

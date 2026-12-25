@@ -76,13 +76,11 @@ pub fn camera(
     {
         let tangent = (settings.fov_deg.to_radians() * 0.5).tan();
         if tangent.is_finite() && tangent > 0.0 {
-            // Keep the complete shape of the preview, but cap its maximum visible extent.
             let x = tangent * aspect.max(1.0);
             let y = tangent / aspect.min(1.0);
-            let distance = settings.far.min(3.0 / x.max(y).max(1.0));
-            let near = (settings.near / settings.far * distance).max(distance * 0.035);
-            let near = b.quad(near, near * x, near * y);
-            let far = b.quad(distance, distance * x, distance * y);
+            let plane = |d| b.quad(d, d * x, d * y);
+            let near = plane(settings.near);
+            let far = plane(settings.far);
             loop_edges(&near, &mut out);
             loop_edges(&far, &mut out);
             out.extend(near.into_iter().zip(far).map(|(a, b)| [a, b]));
@@ -193,6 +191,21 @@ mod tests {
         let points = || edges.iter().flatten().copied();
         assert_eq!(points().reduce(Vec3::min), Some(Vec3::new(-1.0, 0.0, 0.0)));
         assert_eq!(points().reduce(Vec3::max), Some(Vec3::new(3.0, 4.0, 6.0)));
+    }
+
+    #[test]
+    fn selected_camera_uses_the_full_projection_in_portrait_and_landscape() {
+        let settings = ProjectionSettings {
+            near: 0.25,
+            far: 275.0,
+            fov_deg: 90.0,
+        };
+        for (aspect, x, y) in [(2.0, 550.0, 275.0), (0.5, 275.0, 550.0)] {
+            let edges = camera(Mat4::IDENTITY, settings, aspect, true);
+            assert_eq!(edges[12][0].z, -0.25);
+            assert!(edges[16][0].abs_diff_eq(Vec3::new(-x, -y, -275.0), 0.001));
+            assert_eq!(camera(Mat4::IDENTITY, settings, aspect, false).len(), 12);
+        }
     }
 
     #[test]
