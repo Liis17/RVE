@@ -371,6 +371,18 @@ impl SceneDocument {
             validate_physics_components(source, object)?;
             validate_network_object(source, object)?;
             if let Some(camera) = &object.camera {
+                if let Some(far) = camera.far
+                    && (!far.is_finite()
+                        || far <= 0.0
+                        || (camera.settings.is_none()
+                            && far <= CameraSettings::default().projection.near))
+                {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        "camera.far must be finite and greater than near",
+                    ));
+                }
                 camera_count += 1;
                 active_camera_count += usize::from(camera.active);
                 if let Some(settings) = &camera.settings {
@@ -1087,6 +1099,9 @@ fn default_enabled() -> bool {
 pub struct CameraComponent {
     #[serde(default, with = "option_virtual_path_serde")]
     pub settings: Option<VirtualPath>,
+    /// Per-camera far plane, inherited from projection settings when omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub far: Option<f32>,
     /// Файл `.postprocess`; без него используется постобработка по умолчанию.
     #[serde(default, with = "option_virtual_path_serde")]
     pub post_process: Option<VirtualPath>,

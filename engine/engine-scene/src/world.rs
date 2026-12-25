@@ -1188,6 +1188,22 @@ impl World {
         self.object(handle)?.camera_settings.as_ref()
     }
 
+    /// Apply the scene override on asset load, leaving subsequent script edits independent.
+    pub fn set_camera_asset_settings(
+        &mut self,
+        handle: ObjectHandle,
+        mut settings: CameraSettings,
+    ) -> Result<(), SceneError> {
+        if let Some(far) = self
+            .object(handle)
+            .and_then(|o| o.camera.as_ref())
+            .and_then(|c| c.far)
+        {
+            settings.projection.far = far;
+        }
+        self.set_camera_settings(handle, settings)
+    }
+
     /// Проверяет и заменяет настройки существующей камеры.
     pub fn set_camera_settings(
         &mut self,
@@ -2341,7 +2357,13 @@ fn world_object(
         terrain: object.terrain.clone(),
         lod_group: object.lod_group.clone(),
         camera: object.camera.clone(),
-        camera_settings: object.camera.as_ref().map(|_| CameraSettings::default()),
+        camera_settings: object.camera.as_ref().map(|camera| {
+            let mut settings = CameraSettings::default();
+            if let Some(far) = camera.far.filter(|&far| far > settings.projection.near) {
+                settings.projection.far = far;
+            }
+            settings
+        }),
         post_process: object
             .camera
             .as_ref()
@@ -2911,6 +2933,27 @@ scale=[0.0,0.0,0.0]
             ),
             1e-5
         ));
+    }
+
+    #[test]
+    fn camera_far_overrides_asset_until_a_runtime_edit() {
+        let scene = "[[objects]]\nid='cam'\n[objects.camera]\nfar=75.0";
+        let doc = SceneDocument::parse("scene", scene).unwrap();
+        let mut world = World::from_document(&doc).unwrap();
+        let cam = world.active_camera();
+        assert_eq!(world.build_frame().0.camera.far, 75.0);
+        let mut asset = crate::CameraSettings::default();
+        asset.projection.far = 300.0;
+        world.set_camera_asset_settings(cam, asset).unwrap();
+        assert_eq!(world.build_frame().0.view.projection.far, 75.0);
+        asset.projection.near = 80.0;
+        assert!(world.set_camera_asset_settings(cam, asset).is_err());
+        assert_eq!(world.camera_of(cam).unwrap().far, 75.0);
+        world.set_camera_settings(cam, asset).unwrap();
+        assert_eq!(world.camera_of(cam).unwrap().far, 300.0);
+        for value in ["0.1", "-1.0", "nan", "inf"] {
+            assert!(SceneDocument::parse("scene", &scene.replace("75.0", value)).is_err());
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Камера редактора: она не входит в документ сцены и не сохраняется.
+//! Камера редактора: она не входит в документ сцены и хранит отдельные параметры проекции и полёта.
 
 use engine_scene::camera::Camera;
 use glam::{Mat4, Vec3};
@@ -11,7 +11,9 @@ const MAX_DISTANCE: f32 = 5000.0;
 const MAX_PITCH: f32 = 1.54;
 const ORBIT_RADIANS_PER_POINT: f32 = 0.006;
 const ZOOM_PER_WHEEL_POINT: f32 = 0.0025;
-const FOV_NARROW: f32 = std::f32::consts::FRAC_PI_3;
+pub const BASE_SPEED: f32 = 6.0;
+pub const SPEED: std::ops::RangeInclusive<f32> = 0.1..=200.0;
+pub const FOV: std::ops::RangeInclusive<f32> = 10.0..=150.0;
 
 /// Стандартный вид Scene. Глаз камеры находится на стороне, которую назван вид:
 /// `Front` смотрит вдоль -Z (движок: вперёд — -Z, глаз на +Z), `Right` — вдоль -X.
@@ -33,6 +35,8 @@ pub struct EditorCamera {
     pub yaw: f32,
     pub pitch: f32,
     pub distance: f32,
+    pub speed: f32,
+    pub fov_degrees: f32,
 }
 
 impl Default for EditorCamera {
@@ -42,6 +46,8 @@ impl Default for EditorCamera {
             yaw: 0.6,
             pitch: 0.4,
             distance: 8.0,
+            speed: BASE_SPEED,
+            fov_degrees: 60.0,
         }
     }
 }
@@ -73,7 +79,7 @@ impl EditorCamera {
             position: self.eye(),
             target: self.target,
             up: Vec3::Y,
-            fov_narrow: FOV_NARROW,
+            fov_narrow: self.fov_degrees.to_radians(),
             near: (self.distance * 0.01).clamp(0.01, 1.0),
             far: (self.distance * 100.0).max(1000.0),
         }
@@ -94,8 +100,8 @@ impl EditorCamera {
 
     /// Сцена следует за курсором: точка на глубине цели остаётся под ним.
     pub fn pan(&mut self, dx: f32, dy: f32, viewport_height: f32) {
-        let world_per_point =
-            2.0 * self.distance * (FOV_NARROW * 0.5).tan() / viewport_height.max(1.0);
+        let world_per_point = 2.0 * self.distance * (self.fov_degrees.to_radians() * 0.5).tan()
+            / viewport_height.max(1.0);
         self.target += (self.up() * dy - self.right() * dx) * world_per_point;
     }
 
@@ -128,7 +134,7 @@ impl EditorCamera {
     /// Показывает сферу целиком, сохраняя направление взгляда.
     pub fn focus(&mut self, center: Vec3, radius: f32) {
         self.target = center;
-        let half_fov = FOV_NARROW * 0.5;
+        let half_fov = self.fov_degrees.to_radians() * 0.5;
         self.distance = (radius.max(0.05) / half_fov.sin() * 1.2).clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
@@ -272,6 +278,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             distance: 5.0,
+            ..Default::default()
         };
         assert_near(camera.eye(), Vec3::new(1.0, 2.0, 8.0));
         assert_near(camera.right(), Vec3::X);
@@ -351,7 +358,7 @@ mod tests {
         let mut camera = EditorCamera::default();
         camera.focus(Vec3::new(4.0, 0.0, 0.0), 2.0);
         assert_eq!(camera.target, Vec3::new(4.0, 0.0, 0.0));
-        assert!(camera.distance * (FOV_NARROW * 0.5).sin() >= 2.0);
+        assert!(camera.distance * (camera.camera().fov_narrow * 0.5).sin() >= 2.0);
     }
 
     #[test]

@@ -27,6 +27,7 @@ Focus determines the shortcut target. View changes move the editor camera, also 
 | Alt+left drag | Orbit |
 | Middle drag or Mod+Alt+left drag | Pan |
 | Wheel | Zoom in Mouse mode |
+| Right mouse button + wheel | Scroll down to fly faster or up to slow down without zooming |
 | Mod during gizmo drag | Temporarily snap |
 | Mod+click / Shift+click | Toggle membership / add in Scene or select a range in Hierarchy |
 | Numpad 1 / 3 / 7 | Front / right / top. With Ctrl use back / left / bottom |
@@ -41,9 +42,32 @@ Focus determines the shortcut target. View changes move the editor camera, also 
 | Escape with a terrain tool | Finish the stroke and switch to None; Undo reverts its edits |
 | Shift / Alt on UI anchor preset | Also set pivot / position |
 
-**Edit → Scene Navigation** defaults to Auto. Point scrolling orbits, Shift pans, line scrolling zooms. In Trackpad mode swipe to orbit, Shift+swipe to pan, pinch or Mod+swipe to zoom. Mouse forces wheel zoom.
+**Edit → Scene Navigation** defaults to Auto. Point scrolling orbits, Shift pans, line scrolling zooms. In Trackpad mode swipe to orbit, Shift+swipe to pan, pinch or Mod+swipe to zoom. Mouse forces wheel zoom outside right-button flight.
+
+### Context menus
+
+Right-click an object or empty space in Hierarchy, an asset or folder in Project, a component header in Inspector, or a dock tab. Windows menus show command icons when the system icon font is available. macOS uses native menus.
+
+- Right-click an object in Hierarchy and choose **Lights → Point Light** to add a child.
+- Right-click a folder in Project and choose **Create → Material** to create a material there.
+
+### Scene camera and overlays
+
+**Camera** on the right of the Scene toolbar controls the editor camera, including during Play. **Speed** ranges from 0.1 to 200 world units per second (default 6). **FOV** ranges from 10° to 150° on the narrower axis (default 60°). While holding the right mouse button, scroll down one line to multiply Speed by 1.2 or up one line to divide it by 1.2. A translucent indicator at the center of Scene shows the multiplier relative to 6 for two seconds after a wheel or slider change.
+
+**Post Process** accepts one `.postprocess` file. Drag it from Project onto **Camera** or its Post Process area, or search by path without regard to case. **Current folder** lists direct children of the open Project folder. **Other folders** includes subfolders. **None** restores the default effects. Missing or invalid files use defaults and report an error in Console. Scene keeps depth of field and motion blur disabled.
+
+Closing the editor normally or switching projects saves **View**, all five **Overlays** switches and Camera settings locally per project. Reopening restores them. Wireframe requires GPU support. These controls leave Game, scene files and camera transforms unchanged in the project.
 
 ## Examples
+
+### Adjust flight speed
+
+Hold the right mouse button over Scene, press W and scroll down one line. The indicator shows **1.2×** when starting at the default speed. Release the button and open **Camera** to see the new Speed.
+
+### Preview a look
+
+In Project, open the folder containing a `.postprocess` asset. Open **Scene → Camera**, set FOV to 75° and type part of the asset name into **Search post effects**. Select it under **Current folder**. Switch to Game to compare with the game camera. Return to Scene and select **None** to remove the preview.
 
 ### Inspect without editing
 
@@ -66,6 +90,8 @@ position = [1.0, 1.0, 0.0]
 ```
 
 ## Pitfalls
+
+In Scene, clicks can pass through cutouts in masked meshes. For example, click between grass blades to select the water behind them, or click a visible blade to select the grass. Wireframe, Overdraw and views without depth data use triangle intersections. Blended surfaces remain selectable by geometry even at zero opacity.
 
 Text fields, modal dialogs and Game input can take keyboard focus. During Play, F and numpad view keys do not move the Scene camera while the pointer is over Game. Release the right mouse button before switching gizmos. On Windows select Trackpad manually if Auto interprets swipes as wheel input.
 

@@ -2536,6 +2536,7 @@ params = { model = { asset = "/models/base-b.fbx" } }
         let added = scene.edit_object("door.handle", None, |object| {
             object.camera = Some(engine_scene::CameraComponent {
                 settings: None,
+                far: None,
                 post_process: None,
                 screen_shaders: Vec::new(),
                 active: false,

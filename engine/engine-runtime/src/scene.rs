@@ -688,7 +688,7 @@ fn prepare_scene_with_loaders_interruptible(
     for (handle, settings_path, _) in &cameras {
         if let Some(path) = settings_path {
             world
-                .set_camera_settings(*handle, loaded_settings[path])
+                .set_camera_asset_settings(*handle, loaded_settings[path])
                 .map_err(|error| LoadError::Failed(error.to_string()))?;
         }
     }

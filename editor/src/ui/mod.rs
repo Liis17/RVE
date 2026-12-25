@@ -3,7 +3,8 @@
 pub(crate) mod appearance;
 pub mod asset_inspector;
 pub mod console;
-mod debug_view;
+pub(crate) mod context_menu;
+pub(crate) mod debug_view;
 pub mod game_view;
 pub mod hierarchy;
 pub mod inspector;
@@ -38,6 +39,23 @@ use egui_dock::DockState;
 /// Editor scrollbars reserve room instead of intercepting clicks on the content's right edge.
 pub(crate) fn editor_context() -> egui::Context {
     let ctx = egui::Context::default();
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("WINDIR") {
+        let dir = std::path::PathBuf::from(dir).join("Fonts");
+        if let Ok(bytes) = std::fs::read(dir.join("SegoeIcons.ttf"))
+            .or_else(|_| std::fs::read(dir.join("segmdl2.ttf")))
+        {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("fluent".into(), egui::FontData::from_owned(bytes).into());
+            fonts.families.insert(
+                egui::FontFamily::Name("Menu icons".into()),
+                vec!["fluent".into()],
+            );
+            ctx.set_fonts(fonts);
+        }
+    }
     ctx.all_styles_mut(|style| style.spacing.scroll = egui::style::ScrollStyle::solid());
     ctx
 }

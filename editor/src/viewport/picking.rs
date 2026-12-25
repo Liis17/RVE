@@ -92,15 +92,21 @@ fn local_triangles(model: &Model) -> impl Iterator<Item = Triangle> + '_ {
 /// Ближайшее попадание луча в модель, размещённую матрицей `model_matrix`, перебором всех треугольников.
 #[cfg(test)]
 pub fn ray_model(ray: Ray, model: &Model, model_matrix: Mat4) -> Option<f32> {
-    ray_model_part(ray, model, model_matrix).map(|(distance, _)| distance)
+    ray_model_part(ray, model, model_matrix, |_, _| true).map(|(distance, _)| distance)
 }
 
-fn ray_model_part(ray: Ray, model: &Model, model_matrix: Mat4) -> Option<(f32, usize)> {
+fn ray_model_part(
+    ray: Ray,
+    model: &Model,
+    model_matrix: Mat4,
+    mut visible: impl FnMut(f32, usize) -> bool,
+) -> Option<(f32, usize)> {
     local_triangles(model)
         .filter_map(|(triangle, part)| {
             let [a, b, c] = triangle.map(|point| model_matrix.transform_point3(point));
             Some((ray_triangle(ray, a, b, c)?, part))
         })
+        .filter(|&(distance, part)| visible(distance, part))
         .min_by(compare_hits)
 }
 
@@ -169,7 +175,7 @@ impl ModelBvh {
     /// Ближайшее попадание луча в локальных координатах; `det_epsilon` — порог локального определителя.
     #[cfg(test)]
     pub fn raycast(&self, origin: Vec3, direction: Vec3, det_epsilon: f32) -> Option<f32> {
-        self.raycast_part(origin, direction, det_epsilon)
+        self.raycast_part(origin, direction, det_epsilon, |_, _| true)
             .map(|(distance, _)| distance)
     }
 
@@ -178,6 +184,7 @@ impl ModelBvh {
         origin: Vec3,
         direction: Vec3,
         det_epsilon: f32,
+        mut visible: impl FnMut(f32, usize) -> bool,
     ) -> Option<(f32, usize)> {
         if self.nodes.is_empty() {
             return None;
@@ -195,6 +202,7 @@ impl ModelBvh {
                     for &([a, b, c], part) in &self.triangles[start..start + len] {
                         if let Some(t) = ray_triangle_eps(origin, direction, a, b, c, det_epsilon)
                             && nearest.is_none_or(|best| compare_hits(&(t, part), &best).is_lt())
+                            && visible(t, part)
                         {
                             nearest = Some((t, part));
                         }
@@ -304,7 +312,8 @@ pub fn ray_model_cached(
     ray: Ray,
     model_matrix: Mat4,
 ) -> Option<f32> {
-    ray_model_part_cached(cache, key, model, ray, model_matrix).map(|(distance, _)| distance)
+    ray_model_part_cached(cache, key, model, ray, model_matrix, |_, _| true)
+        .map(|(distance, _)| distance)
 }
 
 /// Same hit test as scene selection, with the index of the actual FBX part hit.
@@ -314,13 +323,17 @@ pub fn ray_model_part_cached(
     model: &Arc<Model>,
     ray: Ray,
     model_matrix: Mat4,
+    visible: impl FnMut(f32, usize) -> bool,
 ) -> Option<(f32, usize)> {
     let Some(local) = to_local(ray, model_matrix) else {
-        return ray_model_part(ray, model, model_matrix);
+        return ray_model_part(ray, model, model_matrix, visible);
     };
-    cache
-        .get_or_build(key, model)
-        .raycast_part(local.origin, local.direction, local.det_epsilon)
+    cache.get_or_build(key, model).raycast_part(
+        local.origin,
+        local.direction,
+        local.det_epsilon,
+        visible,
+    )
 }
 
 /// Кэш BVH по ключу модели.
@@ -438,9 +451,31 @@ mod tests {
                 &model,
                 ray(5.0, 0.0),
                 Mat4::IDENTITY,
+                |_, _| true,
             ),
             Some((6.0, 11))
         );
+    }
+
+    #[test]
+    fn discarded_grass_does_not_hide_water_or_a_visible_blade_behind_it() {
+        let base = [A.to_array(), B.to_array(), C.to_array()];
+        let layers = (0..10)
+            .map(|n| mesh(&base.map(|[x, y, _]| [x, y, -(n as f32)]), vec![0, 1, 2]))
+            .collect();
+        let model = Arc::new(model(layers));
+        let mut cache = PickCache::default();
+        for (depth, expected) in [(5.0, 0), (9.0, 4), (20.0, 7)] {
+            let hit = ray_model_part_cached(
+                &mut cache,
+                "layers",
+                &model,
+                ray(5.0, 0.0),
+                Mat4::IDENTITY,
+                |t, part| part == 7 || t >= depth,
+            );
+            assert_eq!(hit.unwrap().1, expected);
+        }
     }
 
     fn triangle_model() -> Model {
