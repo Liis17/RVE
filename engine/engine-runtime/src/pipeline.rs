@@ -137,6 +137,7 @@ pub(crate) struct FrameSnapshot {
     pub fog_volumes: Vec<engine_render::FogVolume>,
     /// Активные экземпляры тирейна кадра.
     pub terrains: Vec<TerrainFrame>,
+    pub leaf_obstacles: Vec<engine_scene_render::leaves::Obstacle>,
     /// Команды эмиттеров, поставленные скриптами за кадр: перезапуск и выброс.
     pub particle_commands: Vec<engine_scene::world::ParticleCommand>,
     /// Игровое время скриптового потока на момент снимка; основа шага симуляции частиц.
@@ -250,6 +251,7 @@ pub(crate) struct GpuSceneTable {
     /// Один GPU-ресурс на virtual path; объекты сцены ссылаются на общую запись.
     pub terrains: HashMap<String, (TerrainResourceKey, TerrainId)>,
     pub terrain_meshes: HashMap<String, GpuLevels>,
+    pub leaf_collision_terrains: HashSet<TerrainId>,
 }
 
 impl GpuSceneTable {
@@ -520,6 +522,8 @@ pub(crate) struct ScriptThreadConfig {
     /// Включённые сцены проекта: только они принимаются `rve.scene.load`.
     pub enabled_scenes: Vec<String>,
     pub sources: std::collections::BTreeMap<String, String>,
+    /// Навигационная сетка стартовой сцены.
+    pub navigation: Option<Arc<engine_nav::NavGraph>>,
     pub sound_events: engine_scene::SoundEventCatalog,
     pub input_settings: engine_project::InputSettings,
     /// `[audio] spatializer` проекта: начальное значение `rve.audio.get_spatializer()`.

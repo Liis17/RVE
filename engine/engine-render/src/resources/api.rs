@@ -162,6 +162,7 @@ impl Renderer {
             upload_serial,
             skin: None,
             tree: tree_buffer,
+            leaves: None,
         }));
         Ok(MeshId(self.meshes.len() - 1))
     }
@@ -185,6 +186,12 @@ impl Renderer {
             .map(|buffers| buffers.upload_serial)
             .ok_or(RenderError::InvalidMesh("MeshId не принадлежит renderer"))?;
         self.flush_upload_serial(upload_serial)?;
+        if let Some(source) = self.meshes[mesh.0]
+            .as_ref()
+            .and_then(|buffers| buffers.leaves.as_ref())
+        {
+            self.destroy_mesh(source.card)?;
+        }
         let buffers = self
             .meshes
             .get_mut(mesh.0)

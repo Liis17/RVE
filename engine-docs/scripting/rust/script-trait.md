@@ -231,7 +231,7 @@ fn on_collision_exit(&mut self, _ctx: &mut Context<'_>, _other: Object);
 
 ### Script::on_joint_break
 
-Called when a joint between this object and another body or the world breaks. Runs on both objects. The joint is already removed. Libraries built with an ABI older than 36 do not receive it.
+Called when a joint between this object and another body or the world breaks. Runs on both objects. The joint is already removed. Libraries built with an ABI older than 37 do not receive it.
 
 ```rust
 fn on_joint_break(&mut self, _ctx: &mut Context<'_>, _event: JointBreak);

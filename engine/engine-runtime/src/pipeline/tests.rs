@@ -127,6 +127,7 @@ return Input
             ui_text_focus: Default::default(),
             scene_name: "input.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -231,6 +232,7 @@ return Input
             ui_text_focus: Default::default(),
             scene_name: "input.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -337,6 +339,7 @@ return Input
             ui_text_focus: Default::default(),
             scene_name: "input.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -871,6 +874,7 @@ fn empty_snapshot() -> FrameSnapshot {
         ui: crate::game_ui::empty_paint(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
+        leaf_obstacles: Vec::new(),
         terrains: Vec::new(),
         particle_commands: Vec::new(),
         sim_time: 0.0,
@@ -923,6 +927,7 @@ fn motion_snapshot(
         ui: crate::game_ui::empty_paint(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
+        leaf_obstacles: Vec::new(),
         terrains: Vec::new(),
         particle_commands: Vec::new(),
         sim_time: 0.0,
@@ -1435,6 +1440,7 @@ return Script
             ui_text_focus: Default::default(),
             scene_name: "scene.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -1810,6 +1816,7 @@ fn next_material_request(requests: &Receiver<RenderResourceRequest>) -> Box<Mate
 
 fn material_source() -> ObjectModel {
     ObjectModel {
+        leaf_collision_levels: Vec::new(),
         levels: vec![("models/crate.fbx".to_owned(), None)],
         sphere: None,
         material: None,
@@ -2008,6 +2015,45 @@ fn set_material_path_reaches_the_request_and_a_refused_reply_keeps_the_levels() 
 }
 
 #[test]
+fn leaf_obstacles_require_a_colliding_level_in_camera_range() {
+    let scene = format!("{MATERIAL_SCENE}[objects.collider]\nshape='box'\n");
+    let document = SceneDocument::parse("leaf.rvescene", &scene).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let object = world.handle("crate").unwrap();
+    let mut gpu = GpuSceneTable::default();
+    gpu.by_object.insert(object, material_levels(0));
+    gpu.material_sources.insert(object, material_source());
+    let (frame, _) = world.build_frame();
+    let count = |gpu: &GpuSceneTable, eye: Vec3| {
+        let mut frame = frame.clone();
+        frame.camera.position = eye;
+        make_snapshot(
+            frame,
+            &world,
+            gpu,
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::default(),
+        )
+        .unwrap()
+        .leaf_obstacles
+        .len()
+    };
+    assert_eq!(count(&gpu, Vec3::ZERO), 0);
+    gpu.material_sources
+        .get_mut(&object)
+        .unwrap()
+        .leaf_collision_levels = vec![1];
+    assert_eq!(count(&gpu, Vec3::ZERO), 0);
+    gpu.material_sources
+        .get_mut(&object)
+        .unwrap()
+        .leaf_collision_levels = vec![0];
+    assert_eq!(count(&gpu, Vec3::Z * 41.), 0);
+    assert_eq!(count(&gpu, Vec3::Z * 40.), 1);
+}
+
+#[test]
 fn snapshot_selects_screen_size_level_by_the_sphere_of_level_zero() {
     let scene = MATERIAL_LOD_SCENE
         .replace(
@@ -2068,6 +2114,7 @@ fn set_material_path_covers_parts_from_every_lod_level() {
     gpu_scene.material_sources.insert(
         crate_handle,
         ObjectModel {
+            leaf_collision_levels: Vec::new(),
             levels: vec![
                 ("models/crate.fbx".to_owned(), None),
                 ("models/crate_lod.fbx".to_owned(), None),
@@ -2737,6 +2784,7 @@ fn physics_step_sent_after_host_stopped_physics_is_not_a_failure() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -2883,6 +2931,7 @@ return Clock
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3006,6 +3055,7 @@ return Script
             ui_text_focus: Default::default(),
             scene_name: "physics-start.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3141,6 +3191,7 @@ return Move
             ui_text_focus: Default::default(),
             scene_name: "physics-teleport.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3334,6 +3385,7 @@ fn physics_reply_disconnect_sets_runtime_exit_code_one() {
             ui_text_focus: Default::default(),
             scene_name: "physics-failure.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3430,6 +3482,7 @@ fn scripts_input_edges_follow_background_transitions() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3761,6 +3814,7 @@ fn lua_load_error_is_reported_before_window_and_stops_modules() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3836,6 +3890,7 @@ fn script_library_load_error_is_reported_before_ready() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3907,6 +3962,7 @@ fn graceful_script_shutdown_runs_on_destroy_before_interrupt() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -3988,6 +4044,7 @@ fn script_quit_stops_the_headless_pipeline_gracefully_with_success_status() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -4074,6 +4131,7 @@ fn script_thread_panic_after_ready_sets_failure_and_stops_render() {
             ui_text_focus: Default::default(),
             scene_name: "startup.rvescene".to_owned(),
             enabled_scenes: Vec::new(),
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),
@@ -4313,6 +4371,7 @@ fn start_test_scripts_wired(
             ui_text_focus: Default::default(),
             scene_name: "spawn.rvescene".to_owned(),
             enabled_scenes: wiring.enabled_scenes,
+            navigation: None,
             save_path: None,
             save_schema: engine_script::SaveSchema::default(),
             cursor: CursorControl::default(),

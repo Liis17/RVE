@@ -25,6 +25,25 @@ pub enum NavFormatError {
     BudgetExceeded,
 }
 
+impl std::fmt::Display for NavFormatError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidMagic => "file is not a .rvenav navigation mesh",
+            Self::UnsupportedVersion => ".rvenav format version is not supported",
+            Self::Truncated => ".rvenav is truncated",
+            Self::TrailingBytes => ".rvenav has trailing data",
+            Self::InvalidHeader => ".rvenav has an invalid header",
+            Self::InvalidConfig => ".rvenav has invalid bake parameters",
+            Self::InvalidIndex => ".rvenav has an index out of range",
+            Self::InvalidPolygon => ".rvenav has an invalid polygon",
+            Self::InvalidPortal => ".rvenav has an invalid portal",
+            Self::BudgetExceeded => ".rvenav exceeds the supported size",
+        })
+    }
+}
+
+impl std::error::Error for NavFormatError {}
+
 #[derive(Clone, Copy)]
 struct Header {
     config: NavConfig,

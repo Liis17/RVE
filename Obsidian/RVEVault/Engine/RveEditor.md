@@ -2,7 +2,7 @@
 
 Parent: [[Index]]
 
-Tree Generator открывает [[Engine/EngineTree]] из Project в отдельном окне. `editor/src/tree_edit.rs` ведёт историю и конфликт с диском, запускает фоновую сборку актуальных параметров. `editor/src/viewport/tree_preview.rs` показывает модель в отдельном viewport. Save обновляет сцену, Place in Scene создаёт объект через историю сцены.
+Tree Generator открывает [[Engine/EngineTree]] из Project в отдельном окне. `editor/src/tree_edit.rs` ведёт историю и конфликт с диском, запускает фоновую сборку актуальных параметров. `editor/src/viewport/tree_preview.rs` показывает модель в отдельном viewport с локальным ветром и листопадом из [[Engine/EngineTree]]. Save обновляет сцену, Place in Scene создаёт объект через историю сцены.
 
 ## Назначение
 
@@ -239,7 +239,7 @@ shortcuts W/E/R. `help` и `clear` работают всегда. Остальн
 
 - Бинарь ищется рядом с редактором. При `rve-sdk.toml` берётся `rve-player-dev[.exe]`, иначе `rve-player[.exe]` (в checkout — `build/debug`). Если файла нет, Console получает ошибку с подсказкой `cargo build -p rve-player`.
 - Аргументы: `--project`, `--editor-ipc`, `--save-path <project>/.rve/playersave/save.toml`; `--scripts` указывает на копию библиотеки (`.rve/editor/scripts/`) или на явный `--scripts`; `--prefab-catalog` передаётся только для несохранённого открытого списка префабов. Снимок этого списка пишется в `.rve/editor/play/` и удаляется после выхода процесса. Сетевые флаги: `--host [--host-addr 0.0.0.0:<порт>]` или `--connect` с `--server-fingerprint` либо `--insecure-no-pin`. Проверки формы сети совпадают с встроенным Play.
-- Текущий документ сцены сериализуется во временный `Assets/rve-play-*.rvescene`; его virtual path идёт в сообщении `start` и выбирается runtime вместо проектной стартовой сцены. Файл удаляется после выхода процесса или неудачного запуска. Остатки аварийно завершённых редакторов убирает `play_scenes::remove_stale` при открытии проекта: только обычные файлы прямо в `Assets` с именем ровно `rve-play-<pid>-<nanos>.rvescene`, и только если ОС подтверждает, что процесса `<pid>` на этом компьютере нет. Ошибка удаления даёт предупреждение в Console и не мешает открытию.
+- Текущий документ сцены сериализуется во временный `Assets/rve-play-*.rvescene`; его virtual path идёт в сообщении `start` и выбирается runtime вместо проектной стартовой сцены. Для сцены с `[navigation]` рядом копируется её `.rvenav` под именем снимка; он удаляется вместе со снимком. Файл удаляется после выхода процесса или неудачного запуска. Остатки аварийно завершённых редакторов убирает `play_scenes::remove_stale` при открытии проекта: только обычные файлы прямо в `Assets` с именем ровно `rve-play-<pid>-<nanos>.rvescene` или `.rvenav`, и только если ОС подтверждает, что процесса `<pid>` на этом компьютере нет. Ошибка удаления даёт предупреждение в Console и не мешает открытию.
 - Пароль комнаты не попадает в аргументы: он уходит сообщением `start`, переменная `RVE_NET_PASSWORD` из окружения редактора у дочернего процесса удаляется. Пароль с переводом строки отклоняется до запуска.
 - Редактор не загружает библиотеку скриптов на пути Play: `start_play_now` для этого режима её не требует и не вызывает `load_manual_library`. Библиотека для Inspector по-прежнему загружается после autobuild и при явном `--scripts`. Остаточный риск: зависание при загрузке библиотеки внутри самого редактора не покрыто изоляцией.
 - Порядок старта: `write_autosave` как у встроенного Play, затем `spawn`. `hello` должен прийти за 10 с, иначе процесс завершается. После `hello` редактор отправляет `start`; `running` приходит, когда окно игры работает. Машина состояний `PlayMachine`: `Launching` → `Loading` → `Running` → `Stopping` → `Killing` → `Exited`. Версия протокола, которую редактор не поддерживает, статус до `hello` или повторный `hello` завершают процесс.
@@ -491,7 +491,7 @@ File → Build Player… и Build Player with Server… открывают Build
 | Edit scene | `select_objects`, `create_object`, `delete_objects`, `duplicate_objects`, `set_parent`, `rename_object`, `change_id`, `set_transform`, `set_component` (по умолчанию слияние с текущим значением), `remove_component`, `set_script_param`, `set_camera_active`, `set_static` (`children` также помечает потомков), `undo`, `redo` |
 | Write assets | `save_scene`, `open_scene`, `new_scene`, `open_project`, `write_asset_settings`, `create_folder`, `write_text_file`, `rename_asset`, `delete_asset`, `import_files`, `create_prefab`, `apply_to_prefab` |
 | Play | `play_start`, `play_stop`, `play_pause`, `play_resume`, `console_command` |
-| Build | `build_scripts`, `build_player`, `build_status`, `bake_acoustics`, `acoustic_bake_status` |
+| Build | `build_scripts`, `build_player`, `build_status`, `bake_acoustics`, `acoustic_bake_status`, `bake_navigation`, `cancel_navigation_bake`, `navigation_bake_status` |
 
 Правки сцены отклоняются во время Play, как и в Inspector. Каждая правка проходит через `EditorScene` с `SceneDocument::validate` и становится отдельным шагом undo: перед ней закрывается непрерывная правка (`end_continuous_edit`). Открытие проекта или сцены и `new_scene` при несохранённых изменениях требуют `discard_changes=true`; модальный диалог при этом не открывается. При `discard_changes=true` автосохранение изменённой сцены удаляется только после успешного открытия проекта или сцены либо создания новой сцены; при ошибке копия остаётся на месте. Инструменты, которым нужен проект, без открытого проекта возвращают ошибку.
 
@@ -709,3 +709,11 @@ The import is not modal: the scene stays editable, but Generate All and Apply ar
 After the write one Undo entry sets `[geo].path`. With heights it also sets `base_height` to the lowest height of the area, makes the area the base and applies the weak erosion preset under the rule above; an OSM-only file keeps the base. If the scene registry, terrain slot or generator settings changed meanwhile, or Play is running, the file stays and the settings are left alone with a message. The window reports filled heights, skipped objects and objects per class, and with OSM data the attribution line.
 
 MCP `terrain_geo_import` uses the same job and checks: a terrain `path` or `object`, absolute `files` and `osm`, optional `center` (default: center of the height files) and `size_km`, `output` inside Assets and `overwrite`. It returns a job id; `terrain_generate_status` shows the import in `geo_import` with state, progress, error, report, `settings_error` and attribution, and `terrain_generate_cancel` cancels it.
+
+## Навигационная сетка
+
+Inspector без выделения показывает Scene → Navigation под Wind (кроме префабов): Add / Remove Navigation, профиль агента, размеры клетки и маска слоёв проходят через `EditorScene::set_navigation` и общую историю Undo. Во время Play поля заблокированы.
+
+Bake Navigation (`editor/src/nav_bake.rs`, `NavBake`) снимает мир и геометрию текущего документа, включая несохранённые правки, запекает в фоновом потоке через `engine-nav-scene` и атомарно пишет `<scene>.rvenav`. Нужны сохранённый путь сцены и остановленный Play. Отмена и ошибка оставляют прежний файл; открытие другой сцены отменяет запекание. Статус показывают Inspector, Console и MCP-инструменты прав Build. Автоматического запекания нет.
+
+Встроенный Play загружает сетку функцией `load_for_play` с проверкой хеша; непригодная сетка даёт предупреждение, и Play идёт без запросов пути. При `rve.scene.load` граф меняется сразу после `replace_scene`, как в runtime.

@@ -353,6 +353,11 @@ impl Script for JointGuest {
         if self.name != "second" {
             return;
         }
+        let invalid = rve_sdk::Vec3::new(f32::NAN, 0.0, 0.0);
+        assert_eq!(
+            ctx.navigation().find_path(invalid, rve_sdk::Vec3::ZERO),
+            Err(rve_sdk::navigation::NavError::InvalidPoint)
+        );
         let object = ctx.object();
         let arm = ctx.find("arm");
         assert_eq!(object.joint(ctx), Ok(None));
@@ -409,6 +414,7 @@ fn sdk_module() -> &'static RveModule {
 
 #[test]
 fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
+    assert_eq!(sdk_module().header.abi_version, 37);
     let mut scene_loop = guest_loop(sdk_module());
     let mut messages = Vec::new();
     for _ in 0..4 {
@@ -428,7 +434,7 @@ fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
 }
 
 #[test]
-fn guests_from_abi28_to_abi35_run_both_scripts_without_the_break_callback() {
+fn guests_from_abi28_to_abi36_run_both_scripts_without_the_break_callback() {
     let current = sdk_module();
     // SAFETY: the SDK macro owns an immutable process-lifetime descriptor table.
     let descriptors = unsafe { std::slice::from_raw_parts(current.scripts, current.script_count) };
@@ -460,7 +466,7 @@ fn guests_from_abi28_to_abi35_run_both_scripts_without_the_break_callback() {
             .collect::<Vec<_>>()
             .into_boxed_slice(),
     );
-    for abi_version in [28, 35] {
+    for abi_version in [28, 35, 36] {
         assert!(abi_version < RVE_SCRIPT_ABI_VERSION);
         let module = Box::leak(Box::new(RveModule {
             header: RveHeader {

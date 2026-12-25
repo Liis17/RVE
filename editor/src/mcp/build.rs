@@ -35,7 +35,38 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
             json!({"type":"object","properties":{},"additionalProperties":false}),
             Permission::Build,
         ),
+        ToolSpec::new(
+            "bake_navigation",
+            "Start a background navigation mesh bake for the open scene. The scene needs a [navigation] section.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+            Permission::Build,
+        ),
+        ToolSpec::new(
+            "cancel_navigation_bake",
+            "Cancel the running navigation bake; the previous mesh file stays.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+            Permission::Build,
+        ),
+        ToolSpec::new(
+            "navigation_bake_status",
+            "Return the current or last navigation bake status.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+            Permission::Build,
+        ),
     ]
+}
+
+fn navigation_status(app: &mut EditorApp) -> Value {
+    use crate::nav_bake::NavBakeStatus;
+    match app.mcp_state_mut().nav_bake.status() {
+        NavBakeStatus::Idle => json!({"status": "idle"}),
+        NavBakeStatus::Running => json!({"status": "running"}),
+        NavBakeStatus::Succeeded(polygons) => {
+            json!({"status": "succeeded", "polygons": polygons})
+        }
+        NavBakeStatus::Cancelled => json!({"status": "cancelled"}),
+        NavBakeStatus::Failed(error) => json!({"status": "failed", "error": error}),
+    }
 }
 
 pub(super) fn call(app: &mut EditorApp, tool: &str, arguments: &Value) -> Result<Value, String> {
@@ -98,6 +129,15 @@ pub(super) fn call(app: &mut EditorApp, tool: &str, arguments: &Value) -> Result
             };
             Ok(result)
         }
+        "bake_navigation" => {
+            crate::nav_bake::start(app.mcp_state_mut())?;
+            Ok(navigation_status(app))
+        }
+        "cancel_navigation_bake" => {
+            app.mcp_state_mut().nav_bake.cancel();
+            Ok(navigation_status(app))
+        }
+        "navigation_bake_status" => Ok(navigation_status(app)),
         _ => Err(format!("unknown Build tool: {tool}")),
     }
 }
@@ -120,6 +160,21 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, "with_server must be a boolean");
+    }
+
+    #[test]
+    fn navigation_bake_needs_a_project_and_reports_idle_status() {
+        let mut app = EditorApp::new_for_mcp_tests_with_state(EditorState::new(None));
+        assert_eq!(
+            call(&mut app, "bake_navigation", &json!({})).unwrap_err(),
+            "open a project before baking navigation"
+        );
+        for tool in ["cancel_navigation_bake", "navigation_bake_status"] {
+            assert_eq!(
+                call(&mut app, tool, &json!({})).unwrap(),
+                json!({"status": "idle"})
+            );
+        }
     }
 
     #[test]

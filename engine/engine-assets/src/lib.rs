@@ -12,7 +12,7 @@ pub use animation::{ModelAnimation, ModelKey, ModelMarker, ModelTrack};
 /// Возвращает `true`, если байты начинаются с сигнатуры готовой модели.
 pub use prebuilt::{PREBUILT_MODEL_MAX_BYTES, PREBUILT_MODEL_VERSION, is_prebuilt_model};
 pub use skin::{ModelInheritMode, ModelJoint, ModelNode, ModelSkeleton, ModelSkin, ModelTransform};
-pub use tree::{ModelTreeKind, ModelTreeSurface, ModelTreeVertex};
+pub use tree::{LeafFall, ModelTreeKind, ModelTreeSurface, ModelTreeVertex};
 
 #[cfg(feature = "fbx")]
 use bevy_mikktspace::{Geometry, TangentSpace};
@@ -4984,6 +4984,7 @@ mod tests {
         assert_eq!(
             bark.material.tree,
             Some(ModelTreeSurface {
+                fall: None,
                 kind: ModelTreeKind::Bark,
                 pixelated: false,
                 translucency: 0.0,
@@ -4998,6 +4999,7 @@ mod tests {
         assert_eq!(
             leaves.material.tree,
             Some(ModelTreeSurface {
+                fall: None,
                 kind: ModelTreeKind::Leaves,
                 pixelated: false,
                 translucency: tree.leaves.translucency,
@@ -5005,6 +5007,28 @@ mod tests {
         );
         assert_eq!(expected.textures.len(), 3);
         assert_eq!(expected.textures[2].rgba, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn falling_cards_follow_the_leaf_texture_source() {
+        let temp = TempAssets::new("falling-leaves");
+        temp.write("leaf.png", &rgba_png());
+        let mut tree = TreeAsset::default();
+        tree.leaves.falling = true;
+        tree.leaves.fall_rate = 4.0;
+        tree.leaves.lifetime = 6.0;
+        tree.leaves.collisions = false;
+        for texture in [None, Some("/leaf.png".to_string())] {
+            tree.leaves.texture = texture;
+            let model = temp.assets().build_tree(&tree).unwrap();
+            assert!(model.meshes[0].material.tree.unwrap().fall.is_none());
+            let settings = model.meshes[1].material.tree.unwrap().fall.unwrap();
+            assert_eq!(settings.atlas, tree.leaves.texture.is_none());
+            assert_eq!(
+                (settings.rate, settings.lifetime, settings.collisions),
+                (4., 6., false)
+            );
+        }
     }
 
     #[test]

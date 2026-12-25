@@ -109,7 +109,7 @@ pub struct RigidBody {
 
 ### Joint
 
-Joint component of an object. An object owns at most one joint. See [Joints](../../physics/joints.md) for behavior. Appended in ABI v36.
+Joint component of an object. An object owns at most one joint. See [Joints](../../physics/joints.md) for behavior. Appended in ABI v37.
 
 ```rust
 use rve_sdk::{JointKind, Object};
@@ -152,7 +152,7 @@ pub fn new(kind: JointKind, connected: Option<Object>) -> Joint;
 
 ### JointKind
 
-What a joint keeps between its two bodies. Appended in ABI v36.
+What a joint keeps between its two bodies. Appended in ABI v37.
 
 ```rust
 use rve_sdk::HingeMotor;
@@ -177,7 +177,7 @@ pub enum JointKind {
 
 ### HingeMotor
 
-Motor of a hinge joint. Appended in ABI v36.
+Motor of a hinge joint. Appended in ABI v37.
 
 ```rust
 pub struct HingeMotor {
@@ -190,7 +190,7 @@ pub struct HingeMotor {
 
 ### JointBreak
 
-Argument of [`Script::on_joint_break`](script-trait.md#scripton_joint_break). Appended in ABI v36.
+Argument of [`Script::on_joint_break`](script-trait.md#scripton_joint_break). Appended in ABI v37.
 
 ```rust
 use rve_sdk::Object;

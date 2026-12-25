@@ -1,4 +1,4 @@
-//! Соединения физики для Rust-скриптов, ABI v36.
+//! Соединения физики для Rust-скриптов, ABI v37.
 
 use super::{AbiCallContext, finish_staged, guarded};
 use crate::lifecycle::ObjectState;

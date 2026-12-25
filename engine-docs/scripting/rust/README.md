@@ -15,6 +15,7 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [Components and animation](components.md) — Read before editing to preserve unrelated fields.
 - [Vectors and rotations](math.md) — Vec3 supports addition, subtraction and scalar multiplication and division.
 - [Audio playback and mixing](audio.md) — Attach an audio source for object playback.
+- [Navigation](navigation.md) — Find paths over the baked navigation mesh.
 - [Physics queries and bodies](physics.md) — A ray uses a world origin, a nonzero direction and a distance.
 - [Input and actions](input.md) — Read pressed and released for transitions and down for held controls.
 - [User interface](ui.md) — Resolve element IDs within a canvas.
@@ -200,6 +201,11 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`MouseButton`](input.md#mousebutton)
 - [`MouseButton::from_code`](input.md#mousebuttonfrom_code)
 - [`MouseButton::from_name`](input.md#mousebuttonfrom_name)
+- [`NavError`](navigation.md#naverror)
+- [`Navigation`](navigation.md#navigation-1)
+- [`Navigation::find_path`](navigation.md#navigationfind_path)
+- [`NavPath`](navigation.md#navpath)
+- [`NavPathStatus`](navigation.md#navpathstatus)
 - [`Net`](network.md#net)
 - [`Net::is_client`](network.md#netis_client)
 - [`Net::is_server`](network.md#netis_server)

@@ -8,6 +8,7 @@ mod explain;
 #[cfg(windows)]
 mod ico;
 mod models;
+mod navigation;
 mod platform;
 mod player;
 mod project;

@@ -7,6 +7,8 @@ pub mod abi;
 mod components;
 mod joint;
 mod math;
+/// Call-scoped path queries over the scene navigation mesh (ABI 36).
+pub mod navigation;
 mod platform;
 /// Call-scoped runtime scene API (ABI 35).
 pub mod scene;
@@ -2155,6 +2157,11 @@ impl<'a> Context<'a> {
     /// Returns call-scoped runtime scene access (ABI 35).
     pub fn scene(&self) -> scene::Scene<'_> {
         scene::Scene { host: self.host }
+    }
+
+    /// Returns call-scoped access to the navigation mesh of the current scene (ABI 36).
+    pub fn navigation(&self) -> navigation::Navigation<'_> {
+        navigation::Navigation { host: self.host }
     }
 
     /// Returns the name of the current scene, or `None` if the host does not report one.

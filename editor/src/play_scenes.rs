@@ -1,7 +1,8 @@
 //! Временные сцены Play в отдельном процессе: имя файла и очистка остатков.
 //!
-//! Снимок сцены лежит в `Assets`, пока работает `rve-player`. Если редактор завершился
-//! аварийно, файл остаётся в проекте и удаляется при следующем открытии.
+//! Снимок сцены и копия её навигационной сетки лежат в `Assets`, пока работает `rve-player`.
+//! Если редактор завершился аварийно, файлы остаются в проекте и удаляются при следующем
+//! открытии.
 
 use std::path::Path;
 
@@ -10,14 +11,14 @@ pub fn file_name(pid: u32, nanos: u128) -> String {
     format!("rve-play-{pid}-{nanos}.rvescene")
 }
 
-/// Процесс-владелец, если `name` в точности совпадает с результатом [`file_name`].
+/// Процесс-владелец, если `name` — результат [`file_name`] или навигационная сетка рядом с ним.
 fn owner(name: &str) -> Option<u32> {
-    let (pid, nanos) = name
-        .strip_prefix("rve-play-")?
-        .strip_suffix(".rvescene")?
-        .split_once('-')?;
+    let stem = name
+        .strip_suffix(".rvescene")
+        .or_else(|| name.strip_suffix(".rvenav"))?;
+    let (pid, nanos) = stem.strip_prefix("rve-play-")?.split_once('-')?;
     let (pid, nanos) = (pid.parse().ok()?, nanos.parse().ok()?);
-    (pid != 0 && file_name(pid, nanos) == name).then_some(pid)
+    (pid != 0 && file_name(pid, nanos).strip_suffix(".rvescene") == Some(stem)).then_some(pid)
 }
 
 /// Удаляет из каталога `assets` снимки сцен, владелец которых уже не работает. Подкаталоги не
@@ -137,9 +138,14 @@ mod tests {
     fn only_snapshots_of_finished_editors_are_removed() {
         let assets = TempAssets::new();
         assets.write(&file_name(41, 1_700_000_000_000_000_000));
+        assets.write("rve-play-41-1700000000000000000.rvenav");
         assets.write(&file_name(42, 5));
+        assets.write("rve-play-42-5.rvenav");
         assert!(remove_stale_with(&assets.0, |pid| pid == 42).is_empty());
-        assert_eq!(assets.names(), ["rve-play-42-5.rvescene"]);
+        assert_eq!(
+            assets.names(),
+            ["rve-play-42-5.rvenav", "rve-play-42-5.rvescene"]
+        );
     }
 
     #[test]
@@ -155,6 +161,7 @@ mod tests {
             "rve-play-41-5.rvescene.bak",
             "rve-play-41-5-copy.rvescene",
             "rve-play-041-5.rvescene",
+            "rve-play-041-5.rvenav",
             "rve-play-+41-5.rvescene",
             "rve-play-41-05.rvescene",
             "rve-play-99999999999-5.rvescene",

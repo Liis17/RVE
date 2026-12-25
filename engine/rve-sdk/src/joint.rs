@@ -5,7 +5,7 @@ use crate::abi::{
 };
 use crate::{Context, Object, PhysicsError};
 
-/// Motor of a hinge joint. Appended in ABI v36.
+/// Motor of a hinge joint. Appended in ABI v37.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HingeMotor {
     /// Target angular speed around the axis, in degrees per second.
@@ -14,7 +14,7 @@ pub struct HingeMotor {
     pub max_torque: f32,
 }
 
-/// What a joint keeps between its two bodies. Appended in ABI v36.
+/// What a joint keeps between its two bodies. Appended in ABI v37.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JointKind {
     /// Keeps the relative position and rotation.
@@ -37,7 +37,7 @@ pub enum JointKind {
     },
 }
 
-/// Joint component of an object: at most one per object. Appended in ABI v36.
+/// Joint component of an object: at most one per object. Appended in ABI v37.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Joint {
     pub kind: JointKind,
@@ -154,7 +154,7 @@ impl Joint {
     }
 }
 
-/// Break of a joint, delivered to both of its objects. Appended in ABI v36.
+/// Break of a joint, delivered to both of its objects. Appended in ABI v37.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JointBreak {
     /// The other object of the joint; `None` when it was anchored to the world.

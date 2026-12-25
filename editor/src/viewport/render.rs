@@ -1120,6 +1120,7 @@ pub struct SceneRenderer {
     grid_shader: Option<ShaderId>,
     scene_draws: Vec<DrawCommand>,
     pub(crate) scene_masks: HashSet<(ObjectHandle, usize)>,
+    pub(crate) leaves: [engine_scene_render::leaves::LeafFall; 3],
     game_draws: Vec<DrawCommand>,
     /// Viewport захвата с отдельной камерой; создаётся только на время `capture_view`.
     capture_viewport: Option<ViewportId>,
@@ -1318,6 +1319,7 @@ impl SceneRenderer {
             grid_shader: None,
             scene_draws: Vec::new(),
             scene_masks: HashSet::new(),
+            leaves: Default::default(),
             game_draws: Vec::new(),
             capture_viewport: None,
             capture_draws: Vec::new(),
@@ -2877,6 +2879,9 @@ impl SceneRenderer {
         world: &World,
         frame: &SceneFrame,
         particle_commands: &[ParticleCommand],
+        scene_terrain_frames: &[TerrainFrame],
+        terrain_frames: &[TerrainFrame],
+        scene_time: f64,
         particle_dt: Option<f32>,
         scene_camera: Camera,
         game_camera: Camera,
@@ -2985,6 +2990,43 @@ impl SceneRenderer {
             }
             resources.used_object_materials
         };
+        let obstacles = std::cell::OnceCell::new();
+        let [scene, game, capture] = &mut self.leaves;
+        for (simulation, draws, camera, terrains) in [
+            (
+                scene,
+                &mut self.scene_draws,
+                Some(scene_camera),
+                scene_terrain_frames,
+            ),
+            (
+                game,
+                &mut self.game_draws,
+                Some(game_camera),
+                terrain_frames,
+            ),
+            (
+                capture,
+                &mut self.capture_draws,
+                capture_camera,
+                terrain_frames,
+            ),
+        ] {
+            let Some(camera) = camera else {
+                *simulation = Default::default();
+                continue;
+            };
+            let cards = simulation.update(
+                renderer,
+                draws,
+                terrains,
+                camera.position,
+                scene_time,
+                engine_scene_render::scene_wind(world.wind()),
+                || obstacles.get_or_init(|| engine_scene_render::leaves::obstacles(world)),
+            );
+            draws.extend(cards);
+        }
         let mut used_placement_materials = HashSet::new();
         if let Some((preview, ghost)) = &self.placement.active {
             let mut placement_resources = DrawResources {
@@ -3256,6 +3298,9 @@ impl SceneRenderer {
     }
 
     pub fn begin_motion_frame(&mut self, game_camera: ObjectHandle, playing: bool) {
+        if self.playing != playing {
+            self.leaves = Default::default();
+        }
         self.playing = playing;
         self.motion_history.begin_frame(game_camera, playing);
     }

@@ -4,7 +4,7 @@ Use the SDK export macros to expose a heavy script library to the player, editor
 
 ## Concepts
 
-The package version identifies a release. The ABI version identifies the binary contract used to load a dynamic library. This SDK emits script ABI 36. The loader accepts versions 3 through 36 inclusive. ABI 34 appends the fog callbacks in the order `fog_get`, `fog_set`, `fog_get_quality`, `fog_set_quality`. ABI 35 appends `scene_wind` and `scene_set_wind` after that prefix. Rebuild wind scripts with ABI 35 or newer. ABI 36 appends `physics_get_joint`, `physics_set_joint` and `physics_remove_joint` to the host table and the `joint_break` callback to the script descriptor. Libraries built with ABI 35 or older keep working without joints. Save migration uses a separate ABI, version 1.
+The package version identifies a release. The ABI version identifies the binary contract used to load a dynamic library. This SDK emits script ABI 37. The loader accepts versions 3 through 37 inclusive. ABI 34 appends the fog callbacks in the order `fog_get`, `fog_set`, `fog_get_quality`, `fog_set_quality`. ABI 35 appends `scene_wind` and `scene_set_wind` after that prefix. Rebuild wind scripts with ABI 35 or newer. ABI 36 appends `nav_find_path`, which writes up to `RVE_NAV_MAX_POINTS` (256) points and returns an `RVE_NAV_*` code. ABI 37 appends `physics_get_joint`, `physics_set_joint` and `physics_remove_joint` to the host table and the `joint_break` callback to the script descriptor. Libraries built with ABI 36 or older keep working without joints. Versions 28 through 36 share the same descriptor layout. Save migration uses a separate ABI, version 1.
 
 ## Reference
 

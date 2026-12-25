@@ -39,6 +39,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         .cloned()
     else {
         show_scene_wind(ui, state);
+        show_scene_navigation(ui, state);
         ui.label("Объект не выбран");
         return;
     };
@@ -104,6 +105,115 @@ fn show_scene_wind(ui: &mut egui::Ui, state: &mut EditorState) {
             scene.end_continuous_edit();
         }
     });
+}
+
+fn show_scene_navigation(ui: &mut egui::Ui, state: &mut EditorState) {
+    let Some(scene) = state.scene.as_ref() else {
+        return;
+    };
+    if scene.document().is_prefab() {
+        return;
+    }
+    let navigation = scene.document().navigation;
+    ui.add_enabled_ui(!state.is_playing(), |ui| {
+        ui.heading("Scene → Navigation");
+        let Some(mut value) = navigation else {
+            if ui.button("Add Navigation").clicked() {
+                state.edit_scene(|scene| scene.set_navigation(Some(Default::default()), None));
+            }
+            return;
+        };
+        if ui.button("Remove Navigation").clicked() {
+            state.edit_scene(|scene| scene.set_navigation(None, None));
+            return;
+        }
+        let mut changed = false;
+        let mut finished = false;
+        egui::Grid::new("scene_navigation")
+            .num_columns(2)
+            .show(ui, |ui| {
+                for (label, field, range) in [
+                    ("Agent Radius", &mut value.agent_radius, 0.0..=10.0),
+                    ("Agent Height", &mut value.agent_height, 0.1..=20.0),
+                    ("Max Climb", &mut value.max_climb, 0.0..=5.0),
+                    ("Max Slope", &mut value.max_slope, 0.0..=89.0),
+                    ("Cell Size", &mut value.cell_size, 0.05..=10.0),
+                    ("Cell Height", &mut value.cell_height, 0.01..=5.0),
+                ] {
+                    ui.label(label);
+                    let response = ui.add(egui::DragValue::new(field).range(range).speed(0.01));
+                    changed |= response.changed();
+                    finished |= response.drag_stopped() || response.lost_focus();
+                    ui.end_row();
+                }
+                ui.label("Layers");
+                let names = state
+                    .project
+                    .as_ref()
+                    .map(|project| project.settings.layers.names.as_slice())
+                    .unwrap_or_default();
+                let selected = match value.layer_mask {
+                    u32::MAX => "All".to_owned(),
+                    mask => format!("{} of 32", mask.count_ones()),
+                };
+                ui.menu_button(selected, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for layer in 0..32_u8 {
+                                let mut included = value.layer_mask & (1 << layer) != 0;
+                                if ui
+                                    .checkbox(&mut included, layer_label(layer, names))
+                                    .changed()
+                                {
+                                    value.layer_mask ^= 1 << layer;
+                                    changed = true;
+                                    finished = true;
+                                }
+                            }
+                        });
+                });
+                ui.end_row();
+            });
+        if changed {
+            state.edit_scene(|scene| scene.set_navigation(Some(value), Some("scene/navigation")));
+        }
+        if finished && let Some(scene) = &mut state.scene {
+            scene.end_continuous_edit();
+        }
+        show_navigation_bake(ui, state);
+    });
+}
+
+fn show_navigation_bake(ui: &mut egui::Ui, state: &mut EditorState) {
+    use crate::nav_bake::NavBakeStatus;
+    if state.nav_bake.is_running() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Baking navigation…");
+            if ui.button("Cancel").clicked() {
+                state.nav_bake.cancel();
+            }
+        });
+        return;
+    }
+    if ui.button("Bake Navigation").clicked()
+        && let Err(error) = crate::nav_bake::start(state)
+    {
+        state.log.error(format!("Navigation bake failed: {error}"));
+    }
+    match state.nav_bake.status() {
+        NavBakeStatus::Succeeded(polygons) => {
+            ui.label(format!("Navigation baked: {polygons} polygons"));
+        }
+        NavBakeStatus::Cancelled => {
+            ui.label("Navigation bake cancelled");
+        }
+        NavBakeStatus::Failed(error) => {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        NavBakeStatus::Idle | NavBakeStatus::Running => {}
+    }
 }
 
 /// Завершает непрерывную правку, когда пользователь отпустил значение.

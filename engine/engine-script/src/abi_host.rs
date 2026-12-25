@@ -37,6 +37,7 @@ use engine_files::VirtualPath;
 use engine_gui::document::RectSpec;
 use engine_gui::events::{UiEventKind, UiValue};
 use engine_gui::system::{UiCanvasHandle, UiElementHandle};
+use engine_nav::PathStatus;
 use engine_physics::Ray;
 use engine_project::InputActionKind;
 use engine_scene::{
@@ -71,6 +72,10 @@ use rve_sdk::abi::{
     RVE_AUDIO_GROUP_EFFECTS, RVE_AUDIO_GROUP_MASTER, RVE_AUDIO_GROUP_MUSIC, RVE_EXPOSURE_MODE_AUTO,
     RVE_EXPOSURE_MODE_MANUAL, RveAudioParams, RvePlayAnimationParams, RvePostProcessSettings,
     RveScreenShaderState,
+};
+use rve_sdk::abi::{
+    RVE_NAV_COMPLETE, RVE_NAV_INVALID_POINT, RVE_NAV_PARTIAL, RVE_NAV_PATH_TOO_LONG,
+    RVE_NAV_UNAVAILABLE,
 };
 use rve_sdk::abi::{
     RVE_OBJECT_ALIVE, RVE_OBJECT_DEAD, RVE_OBJECT_PENDING, RVE_PREFAB_FAILED, RVE_PREFAB_LOADED,
@@ -346,18 +351,6 @@ impl<'a> AbiCallContext<'a> {
                 .transaction
                 .physics_attached()
                 .then_some(host_physics_set_rigid_body),
-            physics_get_joint: self
-                .transaction
-                .physics_attached()
-                .then_some(joints::host_physics_get_joint),
-            physics_set_joint: self
-                .transaction
-                .physics_attached()
-                .then_some(joints::host_physics_set_joint),
-            physics_remove_joint: self
-                .transaction
-                .physics_attached()
-                .then_some(joints::host_physics_remove_joint),
             physics_get_controller: self
                 .transaction
                 .physics_attached()
@@ -480,6 +473,19 @@ impl<'a> AbiCallContext<'a> {
             fog_set_quality: Some(components::host_fog_set_quality),
             scene_wind: Some(host_scene_wind),
             scene_set_wind: Some(host_scene_set_wind),
+            nav_find_path: Some(host_nav_find_path),
+            physics_get_joint: self
+                .transaction
+                .physics_attached()
+                .then_some(joints::host_physics_get_joint),
+            physics_set_joint: self
+                .transaction
+                .physics_attached()
+                .then_some(joints::host_physics_set_joint),
+            physics_remove_joint: self
+                .transaction
+                .physics_attached()
+                .then_some(joints::host_physics_remove_joint),
         }
     }
 
@@ -932,7 +938,7 @@ impl AbiScriptInstance {
         context.callback_result(status)
     }
 
-    /// Вызывает `on_joint_break` гостя. Без callback (дескриптор до v36) событие пропускается.
+    /// Вызывает `on_joint_break` гостя. Без callback (дескриптор до v37) событие пропускается.
     pub(crate) fn invoke_joint_break(
         &mut self,
         time: ScriptTime,
@@ -5325,6 +5331,39 @@ unsafe extern "C" fn host_scene_set_wind(
         match context.transaction.stage_wind(wind) {
             Ok(()) => RveStatus::Ok as u32,
             Err(_) => RveStatus::Error as u32,
+        }
+    })
+}
+unsafe extern "C" fn host_nav_find_path(
+    ctx: *mut c_void,
+    from: *const [f32; 3],
+    to: *const [f32; 3],
+    points: *mut [f32; 3],
+    capacity: u32,
+    count: *mut u32,
+) -> u32 {
+    guarded(ctx, RVE_NAV_UNAVAILABLE, |context| {
+        if from.is_null() || to.is_null() || points.is_null() || count.is_null() {
+            return RVE_NAV_INVALID_POINT;
+        }
+        // SAFETY: the guest provides readable points for this synchronous call.
+        let (from, to) = unsafe { (Vec3::from_array(*from), Vec3::from_array(*to)) };
+        let path = match context.transaction.find_path(from, to) {
+            Ok(path) => path,
+            Err(failure) => return failure.code(),
+        };
+        if path.points.len() > capacity as usize {
+            return RVE_NAV_PATH_TOO_LONG;
+        }
+        for (index, point) in path.points.iter().enumerate() {
+            // SAFETY: the guest buffer holds `capacity` points, checked above.
+            unsafe { points.add(index).write(point.to_array()) };
+        }
+        // SAFETY: the guest provides a writable output for this synchronous call.
+        unsafe { *count = path.points.len() as u32 };
+        match path.status {
+            PathStatus::Found => RVE_NAV_COMPLETE,
+            PathStatus::Partial => RVE_NAV_PARTIAL,
         }
     })
 }

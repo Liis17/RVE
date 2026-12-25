@@ -40,9 +40,38 @@ pub const RVE_SCRIPT_ABI_MIN_VERSION: u32 = 3;
 /// callback and adds the `Touchpad` gamepad button.
 /// Version 34 appends volumetric fog callbacks after the v33 gamepad callbacks.
 /// Version 35 appends runtime scene wind read/write callbacks after the v34 fog tail.
-/// Version 36 appends joint read/write/remove callbacks after the v35 wind tail and the nullable
+/// Version 36 appends the navigation path callback after the v35 wind tail.
+/// Version 37 appends joint read/write/remove callbacks after the v36 navigation tail and the nullable
 /// joint-break callback after the v28 descriptor tail.
-pub const RVE_SCRIPT_ABI_VERSION: u32 = 36;
+pub const RVE_SCRIPT_ABI_VERSION: u32 = 37;
+
+/// Largest number of points [`RveNavFindPathFn`] writes.
+pub const RVE_NAV_MAX_POINTS: u32 = 256;
+/// The path reaches the goal.
+pub const RVE_NAV_COMPLETE: u32 = 0;
+/// The path ends at the reachable point closest to the goal.
+pub const RVE_NAV_PARTIAL: u32 = 1;
+/// The scene has no usable navigation mesh, or the script is still being created.
+pub const RVE_NAV_UNAVAILABLE: u32 = 2;
+/// There is no navigation mesh under the start point.
+pub const RVE_NAV_START_OFF_MESH: u32 = 3;
+/// The search visited too many polygons.
+pub const RVE_NAV_SEARCH_LIMIT: u32 = 4;
+/// The path does not fit the point limit or the guest buffer.
+pub const RVE_NAV_PATH_TOO_LONG: u32 = 5;
+/// A coordinate is not finite or a pointer is null.
+pub const RVE_NAV_INVALID_POINT: u32 = 6;
+
+/// Finds a path from `from` to `to`. Returns an `RVE_NAV_*` code; only `RVE_NAV_COMPLETE` and
+/// `RVE_NAV_PARTIAL` write `count` points to `points`, which holds `capacity` elements.
+pub type RveNavFindPathFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    from: *const [f32; 3],
+    to: *const [f32; 3],
+    points: *mut [f32; 3],
+    capacity: u32,
+    count: *mut u32,
+) -> u32;
 
 /// Validate an external property write before any `Script::set_property` hook runs.
 pub const RVE_PROPERTY_PHASE_VALIDATE: u32 = 0;
@@ -1250,7 +1279,7 @@ pub struct RveControllerValue {
     pub use_gravity: bool,
 }
 
-/// Joint kind codes for [`RveJointValue::kind`]. Appended in ABI v36.
+/// Joint kind codes for [`RveJointValue::kind`]. Appended in ABI v37.
 pub const RVE_JOINT_FIXED: u32 = 0;
 /// Joint kind code; see [`RVE_JOINT_FIXED`].
 pub const RVE_JOINT_BALL_SOCKET: u32 = 1;
@@ -1266,7 +1295,7 @@ pub const RVE_JOINT_NONE: u32 = u32::MAX;
 /// Joint component values. Angles are in degrees, `connected` is zero for a joint anchored to the
 /// world, and a zero `break_force` or `break_torque` never breaks. `connected_anchor` and
 /// `limits_deg` are read only when their flags are set. Fields of other joint kinds are ignored.
-/// Appended in ABI v36.
+/// Appended in ABI v37.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RveJointValue {
@@ -1291,7 +1320,7 @@ pub struct RveJointValue {
 }
 
 /// Break of a joint in which the script's object took part. `other` is zero for the world.
-/// Appended in ABI v36.
+/// Appended in ABI v37.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RveJointBreakEvent {
@@ -1377,15 +1406,15 @@ pub type RvePhysicsGetRigidBodyFn =
 /// Stages a rigid body component; appended in ABI v18.
 pub type RvePhysicsSetRigidBodyFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, value: *const RveRigidBodyValue) -> bool;
-/// Reads a joint component; `kind` is [`RVE_JOINT_NONE`] without one. Appended in ABI v36.
+/// Reads a joint component; `kind` is [`RVE_JOINT_NONE`] without one. Appended in ABI v37.
 pub type RvePhysicsGetJointFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, out: *mut RveJointValue) -> bool;
-/// Stages a joint component, replacing the object's current one; appended in ABI v36.
+/// Stages a joint component, replacing the object's current one; appended in ABI v37.
 pub type RvePhysicsSetJointFn =
     unsafe extern "C" fn(ctx: *mut c_void, object: u64, value: *const RveJointValue) -> bool;
-/// Stages removal of the object's joint; removing a missing joint succeeds. Appended in ABI v36.
+/// Stages removal of the object's joint; removing a missing joint succeeds. Appended in ABI v37.
 pub type RvePhysicsRemoveJointFn = unsafe extern "C" fn(ctx: *mut c_void, object: u64) -> bool;
-/// Guest joint-break callback; the event is borrowed for the call. Appended in ABI v36.
+/// Guest joint-break callback; the event is borrowed for the call. Appended in ABI v37.
 pub type RveJointBreakFn = unsafe extern "C" fn(
     instance: *mut c_void,
     host: *const RveHost,
@@ -2514,7 +2543,9 @@ pub struct RveHost {
     pub scene_wind: Option<unsafe extern "C" fn(*mut c_void, *mut RveWind) -> bool>,
     /// Updates fields selected by bits 0..3. Returns RveStatus. Appended in ABI 35.
     pub scene_set_wind: Option<unsafe extern "C" fn(*mut c_void, u32, *const RveWind) -> u32>,
-    /// Joint component callbacks; appended in ABI v36.
+    /// Finds a path over the scene navigation mesh. Appended in ABI 36.
+    pub nav_find_path: Option<RveNavFindPathFn>,
+    /// Joint component callbacks; appended in ABI v37.
     pub physics_get_joint: Option<RvePhysicsGetJointFn>,
     pub physics_set_joint: Option<RvePhysicsSetJointFn>,
     pub physics_remove_joint: Option<RvePhysicsRemoveJointFn>,
@@ -3308,7 +3339,7 @@ pub struct RveScriptDescV22 {
     pub set_property: Option<RveSetPropertyFn>,
 }
 
-/// Script descriptor layout shared by ABI versions 28 through 35: the v22 layout plus the
+/// Script descriptor layout shared by ABI versions 28 through 36: the v22 layout plus the
 /// animation-marker callback.
 #[repr(C)]
 pub struct RveScriptDescV28 {
@@ -3336,7 +3367,7 @@ pub struct RveScriptDescV28 {
     pub animation_marker: Option<RveAnimationMarkerFn>,
 }
 
-/// Current script descriptor (ABI v36): the v28 layout plus the joint-break callback.
+/// Current script descriptor (ABI v37): the v28 layout plus the joint-break callback.
 #[repr(C)]
 pub struct RveScriptDesc {
     pub name: RveStr,
@@ -3361,7 +3392,7 @@ pub struct RveScriptDesc {
     pub set_property: Option<RveSetPropertyFn>,
     /// Receives a named animation marker; appended in ABI v28.
     pub animation_marker: Option<RveAnimationMarkerFn>,
-    /// Receives a joint break; appended in ABI v36.
+    /// Receives a joint break; appended in ABI v37.
     pub joint_break: Option<RveJointBreakFn>,
 }
 
@@ -3664,7 +3695,7 @@ mod tests {
 
     #[test]
     fn post_process_settings_are_c_layout_and_appended_to_host_in_v12() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         assert_eq!(RVE_EXPOSURE_MODE_AUTO, 1);
         assert_eq!(RVE_AO_QUALITY_HIGH, 2);
         assert_eq!(std::mem::align_of::<RvePostProcessSettings>(), 4);
@@ -3718,7 +3749,7 @@ mod tests {
     fn runtime_physics_callbacks_follow_the_hierarchy_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         assert_eq!(RVE_TRIGGER_STAY, 4);
         assert_eq!(
             offset_of!(RveHost, physics_get_collider),
@@ -3745,7 +3776,7 @@ mod tests {
     fn abi20_clock_and_script_callbacks_append_to_the_v19_prefixes() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(size_of::<super::RveScriptTime>(), 40);
         assert_eq!(align_of::<super::RveScriptTime>(), 8);
@@ -3832,7 +3863,7 @@ mod tests {
     fn abi21_callbacks_append_after_the_abi20_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         assert_eq!(
             offset_of!(super::RveHost, save_set),
             offset_of!(super::RveHost, save_get) + size_of::<Option<super::RveSaveGetFn>>()
@@ -3903,7 +3934,7 @@ mod tests {
     fn abi23_app_quit_callback_appends_after_the_scene_host_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         assert_eq!(super::RVE_SCRIPT_ABI_MIN_VERSION, 3);
         assert_eq!(
             offset_of!(super::RveHost, app_quit),
@@ -3920,7 +3951,7 @@ mod tests {
     fn abi24_window_and_dialog_callbacks_append_after_the_abi23_quit_callback() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveWindowFullscreenFn>>(), pointer);
         assert_eq!(
@@ -3949,7 +3980,7 @@ mod tests {
     fn abi25_interrupt_flag_appends_after_the_abi24_dialog_callbacks() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         let pointer = size_of::<usize>();
         assert_eq!(
             offset_of!(super::RveHost, interrupt),
@@ -3965,7 +3996,7 @@ mod tests {
     fn abi26_audio_callbacks_append_after_the_abi25_interrupt_flag() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_stop_source_fade),
@@ -3990,7 +4021,7 @@ mod tests {
     fn abi27_ui_language_callbacks_append_after_the_abi26_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         let pointer = size_of::<usize>();
         assert_eq!(size_of::<Option<super::RveUiLanguageFn>>(), pointer);
         assert_eq!(
@@ -4131,7 +4162,7 @@ mod tests {
             offset_of!(super::RveHost, scene_set_wind),
             tail[7] + 6 * pointer
         );
-        assert_eq!(size_of::<super::RveHost>(), tail[7] + 10 * pointer);
+        assert_eq!(size_of::<super::RveHost>(), tail[7] + 11 * pointer);
         assert_eq!(size_of::<super::RveGamepadTouch>(), 12);
         assert_eq!(size_of::<super::RveGamepadDevice>(), 32);
         assert_eq!(offset_of!(super::RveGamepadDevice, touch), 8);
@@ -4143,7 +4174,7 @@ mod tests {
     fn abi35_wind_callbacks_append_after_the_abi34_fog_prefix() {
         use std::mem::{offset_of, size_of};
         let pointer = size_of::<usize>();
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 37);
         assert_eq!(
             offset_of!(super::RveHost, scene_wind),
             offset_of!(super::RveHost, fog_set_quality) + pointer
@@ -4153,17 +4184,17 @@ mod tests {
             offset_of!(super::RveHost, scene_wind) + pointer
         );
         assert_eq!(
-            offset_of!(super::RveHost, physics_get_joint),
+            offset_of!(super::RveHost, nav_find_path),
             offset_of!(super::RveHost, scene_set_wind) + pointer
         );
     }
 
     #[test]
-    fn abi36_joint_callbacks_append_after_the_abi35_wind_tail() {
+    fn abi37_joint_callbacks_append_after_the_abi36_navigation_tail() {
         use std::mem::{offset_of, size_of};
         let pointer = size_of::<usize>();
         let tail = [
-            offset_of!(super::RveHost, scene_set_wind),
+            offset_of!(super::RveHost, nav_find_path),
             offset_of!(super::RveHost, physics_get_joint),
             offset_of!(super::RveHost, physics_set_joint),
             offset_of!(super::RveHost, physics_remove_joint),
@@ -4192,6 +4223,28 @@ mod tests {
     }
 
     #[test]
+    fn abi36_navigation_callback_ends_the_abi36_prefix() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 37);
+        assert_eq!(
+            offset_of!(super::RveHost, physics_get_joint),
+            offset_of!(super::RveHost, nav_find_path) + size_of::<usize>()
+        );
+        assert_eq!(
+            [
+                super::RVE_NAV_COMPLETE,
+                super::RVE_NAV_PARTIAL,
+                super::RVE_NAV_UNAVAILABLE,
+                super::RVE_NAV_START_OFF_MESH,
+                super::RVE_NAV_SEARCH_LIMIT,
+                super::RVE_NAV_PATH_TOO_LONG,
+                super::RVE_NAV_INVALID_POINT,
+            ],
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
     fn abi34_fog_callbacks_follow_the_gamepad_callbacks_in_order() {
         use std::mem::{offset_of, size_of};
         let pointer = size_of::<usize>();
@@ -4205,7 +4258,7 @@ mod tests {
         for pair in tail.windows(2) {
             assert_eq!(pair[1], pair[0] + pointer);
         }
-        assert_eq!(size_of::<super::RveHost>(), tail[4] + 6 * pointer);
+        assert_eq!(size_of::<super::RveHost>(), tail[4] + 7 * pointer);
         assert_eq!(size_of::<super::RveFogState>(), 80);
         assert_eq!(offset_of!(super::RveFogState, quality), 72);
         assert_eq!(offset_of!(super::RveFogState, receive_shadows), 76);
@@ -4237,7 +4290,7 @@ mod tests {
     fn abi30_appends_acoustic_callbacks_after_the_abi29_audio_tail() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(super::RVE_SCRIPT_ABI_VERSION, 37);
         let pointer = size_of::<usize>();
         let tail = [
             offset_of!(super::RveHost, audio_set_spatializer),

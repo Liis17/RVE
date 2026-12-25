@@ -30,7 +30,7 @@ Workers завершаются закрытием общей очереди за
 
 | Файл | Значимые символы | Роль |
 |---|---|---|
-| `engine/engine-resources/src/lib.rs` | `SourceMode`, `ResourceConfig`, публичный exports | Выбор источника, настройки, пределы и библиотечная граница |
+| `engine/engine-resources/src/lib.rs` | `SourceMode` (текущий отдаёт `ResourceHandle::source_mode`), `ResourceConfig`, публичный exports | Выбор источника, настройки, пределы и библиотечная граница |
 | `engine/engine-resources/src/service.rs` | `ResourceSystem`, `ResourceHandle`, `ResourceRequest` | Координация workers, backend выбор, отмена и memory leases |
 | `engine/engine-resources/src/error.rs` | `ResourceError`, `ResourceErrorKind` | Типизированные ошибки запросов, бюджета, архивов, реестра и loose paths |
 | `engine/engine-resources/src/service/tests.rs` | unit tests, recording reader | Startup modes, ranges/codecs, concurrency, shutdown и budgets |

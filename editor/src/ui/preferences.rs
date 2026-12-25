@@ -519,6 +519,8 @@ pub fn engine_versions() -> Vec<(&'static str, String)> {
             ("engine-animation", engine_animation::VERSION),
             ("engine-audio", engine_audio::VERSION),
             ("engine-input", engine_input::VERSION),
+            ("engine-nav", engine_nav::VERSION),
+            ("engine-nav-scene", engine_nav_scene::VERSION),
             ("engine-network", engine_network::VERSION),
             ("engine-gui", engine_gui::VERSION),
             ("engine-ui", engine_ui::VERSION),

@@ -211,8 +211,8 @@ impl ScriptLibrary {
         // SAFETY: see the `scripts_ptr` read above.
         let count = unsafe { std::ptr::addr_of!((*module).script_count).read() };
         let descriptor_size = match header.abi_version {
-            36.. => std::mem::size_of::<RveScriptDesc>(),
-            28..=35 => std::mem::size_of::<RveScriptDescV28>(),
+            37.. => std::mem::size_of::<RveScriptDesc>(),
+            28..=36 => std::mem::size_of::<RveScriptDescV28>(),
             22..=27 => std::mem::size_of::<RveScriptDescV22>(),
             20..=21 => std::mem::size_of::<RveScriptDescV20>(),
             19 => std::mem::size_of::<RveScriptDescV19>(),
@@ -250,10 +250,10 @@ impl ScriptLibrary {
         };
         // SAFETY: the ABI version selects the descriptor layout and the caller guarantees the
         // matching immutable table remains readable for process lifetime.
-        let descriptors_v36 = (header.abi_version >= 36)
+        let descriptors_v37 = (header.abi_version >= 37)
             .then(|| unsafe { std::slice::from_raw_parts(scripts_ptr, count) });
-        // SAFETY: versions 28 through 35 share the descriptor layout without the joint callback.
-        let descriptors_v28 = (28..=35).contains(&header.abi_version).then(|| unsafe {
+        // SAFETY: versions 28 through 36 share the descriptor layout without the joint callback.
+        let descriptors_v28 = (28..=36).contains(&header.abi_version).then(|| unsafe {
             std::slice::from_raw_parts(scripts_ptr.cast::<RveScriptDescV28>(), count)
         });
         let descriptors_v22 = (22..=27).contains(&header.abi_version).then(|| unsafe {
@@ -293,7 +293,7 @@ impl ScriptLibrary {
         });
         let mut scripts = HashMap::with_capacity(count);
         for index in 0..count {
-            let descriptor = if let Some(descriptors) = descriptors_v36 {
+            let descriptor = if let Some(descriptors) = descriptors_v37 {
                 &descriptors[index]
             } else if let Some(descriptors) = descriptors_v28 {
                 let descriptor = &descriptors[index];
@@ -953,7 +953,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi20_and_abi21_descriptor_tables_use_the_historical_stride_on_the_current_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1008,7 +1008,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi22_and_abi27_guest_descriptor_tables_use_the_historical_layout() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1065,10 +1065,10 @@ mod abi_compat_tests {
         }
     }
 
-    /// The v36 descriptor is longer than the v28 one, so a wrong stride would read the second
+    /// The v37 descriptor is longer than the v28 one, so a wrong stride would read the second
     /// script of an older module from the middle of the first one.
     #[test]
-    fn abi28_through_abi35_guest_descriptor_tables_use_the_historical_stride() {
+    fn abi28_through_abi36_guest_descriptor_tables_use_the_historical_stride() {
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1105,7 +1105,7 @@ mod abi_compat_tests {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         );
-        for abi_version in 28..=35 {
+        for abi_version in 28..=36 {
             let guest = Box::leak(Box::new(RveModule {
                 header: RveHeader {
                     abi_version,

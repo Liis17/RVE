@@ -16,6 +16,7 @@ pub mod light;
 pub mod material_asset;
 pub(crate) mod material_slots_serde;
 pub mod mix_asset;
+pub mod navigation;
 pub mod network;
 pub mod params;
 pub mod particles;
@@ -29,6 +30,7 @@ pub mod transform;
 pub mod ui_canvas;
 pub mod wind;
 pub mod world;
+pub use navigation::SceneNavigation;
 pub use wind::SceneWind;
 
 /// Версия крейта, заданная в `Cargo.toml`.

@@ -446,6 +446,7 @@ pub struct SpawnOptions {
 #[derive(Clone, Debug)]
 pub struct World {
     wind: crate::SceneWind,
+    navigation: Option<crate::SceneNavigation>,
     source_label: String,
     asset_paths: Vec<VirtualPath>,
     /// Material assets declared by each spawned prefab instance, shared by its objects.
@@ -482,6 +483,11 @@ pub struct World {
 }
 
 impl World {
+    /// Параметры навигационной сетки сцены; `None`, если сцена её не использует.
+    pub fn navigation(&self) -> Option<crate::SceneNavigation> {
+        self.navigation
+    }
+
     /// Current scene wind; runtime edits do not modify the source document.
     pub fn wind(&self) -> crate::SceneWind {
         self.wind
@@ -572,6 +578,7 @@ impl World {
             .or_else(|| (0..object_count).find(|&index| document.objects[index].camera.is_some()))
             .expect("SceneDocument validation requires a camera");
         let mut world = Self {
+            navigation: document.navigation,
             wind: document
                 .wind
                 .unwrap_or_default()
@@ -941,6 +948,7 @@ impl World {
         }
         self.source_label = scene.source_label.clone();
         self.wind = scene.wind;
+        self.navigation = scene.navigation;
         Ok(SceneReplacement { removed, added })
     }
 

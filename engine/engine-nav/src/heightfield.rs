@@ -1,13 +1,17 @@
 use std::collections::{HashMap, VecDeque};
 
+use glam::swizzles::Vec3Swizzles;
 use glam::{Vec2, Vec3};
 
-use crate::{BakeError, ConvexVolume, NavConfig, Triangle};
+use crate::{BakeError, BakeInput, ConvexVolume, NavConfig, Triangle};
 
 /// Максимальное число XZ-ячеек сетки.
 pub const MAX_GRID_CELLS: usize = 4096 * 4096;
 /// Максимальное число растеризованных поверхностей.
 pub const MAX_SPANS: usize = 16 * 1024 * 1024;
+/// Доля клетки, на которую расширяется клетка при проверке непроходимого треугольника: стена,
+/// лежащая точно на границе клеток, занимает обе соседние клетки.
+const OBSTACLE_MARGIN: f32 = 1.0e-3;
 
 #[derive(Clone, Copy, Debug)]
 struct Bounds {
@@ -15,8 +19,11 @@ struct Bounds {
     max: Vec3,
 }
 
+/// Занятый геометрией интервал высот внутри клетки. `floor` — высота, на которой стоит агент,
+/// либо верх препятствия.
 #[derive(Clone, Copy, Debug)]
 struct RasterSpan {
+    bottom: f32,
     floor: f32,
     walkable: bool,
 }
@@ -56,16 +63,32 @@ pub(crate) struct CompactSpanRecord {
 
 impl Heightfield {
     pub fn rasterize(triangles: &[Triangle], config: NavConfig) -> Result<Self, BakeError> {
+        let input = BakeInput {
+            triangles,
+            ..BakeInput::default()
+        };
+        Self::rasterize_input(input, config, &|| false)
+    }
+
+    /// Растеризует поверхности и выпуклые тела. Проходимый треугольник даёт высоту у центра
+    /// клетки, непроходимый — препятствие от нижней до верхней точки внутри клетки, тело — один
+    /// сплошной интервал. Пересекающиеся интервалы клетки сливаются.
+    pub(crate) fn rasterize_input(
+        input: BakeInput<'_>,
+        config: NavConfig,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, BakeError> {
         config.validate()?;
-        if triangles.is_empty() {
+        let all_triangles = || input.triangles.iter().chain(input.solids.iter().flatten());
+        if all_triangles().next().is_none() {
             return Err(BakeError::EmptyGeometry);
         }
-        if triangles.iter().any(|triangle| !triangle.is_finite()) {
+        if all_triangles().any(|triangle| !triangle.is_finite()) {
             return Err(BakeError::InvalidGeometry);
         }
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for triangle in triangles {
+        for triangle in all_triangles() {
             min = min.min(triangle.a).min(triangle.b).min(triangle.c);
             max = max.max(triangle.a).max(triangle.b).max(triangle.c);
         }
@@ -76,10 +99,15 @@ impl Heightfield {
             return Err(BakeError::GridTooLarge);
         }
 
+        let grid = RasterGrid {
+            min,
+            width,
+            depth,
+            cell_size: config.cell_size,
+        };
         let mut candidate_count = 0usize;
-        for triangle in triangles {
-            let (x0, x1, z0, z1) =
-                triangle_cell_range(*triangle, min, config.cell_size, width, depth);
+        for triangle in all_triangles() {
+            let (x0, x1, z0, z1) = grid.triangle_range(*triangle);
             let cells = (x1 - x0 + 1)
                 .checked_mul(z1 - z0 + 1)
                 .ok_or(BakeError::SpanBudgetExceeded)?;
@@ -93,58 +121,70 @@ impl Heightfield {
 
         let mut cells: HashMap<usize, Vec<RasterSpan>> = HashMap::new();
         let walkable_threshold = config.max_slope.to_radians().cos();
-        let height_tolerance = config.cell_height * 0.51;
-        let mut span_count = 0usize;
-        for triangle in triangles {
-            let (x0, x1, z0, z1) =
-                triangle_cell_range(*triangle, min, config.cell_size, width, depth);
-            let normal = triangle.normal();
-            let walkable = normal.y.abs() >= walkable_threshold;
-            let points = [
-                Vec2::new(triangle.a.x, triangle.a.z),
-                Vec2::new(triangle.b.x, triangle.b.z),
-                Vec2::new(triangle.c.x, triangle.c.z),
-            ];
-            for z in z0..=z1 {
-                for x in x0..=x1 {
-                    let cell_min = Vec2::new(
-                        min.x + x as f32 * config.cell_size,
-                        min.z + z as f32 * config.cell_size,
-                    );
-                    let cell_max = cell_min + Vec2::splat(config.cell_size);
-                    if !triangle_intersects_rect(points, cell_min, cell_max) {
-                        continue;
-                    }
-                    let center = (cell_min + cell_max) * 0.5;
-                    let Some(weights) = closest_barycentric(center, points) else {
-                        continue;
+        let is_walkable = |triangle: &Triangle| triangle.normal().y.abs() >= walkable_threshold;
+        for triangle in input.triangles {
+            if cancelled() {
+                return Err(BakeError::Cancelled);
+            }
+            if is_walkable(triangle) {
+                grid.for_each_overlapped_cell(*triangle, |key, cell_min, cell_max| {
+                    let Some(floor) = surface_height(*triangle, (cell_min + cell_max) * 0.5) else {
+                        return;
                     };
-                    let floor = triangle.a.y * weights.x
-                        + triangle.b.y * weights.y
-                        + triangle.c.y * weights.z;
-                    if !floor.is_finite() {
-                        return Err(BakeError::InvalidGeometry);
-                    }
-                    let key = z * width + x;
-                    let spans = cells.entry(key).or_default();
-                    if let Some(existing) = spans
-                        .iter_mut()
-                        .find(|span| (span.floor - floor).abs() <= height_tolerance)
+                    let bottom = clipped_height_range(*triangle, cell_min, cell_max)
+                        .map_or(floor, |(low, _)| low.min(floor));
+                    cells.entry(key).or_default().push(RasterSpan {
+                        bottom,
+                        floor,
+                        walkable: true,
+                    });
+                });
+            } else {
+                grid.for_each_touched_cell(*triangle, |key, low, high| {
+                    cells.entry(key).or_default().push(RasterSpan {
+                        bottom: low,
+                        floor: high,
+                        walkable: false,
+                    });
+                });
+            }
+        }
+        for solid in input.solids {
+            if cancelled() {
+                return Err(BakeError::Cancelled);
+            }
+            let mut columns = HashMap::<usize, (f32, f32)>::new();
+            for triangle in solid {
+                let walkable = is_walkable(triangle);
+                grid.for_each_overlapped_cell(*triangle, |key, cell_min, cell_max| {
+                    let Some((low, high)) = clipped_height_range(*triangle, cell_min, cell_max)
+                    else {
+                        return;
+                    };
+                    let column = columns.entry(key).or_insert((low, high));
+                    column.0 = column.0.min(low);
+                    column.1 = column.1.max(high);
+                    if walkable
+                        && let Some(floor) = surface_height(*triangle, (cell_min + cell_max) * 0.5)
                     {
-                        existing.walkable |= walkable;
-                        existing.floor = existing.floor.min(floor);
-                    } else {
-                        span_count += 1;
-                        if span_count > MAX_SPANS {
-                            return Err(BakeError::SpanBudgetExceeded);
-                        }
-                        spans.push(RasterSpan { floor, walkable });
+                        cells.entry(key).or_default().push(RasterSpan {
+                            bottom: floor,
+                            floor,
+                            walkable: true,
+                        });
                     }
-                }
+                });
+            }
+            for (key, (bottom, floor)) in columns {
+                cells.entry(key).or_default().push(RasterSpan {
+                    bottom,
+                    floor,
+                    walkable: false,
+                });
             }
         }
         for spans in cells.values_mut() {
-            spans.sort_by(|left, right| left.floor.total_cmp(&right.floor));
+            merge_spans(spans, config.cell_height * 0.51, config.max_climb);
         }
         Ok(Self {
             bounds: Bounds { min, max },
@@ -186,7 +226,7 @@ impl Heightfield {
                     continue;
                 }
                 previous_walkable = Some(span.floor);
-                let above = spans.get(index + 1).map(|next| next.floor - span.floor);
+                let above = spans.get(index + 1).map(|next| next.bottom - span.floor);
                 let clearance = above.unwrap_or(f32::INFINITY);
                 if clearance + self.cell_height * 0.51 < min_clearance {
                     continue;
@@ -298,22 +338,158 @@ fn grid_extent(size: f32, cell_size: f32) -> Result<usize, BakeError> {
     Ok((extent as usize).max(1))
 }
 
-fn triangle_cell_range(
-    triangle: Triangle,
-    bounds_min: Vec3,
-    cell_size: f32,
+/// Сетка клеток, по которой растеризуются треугольники.
+#[derive(Clone, Copy)]
+struct RasterGrid {
+    min: Vec3,
     width: usize,
     depth: usize,
-) -> (usize, usize, usize, usize) {
-    let min_x = triangle.a.x.min(triangle.b.x).min(triangle.c.x);
-    let max_x = triangle.a.x.max(triangle.b.x).max(triangle.c.x);
-    let min_z = triangle.a.z.min(triangle.b.z).min(triangle.c.z);
-    let max_z = triangle.a.z.max(triangle.b.z).max(triangle.c.z);
-    let x0 = (((min_x - bounds_min.x) / cell_size).floor() as isize).clamp(0, width as isize - 1);
-    let x1 = (((max_x - bounds_min.x) / cell_size).floor() as isize).clamp(0, width as isize - 1);
-    let z0 = (((min_z - bounds_min.z) / cell_size).floor() as isize).clamp(0, depth as isize - 1);
-    let z1 = (((max_z - bounds_min.z) / cell_size).floor() as isize).clamp(0, depth as isize - 1);
-    (x0 as usize, x1 as usize, z0 as usize, z1 as usize)
+    cell_size: f32,
+}
+
+impl RasterGrid {
+    /// Клетки, которых касается описанный прямоугольник треугольника, включая границы.
+    fn triangle_range(self, triangle: Triangle) -> (usize, usize, usize, usize) {
+        let low = triangle.a.min(triangle.b).min(triangle.c) - self.min;
+        let high = triangle.a.max(triangle.b).max(triangle.c) - self.min;
+        let cell = |value: f32, margin: f32, count: usize| {
+            ((value / self.cell_size + margin).floor() as isize).clamp(0, count as isize - 1)
+                as usize
+        };
+        (
+            cell(low.x, -OBSTACLE_MARGIN, self.width),
+            cell(high.x, OBSTACLE_MARGIN, self.width),
+            cell(low.z, -OBSTACLE_MARGIN, self.depth),
+            cell(high.z, OBSTACLE_MARGIN, self.depth),
+        )
+    }
+
+    fn for_each_cell(self, triangle: Triangle, mut visit: impl FnMut(usize, Vec2, Vec2)) {
+        let (x0, x1, z0, z1) = self.triangle_range(triangle);
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let cell_min = Vec2::new(
+                    self.min.x + x as f32 * self.cell_size,
+                    self.min.z + z as f32 * self.cell_size,
+                );
+                visit(
+                    z * self.width + x,
+                    cell_min,
+                    cell_min + Vec2::splat(self.cell_size),
+                );
+            }
+        }
+    }
+
+    /// Клетки, с которыми проекция треугольника пересекается по площади.
+    fn for_each_overlapped_cell(
+        self,
+        triangle: Triangle,
+        mut visit: impl FnMut(usize, Vec2, Vec2),
+    ) {
+        let points = [triangle.a, triangle.b, triangle.c].map(|point| point.xz());
+        self.for_each_cell(triangle, |key, cell_min, cell_max| {
+            if triangle_intersects_rect(points, cell_min, cell_max) {
+                visit(key, cell_min, cell_max);
+            }
+        });
+    }
+
+    /// Клетки, которых треугольник касается хотя бы границей, с интервалом его высот внутри клетки.
+    /// Проекция вертикального треугольника вырождена в отрезок, поэтому площадь не проверяется.
+    fn for_each_touched_cell(self, triangle: Triangle, mut visit: impl FnMut(usize, f32, f32)) {
+        let margin = Vec2::splat(self.cell_size * OBSTACLE_MARGIN);
+        self.for_each_cell(triangle, |key, cell_min, cell_max| {
+            if let Some((low, high)) =
+                clipped_height_range(triangle, cell_min - margin, cell_max + margin)
+            {
+                visit(key, low, high);
+            }
+        });
+    }
+}
+
+/// Высота поверхности в точке треугольника, ближайшей к `point` в плоскости XZ.
+fn surface_height(triangle: Triangle, point: Vec2) -> Option<f32> {
+    let planar = [triangle.a, triangle.b, triangle.c].map(|point| point.xz());
+    let weights = closest_barycentric(point, planar)?;
+    Some(triangle.a.y * weights.x + triangle.b.y * weights.y + triangle.c.y * weights.z)
+}
+
+/// Наименьшая и наибольшая высота части треугольника внутри вертикального столба клетки.
+fn clipped_height_range(triangle: Triangle, min: Vec2, max: Vec2) -> Option<(f32, f32)> {
+    // Отсечение четырьмя плоскостями добавляет к трём вершинам не больше четырёх.
+    let mut points = [Vec3::ZERO; 8];
+    points[..3].copy_from_slice(&[triangle.a, triangle.b, triangle.c]);
+    let mut count = 3;
+    let planes: [fn(Vec3, Vec2, Vec2) -> f32; 4] = [
+        |point, min, _| point.x - min.x,
+        |point, _, max| max.x - point.x,
+        |point, min, _| point.z - min.y,
+        |point, _, max| max.y - point.z,
+    ];
+    for plane in planes {
+        let mut clipped = [Vec3::ZERO; 8];
+        let mut clipped_count = 0;
+        for index in 0..count {
+            let current = points[index];
+            let next = points[(index + 1) % count];
+            let current_side = plane(current, min, max);
+            let next_side = plane(next, min, max);
+            if current_side >= 0.0 {
+                clipped[clipped_count] = current;
+                clipped_count += 1;
+            }
+            if (current_side >= 0.0) != (next_side >= 0.0) {
+                clipped[clipped_count] =
+                    current.lerp(next, current_side / (current_side - next_side));
+                clipped_count += 1;
+            }
+        }
+        if clipped_count == 0 {
+            return None;
+        }
+        points = clipped;
+        count = clipped_count;
+    }
+    let heights = points[..count].iter().map(|point| point.y);
+    Some((
+        heights.clone().fold(f32::INFINITY, f32::min),
+        heights.fold(f32::NEG_INFINITY, f32::max),
+    ))
+}
+
+/// Сливает пересекающиеся и касающиеся интервалы клетки. Слитый интервал проходим, если над одной
+/// из его проходимых поверхностей геометрия поднимается не выше `max_climb`; агент стоит на самой
+/// высокой такой поверхности. Результат не зависит от порядка интервалов.
+fn merge_spans(spans: &mut Vec<RasterSpan>, tolerance: f32, max_climb: f32) {
+    spans.sort_by(|left, right| {
+        left.bottom
+            .total_cmp(&right.bottom)
+            .then(left.floor.total_cmp(&right.floor))
+    });
+    let mut merged = Vec::with_capacity(1);
+    let mut start = 0;
+    while start < spans.len() {
+        let mut top = spans[start].floor;
+        let mut end = start + 1;
+        while end < spans.len() && spans[end].bottom <= top + tolerance {
+            top = top.max(spans[end].floor);
+            end += 1;
+        }
+        let surface = spans[start..end]
+            .iter()
+            .filter(|span| span.walkable && top - span.floor <= max_climb)
+            .map(|span| span.floor)
+            .max_by(f32::total_cmp);
+        merged.push(RasterSpan {
+            bottom: spans[start].bottom,
+            floor: surface.unwrap_or(top),
+            walkable: surface.is_some(),
+        });
+        start = end;
+    }
+    *spans = merged;
 }
 
 fn triangle_intersects_rect(points: [Vec2; 3], min: Vec2, max: Vec2) -> bool {

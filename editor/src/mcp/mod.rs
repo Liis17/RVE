@@ -310,6 +310,8 @@ fn execute_call(
                 call.name,
                 "build_status"
                     | "acoustic_bake_status"
+                    | "navigation_bake_status"
+                    | "cancel_navigation_bake"
                     | "terrain_generate_status"
                     | "terrain_generate_cancel"
             )
@@ -333,6 +335,7 @@ fn execute_call(
     if call.permission != Permission::Read
         && call.name != "build_status"
         && call.name != "acoustic_bake_status"
+        && call.name != "navigation_bake_status"
     {
         app.mcp_state_mut().log.info(format!("[MCP] {}", call.name));
     }
@@ -388,7 +391,10 @@ pub(crate) fn dispatch(
         | "build_player"
         | "build_status"
         | "bake_acoustics"
-        | "acoustic_bake_status" => build::call(app, tool, arguments),
+        | "acoustic_bake_status"
+        | "bake_navigation"
+        | "cancel_navigation_bake"
+        | "navigation_bake_status" => build::call(app, tool, arguments),
         _ => Err(format!("unknown or unimplemented tool: {tool}")),
     }
 }
@@ -562,7 +568,7 @@ mod tests {
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 55);
+        assert_eq!(names.len(), 58);
         assert!(names.contains(&"editor_status"));
         assert!(names.contains(&"get_console_log"));
         assert!(names.contains(&"capture_view"));
@@ -581,6 +587,9 @@ mod tests {
             ("build_status", Permission::Build),
             ("bake_acoustics", Permission::Build),
             ("acoustic_bake_status", Permission::Build),
+            ("bake_navigation", Permission::Build),
+            ("cancel_navigation_bake", Permission::Build),
+            ("navigation_bake_status", Permission::Build),
         ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             assert_eq!(tool.permission, permission);

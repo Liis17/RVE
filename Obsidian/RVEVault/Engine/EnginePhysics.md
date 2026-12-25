@@ -16,6 +16,8 @@ Push velocity считается по requested displacement за update `dt`, �
 
 Контактные пары создаются, только если хотя бы одно тело dynamic. Trigger проверяется против любого non-trigger collider, включая static и kinematic; trigger–trigger пропускается. Команды teleport/disable/remove обновляют пары и будят спящий остров соседей; движущийся kinematic будит контактирующие dynamic-тела. Enter/Exit создаются один раз при изменении набора активных пар.
 
+`HeightField::triangles` перечисляет треугольники рельефа, по два на клетку; её использует запекание [[Engine/EngineNav|навигационной сетки]].
+
 ## Физические материалы
 
 `PhysicsMaterial` задаёт `static_friction`, `dynamic_friction`, `bounciness` и правила совмещения `friction_combine` / `bounce_combine` (`Average`, `Minimum`, `Multiply`, `Maximum`). Для пары тел берётся старшее по приоритету правило из двух: `Average < Minimum < Multiply < Maximum`, как в Unity; значения материалов совмещаются этим правилом. `ColliderDesc::new` даёт трение 0.5 и отскок 0. Инлайн-поля `friction`/`restitution` сцены дают материал `static = dynamic = friction`, `bounciness = restitution`, трение совмещается средним, отскок — максимумом. Пара 0.2/0.8 даёт трение 0.5 (раньше геометрическое среднее 0.4).
