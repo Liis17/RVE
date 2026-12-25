@@ -233,7 +233,7 @@ impl fmt::Display for Explanation {
 mod tests {
     use super::explain_asset;
     use crate::archives::tests::{create_demo_like_project, create_terrain_project};
-    use crate::project::{prepare_project, prepare_project_traced};
+    use crate::project::{prepare_project_for_build, prepare_project_traced};
     use crate::temporary::TempDir;
     use engine_files::VirtualPath;
     use std::fs;
@@ -911,9 +911,11 @@ mod tests {
         let root = TempDir::create(&std::env::temp_dir(), "rve-explain-parity").unwrap();
         create_demo_like_project(root.path());
 
-        let plain = prepare_project(root.path()).unwrap();
+        let plain = prepare_project_for_build(root.path()).unwrap();
         let (traced, trace) = prepare_project_traced(root.path()).unwrap();
+        let manifest = path(&engine_assets::lit::manifest_path("/models/shared.fbx"));
+        assert_eq!(plain.assignments[&manifest], "shared");
         assert_eq!(plain.assignments, traced.assignments);
-        assert_eq!(trace.reasons.len(), traced.assignments.len());
+        assert!(trace.reasons.keys().eq(traced.assignments.keys()));
     }
 }

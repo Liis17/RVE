@@ -167,7 +167,7 @@ pub(crate) fn prepare_project_for_check(project_dir: &Path) -> Result<ProjectBui
     )
 }
 
-/// Как [`prepare_project`], но дополнительно собирает трассу ссылок и причин архивов для `explain`.
+/// Как [`prepare_project_for_check`], но дополнительно собирает трассу ссылок и причин архивов для `explain`.
 pub(crate) fn prepare_project_traced(
     project_dir: &Path,
 ) -> Result<(ProjectBuild, BuildTrace), BuildError> {
