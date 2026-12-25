@@ -261,6 +261,7 @@ impl Renderer {
         validate_texture_extent(width, height, self.max_texture_size)?;
         let mip_levels = mip_level_count(width, height);
         validate_mip_chain(width, height, levels.len())?;
+        let slot = self.reserve_texture_slot()?;
         let (image, upload_serial) = self.upload_image(
             texture_format(TextureColorSpace::Srgb),
             mip_levels,
@@ -270,11 +271,8 @@ impl Renderer {
             // The role of data that already holds every level.
             TextureRole::Normal,
         )?;
-        self.textures.push(Some(Arc::new(Texture {
-            image,
-            color_space: TextureColorSpace::Srgb,
-            upload_serial,
-        })));
+        let texture = self.finish_texture(image, TextureColorSpace::Srgb, upload_serial, slot);
+        self.textures.push(Some(Arc::new(texture)));
         Ok(TextureId(self.textures.len() - 1))
     }
 
@@ -371,7 +369,7 @@ impl Renderer {
         source: &SurfaceShaderSource,
     ) -> Result<ShaderId, RenderError> {
         validate_surface_shader_source(source)?;
-        let compiled = compile_surface_shader(source)
+        let compiled = compile_surface_shader_for(source, self.bindless.is_some())
             .map_err(|error| RenderError::InvalidShader(error.to_string()))?;
         let pipelines = self.create_surface_pipelines(&compiled)?;
         self.surface_shaders.push(Some(GpuSurfaceShader {

@@ -12,6 +12,11 @@ layout(location = 5) in vec4 in_model_3;
 layout(location = 6) in vec3 in_tree;
 #endif
 layout(location = 0) out vec2 out_uv;
+#ifdef BINDLESS
+// Последняя компонента матрицы нормалей экземпляра: слот материала, целое во float.
+layout(location = 7) in float in_material_index;
+layout(location = 12) flat out uint out_material_index;
+#endif
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
     mat4 view_projection;
@@ -55,6 +60,9 @@ layout(push_constant) uniform PushConstants {
 
 void main() {
     out_uv = in_uv;
+#ifdef BINDLESS
+    out_material_index = uint(in_material_index);
+#endif
 #ifdef TREE
     mat4 model = mat4(in_model_0, in_model_1, in_model_2, in_model_3);
     vec4 world_position = model * vec4(in_position

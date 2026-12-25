@@ -29,6 +29,7 @@ impl Renderer {
     ) -> Result<Texture, RenderError> {
         match role {
             TextureRole::Color => {
+                let slot = self.reserve_texture_slot()?;
                 let (image, upload_serial) = self.upload_image(
                     texture_format(color_space),
                     mip_level_count(width, height),
@@ -37,11 +38,7 @@ impl Renderer {
                     rgba,
                     role,
                 )?;
-                Ok(Texture {
-                    image,
-                    color_space,
-                    upload_serial,
-                })
+                Ok(self.finish_texture(image, color_space, upload_serial, slot))
             }
             TextureRole::Normal => {
                 self.upload_mip_chain(&NormalMipChain::build(width, height, rgba)?)
@@ -54,6 +51,7 @@ impl Renderer {
         &mut self,
         chain: &NormalMipChain,
     ) -> Result<Texture, RenderError> {
+        let slot = self.reserve_texture_slot()?;
         let (image, upload_serial) = self.upload_image(
             texture_format(TextureColorSpace::Linear),
             chain.mip_levels(),
@@ -62,11 +60,33 @@ impl Renderer {
             chain.data(),
             TextureRole::Normal,
         )?;
-        Ok(Texture {
+        Ok(self.finish_texture(image, TextureColorSpace::Linear, upload_serial, slot))
+    }
+
+    /// Место в таблице текстур занимается до загрузки: переполнение не должно её начинать.
+    pub(crate) fn reserve_texture_slot(&self) -> Result<Option<BindlessSlot>, RenderError> {
+        self.bindless
+            .as_ref()
+            .map(BindlessMaterials::allocate_texture)
+            .transpose()
+    }
+
+    pub(crate) fn finish_texture(
+        &self,
+        image: DeviceImage,
+        color_space: TextureColorSpace,
+        upload_serial: u64,
+        slot: Option<BindlessSlot>,
+    ) -> Texture {
+        if let (Some(bindless), Some(slot)) = (&self.bindless, &slot) {
+            bindless.write_texture(slot, image.view);
+        }
+        Texture {
             image,
-            color_space: TextureColorSpace::Linear,
+            color_space,
             upload_serial,
-        })
+            slot,
+        }
     }
 
     /// `data` — либо базовый уровень, либо вся mip-цепочка (для `Normal`).
