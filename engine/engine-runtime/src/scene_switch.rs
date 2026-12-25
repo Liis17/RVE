@@ -711,6 +711,7 @@ impl SceneSwitch {
                 .changes
                 .extend(trial_sync.remove_objects(&replacement.removed));
             trial_spawn.shapes = pending.physics_shapes.clone();
+            trial_sync.start_streamed_terrains(&mut trial_spawn.shapes);
             trial_spawn.add_scene_geometry(pending.physics_geometry.clone());
             trial_spawn
                 .insert_scene_bodies(&mut trial_sync, &trial_world, &replacement.added)
@@ -808,6 +809,7 @@ impl SceneSwitch {
         gpu.color_luts.extend(table.color_luts);
         // Terrain components cannot survive a scene replacement, so the new table owns exactly
         // the terrain resources referenced by the replacement scene.
+        gpu.terrain_streams = table.terrain_streams;
         gpu.terrains = table.terrains;
         gpu.terrain_meshes = table.terrain_meshes;
         gpu.leaf_collision_terrains = table.leaf_collision_terrains;

@@ -259,6 +259,11 @@ impl ResourceHandle {
         &self.inner.root
     }
 
+    /// Whether resources come from `.rvepak` archives rather than loose files.
+    pub fn is_packed(&self) -> bool {
+        self.inner.packed
+    }
+
     /// Returns a snapshot of request statistics for this service.
     pub fn stats(&self) -> ResourceStats {
         self.inner
@@ -464,6 +469,7 @@ fn close_jobs(jobs: &JobSender) {
 
 struct HandleInner {
     root: PathBuf,
+    packed: bool,
     jobs: JobSender,
     outstanding: Arc<Outstanding>,
     memory: Arc<MemoryBudget>,
@@ -851,10 +857,11 @@ fn start_inner(
         .map_err(|source| ResourceError::Io { path: None, source })?;
 
     match ready_rx.recv() {
-        Ok(Ok(())) => {
+        Ok(Ok(packed)) => {
             let handle = ResourceHandle {
                 inner: Arc::new(HandleInner {
                     root: config.root,
+                    packed,
                     jobs,
                     outstanding: Arc::new(Outstanding {
                         used: AtomicUsize::new(0),
@@ -943,7 +950,7 @@ fn coordinate(
     backend_override: Option<Backend>,
     jobs: Receiver<Job>,
     stop_rx: Receiver<()>,
-    ready: Sender<Result<(), ResourceError>>,
+    ready: Sender<Result<bool, ResourceError>>,
     control: CoordinatorControl,
 ) {
     let CoordinatorControl {
@@ -963,6 +970,7 @@ fn coordinate(
             return;
         }
     };
+    let packed = matches!(backend, Backend::Packed(_));
 
     let mut pool = WorkerPool {
         workers: Vec::with_capacity(config.worker_count),
@@ -1009,7 +1017,7 @@ fn coordinate(
         let _ = ready.try_send(Err(ResourceError::WorkerPanicked));
         return;
     }
-    let _ = ready.try_send(Ok(()));
+    let _ = ready.try_send(Ok(packed));
 
     let _ = stop_rx.recv();
     drop(pool);

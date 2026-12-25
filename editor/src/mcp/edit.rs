@@ -1033,7 +1033,7 @@ mod tests {
         .unwrap();
         call(
             "set_component",
-            &json!({"id":"camera","kind":"terrain","value":{"terrain":"/terrain.rveterrain", "collides":false, "physics_material":"/ground.rvephysmat"}}),
+            &json!({"id":"camera","kind":"terrain","value":{"terrain":"/terrain.rveterrain", "collides":false, "physics_material":"/ground.rvephysmat", "stream_distance":640.0}}),
             &mut fixture.state,
         )
         .unwrap();
@@ -1051,6 +1051,7 @@ mod tests {
         .unwrap();
         assert_eq!(value["collides"], false);
         assert_eq!(value["physics_material"], "/ground.rvephysmat");
+        assert_eq!(value["stream_distance"], 640.0);
         assert_eq!(
             component_value(
                 Component::read(scene.object("camera").unwrap(), ComponentKind::Terrain).unwrap()

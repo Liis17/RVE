@@ -90,8 +90,22 @@ pub(crate) struct PreparedRenderAssets {
     pub normal_chains: NormalChains,
 }
 
+pub(crate) enum Ground {
+    Full(Terrain),
+    Streaming(Box<crate::terrain_stream::Initial>),
+}
+
+impl Ground {
+    fn desc(&self) -> &TerrainDesc {
+        match self {
+            Self::Full(terrain) => terrain.desc(),
+            Self::Streaming(initial) => &initial.source.desc,
+        }
+    }
+}
+
 pub(crate) struct PreparedTerrain {
-    pub terrain: Terrain,
+    pub terrain: Ground,
     pub layer_maps: TerrainLayerMaps,
     pub disabled_foliage: HashSet<u8>,
     /// Far billboards by foliage type id.
@@ -774,9 +788,9 @@ fn prepare_scene_with_loaders_interruptible(
         }
     }
     set.load_surface_assets_interruptible(resources, scene_path, interrupted, &mut load_texture)?;
-    let terrains = prepare_terrain_assets(
+    let mut terrains = prepare_terrain_assets(
         resources,
-        &world,
+        &mut world,
         &mut set,
         &mut load_model,
         &mut load_texture,
@@ -815,7 +829,7 @@ fn prepare_scene_with_loaders_interruptible(
     }
 
     let mut physics_shapes = ShapeCache::default();
-    for (path, terrain) in &terrains {
+    for (path, terrain) in &mut terrains {
         check_scene_interrupted(interrupted)?;
         if !world.objects().iter().any(|object| {
             object
@@ -825,9 +839,15 @@ fn prepare_scene_with_loaders_interruptible(
         }) {
             continue;
         }
-        physics_shapes
-            .insert_terrain(path, &terrain.terrain)
-            .map_err(|error| LoadError::Failed(error.to_string()))?;
+        match &mut terrain.terrain {
+            Ground::Full(full) => physics_shapes
+                .insert_terrain(path, full)
+                .map_err(|error| LoadError::Failed(error.to_string()))?,
+            Ground::Streaming(initial) => {
+                physics_shapes.insert_streamed_terrain(path, &initial.far);
+                physics_shapes.set_streamed_chunks(path, std::mem::take(&mut initial.shapes));
+            }
+        }
     }
 
     Ok(PreparedScene {
@@ -862,7 +882,7 @@ fn prepare_scene_with_loaders_interruptible(
 #[allow(clippy::too_many_arguments)]
 fn prepare_terrain_assets(
     resources: &ResourceHandle,
-    world: &World,
+    world: &mut World,
     set: &mut RenderAssetSet,
     load_model: &mut impl FnMut(&str) -> Result<Model, String>,
     load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
@@ -910,26 +930,7 @@ fn prepare_terrain_assets(
             )));
         }
 
-        let mut chunks = Vec::with_capacity(desc.chunks.len());
-        for &coord in &desc.chunks {
-            check_scene_interrupted(interrupted)?;
-            let chunk_path = TerrainDesc::chunk_path(&manifest_path, coord)
-                .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
-            let chunk_label = format!("/{}", chunk_path.as_str());
-            let bytes = resources
-                .read_all(&chunk_label)
-                .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?
-                .wait()
-                .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?;
-            let chunk = TerrainChunk::decode(&bytes, coord)
-                .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?;
-            chunks.push(chunk);
-        }
-        let terrain = Terrain::from_parts(desc, chunks)
-            .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
-
-        let layer_paths = terrain
-            .desc()
+        let layer_paths = desc
             .layers
             .iter()
             .flat_map(|layer| {
@@ -967,8 +968,7 @@ fn prepare_terrain_assets(
                 rgba: &texture.rgba,
             })
         };
-        let layers = terrain
-            .desc()
+        let layers = desc
             .layers
             .iter()
             .map(|layer| {
@@ -985,10 +985,10 @@ fn prepare_terrain_assets(
         for warning in &layer_maps.warnings {
             log::warn!("[terrain] {label}: {warning}");
         }
-        let (disabled_foliage, billboards) = if graphical && !terrain.desc().chunks.is_empty() {
+        let (disabled_foliage, billboards) = if graphical && !desc.chunks.is_empty() {
             foliage::prepare(
                 resources,
-                &terrain,
+                &desc,
                 &mut |ty, error| {
                     log::warn!(
                         "[terrain] {label}: foliage type {} ({}): {error}; skipped",
@@ -1003,6 +1003,69 @@ fn prepare_terrain_assets(
             )?
         } else {
             Default::default()
+        };
+        let terrain = if graphical && !desc.chunks.is_empty() {
+            let frame = world.build_frame().0;
+            let components = world
+                .objects()
+                .iter()
+                .filter_map(|o| o.terrain.as_ref())
+                .filter(|t| t.terrain.as_str() == path)
+                .collect::<Vec<_>>();
+            let collides = components.iter().any(|t| t.collides);
+            let moving = if collides {
+                let geometry = set
+                    .models
+                    .iter()
+                    .map(|(path, model)| model_geometry(path, model))
+                    .collect::<Vec<_>>();
+                PhysicsSceneDesc::from_world(world, &geometry, Vec3::ZERO, 60, 1)
+                    .map_err(|e| LoadError::Failed(e.to_string()))?
+                    .moving_bounds()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let start = crate::terrain_stream::Start {
+                camera: frame.camera.position,
+                origins: frame
+                    .terrains
+                    .iter()
+                    .filter(|t| t.path.as_str() == path)
+                    .map(|t| t.origin)
+                    .collect(),
+                distances: components.iter().map(|t| t.stream_distance).collect(),
+                moving: &moving,
+                collides,
+                disabled: &disabled_foliage,
+            };
+            Ground::Streaming(Box::new(crate::terrain_stream::Initial::load(
+                resources,
+                &manifest_path,
+                desc,
+                start,
+                interrupted,
+            )?))
+        } else {
+            let mut chunks = Vec::with_capacity(desc.chunks.len());
+            for &coord in &desc.chunks {
+                check_scene_interrupted(interrupted)?;
+                let chunk_path = TerrainDesc::chunk_path(&manifest_path, coord)
+                    .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
+                let chunk_label = format!("/{}", chunk_path.as_str());
+                let bytes = resources
+                    .read_all(&chunk_label)
+                    .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?
+                    .wait()
+                    .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?;
+                let chunk = TerrainChunk::decode(&bytes, coord)
+                    .map_err(|error| LoadError::Failed(format!("{chunk_label}: {error}")))?;
+                chunks.push(chunk);
+            }
+            let terrain = Terrain::from_parts(desc, chunks)
+                .map_err(|error| LoadError::Failed(format!("{label}: {error}")))?;
+
+            Ground::Full(terrain)
         };
         prepared.insert(
             path,
@@ -2598,6 +2661,7 @@ pub(crate) fn upload_scene(
             &mut material_cache,
             &mut error_material,
             &mut material_dependencies,
+            &mut table.terrain_streams,
             &mut table.terrain_meshes,
             &mut particle_texture_dependencies,
         )?;
@@ -2802,6 +2866,7 @@ fn upload_terrain_resources(
     material_cache: &mut HashMap<String, MaterialId>,
     error_material: &mut Option<MaterialId>,
     dependencies: &mut MaterialDependencyMap,
+    streams: &mut HashMap<TerrainResourceKey, crate::terrain_stream::Seed>,
     terrain_meshes: &mut HashMap<String, crate::pipeline::GpuLevels>,
     texture_dependencies: &mut HashSet<TextureId>,
 ) -> Result<HashMap<String, (TerrainResourceKey, TerrainId)>, RenderError> {
@@ -2816,7 +2881,10 @@ fn upload_terrain_resources(
         let mut render_desc = terrain_render_desc(
             desc,
             &prepared.layer_maps,
-            desc.chunks.len() as u32,
+            match &prepared.terrain {
+                Ground::Full(_) => desc.chunks.len() as u32,
+                Ground::Streaming(initial) => initial.slots(),
+            },
             &mut layer_descs,
         )
         .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
@@ -2840,16 +2908,30 @@ fn upload_terrain_resources(
             created,
         )?;
         terrain_meshes.insert(path.clone(), levels);
+        let far;
+        if let Ground::Streaming(initial) = &prepared.terrain {
+            far = engine_scene_render::terrain_far_chunk_data(desc, &initial.far)
+                .map_err(RenderError::InvalidTerrain)?;
+            render_desc.far_chunks = &far;
+        }
         let id = renderer
             .create_terrain(&render_desc)
             .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))?;
         created.terrains.insert(id);
 
-        let changed = terrain_publish_group(&prepared.terrain, &desc.chunks);
+        let full = match &prepared.terrain {
+            Ground::Streaming(initial) => {
+                streams.insert(key.clone(), initial.upload(renderer, id)?);
+                terrains.insert(path.clone(), (key, id));
+                continue;
+            }
+            Ground::Full(full) => full,
+        };
+        let changed = terrain_publish_group(full, &desc.chunks);
         let buffers = changed
             .iter()
             .map(|coord| {
-                terrain_chunk_data(&prepared.terrain, *coord)
+                terrain_chunk_data(full, *coord)
                     .map_err(|error| RenderError::InvalidTerrain(format!("{path}: {error}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -3372,10 +3454,10 @@ fn create_material_texture(
 #[cfg(test)]
 mod tests {
     use super::{
-        ColorLutGpu, CubeLut, GpuTextureCache, LoadError, MaterialAssetView, MaterialTextureSource,
-        NormalChains, PreparedMaterialAssets, PreparedPrefabs, PreparedScene, ScreenShaderGpu,
-        color_lut_paths, get_or_insert_gpu, load_color_luts, load_scene,
-        load_screen_shader_sources, material_cache_key, normal_texture_role,
+        ColorLutGpu, CubeLut, GpuTextureCache, Ground, LoadError, MaterialAssetView,
+        MaterialTextureSource, NormalChains, PreparedMaterialAssets, PreparedPrefabs,
+        PreparedScene, ScreenShaderGpu, color_lut_paths, get_or_insert_gpu, load_color_luts,
+        load_scene, load_screen_shader_sources, material_cache_key, normal_texture_role,
         prepare_scene_with_loaders_interruptible, prepare_scene_with_model_loader,
         resolve_material, resolve_material_asset, screen_shader_paths, upload_color_luts,
         upload_screen_shaders,
@@ -3631,7 +3713,14 @@ id = "camera"
                         .count(),
                     5
                 );
-                let terrain = &prepared.render_assets.terrains["terrain/hills.rveterrain"].terrain;
+                let streamed = &prepared.render_assets.terrains["terrain/hills.rveterrain"].terrain;
+                let reference = load_scene(&handle, &resources.assets, scene, false).unwrap();
+                let Ground::Full(terrain) =
+                    &reference.render_assets.terrains["terrain/hills.rveterrain"].terrain
+                else {
+                    panic!("headless scene needs full terrain");
+                };
+                assert_eq!(streamed.desc(), terrain.desc());
                 assert_eq!(terrain.desc().foliage_types.len(), 2);
                 assert_eq!(terrain.desc().foliage_types[0].name, "Grass");
                 assert_eq!(terrain.desc().foliage_types[1].name, "Bush");
@@ -5755,7 +5844,11 @@ distance = 10.0
         let ground = prepared.world.handle("ground").unwrap();
         assert_eq!(sync.terrain_bindings()[&ground].len(), 2);
         let snapshot = driver.world().query_snapshot().unwrap();
-        let terrain = &prepared.render_assets.terrains["terrain/island.rveterrain"].terrain;
+        let Ground::Full(terrain) =
+            &prepared.render_assets.terrains["terrain/island.rveterrain"].terrain
+        else {
+            panic!("headless scene needs full terrain");
+        };
         for x in [0.25, 255.75, 256.25, 511.5] {
             let ray =
                 engine_physics::Ray::new(Vec3::new(x as f32 + 4., 500., 16.25), -Vec3::Y, 1000.)

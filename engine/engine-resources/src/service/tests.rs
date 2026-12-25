@@ -141,6 +141,7 @@ fn chooses_packed_only_when_archives_exist_and_allows_missing_loose_root() {
     fs::write(packed_root.path().join("same.bin"), b"loose").unwrap();
     let system = loose_system(packed_root.path());
     let handle = system.handle();
+    assert!(handle.is_packed());
     assert_eq!(
         handle.read_all("same.bin").unwrap().wait().unwrap(),
         b"packed"
@@ -151,6 +152,7 @@ fn chooses_packed_only_when_archives_exist_and_allows_missing_loose_root() {
     fs::write(loose_root.path().join("loose.data"), [0, 255, 7]).unwrap();
     let system = loose_system(loose_root.path());
     let handle = system.handle();
+    assert!(!handle.is_packed());
     assert_eq!(
         handle.read_all("loose.data").unwrap().wait().unwrap(),
         [0, 255, 7]

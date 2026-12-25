@@ -151,6 +151,7 @@ pub(crate) struct PhaseWindow {
     resources: Option<ResourceFeed>,
     /// Счётчики draw'ов последнего кадра интервала; `None`, если кадров не было.
     draws: Option<DrawStats>,
+    pub(crate) terrain: Option<Arc<crate::terrain_stream::Output>>,
 }
 
 impl PhaseWindow {
@@ -179,6 +180,7 @@ impl PhaseWindow {
             next_publish: None,
             resources: None,
             draws: None,
+            terrain: None,
         }
     }
 
@@ -278,6 +280,7 @@ impl PhaseWindow {
                         .collect(),
                 })
                 .chain(draws)
+                .chain(self.terrain.as_ref().and_then(|output| output.profile()))
                 .collect(),
         }
     }

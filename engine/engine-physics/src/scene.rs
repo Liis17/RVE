@@ -206,6 +206,7 @@ impl PhysicsSceneDesc {
         }
         let (mut driver, bindings) = self.build()?;
         let mut sync = PhysicsSceneSync::new(scene, bindings)?;
+        sync.start_streamed_terrains(cache);
         for change in sync.insert_objects(scene, &handles, &[], cache)? {
             match change {
                 BodyChange::Insert { handle, desc } => {
@@ -221,6 +222,22 @@ impl PhysicsSceneDesc {
             }
         }
         Ok((driver, sync))
+    }
+
+    /// AABB и линейная скорость включённых dynamic- и kinematic-тел, как
+    /// [`QuerySnapshot::moving_bounds`](crate::QuerySnapshot::moving_bounds), но до построения мира.
+    pub fn moving_bounds(&self) -> impl Iterator<Item = (Aabb, Vec3)> + '_ {
+        self.bodies.iter().filter_map(|body| {
+            let desc = &body.desc;
+            if desc.kind == BodyKind::Static || !desc.collider.enabled {
+                return None;
+            }
+            let pose = Pose {
+                position: desc.pose.position + desc.pose.rotation * desc.collider.offset,
+                ..desc.pose
+            };
+            Some((desc.collider.shape.aabb(pose).ok()?, Vec3::ZERO))
+        })
     }
 
     pub fn build(self) -> Result<(StepDriver, Vec<PhysicsSceneBinding>), PhysicsSceneError> {
@@ -522,6 +539,12 @@ impl PhysicsSceneSync {
             changes.push(self.pending_change());
         }
         Ok(changes)
+    }
+
+    /// Начинает подгружаемые тирейны новой сцены: чанки прежней сцены забываются, начальные чанки
+    /// переходят сюда из `cache`. Вызывается, когда объектов прежних тирейнов уже нет.
+    pub fn start_streamed_terrains(&mut self, cache: &mut ShapeCache) {
+        self.streamed_chunks = cache.take_streamed_chunks();
     }
 
     /// Добавляет чанки подгружаемого тирейна `path` каждому его экземпляру. Уже загруженные чанки
@@ -1023,6 +1046,8 @@ pub fn character_capsule_shape(
 pub struct ShapeCache {
     shapes: HashMap<ShapeKey, Shape>,
     terrains: HashMap<String, CachedTerrain>,
+    /// Начальные чанки подгружаемых тирейнов до построения тел сцены.
+    start_chunks: HashMap<String, BTreeMap<ChunkCoord, TerrainChunkShape>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1167,6 +1192,20 @@ impl ShapeCache {
             .collect();
         self.terrains
             .insert(path.to_owned(), CachedTerrain::Streamed(regions));
+    }
+
+    /// Чанки тирейна `path`, загруженные до старта сцены. Кэш хранит их только до
+    /// `PhysicsSceneSync::start_streamed_terrains`.
+    pub fn set_streamed_chunks(&mut self, path: &str, chunks: Vec<TerrainChunkShape>) {
+        let chunks = chunks.into_iter().map(|chunk| (chunk.coord, chunk));
+        self.start_chunks.insert(path.to_owned(), chunks.collect());
+    }
+
+    /// Забирает начальные чанки: дальше ими владеют тела.
+    pub fn take_streamed_chunks(
+        &mut self,
+    ) -> HashMap<String, BTreeMap<ChunkCoord, TerrainChunkShape>> {
+        std::mem::take(&mut self.start_chunks)
     }
 
     /// Удаляет все формы, построенные по модели `model`.
@@ -2727,7 +2766,7 @@ mod tests {
     fn streamed_terrain_bodies_match_the_full_ones_chunk_by_chunk() {
         let terrain = terrain_fixture(1);
         let scene = terrain_scene(2, true);
-        let (full, _) = desc(&scene, &[])
+        let (full, full_sync) = desc(&scene, &[])
             .build_with_terrains(&scene, &mut terrain_cache(1))
             .unwrap();
         let mut cache = streamed_cache(&terrain);
@@ -2757,6 +2796,19 @@ mod tests {
             .unwrap();
         assert!(pending(&changes).is_empty());
         driver.advance_step_with_changes(0.0, changes, []).unwrap();
+        // Начальные чанки дают те же тела, что полный тирейн, без ожидающих областей.
+        let shapes = vec![chunk_shape(&terrain, 1), chunk_shape(&terrain, 0)];
+        cache.set_streamed_chunks(GROUND, shapes);
+        let (started, started_sync) = desc(&scene, &[])
+            .build_with_terrains(&scene, &mut cache)
+            .unwrap();
+        assert_eq!(
+            started_sync.terrain_bindings(),
+            full_sync.terrain_bindings()
+        );
+        let snapshot = started.world().query_snapshot().unwrap();
+        assert!(snapshot.pending_regions().is_empty());
+        assert!(cache.take_streamed_chunks().is_empty());
 
         let ground = |driver: &StepDriver| {
             let snapshot = driver.world().query_snapshot().unwrap();
@@ -2814,6 +2866,47 @@ mod tests {
         assert_eq!(pending(&changes).regions().len(), 1);
         assert_eq!(sync.terrain_bindings()[&object][0].0, ChunkCoord::new(1, 0));
         assert!(sync.unbound_objects(&[object]).is_empty());
+    }
+
+    #[test]
+    fn a_new_scene_forgets_streamed_chunks_of_the_previous_one() {
+        let terrain = terrain_fixture(0);
+        let scene = terrain_scene(1, true);
+        let object = scene.handle("terrain0").unwrap();
+        let mut cache = streamed_cache(&terrain);
+        cache.set_streamed_chunks(GROUND, vec![chunk_shape(&terrain, 0)]);
+        let (_, mut sync) = desc(&scene, &[])
+            .build_with_terrains(&scene, &mut cache)
+            .unwrap();
+        assert_eq!(sync.terrain_bindings()[&object][0].0, ChunkCoord::new(0, 0));
+
+        sync.remove_objects(&[object]);
+        cache.set_streamed_chunks(GROUND, vec![chunk_shape(&terrain, 1)]);
+        sync.start_streamed_terrains(&mut cache);
+        let changes = sync
+            .insert_objects(&scene, &[object], &[], &mut cache)
+            .unwrap();
+        assert_eq!(pending(&changes).regions().len(), 1);
+        let bindings = &sync.terrain_bindings()[&object];
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].0, ChunkCoord::new(1, 0));
+    }
+
+    #[test]
+    fn moving_bounds_before_the_build_match_the_built_world() {
+        let scene = world(
+            "[[objects]]\nid='camera'\n[objects.camera]\n\
+             [[objects]]\nid='crate'\n[objects.transform]\nposition=[4,5,6]\nrotation=[0,45,0]\n\
+             [objects.collider]\noffset=[1,0,0]\n[objects.rigid_body]\nkind='dynamic'\n\
+             [[objects]]\nid='lift'\n[objects.collider]\n[objects.rigid_body]\nkind='kinematic'\n\
+             [[objects]]\nid='wall'\n[objects.collider]\n",
+        );
+        let desc = desc(&scene, &[]);
+        let before = desc.moving_bounds().collect::<Vec<_>>();
+        let (driver, _) = desc.build().unwrap();
+        let after = driver.world().query_snapshot().unwrap();
+        assert_eq!(before.len(), 2);
+        assert_eq!(before, after.moving_bounds().collect::<Vec<_>>());
     }
 
     #[test]

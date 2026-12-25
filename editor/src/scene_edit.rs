@@ -1397,6 +1397,7 @@ impl EditorScene {
             casts_shadow: true,
             collides: true,
             physics_material: None,
+            stream_distance: None,
             resolved_material: None,
         });
 
