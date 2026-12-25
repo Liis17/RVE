@@ -6239,11 +6239,13 @@ mod parallel_solver_tests {
                 1.0,
             ))
             .unwrap();
-        let kinematic = world
-            .insert_body(BodyDesc::new(
-                BodyKind::Kinematic,
-                Pose::new(Vec3::new(-30.0, 0.0, 0.0), Quat::IDENTITY).unwrap(),
-                ColliderDesc::new(Shape::cuboid(Vec3::splat(0.5)).unwrap()),
+        // Wake the first sleeper during the initial contact pass. A swept kinematic
+        // target would reach it later, when CCD solves only the impacted island.
+        world
+            .insert_body(BodyDesc::dynamic(
+                Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                Pose::new(Vec3::new(-0.7, 0.0, 0.0), Quat::IDENTITY).unwrap(),
+                1.0,
             ))
             .unwrap();
         for x in [20.0, 20.8] {
@@ -6265,15 +6267,6 @@ mod parallel_solver_tests {
             body.angular_velocity = Vec3::ZERO;
             body.mark_pose_changed();
         }
-        world
-            .apply_command(
-                PhysicsCommand::KinematicTarget {
-                    body: kinematic,
-                    pose: Pose::new(Vec3::new(-0.7, 0.0, 0.0), Quat::IDENTITY).unwrap(),
-                },
-                1.0 / 60.0,
-            )
-            .unwrap();
         configure(&mut world, threads, threshold);
         (world, first, second)
     }
