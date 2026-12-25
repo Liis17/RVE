@@ -340,13 +340,16 @@ Pairs specify ordered minimum and maximum values. See [rendering](../rendering/R
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `capacity` | integer | 256 | 1–262144 additive or 1–65536 alpha particles |
+| `render_mode` | string | billboard | billboard draws camera-facing quads; mesh draws the model of the same object's `mesh_renderer`. Omitted when billboard. See [mesh particles](#mesh-particles) |
+| `casts_shadow` | bool | true | Shadows of mesh particles; billboards never cast shadows |
+| `capacity` | integer | 256 | 1–262144 additive or 1–65536 alpha particles; 1–4096 in mesh mode |
 | `blend` | string | additive | additive or alpha |
 | `seed` | u32 | 1 | Random sequence |
 | `shape` | table | point | Spawn geometry |
-| `shape.kind` | string | required | point, sphere, cone or box |
+| `shape.kind` | string | required | point, sphere, cone, box or segment |
 | `shape.radius` | number | required | Nonnegative for sphere and cone |
-| `shape.angle` | number | required | Cone half-angle 0–π/2 radians |
+| `shape.angle` | number | required | Cone or segment spread half-angle around +Y, 0–π/2 radians |
+| `shape.length` | number | required | Nonnegative segment length along local X, centred on the object |
 | `shape.half_extents` | vec3 | required | Nonnegative box half sizes |
 | `rate` | number | 10 | Nonnegative particles per second |
 | `wind_influence` | number | 0 | Finite scene wind multiplier, 0–4 inclusive; omitted when zero. Invalid values fail loading with the field name |
@@ -357,7 +360,7 @@ Pairs specify ordered minimum and maximum values. See [rendering](../rendering/R
 | `bursts.count` | u32 | required | Positive particle count |
 | `lifetime` | pair | [1,2] | Positive seconds |
 | `speed` | pair | [0,1] | Nonnegative initial speed |
-| `size` | pair | [0.1,0.2] | Nonnegative initial size |
+| `size` | pair | [0.1,0.2] | Nonnegative initial size: quad width in metres, or the model scale in mesh mode |
 | `rotation` | pair | [0,0] | Initial angle |
 | `angular_velocity` | pair | [0,0] | Spin rate |
 | `gravity` | vec3 | [0,0,0] | Acceleration |
@@ -390,6 +393,29 @@ looping = false
 bursts = [{time=0.0,count=40}]
 speed = [1.0,3.0]
 ```
+
+For a segment, the object scale has separate roles: `scale.x` multiplies the length and `scale.y` multiplies the speed. Rotation sets the direction of the line and of the spread cone. Other shapes keep scaling speed with the whole matrix.
+
+#### Mesh particles
+
+`render_mode = "mesh"` turns the emitter into a source of lit debris: blocks, shards or shell cases.
+
+- The model and materials come from `mesh_renderer` of the same object, including later `set_material` and `set_material_params` calls. The object does not draw the model itself; use a second object to show it. `set_visible(false)` hides the debris while the simulation continues. Destroying the object removes its debris at once.
+- The mode requires `mesh_renderer` and rejects `animator` and `lod_group` on the same object. A skinned model is drawn in its bind pose.
+- Lit materials with the Opaque or Mask blend mode are supported. Parts with a Blend, custom shader or tree material are skipped with one warning per object and material.
+- `rotation` and `angular_velocity` turn each piece around its own random axis. The RGB part of `color_over_life` multiplies the base color. `size_over_life` scales the piece and is the way to make it disappear.
+- `blend`, `texture`, `flipbook`, `soft_distance` and the alpha part of `color_over_life` have no effect.
+- Pieces write depth and motion vectors, so they work with TAA and upscaling. Their shadows lag one simulation step behind.
+
+With `collision`, pieces bounce, lose spin through `friction` and freeze after contact at low speed until the end of their life. Collision uses the depth image of the camera that owns the simulation, so it has limits:
+
+- A piece in flight that is off screen or behind another object collides with nothing.
+- Pieces do not collide with each other or with physics bodies, and push nothing.
+- A piece is treated as a sphere of its smallest half extent: it does not settle on a face and can sink slightly into the ground.
+- A frozen piece stays in place when its support moves or disappears, including a moving character it landed on.
+- The result differs between clients and views. A server has no particles; do not base gameplay on them.
+
+Use models of tens to a few hundred triangles. Every piece is drawn again for each shadow cascade and shadowed local light, so set `casts_shadow = false` for small crumbs.
 
 ### `volumetric_fog`
 
@@ -811,6 +837,33 @@ shape = { kind = "sphere", radius = 0.2 }
 speed = [1.0, 3.0]
 gravity = [0.0, -3.0, 0.0]
 size_over_life = [{ time = 0.0, size = 1.0 }, { time = 1.0, size = 0.0 }]
+```
+
+### Debris along a line
+
+Declare `/models/block.fbx` in scene assets. A script places the object and emits a burst; see [a burst between two points](../rendering/scene-controls.md#a-burst-between-two-points).
+
+```toml
+[[objects]]
+id = "debris"
+[objects.transform]
+position = [0.0, 0.1, -5.0]
+[objects.mesh_renderer]
+model = "/models/block.fbx"
+[objects.particle_emitter]
+render_mode = "mesh"
+capacity = 512
+looping = false
+rate = 0.0
+shape = { kind = "segment", length = 1.0, angle = 0.4 }
+lifetime = [6.0, 8.0]
+speed = [3.0, 6.0]
+size = [0.5, 1.0]
+rotation = [0.0, 6.28]
+angular_velocity = [-8.0, 8.0]
+gravity = [0.0, -9.81, 0.0]
+size_over_life = [{ time = 0.0, size = 1.0 }, { time = 0.9, size = 1.0 }, { time = 1.0, size = 0.0 }]
+collision = { restitution = 0.3, friction = 0.4, thickness = 0.02 }
 ```
 
 ## Pitfalls

@@ -55,6 +55,14 @@ Renaming an object ID updates joints that refer to it. Duplicating both objects 
 
 For a minimal joint, add Collider and Rigid Body to a cube, then **Add Component → Joint** and press Play: the cube stays in place. For a door, add a post with a Collider, set Kind to Hinge, drag the post into Connected, move Anchor to the edge of the door and enable Limits.
 
+### Mesh particles
+
+In Particle Emitter, set **Render mode** to **Mesh** to emit copies of the model from Mesh Renderer on the same object. Inspector then hides the settings that only affect billboards, shows **Casts shadow** and limits Capacity to 4096. Without a Mesh Renderer the choice is unavailable, and removing Mesh Renderer from such an emitter is rejected with an explanation.
+
+Scene shows an **FX** marker instead of the model. For the **Segment** shape of a selected emitter it also draws the spawn line and its direction. Size keys can be edited in **Size over life**.
+
+For a minimal setup, add Mesh Renderer with a block model and Particle Emitter to one object, then set Render mode to Mesh. For debris on the ground, set Shape to Segment, Gravity Y to −9.81 and enable Collision, then watch it in Game. See [mesh particles](../scenes/components.md#mesh-particles) for material and collision limits.
+
 ### Particle emitter wind
 
 In Particle Emitter → Motion, **Wind Influence** edits `wind_influence`: a finite multiplier from 0 to 4, default 0. Zero disables scene wind for this emitter. Each completed drag creates one Undo entry; Redo restores it. The field is unavailable during Play.

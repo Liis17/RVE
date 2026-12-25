@@ -14,6 +14,7 @@ Parent: [[Index]]
 |---|---|---|
 | `engine/engine-scene-render/src/lib.rs` | реэкспорты публичного API, `fog_volume` | Общие функции-конвертеры между компонентами сцены и renderer; `fog_volume` переводит экземпляр объёмного тумана и общее `FogQuality` устройства в `FogVolume` или возвращает `None` при `Off` |
 | `engine/engine-scene-render/src/lib.rs` | `particle_emitter_desc` | Перевод эмиттера сцены в renderer descriptor |
+| `engine/engine-scene-render/src/particle_commands.rs` | `ParticleCommandQueue`, `PlacedParticleCommand` | Очередь команд эмиттеров с матрицей тика; общая для runtime и редактора |
 | `engine/engine-scene-render/src/terrain.rs` | `terrain_chunk_data`, `terrain_publish_group`, `terrain_layer_maps`, `terrain_render_desc` | Подготовка чанков, групп публикации, карт слоёв и descriptor тирейна |
 | `engine/engine-scene-render/Cargo.toml` | зависимости `engine-scene`, `engine-render`, `engine-terrain`, `engine-assets`, `engine-files`, `engine-physics`, `glam` | CPU-мост между описаниями сцены, тирейна и renderer |
 
