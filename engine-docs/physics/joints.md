@@ -83,7 +83,7 @@ Returns a table with the fields above, or nil when the object has no joint. `con
 
 Creates the joint or replaces the current one. `connected` accepts an object table or nil for the world. Returns true, or false when either object no longer exists. An unknown field, an invalid number or a pair that breaks the rules above raises an error. Changing only limits, motor, distances, spring settings, `collide_connected` or break limits keeps the zero angle. Changing the kind, participants, anchors or axis creates the joint again from the current poses.
 
-The owner or the connected object can be an object spawned earlier in the same callback. The joint is then created together with the spawned objects. If one of them could not be spawned, the joint is dropped with a warning in the console.
+The owner or the connected object can be an object spawned earlier in the same callback. The joint is then created together with the spawned objects. If one of them could not be spawned, the joint is dropped with a warning in the console. If physics rejects the spawned object, it is removed again and the owner gets back the joint it had before, unless a script changed the joint in the meantime.
 
 ### Lua `object:remove_joint`
 
@@ -91,7 +91,7 @@ The owner or the connected object can be an object spawned earlier in the same c
 
 No explicit arguments.
 
-Removes the joint owned by this object without calling `on_joint_break`. Returns true, also when there was no joint, or false when the object no longer exists.
+Removes the joint owned by this object without calling `on_joint_break`. For an object spawned in the same callback this also removes the joint that comes from its prefab. Returns true, also when there was no joint, or false when the object no longer exists.
 
 ### Lua `script:on_joint_break`
 
