@@ -46,3 +46,7 @@ Parent: [[Index]]
 ## Подгрузка чанков
 
 `terrain_chunk_data_from` собирает рамку из доступных соседей без полного `Terrain`. `terrain_far_chunk_data` переводит палитры дальних записей в индексы слоёв renderer. Оба преобразования находятся в `engine/engine-scene-render/src/terrain.rs`.
+
+## Отражения
+
+`reflection_probe` переносит из [[EngineScene]] центр, столбцы осей, мировые полуразмеры, форму и переход без повторного масштаба. Ключ равен `ObjectHandle::to_abi()`. Функция `ssr` одинаково переводит пять полей ресурса камеры для runtime, sandbox и обоих видов редактора.

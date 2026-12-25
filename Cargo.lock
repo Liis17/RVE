@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "ash",
  "engine-assets",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.69.0"
+version = "0.70.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene-render"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "engine-assets",
  "engine-files",
@@ -4380,7 +4380,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "engine-assets",
  "engine-core",

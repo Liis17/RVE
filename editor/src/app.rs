@@ -3573,6 +3573,11 @@ fn render_scene_frame(
         (None, Some(project)) => project.fog_quality,
         (None, None) => engine_scene::FogQuality::default(),
     };
+    let reflection_probes: Vec<_> = scene_frame
+        .reflection_probes
+        .iter()
+        .map(engine_scene_render::reflection_probe)
+        .collect();
     let fog_volumes = scene_frame
         .fog_volumes
         .iter()
@@ -3708,6 +3713,7 @@ fn render_scene_frame(
             scene_debug_view,
             &scene_terrain_frames,
             &fog_volumes,
+            &reflection_probes,
             scene_time,
             parts.world.wind(),
         )
@@ -3738,6 +3744,7 @@ fn render_scene_frame(
             game_debug_view,
             &terrain_frames,
             &fog_volumes,
+            &reflection_probes,
             scene_time,
             parts.world.wind(),
         )
@@ -3772,6 +3779,7 @@ fn render_scene_frame(
                 debug_view,
                 &terrain_frames,
                 &fog_volumes,
+                &reflection_probes,
                 scene_time,
                 parts.world.wind(),
             );
@@ -3809,6 +3817,7 @@ fn render_scene_frame(
         particles: &[],
         terrains: &[],
         fog_volumes: &[],
+        reflection_probes: &[],
         particle_step: 0.0,
     });
     let tree_view = tree_preview.as_ref().map(|tree| tree.frame(preview_time));

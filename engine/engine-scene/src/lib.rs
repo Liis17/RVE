@@ -124,7 +124,7 @@ pub use params::{ComponentKind, ParamKind, ParamSchema, ParamSpec};
 pub use post_process::{
     AmbientOcclusionQuality, AmbientOcclusionSettings, BloomSettings, ChromaticAberrationSettings,
     ColorGradingSettings, DepthOfFieldSettings, ExposureMode, ExposureSettings, FilmGrainSettings,
-    MotionBlurSettings, PostProcessError, PostProcessSettings, TonemappingSettings,
+    MotionBlurSettings, PostProcessError, PostProcessSettings, SsrSettings, TonemappingSettings,
     VignetteSettings, resolve_post_process,
 };
 pub use prefab::{

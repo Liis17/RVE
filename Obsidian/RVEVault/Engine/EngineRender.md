@@ -455,3 +455,9 @@ GPU particles share `shaders/scene_wind.glsl` with foliage. `ParticleEmitterDesc
 ## Текстуры Lit в релизе
 
 `Renderer::create_lit_texture` проверяет textureCompressionBC и поддержку конкретного формата, размеров и mip. При отсутствии поддержки bcdec_rs распаковывает уровни в RGBA8. Оба пути копируют готовые уровни через staging с передачей владения очередями. В обычных и bindless материалах parameters.w равен 2 для восстановления Z из XY до применения normal_scale. MipSource::BaseLevel и MipSource::AllLevels задают копии и барьеры независимо от роли карты. Готовые уровни не требуют TRANSFER_SRC.
+
+## Контракт отражений
+
+`Frame.reflection_probes` заимствует CPU-описания `ReflectionProbe` текущей сцены из снимка runtime либо кадра редактора. Для служебных кадров и синтетических сцен sandbox срез пуст. Ключ локален для поколения сцены. Смена сцены требует сброса будущего кеша захватов. Готовность куба из наличия описания не следует.
+
+`PostProcess::ssr_requested` учитывает запрос [[EnginePostProcess]] только в Lit. Пока GPU-проходы отсутствуют, `PostPlan.ssr` всегда выключен, отражения даёт глобальный IBL. Список зондов передаётся независимо от SSR.

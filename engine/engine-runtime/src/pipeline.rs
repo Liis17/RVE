@@ -135,6 +135,7 @@ pub(crate) struct FrameSnapshot {
     pub particles: Vec<ParticleSnapshot>,
     /// Объёмы тумана кадра с уже выбранным качеством; пусто, если туман выключен.
     pub fog_volumes: Vec<engine_render::FogVolume>,
+    pub reflection_probes: Vec<engine_render::ReflectionProbe>,
     /// Активные экземпляры тирейна кадра.
     pub terrain_output: Option<Arc<crate::terrain_stream::Output>>,
     pub terrains: Vec<TerrainFrame>,

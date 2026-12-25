@@ -638,6 +638,7 @@ fn render_post_process(post: &PostProcessSettings, lut: Option<ColorLutId>) -> P
             focal_length_mm: dof.focal_length_mm,
             max_blur_px: dof.max_blur_px,
         },
+        ssr: engine_scene_render::ssr(post.ssr),
         motion_blur: engine_render::MotionBlur {
             enabled: motion.enabled,
             shutter_angle_deg: motion.shutter_angle_deg,
@@ -1424,6 +1425,7 @@ impl WindowHandler for Sandbox {
             particles: &self.particle_emitters,
             terrains: &terrain_frames,
             fog_volumes: fog_volumes.as_slice(),
+            reflection_probes: &[],
             particle_step,
         };
         renderer.set_latency_frame(frame_id);
@@ -1829,6 +1831,32 @@ mod tests {
             None,
             Vec::new(),
         )
+    }
+
+    #[test]
+    fn ssr_maps_all_camera_parameters() {
+        let post = engine_scene::PostProcessSettings {
+            ssr: engine_scene::SsrSettings {
+                enabled: true,
+                max_distance: 17.,
+                thickness: 0.03,
+                max_steps: 31,
+                roughness_cutoff: 0.42,
+            },
+            ..Default::default()
+        };
+
+        let mapped = super::render_post_process(&post, None);
+        assert_eq!(
+            mapped.ssr,
+            engine_render::Ssr {
+                enabled: true,
+                max_distance: 17.,
+                thickness: 0.03,
+                max_steps: 31,
+                roughness_cutoff: 0.42
+            }
+        );
     }
 
     #[test]

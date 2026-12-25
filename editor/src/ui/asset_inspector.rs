@@ -38,7 +38,7 @@ pub enum AssetData {
         draft: CameraSettings,
     },
     PostProcess {
-        saved: PostProcessSettings,
+        saved: Box<PostProcessSettings>,
         draft: Box<PostProcessSettings>,
     },
     /// Черновик .rveacoustic сохраняется явно, чтобы не менять материал во время редактирования.
@@ -91,7 +91,7 @@ impl AssetEdit {
             _ => PostProcessSettings::parse(path, &source)
                 .map(|saved| AssetData::PostProcess {
                     draft: Box::new(saved.clone()),
-                    saved,
+                    saved: Box::new(saved),
                 })
                 .map_err(|error| error.to_string()),
         });
@@ -1111,13 +1111,13 @@ fn show_settings(ui: &mut egui::Ui, state: &mut EditorState, path: &str) {
             ui.add_enabled_ui(enabled, |ui| {
                 super::inspector::post_process_sections(ui, draft, &lut_options);
             });
-            if let Some(save) = save_revert(ui, enabled, **draft != *saved) {
+            if let Some(save) = save_revert(ui, enabled, draft != saved) {
                 if !save {
-                    **draft = saved.clone();
+                    draft.clone_from(saved);
                 } else if let Ok(virtual_path) = VirtualPath::parse(path)
                     && state.save_post_process(&virtual_path, (**draft).clone())
                 {
-                    *saved = (**draft).clone();
+                    saved.clone_from(draft);
                 }
             }
         }
