@@ -15,12 +15,15 @@ use crate::document::{
     camera_from_matrix, light_direction_from_matrix, valid_ascii_name,
 };
 use crate::fog::VolumetricFogComponent;
+use crate::joint::{
+    CHARACTER_JOINT_PROBLEM, JointBody, JointComponent, joint_bodies_problem, joint_problem,
+};
 use crate::light::ShadowSettings;
 use crate::network::{NetworkIdentityComponent, NetworkTransformComponent};
 use crate::particles::ParticleEmitterComponent;
 use crate::physics_material::{resolve_collider_material, resolve_material};
 use crate::post_process::PostProcessSettings;
-use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate};
+use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate, remap_object_refs};
 use crate::terrain::{TerrainComponent, TerrainInstance};
 use crate::ui_canvas::UiCanvasComponent;
 use engine_files::VirtualPath;
@@ -271,6 +274,7 @@ pub struct WorldObject {
     pub environment: Option<EnvironmentComponent>,
     pub collider: Option<ColliderComponent>,
     pub rigid_body: Option<RigidBodyComponent>,
+    pub joint: Option<JointComponent>,
     pub character_controller: Option<CharacterControllerComponent>,
     pub audio_source: Option<AudioSourceComponent>,
     pub audio_zone: Option<AudioZoneComponent>,
@@ -294,6 +298,16 @@ pub struct WorldObject {
     pub mesh_material_path: Option<VirtualPath>,
     /// Ревизия материала меш-рендерера: растёт при каждом изменении, которое надо загрузить в GPU.
     pub mesh_material_revision: u64,
+}
+
+impl WorldObject {
+    /// Есть ли у объекта dynamic тело: только его двигает физика.
+    pub fn is_dynamic_body(&self) -> bool {
+        self.collider.is_some()
+            && self
+                .rigid_body
+                .is_some_and(|body| body.kind == RigidBodyKind::Dynamic)
+    }
 }
 
 /// Параметры света для потребителя кадра.
@@ -728,6 +742,13 @@ impl World {
                     "keep_on_load is only valid on a persistent root",
                 ));
             }
+            if let Some(connected) = external_joint_target(object, &kept_ids) {
+                return Err(SceneError::new(
+                    &self.source_label,
+                    Some(&object.id),
+                    format!("persistent joint is connected to nonpersistent object {connected:?}"),
+                ));
+            }
             for script in object
                 .lite_scripts
                 .iter()
@@ -832,8 +853,8 @@ impl World {
     /// Проверяет, может ли `scene` заменить несохраняемую часть мира. Мир не меняется.
     ///
     /// Отказ, если id объекта сцены совпадает с сохраняемым объектом, параметр сохраняемого
-    /// скрипта ссылается на объект вне сохраняемой части (он будет удалён), или сумма объектов
-    /// превышает лимит мира.
+    /// скрипта или соединение ссылается на объект вне сохраняемой части (он будет удалён), или
+    /// сумма объектов превышает лимит мира.
     pub fn check_scene_replacement(&self, scene: &World) -> Result<(), SceneError> {
         let persistent = self.persistent_handles();
         if persistent.len().saturating_add(scene.objects.len()) > MAX_LIVE_OBJECTS {
@@ -861,6 +882,15 @@ impl World {
             let Some(object) = self.object(*handle) else {
                 continue;
             };
+            if let Some(connected) = external_joint_target(object, &persistent_ids) {
+                return Err(SceneError::new(
+                    &self.source_label,
+                    Some(&object.id),
+                    format!(
+                        "соединение сохраняемого объекта ссылается на несохраняемый объект {connected:?}"
+                    ),
+                ));
+            }
             for params in object
                 .lite_scripts
                 .iter()
@@ -1309,7 +1339,83 @@ impl World {
     ) -> Result<(), SceneError> {
         self.check_rigid_body(handle, &body)?;
         let index = self.live_index_or_error(handle)?;
+        if self.objects[index].is_dynamic_body() && body.kind != RigidBodyKind::Dynamic {
+            self.check_joints(&HashMap::new(), &HashMap::from([(handle, body.kind)]))?;
+        }
         self.objects[index].rigid_body = Some(body);
+        Ok(())
+    }
+
+    /// Проверяет соединения после набора ещё не применённых правок: `joints` заменяет соединения
+    /// владельцев (`None` удаляет), `bodies` — виды тел. Соединения, которых правки не касаются,
+    /// уже верны и не проверяются.
+    pub fn check_joints(
+        &self,
+        joints: &HashMap<ObjectHandle, Option<JointComponent>>,
+        bodies: &HashMap<ObjectHandle, RigidBodyKind>,
+    ) -> Result<(), SceneError> {
+        for &owner in joints.keys() {
+            self.live_index_or_error(owner)?;
+        }
+        let body = |object: &WorldObject| {
+            let kind = bodies.get(&object.handle).copied();
+            JointBody::new(
+                object.collider.is_some(),
+                object.character_controller.is_some(),
+                kind.or(object.rigid_body.map(|body| body.kind)),
+            )
+        };
+        for (index, object) in self.objects.iter().enumerate() {
+            let pending = joints.get(&object.handle);
+            let Some(joint) = pending.map_or(object.joint.as_ref(), Option::as_ref) else {
+                continue;
+            };
+            let target = joint
+                .connected
+                .as_deref()
+                .map(|id| {
+                    self.object_by_id(id).ok_or_else(|| {
+                        self.component_error(
+                            index,
+                            &format!("объект joint.connected {id:?} не существует"),
+                        )
+                    })
+                })
+                .transpose()?;
+            let affected = pending.is_some()
+                || bodies.contains_key(&object.handle)
+                || target.is_some_and(|target| bodies.contains_key(&target.handle));
+            if !affected {
+                continue;
+            }
+            let problem = if target.is_some_and(|target| target.handle == object.handle) {
+                Some("joint.connected не может ссылаться на сам объект")
+            } else {
+                joint_problem(joint)
+                    .or_else(|| joint_bodies_problem(body(object), target.map(body)))
+            };
+            if let Some(problem) = problem {
+                return Err(self.component_error(index, problem));
+            }
+        }
+        Ok(())
+    }
+
+    /// Соединение объекта; `None`, если его нет или хендл не жив.
+    pub fn joint(&self, handle: ObjectHandle) -> Option<&JointComponent> {
+        self.object(handle)?.joint.as_ref()
+    }
+
+    /// Проверяет и заменяет соединение объекта; `None` удаляет его.
+    pub fn set_joint(
+        &mut self,
+        handle: ObjectHandle,
+        joint: Option<JointComponent>,
+    ) -> Result<(), SceneError> {
+        let index = self.live_index_or_error(handle)?;
+        let joints = HashMap::from([(handle, joint)]);
+        self.check_joints(&joints, &HashMap::new())?;
+        self.objects[index].joint = joints.into_values().next().flatten();
         Ok(())
     }
 
@@ -1351,6 +1457,17 @@ impl World {
                 index,
                 "character_controller требует положительные radius/height, slope в (0, 90) и остальные значения >= 0",
             ));
+        }
+        let id = &self.objects[index].id;
+        let jointed = self.objects[index].joint.is_some()
+            || self.objects.iter().any(|object| {
+                object
+                    .joint
+                    .as_ref()
+                    .is_some_and(|joint| joint.connected.as_ref() == Some(id))
+            });
+        if jointed {
+            return Err(self.component_error(index, CHARACTER_JOINT_PROBLEM));
         }
         Ok(())
     }
@@ -1993,7 +2110,7 @@ impl World {
                 .insert(handle, reserved[template.instance_roots[local]]);
             let mut scene_object = object.clone();
             scene_object.id = ids[local].clone();
-            remap_script_object_refs(&mut scene_object, &spawned_refs);
+            remap_object_refs(&mut scene_object, |id| spawned_refs.get(id).cloned());
             let parent = match template.parents[local] {
                 Some(parent) => Some(reserved[parent]),
                 None => options.parent,
@@ -2052,7 +2169,8 @@ impl World {
         result
     }
 
-    /// Удаляет поддеревья хендлов. Возвращает удалённые хендлы: дети раньше родителей.
+    /// Удаляет поддеревья хендлов. Возвращает удалённые хендлы: дети раньше родителей. Соединения
+    /// оставшихся объектов с удалёнными снимаются.
     ///
     /// Отказывает, если хендл не жив или в поддереве находится активная камера; при отказе
     /// мир не меняется. Плотные массивы уплотняются за один проход.
@@ -2130,6 +2248,16 @@ impl World {
             }
         }
         retain_unmarked(&mut self.objects, &removed);
+        for object in &mut self.objects {
+            let orphaned = object
+                .joint
+                .as_ref()
+                .and_then(|joint| joint.connected.as_ref())
+                .is_some_and(|id| !self.indices_by_id.contains_key(id));
+            if orphaned {
+                object.joint = None;
+            }
+        }
         retain_unmarked(&mut self.world_matrices, &removed);
         retain_unmarked(&mut self.world_rotations, &removed);
         retain_unmarked(&mut self.dirty, &removed);
@@ -2146,6 +2274,18 @@ impl World {
     }
 }
 
+fn external_joint_target<'a>(
+    object: &'a WorldObject,
+    retained_ids: &HashSet<&str>,
+) -> Option<&'a str> {
+    object
+        .joint
+        .as_ref()?
+        .connected
+        .as_deref()
+        .filter(|id| !retained_ids.contains(id))
+}
+
 fn external_object_reference<'a>(
     value: &'a ParamValue,
     retained_ids: &HashSet<&str>,
@@ -2156,38 +2296,6 @@ fn external_object_reference<'a>(
             .iter()
             .find_map(|value| external_object_reference(value, retained_ids)),
         _ => None,
-    }
-}
-
-fn remap_script_object_refs(object: &mut SceneObject, mapped: &HashMap<String, String>) {
-    fn remap_params(
-        params: &mut std::collections::BTreeMap<String, crate::ParamValue>,
-        mapped: &HashMap<String, String>,
-    ) {
-        fn visit(value: &mut crate::ParamValue, mapped: &HashMap<String, String>) {
-            match value {
-                crate::ParamValue::Object(id) if !id.is_empty() => {
-                    if let Some(mapped) = mapped.get(id) {
-                        *id = mapped.clone();
-                    }
-                }
-                crate::ParamValue::Array(values) => {
-                    for value in values {
-                        visit(value, mapped);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for value in params.values_mut() {
-            visit(value, mapped);
-        }
-    }
-    for script in &mut object.lite_scripts {
-        remap_params(&mut script.params, mapped);
-    }
-    for script in &mut object.heavy_scripts {
-        remap_params(&mut script.params, mapped);
     }
 }
 
@@ -2274,6 +2382,7 @@ fn world_object(
         environment: object.environment.clone(),
         collider: object.collider.clone(),
         rigid_body: object.rigid_body,
+        joint: object.joint.clone(),
         character_controller: object.character_controller,
         audio_source: object.audio_source.clone(),
         audio_zone: object.audio_zone.clone(),

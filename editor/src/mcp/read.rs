@@ -368,6 +368,7 @@ fn runtime_component_kinds(object: &engine_scene::WorldObject) -> Vec<&'static s
                 object.character_controller.is_some(),
                 "character_controller",
             ),
+            (object.joint.is_some(), "joint"),
             (object.audio_source.is_some(), "audio_source"),
             (object.audio_zone.is_some(), "audio_zone"),
             (object.acoustic_shape.is_some(), "acoustic_shape"),
@@ -408,6 +409,7 @@ fn runtime_object_value(world: &engine_scene::World, object: &engine_scene::Worl
         "collider": object.collider,
         "rigid_body": object.rigid_body,
         "character_controller": object.character_controller,
+        "joint": object.joint,
         "audio_source": object.audio_source,
         "audio_zone": object.audio_zone,
         "acoustic_shape": object.acoustic_shape,
@@ -475,6 +477,7 @@ fn component_sample() -> SceneObject {
         collider: Some(ColliderComponent::default()),
         rigid_body: Some(RigidBodyComponent::default()),
         character_controller: Some(CharacterControllerComponent::default()),
+        joint: Some(engine_scene::JointComponent::default()),
         audio_source: Some(AudioSourceComponent::with_clip(virtual_path(
             "audio/example.wav",
         ))),
@@ -506,7 +509,7 @@ fn component_kinds(object: &SceneObject) -> Vec<&'static str> {
         .collect()
 }
 
-fn component_kind_list() -> [(ComponentKind, &'static str); 22] {
+fn component_kind_list() -> [(ComponentKind, &'static str); 23] {
     [
         (ComponentKind::Transform, "transform"),
         (ComponentKind::Terrain, "terrain"),
@@ -520,6 +523,7 @@ fn component_kind_list() -> [(ComponentKind, &'static str); 22] {
         (ComponentKind::Collider, "collider"),
         (ComponentKind::RigidBody, "rigid_body"),
         (ComponentKind::CharacterController, "character_controller"),
+        (ComponentKind::Joint, "joint"),
         (ComponentKind::AudioSource, "audio_source"),
         (ComponentKind::AudioZone, "audio_zone"),
         (ComponentKind::AcousticShape, "acoustic_shape"),
@@ -547,6 +551,7 @@ pub(super) fn component_value(component: Component) -> Result<Value, String> {
         Component::Collider(value) => serde_json::to_value(value),
         Component::RigidBody(value) => serde_json::to_value(value),
         Component::CharacterController(value) => serde_json::to_value(value),
+        Component::Joint(value) => serde_json::to_value(value),
         Component::AudioSource(value) => serde_json::to_value(value),
         Component::AudioZone(value) => serde_json::to_value(value),
         Component::AcousticShape(value) => serde_json::to_value(value),
@@ -990,7 +995,18 @@ mod tests {
 
         let described = call("describe_components", &json!({}), &mut state, permissions).unwrap();
         let described_components = described["components"].as_array().unwrap();
-        assert_eq!(described_components.len(), 22);
+        assert_eq!(
+            described_components.len(),
+            super::component_kind_list().len()
+        );
+        let joint = described_components
+            .iter()
+            .find(|component| component["kind"] == "joint")
+            .expect("describe_components must include joint");
+        assert_eq!(
+            joint["default"],
+            json!(engine_scene::JointComponent::default())
+        );
         for kind in ["acoustic_shape", "acoustic_probes", "volumetric_fog"] {
             assert!(
                 described_components

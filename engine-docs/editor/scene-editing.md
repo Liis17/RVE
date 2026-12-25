@@ -27,12 +27,33 @@ Use **Add Component** for supported components. Existing sections expose fields,
 | Mesh Renderer and LOD Group | Model, materials and detail levels. Select a material or shader in Project for Material Preview. Orbit by dragging and compare Plane, Cube and Sphere. **Mode** of LOD Group switches between Distance and Screen Size thresholds. Changing it replaces all thresholds with defaults for the new mode |
 | Lights and Environment | Choose the light type, adjust illumination and check Game. Use environment settings for the scene background |
 | Collider, Rigid Body, Character Controller | Check shape, motion and layer assignment together |
+| Joint | Offered for objects with a Dynamic rigid body. Choose Kind and drag the second object into Connected, or leave None for the world. See [Joint editing](#joint-editing) |
 | Audio Source, Audio Zone, Acoustic Shape and Acoustic Probes | Assign the clip or sound event, check attenuation and acoustic geometry. Use Bake acoustics after relevant changes |
 | Animator and Particle Emitter | Configure clips, markers and blend trees or emitter properties |
 | Volumetric Fog | Set the box size, density, opacity, animation and lighting. Keep Quality on Global to follow Project Settings or choose Low, Medium or High for this object. See [volumetric fog](../rendering/volumetric-fog.md) |
 | Network Identity and Network Transform | Review network identity and transform replication on networked objects |
 | UI Canvas | Choose a saved UI document and check visibility and layer |
 | Lua Script / Rust Script | Select a Lua asset or enter the registered Rust script name and click Add. Set declared parameters on the object. Numeric sliders require two distinct finite bounds |
+
+### Joint editing
+
+**Joint** shows the fields used by the selected kind. See [joints](../physics/joints.md) for their meaning.
+
+| Control | Behavior |
+|---|---|
+| Kind | Fixed, Ball Socket, Hinge, Distance or Spring. Settings of other kinds are kept |
+| Connected | Object with a Collider. Drag it from Hierarchy, pick it with the round button or clear it to use the world |
+| Anchor | Point in the object's local space |
+| Connected Anchor | Off uses the point where Anchor is at the start. On edits a local point of the connected object or a world position |
+| Limits, Break Force, Break Torque | The checkbox turns the value on. New limits start at −45° and 45°, break values at 1000 |
+| Motor Max Torque | Zero turns the motor off |
+| Collide Connected | Allow contacts between the two objects |
+
+Scene draws the joint of selected objects: a cross at each anchor, lines from the bodies through the anchors and the hinge axis. Enable **Colliders** to draw all joints.
+
+Renaming an object ID updates joints that refer to it. Duplicating both objects connects the copies. Pasting an object into a scene without its connected object drops the joint. Deleting an object, or removing its Collider, also removes joints to it in the same Undo entry. Removing the last Dynamic body of a joined pair is rejected until the joint is removed.
+
+For a minimal joint, add Collider and Rigid Body to a cube, then **Add Component → Joint** and press Play: the cube stays in place. For a door, add a post with a Collider, set Kind to Hinge, drag the post into Connected, move Anchor to the edge of the door and enable Limits.
 
 ### Particle emitter wind
 

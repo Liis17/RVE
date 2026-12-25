@@ -10,6 +10,7 @@ mod error;
 pub mod heightfield;
 pub mod hull;
 mod island;
+pub mod joint;
 mod material;
 pub mod narrow;
 pub mod query;
@@ -33,6 +34,7 @@ pub use character::{
 pub use error::GeometryError;
 pub use heightfield::HeightField;
 pub use hull::{Hull, MAX_HULL_INPUT_POINTS, MAX_HULL_ITERATIONS, MAX_HULL_VERTICES, Plane};
+pub use joint::{HingeMotor, JointDesc, JointHandle, JointKind};
 pub use material::{CombineMode, CombinedMaterial, PhysicsMaterial, combine_materials};
 pub use narrow::{
     ContactManifold, ContactPoint, DistanceResult, EPA_MAX_FACES, EPA_MAX_ITERATIONS,
@@ -47,7 +49,7 @@ pub use ray::{Ray, RayHit, raycast};
 pub use scene::{
     ModelGeometry, ModelMesh, ObjectWorldTransform, PhysicsSceneBinding, PhysicsSceneBody,
     PhysicsSceneDesc, PhysicsSceneError, PhysicsSceneSync, PhysicsSceneSyncError, ShapeCache,
-    character_capsule_shape, character_controller_scaled, object_world_transform,
+    character_capsule_shape, character_controller_scaled, joint_kind, object_world_transform,
     primitive_collider_shape,
 };
 pub use shape::{Aabb, MassProperties, Pose, Shape};

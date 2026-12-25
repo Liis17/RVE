@@ -10,7 +10,7 @@ use crate::state::{AssetDrag, EditorState, SceneMaterialDrag, ViewCommand};
 use crate::viewport::camera::{Ray, ground_point, project_point, screen_ray};
 use crate::viewport::colliders::{
     ColliderWire, WireSource, WireStyle, acoustic_probes_wire, acoustic_shape_wire,
-    audio_zone_wire, source_wires,
+    audio_zone_wire, joint_wire, source_wires,
 };
 use crate::viewport::gizmo::{
     DragTarget, GizmoDrag, GizmoFrame, GizmoTool, gizmo_axes, rotate_axes,
@@ -915,7 +915,7 @@ fn box_corners(matrix: Mat4, (min, max): ([f32; 3], [f32; 3])) -> [Vec3; 8] {
     })
 }
 
-/// Рёбра коллайдеров и аудиозон: при соответствующем флажке — все объекты, иначе выделенные.
+/// Рёбра коллайдеров, соединений и аудиозон: при соответствующем флажке — все объекты, иначе выделенные.
 /// Ошибку физической геометрии здесь не показываем: её видно в инспекторе.
 fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
     let show_all = state.scene_view.show_colliders;
@@ -981,6 +981,13 @@ fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
         .filter(|object| show_all_acoustics || selected.contains(&object.id))
         .filter_map(|object| Some((world.world_matrix(object.handle)?, object.acoustic_probes?)))
         .collect::<Vec<_>>();
+    let joints = world
+        .objects()
+        .iter()
+        .filter(|object| world.active_in_hierarchy(object.handle) == Some(true))
+        .filter(|object| show_all || selected.contains(&object.id))
+        .filter_map(|object| joint_wire(world, object.handle))
+        .collect::<Vec<_>>();
     let mut wires = Vec::new();
     for source in &sources {
         if let Ok(found) = source_wires(&mut state.collider_cache, &state.models, source) {
@@ -1002,6 +1009,7 @@ fn collider_wires(state: &mut EditorState) -> Vec<ColliderWire> {
             .iter()
             .map(|(transform, probes)| acoustic_probes_wire(*transform, *probes)),
     );
+    wires.extend(joints);
     wires
 }
 
@@ -1102,6 +1110,7 @@ fn draw_colliders(ui: &egui::Ui, wires: &[ColliderWire], view_projection: Mat4, 
             WireStyle::AcousticDetail => Color32::from_rgb(255, 190, 90),
             WireStyle::AcousticProxy => Color32::from_rgb(100, 210, 255),
             WireStyle::AcousticProbes => Color32::from_rgb(190, 225, 110),
+            WireStyle::Joint => Color32::from_rgb(255, 120, 160),
         };
         let stroke = Stroke::new(1.0, color);
         for [a, b] in &wire.segments {

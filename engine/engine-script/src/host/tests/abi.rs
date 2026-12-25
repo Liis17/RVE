@@ -3209,6 +3209,7 @@ fn null_module() -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -3239,6 +3240,7 @@ fn null_name_module() -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -3270,6 +3272,7 @@ fn invalid_utf8_name_module() -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -3681,6 +3684,7 @@ fn error_message_module() -> &'static RveModule {
             on_timer: None,
             set_property: None,
             animation_marker: None,
+            joint_break: None,
         },
         RveScriptDesc {
             name: RveStr::from_static("ErrorObserver"),
@@ -3703,6 +3707,7 @@ fn error_message_module() -> &'static RveModule {
             on_timer: None,
             set_property: None,
             animation_marker: None,
+            joint_break: None,
         },
     ];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
@@ -3741,6 +3746,7 @@ fn set_local_during_create_module() -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -3768,6 +3774,7 @@ fn poisoned_create_module() -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }];
     static MODULE: RveModule = RveModule::new(&SCRIPTS);
     &MODULE
@@ -4424,6 +4431,7 @@ fn module_with_params(params: &'static [rve_sdk::abi::RveParamDesc]) -> RveModul
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }]));
     RveModule::new(scripts)
 }
@@ -4511,6 +4519,7 @@ fn malformed_parameter_tables_are_rejected() {
             on_timer: None,
             set_property: None,
             animation_marker: None,
+            joint_break: None,
         }]));
         module.scripts = scripts.as_ptr();
         module
@@ -4755,6 +4764,7 @@ fn raw_module(create: RveCreateFn, update: RveUpdateFn) -> &'static RveModule {
         on_timer: None,
         set_property: None,
         animation_marker: None,
+        joint_break: None,
     }]));
     Box::leak(Box::new(RveModule::new(scripts)))
 }
@@ -7181,7 +7191,7 @@ impl Script for WindProbe {
 #[test]
 fn abi34_wind_read_partial_update_and_atomic_validation() {
     let _guard = test_lock();
-    assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
+    assert_eq!(RVE_SCRIPT_ABI_VERSION, 37);
     let mut world = world("[[objects]]\nid='wind'\n[[objects.heavy_scripts]]\nname='WindProbe'");
     let library = library();
     let mut host = load_host(&world, &library);

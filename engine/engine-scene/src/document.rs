@@ -10,6 +10,7 @@ use crate::asset_kind::AssetKind;
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
 use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
+use crate::joint::{JointBody, JointComponent, joint_bodies_problem, joint_problem};
 use crate::material_slots_serde;
 use crate::network::{
     NetworkIdentityComponent, NetworkTransformComponent, validate_network_object,
@@ -296,6 +297,8 @@ impl SceneDocument {
                 ));
             }
         }
+
+        validate_joints(self, &object_indices, local_only)?;
 
         let mut camera_count = 0;
         let mut active_camera_count = 0;
@@ -715,7 +718,22 @@ fn validate_prefab_object_refs(
             Ok(())
         }
     };
+    // Корень вложенного экземпляра — его собственный id.
+    let validate_joint = |owner: &str, joint: Option<&JointComponent>| {
+        let outside = joint
+            .and_then(|joint| joint.connected.as_deref())
+            .filter(|connected| !valid_ref(connected) && !instance_ids.contains(connected));
+        match outside {
+            Some(connected) => Err(SceneError::new(
+                document.source_label(),
+                Some(owner),
+                format!("joint.connected {connected:?} выходит за пределы префаба"),
+            )),
+            None => Ok(()),
+        }
+    };
     for object in &document.objects {
+        validate_joint(&object.id, object.joint.as_ref())?;
         for script in &object.lite_scripts {
             validate_params(&object.id, &script.params)?;
         }
@@ -725,6 +743,7 @@ fn validate_prefab_object_refs(
     }
     for instance in &document.instances {
         for change in &instance.overrides {
+            validate_joint(&instance.id, change.joint.as_ref())?;
             for params in &change.lite_params {
                 validate_params(&instance.id, &params.params)?;
             }
@@ -798,6 +817,8 @@ pub struct SceneObject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rigid_body: Option<RigidBodyComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<JointComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_controller: Option<CharacterControllerComponent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_source: Option<AudioSourceComponent>,
@@ -847,6 +868,7 @@ impl Default for SceneObject {
             environment: None,
             collider: None,
             rigid_body: None,
+            joint: None,
             character_controller: None,
             audio_source: None,
             audio_zone: None,
@@ -1836,6 +1858,56 @@ fn validate_physics_components(source: &str, object: &SceneObject) -> Result<(),
         }
     }
 
+    Ok(())
+}
+
+/// Проверяет соединения. `local_only` пропускает объекты, которых в нераскрытом документе ещё
+/// нет: их проверит валидация результата раскрытия.
+fn validate_joints(
+    document: &SceneDocument,
+    object_indices: &HashMap<&str, usize>,
+    local_only: bool,
+) -> Result<(), SceneError> {
+    let source = document.source_label();
+    let body = |object: &SceneObject| {
+        JointBody::new(
+            object.collider.is_some(),
+            object.character_controller.is_some(),
+            object.rigid_body.map(|body| body.kind),
+        )
+    };
+    for object in &document.objects {
+        let Some(joint) = &object.joint else {
+            continue;
+        };
+        problem_error(source, &object.id, joint_problem(joint))?;
+        let connected = match joint.connected.as_deref() {
+            None => None,
+            Some(id) if id == object.id => {
+                return Err(SceneError::new(
+                    source,
+                    Some(&object.id),
+                    "joint.connected не может ссылаться на сам объект",
+                ));
+            }
+            Some(id) => match object_indices.get(id) {
+                Some(&index) => Some(body(&document.objects[index])),
+                None if local_only => continue,
+                None => {
+                    return Err(SceneError::new(
+                        source,
+                        Some(&object.id),
+                        format!("объект joint.connected {id:?} не существует"),
+                    ));
+                }
+            },
+        };
+        problem_error(
+            source,
+            &object.id,
+            joint_bodies_problem(body(object), connected),
+        )?;
+    }
     Ok(())
 }
 

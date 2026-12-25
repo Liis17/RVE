@@ -40,6 +40,8 @@ By default queries skip triggers and ignore no objects. Set `include_triggers=tr
 
 Define `on_collision_enter(other, contact)`, `on_collision_exit(other)`, `on_trigger_enter(other)`, `on_trigger_stay(other)` or `on_trigger_exit(other)` as Lua script methods. Enter starts the pair, stay repeats during overlap and exit ends it. Contact contains `point` and `normal` pointing from this collider toward the other. Rust uses the same names on `Script` with `&mut self, ctx: &mut Context<'_>, other: Object` and an extra `contact: CollisionContact` for collision enter. Callbacks return nothing.
 
+Joint methods and `on_joint_break` are described in [Joints](joints.md).
+
 ### Rust
 
 Use `Context::physics()` for raycasts, overlaps by shape and sweeps. Other methods taking a context belong to `Object`. The spawn builder's `velocity` sets initial velocity. Short getters and their `get_` aliases are equivalent. `CharacterMove` also reports actual `translation`. `QueryOptions::default()` uses all layers, no triggers and an empty ignored slice. `QueryShape` variants are `Sphere { radius }`, `Box { size }` and `Capsule { radius, height }`. Missing callbacks return `Unavailable`, bad inputs can return `InvalidInput` and host refusal returns `Rejected`. An empty result or `Ok(None)` is a successful miss.
