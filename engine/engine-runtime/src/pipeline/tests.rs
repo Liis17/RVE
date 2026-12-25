@@ -4563,6 +4563,7 @@ kind = \"dynamic\"
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
             }
         }
         (inserted > 0).then_some(())
@@ -4667,6 +4668,7 @@ return Switcher
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
             }
         }
         (inserted > 0).then_some(())
@@ -4808,6 +4810,7 @@ fn scene_preparation_leaves_the_current_scene_ticking_until_its_result_arrives()
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
             }
         }
         (inserted > 0).then_some(())

@@ -2455,7 +2455,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .rev()
             .find_map(|change| match change {
                 BodyChange::Insert { desc, .. } => Some(desc),
-                BodyChange::Remove { .. } => None,
+                BodyChange::Remove { .. } | BodyChange::PendingRegions(_) => None,
             })
             .unwrap();
         let hit = engine_physics::raycast(&ray, &body.collider.shape, body.pose)

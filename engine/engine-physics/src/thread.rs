@@ -405,6 +405,7 @@ impl PhysicsClient {
                         continue;
                     }
                 }
+                BodyChange::PendingRegions(_) => {}
             }
             sent_changes.push(change);
         }
