@@ -312,6 +312,10 @@ Renderer рисует тирейн из чанков, которые получ�
 - Валидация группы: повтор координаты, `|coord| ≤ 32767`, длины срезов, палитра без повторов и с индексами меньше числа слоёв, нулевые веса пустых слотов, сумма весов вершины 255, перепад квантов ≤ 65535, конечность `q·height_step`. Форматы и сочетания usage проверяются через `vkGetPhysicalDeviceFormatProperties` и `vkGetPhysicalDeviceImageFormatProperties`; отказ — `Unsupported`.
 - Кадр: `Frame.terrains` содержит `TerrainFrame { id, origin, casts_shadow }`. Origin задаёт только сдвиг. Неизвестный id или неконечный origin дают `InvalidConfig`; ошибки данных — `RenderError::InvalidTerrain`.
 
+### Дальние чанки
+
+`TerrainDesc.far_chunks` задаёт постоянные массивы 65×65. У опубликованного чанка приоритет имеет полный слот. Растительность рисуется только на полных чанках. Для дальнего патча минимальный уровень CDLOD равен 2, для полного у дальнего ребра — 1. Балансировка и morph используют общие вершины. `PreparedTerrainChunk` собирает нормали, пирамиду высот, маски, источники листопада и staging-байты. `set_prepared_terrain_chunks` проверяет формат и публикует группу.
+
 ### Протокол публикации групп
 
 `set_terrain_chunks` и `remove_terrain_chunks` публикуют группу атомарно: либо все чанки, либо ни один.
@@ -432,7 +436,7 @@ Cull-шейдеры count/prefix/emit компилируются naga: общи�
 
 Деревья `.rvetree` используют ветер кадра и собственные данные изгиба. `wind_bend` типа на них не действует: `mesh::resolve` обнуляет его, а границы меша дерева уже расширены на полный изгиб и трепет (`tree::wind_bounds`), поэтому сфера cull растёт только от них.
 
-Velocity карточек и мешей использует текущую и прошлую деформацию ветром. Каждый temporal view хранит time/wind последнего submitted-кадра. Первый кадр, reset_history (в том числе при смене сцены), замена ресурса тирейна и публикация чанков сбрасывают прошлую деформацию к текущей; изменение геометрии не создаёт ложного движения поверхности. Новое состояние фиксируется только после submit, поэтому неподанный кадр не снимает инвалидацию. Изменения набора типов и формы пересоздают ресурс тирейна.
+Velocity карточек и мешей использует текущую и прошлую деформацию ветром. Каждый temporal view хранит time/wind последнего submitted-кадра. Первый кадр, reset_history (в том числе при смене сцены), замена ресурса тирейна сбрасывают прошлую деформацию к текущей, а публикация чанков затрагивает только изменённые чанки; изменение геометрии не создаёт ложного движения поверхности. Новое состояние фиксируется только после submit, поэтому неподанный кадр не снимает инвалидацию. Изменения набора типов и формы пересоздают ресурс тирейна.
 
 GPU particles share `shaders/scene_wind.glsl` with foliage. `ParticleEmitterDesc.wind_influence` (finite 0..4, default 0) is packed in gravity.w. SimPushGpu is 64 bytes and carries frame wind/time. Wind adds acceleration before drag with trapezoidal displacement; zero influence preserves the legacy step. Bounds reserve `0.5 * influence * 100 * lifetime_max^2`. CPU reference: `particles::particle_motion_step`.
 

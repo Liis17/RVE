@@ -707,3 +707,7 @@ The import is not modal: the scene stays editable, but Generate All and Apply ar
 After the write one Undo entry sets `[geo].path`. With heights it also sets `base_height` to the lowest height of the area, makes the area the base and applies the weak erosion preset under the rule above; an OSM-only file keeps the base. If the scene registry, terrain slot or generator settings changed meanwhile, or Play is running, the file stays and the settings are left alone with a message. The window reports filled heights, skipped objects and objects per class, and with OSM data the attribution line.
 
 MCP `terrain_geo_import` uses the same job and checks: a terrain `path` or `object`, absolute `files` and `osm`, optional `center` (default: center of the height files) and `size_km`, `output` inside Assets and `overwrite`. It returns a job id; `terrain_generate_status` shows the import in `geo_import` with state, progress, error, report, `settings_error` and attribution, and `terrain_generate_cancel` cancels it.
+
+## Подгрузка чанков в Play
+
+`editor/src/terrain_edit.rs` сохраняет [[Engine/EngineTerrain#Дальние данные тирейна|дальние данные]] в общей транзакции с манифестом и чанками. Inspector и MCP поддерживают `stream_distance`. Расстояние применяется в [[Engine/EngineRuntime#Тирейн сцены|Play отдельным процессом]]. Редактор и встроенный Play работают со всеми чанками.

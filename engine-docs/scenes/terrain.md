@@ -6,10 +6,39 @@ A `.rveterrain` TOML manifest describes a grid of binary `.rvetchunk` files. The
 
 Chunks cover 256 × 256 cells in X and Z. Each stores 257 × 257 vertices, so neighbors share a boundary. Match heights and layer weights along that edge. A cell's surface consists of two triangles split from (0,0) to (1,1). Height sampling interpolates within the triangle containing the sample. Missing chunks leave gaps.
 
+### Chunk streaming
+
+The player and separate-process Play load full chunks around the active camera. At greater distances the surface uses a 65 × 65 grid per chunk with sampled heights, normals and layer weights. Only full chunks draw foliage. After a teleport you may briefly see the coarser grid. The editor, embedded Play and dedicated server keep the whole terrain loaded.
+
+The default radius is the larger of eight times the resolved `lod_base_distance` and the longest `max_distance` among drawable foliage types. On a one-metre grid with default LOD settings and 300 m foliage, the radius is 480 m. A tree visible for 2 km can therefore increase memory use substantially. To limit the radius, enable **Custom Stream Distance** in the Terrain Inspector and set **Stream Distance** (initially 500 m, minimum 1 m in the Inspector). Foliage beyond the loaded chunks disappears even when its own draw distance is greater.
+
+Distance is measured horizontally to the nearest point on each chunk. Loading adds half a chunk width to the radius. Unloading requires another full width beyond that. Objects sharing a manifest use the largest radius and combine their regions. If additional instances exceed the available full slots, the closest chunks win and the player logs a warning. [Terrain collision](../physics/terrain-collision.md) also follows moving bodies independently of the camera.
+
 ## Reference
 
-The optional sibling `.rveterraingen` contains editor-only [generator settings](../editor/terrain-generation.md#settings-file), not runtime terrain data. The settings can use a `.rvegeo` [real-world area](../editor/real-world-terrain.md). Move it with the manifest and chunk folder through Project. Builds pack saved terrain chunks, not generator settings, `.rvegeo` areas or heightmaps used only for generation.
+### Derived far data
 
+For `Assets/terrain/hill.rveterrain`, Save writes `Assets/terrain/hill.chunks/far.rvetfar` (version 1). You may omit this derived file from source control. The loose player rebuilds it in memory if it is absent, unreadable, incompatible with the grid or chunk list, or any chunk file length differs. Save the terrain again to avoid this startup cost. Every listed chunk file must exist. An invalid or missing far file in a game archive fails scene loading (startup exit code 2).
+
+If a chunk changes without changing its file length, the player detects the content mismatch when it loads that chunk. It logs the path, keeps the distant surface and leaves collision pending. Save the terrain again and rebuild packaged games. A failed read during streaming also leaves the chunk pending until scene reload.
+
+All multi-byte fields are little-endian. A 26-byte header stores ASCII `RVTF`, version 1 (`u16`), `cell_size` and `height_step` (two `f64` values matching the manifest), and the record count (`u32`, at most 1,024). One Zstandard frame contains records sorted by X then Z with no duplicate coordinates. Each record contains these fields in order.
+
+| Field | Storage | Meaning |
+|---|---|---|
+| Coordinates | 2 × `i32` | Chunk X and Z |
+| Height range and base | 3 × `i32` | Full minimum, full maximum and encoding base in height quanta |
+| Palette | 8 × `u8` | Layer IDs, with 255 for unused slots |
+| Content hash | 32 bytes | BLAKE3 of X, Z, base and the uncompressed chunk payload |
+| Heights hash | 32 bytes | BLAKE3 of ASCII `RVE terrain chunk heights v1`, one zero byte and all 257 × 257 absolute heights as `i32` quanta |
+| File length | `u64` | Size of the complete source chunk file in bytes |
+| Heights | 65 × 65 × `u16` | Every fourth vertex, relative to the base |
+| Normals | 65 × 65 × 2 × `i8` | X and Z components sampled from the full surface |
+| Weights | 65 × 65 × 8 × `u8` | Palette weights summing to 255 per vertex |
+
+### Generator settings
+
+The optional sibling `.rveterraingen` contains editor-only [generator settings](../editor/terrain-generation.md#settings-file), not runtime terrain data. The settings can use a `.rvegeo` [real-world area](../editor/real-world-terrain.md). Move it with the manifest and chunk folder through Project. Builds pack saved terrain chunks, not generator settings, `.rvegeo` areas or heightmaps used only for generation.
 
 ### Manifest
 

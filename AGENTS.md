@@ -139,7 +139,7 @@ Squash merge в этом репозитории не используется: P
   - engine-physics (потребители sandbox, engine-scene-render, engine-script, engine-runtime и rve-editor): engine-scene, engine-terrain, glam, flume, log.
   - engine-terrain-gen (потребители engine-geo-import и rve-editor): engine-terrain, engine-files, serde, toml, png, zstd; CPU-генерация рельефа, эрозия, импорт карты высот, правила слоёв/растительности и формат участка `.rvegeo`.
   - engine-geo-import (потребитель rve-editor): engine-terrain-gen, tiff (features `deflate`, `lzw`), osmpbf, quick-xml; импорт высот GeoTIFF и объектов OSM в участок `.rvegeo`.
-  - engine-terrain (потребители engine-terrain-gen, engine-physics, sandbox, engine-scene-render, engine-runtime, rve-editor и rve-build): glam, zstd, serde, toml, engine-files.
+  - engine-terrain (потребители engine-terrain-gen, engine-physics, sandbox, engine-scene-render, engine-runtime, rve-editor и rve-build): blake3, glam, zstd, serde, toml, engine-files.
   - rve-player: engine-runtime (feature `crash-dumps` включена по умолчанию).
   - rve-crash-monitor (потребители: engine-runtime как библиотека без зависимостей с именами и хранением файлов `crash-*`, rve-build как сборка бинарника): бинарник за feature `server`, зависит от minidumper, на Windows — от windows-sys, на macOS — от libc; только на Windows x86_64 и macOS.
   - rve-server: engine-runtime (headless-путь без окна и renderer; feature `crash-dumps` включена по умолчанию).

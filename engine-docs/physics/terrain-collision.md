@@ -4,7 +4,15 @@ Terrain provides static collision for bodies, character controllers and physics 
 
 ## Concepts
 
-An active terrain object with `collides = true` creates one static body per chunk. Two objects referencing the same terrain each have their own bodies. Each body uses the object's collision layer and optional physical material. Collision follows the same two triangles per cell as the visible height surface, including the chunk's height base and the object's translation. Missing chunks have no surface.
+An active terrain object with `collides = true` creates one static body per loaded collision chunk. Two objects referencing the same terrain each have their own bodies. Each body uses the object's collision layer and optional physical material. Collision follows the same two triangles per cell as the visible height surface, including the chunk's height base and the object's translation. Missing chunks have no surface.
+
+### Pending collision
+
+The player loads collision around the camera and along the next second of motion of dynamic and kinematic bodies, with a 32 m margin. A distant crate can rest on terrain even when only the coarse surface is visible. The server and embedded Play keep every collision chunk ready.
+
+A dynamic body whose swept bounds intersect a pending chunk and its height range stays in place until collision arrives. It acts as a static obstacle and resumes with its saved velocity. Velocity changes and impulses update that velocity. Forces applied during the hold are discarded. Teleports, including network corrections, and collider changes still apply. Bodies entirely above or below the range can move.
+
+Character movement pauses at a pending surface. A kinematic platform can move ahead of loading and leave a passenger behind. Raycasts, overlaps and shape casts cannot find terrain in pending chunks. After a streaming error the chunk stays pending until reload.
 
 ## Reference
 
