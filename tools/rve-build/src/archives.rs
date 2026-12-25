@@ -833,6 +833,9 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         for e in &table.entries {
             let t = player.lit_payload(&table.owner, e, usize::MAX).unwrap();
             assert_eq!(t.map(), e.map);
+            let len = t.blocks().len();
+            assert!(player.lit_payload(&table.owner, e, len).is_ok());
+            assert!(player.lit_payload(&table.owner, e, len - 1).is_err());
         }
         resources.shutdown().unwrap();
         let manifest =

@@ -375,7 +375,27 @@ fn prepare_with_resources(
         })
         .map_err(|error| BuildError::input(format!("ошибка сцены /{path}: {error}")))?;
         let document = expansion.document;
-        preparers.lit.objects(&document.objects);
+        preparers
+            .lit
+            .objects(&path, &document.objects, &document.assets);
+        // Declared instances can also spawn with their original (unoverridden) slots.
+        if model_mode != ModelPreparationMode::Direct {
+            for asset in document
+                .assets
+                .iter()
+                .filter(|a| expansion.prefabs.contains(&a.path))
+            {
+                let template = PrefabTemplate::load(&asset.path, &mut |child: &VirtualPath| {
+                    read_prefab_text(&handle, child)
+                })
+                .map_err(|e| BuildError::input(format!("/{path}: {e}")))?;
+                if template.check_spawnable().is_ok() {
+                    preparers
+                        .lit
+                        .objects(&path, template.objects(), template.assets());
+                }
+            }
+        }
         let sidecar = if preparers.acoustics.needs_scene_snapshot() {
             let world = World::from_document(&document).map_err(|error| {
                 BuildError::input(format!("ошибка мира сцены /{path}: {error}"))
@@ -520,7 +540,9 @@ fn prepare_with_resources(
             &owner,
             trace.as_deref_mut(),
         )?;
-        preparers.lit.objects(template.objects());
+        preparers
+            .lit
+            .objects(&path, template.objects(), template.assets());
         template.check_spawnable().map_err(|error| {
             BuildError::input(format!("тяжёлый префаб /{path} нельзя заспавнить: {error}"))
         })?;
@@ -706,7 +728,9 @@ fn unused_prefab_assets(
             owner,
             trace.as_deref_mut(),
         )?;
-        lit.objects(template.objects());
+        if template.check_spawnable().is_ok() {
+            lit.objects(scene, template.objects(), template.assets());
+        }
         extra.extend(template.assets().iter().cloned());
     }
     Ok(extra)
@@ -1118,11 +1142,12 @@ fn record_asset_recursive(
                 .into_iter()
                 .zip(engine_assets::lit::SLOTS)
             {
-                if let Some((path, _)) = v {
+                if let Some((texture, _)) = v {
+                    walk.preparers.lit.dependency(path, &texture);
                     walk.preparers
                         .lit
                         .roles
-                        .entry(path)
+                        .entry(texture)
                         .or_default()
                         .insert(map);
                 }
@@ -1412,6 +1437,11 @@ fn record_terrain_dependencies(
                     foliage.id,
                     extensions.join(" или .")
                 )));
+            }
+            if foliage.kind == Some(engine_terrain::TerrainFoliageKind::Mesh)
+                && extensions != ["png"]
+            {
+                walk.preparers.lit.dependency(path, &dependency);
             }
             if extensions == ["png"] {
                 sources

@@ -1132,7 +1132,7 @@ impl Cooked {
         entry: &engine_assets::lit::Entry,
         read: impl FnOnce(usize) -> Result<LitTexture, String>,
     ) -> Result<(), String> {
-        const MAX_BYTES: usize = 512 * 1024 * 1024;
+        use engine_assets::lit::MAX_LIT_BYTES as MAX_BYTES;
         let key = (owner.to_owned(), entry.hash);
         let existing = self.payloads.get(&entry.hash);
         if existing.is_some_and(|t| t.map().vk_format() != entry.map.vk_format()) {
@@ -1160,18 +1160,20 @@ impl Cooked {
         stop: &dyn Fn() -> bool,
         model: bool,
     ) -> Result<Option<Model>, LoadError> {
-        if !model && !self.checked.insert(path.to_owned()) {
+        // An optional foliage type can fail after loading its model. Another type may
+        // retry that same immutable table, without consuming the entry budget twice.
+        let first = self.checked.insert(path.to_owned());
+        if !first && !model {
             return Ok(None);
         }
         check_scene_interrupted(stop)?;
-        let Some(table) = classify_scene_load(
-            assets.lit_manifest(path, engine_assets::lit::MAX_LIT_ENTRIES - self.entries),
-            stop,
-        )?
-        else {
+        let remaining = engine_assets::lit::MAX_LIT_ENTRIES - if first { self.entries } else { 0 };
+        let Some(table) = classify_scene_load(assets.lit_manifest(path, remaining), stop)? else {
             return Ok(None);
         };
-        self.entries += table.entries.len();
+        if first {
+            self.entries += table.entries.len();
+        }
         let loaded = if model {
             Some(classify_scene_load(
                 assets
@@ -1221,24 +1223,6 @@ impl RenderAssetSet {
 
     /// Готовит ресурсы одного объекта: HDR-окружение, модели уровней LOD, текстуры материалов и
     /// Lua-исходники. Возвращает модель только для объекта с мешом.
-    fn add_object(
-        &mut self,
-        assets: &Assets,
-        scene_path: &str,
-        parts: ObjectParts<'_>,
-        load_model: &mut impl FnMut(&str) -> Result<Model, String>,
-    ) -> Result<Option<ObjectModel>, String> {
-        self.add_object_interruptible(
-            assets,
-            scene_path,
-            parts,
-            load_model,
-            &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
-            &|| false,
-        )
-        .map_err(load_error_text)
-    }
-
     fn add_object_interruptible(
         &mut self,
         assets: &Assets,
@@ -1420,21 +1404,6 @@ impl RenderAssetSet {
     }
 
     /// Загружает текстуру эмиттера частиц объекта, если он есть.
-    fn add_particle(
-        &mut self,
-        assets: &Assets,
-        scene_path: &str,
-        emitter: Option<&ParticleEmitterComponent>,
-    ) -> Result<Option<ParticleSource>, String> {
-        self.add_particle_interruptible(
-            scene_path,
-            emitter,
-            &mut |path: &str| assets.load_texture(path).map_err(|error| error.to_string()),
-            &|| false,
-        )
-        .map_err(load_error_text)
-    }
-
     fn add_particle_interruptible(
         &mut self,
         scene_path: &str,
@@ -2332,6 +2301,12 @@ pub(crate) fn prepare_template(
     };
     let mut levels = Vec::with_capacity(template.objects().len());
     let mut particles = Vec::with_capacity(template.objects().len());
+    let mut load_texture =
+        |path: &str| assets.load_texture(path).map_err(|error| error.to_string());
+    let prefab_error = |error| match error {
+        LoadError::Interrupted => STOPPED.to_owned(),
+        LoadError::Failed(message) => message,
+    };
     for object in template.objects() {
         if stop() {
             return Err(STOPPED.to_owned());
@@ -2343,14 +2318,26 @@ pub(crate) fn prepare_template(
             animator: None,
             lite_scripts: &object.lite_scripts,
         };
-        let model = set.add_object(assets, label, parts, &mut |path: &str| {
-            if stop() {
-                return Err(STOPPED.to_owned());
-            }
-            assets.load_model(path).map_err(|error| error.to_string())
-        })?;
-        levels.push(model);
-        particles.push(set.add_particle(assets, label, object.particle_emitter.as_ref())?);
+        levels.push(
+            set.add_object_interruptible(
+                assets,
+                label,
+                parts,
+                &mut |path| assets.load_model(path).map_err(|error| error.to_string()),
+                &mut load_texture,
+                stop,
+            )
+            .map_err(prefab_error)?,
+        );
+        particles.push(
+            set.add_particle_interruptible(
+                label,
+                object.particle_emitter.as_ref(),
+                &mut load_texture,
+                stop,
+            )
+            .map_err(prefab_error)?,
+        );
     }
     if stop() {
         return Err(STOPPED.to_owned());
@@ -2365,10 +2352,8 @@ pub(crate) fn prepare_template(
             set.material_paths.insert(asset.path.as_str().to_owned());
         }
     }
-    set.load_surface_assets_interruptible(assets, resources, label, stop, &mut |p| {
-        assets.load_texture(p).map_err(|e| e.to_string())
-    })
-    .map_err(load_error_text)?;
+    set.load_surface_assets_interruptible(assets, resources, label, stop, &mut load_texture)
+        .map_err(prefab_error)?;
     set.normal_scene_paths.retain(|path| {
         !set.cooked
             .scene
@@ -5910,6 +5895,28 @@ distance = 10.0
                 .environment
                 .is_some()
         );
+    }
+
+    #[test]
+    fn template_cancels_before_reading_missing_mesh() {
+        let project = TempProject::new();
+        let resources = LooseResources::new(project.root());
+        let template = PrefabTemplate::load(&VirtualPath::parse("ball.rveprefab").unwrap(), &mut |_| {
+            Ok("[[assets]]\npath='/missing.fbx'\n[[objects]]\nid='root'\n[objects.mesh_renderer]\nmodel='/missing.fbx'".into())
+        }).unwrap();
+        let probes = std::cell::Cell::new(0);
+        let result = super::prepare_template(
+            &resources.system.handle(),
+            &resources.assets,
+            "ball",
+            &template,
+            true,
+            &|| {
+                probes.set(probes.get() + 1);
+                probes.get() >= 3
+            },
+        );
+        assert_eq!(result.err().as_deref(), Some("подготовка префаба прервана"));
     }
 
     #[test]

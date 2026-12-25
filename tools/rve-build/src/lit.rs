@@ -7,12 +7,13 @@ use crate::{
     temporary::TempDir,
     trace::{ArchiveReason, BuildTrace},
 };
+use engine_assets::lit::{MAX_LIT_BYTES, MAX_LIT_ENTRIES};
 use engine_assets::{
     Assets, ModelAlphaMode, TextureData,
     lit::{Entry, LitMap, LitTexture, SLOTS, manifest_path, payload_path},
 };
 use engine_files::VirtualPath;
-use engine_scene::SceneObject;
+use engine_scene::{SceneAsset, SceneObject};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -26,6 +27,9 @@ pub(crate) struct Cooker {
     root: PathBuf,
     pub temp: Option<Arc<TempDir>>,
     tables: BTreeMap<VirtualPath, Vec<Entry>>,
+    roots: BTreeSet<VirtualPath>,
+    dependencies: BTreeMap<VirtualPath, BTreeSet<VirtualPath>>,
+    sizes: BTreeMap<[u8; 32], usize>,
     staged: BTreeMap<[u8; 32], PathBuf>,
 }
 impl Cooker {
@@ -37,14 +41,41 @@ impl Cooker {
             temp: None,
             tables: BTreeMap::new(),
             staged: BTreeMap::new(),
+            roots: BTreeSet::new(),
+            dependencies: BTreeMap::new(),
+            sizes: BTreeMap::new(),
         }
     }
-    pub fn objects(&mut self, objects: &[SceneObject]) {
+    pub fn dependency(&mut self, source: &VirtualPath, path: &VirtualPath) {
+        self.dependencies
+            .entry(source.clone())
+            .or_default()
+            .insert(path.clone());
+    }
+    // Runtime prepares all declared materials, but only referenced models and Lit maps.
+    pub fn objects(&mut self, root: &VirtualPath, objects: &[SceneObject], assets: &[SceneAsset]) {
+        if self.mode == ModelPreparationMode::Direct {
+            return;
+        }
+        self.roots.insert(root.clone());
+        let paths = self.dependencies.entry(root.clone()).or_default();
+        paths.extend(
+            assets
+                .iter()
+                .filter(|a| a.path.as_str().to_ascii_lowercase().ends_with(".rvemat"))
+                .map(|a| a.path.clone()),
+        );
         for o in objects {
+            if let Some(t) = &o.terrain {
+                paths.insert(t.terrain.clone());
+            }
             let Some(mesh) = &o.mesh_renderer else {
                 continue;
             };
+            paths.insert(mesh.model.clone());
+            paths.extend(mesh.materials.iter().flatten().cloned());
             if let Some(path) = &mesh.texture {
+                paths.insert(path.clone());
                 self.roles
                     .entry(path.clone())
                     .or_default()
@@ -52,9 +83,13 @@ impl Cooker {
             }
             if let Some(lod) = &o.lod_group {
                 for level in &lod.levels {
+                    if let Ok(model) = VirtualPath::parse(&level.model) {
+                        paths.insert(model);
+                    }
                     if let Some(path) = &level.texture
                         && let Ok(path) = VirtualPath::parse(path)
                     {
+                        paths.insert(path.clone());
                         self.roles.entry(path).or_default().insert(LitMap::Base);
                     }
                 }
@@ -70,11 +105,52 @@ impl Cooker {
                 .zip(&SLOTS[1..])
                 {
                     if let Some(path) = p {
+                        paths.insert(path.clone());
                         self.roles.entry(path.clone()).or_default().insert(*role);
                     }
                 }
             }
         }
+    }
+
+    fn validate_scopes(&self) -> Result<(), BuildError> {
+        // Shared archives do not create separate budgets. Fast templates share their scene.
+        for root in &self.roots {
+            let mut paths = BTreeSet::new();
+            let mut hashes = BTreeSet::new();
+            let mut pending = vec![root];
+            let mut entries = 0;
+            let mut bytes = 0;
+            while let Some(path) = pending.pop() {
+                if !paths.insert(path) {
+                    continue;
+                }
+                if let Some(deps) = self.dependencies.get(path) {
+                    pending.extend(deps);
+                }
+                let Some(table) = self.tables.get(path) else {
+                    continue;
+                };
+                if table.len() > MAX_LIT_ENTRIES - entries {
+                    return Err(BuildError::input(format!(
+                        "/{root}: too many Lit entries at /{path}"
+                    )));
+                }
+                entries += table.len();
+                for e in table {
+                    if hashes.insert(e.hash) {
+                        let len = self.sizes[&e.hash];
+                        if len > MAX_LIT_BYTES - bytes {
+                            return Err(BuildError::input(format!(
+                                "/{root}: Lit block budget exceeded at /{path}"
+                            )));
+                        }
+                        bytes += len;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn model(
@@ -156,12 +232,13 @@ impl Cooker {
         let cached = models::read_cache_record(&file)
             .ok()
             .and_then(|b| models::decode_cache_record(b, key.as_bytes()))
-            .filter(|b| {
-                LitTexture::parse(map, b)
-                    .is_ok_and(|v| v.width() == t.width && v.height() == t.height)
+            .and_then(|b| {
+                let tex = LitTexture::parse(map, &b).ok()?;
+                (tex.width() == t.width && tex.height() == t.height)
+                    .then_some((b, tex.blocks().len()))
             });
-        let bytes = if let Some(b) = cached {
-            b
+        let (bytes, size) = if let Some(pair) = cached {
+            pair
         } else {
             let Some(tex) =
                 compress(map, t).map_err(|e| BuildError::input(format!("/{path} {map:?}: {e}")))?
@@ -175,9 +252,10 @@ impl Cooker {
             {
                 eprintln!("Lit cache: {e}")
             }
-            b
+            (b, tex.blocks().len())
         };
         let hash = *blake3::hash(&bytes).as_bytes();
+        self.sizes.insert(hash, size);
         if self.mode == ModelPreparationMode::Build && !self.staged.contains_key(&hash) {
             let staged = self.stage(&bytes)?;
             self.staged.insert(hash, staged);
@@ -223,6 +301,7 @@ impl Cooker {
                 self.add(&path, 0, map, &t, false)?
             }
         }
+        self.validate_scopes()?;
         for (path, entries) in std::mem::take(&mut self.tables) {
             let owner = assignments[&path].clone();
             let mut table = owner.as_bytes().to_vec();
@@ -350,6 +429,90 @@ fn downsample(src: &[u8], w: usize, h: usize, srgb: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scope_limits_match_check_and_build_across_archives() {
+        let path = |p: &str| VirtualPath::parse(p).unwrap();
+        let scene = path("main.rvescene");
+        let prefab = path("tower.rveprefab");
+        let shared = path("shared.gltf");
+        let local = path("local.gltf");
+        let other = path("other.gltf");
+        let entry = |id| Entry {
+            part: 0,
+            map: LitMap::Base,
+            blend: false,
+            hash: [id; 32],
+        };
+        for mode in [ModelPreparationMode::ReadOnly, ModelPreparationMode::Build] {
+            let mut c = Cooker::new(PathBuf::new(), mode);
+            let add_template = |c: &mut Cooker, root: &VirtualPath, model: &VirtualPath| {
+                let template = engine_scene::PrefabTemplate::load(&prefab, &mut |_| {
+                    Ok(format!("[[assets]]\npath='/{model}'\n[[objects]]\nid='mesh'\n[objects.mesh_renderer]\nmodel='/{model}'"))
+                }).unwrap();
+                c.objects(root, template.objects(), template.assets());
+            };
+            add_template(&mut c, &scene, &shared);
+            add_template(&mut c, &scene, &shared);
+            add_template(&mut c, &scene, &local);
+            add_template(&mut c, &prefab, &shared);
+            add_template(&mut c, &prefab, &other);
+            c.sizes
+                .extend([([1; 32], MAX_LIT_BYTES - 16), ([2; 32], 16), ([3; 32], 16)]);
+            c.tables.insert(shared.clone(), vec![entry(1)]);
+            c.tables.insert(local.clone(), vec![entry(1), entry(2)]);
+            c.tables.insert(other.clone(), vec![entry(3)]);
+            c.validate_scopes().unwrap();
+            c.tables
+                .get_mut(&local)
+                .unwrap()
+                .resize(MAX_LIT_ENTRIES - 1, entry(2));
+            c.validate_scopes().unwrap();
+            c.tables.get_mut(&local).unwrap().push(entry(2));
+            assert!(c.validate_scopes().is_err());
+            c.tables.get_mut(&local).unwrap().truncate(2);
+            c.sizes.insert([2; 32], 17);
+            let owners = BTreeMap::from([
+                (shared.clone(), "shared".into()),
+                (local.clone(), "scene-main".into()),
+                (other.clone(), "tower".into()),
+            ]);
+            let finish = |c: &mut Cooker| {
+                let mut assignments = owners.clone();
+                let mut reasons = owners
+                    .keys()
+                    .map(|p| (p.clone(), ArchiveReason::NoScene))
+                    .collect();
+                c.finish(
+                    &Assets::new("."),
+                    &mut BTreeMap::new(),
+                    &mut assignments,
+                    &mut reasons,
+                    None,
+                )?;
+                Ok::<_, BuildError>(assignments)
+            };
+            assert!(
+                finish(&mut c)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("main.rvescene")
+            );
+            c.sizes.insert([2; 32], 16);
+            c.sizes.insert([3; 32], 17);
+            assert!(
+                finish(&mut c)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("tower.rveprefab")
+            );
+            c.sizes.insert([3; 32], 16);
+            let assignments = finish(&mut c).unwrap();
+            for owner in ["shared", "scene-main"] {
+                assert_eq!(assignments[&path(&payload_path(owner, &[1; 32]))], owner);
+            }
+        }
+    }
+
     #[test]
     fn corrupt_cache_is_rebuilt_and_read_only_never_publishes() {
         let dir = TempDir::create(&std::env::temp_dir(), "lit-cache").unwrap();

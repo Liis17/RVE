@@ -71,15 +71,20 @@ impl LitTexture {
             height,
             data,
         };
-        if width == 0
-            || height == 0
-            || u64::from(width) * u64::from(height) > super::PNG_DECODE_LIMIT as u64 / 4
-            || t.levels().map(|(w, h, _)| w * h * 4).sum::<usize>() > super::PNG_DECODE_LIMIT
-            || t.levels().map(|(_, _, len)| len).sum::<usize>() != t.data.len()
-        {
-            return Err("invalid Lit texture dimensions or size".into());
+        if t.block_bytes()? != t.data.len() {
+            return Err("invalid Lit texture size".into());
         }
         Ok(t)
+    }
+    fn block_bytes(&self) -> Result<usize, String> {
+        if self.width == 0
+            || self.height == 0
+            || u64::from(self.width) * u64::from(self.height) > super::PNG_DECODE_LIMIT as u64 / 4
+            || self.levels().map(|(w, h, _)| w * h * 4).sum::<usize>() > super::PNG_DECODE_LIMIT
+        {
+            return Err("invalid Lit texture dimensions".into());
+        }
+        Ok(self.levels().map(|(_, _, len)| len).sum())
     }
     // Exact header comparison also excludes aliases, overlapping ranges and unsupported metadata.
     fn header(&self, len: usize) -> Vec<u8> {
@@ -166,6 +171,9 @@ impl LitTexture {
         out
     }
     pub fn parse(map: LitMap, bytes: &[u8]) -> Result<Self, String> {
+        Self::parse_bounded(map, bytes, MAX_LIT_BYTES)
+    }
+    fn parse_bounded(map: LitMap, bytes: &[u8], remaining: usize) -> Result<Self, String> {
         if bytes.len() < 80 || bytes.len() > super::PNG_DECODE_LIMIT {
             return Err("invalid KTX2 length".into());
         }
@@ -175,17 +183,9 @@ impl LitTexture {
             height: word(bytes, 24),
             data: Vec::new(),
         };
-        if t.width == 0
-            || t.height == 0
-            || u64::from(t.width) * u64::from(t.height) > super::PNG_DECODE_LIMIT as u64 / 4
-        {
-            return Err("invalid KTX2 extent".into());
-        }
-        let len = t.levels().map(|(_, _, l)| l).sum::<usize>();
-        if len > bytes.len()
-            || t.levels().map(|(w, h, _)| w * h * 4).sum::<usize>() > super::PNG_DECODE_LIMIT
-        {
-            return Err("invalid KTX2 size".into());
+        let len = t.block_bytes()?;
+        if len > bytes.len() || len > remaining {
+            return Err("invalid or over-budget KTX2 size".into());
         }
         if t.header(len) != bytes[..bytes.len() - len] {
             return Err(format!("invalid {map:?} KTX2 profile"));
@@ -283,6 +283,7 @@ pub struct Manifest {
     pub entries: Vec<Entry>,
 }
 
+pub const MAX_LIT_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_LIT_ENTRIES: usize = 65_536;
 const ENTRY_SIZE: usize = 38;
 const MAX_TABLE_BYTES: usize = 65 + MAX_LIT_ENTRIES * ENTRY_SIZE;
@@ -366,14 +367,22 @@ impl Assets {
         let stat = self
             .stat_asset(&name, &path)
             .map_err(|e| format!("{name} {:?}: {e}", entry.map))?;
-        checked_size(stat.size, remaining.min(super::PNG_DECODE_LIMIT), &name)?;
+        // Header, at most 32 mip records, BC5 DFD, writer metadata and alignment.
+        const MAX_OVERHEAD: usize = 80 + 32 * 24 + 60 + 20 + 15;
+        checked_size(
+            stat.size,
+            remaining
+                .saturating_add(MAX_OVERHEAD)
+                .min(super::PNG_DECODE_LIMIT),
+            &name,
+        )?;
         let bytes = self
             .read_asset(&name, &path)
             .map_err(|e| format!("{name} {:?}: {e}", entry.map))?;
         if bytes.len() as u64 != stat.size || blake3::hash(&bytes).as_bytes() != &entry.hash {
             return Err(format!("{name} {:?}: checksum mismatch", entry.map));
         }
-        LitTexture::parse(entry.map, &bytes).map_err(|e| format!("{name}: {e}"))
+        LitTexture::parse_bounded(entry.map, &bytes, remaining).map_err(|e| format!("{name}: {e}"))
     }
 
     /// Resolve final pixels from exactly the staged RVEMODEL, including opacity and ORM recipes.
@@ -472,6 +481,8 @@ mod tests {
         let t = LitTexture::parse(LitMap::Normal, &bytes).unwrap();
         assert_eq!(t.rgba(), [64, 192, 0, 255]);
         assert_eq!(t.encode(), bytes);
+        assert!(LitTexture::parse_bounded(LitMap::Normal, &bytes, 16).is_ok());
+        assert!(LitTexture::parse_bounded(LitMap::Normal, &bytes, 15).is_err());
     }
     #[test]
     fn invalid_sizes_are_rejected_before_read() {
