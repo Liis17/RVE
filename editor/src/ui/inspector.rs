@@ -4504,6 +4504,20 @@ fn show_rigid_body(ui: &mut egui::Ui, state: &mut EditorState, id: &str, body: R
                     &BODY_KINDS,
                     |object, kind| object.rigid_body = Some(RigidBodyComponent { kind, ..body }),
                 );
+                use engine_scene::CcdMode;
+                choice_row(
+                    ui,
+                    state,
+                    id,
+                    "CCD",
+                    body.ccd,
+                    &[
+                        (CcdMode::Auto, "Auto (fast motion)"),
+                        (CcdMode::Off, "Off (target only)"),
+                        (CcdMode::On, "On (any motion)"),
+                    ],
+                    |object, ccd| object.rigid_body = Some(RigidBodyComponent { ccd, ..body }),
+                );
                 let mut value = body;
                 let mut combined: Option<egui::Response> = None;
                 let mass = drag_row(

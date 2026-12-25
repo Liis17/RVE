@@ -486,6 +486,8 @@ impl<'a> AbiCallContext<'a> {
                 .transaction
                 .physics_attached()
                 .then_some(joints::host_physics_remove_joint),
+            physics_get_ccd: self.transaction.physics_attached().then_some(host_get_ccd),
+            physics_set_ccd: self.transaction.physics_attached().then_some(host_set_ccd),
         }
     }
 
@@ -2560,6 +2562,53 @@ unsafe extern "C" fn host_physics_set_collider(
     })
 }
 
+unsafe extern "C" fn host_get_ccd(ctx: *mut c_void, object: u64, out: *mut u32) -> bool {
+    use engine_scene::CcdMode;
+    guarded(ctx, false, |context| {
+        let Some(object) = live_object(context, object, "get_ccd") else {
+            return false;
+        };
+        let result = context
+            .transaction
+            .rigid_body_component(object)
+            .and_then(|body| {
+                if out.is_null() {
+                    return Err("null CCD output".to_owned());
+                }
+                // SAFETY: caller supplies writable storage for one mode.
+                unsafe {
+                    *out = match body.ccd {
+                        CcdMode::Auto => 0,
+                        CcdMode::Off => 1,
+                        CcdMode::On => 2,
+                    }
+                };
+                Ok(())
+            });
+        finish_staged(context, result)
+    })
+}
+unsafe extern "C" fn host_set_ccd(ctx: *mut c_void, object: u64, code: u32) -> bool {
+    use engine_scene::CcdMode;
+    guarded(ctx, false, |context| {
+        let Some(object) = live_object(context, object, "set_ccd") else {
+            return false;
+        };
+        let result = context
+            .transaction
+            .rigid_body_component(object)
+            .and_then(|mut body| {
+                body.ccd = match code {
+                    0 => CcdMode::Auto,
+                    1 => CcdMode::Off,
+                    2 => CcdMode::On,
+                    _ => return Err("unknown CCD mode".to_owned()),
+                };
+                context.transaction.set_rigid_body_component(object, body)
+            });
+        finish_staged(context, result)
+    })
+}
 unsafe extern "C" fn host_physics_get_rigid_body(
     ctx: *mut c_void,
     object: u64,
@@ -2601,7 +2650,8 @@ unsafe extern "C" fn host_physics_set_rigid_body(
         let Some(object) = live_object(context, object, "set_rigid_body") else {
             return false;
         };
-        let result = component.and_then(|component| {
+        let result = component.and_then(|mut component| {
+            component.ccd = context.transaction.rigid_body_component(object)?.ccd;
             context
                 .transaction
                 .set_rigid_body_component(object, component)
@@ -2964,6 +3014,7 @@ fn rigid_body_from_abi(value: RveRigidBodyValue) -> Result<RigidBodyComponent, S
         _ => return Err("rigid body kind is unknown".to_owned()),
     };
     Ok(RigidBodyComponent {
+        ccd: Default::default(),
         kind,
         mass: value.mass,
         linear_damping: value.linear_damping,

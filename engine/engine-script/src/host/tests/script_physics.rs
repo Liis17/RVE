@@ -449,7 +449,9 @@ function Script:on_update()
   assert(crate:set_collider({shape="sphere", radius=0.75, trigger=true}))
   local collider = crate:get_collider()
   rve.log("shape " .. collider.shape .. " " .. tostring(collider.trigger))
+  assert(crate:set_rigid_body({ccd="on"}))
   assert(crate:set_rigid_body({kind="kinematic", mass=3.0}))
+  assert(crate:get_rigid_body().ccd=="on")
   rve.log("kind " .. crate:get_rigid_body().kind)
 end
 return Script

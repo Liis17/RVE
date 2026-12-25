@@ -11,7 +11,7 @@ Each Lua block is a standalone lite script. Save one as `Assets/scripts/physics.
 Getters return tables or nil. Component setters return success and take partial tables. Invalid shapes, dimensions, component combinations or missing simulation support can raise errors.
 
 - `object:get_collider()`, `object:set_collider(fields)` use `shape` (box, sphere, capsule, read-only convex_mesh or triangle_mesh), vectors `size`, `offset`, numbers `radius`, `height`, boolean `trigger`. `object:set_collider_enabled(boolean) → boolean`, `object:is_collider_enabled() → boolean?`, `object:get_overlaps() → object[]` control participation and read contacts.
-- `object:get_rigid_body()`, `object:set_rigid_body(fields)` use `kind` (static, kinematic, dynamic), `mass`, `linear_damping`, `angular_damping`, `gravity_scale`, boolean `lock_rotation`. `object:get_velocity() → vector?`, `object:set_velocity(vector)`, `object:add_impulse(vector)`, `object:add_force(vector)` read velocity or return success applying motion.
+- `object:get_rigid_body()`, `object:set_rigid_body(fields)` use `kind` (static, kinematic, dynamic), `ccd` (auto, off, on), `mass`, `linear_damping`, `angular_damping`, `gravity_scale`, boolean `lock_rotation`. `object:get_velocity() → vector?`, `object:set_velocity(vector)`, `object:add_impulse(vector)`, `object:add_force(vector)` read velocity or return success applying motion.
 - `object:get_controller()`, `object:set_controller(fields)` use `radius`, `height`, `step_height`, `max_slope_deg`, `snap_distance`, `skin`, `push_strength`, `jump_height`, `gravity_scale` and boolean `use_gravity`. `object:move(displacement)`, `object:simple_move(velocity)` take vectors and return a table with `grounded`, `collided` flags or nil. `object:is_grounded() → boolean`, `object:jump() → boolean`, `object:vertical_velocity() → number` query or request a jump.
 - `object:get_joint()`, `object:set_joint(joint)`, `object:remove_joint() → boolean` read, replace or remove the joint owned by the object. The table fields, their defaults and `on_joint_break` are listed in [Joints](../../physics/joints.md#joint-component).
 
@@ -59,6 +59,8 @@ return S
 ```
 
 ### object:get_rigid_body
+
+Read `self.object:get_rigid_body().ccd` on a body. Use `self.object:set_rigid_body({ccd="on"})` for a projectile. Other partial writes preserve the current mode. Unknown strings and non-string values are rejected.
 
 `self.object:get_rigid_body()`
 

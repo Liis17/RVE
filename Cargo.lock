@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "engine-physics"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "engine-files",
  "engine-scene",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.49.2"
+version = "0.50.0"
 dependencies = [
  "blake3",
  "engine-files",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "engine-console",
  "engine-files",
@@ -4271,7 +4271,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.105.2"
+version = "0.106.0"
 dependencies = [
  "base64",
  "blake3",
@@ -4342,7 +4342,7 @@ dependencies = [
 
 [[package]]
 name = "rve-sdk"
-version = "0.37.0"
+version = "0.38.0"
 
 [[package]]
 name = "rve-server"
