@@ -41,9 +41,9 @@ use engine_scene::world::ObjectHandle;
 use engine_scene::world::ParticleCommand;
 use engine_scene::{
     AntiAliasing, CameraSettings, EnvironmentState, LightState, LocalLightState, LodSelector,
-    MaterialAlphaMode, MaterialAsset, MeshInstance, ParticleEmitterComponent,
+    LodSphere, MaterialAlphaMode, MaterialAsset, MeshInstance, ParticleEmitterComponent,
     ResolvedMaterialAsset, SceneFrame, ShaderAsset, ShaderColorSpace, ShaderPropertyKind,
-    TerrainInstance, Tonemapper, World,
+    TerrainInstance, Tonemapper, World, WorldObject,
 };
 use engine_scene::{CubeLut, PostProcessSettings};
 use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
@@ -2844,15 +2844,19 @@ impl SceneRenderer {
         &self.capture_draws
     }
 
-    pub(crate) fn scene_pick_lods(&self, world: &World) -> HashMap<String, Option<usize>> {
+    /// Данные выбора LOD панели Scene для объектов с `lod_group`: по ним клик попадает в тот же
+    /// уровень, что нарисован.
+    pub(crate) fn scene_pick_lods(&self, world: &World) -> HashMap<String, ScenePickLod> {
         world
             .objects()
             .iter()
-            .filter_map(|object| {
-                Some((
-                    object.id.clone(),
-                    self.scene_lod.previous_level(object.handle)?,
-                ))
+            .filter(|object| object.lod_group.is_some())
+            .map(|object| {
+                let pick = ScenePickLod {
+                    sphere: lod_sphere(&self.models, object),
+                    level: self.scene_lod.previous_level(object.handle),
+                };
+                (object.id.clone(), pick)
             })
             .collect()
     }
@@ -3804,6 +3808,23 @@ impl SceneRenderer {
     }
 }
 
+/// Сфера модели уровня 0 и уровень, нарисованный в панели Scene прошлым кадром.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScenePickLod {
+    pub sphere: Option<LodSphere>,
+    pub level: Option<Option<usize>>,
+}
+
+/// Сфера модели уровня 0; `None`, пока модель не загружена.
+fn lod_sphere(
+    models: &HashMap<String, Option<GpuModel>>,
+    object: &WorldObject,
+) -> Option<LodSphere> {
+    let model = object.mesh_renderer.as_ref()?.model.as_str();
+    let (min, max) = models.get(model)?.as_ref()?.bounds?;
+    Some(LodSphere::from_bounds(min, max))
+}
+
 pub(crate) fn lod_model_path<'a>(
     mesh: &'a MeshRenderer,
     group: Option<&'a LodGroup>,
@@ -3934,7 +3955,9 @@ fn append_world_draws(
     draws: &mut Vec<DrawCommand>,
     scene_material_drag: Option<&SceneMaterialDrag>,
 ) -> Result<(), RenderError> {
-    for (instance, level) in visible_mesh_levels(world, frame, camera, lod) {
+    let models = resources.models;
+    let sphere = |object: &WorldObject| lod_sphere(models, object);
+    for (instance, level) in visible_mesh_levels(world, frame, camera, lod, sphere) {
         let Some(object) = world.object(instance.object) else {
             continue;
         };
@@ -4084,9 +4107,17 @@ fn visible_mesh_levels<'a>(
     frame: &'a SceneFrame,
     camera: Camera,
     lod: &'a mut LodSelector,
+    sphere: impl Fn(&WorldObject) -> Option<LodSphere> + 'a,
 ) -> impl Iterator<Item = (&'a MeshInstance, usize)> + 'a {
     frame.meshes.iter().filter_map(move |instance| {
-        let level = lod.select(world, instance.object, camera.position, camera.fov_narrow)?;
+        let object = world.object(instance.object)?;
+        let level = lod.select(
+            world,
+            instance.object,
+            sphere(object),
+            camera.position,
+            camera.fov_narrow,
+        )?;
         Some((instance, level))
     })
 }
@@ -5958,15 +5989,20 @@ distance=10.0
         for panel_eye in [Vec3::new(40.0, 0.0, 0.0), Vec3::new(-40.0, 0.0, 0.0)] {
             let mut lod = LodSelector::default();
             assert!(
-                visible_mesh_levels(&world, &frame, camera(panel_eye), &mut lod)
+                visible_mesh_levels(&world, &frame, camera(panel_eye), &mut lod, |_| None)
                     .all(|(instance, _)| instance.object != prop)
             );
         }
         let mut lod = LodSelector::default();
-        let captured =
-            visible_mesh_levels(&world, &frame, camera(Vec3::new(5.0, 0.0, 0.0)), &mut lod)
-                .find(|(instance, _)| instance.object == prop)
-                .map(|(_, level)| level);
+        let captured = visible_mesh_levels(
+            &world,
+            &frame,
+            camera(Vec3::new(5.0, 0.0, 0.0)),
+            &mut lod,
+            |_| None,
+        )
+        .find(|(instance, _)| instance.object == prop)
+        .map(|(_, level)| level);
         assert_eq!(captured, Some(0));
     }
 
@@ -6052,15 +6088,18 @@ distance=10.0
                 LodLevel {
                     model: "/models/lod1.fbx".to_owned(),
                     texture: Some("/textures/lod.png".to_owned()),
-                    distance: 10.0,
+                    distance: Some(10.0),
+                    ..LodLevel::default()
                 },
                 LodLevel {
                     model: "/models/lod2.fbx".to_owned(),
                     texture: None,
-                    distance: 20.0,
+                    distance: Some(20.0),
+                    ..LodLevel::default()
                 },
             ],
             cull_distance: None,
+            ..LodGroup::default()
         };
         assert_eq!(
             lod_model_path(&mesh, Some(&group), 0),

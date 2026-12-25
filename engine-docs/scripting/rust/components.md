@@ -631,7 +631,7 @@ pub fn set_fog(&self, ctx: &mut Context<'_>, state: &abi::RveFogState) -> Result
 
 ### Object::lod
 
-Reads LOD distances (at most `MAX_LOD_READ` levels) and the cull distance.
+Reads LOD distances (at most `MAX_LOD_READ` levels) and the cull distance. Returns `None` without a LOD group and for a group with `mode = "screen_size"`.
 
 ```rust
 pub fn lod(&self, ctx: &Context<'_>) -> Option<(Vec<f32>, Option<f32>)>;
@@ -643,7 +643,7 @@ pub fn lod(&self, ctx: &Context<'_>) -> Option<(Vec<f32>, Option<f32>)>;
 
 ### Object::set_lod
 
-Replaces the LOD distances (one per level) and the optional cull distance.
+Replaces the LOD distances (one per level) and the optional cull distance. A group with `mode = "screen_size"` returns `Rejected`.
 
 ```rust
 pub fn set_lod(&self, ctx: &mut Context<'_>, distances: &[f32], cull_distance: Option<f32>) -> Result<(), ComponentError>;

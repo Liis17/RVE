@@ -24,7 +24,7 @@ Use **Add Component** for supported components. Existing sections expose fields,
 | Inspector area | What to check |
 |---|---|
 | Camera | Active camera, cursor behavior, camera settings and post-processing assets. Configure anti-aliasing and screen shaders on assigned settings |
-| Mesh Renderer and LOD Group | Model, materials and detail levels. Select a material or shader in Project for Material Preview. Orbit by dragging and compare Plane, Cube and Sphere |
+| Mesh Renderer and LOD Group | Model, materials and detail levels. Select a material or shader in Project for Material Preview. Orbit by dragging and compare Plane, Cube and Sphere. **Mode** of LOD Group switches between Distance and Screen Size thresholds. Changing it replaces all thresholds with defaults for the new mode |
 | Lights and Environment | Choose the light type, adjust illumination and check Game. Use environment settings for the scene background |
 | Collider, Rigid Body, Character Controller | Check shape, motion and layer assignment together |
 | Audio Source, Audio Zone, Acoustic Shape and Acoustic Probes | Assign the clip or sound event, check attenuation and acoustic geometry. Use Bake acoustics after relevant changes |

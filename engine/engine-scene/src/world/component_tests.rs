@@ -291,7 +291,7 @@ fn lod_distances_replace_levels_and_must_match_their_count() {
     let tower = handle(&world, "tower");
     world.set_lod_distances(tower, &[20.0], Some(80.0)).unwrap();
     let group = world.object(tower).unwrap().lod_group.clone().unwrap();
-    assert_eq!(group.levels[0].distance, 20.0);
+    assert_eq!(group.levels[0].distance, Some(20.0));
     assert_eq!(group.cull_distance, Some(80.0));
 
     assert!(
@@ -309,6 +309,18 @@ fn lod_distances_replace_levels_and_must_match_their_count() {
             .cull_distance,
         Some(80.0)
     );
+}
+
+#[test]
+fn screen_size_lod_group_rejects_distance_edits() {
+    let scene = "[[assets]]\npath = \"/m.fbx\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"mesh\"\n[objects.mesh_renderer]\nmodel = \"/m.fbx\"\n[objects.lod_group]\nmode = \"screen_size\"\n[[objects.lod_group.levels]]\nmodel = \"/m.fbx\"\nscreen_size = 0.5\n";
+    let document = crate::SceneDocument::parse("screen.rvescene", scene).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let mesh = handle(&world, "mesh");
+    let before = world.object(mesh).unwrap().lod_group.clone();
+    let error = world.set_lod_distances(mesh, &[20.0], None).unwrap_err();
+    assert!(error.message.contains("screen_size"), "{error}");
+    assert_eq!(world.object(mesh).unwrap().lod_group, before);
 }
 
 #[test]

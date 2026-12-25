@@ -129,7 +129,7 @@ Lua returns true on success, false for a stale object and can raise on invalid i
 | Receiver | Live object with the relevant component. Required. |
 | Result or action | Table with distances and optional cull_distance / (Vec<f32>, Option<f32>). Rust reads up to 16 levels. |
 
-Returns the indicated value or `nil` / `None` when unavailable.
+Returns the indicated value or `nil` / `None` when unavailable. A group with [`mode = "screen_size"`](../scenes/components.md#lod_group) has no distances and also returns `nil` / `None`.
 
 ### set_lod_distances / set_lod
 
@@ -138,7 +138,7 @@ Returns the indicated value or `nil` / `None` when unavailable.
 | Input | Type, default and limits |
 |---|---|
 | Receiver | Live object with the relevant component. Required. |
-| `distances, cull_distance` | Array / &[f32] of strictly increasing positive finite distances, one per level. Optional cull distance (nil / Option<f32>) must exceed the last. |
+| `distances, cull_distance` | Array / &[f32] of strictly increasing positive finite distances, one per level. Optional cull distance (nil / Option<f32>) must exceed the last. A group in `screen_size` mode rejects the call. |
 
 Lua returns true on success, false for a stale object and can raise on invalid input or missing components. Rust returns `Result<(), ComponentError>` with `Unavailable` or `Rejected` on failure.
 
