@@ -79,6 +79,7 @@ pub(crate) fn build(
     let generated = engine_tree::generate(tree).map_err(|error| decode_error(path, error))?;
     let pixelated = tree.style == TreeStyle::Ps1;
     let mut model = Model {
+        lods: Vec::new(),
         meshes: Vec::new(),
         textures: Vec::new(),
         skeleton: None,

@@ -758,6 +758,7 @@ mod tests {
 
     fn model(meshes: Vec<ModelMesh>, textures: Vec<TextureData>) -> Model {
         Model {
+            lods: Vec::new(),
             meshes,
             textures,
             skeleton: None,

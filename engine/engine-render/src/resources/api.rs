@@ -3,6 +3,38 @@
 use crate::*;
 
 impl Renderer {
+    /// Upload one vertex stream and additional triangle lists sharing it.
+    pub fn create_mesh_with_lods(
+        &mut self,
+        vertices: &[Vertex],
+        indices: &[u32],
+        skin: Option<(&[SkinVertex], u32)>,
+        lods: &[&[u32]],
+    ) -> Result<MeshId, RenderError> {
+        let mut packed = Vec::new();
+        let mut ranges = Vec::new();
+        let data = if lods.is_empty() {
+            indices
+        } else {
+            validate_mesh(vertices.len(), indices)?;
+            packed.extend_from_slice(indices);
+            for &part in lods {
+                validate_mesh(vertices.len(), part)?;
+                ranges.push((packed.len() as u64 * 4, part.len() as u32));
+                packed.extend_from_slice(part);
+            }
+            &packed
+        };
+        let id = match skin {
+            Some((weights, count)) => self.create_skinned_mesh(vertices, weights, data, count)?,
+            None => self.create_mesh(vertices, data)?,
+        };
+        let mesh = self.meshes[id.0].as_mut().expect("new mesh");
+        mesh.index_count = indices.len() as u32;
+        mesh.lod_ranges = ranges;
+        Ok(id)
+    }
+
     /// Записывает асинхронную загрузку треугольного меша в GPU. Каждые три индекса образуют треугольник.
     /// Ошибка отправки пачки может вернуться из следующего `create_mesh`, `destroy_mesh` или кадра.
     pub fn create_mesh(
@@ -158,6 +190,7 @@ impl Renderer {
             vertex_buffer,
             index_buffer,
             index_count: indices.len() as u32,
+            lod_ranges: Vec::new(),
             bounds,
             upload_serial,
             skin: None,

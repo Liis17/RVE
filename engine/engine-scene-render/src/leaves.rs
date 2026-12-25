@@ -279,6 +279,7 @@ impl LeafFall {
                     wetness: None,
                     ripple_strength: None,
                     casts_shadow: false,
+                    mesh_lod: 0,
                     lod_level: 0,
                     skin: None,
                 }

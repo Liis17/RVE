@@ -3,7 +3,7 @@ use crate::game_ui::{PreparedUi, UiImageData, load_ui};
 use crate::pipeline::{GpuSceneTable, SkinLevel, TerrainResourceKey};
 use crate::prefabs::LoadError;
 use engine_animation::PaletteRemap;
-use engine_assets::{Assets, Model, ModelAnimation, ModelMaterial, ModelSkin, TextureData};
+use engine_assets::{Assets, Model, ModelAnimation, ModelMaterial, TextureData};
 use engine_files::VirtualPath;
 use engine_nav::NavGraph;
 use engine_physics::{
@@ -13,9 +13,9 @@ use engine_physics::{
 use engine_project::PhysicsSettings;
 use engine_render::{
     AlphaMode, EnvironmentSource, Material, MaterialId, MeshId, NormalMipChain,
-    ParticleEmitterDesc, RenderError, Renderer, ShaderId, SkinVertex, SurfaceLighting,
-    SurfaceProperty, SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback, TerrainId,
-    TextureColorSpace, TextureId, TextureRole, TreeSurface,
+    ParticleEmitterDesc, RenderError, Renderer, ShaderId, SurfaceLighting, SurfaceProperty,
+    SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback, TerrainId, TextureColorSpace,
+    TextureId, TextureRole, TreeSurface,
 };
 use engine_resources::{ResourceErrorKind, ResourceHandle, SourceMode};
 use engine_scene::prefab::PREFAB_EXTENSION;
@@ -30,8 +30,8 @@ use engine_scene::{CameraSettings, CubeLut, PostProcessSettings, resolve_post_pr
 use engine_scene_render::billboard::Billboard;
 use engine_scene_render::particle_emitter_desc;
 use engine_scene_render::{
-    TerrainImage, TerrainLayerImages, TerrainLayerMaps, create_model_mesh, model_alpha_mode,
-    model_tree_surface, model_vertices, terrain_chunk_data, terrain_layer_maps,
+    TerrainImage, TerrainLayerImages, TerrainLayerMaps, create_model_mesh, create_scene_part,
+    model_alpha_mode, model_tree_surface, terrain_chunk_data, terrain_layer_maps,
     terrain_publish_group, terrain_render_desc,
 };
 use engine_script::{PrefabCatalog, PrefabKind, PrefabSpec};
@@ -48,6 +48,7 @@ const MAX_TERRAIN_CHUNKS: usize = 1024;
 /// Ресурсы одного объекта с мешом: уровни LOD (модель и текстура) и замена материала.
 #[derive(Clone, Debug)]
 pub(crate) struct ObjectModel {
+    pub lod_thresholds: Vec<f32>,
     pub levels: Vec<(String, Option<String>)>,
     pub leaf_collision_levels: Vec<usize>,
     /// Сфера модели уровня 0 для выбора LOD по экранному размеру; `None` — группа не использует
@@ -1283,13 +1284,22 @@ impl RenderAssetSet {
                     entry.insert(texture);
                 }
             }
-            // Обход вершин нужен только группе, которая выбирает уровень по сфере.
-            let sphere = parts
-                .lod_group
-                .filter(|group| group.mode == LodMode::ScreenSize)
-                .and_then(|_| self.models.get(mesh.model.as_str())?.bounds())
-                .map(|(min, max)| LodSphere::from_bounds(min, max));
+            let base = &self.models[mesh.model.as_str()];
+            let lod_thresholds: Vec<_> = base
+                .lods
+                .iter()
+                .filter(|_| parts.lod_group.is_none())
+                .map(|lod| lod.screen_size)
+                .collect();
+            let sphere = (!lod_thresholds.is_empty()
+                || parts
+                    .lod_group
+                    .is_some_and(|group| group.mode == LodMode::ScreenSize))
+            .then(|| base.bounds())
+            .flatten()
+            .map(|(min, max)| LodSphere::from_bounds(min, max));
             model_object = Some(ObjectModel {
+                lod_thresholds,
                 leaf_collision_levels: levels
                     .iter()
                     .enumerate()
@@ -2661,21 +2671,9 @@ pub(crate) fn upload_scene(
     let result = (|| -> Result<GpuSceneTable, RenderError> {
         for (path, model) in &assets.models {
             let skinned = skinned_paths.contains(path.as_str()) && model.skeleton.is_some();
-            let joint_count = model
-                .skeleton
-                .as_ref()
-                .map_or(0, |skeleton| skeleton.joints.len() as u32);
             let mut gpu_meshes = Vec::with_capacity(model.meshes.len());
-            for mesh in &model.meshes {
-                let mesh_id = match &mesh.skin {
-                    Some(skin) if skinned => renderer.create_skinned_mesh(
-                        &model_vertices(mesh),
-                        &skin_vertices(skin),
-                        &mesh.indices,
-                        joint_count,
-                    )?,
-                    _ => create_model_mesh(renderer, mesh)?,
-                };
+            for (part, mesh) in model.meshes.iter().enumerate() {
+                let mesh_id = create_scene_part(renderer, model, part, skinned)?;
                 created.meshes.insert(mesh_id);
                 let resolved = resolve_material(&mesh.material, None, None);
                 let material_id = upload_resolved_material(
@@ -2753,6 +2751,7 @@ pub(crate) fn upload_scene(
                 table.animation_models.insert(
                     (*path).to_owned(),
                     Arc::new(Model {
+                        lods: Vec::new(),
                         meshes: Vec::new(),
                         textures: Vec::new(),
                         skeleton: model.skeleton.clone(),
@@ -3028,17 +3027,6 @@ fn animated_model_paths(assets: &PreparedRenderAssets) -> HashSet<&str> {
         .filter(|object| object.animated)
         .filter_map(|object| object.levels.first())
         .map(|(path, _)| path.as_str())
-        .collect()
-}
-
-fn skin_vertices(skin: &ModelSkin) -> Vec<SkinVertex> {
-    skin.joints
-        .iter()
-        .zip(&skin.weights)
-        .map(|(joints, weights)| SkinVertex {
-            joints: *joints,
-            weights: *weights,
-        })
         .collect()
 }
 
@@ -4613,6 +4601,7 @@ id = "camera"
                 assert_eq!(path, "models/quad.fbx");
                 load_count.set(load_count.get() + 1);
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: Vec::new(),
                     textures: Vec::new(),
                     skeleton: None,
@@ -4680,6 +4669,7 @@ distance = 10.0
 
     fn empty_model() -> Model {
         Model {
+            lods: Vec::new(),
             meshes: Vec::new(),
             textures: Vec::new(),
             skeleton: None,
@@ -4781,6 +4771,7 @@ distance = 10.0
             true,
             |_| {
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: vec![ModelMesh {
                         vertices: Vec::new(),
                         indices: Vec::new(),
@@ -4839,6 +4830,7 @@ distance = 10.0
             false,
             |_| {
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: vec![ModelMesh {
                         vertices: Vec::new(),
                         indices: Vec::new(),
@@ -4891,6 +4883,7 @@ distance = 10.0
             true,
             |_| {
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: Vec::new(),
                     textures: Vec::new(),
                     skeleton: None,
@@ -5051,6 +5044,7 @@ distance = 10.0
             |path| {
                 loaded_paths.push(path.to_owned());
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: Vec::new(),
                     textures: Vec::new(),
                     skeleton: None,
@@ -5109,6 +5103,7 @@ distance = 10.0
                         tangent: [0.0; 4],
                     });
                     Ok(Model {
+                        lods: Vec::new(),
                         meshes: vec![ModelMesh {
                             vertices: vertices.to_vec(),
                             indices: Vec::new(),
@@ -5813,6 +5808,7 @@ distance = 10.0
             |path| {
                 loaded_paths.borrow_mut().push(path.to_owned());
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: Vec::new(),
                     textures: Vec::new(),
                     skeleton: None,
@@ -5865,6 +5861,7 @@ distance = 10.0
             true,
             |_| {
                 Ok(Model {
+                    lods: Vec::new(),
                     meshes: Vec::new(),
                     textures: Vec::new(),
                     skeleton: None,

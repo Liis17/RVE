@@ -163,11 +163,22 @@ impl Default for ModelMaterial {
 /// иначе модель статическая, как и раньше.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
+    pub lods: Vec<ModelLod>,
     pub meshes: Vec<ModelMesh>,
     pub textures: Vec<TextureData>,
     pub skeleton: Option<ModelSkeleton>,
     pub animations: Vec<ModelAnimation>,
 }
+
+/// Additional index streams in the same part order as the base model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelLod {
+    pub screen_size: f32,
+    pub parts: Vec<Vec<u32>>,
+}
+
+#[cfg(any(feature = "fbx", feature = "gltf"))]
+mod auto_lod;
 
 impl Model {
     /// Минимальный и максимальный углы bounding box всех вершин.
@@ -372,8 +383,9 @@ impl Assets {
         let virtual_path = virtual_asset_path(asset_path);
         if prebuilt::is_prebuilt_model(&bytes) {
             let prepared = decode_prebuilt(&bytes, &path)?;
-            assemble_model(prepared, &path, &virtual_path, self, cancel)
-        } else if is_gltf(&path) {
+            return assemble_model(prepared, &path, &virtual_path, self, cancel);
+        }
+        let model = if is_gltf(&path) {
             #[cfg(feature = "gltf")]
             {
                 let prepared =
@@ -395,6 +407,33 @@ impl Assets {
             {
                 Err(unsupported_source(&path, "FBX"))
             }
+        };
+        #[cfg(any(feature = "fbx", feature = "gltf"))]
+        {
+            let mut model = model?;
+            if let Some(bytes) = self.lod_settings(&virtual_path)? {
+                model.lods = auto_lod::generate(
+                    &bytes,
+                    &path,
+                    model
+                        .meshes
+                        .iter()
+                        .map(|m| (&m.vertices[..], &m.indices[..], m.skin.as_ref())),
+                    cancel,
+                )?;
+            }
+            Ok(model)
+        }
+        #[cfg(not(any(feature = "fbx", feature = "gltf")))]
+        model
+    }
+
+    fn lod_settings(&self, model: &str) -> Result<Option<Vec<u8>>, AssetError> {
+        let file = format!("{model}.lod.toml");
+        match self.read_asset(&file, &self.resolve(&file)?) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if is_missing_texture_candidate(&err) => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
@@ -458,6 +497,9 @@ impl Assets {
             #[cfg(not(feature = "gltf"))]
             return Err(unsupported_source(&path, "glTF"));
         }
+        if let Some(settings) = self.lod_settings(&path_in_assets)? {
+            files.push((format!("{path_in_assets}.lod.toml"), settings));
+        }
         // Повторяющиеся URI дают один файл, порядок не зависит от порядка записей в glTF.
         files.sort_by(|left: &(String, Vec<u8>), right| left.0.cmp(&right.0));
         Ok(ModelSource {
@@ -471,7 +513,7 @@ impl Assets {
     #[cfg(any(feature = "fbx", feature = "gltf"))]
     pub fn convert_model_source(&self, source: &ModelSource) -> Result<Vec<u8>, AssetError> {
         let path = self.resolve(&source.path)?;
-        let prepared = if is_gltf(&path) {
+        let mut prepared = if is_gltf(&path) {
             #[cfg(feature = "gltf")]
             {
                 gltf_model::prepare(
@@ -501,6 +543,19 @@ impl Assets {
                 path,
                 message: "в модели нет треугольников".to_owned(),
             });
+        }
+        let settings = format!("{}.lod.toml", source.path);
+        if let Some((_, bytes)) = source.files.iter().find(|(name, _)| name == &settings) {
+            prepared.lods = auto_lod::generate(
+                bytes,
+                &path,
+                prepared
+                    .meshes
+                    .iter()
+                    .flatten()
+                    .map(|m| (&m.vertices[..], &m.indices[..], m.skin.as_ref())),
+                &AtomicBool::new(false),
+            )?;
         }
         prebuilt::encode(&prepared).map_err(|message| AssetError::Decode { path, message })
     }
@@ -844,7 +899,7 @@ impl ModelSource {
         &self.bytes
     }
 
-    /// Буферы и внешние JPEG glTF: виртуальный путь и байты, по возрастанию пути.
+    /// Настройки LOD, буферы и внешние JPEG glTF: виртуальный путь и байты, по возрастанию пути.
     pub fn files(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.files
             .iter()
@@ -1375,6 +1430,7 @@ fn load_fbx(
 ) -> Result<Model, AssetError> {
     let scene = load_fbx_scene_cancellable(bytes, virtual_path, path, cancel)?;
     let mut model = Model {
+        lods: Vec::new(),
         meshes: Vec::new(),
         textures: Vec::new(),
         skeleton: None,
@@ -1459,6 +1515,7 @@ fn prepare_fbx(
         message,
     })?;
     Ok(prebuilt::PreparedModel {
+        lods: Vec::new(),
         texture_references: prepared.texture_references,
         meshes: (!meshes.is_empty()).then_some(meshes),
         skeleton,
@@ -1660,6 +1717,7 @@ fn assemble_model(
         });
     };
     let mut model = Model {
+        lods: prepared.lods,
         meshes: Vec::new(),
         textures: Vec::new(),
         skeleton: prepared.skeleton,
@@ -5189,6 +5247,7 @@ mod tests {
             tree: None,
         };
         let model = Model {
+            lods: Vec::new(),
             meshes: vec![
                 mesh([[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 3.0]]),
                 mesh([[-1.0, 0.0, 0.0], [0.0, -2.0, 0.0], [0.0, 0.0, -3.0]]),
@@ -5199,6 +5258,7 @@ mod tests {
         };
         assert_eq!(model.bounds(), Some(([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0])));
         let empty = Model {
+            lods: Vec::new(),
             meshes: Vec::new(),
             textures: Vec::new(),
             skeleton: None,
@@ -5450,6 +5510,7 @@ mod tests {
         let assets = temp.assets();
         let cancel = AtomicBool::new(true);
         let mut model = Model {
+            lods: Vec::new(),
             meshes: Vec::new(),
             textures: Vec::new(),
             skeleton: None,

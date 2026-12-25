@@ -877,6 +877,7 @@ mod tests {
             material: None,
             model,
             previous_model: None,
+            mesh_lod: 0,
             lod_level: 0,
             casts_shadow: false,
             skin: None,

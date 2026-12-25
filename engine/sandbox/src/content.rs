@@ -434,6 +434,7 @@ mod tests {
             tangent: [0.0; 4],
         };
         Model {
+            lods: Vec::new(),
             meshes: vec![
                 ModelMesh {
                     vertices: vec![

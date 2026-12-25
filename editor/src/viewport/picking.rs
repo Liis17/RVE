@@ -65,43 +65,51 @@ fn ray_triangle_eps(
 /// Треугольник с индексом вне вершин пропускается.
 type Triangle = ([Vec3; 3], usize);
 
-fn local_triangles(model: &Model) -> impl Iterator<Item = Triangle> + '_ {
-    model.meshes.iter().enumerate().flat_map(|(part, mesh)| {
-        mesh.indices
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .filter_map(move |triangle| {
-                let position = |index: u32| {
-                    mesh.vertices
-                        .get(index as usize)
-                        .map(|vertex| Vec3::from_array(vertex.position))
-                };
-                Some((
-                    [
-                        position(triangle[0])?,
-                        position(triangle[1])?,
-                        position(triangle[2])?,
-                    ],
-                    part,
-                ))
-            })
-    })
+fn local_triangles(model: &Model, level: usize) -> impl Iterator<Item = Triangle> + '_ {
+    model
+        .meshes
+        .iter()
+        .enumerate()
+        .flat_map(move |(part, mesh)| {
+            level
+                .checked_sub(1)
+                .and_then(|i| model.lods.get(i))
+                .map_or(&mesh.indices, |lod| &lod.parts[part])
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter_map(move |triangle| {
+                    let position = |index: u32| {
+                        mesh.vertices
+                            .get(index as usize)
+                            .map(|vertex| Vec3::from_array(vertex.position))
+                    };
+                    Some((
+                        [
+                            position(triangle[0])?,
+                            position(triangle[1])?,
+                            position(triangle[2])?,
+                        ],
+                        part,
+                    ))
+                })
+        })
 }
 
 /// Ближайшее попадание луча в модель, размещённую матрицей `model_matrix`, перебором всех треугольников.
 #[cfg(test)]
 pub fn ray_model(ray: Ray, model: &Model, model_matrix: Mat4) -> Option<f32> {
-    ray_model_part(ray, model, model_matrix, |_, _| true).map(|(distance, _)| distance)
+    ray_model_part(ray, model, 0, model_matrix, |_, _| true).map(|(distance, _)| distance)
 }
 
 fn ray_model_part(
     ray: Ray,
     model: &Model,
+    level: usize,
     model_matrix: Mat4,
     mut visible: impl FnMut(f32, usize) -> bool,
 ) -> Option<(f32, usize)> {
-    local_triangles(model)
+    local_triangles(model, level)
         .filter_map(|(triangle, part)| {
             let [a, b, c] = triangle.map(|point| model_matrix.transform_point3(point));
             Some((ray_triangle(ray, a, b, c)?, part))
@@ -163,8 +171,8 @@ enum NodeKind {
 }
 
 impl ModelBvh {
-    pub fn new(model: &Model) -> Self {
-        let mut triangles: Vec<Triangle> = local_triangles(model).collect();
+    pub fn new(model: &Model, level: usize) -> Self {
+        let mut triangles: Vec<Triangle> = local_triangles(model, level).collect();
         let mut nodes = Vec::new();
         if !triangles.is_empty() {
             build_node(&mut triangles, 0, 0, &mut nodes);
@@ -312,21 +320,21 @@ pub fn ray_model_cached(
     ray: Ray,
     model_matrix: Mat4,
 ) -> Option<f32> {
-    ray_model_part_cached(cache, key, model, ray, model_matrix, |_, _| true)
+    ray_model_part_cached(cache, (key, 0), model, ray, model_matrix, |_, _| true)
         .map(|(distance, _)| distance)
 }
 
 /// Same hit test as scene selection, with the index of the actual FBX part hit.
 pub fn ray_model_part_cached(
     cache: &mut PickCache,
-    key: &str,
+    key: (&str, usize),
     model: &Arc<Model>,
     ray: Ray,
     model_matrix: Mat4,
     visible: impl FnMut(f32, usize) -> bool,
 ) -> Option<(f32, usize)> {
     let Some(local) = to_local(ray, model_matrix) else {
-        return ray_model_part(ray, model, model_matrix, visible);
+        return ray_model_part(ray, model, key.1, model_matrix, visible);
     };
     cache.get_or_build(key, model).raycast_part(
         local.origin,
@@ -343,7 +351,7 @@ pub fn ray_model_part_cached(
 /// не может достаться новой (ABA исключён).
 #[derive(Default)]
 pub struct PickCache {
-    entries: HashMap<String, (Weak<Model>, Arc<ModelBvh>)>,
+    entries: HashMap<(String, usize), (Weak<Model>, Arc<ModelBvh>)>,
 }
 
 impl PickCache {
@@ -351,16 +359,17 @@ impl PickCache {
         self.entries.clear();
     }
 
-    fn get_or_build(&mut self, key: &str, model: &Arc<Model>) -> Arc<ModelBvh> {
-        if let Some((weak, bvh)) = self.entries.get(key)
+    fn get_or_build(&mut self, key: (&str, usize), model: &Arc<Model>) -> Arc<ModelBvh> {
+        let key = (key.0.to_owned(), key.1);
+        if let Some((weak, bvh)) = self.entries.get(&key)
             && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(model))
         {
             return bvh.clone();
         }
         self.entries.retain(|_, (weak, _)| weak.strong_count() > 0);
-        let bvh = Arc::new(ModelBvh::new(model));
+        let bvh = Arc::new(ModelBvh::new(model, key.1));
         self.entries
-            .insert(key.to_owned(), (Arc::downgrade(model), bvh.clone()));
+            .insert(key, (Arc::downgrade(model), bvh.clone()));
         bvh
     }
 }
@@ -427,10 +436,37 @@ mod tests {
 
     fn model(meshes: Vec<ModelMesh>) -> Model {
         Model {
+            lods: Vec::new(),
             meshes,
             textures: Vec::new(),
             skeleton: None,
             animations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn picking_uses_the_drawn_stream_under_the_same_model_path() {
+        let near = [A.to_array(), B.to_array(), C.to_array()];
+        let far = near.map(|[x, y, _]| [x, y, -2.]);
+        let mut source = model(vec![mesh(&[near, far].concat(), vec![0, 1, 2, 3, 4, 5])]);
+        source.lods.push(engine_assets::ModelLod {
+            screen_size: 0.1,
+            parts: vec![vec![3, 4, 5]],
+        });
+        let source = Arc::new(source);
+        let mut cache = PickCache::default();
+        for (level, distance) in [(0, 5.), (1, 7.), (0, 5.)] {
+            assert_eq!(
+                ray_model_part_cached(
+                    &mut cache,
+                    ("hero", level),
+                    &source,
+                    ray(5., 0.),
+                    Mat4::IDENTITY,
+                    |_, _| true
+                ),
+                Some((distance, 0))
+            );
         }
     }
 
@@ -447,7 +483,7 @@ mod tests {
         assert_eq!(
             ray_model_part_cached(
                 &mut PickCache::default(),
-                "parts",
+                ("parts", 0),
                 &model,
                 ray(5.0, 0.0),
                 Mat4::IDENTITY,
@@ -468,7 +504,7 @@ mod tests {
         for (depth, expected) in [(5.0, 0), (9.0, 4), (20.0, 7)] {
             let hit = ray_model_part_cached(
                 &mut cache,
-                "layers",
+                ("layers", 0),
                 &model,
                 ray(5.0, 0.0),
                 Mat4::IDENTITY,
@@ -683,7 +719,11 @@ mod tests {
             );
         }
         assert_eq!(
-            ModelBvh::new(&model(Vec::new())).raycast(ray.origin, ray.direction, WORLD_DET_EPSILON),
+            ModelBvh::new(&model(Vec::new()), 0).raycast(
+                ray.origin,
+                ray.direction,
+                WORLD_DET_EPSILON
+            ),
             None
         );
     }
@@ -728,8 +768,8 @@ mod tests {
     fn cache_reuses_bvh_for_the_same_model_arc() {
         let model = Arc::new(triangle_model());
         let mut cache = PickCache::default();
-        let first = cache.get_or_build("tri", &model);
-        let second = cache.get_or_build("tri", &model);
+        let first = cache.get_or_build(("tri", 0), &model);
+        let second = cache.get_or_build(("tri", 0), &model);
         assert!(Arc::ptr_eq(&first, &second));
     }
 
@@ -737,7 +777,7 @@ mod tests {
     fn reloaded_model_under_same_key_rebuilds_bvh() {
         let old = Arc::new(triangle_model());
         let mut cache = PickCache::default();
-        let before = cache.get_or_build("tri", &old);
+        let before = cache.get_or_build(("tri", 0), &old);
         let ray = ray(5.0, 0.0);
         assert_eq!(
             ray_model_cached(&mut cache, "tri", &old, ray, Mat4::IDENTITY),
@@ -745,7 +785,7 @@ mod tests {
         );
 
         let new = Arc::new(triangle_at(-2.0));
-        let after = cache.get_or_build("tri", &new);
+        let after = cache.get_or_build(("tri", 0), &new);
         assert!(!Arc::ptr_eq(&before, &after));
         assert_eq!(
             ray_model_cached(&mut cache, "tri", &new, ray, Mat4::IDENTITY),
@@ -757,12 +797,12 @@ mod tests {
     fn cache_drops_entries_of_released_models_on_insert() {
         let mut cache = PickCache::default();
         let released = Arc::new(triangle_model());
-        cache.get_or_build("released", &released);
+        cache.get_or_build(("released", 0), &released);
         drop(released);
 
         let kept = Arc::new(triangle_at(-1.0));
-        cache.get_or_build("kept", &kept);
+        cache.get_or_build(("kept", 0), &kept);
         assert_eq!(cache.entries.len(), 1);
-        assert!(cache.entries.contains_key("kept"));
+        assert!(cache.entries.contains_key(&("kept".to_owned(), 0)));
     }
 }

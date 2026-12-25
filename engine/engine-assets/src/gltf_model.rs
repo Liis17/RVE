@@ -113,6 +113,7 @@ pub(crate) fn prepare(
             .collect()
     });
     Ok(PreparedModel {
+        lods: Vec::new(),
         texture_references: textures.references,
         meshes: (!meshes.is_empty()).then_some(meshes),
         skeleton: skeleton.map(|builder| builder.skeleton),

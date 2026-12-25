@@ -38,6 +38,7 @@ RVE — workspace игрового движка на Rust. `engine-runtime` со
 | rfd 0.17.2 | Системные диалоги выбора файлов и папок редактора | `editor/src/app.rs` |
 | tiny_http 0.12.0 | Синхронный HTTP-сервер локального MCP на `127.0.0.1` без tokio | `engine/engine-mcp/Cargo.toml`, `engine/engine-mcp/src/http.rs` |
 | base64 0.23.1 | Кодирование PNG в ответах MCP-инструментов | `engine/engine-mcp/src/tools.rs` |
+| meshopt 0.7.0 | Генерация встроенных уровней LOD при импорте FBX и glTF | `engine/engine-assets/src/auto_lod.rs` |
 | gltf 1.4.1 | Разбор и проверка JSON glTF 2.0 при feature `engine-assets/gltf` | `engine/engine-assets/src/gltf_model.rs` |
 | zune-jpeg 0.5.15 | Декодирование JPEG изображений glTF при feature `engine-assets/gltf` | `engine/engine-assets/src/gltf_model.rs` |
 | ufbx 0.11.5 | FBX-разбор при feature `engine-assets/fbx`; C-библиотека собирается через `cc` | `engine/engine-assets/Cargo.toml`, `engine/engine-assets/src/lib.rs` |
