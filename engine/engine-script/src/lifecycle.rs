@@ -339,6 +339,38 @@ impl Lifecycle {
         }
     }
 
+    /// Учитывает обычное удаление объектов: соединение с ними потеряно окончательно, и откат другого
+    /// spawn не должен вернуть то, что было до него. Более поздние замены владельца остаются.
+    pub(crate) fn joint_targets_destroyed(&mut self, removed: &[ObjectHandle]) {
+        if self.replaced_joints.is_empty() {
+            return;
+        }
+        let removed: HashSet<ObjectHandle> = removed.iter().copied().collect();
+        // От новых к старым: `settled` — владельцы, чьи более ранние записи уже недействительны.
+        let mut settled = HashSet::new();
+        let mut kept = Vec::new();
+        for mut replaced in std::mem::take(&mut self.replaced_joints).into_iter().rev() {
+            if settled.contains(&replaced.owner) {
+                continue;
+            }
+            if removed.contains(&replaced.target) {
+                settled.insert(replaced.owner);
+                continue;
+            }
+            let previous = replaced.previous.as_ref();
+            if previous
+                .and_then(|(_, connected)| *connected)
+                .is_some_and(|connected| removed.contains(&connected))
+            {
+                replaced.previous = None;
+                settled.insert(replaced.owner);
+            }
+            kept.push(replaced);
+        }
+        kept.reverse();
+        self.replaced_joints = kept;
+    }
+
     /// После отката spawn возвращает владельцам последнее соединение, участники которого живы.
     /// Владелец, чьё текущее соединение ведёт к живому объекту, не меняется.
     pub(crate) fn restore_joints(&mut self, world: &mut World) {

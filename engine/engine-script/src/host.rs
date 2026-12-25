@@ -1374,6 +1374,7 @@ impl ScriptHost {
         self.rename_script_sources(&previous_name, scene_name);
         {
             let mut lifecycle = self.lifecycle.borrow_mut();
+            lifecycle.joint_targets_destroyed(&replacement.removed);
             lifecycle
                 .changes
                 .despawned
@@ -4234,11 +4235,9 @@ impl ScriptHost {
             return;
         }
         if let Some(removed) = self.remove_subtrees(world, &accepted, time) {
-            self.lifecycle
-                .borrow_mut()
-                .changes
-                .despawned
-                .extend(removed);
+            let mut lifecycle = self.lifecycle.borrow_mut();
+            lifecycle.joint_targets_destroyed(&removed);
+            lifecycle.changes.despawned.extend(removed);
         }
     }
 

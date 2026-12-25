@@ -661,7 +661,10 @@ fn joint_after_revert(script: &str, reverted: &[&str]) -> Option<(JointType, Opt
     let mut world = world(&pair_scene(
         "[objects.joint]\nkind = \"ball_socket\"\nconnected = \"arm\"\n",
     ));
-    let text = format!("[[objects]]\nid = \"root\"\n{DYNAMIC}");
+    let text = format!(
+        "[[objects]]\nid = \"root\"\n{DYNAMIC}\
+[[objects]]\nid = \"hook\"\nparent = \"root\"\n[objects.collider]\n"
+    );
     let mut host = prefab_host(&world, script, Some(&text));
     host.update(&mut world, DT, ScriptTime::default());
     assert_eq!(event_messages(&mut host), Vec::<String>::new());
@@ -752,4 +755,61 @@ fn chained_replacements_fall_back_to_the_newest_living_target() {
     assert_eq!(joint_after_revert(&chain, &["x"]), to_y);
     assert_eq!(joint_after_revert(&chain, &["x", "y"]), original);
     assert_eq!(joint_after_revert(&chain, &["y", "x"]), original);
+}
+
+#[test]
+fn a_foreign_revert_does_not_undo_the_destruction_of_the_joint_target() {
+    let to_x = "assert(self.object:set_joint({ connected = spawn(\"x\") }))";
+    let destroy_x = "assert(rve.destroy(rve.find(\"x\")))";
+    // Скрипт сам удалил цель, поэтому отказ `y` прежнее соединение не возвращает.
+    let foreign = revert_script(to_x, &format!("{destroy_x} spawn(\"y\")"));
+    assert_eq!(joint_after_revert(&foreign, &["y"]), None);
+    // То же для звена цепочки: до соединения с `y` у владельца уже ничего бы не осталось.
+    let chain = revert_script(
+        to_x,
+        &format!("{destroy_x} assert(self.object:set_joint({{ connected = spawn(\"y\") }}))"),
+    );
+    assert_eq!(
+        joint_after_revert(&chain, &[]),
+        Some((JointType::Fixed, Some("y".to_owned())))
+    );
+    assert_eq!(joint_after_revert(&chain, &["y"]), None);
+    // Цель удалена вместе с поддеревом.
+    let subtree = revert_script(
+        "spawn(\"x\")",
+        &format!(
+            "assert(self.object:set_joint({{ connected = rve.find(\"x.hook\") }})) \
+             {destroy_x} spawn(\"y\")"
+        ),
+    );
+    assert_eq!(joint_after_revert(&subtree, &["y"]), None);
+    // Более поздняя запись переживает и удаление, и чужой откат.
+    let newer = revert_script(
+        to_x,
+        &format!(
+            "{destroy_x} spawn(\"y\") \
+             assert(self.object:set_joint({{ kind = \"hinge\", connected = rve.find(\"arm\") }}))"
+        ),
+    );
+    assert_eq!(
+        joint_after_revert(&newer, &["y"]),
+        Some((JointType::Hinge, Some("arm".to_owned())))
+    );
+}
+
+#[test]
+fn destroying_an_unrelated_object_keeps_the_rollback_of_a_rejected_target() {
+    let original = Some((JointType::BallSocket, Some("arm".to_owned())));
+    let unrelated = revert_script(
+        "spawn(\"z\") assert(self.object:set_joint({ connected = spawn(\"x\") }))",
+        "assert(rve.destroy(rve.find(\"z\"))) spawn(\"y\")",
+    );
+    assert_eq!(joint_after_revert(&unrelated, &["x"]), original);
+    assert_eq!(joint_after_revert(&unrelated, &["x", "y"]), original);
+    assert_eq!(joint_after_revert(&unrelated, &["y", "x"]), original);
+    let subtree = revert_script(
+        "spawn(\"x\")",
+        "assert(self.object:set_joint({ connected = rve.find(\"x.hook\") }))",
+    );
+    assert_eq!(joint_after_revert(&subtree, &["x"]), original);
 }
