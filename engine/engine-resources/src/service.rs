@@ -241,6 +241,9 @@ impl Drop for ResourceSystem {
 /// Cloneable, nonblocking entry point for resource access.
 #[derive(Clone)]
 pub struct ResourceHandle {
+    cancel: Option<std::sync::Weak<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(feature = "test-hooks")]
+    hook: Option<JobHook>,
     inner: Arc<HandleInner>,
 }
 
@@ -253,7 +256,25 @@ impl std::fmt::Debug for ResourceHandle {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+type JobHook = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
 impl ResourceHandle {
+    /// Check cancellation before enqueue and during synchronous waits. The caller owns
+    /// the scope: handles retained by a loaded scene outlive its preparation callback.
+    pub fn interruptible(&self, cancel: &Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        Self {
+            cancel: Some(Arc::downgrade(cancel)),
+            ..self.clone()
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn with_job_hook(mut self, hook: JobHook) -> Self {
+        self.hook = Some(hook);
+        self
+    }
+
     /// The configured resource root, used by consumers that also expose a root API.
     pub fn root(&self) -> &Path {
         &self.inner.root
@@ -313,6 +334,10 @@ impl ResourceHandle {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(ResourceError::Stopped);
         }
+        let cancel = self.cancel.as_ref().and_then(std::sync::Weak::upgrade);
+        if cancel.as_ref().is_some_and(|check| check()) {
+            return Err(ResourceError::Cancelled);
+        }
         let path = VirtualPath::parse(path).map_err(ResourceError::InvalidPath)?;
         let _enqueue = self.inner.gate.try_enter()?;
         if self.inner.stopped.load(Ordering::Acquire) {
@@ -328,6 +353,8 @@ impl ResourceHandle {
         });
         let (response_tx, response_rx) = flume::bounded(1);
         let job = Job {
+            #[cfg(feature = "test-hooks")]
+            hook: self.hook.clone(),
             path,
             operation,
             control: Arc::clone(&control),
@@ -351,6 +378,7 @@ impl ResourceHandle {
         };
         match sent {
             Ok(()) if !self.inner.stopped.load(Ordering::Acquire) => Ok(ResourceRequest {
+                cancel,
                 response: response_rx,
                 admission: Some(admission),
                 control,
@@ -383,6 +411,7 @@ impl ResourceHandle {
 /// One submitted operation. Dropping it cancels work that has not completed.
 #[must_use = "dropping a request cancels it; receive it, poll it, or explicitly wait for it"]
 pub struct ResourceRequest<T> {
+    cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     response: Receiver<Response>,
     admission: Option<AdmissionPermit>,
     control: Arc<JobControl>,
@@ -425,7 +454,20 @@ impl<T> ResourceRequest<T> {
         if self.completed {
             return Err(ResourceError::RequestCompleted);
         }
-        let response = self.response.recv().map_err(|_| self.closed_error())?;
+        let response = if let Some(cancel) = &self.cancel {
+            loop {
+                if cancel() {
+                    return Err(ResourceError::Cancelled);
+                }
+                match self.response.recv_timeout(Duration::from_millis(10)) {
+                    Ok(response) => break response,
+                    Err(flume::RecvTimeoutError::Timeout) => continue,
+                    Err(flume::RecvTimeoutError::Disconnected) => return Err(self.closed_error()),
+                }
+            }
+        } else {
+            self.response.recv().map_err(|_| self.closed_error())?
+        };
         self.finish_response(response)
     }
 
@@ -496,6 +538,8 @@ enum Operation {
 }
 
 struct Job {
+    #[cfg(feature = "test-hooks")]
+    hook: Option<JobHook>,
     path: VirtualPath,
     operation: Operation,
     control: Arc<JobControl>,
@@ -865,6 +909,9 @@ fn start_inner(
     match ready_rx.recv() {
         Ok(Ok(packed)) => {
             let handle = ResourceHandle {
+                cancel: None,
+                #[cfg(feature = "test-hooks")]
+                hook: None,
                 inner: Arc::new(HandleInner {
                     root: config.root,
                     packed,
@@ -1207,6 +1254,10 @@ fn worker_loop(jobs: Receiver<Job>, backend: Backend, failure: &WorkerFailureCon
             panic!("injected resource worker panic");
         }
         let started = Instant::now();
+        #[cfg(feature = "test-hooks")]
+        if let Some(hook) = &job.hook {
+            hook(job.path.as_str(), matches!(job.operation, Operation::Stat));
+        }
         let result = catch_unwind(AssertUnwindSafe(|| execute_job(&job, &backend)));
         job.stats.read.record(started.elapsed());
         match result {

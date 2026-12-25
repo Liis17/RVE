@@ -42,6 +42,9 @@ pub(super) fn load(
     };
     let cached = read(&path)
         .and_then(|bytes| TerrainFar::decode(&bytes).map_err(|e| format!("{path}: {e}")));
+    if interrupted() {
+        return Err(LoadError::Interrupted);
+    }
     let far = resolve(desc, &sizes, cached, resources.is_packed(), |coord| {
         if interrupted() {
             return Err(LoadError::Interrupted);
