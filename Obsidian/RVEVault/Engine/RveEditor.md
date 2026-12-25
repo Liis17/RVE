@@ -4,6 +4,8 @@ Parent: [[Index]]
 
 Tree Generator открывает [[Engine/EngineTree]] из Project в отдельном окне. `editor/src/tree_edit.rs` ведёт историю и конфликт с диском, запускает фоновую сборку актуальных параметров. `editor/src/viewport/tree_preview.rs` показывает модель в отдельном viewport с локальным ветром и листопадом из [[Engine/EngineTree]]. Save обновляет сцену, Place in Scene создаёт объект через историю сцены.
 
+Для встроенных уровней LOD редактор отслеживает создание, изменение и удаление `<модель>.lod.toml`. Picking панели Scene использует последний нарисованный уровень и хранит BVH по паре пути и номера уровня.
+
 ## Назначение
 
 `rve-editor` (`editor/`) — нативное приложение в стиле Unity для правки сцен проекта: одно окно с меню и строкой инструментов и встраиваемыми панелями Scene, Game, Hierarchy, Inspector, Project и Console. Интерфейс строится на egui, панели — на egui_dock, отрисовка идёт через [[Engine/EngineRender]]. Общий UI bridge и developer console переиспользуются из `engine-ui`; `engine-render` не знает об egui и winit, [[Engine/EngineWindow]] только пробрасывает события.
@@ -710,6 +712,10 @@ The import is not modal: the scene stays editable, but Generate All and Apply ar
 After the write one Undo entry sets `[geo].path`. With heights it also sets `base_height` to the lowest height of the area, makes the area the base and applies the weak erosion preset under the rule above; an OSM-only file keeps the base. If the scene registry, terrain slot or generator settings changed meanwhile, or Play is running, the file stays and the settings are left alone with a message. The window reports filled heights, skipped objects and objects per class, and with OSM data the attribution line.
 
 MCP `terrain_geo_import` uses the same job and checks: a terrain `path` or `object`, absolute `files` and `osm`, optional `center` (default: center of the height files) and `size_km`, `output` inside Assets and `overwrite`. It returns a job id; `terrain_generate_status` shows the import in `geo_import` with state, progress, error, report, `settings_error` and attribution, and `terrain_generate_cancel` cancels it.
+
+## Подгрузка чанков в Play
+
+`editor/src/terrain_edit.rs` сохраняет [[Engine/EngineTerrain#Дальние данные тирейна|дальние данные]] в общей транзакции с манифестом и чанками. Inspector и MCP поддерживают `stream_distance`. Расстояние применяется в [[Engine/EngineRuntime#Тирейн сцены|Play отдельным процессом]]. Редактор и встроенный Play работают со всеми чанками.
 
 ## Навигационная сетка
 

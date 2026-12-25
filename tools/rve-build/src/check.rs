@@ -315,7 +315,7 @@ mod tests {
 
         let summary = check_project(root.path()).unwrap();
         assert!(summary.to_string().contains("ресурсов 4"));
-        assert!(summary.to_string().contains("архив scene-main: ресурсов 3"));
+        assert!(summary.to_string().contains("архив scene-main: ресурсов 4"));
     }
 
     #[test]

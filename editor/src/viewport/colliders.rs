@@ -888,6 +888,7 @@ shape = { kind = "line", start = [0.0, 0.0, 0.0], end = [0.0, 1.0, 0.0] }
             })
             .collect();
         Arc::new(Model {
+            lods: Vec::new(),
             meshes: vec![ModelMesh {
                 vertices,
                 indices: Vec::new(),

@@ -572,6 +572,9 @@ impl RenderBackend for VulkanBackend {
         height: u32,
     ) -> Result<FrameOutcome, String> {
         self.queue_screenshots();
+        if let Some(output) = &snapshot.terrain_output {
+            output.publish(&mut self.renderer, &self.scene_terrains)?;
+        }
         self.renderer.set_latency_frame(snapshot.sequence);
         let (light, shadow_cascades, environment) = self.frame_lighting(snapshot, width, height)?;
         let particle_step = particle_step(snapshot.sim_time, self.last_submitted_sim_time);

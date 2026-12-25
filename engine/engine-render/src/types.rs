@@ -241,6 +241,8 @@ pub struct DrawCommand {
     pub previous_model: Option<[[f32; 4]; 4]>,
     /// Selected mesh LOD; zero is the highest detail level.
     pub lod_level: u8,
+    /// Index stream within the mesh. Manual model switches always use stream zero.
+    pub mesh_lod: u8,
     /// Попадает ли меш в shadow map; на получение тени не влияет.
     pub casts_shadow: bool,
     /// Экземпляр skinning меша и палитра кадра; `None` для статического меша.

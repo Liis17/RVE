@@ -2,12 +2,12 @@
 
 use engine_render::{Renderer, TerrainFrame, TerrainId, TerrainVariationProjections};
 use engine_scene_render::{
-    TerrainChunkBuffers, TerrainImage, TerrainLayerImages, terrain_chunk_data, terrain_layer_maps,
-    terrain_publish_group, terrain_render_desc,
+    TerrainChunkBuffers, TerrainImage, TerrainLayerImages, terrain_chunk_data,
+    terrain_far_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_render_desc,
 };
 use engine_terrain::{
-    CHUNK_CELLS, ChunkCoord, DEFAULT_HEIGHT_STEP, GridRect, Terrain, TerrainDesc, TerrainLayer,
-    TerrainRenderSettings, TerrainTileVariation,
+    CHUNK_CELLS, ChunkCoord, DEFAULT_HEIGHT_STEP, GridRect, Terrain, TerrainDesc, TerrainFar,
+    TerrainFarBuilder, TerrainLayer, TerrainRenderSettings, TerrainTileVariation,
 };
 
 const FIRST_CHUNK: i32 = -1;
@@ -44,6 +44,29 @@ impl TerrainTiling {
     }
 }
 
+/// Which chunks are drawn from the far data; compares a streamed terrain with the full one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerrainFarMode {
+    /// No full chunk is published.
+    All,
+    /// Full and far chunks alternate like squares of a chessboard.
+    Mixed,
+}
+
+impl TerrainFarMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "all" => Some(Self::All),
+            "mixed" => Some(Self::Mixed),
+            _ => None,
+        }
+    }
+
+    fn publishes(self, coord: ChunkCoord) -> bool {
+        self == Self::Mixed && (coord.x + coord.z) % 2 == 0
+    }
+}
+
 struct LayerPixels {
     albedo: Vec<u8>,
     normal: Vec<u8>,
@@ -62,6 +85,7 @@ struct TerrainUpdate {
 pub struct TerrainShowcase {
     terrain: Terrain,
     layers: Vec<LayerPixels>,
+    far: Option<TerrainFarMode>,
     resource: Option<TerrainId>,
     replaced: bool,
     removed_corner: bool,
@@ -71,6 +95,7 @@ impl TerrainShowcase {
     pub fn new(
         tiling: TerrainTiling,
         variation_projections: TerrainVariationProjections,
+        far: Option<TerrainFarMode>,
     ) -> Result<Self, String> {
         let layers = make_layers(tiling);
         let mut desc = TerrainDesc::new(
@@ -122,6 +147,7 @@ impl TerrainShowcase {
         Ok(Self {
             terrain,
             layers,
+            far,
             resource: None,
             replaced: false,
             removed_corner: false,
@@ -165,19 +191,27 @@ impl TerrainShowcase {
             eprintln!("terrain warning: {warning}");
         }
         let id = {
+            let far = self.far.map(|_| far_data(&self.terrain)).transpose()?;
+            let far_chunks = far
+                .as_ref()
+                .map(|far| terrain_far_chunk_data(self.terrain.desc(), far))
+                .transpose()?
+                .unwrap_or_default();
             let mut layer_descs = Vec::new();
-            let desc = terrain_render_desc(
+            let mut desc = terrain_render_desc(
                 self.terrain.desc(),
                 &layer_maps,
                 TERRAIN_RESOURCE_CHUNK_CAPACITY,
                 &mut layer_descs,
             )?;
+            desc.far_chunks = &far_chunks;
             renderer
                 .create_terrain(&desc)
                 .map_err(|error| format!("terrain resource creation failed: {error}"))?
         };
         self.resource = Some(id);
-        let coordinates = all_chunk_coordinates(&self.terrain);
+        let mut coordinates = all_chunk_coordinates(&self.terrain);
+        coordinates.retain(|coord| self.far.is_none_or(|mode| mode.publishes(*coord)));
         let uploads = self.build_uploads(&coordinates)?;
         let group = uploads
             .iter()
@@ -269,6 +303,15 @@ impl TerrainShowcase {
             .map(|coord| terrain_chunk_data(&self.terrain, *coord))
             .collect()
     }
+}
+
+fn far_data(terrain: &Terrain) -> Result<TerrainFar, String> {
+    let mut builder = TerrainFarBuilder::new(terrain.desc());
+    for (_, chunk) in terrain.chunks() {
+        // The length of a chunk file matters only for data read from disk.
+        builder.add(chunk, 0).map_err(|error| error.to_string())?;
+    }
+    builder.finish().map_err(|error| error.to_string())
 }
 
 fn publish_update(
@@ -555,9 +598,9 @@ fn cube_transforms(revision: f64) -> Vec<glam::Mat4> {
 mod tests {
     use super::{
         ARROW_LAYER, CORNER_REMOVAL_SECONDS, INITIAL_REPLACEMENT_SECONDS, REPLACED_CHUNKS,
-        REPLACEMENT_REVISION, TERRAIN_RESOURCE_CHUNK_CAPACITY, TEXTURE_SIZE, TerrainShowcase,
-        TerrainTiling, TerrainVariationProjections, all_chunk_coordinates, height_meters,
-        make_layers,
+        REPLACEMENT_REVISION, TERRAIN_RESOURCE_CHUNK_CAPACITY, TEXTURE_SIZE, TerrainFarMode,
+        TerrainShowcase, TerrainTiling, TerrainVariationProjections, all_chunk_coordinates,
+        far_data, height_meters, make_layers,
     };
     use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain, TerrainTileVariation};
 
@@ -582,8 +625,12 @@ mod tests {
     fn procedural_terrain_paints_five_large_regions_and_steep_slopes() {
         let at_seam = height_meters(0.0, 0.0, 0.0);
         assert!(at_seam > height_meters(64.0, 64.0, 0.0));
-        let showcase =
-            TerrainShowcase::new(TerrainTiling::Voronoi, TerrainVariationProjections::All).unwrap();
+        let showcase = TerrainShowcase::new(
+            TerrainTiling::Voronoi,
+            TerrainVariationProjections::All,
+            None,
+        )
+        .unwrap();
         assert_eq!(showcase.layers.len(), 5);
         assert!(showcase.layers[0].height.is_none());
         assert!(
@@ -678,6 +725,25 @@ mod tests {
     }
 
     #[test]
+    fn far_modes_select_the_published_chunks() {
+        let showcase = TerrainShowcase::new(
+            TerrainTiling::Plain,
+            TerrainVariationProjections::All,
+            Some(TerrainFarMode::Mixed),
+        )
+        .unwrap();
+        let count = |mode: TerrainFarMode| {
+            all_chunk_coordinates(&showcase.terrain)
+                .into_iter()
+                .filter(|coord| mode.publishes(*coord))
+                .count()
+        };
+        assert_eq!(count(TerrainFarMode::All), 0);
+        assert_eq!(count(TerrainFarMode::Mixed), 5);
+        assert_eq!(far_data(&showcase.terrain).unwrap().chunks().len(), 9);
+    }
+
+    #[test]
     fn replacement_seeds_are_exactly_the_chunks_whose_heights_change() {
         let changed = (-1..=1)
             .flat_map(|z| (-1..=1).map(move |x| [x, z]))
@@ -688,8 +754,12 @@ mod tests {
 
     #[test]
     fn replacement_group_holds_every_changed_chunk_and_its_neighbors() {
-        let mut showcase =
-            TerrainShowcase::new(TerrainTiling::Voronoi, TerrainVariationProjections::All).unwrap();
+        let mut showcase = TerrainShowcase::new(
+            TerrainTiling::Voronoi,
+            TerrainVariationProjections::All,
+            None,
+        )
+        .unwrap();
         let updates = showcase.due_updates(INITIAL_REPLACEMENT_SECONDS).unwrap();
         let [replacement] = updates.as_slice() else {
             panic!("expected one replacement publication");
@@ -716,8 +786,12 @@ mod tests {
 
     #[test]
     fn replacement_and_corner_removal_in_one_advance_fit_the_chunk_capacity() {
-        let mut showcase =
-            TerrainShowcase::new(TerrainTiling::Voronoi, TerrainVariationProjections::All).unwrap();
+        let mut showcase = TerrainShowcase::new(
+            TerrainTiling::Voronoi,
+            TerrainVariationProjections::All,
+            None,
+        )
+        .unwrap();
         let initial = all_chunk_coordinates(&showcase.terrain).len();
         // A slow frame or a minimised window can make both steps due in the same call.
         let updates = showcase.due_updates(CORNER_REMOVAL_SECONDS + 1.0).unwrap();
@@ -735,8 +809,12 @@ mod tests {
 
     #[test]
     fn occlusion_cubes_stay_on_the_ground_after_the_replacement() {
-        let mut showcase =
-            TerrainShowcase::new(TerrainTiling::Voronoi, TerrainVariationProjections::All).unwrap();
+        let mut showcase = TerrainShowcase::new(
+            TerrainTiling::Voronoi,
+            TerrainVariationProjections::All,
+            None,
+        )
+        .unwrap();
         let before = showcase.occlusion_cubes();
         showcase.due_updates(INITIAL_REPLACEMENT_SECONDS).unwrap();
         let after = showcase.occlusion_cubes();

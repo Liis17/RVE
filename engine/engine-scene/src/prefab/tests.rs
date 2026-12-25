@@ -1225,6 +1225,7 @@ fn spawn_check_rejects_a_terrain_component() {
             casts_shadow: true,
             collides: true,
             physics_material: None,
+            stream_distance: None,
             resolved_material: None,
         }),
         ..SceneObject::default()

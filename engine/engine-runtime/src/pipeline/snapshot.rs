@@ -153,6 +153,16 @@ pub(crate) fn make_snapshot(
         ) else {
             continue;
         };
+        let mesh_lod = source.map_or(0, |m| {
+            lod.select_embedded(
+                world,
+                instance.object,
+                m.sphere,
+                camera_position,
+                fov_narrow,
+                &m.lod_thresholds,
+            )
+        });
         if !leaf_collisions
             && source.is_some_and(|model| {
                 model
@@ -193,7 +203,8 @@ pub(crate) fn make_snapshot(
                 material: Some(*material),
                 model,
                 previous_model: None,
-                lod_level,
+                mesh_lod,
+                lod_level: lod_level.max(mesh_lod),
                 casts_shadow: true,
                 skin,
             });
@@ -244,6 +255,7 @@ pub(crate) fn make_snapshot(
         draws,
         particles,
         fog_volumes,
+        terrain_output: None,
         terrains,
         leaf_obstacles: if leaf_collisions {
             engine_scene_render::leaves::obstacles(world)

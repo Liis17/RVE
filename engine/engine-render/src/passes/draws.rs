@@ -113,7 +113,8 @@ pub(crate) fn record_draws(
                 material_set: material.set(),
                 vertex_buffers,
                 index_buffer: mesh.index_buffer.buffer,
-                index_count: mesh.index_count,
+                index_count: mesh.index_range(draw.mesh_lod).1,
+                index_offset: mesh.index_range(draw.mesh_lod).0,
                 rasterization: draw_rasterization_state(material.double_sided, &draw.model),
                 lod_level: draw.lod_level,
             },
@@ -163,7 +164,7 @@ pub(crate) fn record_draws(
             device.cmd_bind_index_buffer(
                 command_buffer,
                 key.index_buffer,
-                0,
+                key.index_offset,
                 vk::IndexType::UINT32,
             );
             device.cmd_push_constants(
@@ -220,6 +221,7 @@ pub(crate) struct SceneDrawKey {
     pub(crate) vertex_buffers: [vk::Buffer; 2],
     pub(crate) index_buffer: vk::Buffer,
     pub(crate) index_count: u32,
+    pub(crate) index_offset: u64,
     pub(crate) rasterization: (vk::CullModeFlags, vk::FrontFace),
     pub(crate) lod_level: u8,
 }
@@ -234,6 +236,7 @@ pub(crate) struct ShadowDrawKey {
     pub(crate) tree_buffer: Option<vk::Buffer>,
     pub(crate) index_buffer: vk::Buffer,
     pub(crate) index_count: u32,
+    pub(crate) index_offset: u64,
     pub(crate) rasterization: (vk::CullModeFlags, vk::FrontFace),
 }
 
@@ -733,7 +736,8 @@ pub(crate) fn record_shadow_draws(
                 vertex_buffer,
                 tree_buffer,
                 index_buffer: mesh.index_buffer.buffer,
-                index_count: mesh.index_count,
+                index_count: mesh.index_range(draw.mesh_lod).1,
+                index_offset: mesh.index_range(draw.mesh_lod).0,
                 rasterization: draw_rasterization_state(material.double_sided, &draw.model),
             },
         ))
@@ -797,7 +801,7 @@ pub(crate) fn record_shadow_draws(
             device.cmd_bind_index_buffer(
                 command_buffer,
                 key.index_buffer,
-                0,
+                key.index_offset,
                 vk::IndexType::UINT32,
             );
             device.cmd_draw_indexed(

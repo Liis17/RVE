@@ -114,6 +114,7 @@ mod tests {
         let mut leaves = mesh.clone();
         leaves.material.alpha_mode = ModelAlphaMode::Mask { cutoff: 0.5 };
         Model {
+            lods: Vec::new(),
             meshes: vec![mesh, leaves],
             textures: vec![],
             skeleton: None,

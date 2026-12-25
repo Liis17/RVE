@@ -38,6 +38,7 @@ RVE — workspace игрового движка на Rust. `engine-runtime` со
 | rfd 0.17.2 | Системные диалоги выбора файлов и папок редактора | `editor/src/app.rs` |
 | tiny_http 0.12.0 | Синхронный HTTP-сервер локального MCP на `127.0.0.1` без tokio | `engine/engine-mcp/Cargo.toml`, `engine/engine-mcp/src/http.rs` |
 | base64 0.23.1 | Кодирование PNG в ответах MCP-инструментов | `engine/engine-mcp/src/tools.rs` |
+| meshopt 0.7.0 | Генерация встроенных уровней LOD при импорте FBX и glTF | `engine/engine-assets/src/auto_lod.rs` |
 | gltf 1.4.1 | Разбор и проверка JSON glTF 2.0 при feature `engine-assets/gltf` | `engine/engine-assets/src/gltf_model.rs` |
 | zune-jpeg 0.5.15 | Декодирование JPEG изображений glTF при feature `engine-assets/gltf` | `engine/engine-assets/src/gltf_model.rs` |
 | ufbx 0.11.5 | FBX-разбор при feature `engine-assets/fbx`; C-библиотека собирается через `cc` | `engine/engine-assets/Cargo.toml`, `engine/engine-assets/src/lib.rs` |
@@ -84,7 +85,7 @@ RVE — workspace игрового движка на Rust. `engine-runtime` со
 - [[Engine/EngineAssets]] — пути ресурсов и загрузка FBX/glTF/готовых моделей, PNG и Radiance HDR в память CPU, без зависимости от renderer.
 - [[Engine/EngineScene]] — форматы .rvescene, .rvemat, .rveshader, .camerasettings, .postprocess и .rvephysmat, их проверка и runtime-граф World с множеством камер, per-FBX-part material slots, трансформациями, светом, ресурсами и script-конфигурацией; независимо от renderer и script runtime.
 - [[Engine/EngineNav]] — навигационная сетка: ядро `engine-nav` (heightfield, полигоны, формат `.rvenav`, запросы пути) не зависит от сцены, физики, runtime или renderer; `engine-nav-scene` собирает его вход из статических коллайдеров сцены, считает хеш входов и загружает готовую сетку.
-- [[Engine/EngineTerrain]] — CPU-модель тирейна, формат `.rveterrain` v2 и чанки `.rvetchunk` v1; не зависит от сцены, renderer и физики, потребители — `engine-terrain-gen` (проверка правил генератора), `engine-physics` (heightfield), sandbox, `engine-scene-render`, runtime, `rve-editor` и `rve-build`.
+- [[Engine/EngineTerrain]] — CPU-модель тирейна, формат `.rveterrain` v2, чанки `.rvetchunk` v1 и дальние данные `.rvetfar` v1; не зависит от сцены, renderer и физики, потребители — `engine-terrain-gen` (проверка правил генератора), `engine-physics` (heightfield), `engine-nav-scene`, sandbox, `engine-scene-render`, runtime, `rve-editor` и `rve-build`.
 - [[Engine/EngineTerrainGen]] — CPU-генератор рельефа, эрозия, импорт карты высот, правила слоёв/растительности и формат участка `.rvegeo`; зависит от `engine-terrain`, `engine-files`, serde, toml, png и zstd; потребители — `engine-geo-import` и rve-editor. Runtime и rve-build используют готовые чанки без генератора.
 - [[Engine/EngineGeoImport]] — импорт высот GeoTIFF и объектов OSM с диска в участок `.rvegeo`; зависит от `engine-terrain-gen`, `tiff`, `osmpbf` и `quick-xml`; единственный потребитель — rve-editor.
 - [[Engine/EngineSceneRender]] — CPU-мост компонентов `engine-scene` и данных `engine-terrain` к описаниям ресурсов `engine-render`; потребители — runtime, редактор и sandbox.
@@ -196,7 +197,7 @@ nullable action callbacks в конец ABI host; прежние ABI v3/v4 со�
 
 ### Тирейн
 
-Runtime CPU-preload загружает каждый уникальный `.rveterrain`, проверяет `.save-journal`, декодирует чанки, проверяет швы через `Terrain::from_parts` и пересэмплирует PNG карт слоёв через `engine-scene-render`. Headless выполняет эту загрузку без GPU. На render thread создаётся один ресурс на путь; активные объекты получают общий `TerrainId`, но собственные origin и `casts_shadow`. Ключ ресурса входит в `SceneGpuIds`, чтобы stale upload и смена сцены освобождали его после последнего кадра-владельца.
+Runtime проверяет манифест и журнал сохранения каждого тирейна и готовит карты слоёв. Оконный player использует [[Engine/EngineRuntime#Тирейн сцены|подгрузку чанков]] с дальними данными, включая Play отдельным процессом. Headless загружает все чанки без GPU. Редактор и встроенный Play сохраняют полный набор. На render thread создаётся один ресурс на путь; активные объекты получают общий `TerrainId`, но собственные origin и `casts_shadow`. Ключ ресурса входит в `SceneGpuIds`, чтобы stale upload и смена сцены освобождали его после последнего кадра-владельца.
 
 `engine-terrain` даёт CPU-данные `Terrain`. `engine-scene-render` переводит изменённые чанки в срезы `TerrainChunkData` с рамкой и палитрой и собирает группы для публикации через `set_terrain_chunks` / `remove_terrain_chunks`; renderer меняет слои атомарно. Вызывающий потребитель читает manifest и PNG, создаёт GPU-ресурс, публикует данные и добавляет `TerrainFrame` активных объектов. Выбор CDLOD и проходы описаны в [[Engine/EngineRender]] (раздел «Тирейн»). Граница: `engine-render` не импортирует `engine-terrain`.
 

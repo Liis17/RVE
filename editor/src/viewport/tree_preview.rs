@@ -301,6 +301,7 @@ fn draw(mesh: MeshId, material: MaterialId, casts_shadow: bool) -> DrawCommand {
         material: Some(material),
         model: Mat4::IDENTITY.to_cols_array_2d(),
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow,
         skin: None,

@@ -24,7 +24,7 @@ use engine_render::{
     LocalLightShadow, LocalLightShadowMatrices, Material, MaterialId, MeshId, NormalMipChain,
     ParticleEmitterFrame, ParticleEmitterId, ParticleMeshFrame, ParticleMeshPart, PostProcess,
     ProceduralSky, RenderError, Renderer, SHADOW_MAP_RESOLUTION, ShaderId, SkinBinding, SkinId,
-    SkinVertex, SurfaceLighting, SurfaceShaderSource, TerrainChunkData, TerrainFrame, TerrainId,
+    SurfaceLighting, SurfaceShaderSource, TerrainChunkData, TerrainFrame, TerrainId,
     TextureColorSpace, TextureId, TextureRole, Tonemapper as RenderTonemapper, TreeSurface, Vertex,
     ViewSettings, ViewportId,
 };
@@ -51,9 +51,9 @@ use engine_scene::{ScreenShaderRef, ScreenShaderStage as ScreenShaderStageDoc};
 use engine_scene_render::billboard::{BILLBOARD_SIZE, Billboard};
 use engine_scene_render::{
     ParticleCommandQueue, TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMaps,
-    create_model_mesh, model_alpha_mode, model_tree_surface, model_vertices, particle_emitter_desc,
-    terrain_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_publish_regions,
-    terrain_render_desc,
+    create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
+    particle_emitter_desc, terrain_chunk_data, terrain_layer_maps, terrain_publish_group,
+    terrain_publish_regions, terrain_render_desc,
 };
 use engine_terrain::{ChunkCoord, Terrain};
 use glam::{Mat3, Mat4, Vec3};
@@ -66,6 +66,7 @@ const GRID_HALF_CELLS: f32 = 2000.0;
 const GRID_FADE_END: f32 = 100.0;
 
 pub(super) struct GpuModel {
+    lod_thresholds: Vec<f32>,
     pub(super) bounds: Option<([f32; 3], [f32; 3])>,
     pub(super) meshes: Vec<(MeshId, Material, MaterialId)>,
     textures: Vec<TextureId>,
@@ -2858,7 +2859,9 @@ impl SceneRenderer {
         world
             .objects()
             .iter()
-            .filter(|object| object.lod_group.is_some())
+            .filter(|object| {
+                object.lod_group.is_some() || self.scene_lod.previous_level(object.handle).is_some()
+            })
             .map(|object| {
                 let pick = ScenePickLod {
                     sphere: lod_sphere(&self.models, object),
@@ -3150,6 +3153,7 @@ impl SceneRenderer {
                 material: Some(grid_material),
                 model: model.to_cols_array_2d(),
                 previous_model: None,
+                mesh_lod: 0,
                 lod_level: 0,
                 casts_shadow: false,
                 skin: None,
@@ -3460,6 +3464,7 @@ impl SceneRenderer {
             material: Some(material),
             model: Mat4::IDENTITY.to_cols_array_2d(),
             previous_model: None,
+            mesh_lod: 0,
             lod_level: 0,
             casts_shadow: false,
             skin: None,
@@ -4032,7 +4037,15 @@ fn append_world_draws(
     scene_material_drag: Option<&SceneMaterialDrag>,
 ) -> Result<(), RenderError> {
     let models = resources.models;
-    let sphere = |object: &WorldObject| lod_sphere(models, object);
+    let sphere = |object: &WorldObject| {
+        let thresholds = object
+            .mesh_renderer
+            .as_ref()
+            .and_then(|mesh| models.get(mesh.model.as_str()))
+            .and_then(Option::as_ref)
+            .map_or(&[][..], |m| m.lod_thresholds.as_slice());
+        (lod_sphere(models, object), thresholds)
+    };
     for (instance, level) in visible_mesh_levels(world, frame, camera, lod, sphere) {
         append_object_draws(
             renderer,
@@ -4056,7 +4069,7 @@ fn append_object_draws(
     renderer: &mut Renderer,
     world: &World,
     instance: &MeshInstance,
-    level: usize,
+    (level, mesh_lod): (usize, u8),
     resources: &mut DrawResources<'_>,
     motion_history: &mut MotionHistory,
     draws: &mut Vec<DrawCommand>,
@@ -4197,7 +4210,8 @@ fn append_object_draws(
             material: Some(material_id),
             model: instance.model.to_cols_array_2d(),
             previous_model: motion_history.previous_model(instance.object),
-            lod_level: u8::try_from(level).unwrap_or(u8::MAX),
+            mesh_lod,
+            lod_level: u8::try_from(level).unwrap_or(u8::MAX).max(mesh_lod),
             casts_shadow: true,
             skin,
         });
@@ -4239,7 +4253,7 @@ fn append_particle_parts(
             renderer,
             world,
             &model,
-            0,
+            (0, 0),
             resources,
             &mut MotionHistory::default(),
             &mut draws,
@@ -4277,18 +4291,27 @@ fn visible_mesh_levels<'a>(
     frame: &'a SceneFrame,
     camera: Camera,
     lod: &'a mut LodSelector,
-    sphere: impl Fn(&WorldObject) -> Option<LodSphere> + 'a,
-) -> impl Iterator<Item = (&'a MeshInstance, usize)> + 'a {
+    sphere: impl Fn(&WorldObject) -> (Option<LodSphere>, &'a [f32]) + 'a,
+) -> impl Iterator<Item = (&'a MeshInstance, (usize, u8))> + 'a {
     frame.meshes.iter().filter_map(move |instance| {
         let object = world.object(instance.object)?;
+        let (bounds, thresholds) = sphere(object);
         let level = lod.select(
             world,
             instance.object,
-            sphere(object),
+            bounds,
             camera.position,
             camera.fov_narrow,
         )?;
-        Some((instance, level))
+        let stream = lod.select_embedded(
+            world,
+            instance.object,
+            bounds,
+            camera.position,
+            camera.fov_narrow,
+            thresholds,
+        );
+        Some((instance, (level, stream)))
     })
 }
 
@@ -4694,9 +4717,10 @@ fn key_matches_model(changes: &AssetChanges, key: &str) -> bool {
     if changes.rescan {
         return true;
     }
-    changes
-        .model_paths()
-        .any(|changed| same_virtual_path(changed.as_str(), key))
+    (!crate::assets_fs::is_tree(key) && key_matches_changes(changes, &format!("{key}.lod.toml")))
+        || changes
+            .model_paths()
+            .any(|changed| same_virtual_path(changed.as_str(), key))
         || changes
             .directory_paths
             .iter()
@@ -4728,7 +4752,7 @@ pub(super) fn upload_model(
     let mut meshes = Vec::with_capacity(model.meshes.len());
     let mut materials = Vec::with_capacity(model.meshes.len());
     let upload = (|| {
-        for model_mesh in &model.meshes {
+        for (part, model_mesh) in model.meshes.iter().enumerate() {
             let base = &model_mesh.material;
             let material = Material {
                 base_color: base.base_color,
@@ -4795,15 +4819,7 @@ pub(super) fn upload_model(
             };
             let material_id = renderer.create_material(&material)?;
             materials.push(material_id);
-            let mesh_id = match (&model_mesh.skin, model.skeleton.as_ref()) {
-                (Some(skin), Some(skeleton)) => renderer.create_skinned_mesh(
-                    &model_vertices(model_mesh),
-                    &skin_vertices(skin),
-                    &model_mesh.indices,
-                    skeleton.joints.len() as u32,
-                )?,
-                _ => create_model_mesh(renderer, model_mesh)?,
-            };
+            let mesh_id = create_scene_part(renderer, model, part, true)?;
             meshes.push((mesh_id, material, material_id));
         }
         Ok::<(), RenderError>(())
@@ -4821,6 +4837,7 @@ pub(super) fn upload_model(
         return Err(error);
     }
     Ok(GpuModel {
+        lod_thresholds: model.lods.iter().map(|lod| lod.screen_size).collect(),
         bounds: model.bounds(),
         meshes,
         textures,
@@ -4831,17 +4848,6 @@ pub(super) fn upload_model(
             .map_or(0, |skeleton| skeleton.joints.len() as u32),
         skeleton: model.skeleton.clone(),
     })
-}
-
-fn skin_vertices(skin: &engine_assets::ModelSkin) -> Vec<SkinVertex> {
-    skin.joints
-        .iter()
-        .zip(&skin.weights)
-        .map(|(joints, weights)| SkinVertex {
-            joints: *joints,
-            weights: *weights,
-        })
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5813,6 +5819,28 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_change_retries_only_its_model_even_when_missing_or_pending() {
+        let models = HashMap::from([
+            ("models/a.fbx".to_owned(), None),
+            ("models/b.fbx".to_owned(), Some(())),
+        ]);
+        let changes = AssetChanges {
+            paths: HashSet::from([VirtualPath::parse("/models/a.fbx.lod.toml").unwrap()]),
+            ..AssetChanges::default()
+        };
+        let plan = model_reload_plan(
+            &changes,
+            &models,
+            &HashMap::new(),
+            &HashSet::new(),
+            &["models/a.fbx".to_owned()],
+        );
+        let expected = HashSet::from(["models/a.fbx".to_owned()]);
+        assert_eq!(plan.cached, expected);
+        assert_eq!(plan.pending, expected);
+    }
+
+    #[test]
     fn changed_png_selects_only_models_that_use_it_and_normalizes_slashes() {
         let models = HashMap::from([
             ("/models/a.fbx".to_owned(), Some(())),
@@ -6236,7 +6264,7 @@ distance=10.0
         for panel_eye in [Vec3::new(40.0, 0.0, 0.0), Vec3::new(-40.0, 0.0, 0.0)] {
             let mut lod = LodSelector::default();
             assert!(
-                visible_mesh_levels(&world, &frame, camera(panel_eye), &mut lod, |_| None)
+                visible_mesh_levels(&world, &frame, camera(panel_eye), &mut lod, |_| (None, &[]))
                     .all(|(instance, _)| instance.object != prop)
             );
         }
@@ -6246,11 +6274,11 @@ distance=10.0
             &frame,
             camera(Vec3::new(5.0, 0.0, 0.0)),
             &mut lod,
-            |_| None,
+            |_| (None, &[]),
         )
         .find(|(instance, _)| instance.object == prop)
         .map(|(_, level)| level);
-        assert_eq!(captured, Some(0));
+        assert_eq!(captured, Some((0, 0)));
     }
 
     #[test]

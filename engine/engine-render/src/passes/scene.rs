@@ -984,6 +984,6 @@ pub(crate) fn prepare_occlusion(
         meshes
             .get(draw.mesh.0)?
             .as_ref()
-            .map(|mesh| (mesh.index_count, mesh.bounds))
+            .map(|mesh| (mesh.index_range(draw.mesh_lod).1, mesh.bounds))
     })
 }

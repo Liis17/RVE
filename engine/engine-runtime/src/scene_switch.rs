@@ -330,17 +330,27 @@ fn scene_preparer_loop(loader: SceneLoader, state: Arc<ScenePreparerState>, wake
         while wake_rx.try_recv().is_ok() {}
         let generation = request.generation;
         let path = request.path.clone();
-        let interrupted = || {
-            state.stopping.load(Ordering::Acquire)
-                || state.latest.load(Ordering::Acquire) != generation
-        };
+        // Discard an unclaimed result on the loader thread before building the next scene.
+        let stale = state
+            .result
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(stale);
+        let current = Arc::clone(&state);
+        let interrupted: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            current.stopping.load(Ordering::Acquire)
+                || current.latest.load(Ordering::Acquire) != generation
+        });
         if interrupted() {
             continue;
         }
         // Паника загрузчика становится ошибкой этого поколения: поток не умирает, текущая сцена не
         // меняется, а scripts thread сообщает ошибку через `report_scene_failure`.
         let result = match catch_unwind(AssertUnwindSafe(|| {
-            loader.prepare(&path, &interrupted, Some(&wake_rx))
+            let mut scoped = loader.clone();
+            scoped.resources = loader.resources.interruptible(&interrupted);
+            scoped.prepare(&path, interrupted.as_ref(), Some(&wake_rx))
         })) {
             Ok(result) => result,
             Err(payload) => {
@@ -355,6 +365,7 @@ fn scene_preparer_loop(loader: SceneLoader, state: Arc<ScenePreparerState>, wake
             log::debug!("отброшена устаревшая подготовка сцены {path}");
             continue;
         }
+        drop(interrupted);
         let prepared = match result {
             Ok((scene, geometry)) => ScenePrepared::ready(request, scene, geometry),
             Err(LoadError::Interrupted) => continue,
@@ -714,6 +725,7 @@ impl SceneSwitch {
                 .changes
                 .extend(trial_sync.remove_objects(&replacement.removed));
             trial_spawn.shapes = pending.physics_shapes.clone();
+            trial_sync.start_streamed_terrains(&mut trial_spawn.shapes);
             trial_spawn.add_scene_geometry(pending.physics_geometry.clone());
             trial_spawn
                 .insert_scene_bodies(&mut trial_sync, &trial_world, &replacement.added)
@@ -812,6 +824,7 @@ impl SceneSwitch {
         gpu.color_luts.extend(table.color_luts);
         // Terrain components cannot survive a scene replacement, so the new table owns exactly
         // the terrain resources referenced by the replacement scene.
+        gpu.terrain_streams = table.terrain_streams;
         gpu.terrains = table.terrains;
         gpu.terrain_meshes = table.terrain_meshes;
         gpu.leaf_collision_terrains = table.leaf_collision_terrains;
@@ -2351,6 +2364,139 @@ return Script
             &chunk.encode().unwrap(),
         );
         rig._dir.write_bytes("ground.png", TEST_PNG);
+    }
+
+    #[test]
+    fn terrain_io_is_cancelled_before_the_next_scene_is_prepared() {
+        for (suffix, stat, warm) in [
+            (".rvetchunk", true, false),
+            ("far.rvetfar", false, false),
+            (".rvetchunk", false, false),
+            (".rvetchunk", false, true),
+            ("ground.png", false, false),
+            (".rveterrain", false, false),
+            (".save-journal", true, false),
+        ] {
+            let mut rig = Rig::new();
+            write_terrain(&rig, 0);
+            if warm {
+                let root = rig._dir.root();
+                let manifest =
+                    std::fs::read_to_string(root.join("terrain/ground.rveterrain")).unwrap();
+                let desc = engine_terrain::TerrainDesc::from_toml(&manifest).unwrap();
+                let bytes =
+                    std::fs::read(root.join("terrain/ground.chunks/c_0_0.rvetchunk")).unwrap();
+                let chunk = engine_terrain::TerrainChunk::decode(&bytes, desc.chunks[0]).unwrap();
+                let mut builder = engine_terrain::TerrainFarBuilder::new(&desc);
+                builder.add(&chunk, bytes.len() as u64).unwrap();
+                rig._dir.write_bytes(
+                    "terrain/ground.chunks/far.rvetfar",
+                    &builder.finish().unwrap().encode().unwrap(),
+                );
+            }
+            rig._dir.write("levels/t.rvescene", &terrain_level(1));
+            let system = ResourceSystem::start(ResourceConfig {
+                root: rig._dir.root().to_owned(),
+                worker_count: 2,
+                ..Default::default()
+            })
+            .unwrap();
+            let (entered, waiting) = flume::bounded(1);
+            let (release, gate) = flume::bounded::<()>(1);
+            let handle = system
+                .handle()
+                .with_job_hook(Arc::new(move |path, is_stat| {
+                    if path.ends_with(suffix) && stat == is_stat {
+                        entered.send(()).unwrap();
+                        let _ = gate.recv_timeout(SIGNAL_TIMEOUT);
+                    }
+                }));
+            let mut modules = ModuleHost::new();
+            let preparer = start_scene_preparer(
+                &mut modules,
+                SceneLoader::new(handle, PhysicsSettings::default(), false, true),
+            )
+            .unwrap();
+            preparer.submit(rig.switch.begin("levels/t.rvescene"));
+            waiting.recv_timeout(SIGNAL_TIMEOUT).unwrap();
+            preparer.submit(rig.switch.begin("levels/c.rvescene"));
+            let ready = preparer.wait_ready();
+            drop(release);
+            ready.unwrap_or_else(|_| panic!("blocked on {suffix} stat={stat}"));
+            let c = preparer.take_result().unwrap();
+            assert_eq!(c.path, "levels/c.rvescene");
+            assert!(c.result.is_ok());
+            assert!(modules.shutdown().is_empty());
+        }
+    }
+
+    #[test]
+    fn terrain_switch_releases_superseded_data_before_loading_c() {
+        let mut rig = Rig::new();
+        write_terrain(&rig, 0);
+        for path in [
+            "levels/ta.rvescene",
+            "levels/tb.rvescene",
+            "levels/tc.rvescene",
+        ] {
+            rig._dir.write(path, &terrain_level(1));
+        }
+        let (entered, waiting) = flume::bounded(1);
+        let (release, gate) = flume::bounded::<()>(1);
+        let handle = rig
+            .loader
+            .resources
+            .clone()
+            .with_job_hook(Arc::new(move |path, _| {
+                if path.ends_with("tc.rvescene") {
+                    entered.send(()).unwrap();
+                    let _ = gate.recv_timeout(SIGNAL_TIMEOUT);
+                }
+            }));
+        let mut modules = ModuleHost::new();
+        let preparer = start_scene_preparer(
+            &mut modules,
+            SceneLoader::new(handle, PhysicsSettings::default(), false, true),
+        )
+        .unwrap();
+        let track = |prepared: &ScenePrepared| {
+            let terrain = prepared
+                .result
+                .as_ref()
+                .unwrap()
+                .0
+                .render_assets
+                .terrains
+                .values()
+                .next()
+                .unwrap();
+            let crate::scene::Ground::Streaming(initial) = &terrain.terrain else {
+                panic!()
+            };
+            Arc::downgrade(&initial.source)
+        };
+        preparer.submit(rig.switch.begin("levels/ta.rvescene"));
+        preparer.wait_ready().unwrap();
+        let active = preparer.take_result().unwrap();
+        let a = track(&active);
+        preparer.submit(rig.switch.begin("levels/tb.rvescene"));
+        preparer.wait_ready().unwrap();
+        let b = track(preparer.state.result.lock().unwrap().as_ref().unwrap());
+        assert!(a.strong_count() > 0 && b.strong_count() > 0);
+        preparer.submit(rig.switch.begin("levels/tc.rvescene"));
+        waiting.recv_timeout(SIGNAL_TIMEOUT).unwrap();
+        let live_b = b.strong_count();
+        drop(release);
+        assert_eq!(live_b, 0);
+        preparer.wait_ready().unwrap();
+        let next = preparer.take_result().unwrap();
+        let c = track(&next);
+        assert!(a.strong_count() > 0 && c.strong_count() > 0);
+        drop(active);
+        assert_eq!(a.strong_count(), 0);
+        drop(next);
+        assert_eq!(c.strong_count(), 0);
+        assert!(modules.shutdown().is_empty());
     }
 
     #[test]

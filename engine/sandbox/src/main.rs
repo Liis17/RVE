@@ -42,11 +42,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use terrain_scene::{TerrainShowcase, TerrainTiling};
+use terrain_scene::{TerrainFarMode, TerrainShowcase, TerrainTiling};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx|/путь.gltf|/путь.glb|/путь.rvetree] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--no-bindless] [--benchmark-json /путь.json] [--warmup-frames N]";
+const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx|/путь.gltf|/путь.glb|/путь.rvetree] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--terrain-far all|mixed] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--no-bindless] [--benchmark-json /путь.json] [--warmup-frames N]";
 const RESIZE_SIZE: PhysicalSize<u32> = PhysicalSize::new(960, 540);
 const RESTORE_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 720);
 
@@ -71,6 +71,8 @@ struct Options {
     terrain_tiling: TerrainTiling,
     terrain_variation_projections: TerrainVariationProjections,
     terrain_camera: TerrainCameraMode,
+    /// Рисовать чанки тирейна по дальним данным.
+    terrain_far: Option<TerrainFarMode>,
     /// Объём тумана поверх сцены с этим качеством.
     fog: Option<FogQuality>,
     capture_path: Option<PathBuf>,
@@ -104,6 +106,7 @@ where
     let mut terrain_tiling = None;
     let mut terrain_variation_projections = None;
     let mut terrain_camera = None;
+    let mut terrain_far = None;
     let mut fog = None;
     let mut capture_path = None;
     let mut benchmark_json = None;
@@ -270,6 +273,18 @@ where
                         .ok_or_else(|| format!("неизвестный режим --terrain-camera: {value}"))?,
                 );
             }
+            "--terrain-far" => {
+                if terrain_far.is_some() {
+                    return Err("флаг --terrain-far указан повторно".to_owned());
+                }
+                let value = args
+                    .next()
+                    .ok_or_else(|| "после --terrain-far требуется all или mixed".to_owned())?;
+                terrain_far = Some(
+                    TerrainFarMode::parse(&value)
+                        .ok_or_else(|| format!("неизвестный режим --terrain-far: {value}"))?,
+                );
+            }
             "--capture" => {
                 if capture_path.is_some() {
                     return Err("флаг --capture указан повторно".to_owned());
@@ -368,12 +383,17 @@ where
         && (debug_view.is_some()
             || terrain_tiling.is_some()
             || terrain_variation_projections.is_some()
-            || terrain_camera.is_some())
+            || terrain_camera.is_some()
+            || terrain_far.is_some())
     {
         return Err(
-            "--debug-view, --terrain-tiling, --terrain-variation-projections и --terrain-camera доступны только с --scene terrain"
+            "--debug-view, --terrain-tiling, --terrain-variation-projections, --terrain-camera и --terrain-far доступны только с --scene terrain"
                 .to_owned(),
         );
+    }
+    // Камера flyover меняет высоты по сценарию, а дальние данные неизменны.
+    if terrain_far.is_some() && terrain_camera.unwrap_or_default() == TerrainCameraMode::Flyover {
+        return Err("--terrain-far требует --terrain-camera flat или slope".to_owned());
     }
     if resize_test && frames.is_some_and(|count| count < 120) {
         return Err("с --resize-test значение --frames должно быть не меньше 120".to_owned());
@@ -424,6 +444,7 @@ where
         terrain_tiling: terrain_tiling.unwrap_or_default(),
         terrain_variation_projections: terrain_variation_projections.unwrap_or_default(),
         terrain_camera: terrain_camera.unwrap_or_default(),
+        terrain_far,
         fog,
         capture_path,
         benchmark,
@@ -1347,6 +1368,7 @@ impl WindowHandler for Sandbox {
                         material: Some(material),
                         model,
                         previous_model: Some(previous_model),
+                        mesh_lod: 0,
                         lod_level: 0,
                         casts_shadow: true,
                         skin: None,
@@ -1676,6 +1698,7 @@ fn main_after_vulkan_environment() -> ExitCode {
         match TerrainShowcase::new(
             options.terrain_tiling,
             options.terrain_variation_projections,
+            options.terrain_far,
         ) {
             Ok(terrain) => Some(terrain),
             Err(error) => {
@@ -1836,9 +1859,9 @@ fn physics_advances<E>(status: &Result<FrameStatus, E>) -> bool {
 mod tests {
     use super::{
         CameraSettings, Content, DebugView, EnvironmentMode, FogQuality, Options, ProfileSummary,
-        RESIZE_SIZE, RESTORE_SIZE, Sandbox, Scene, StepStats, TerrainCameraMode, TerrainTiling,
-        TerrainVariationProjections, parse_args, physics_advances, validate_capture_path,
-        with_executable_directory,
+        RESIZE_SIZE, RESTORE_SIZE, Sandbox, Scene, StepStats, TerrainCameraMode, TerrainFarMode,
+        TerrainTiling, TerrainVariationProjections, parse_args, physics_advances,
+        validate_capture_path, with_executable_directory,
     };
     use engine_assets::Assets;
     use engine_render::{DrawStats, FrameProfile, FrameStatus};
@@ -2083,6 +2106,7 @@ mod tests {
             terrain_tiling: TerrainTiling::default(),
             terrain_variation_projections: TerrainVariationProjections::default(),
             terrain_camera: TerrainCameraMode::default(),
+            terrain_far: None,
             fog: None,
             capture_path: None,
             benchmark: None,
@@ -2182,6 +2206,8 @@ mod tests {
             "top",
             "--terrain-camera",
             "slope",
+            "--terrain-far",
+            "mixed",
             "--fog",
             "high",
             "--capture",
@@ -2196,6 +2222,7 @@ mod tests {
             TerrainVariationProjections::TopOnly
         );
         assert_eq!(terrain.terrain_camera, TerrainCameraMode::Slope);
+        assert_eq!(terrain.terrain_far, Some(TerrainFarMode::Mixed));
         assert_eq!(terrain.fog, Some(FogQuality::High));
         assert_eq!(
             terrain.capture_path.as_deref(),
@@ -2308,6 +2335,23 @@ mod tests {
                 "plain",
                 "--terrain-tiling",
                 "voronoi",
+            ],
+            vec!["--scene", "terrain", "--terrain-far", "all"],
+            vec!["--scene", "cube", "--terrain-far", "all"],
+            vec![
+                "--scene",
+                "terrain",
+                "--terrain-camera",
+                "flat",
+                "--terrain-far",
+            ],
+            vec![
+                "--scene",
+                "terrain",
+                "--terrain-camera",
+                "flat",
+                "--terrain-far",
+                "near",
             ],
             vec!["--scene", "terrain", "--terrain-camera"],
             vec!["--scene", "terrain", "--terrain-camera", "orbit"],

@@ -51,7 +51,7 @@ impl Terrain {
             if !declared.contains(&coord) {
                 return Err(TerrainError::ChunkNotDeclared(coord));
             }
-            validate_chunk(&desc, &chunk)?;
+            desc.validate_chunk(&chunk)?;
             if by_coord.insert(coord, chunk).is_some() {
                 return Err(TerrainError::ChunkExists(coord));
             }
@@ -89,7 +89,7 @@ impl Terrain {
             if !self.chunks.contains_key(&coord) {
                 return Err(TerrainError::ChunkMissing(coord));
             }
-            validate_chunk(&self.desc, &chunk)?;
+            self.desc.validate_chunk(&chunk)?;
             if replacements.insert(coord, chunk).is_some() {
                 return Err(TerrainError::ChunkExists(coord));
             }
@@ -169,7 +169,7 @@ impl Terrain {
         let mut chunks = BTreeMap::new();
         for (coord, chunk) in &self.chunks {
             let updated = remove_layer_from_chunk(chunk, layer_id, fallback_layer)?;
-            validate_chunk(&desc, &updated)?;
+            desc.validate_chunk(&updated)?;
             chunks.insert(*coord, updated);
         }
         validate_seams(&desc, &chunks)?;
@@ -922,7 +922,7 @@ impl Terrain {
         chunk.heights = encoded_heights;
         chunk.palette = palette;
         chunk.weights = packed_weights;
-        validate_chunk(&self.desc, &chunk)?;
+        self.desc.validate_chunk(&chunk)?;
         self.chunks.insert(coord, chunk);
         self.desc.chunks.push(coord);
         self.desc.chunks.sort_unstable();
@@ -943,7 +943,7 @@ impl Terrain {
         if self.chunks.contains_key(&coord) {
             return Err(TerrainError::ChunkExists(coord));
         }
-        validate_chunk(&self.desc, &chunk)?;
+        self.desc.validate_chunk(&chunk)?;
 
         let mut desc = self.desc.clone();
         desc.chunks.push(coord);
@@ -1291,19 +1291,30 @@ pub fn quantize_height(meters: f64, height_step: f64) -> Result<i64, TerrainErro
     Ok(quanta as i64)
 }
 
-fn validate_chunk(desc: &TerrainDesc, chunk: &TerrainChunk) -> Result<(), TerrainError> {
-    validate_storage(chunk)?;
-    for id in chunk.palette() {
-        if *id != u8::MAX && desc.layer(*id).is_none() {
-            return Err(TerrainError::UnknownLayerId(*id));
+impl TerrainDesc {
+    /// Checks chunk storage and every layer and foliage id the chunk references.
+    pub fn validate_chunk(&self, chunk: &TerrainChunk) -> Result<(), TerrainError> {
+        validate_storage(chunk)?;
+        for id in chunk.palette() {
+            if *id != u8::MAX && self.layer(*id).is_none() {
+                return Err(TerrainError::UnknownLayerId(*id));
+            }
         }
-    }
-    for cell in &chunk.foliage {
-        if cell.type_id != u8::MAX && desc.foliage_type(cell.type_id).is_none() {
-            return Err(TerrainError::UnknownFoliageTypeId(cell.type_id));
+        for cell in &chunk.foliage {
+            if cell.type_id != u8::MAX && self.foliage_type(cell.type_id).is_none() {
+                return Err(TerrainError::UnknownFoliageTypeId(cell.type_id));
+            }
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Checks heights and layer weights on every edge and corner shared by the given chunks.
+    pub fn validate_seams(
+        &self,
+        chunks: &BTreeMap<ChunkCoord, &TerrainChunk>,
+    ) -> Result<(), TerrainError> {
+        validate_seam_refs(self, chunks)
+    }
 }
 
 fn validate_seams(

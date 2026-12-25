@@ -876,6 +876,7 @@ fn empty_snapshot() -> FrameSnapshot {
         particles: Vec::new(),
         fog_volumes: Vec::new(),
         leaf_obstacles: Vec::new(),
+        terrain_output: None,
         terrains: Vec::new(),
         particle_commands: ParticleCommandQueue::default(),
         sim_time: 0.0,
@@ -929,6 +930,7 @@ fn motion_snapshot(
         particles: Vec::new(),
         fog_volumes: Vec::new(),
         leaf_obstacles: Vec::new(),
+        terrain_output: None,
         terrains: Vec::new(),
         particle_commands: ParticleCommandQueue::default(),
         sim_time: 0.0,
@@ -1958,6 +1960,7 @@ fn next_material_request(requests: &Receiver<RenderResourceRequest>) -> Box<Mate
 
 fn material_source() -> ObjectModel {
     ObjectModel {
+        lod_thresholds: Vec::new(),
         leaf_collision_levels: Vec::new(),
         levels: vec![("models/crate.fbx".to_owned(), None)],
         sphere: None,
@@ -2196,6 +2199,42 @@ fn leaf_obstacles_require_a_colliding_level_in_camera_range() {
 }
 
 #[test]
+fn embedded_stream_keeps_the_original_material_slots() {
+    let scene = MATERIAL_LOD_SCENE
+        .split("[objects.lod_group]")
+        .next()
+        .unwrap();
+    let document = SceneDocument::parse("embedded.rvescene", scene).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let handle = world.handle("crate").unwrap();
+    let mut gpu = GpuSceneTable::default();
+    let parts = material_levels(10).remove(0);
+    gpu.by_object.insert(handle, vec![parts.clone()]);
+    let mut source = material_source();
+    source.sphere = Some(engine_scene::LodSphere {
+        center: Vec3::new(0., 0., -10.),
+        radius: 0.01,
+    });
+    source.lod_thresholds = vec![0.2];
+    gpu.material_sources.insert(handle, source);
+    let (frame, _) = world.build_frame();
+    let snapshot = make_snapshot(
+        frame,
+        &world,
+        &gpu,
+        &AnimationBridge::default(),
+        &mut engine_scene::LodSelector::default(),
+        engine_scene::FogQuality::default(),
+    )
+    .unwrap();
+    assert_eq!(snapshot.draws.len(), parts.len());
+    for (draw, (mesh, material)) in snapshot.draws.iter().zip(parts) {
+        assert_eq!((draw.mesh_lod, draw.lod_level), (1, 1));
+        assert_eq!((draw.mesh, draw.material), (mesh, Some(material)));
+    }
+}
+
+#[test]
 fn snapshot_selects_screen_size_level_by_the_sphere_of_level_zero() {
     let scene = MATERIAL_LOD_SCENE
         .replace(
@@ -2256,6 +2295,7 @@ fn set_material_path_covers_parts_from_every_lod_level() {
     gpu_scene.material_sources.insert(
         crate_handle,
         ObjectModel {
+            lod_thresholds: Vec::new(),
             leaf_collision_levels: Vec::new(),
             levels: vec![
                 ("models/crate.fbx".to_owned(), None),
@@ -4764,6 +4804,7 @@ kind = \"dynamic\"
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
                 other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
@@ -4968,6 +5009,7 @@ return Switcher
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
                 other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
@@ -5110,6 +5152,7 @@ fn scene_preparation_leaves_the_current_scene_ticking_until_its_result_arrives()
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                BodyChange::PendingRegions(_) => {}
                 other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
@@ -6168,6 +6211,7 @@ fn skinned_object_whose_palette_has_another_joint_count_is_dropped_from_skinning
         [0.0, 0.0, 0.0, 1.0],
     ];
     let model = std::sync::Arc::new(engine_assets::Model {
+        lods: Vec::new(),
         meshes: Vec::new(),
         textures: Vec::new(),
         skeleton: Some(engine_assets::ModelSkeleton {

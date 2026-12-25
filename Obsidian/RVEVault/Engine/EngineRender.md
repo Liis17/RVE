@@ -4,6 +4,8 @@ Parent: [[Index]]
 
 Для [[Engine/EngineTree]] `create_tree_mesh` добавляет поток изгиба, трепета и фазы. Встроенная поверхность дерева выбирает варианты проходов меша и теней с общей функцией `engine/engine-render/shaders/tree_wind.glsl`. Для скорости учитывается ветер прошлого кадра. Пользовательский шейдер отключает этот путь.
 
+`Renderer::create_mesh_with_lods` размещает индексы уровней в одном буфере. `DrawCommand.mesh_lod` выбирает диапазон для основного прохода, теней и occlusion, а `lod_level` передаётся шейдеру. Вершины и экземпляр skinning общие.
+
 ## Назначение
 
 `engine-render` создаёт Vulkan instance, surface, устройство и swapchain, запекает HDR panorama или procedural sky в image-based lighting (IBL), вычисляет GPU-кластеры локальных источников, записывает directional и point/spot shadow maps и рисует PBR metallic-roughness меши с tangent-space normal maps, emissive, ambient occlusion и PCF-тенями в HDR offscreen-target. Scene target хранит HDR цвет, RG16F velocity и sampled D32 depth; motion использует предыдущие camera/model transforms. TAA применяет Halton jitter и собственную output-resolution HDR history. Опциональные Windows FSR и DLSS backends принимают HDR/depth/velocity и пишут HDR в output resolution. Все temporal paths проходят через постобработку один раз после resolve, затем bilinear output; FXAA/None сохраняют spatial path. Постобработка (экспозиция, bloom, GTAO с depth prepass, motion blur, depth of field, grading с 3D LUT через `create_color_lut`/`destroy_color_lut`, tonemapping) описана в [[EnginePostProcess]]. `Frame::debug_view` выбирает Lit, Wireframe, Normals, Overdraw, LodLevels или ShadowCascades; не-Lit режимы отключают сглаживание и temporal resolve. Крейту не нужна конкретная оконная библиотека: окно передаёт display/window handles через `raw-window-handle`.
@@ -291,7 +293,7 @@ Renderer один раз при создании устройства выбир
 - Коллизия: отступ равен `thickness + size · size_over_life · наименьший half extent модели`. Трение гасит и угловую скорость. После контакта на опоре не круче 60° к гравитации и на скорости ниже порога, зависящего от `gravity · step`, частица замирает до конца жизни; признак — отрицательный `params.x`.
 - Форма segment: скорость равна `normalize(оси) · направление · speed · |ось Y|`, поэтому масштаб X меняет только длину.
 - Поддержаны Lit-материалы Opaque и Mask. Остальные части renderer пропускает без ошибки кадра; `Renderer::supports_particle_mesh` позволяет runtime и редактору предупредить один раз на объект и материал.
-- Ограничения: обломок вне экрана или за окклюдером ни с чем не сталкивается; обломки не сталкиваются между собой и с физикой; замерший обломок не следует за опорой и может замереть на движущемся персонаже; bounds консервативны при большой гравитации; плотный меш × 4096 × каскады дорог.
+- Ограничения: обломок вне экрана или за окклюдером ни с чем не сталкивается; обломки не сталкиваются между собой и с физикой; замерший обломок не следует за опорой и может замереть на движущемся персонаже; bounds консервативны при большой гравитации; плотный меш × 4096 × каскады дорог; автоматические LOD не применяются, всегда рисуется полный поток индексов.
 
 ## NVIDIA Reflex
 
@@ -324,6 +326,10 @@ Renderer рисует тирейн из чанков, которые получ�
 - Чанк (`TerrainChunkData`): 259×259 квантов высоты с рамкой в одну вершину, палитра из 8 индексов слоёв (0xFF — пустой слот) и две карты весов RGBA8 257² и карта растительности RG8_UINT 256². Рамку вызывающий берёт у соседей; без соседа краевая вершина повторяется. Совпадение общих рёбер гарантирует вызывающий: renderer его не сверяет.
 - Валидация группы: повтор координаты, `|coord| ≤ 32767`, длины срезов, палитра без повторов и с индексами меньше числа слоёв, нулевые веса пустых слотов, сумма весов вершины 255, перепад квантов ≤ 65535, конечность `q·height_step`. Форматы и сочетания usage проверяются через `vkGetPhysicalDeviceFormatProperties` и `vkGetPhysicalDeviceImageFormatProperties`; отказ — `Unsupported`.
 - Кадр: `Frame.terrains` содержит `TerrainFrame { id, origin, casts_shadow }`. Origin задаёт только сдвиг. Неизвестный id или неконечный origin дают `InvalidConfig`; ошибки данных — `RenderError::InvalidTerrain`.
+
+### Дальние чанки
+
+`TerrainDesc.far_chunks` задаёт постоянные массивы 65×65. У опубликованного чанка приоритет имеет полный слот. Растительность рисуется только на полных чанках. Для дальнего патча минимальный уровень CDLOD равен 2, для полного у дальнего ребра — 1. Балансировка и morph используют общие вершины. `PreparedTerrainChunk` собирает нормали, пирамиду высот, маски, источники листопада и staging-байты. `set_prepared_terrain_chunks` проверяет формат и публикует группу.
 
 ### Протокол публикации групп
 
@@ -445,7 +451,7 @@ Cull-шейдеры count/prefix/emit компилируются naga: общи�
 
 Деревья `.rvetree` используют ветер кадра и собственные данные изгиба. `wind_bend` типа на них не действует: `mesh::resolve` обнуляет его, а границы меша дерева уже расширены на полный изгиб и трепет (`tree::wind_bounds`), поэтому сфера cull растёт только от них.
 
-Velocity карточек и мешей использует текущую и прошлую деформацию ветром. Каждый temporal view хранит time/wind последнего submitted-кадра. Первый кадр, reset_history (в том числе при смене сцены), замена ресурса тирейна и публикация чанков сбрасывают прошлую деформацию к текущей; изменение геометрии не создаёт ложного движения поверхности. Новое состояние фиксируется только после submit, поэтому неподанный кадр не снимает инвалидацию. Изменения набора типов и формы пересоздают ресурс тирейна.
+Velocity карточек и мешей использует текущую и прошлую деформацию ветром. Каждый temporal view хранит time/wind последнего submitted-кадра. Первый кадр, reset_history (в том числе при смене сцены), замена ресурса тирейна сбрасывают прошлую деформацию к текущей, а публикация чанков затрагивает только изменённые чанки; изменение геометрии не создаёт ложного движения поверхности. Новое состояние фиксируется только после submit, поэтому неподанный кадр не снимает инвалидацию. Изменения набора типов и формы пересоздают ресурс тирейна.
 
 GPU particles share `shaders/scene_wind.glsl` with foliage. `ParticleEmitterDesc.wind_influence` (finite 0..4, default 0) is packed in gravity.w. SimPushGpu is 64 bytes and carries frame wind/time. Wind adds acceleration before drag with trapezoidal displacement; zero influence preserves the legacy step. Bounds reserve `0.5 * influence * 100 * lifetime_max^2`. CPU reference: `particles::particle_motion_step`.
 
