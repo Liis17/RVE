@@ -1616,6 +1616,7 @@ mod tests {
     /// Модель с `meshes` мешами; у каждого меша материал со ссылкой на текстуру модели.
     fn model(meshes: usize) -> Model {
         Model {
+            lods: Vec::new(),
             meshes: (0..meshes)
                 .map(|_| ModelMesh {
                     vertices: vec![
@@ -1667,6 +1668,7 @@ mod tests {
         })
         .unwrap();
         let levels = vec![Some(ObjectModel {
+            lod_thresholds: Vec::new(),
             leaf_collision_levels: Vec::new(),
             levels: models
                 .iter()

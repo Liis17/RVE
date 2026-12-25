@@ -488,7 +488,17 @@ pub(crate) fn completed_upload_count<E>(
     Ok(count)
 }
 
+impl MeshBuffers {
+    pub(crate) fn index_range(&self, level: u8) -> (u64, u32) {
+        self.lod_ranges
+            .get(usize::from(level).wrapping_sub(1))
+            .copied()
+            .unwrap_or((0, self.index_count))
+    }
+}
+
 pub(crate) struct MeshBuffers {
+    pub(crate) lod_ranges: Vec<(u64, u32)>,
     pub(crate) vertex_buffer: DeviceBuffer,
     pub(crate) index_buffer: DeviceBuffer,
     pub(crate) index_count: u32,

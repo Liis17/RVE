@@ -158,6 +158,7 @@ fn cube() -> Arc<Model> {
         [-1.0, 1.0, 1.0],
     ];
     Arc::new(Model {
+        lods: Vec::new(),
         meshes: vec![ModelMesh {
             vertices: positions
                 .map(|position| ModelVertex {
