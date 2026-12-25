@@ -27,7 +27,7 @@ Focus determines the shortcut target. View changes move the editor camera, also 
 | Alt+left drag | Orbit |
 | Middle drag or Mod+Alt+left drag | Pan |
 | Wheel | Zoom in Mouse mode |
-| Right mouse button + wheel | Increase or decrease Scene flight speed without zooming |
+| Right mouse button + wheel | Scroll down to fly faster or up to slow down without zooming |
 | Mod during gizmo drag | Temporarily snap |
 | Mod+click / Shift+click | Toggle membership / add in Scene or select a range in Hierarchy |
 | Numpad 1 / 3 / 7 | Front / right / top. With Ctrl use back / left / bottom |
@@ -53,7 +53,7 @@ Right-click an object or empty space in Hierarchy, an asset or folder in Project
 
 ### Scene camera and overlays
 
-**Camera** on the right of the Scene toolbar controls the editor camera, including during Play. **Speed** ranges from 0.1 to 200 world units per second (default 6). **FOV** ranges from 10° to 150° on the narrower axis (default 60°). Each wheel line during flight multiplies or divides Speed by 1.2.
+**Camera** on the right of the Scene toolbar controls the editor camera, including during Play. **Speed** ranges from 0.1 to 200 world units per second (default 6). **FOV** ranges from 10° to 150° on the narrower axis (default 60°). While holding the right mouse button, scroll down one line to multiply Speed by 1.2 or up one line to divide it by 1.2. A translucent indicator at the center of Scene shows the multiplier relative to 6 for two seconds after a wheel or slider change.
 
 **Post Process** accepts one `.postprocess` file. Drag it from Project onto **Camera** or its Post Process area, or search by path without regard to case. **Current folder** lists direct children of the open Project folder. **Other folders** includes subfolders. **None** restores the default effects. Missing or invalid files use defaults and report an error in Console. Scene keeps depth of field and motion blur disabled.
 
@@ -63,7 +63,7 @@ Closing the editor normally or switching projects saves **View**, all five **Ove
 
 ### Adjust flight speed
 
-Hold the right mouse button over Scene, press W and scroll up. Release the button and open **Camera** to see the new Speed.
+Hold the right mouse button over Scene, press W and scroll down one line. The indicator shows **1.2×** when starting at the default speed. Release the button and open **Camera** to see the new Speed.
 
 ### Preview a look
 

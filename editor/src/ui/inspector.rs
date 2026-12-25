@@ -945,6 +945,21 @@ fn show_camera(ui: &mut egui::Ui, state: &mut EditorState, id: &str, camera: &Ca
                     }
                 }
                 ui.end_row();
+                ui.label("Far").on_hover_text("Far clipping plane. Reset to inherit Camera Settings.");
+                ui.horizontal(|ui| {
+                    let projection = state.camera_settings_for(id).unwrap_or_default().projection;
+                    let mut far = camera.far.unwrap_or(projection.far);
+                    let response = ui.add(egui::DragValue::new(&mut far).speed(0.5).range(projection.near.next_up()..=f32::MAX));
+                    let reset = camera.far.is_some() && ui.small_button("Reset").clicked();
+                    if response.changed() || reset {
+                        state.edit_scene(|scene| scene.edit_object(id, (!reset).then_some("camera/far"), |object| {
+                            object.camera.as_mut().ok_or("Missing camera")?.far = (!reset).then_some(far);
+                            Ok(())
+                        }));
+                    }
+                    finish_edit(state, &response);
+                });
+                ui.end_row();
                 ui.label("Post Process");
                 let mut post_options = vec!["Default".to_owned()];
                 post_options.extend(state.assets_of_kind(AssetKind::PostProcess));

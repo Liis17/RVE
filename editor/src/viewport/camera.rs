@@ -11,6 +11,7 @@ const MAX_DISTANCE: f32 = 5000.0;
 const MAX_PITCH: f32 = 1.54;
 const ORBIT_RADIANS_PER_POINT: f32 = 0.006;
 const ZOOM_PER_WHEEL_POINT: f32 = 0.0025;
+pub const BASE_SPEED: f32 = 6.0;
 pub const SPEED: std::ops::RangeInclusive<f32> = 0.1..=200.0;
 pub const FOV: std::ops::RangeInclusive<f32> = 10.0..=150.0;
 
@@ -45,7 +46,7 @@ impl Default for EditorCamera {
             yaw: 0.6,
             pitch: 0.4,
             distance: 8.0,
-            speed: 6.0,
+            speed: BASE_SPEED,
             fov_degrees: 60.0,
         }
     }

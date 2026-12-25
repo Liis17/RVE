@@ -2514,6 +2514,39 @@ fn hierarchy_marks_prefab_instances_and_does_not_drag_their_objects() {
 }
 
 #[test]
+fn speed_overlay_shows_a_centered_multiplier_then_expires() {
+    let mut h = Harness::new();
+    h.state.scene_camera_flying = true;
+    h.panel(vec![Event::PointerMoved(SCREEN.center())], scene_view::show);
+    let wheel = Event::MouseWheel {
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -1.0),
+        modifiers: Modifiers::NONE,
+    };
+    let labels = h.labels(vec![wheel], scene_view::show);
+    let (_, bounds) = labels.iter().find(|(text, _)| text == "1.2×").unwrap();
+    assert!(
+        bounds
+            .center()
+            .distance(h.state.scene_view.rect.unwrap().center())
+            < 2.0
+    );
+    h.time += 1.0;
+    assert!(
+        h.labels(vec![], scene_view::show)
+            .iter()
+            .any(|(text, _)| text == "1.2×")
+    );
+    h.time += 1.0;
+    assert!(
+        !h.labels(vec![], scene_view::show)
+            .iter()
+            .any(|(text, _)| text == "1.2×")
+    );
+}
+
+#[test]
 fn scene_flight_wheel_changes_speed_without_zoom_even_after_release() {
     let (mut h, mut dock, _) = play_beside_scene();
     let point = h.state.scene_view.rect.unwrap().center();
@@ -2534,8 +2567,8 @@ fn scene_flight_wheel_changes_speed_without_zoom_even_after_release() {
         modifiers: Modifiers::NONE,
     };
     full_frame(&mut h, &mut dock, vec![wheel(1.0)]);
-    assert!(h.state.camera.speed > before.speed);
-    full_frame(&mut h, &mut dock, vec![wheel(-1000.0)]);
+    assert!(h.state.camera.speed < before.speed);
+    full_frame(&mut h, &mut dock, vec![wheel(1000.0)]);
     assert_eq!(
         h.state.camera.speed,
         *crate::viewport::camera::SPEED.start()

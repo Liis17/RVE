@@ -52,6 +52,7 @@ impl crate::state::EditorState {
             ..Default::default()
         };
         let defaults = EditorCamera::default();
+        self.speed_until = 0.0;
         self.camera.speed = defaults.speed;
         self.camera.fov_degrees = defaults.fov_degrees;
         self.scene_post_search.clear();

@@ -41,6 +41,37 @@ fn to_screen(view_projection: Mat4, rect: Rect, point: Vec3) -> Option<Pos2> {
     Some(rect.min + Vec2::new(u * rect.width(), v * rect.height()))
 }
 
+// Clip before dividing by w so a frustum edge remains visible when one end is behind the eye.
+fn wire_segment(vp: Mat4, rect: Rect, a: Vec3, b: Vec3) -> Option<[Pos2; 2]> {
+    let mut a = vp * a.extend(1.0);
+    let mut b = vp * b.extend(1.0);
+    for plane in [
+        glam::Vec4::W + glam::Vec4::X,
+        glam::Vec4::W - glam::Vec4::X,
+        glam::Vec4::W + glam::Vec4::Y,
+        glam::Vec4::W - glam::Vec4::Y,
+        glam::Vec4::Z,
+    ] {
+        let (da, db) = (plane.dot(a), plane.dot(b));
+        if da < 0.0 && db < 0.0 {
+            return None;
+        }
+        if da < 0.0 {
+            a = a.lerp(b, da / (da - db));
+        } else if db < 0.0 {
+            b = b.lerp(a, db / (db - da));
+        }
+    }
+    if a.w <= 0.0 || b.w <= 0.0 {
+        return None;
+    }
+    Some(
+        [a, b].map(|p| {
+            rect.center() + Vec2::new(p.x * rect.width(), -p.y * rect.height()) * (0.5 / p.w)
+        }),
+    )
+}
+
 fn pointer_ray(view_projection: Mat4, rect: Rect, pointer: Pos2) -> Option<Ray> {
     let local = pointer - rect.min;
     screen_ray(
@@ -151,6 +182,7 @@ fn camera_settings(ui: &mut egui::Ui, state: &mut EditorState) {
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
+    let old_speed = state.camera.speed;
     state.scene_material_drag = None;
     state.placement_preview = None;
     ui.horizontal(|ui| {
@@ -226,15 +258,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
         return;
     }
 
+    if !state.is_playing() {
+        cancel_lost_asset_drag(ui.ctx(), state);
+    }
+    if state.is_playing() || !egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ui.ctx()) {
+        handle_camera(ui, state, &response, rect);
+    }
+    speed_overlay(ui, state, rect, old_speed);
     if state.is_playing() {
         terrain_tools::hide(state);
-        handle_camera(ui, state, &response, rect);
         return;
-    }
-
-    cancel_lost_asset_drag(ui.ctx(), state);
-    if !egui::DragAndDrop::has_payload_of_type::<AssetDrag>(ui.ctx()) {
-        handle_camera(ui, state, &response, rect);
     }
     let view_projection = state.camera.camera().view_projection(width, height);
     let Some(markers) = collect_markers(state) else {
@@ -466,6 +499,30 @@ fn placement_position(
     }
 }
 
+fn speed_overlay(ui: &egui::Ui, state: &mut EditorState, rect: Rect, old_speed: f32) {
+    let now = ui.input(|i| i.time);
+    if state.camera.speed != old_speed {
+        state.speed_until = now + 2.0;
+    }
+    if now >= state.speed_until {
+        return;
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs_f64(state.speed_until - now));
+    let painter = ui.painter_at(rect);
+    let ratio = state.camera.speed / crate::viewport::camera::BASE_SPEED;
+    let text = format!("{ratio:.2}");
+    let text = format!("{}×", text.trim_end_matches('0').trim_end_matches('.'));
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(21.0), Color32::WHITE);
+    let bounds = Rect::from_center_size(rect.center(), galley.size());
+    painter.rect_filled(
+        bounds.expand2(egui::vec2(18.0, 9.0)),
+        9,
+        Color32::from_black_alpha(175),
+    );
+    painter.galley(bounds.min, galley, Color32::WHITE);
+}
+
 fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Response, rect: Rect) {
     let delta = response.drag_delta();
     let secondary = response.dragged_by(egui::PointerButton::Secondary);
@@ -504,7 +561,7 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             use crate::viewport::camera::SPEED;
             state.speed_scroll = true;
             state.camera.speed =
-                (state.camera.speed * 1.2_f32.powf(lines)).clamp(*SPEED.start(), *SPEED.end());
+                (state.camera.speed * 1.2_f32.powf(-lines)).clamp(*SPEED.start(), *SPEED.end());
         }
         if secondary {
             state.camera.look(delta.x, delta.y);
@@ -991,11 +1048,8 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
         let draw = |segments: Vec<[Vec3; 2]>, color: Color32| {
             let stroke = Stroke::new(if is_selected { 1.4 } else { 1.0 }, color);
             for [a, b] in segments {
-                if let (Some(a), Some(b)) = (
-                    to_screen(view_projection, rect, a),
-                    to_screen(view_projection, rect, b),
-                ) {
-                    painter.line_segment([a, b], stroke);
+                if let Some(line) = wire_segment(view_projection, rect, a, b) {
+                    painter.line_segment(line, stroke);
                 }
             }
         };
@@ -1485,6 +1539,16 @@ pub fn bounding_sphere(matrix: Mat4, (min, max): ([f32; 3], [f32; 3])) -> (Vec3,
 mod tests {
     use super::*;
     use crate::viewport::camera::EditorCamera;
+
+    #[test]
+    fn wire_crossing_the_eye_keeps_its_visible_part() {
+        let vp = EditorCamera::default().camera().projection(100, 100);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        let [a, b] = wire_segment(vp, rect, Vec3::new(1.0, 0.0, 1.0), -Vec3::Z).unwrap();
+        assert!((a.x - 100.0).abs() < 0.001);
+        assert_eq!(b, rect.center());
+        assert!(wire_segment(vp, rect, Vec3::Z, Vec3::Z * 2.0).is_none());
+    }
 
     #[test]
     fn post_search_groups_only_direct_children_and_matches_case_insensitively() {
