@@ -6,7 +6,7 @@ Parent: [[Index]]
 
 ## Назначение
 
-`engine-scene-render` переводит CPU-контракты `engine-scene` и `engine-terrain` в типы `engine-render`. Он не читает файлы, не декодирует изображения и не создаёт GPU-ресурсы: исходные данные и срок жизни буферов остаются у вызывающего кода.
+`engine-scene-render` переводит CPU-контракты `engine-scene` и `engine-terrain` в типы `engine-render`. Загрузку исходных данных и срок жизни GPU-ресурсов контролирует вызывающий код. `create_model_mesh` создаёт меш и прикрепляет карточку листопада при необходимости.
 
 ## Источники
 
@@ -15,7 +15,7 @@ Parent: [[Index]]
 | `engine/engine-scene-render/src/lib.rs` | реэкспорты публичного API, `fog_volume` | Общие функции-конвертеры между компонентами сцены и renderer; `fog_volume` переводит экземпляр объёмного тумана и общее `FogQuality` устройства в `FogVolume` или возвращает `None` при `Off` |
 | `engine/engine-scene-render/src/lib.rs` | `particle_emitter_desc` | Перевод эмиттера сцены в renderer descriptor |
 | `engine/engine-scene-render/src/terrain.rs` | `terrain_chunk_data`, `terrain_publish_group`, `terrain_layer_maps`, `terrain_render_desc` | Подготовка чанков, групп публикации, карт слоёв и descriptor тирейна |
-| `engine/engine-scene-render/Cargo.toml` | зависимости `engine-scene`, `engine-render`, `engine-terrain`, `engine-assets`, `engine-files` | CPU-мост между описаниями сцены, тирейна и renderer |
+| `engine/engine-scene-render/Cargo.toml` | зависимости `engine-scene`, `engine-render`, `engine-terrain`, `engine-assets`, `engine-files`, `engine-physics`, `glam` | CPU-мост между описаниями сцены, тирейна и renderer |
 
 ## Тирейн
 
@@ -41,4 +41,4 @@ Parent: [[Index]]
 
 `Billboard.shadows` — упрощённые меши теней для дальних каскадов, по одному на часть; у моделей без данных дерева список пуст. Из каждых `SHADOW_LEAVES` карточек листвы детерминированно остаётся одна: она увеличена, сужена к концам вместо альфа-маски и сдвинута внутрь кроны, а ветер у всех её вершин общий. От коры остаются ветви, площадь которых не меньше доли `SHADOW_BRANCH`. Материал — тот же, что у части модели.
 
-Крейт также зависит от `engine-assets` (без FBX по умолчанию) и `engine-files`.
+Крейт также зависит от `engine-assets` (без FBX по умолчанию), `engine-files`, `engine-physics` и `glam`. Симуляция листопада описана в [[Engine/EngineTree]].

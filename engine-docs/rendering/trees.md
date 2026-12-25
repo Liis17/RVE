@@ -54,6 +54,11 @@ The section name in the first column applies until the next section.
 | `texture` | generated | Albedo PNG. Supplying it disables generated normals |
 | `normal_texture` | automatic | Optional normal map PNG |
 | `[leaves].shape` | `"round"` | Also `"oval"`, `"pointed"`, `"needle"` |
+| `texture_color` | `[255, 255, 255]` | Three sRGB bytes (0–255) multiplied into generated atlas RGB. Preserves alpha. Ignored for PNG |
+| `falling` | `false` | Emit detached cards from the crown in Tree Generator, Scene, Play and the player |
+| `fall_rate` | 2.0 | 0.1–20 cards per second per tree |
+| `lifetime` | 8.0 | 0.25–30 seconds, measured in simulation time during play |
+| `collisions` | `true` | Remove a card on contact with a supported collider or the preview floor |
 | `per_card` | 1 | Integer 1–64 leaves per card |
 | `color_light` | [0.25, 0.6, 0.085] | Upper and outer RGB tint |
 | `color_dark` | [0.035, 0.23, 0.075] | Lower and inner RGB tint |
@@ -101,6 +106,16 @@ Save this as `Assets/trees/simple.rvetree` and drag it into Scene for a trunk wi
 version = 1
 ```
 
+To try falling leaves, save `Assets/trees/fall.rvetree`, drag it into Scene and start Play.
+
+```toml
+version = 1
+
+[leaves]
+falling = true
+texture_color = [170, 220, 80]
+```
+
 For a low-poly grove, save `Assets/trees/grove.rvetree`, assign `/trees/grove.rvetree` to a Mesh Renderer and duplicate the object.
 
 ```toml
@@ -122,6 +137,13 @@ leaf_size = 0.65
 [leaves]
 per_card = 5
 shape = "oval"
+texture_color = [244, 124, 32]
+color_light = [1.0, 1.0, 1.0]
+color_dark = [0.42, 0.42, 0.42]
+falling = true
+fall_rate = 3.5
+lifetime = 6.0
+collisions = true
 ```
 
 To plant the same tree as a forest, add a mesh foliage type to a terrain manifest and paint it, or generate it with a [foliage rule](../editor/terrain-generation.md#settings-file).
@@ -139,6 +161,11 @@ billboard_distance = 50.0
 ```
 
 ## Pitfalls
+
+Falling leaves are visual particles. Each card uses the crown material, average vertex tint and the first generated atlas cell or the full PNG. A card with several leaves falls as one piece. Scene wind and gusts affect drift. Light and dark colors still multiply the baked texture.
+
+Scene, Game and capture each select up to 64 trees within 40 m of their own camera and keep up to 512 cards per view. The player uses the same limits. Cards born between frames start at their elapsed age. Terrain samples up to 16 trees per 32 × 32 cell tile. Distant and dense forests may shed fewer leaves. Contact tests use the first 256 active non-trigger primitive colliders in scene order. The card center is tested against boxes, spheres and capsules along its path each frame. Collider offsets follow signed scale. Sphere radii use the largest absolute scale, capsule radii use the larger absolute X or Z scale, and capsule cylinder height follows absolute Y scale. Mesh colliders and the terrain surface do not stop cards. Use a box collider under the crown when needed.
+
 
 Unknown fields, invalid values, missing or unreadable required textures and empty models fail loading. Generation rejects more than 8,192 limbs including the trunk or a vertex budget above 200,000. Reduce branch counts or density first. Builds package the description and referenced PNG files. Terrain foliage follows the same rules: a type whose tree cannot be loaded is skipped with a warning in Console. Trees in foliage disappear beyond `max_distance`, 300 m by default; raise it for forests seen from afar.
 

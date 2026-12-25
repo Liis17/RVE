@@ -28,6 +28,7 @@ const REFIT_RATIO: f32 = 1.3;
 /// GPU-ресурсы окна; существуют, только пока оно видно.
 #[derive(Default)]
 pub struct TreePreviewRenderer {
+    leaves: engine_scene_render::leaves::LeafFall,
     pub viewport: Option<ViewportId>,
     /// Модель и её `TreePreview::revision`.
     model: Option<(u64, GpuModel)>,
@@ -74,6 +75,7 @@ impl TreePreviewRenderer {
         if let Some(viewport) = self.viewport.take() {
             renderer.free_viewport(viewport)?;
         }
+        self.leaves = Default::default();
         self.failed = None;
         Ok(())
     }
@@ -83,6 +85,7 @@ impl TreePreviewRenderer {
         &mut self,
         renderer: &mut Renderer,
         preview: &mut TreePreview,
+        time: f64,
     ) -> Result<Option<TreePreviewFrame>, RenderError> {
         let size = preview.view.size;
         let (Some(viewport), true) = (
@@ -122,6 +125,21 @@ impl TreePreviewRenderer {
         draws.push(draw(ground, material, false));
         let environment = self.ensure_environment(renderer)?;
         renderer.resize_viewport(viewport, size[0], size[1])?;
+        let wind = Wind {
+            direction: 90.0,
+            strength: if preview.wind {
+                preview.wind_strength
+            } else {
+                0.0
+            },
+            gust_strength: 0.35,
+            gust_frequency: 0.2,
+        };
+        let ground = [engine_scene_render::leaves::Obstacle::ground()];
+        let leaves = self
+            .leaves
+            .update(renderer, &draws, &[], Vec3::ZERO, time, wind, || &ground);
+        draws.extend(leaves);
         Ok(Some(TreePreviewFrame {
             camera,
             size,
@@ -140,16 +158,7 @@ impl TreePreviewRenderer {
             .map(|matrix| matrix.to_cols_array_2d())
             .collect(),
             environment,
-            wind: Wind {
-                direction: 90.0,
-                strength: if preview.wind {
-                    preview.wind_strength
-                } else {
-                    0.0
-                },
-                gust_strength: 0.35,
-                gust_frequency: 0.2,
-            },
+            wind,
         }))
     }
 

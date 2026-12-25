@@ -3303,9 +3303,11 @@ fn render_scene_frame(
         .mcp_capture
         .as_ref()
         .is_some_and(capture::CaptureJob::wants_offscreen_frame);
-    let tree_preview = scene
-        .tree_preview
-        .prepare(renderer, &mut state.tree_preview)?;
+    let preview_time = scene.preview_time();
+    let tree_preview =
+        scene
+            .tree_preview
+            .prepare(renderer, &mut state.tree_preview, preview_time)?;
     if !capture::needs_scene_frame(scene_size.is_some(), game_size.is_some(), offscreen_capture)
         && preview_size.is_none()
         && tree_preview.is_none()
@@ -3512,7 +3514,6 @@ fn render_scene_frame(
         .map(PlaySession::take_particle_commands)
         .unwrap_or_default();
     let particle_dt = state.play.as_mut().map(PlaySession::take_particle_dt);
-    let preview_time = scene.preview_time();
     let scene_time = state
         .play
         .as_ref()
@@ -3570,6 +3571,9 @@ fn render_scene_frame(
         parts.world,
         &scene_frame,
         &particle_commands,
+        &scene_terrain_frames,
+        &terrain_frames,
+        scene_time,
         particle_dt,
         scene_camera,
         game_camera,
@@ -3784,21 +3788,28 @@ fn render_scene_frame(
         .map(|(viewport, _)| *viewport)
         .collect::<Vec<_>>();
     let primitives = visible_primitives(ui, &drawn);
-    let shading_animating = preview_view
-        .iter()
-        .chain(&tree_view)
-        .chain(
-            scene_view
+    let shading_animating = (!paused && scene.leaves[..2].iter().any(|view| view.active()))
+        || tree_view.as_ref().is_some_and(|frame| {
+            frame
+                .draws
                 .iter()
-                .chain(game_view.iter())
-                .filter(|_| !paused),
-        )
-        .any(|frame| {
-            frame.debug_view == DebugView::Lit
-                && (renderer.draws_have_water_ripples(frame.draws)
-                    || (frame.wind.strength > 0.0 && renderer.draws_have_trees(frame.draws))
-                    || frame.fog_volumes.iter().any(FogVolume::is_animated))
-        });
+                .any(|draw| renderer.leaf_source(draw.mesh).is_some())
+        })
+        || preview_view
+            .iter()
+            .chain(&tree_view)
+            .chain(
+                scene_view
+                    .iter()
+                    .chain(game_view.iter())
+                    .filter(|_| !paused),
+            )
+            .any(|frame| {
+                frame.debug_view == DebugView::Lit
+                    && (renderer.draws_have_water_ripples(frame.draws)
+                        || (frame.wind.strength > 0.0 && renderer.draws_have_trees(frame.draws))
+                        || frame.fog_volumes.iter().any(FogVolume::is_animated))
+            });
     let result = renderer.render_frame_with_ui(&scenes, &primitives, window_clear);
     state.scene_pick_lod = scene_pick_lod;
     if result.is_ok() {

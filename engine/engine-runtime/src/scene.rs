@@ -48,6 +48,7 @@ const MAX_TERRAIN_CHUNKS: usize = 1024;
 #[derive(Clone, Debug)]
 pub(crate) struct ObjectModel {
     pub levels: Vec<(String, Option<String>)>,
+    pub leaf_collision_levels: Vec<usize>,
     /// Сфера модели уровня 0 для выбора LOD по экранному размеру; `None` — группа не использует
     /// этот режим или у модели нет вершин.
     pub sphere: Option<LodSphere>,
@@ -1166,6 +1167,22 @@ impl RenderAssetSet {
                 .and_then(|_| self.models.get(mesh.model.as_str())?.bounds())
                 .map(|(min, max)| LodSphere::from_bounds(min, max));
             model_object = Some(ObjectModel {
+                leaf_collision_levels: levels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, (path, _))| {
+                        self.models[path]
+                            .meshes
+                            .iter()
+                            .any(|m| {
+                                m.material
+                                    .tree
+                                    .and_then(|t| t.fall)
+                                    .is_some_and(|fall| fall.collisions)
+                            })
+                            .then_some(index)
+                    })
+                    .collect(),
                 levels,
                 sphere,
                 material,
@@ -2584,6 +2601,15 @@ pub(crate) fn upload_scene(
             &mut table.terrain_meshes,
             &mut particle_texture_dependencies,
         )?;
+        for (path, levels) in &table.terrain_meshes {
+            if levels.iter().flatten().any(|(mesh, _)| {
+                renderer
+                    .leaf_source(*mesh)
+                    .is_some_and(|s| s.settings.collisions)
+            }) {
+                table.leaf_collision_terrains.insert(table.terrains[path].1);
+            }
+        }
         for (path, image) in &assets.ui_images {
             let texture = renderer.create_ui_texture(image.size[0], image.size[1], &image.rgba)?;
             created.ui_textures.insert(texture);

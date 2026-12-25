@@ -8,6 +8,8 @@ license.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+engine-physics = { path = "../engine-physics" }
+glam.workspace = true
 engine-render = { path = "../engine-render" }
 engine-scene = { path = "../engine-scene" }
 engine-terrain = { path = "../engine-terrain" }

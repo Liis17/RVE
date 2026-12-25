@@ -2,7 +2,7 @@
 
 Parent: [[Index]]
 
-Tree Generator открывает [[Engine/EngineTree]] из Project в отдельном окне. `editor/src/tree_edit.rs` ведёт историю и конфликт с диском, запускает фоновую сборку актуальных параметров. `editor/src/viewport/tree_preview.rs` показывает модель в отдельном viewport. Save обновляет сцену, Place in Scene создаёт объект через историю сцены.
+Tree Generator открывает [[Engine/EngineTree]] из Project в отдельном окне. `editor/src/tree_edit.rs` ведёт историю и конфликт с диском, запускает фоновую сборку актуальных параметров. `editor/src/viewport/tree_preview.rs` показывает модель в отдельном viewport с локальным ветром и листопадом из [[Engine/EngineTree]]. Save обновляет сцену, Place in Scene создаёт объект через историю сцены.
 
 ## Назначение
 
