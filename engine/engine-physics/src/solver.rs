@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 use glam::{Mat3, Vec3};
 
 use crate::island::Island;
+use crate::joint::{Joint, JointConstraint, JointHandle};
 use crate::material::combine_materials;
 use crate::narrow::{ManifoldCache, PairKey};
 use crate::world::{
@@ -32,14 +33,14 @@ struct ContactConstraint {
     restitution_bias: f32,
 }
 
-struct SolverBody {
+pub(crate) struct SolverBody {
     handle: BodyHandle,
     kind: BodyKind,
     center_of_mass: Vec3,
     inverse_mass: f32,
     inverse_inertia: Mat3,
     linear_velocity: Vec3,
-    angular_velocity: Vec3,
+    pub(crate) angular_velocity: Vec3,
     character_controller: bool,
 }
 
@@ -55,31 +56,47 @@ impl SolverBody {
             },
             center_of_mass: body.center_of_mass_world(),
             inverse_mass: body.solver_inverse_mass(),
-            inverse_inertia: if body.held {
-                Mat3::ZERO
-            } else {
-                body.inverse_inertia_world()
-            },
+            inverse_inertia: body.solver_inverse_inertia_world(),
             linear_velocity: own(body.linear_velocity),
             angular_velocity: own(body.angular_velocity),
             character_controller: body.character_controller,
         }
     }
 
-    fn velocity_at(&self, point: Vec3) -> Vec3 {
+    /// Неподвижный участник для соединений с миром; `write_back` его не записывает.
+    fn world() -> Self {
+        Self {
+            handle: BodyHandle(0),
+            kind: BodyKind::Static,
+            center_of_mass: Vec3::ZERO,
+            inverse_mass: 0.0,
+            inverse_inertia: Mat3::ZERO,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            character_controller: false,
+        }
+    }
+
+    pub(crate) fn velocity_at(&self, point: Vec3) -> Vec3 {
         if self.character_controller {
             return Vec3::ZERO;
         }
         self.linear_velocity + self.angular_velocity.cross(point - self.center_of_mass)
     }
 
-    fn apply_impulse(&mut self, point: Vec3, impulse: Vec3) {
+    pub(crate) fn apply_impulse(&mut self, point: Vec3, impulse: Vec3) {
         if self.kind != BodyKind::Dynamic {
             return;
         }
         self.linear_velocity += impulse * self.inverse_mass;
         self.angular_velocity +=
             self.inverse_inertia * (point - self.center_of_mass).cross(impulse);
+    }
+
+    pub(crate) fn apply_angular_impulse(&mut self, impulse: Vec3) {
+        if self.kind == BodyKind::Dynamic {
+            self.angular_velocity += self.inverse_inertia * impulse;
+        }
     }
 }
 
@@ -99,6 +116,7 @@ struct IslandSolver {
     body_indices: BTreeMap<BodyHandle, usize>,
     pairs: Vec<SolverPair>,
     constraints: Vec<ContactConstraint>,
+    joints: Vec<JointConstraint>,
 }
 
 struct IslandWork {
@@ -112,12 +130,15 @@ impl IslandSolver {
         island: &Island,
         bodies: &BTreeMap<BodyHandle, Body>,
         pairs: &BTreeMap<PairKey, ActivePair>,
+        joints: &BTreeMap<JointHandle, Joint>,
+        dt: f32,
     ) -> Self {
         let mut solver = Self {
             bodies: Vec::new(),
             body_indices: BTreeMap::new(),
             pairs: Vec::new(),
             constraints: Vec::new(),
+            joints: Vec::new(),
         };
 
         for key in &island.pairs {
@@ -188,7 +209,42 @@ impl IslandSolver {
                 });
             }
         }
+        solver.add_joints(island, bodies, joints, dt);
         solver
+    }
+
+    fn add_joints(
+        &mut self,
+        island: &Island,
+        bodies: &BTreeMap<BodyHandle, Body>,
+        joints: &BTreeMap<JointHandle, Joint>,
+        dt: f32,
+    ) {
+        let mut world = None;
+        for handle in &island.joints {
+            let Some(joint) = joints.get(handle) else {
+                continue;
+            };
+            let Some(first) = bodies.get(&joint.desc.body) else {
+                continue;
+            };
+            let second = joint.desc.connected.and_then(|body| bodies.get(&body));
+            let first_index = self.body_index(first);
+            let second_index = match second {
+                Some(body) => self.body_index(body),
+                None => *world.get_or_insert_with(|| {
+                    self.bodies.push(SolverBody::world());
+                    self.bodies.len() - 1
+                }),
+            };
+            self.joints.push(JointConstraint::new(
+                *handle,
+                joint,
+                (first_index, first),
+                (second_index, second),
+                dt,
+            ));
+        }
     }
 
     fn body_index(&mut self, body: &Body) -> usize {
@@ -204,6 +260,10 @@ impl IslandSolver {
     fn solve(&mut self) {
         self.warm_start();
         for _ in 0..SOLVER_ITERATIONS {
+            // Контакты решаются последними: соединение не должно оставить скорость сквозь опору.
+            for joint in &mut self.joints {
+                joint.solve(&mut self.bodies);
+            }
             for index in 0..self.constraints.len() {
                 self.solve_normal(index);
                 self.solve_friction(index);
@@ -217,6 +277,9 @@ impl IslandSolver {
     }
 
     fn warm_start(&mut self) {
+        for joint in &mut self.joints {
+            joint.warm_start(&mut self.bodies);
+        }
         for index in 0..self.constraints.len() {
             let constraint = &self.constraints[index];
             let contact = &mut self.pairs[constraint.pair].contacts[constraint.contact];
@@ -310,7 +373,13 @@ impl IslandSolver {
         self,
         bodies: &mut BTreeMap<BodyHandle, Body>,
         pairs: &mut BTreeMap<PairKey, ActivePair>,
+        joints: &mut BTreeMap<JointHandle, Joint>,
     ) {
+        for constraint in self.joints {
+            if let Some(joint) = joints.get_mut(&constraint.handle) {
+                joint.impulses = constraint.impulses;
+            }
+        }
         for solver_body in self.bodies {
             if solver_body.kind == BodyKind::Dynamic
                 && let Some(body) = bodies.get_mut(&solver_body.handle)
@@ -335,22 +404,35 @@ impl IslandSolver {
     }
 }
 
+/// Изменяемое состояние мира, которое решает [`solve`].
+pub(crate) struct SolverState<'a> {
+    pub(crate) bodies: &'a mut BTreeMap<BodyHandle, Body>,
+    pub(crate) pairs: &'a mut BTreeMap<PairKey, ActivePair>,
+    pub(crate) manifolds: &'a mut ManifoldCache,
+    pub(crate) joints: &'a mut BTreeMap<JointHandle, Joint>,
+}
+
 pub(crate) fn solve(
-    bodies: &mut BTreeMap<BodyHandle, Body>,
-    pairs: &mut BTreeMap<PairKey, ActivePair>,
-    manifolds: &mut ManifoldCache,
+    state: SolverState<'_>,
+    dt: f32,
     islands: &[Island],
     threads: NonZeroUsize,
     parallel_min_constraints: usize,
 ) -> bool {
+    let SolverState {
+        bodies,
+        pairs,
+        manifolds,
+        joints,
+    } = state;
     let mut work = Vec::new();
     let mut total_constraints = 0;
     for (order, island) in islands.iter().enumerate() {
         if !island.has_awake_body(|handle| bodies.get(&handle).is_some_and(is_awake_dynamic)) {
             continue;
         }
-        let solver = IslandSolver::build(island, bodies, pairs);
-        let constraint_count = solver.constraints.len();
+        let solver = IslandSolver::build(island, bodies, pairs, joints, dt);
+        let constraint_count = solver.constraints.len() + solver.joints.len();
         if constraint_count == 0 {
             continue;
         }
@@ -403,14 +485,14 @@ pub(crate) fn solve(
         current_result.extend(worker_results.into_iter().flatten());
         current_result.sort_unstable_by_key(|work| work.order);
         for work in current_result {
-            work.solver.write_back(bodies, pairs);
+            work.solver.write_back(bodies, pairs, joints);
         }
     } else {
         for work in &mut work {
             work.solver.solve();
         }
         for work in work {
-            work.solver.write_back(bodies, pairs);
+            work.solver.write_back(bodies, pairs, joints);
         }
     }
     for (key, pair) in pairs.iter() {

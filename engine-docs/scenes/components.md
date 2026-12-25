@@ -480,6 +480,48 @@ linear_damping = 0.1
 lock_rotation = true
 ```
 
+### `joint`
+
+Requires a collider on this object and on the connected one, and a dynamic body on at least one of them. See [joints](../physics/joints.md) for the kinds and their behavior.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `kind` | string | fixed | fixed, ball_socket, hinge, distance or spring |
+| `connected` | object ID | absent | Second object. Absent anchors to the world |
+| `anchor` | vec3 | [0,0,0] | Local point of this object |
+| `connected_anchor` | vec3 | absent | Local point of the second object or a world position. Absent uses the starting place of `anchor` |
+| `axis` | vec3 | [0,1,0] | Nonzero local hinge axis |
+| `limits_deg` | pair | absent | Hinge range, −180 ≤ min ≤ max ≤ 180 |
+| `motor_speed_deg` | number | 0 | Signed hinge speed in degrees per second |
+| `motor_max_torque` | number | 0 | Nonnegative motor torque in N·m. Zero turns it off |
+| `min_distance` | number | 0 | Nonnegative, at most `max_distance`, in metres |
+| `max_distance` | number | 1 | Largest distance in metres |
+| `rest_length` | number | 1 | Nonnegative spring length in metres |
+| `stiffness` | number | 100 | Nonnegative spring stiffness in N/m |
+| `damping` | number | 1 | Nonnegative spring damping in N·s/m |
+| `collide_connected` | bool | false | Allow contacts between the two objects |
+| `break_force` | number | absent | Positive force in newtons that breaks the joint |
+| `break_torque` | number | absent | Positive torque in N·m that breaks the joint |
+
+```toml
+[objects.collider]
+[objects.rigid_body]
+[objects.joint]
+kind = "ball_socket"
+anchor = [0.0, 1.0, 0.0]
+```
+
+```toml
+[objects.collider]
+[objects.rigid_body]
+[objects.joint]
+kind = "hinge"
+connected = "post"
+anchor = [-0.5, 0.0, 0.0]
+limits_deg = [0.0, 100.0]
+break_force = 400.0
+```
+
 ### `character_controller`
 
 Use on a non-static object without a collider or rigid body. See [physics](../physics/README.md).

@@ -13,13 +13,14 @@ use engine_scene::{
     AcousticShapeRole, AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff,
     AudioSourceComponent, AudioZoneComponent, AudioZoneRule, AudioZoneShape, CameraComponent,
     CharacterControllerComponent, ColliderComponent, ColliderShape, EnvironmentComponent,
-    HeavyScript, LAYER_COUNT, LodGroup, LodLevel, LodMode, MAX_ACOUSTIC_PROBE_COUNT,
-    MAX_ACOUSTIC_PROBE_EXTENT, MAX_ACOUSTIC_PROBE_HEIGHT, MAX_ACOUSTIC_PROBE_SPACING,
-    MAX_ACOUSTIC_SHAPE_EXTENT, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT, MAX_AUDIO_ZONE_HEIGHT,
-    MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS,
-    NetAuthority, NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema,
-    ParamSpec, ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent,
-    RigidBodyKind, SceneObject, SceneTransform, SpotLightComponent, acoustic_probes_problem,
+    HeavyScript, JointComponent, JointType, LAYER_COUNT, LodGroup, LodLevel, LodMode,
+    MAX_ACOUSTIC_PROBE_COUNT, MAX_ACOUSTIC_PROBE_EXTENT, MAX_ACOUSTIC_PROBE_HEIGHT,
+    MAX_ACOUSTIC_PROBE_SPACING, MAX_ACOUSTIC_SHAPE_EXTENT, MAX_AUDIO_ZONE_BURST,
+    MAX_AUDIO_ZONE_EXTENT, MAX_AUDIO_ZONE_HEIGHT, MAX_AUDIO_ZONE_MARGIN,
+    MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS, NetAuthority,
+    NetworkIdentityComponent, NetworkTransformComponent, ParamKind, ParamSchema, ParamSpec,
+    ParamValue, PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind,
+    SceneObject, SceneTransform, SpotLightComponent, acoustic_probes_problem,
     acoustic_shape_problem,
 };
 use engine_terrain::ChunkCoord;
@@ -433,6 +434,9 @@ fn show_object(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject)
     }
     if let Some(controller) = object.character_controller {
         show_character_controller(ui, state, id, controller);
+    }
+    if let Some(joint) = &object.joint {
+        show_joint(ui, state, id, joint);
     }
     if let Some(identity) = object.network_identity {
         show_network_identity(ui, state, id, identity);
@@ -4560,6 +4564,221 @@ fn show_rigid_body(ui: &mut egui::Ui, state: &mut EditorState, id: &str, body: R
     run_menu_action(state, id, ComponentKind::RigidBody, action);
 }
 
+const JOINT_KINDS: [(JointType, &str); 5] = [
+    (JointType::Fixed, "Fixed"),
+    (JointType::BallSocket, "Ball Socket"),
+    (JointType::Hinge, "Hinge"),
+    (JointType::Distance, "Distance"),
+    (JointType::Spring, "Spring"),
+];
+
+/// Необязательное число больше нуля: флажок включает поле со значением `default`.
+fn optional_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Option<f32>,
+    default: f32,
+    suffix: &str,
+) -> egui::Response {
+    ui.label(label);
+    let response = ui
+        .horizontal(|ui| {
+            let mut enabled = value.is_some();
+            let mut response = ui.checkbox(&mut enabled, "");
+            if enabled != value.is_some() {
+                *value = enabled.then_some(default);
+            }
+            if let Some(value) = value {
+                response |= ui.add(
+                    egui::DragValue::new(value)
+                        .speed(1.0)
+                        .range(f32::MIN_POSITIVE..=f32::MAX)
+                        .suffix(suffix),
+                );
+            }
+            response
+        })
+        .inner;
+    ui.end_row();
+    response
+}
+
+fn show_joint(ui: &mut egui::Ui, state: &mut EditorState, id: &str, joint: &JointComponent) {
+    let field = OverrideField::Joint;
+    let menu = component_menu(state, id, ComponentKind::Joint);
+    let action = component_header(
+        ui,
+        HeaderTitle {
+            text: "Joint",
+            icon: component_icon(state, ComponentKind::Joint),
+        },
+        id,
+        mark(state, id, field.clone()),
+        Some(menu),
+        true,
+        |ui| {
+            egui::Grid::new("joint").num_columns(2).show(ui, |ui| {
+                choice_row(
+                    ui,
+                    state,
+                    id,
+                    "Kind",
+                    joint.kind,
+                    &JOINT_KINDS,
+                    |object, kind| {
+                        object.joint = Some(JointComponent {
+                            kind,
+                            ..joint.clone()
+                        })
+                    },
+                );
+                let mut value = joint.clone();
+                let mut combined: Option<egui::Response> = None;
+
+                ui.label("Connected").on_hover_text(
+                    "Second object with a Collider. None attaches the joint to the world.",
+                );
+                let spec = ParamSpec {
+                    name: "connected".to_owned(),
+                    kind: ParamKind::Component(ScriptComponentKind::Collider),
+                    default: ParamValue::Object(String::new()),
+                    min: None,
+                    max: None,
+                    label: None,
+                };
+                let mut target = ParamValue::Object(joint.connected.clone().unwrap_or_default());
+                let connected = ui
+                    .horizontal(|ui| ref_field(ui, state, id, &spec, &mut target))
+                    .inner;
+                ui.end_row();
+                if let ParamValue::Object(target) = target {
+                    value.connected = (!target.is_empty()).then_some(target);
+                }
+                merge_response(&mut combined, connected);
+
+                let anchor = vec3_row(ui, "Anchor", &mut value.anchor, 0.02, "");
+                merge_response(&mut combined, anchor);
+                ui.label("Connected Anchor").on_hover_text(
+                    "Local to the connected object, or a world position without one. Off: the point where Anchor is when the joint is created.",
+                );
+                ui.horizontal(|ui| {
+                    let mut enabled = value.connected_anchor.is_some();
+                    merge_response(&mut combined, ui.checkbox(&mut enabled, ""));
+                    if enabled != value.connected_anchor.is_some() {
+                        value.connected_anchor = enabled.then_some([0.0; 3]);
+                    }
+                    if let Some(point) = &mut value.connected_anchor {
+                        let response = axis_fields(ui, point, 0.02, f32::MIN..=f32::MAX, "");
+                        merge_response(&mut combined, response);
+                    }
+                });
+                ui.end_row();
+
+                match joint.kind {
+                    JointType::Fixed | JointType::BallSocket => {}
+                    JointType::Hinge => {
+                        let axis = vec3_row(ui, "Axis", &mut value.axis, 0.02, "");
+                        merge_response(&mut combined, axis);
+                        ui.label("Limits");
+                        ui.horizontal(|ui| {
+                            let mut enabled = value.limits_deg.is_some();
+                            merge_response(&mut combined, ui.checkbox(&mut enabled, ""));
+                            if enabled != value.limits_deg.is_some() {
+                                value.limits_deg = enabled.then_some([-45.0, 45.0]);
+                            }
+                            if let Some([min, max]) = &mut value.limits_deg {
+                                let lower = egui::DragValue::new(min)
+                                    .speed(0.5)
+                                    .range(-180.0..=*max)
+                                    .suffix("°");
+                                merge_response(&mut combined, ui.add(lower));
+                                let upper = egui::DragValue::new(max)
+                                    .speed(0.5)
+                                    .range(*min..=180.0)
+                                    .suffix("°");
+                                merge_response(&mut combined, ui.add(upper));
+                            }
+                        });
+                        ui.end_row();
+                        let speed = drag_row(
+                            ui,
+                            "Motor Speed",
+                            &mut value.motor_speed_deg,
+                            1.0,
+                            -f32::MAX..=f32::MAX,
+                            " °/s",
+                        );
+                        let torque = drag_row(
+                            ui,
+                            "Motor Max Torque",
+                            &mut value.motor_max_torque,
+                            0.1,
+                            0.0..=f32::MAX,
+                            " N·m",
+                        )
+                        .on_hover_text("0 turns the motor off");
+                        merge_response(&mut combined, speed | torque);
+                    }
+                    JointType::Distance => {
+                        let max = value.max_distance;
+                        let lower = drag_row(
+                            ui,
+                            "Min Distance",
+                            &mut value.min_distance,
+                            0.02,
+                            0.0..=max,
+                            " m",
+                        );
+                        let min = value.min_distance;
+                        let upper = drag_row(
+                            ui,
+                            "Max Distance",
+                            &mut value.max_distance,
+                            0.02,
+                            min..=f32::MAX,
+                            " m",
+                        );
+                        merge_response(&mut combined, lower | upper);
+                    }
+                    JointType::Spring => {
+                        for (label, number, speed, suffix) in [
+                            ("Rest Length", &mut value.rest_length, 0.02, " m"),
+                            ("Stiffness", &mut value.stiffness, 1.0, " N/m"),
+                            ("Damping", &mut value.damping, 0.1, " N·s/m"),
+                        ] {
+                            let response =
+                                drag_row(ui, label, number, speed, 0.0..=f32::MAX, suffix);
+                            merge_response(&mut combined, response);
+                        }
+                    }
+                }
+
+                ui.label("Collide Connected");
+                let collide = ui.checkbox(&mut value.collide_connected, "");
+                ui.end_row();
+                merge_response(&mut combined, collide);
+                let force = optional_row(ui, "Break Force", &mut value.break_force, 1000.0, " N");
+                let torque =
+                    optional_row(ui, "Break Torque", &mut value.break_torque, 1000.0, " N·m");
+                merge_response(&mut combined, force | torque);
+                if let Some(response) = combined {
+                    commit(state, id, "joint", &response, |object| {
+                        object.joint = Some(value);
+                    });
+                }
+            });
+        },
+    );
+    if action == HeaderAction::Revert {
+        revert(state, id, field);
+        return;
+    }
+    if action == HeaderAction::Remove {
+        state.edit_scene(|scene| scene.remove_physics_component(id, ComponentKind::Joint));
+    }
+    run_menu_action(state, id, ComponentKind::Joint, action);
+}
+
 fn show_character_controller(
     ui: &mut egui::Ui,
     state: &mut EditorState,
@@ -5584,6 +5803,7 @@ fn reference_matches(kind: &ParamKind, object: &SceneObject) -> bool {
         ScriptComponentKind::Collider => object.collider.is_some(),
         ScriptComponentKind::RigidBody => object.rigid_body.is_some(),
         ScriptComponentKind::CharacterController => object.character_controller.is_some(),
+        ScriptComponentKind::Joint => object.joint.is_some(),
         ScriptComponentKind::AudioSource => object.audio_source.is_some(),
         ScriptComponentKind::AudioZone => object.audio_zone.is_some(),
         ScriptComponentKind::AcousticShape => object.acoustic_shape.is_some(),
@@ -5705,6 +5925,17 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                     id,
                     Component::CharacterController(CharacterControllerComponent::default()),
                 )
+            });
+        }
+        // Новое соединение закрепляет объект в мире, поэтому тело должно быть dynamic.
+        if object
+            .rigid_body
+            .is_some_and(|body| body.kind == RigidBodyKind::Dynamic)
+            && object.joint.is_none()
+            && ui.button("Joint").clicked()
+        {
+            state.edit_scene(|scene| {
+                scene.set_component(id, Component::Joint(JointComponent::default()))
             });
         }
         if object.particle_emitter.is_none() && ui.button("Particle Emitter").clicked() {

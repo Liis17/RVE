@@ -5,6 +5,7 @@
 
 pub mod abi;
 mod components;
+mod joint;
 mod math;
 /// Call-scoped path queries over the scene navigation mesh (ABI 36).
 pub mod navigation;
@@ -43,6 +44,7 @@ use abi::{
     RVE_UI_VALUE_TEXT, RveUiRect, RveUiValue,
 };
 pub use components::{ComponentError, FogQuality, LightKind, MAX_LOD_READ};
+pub use joint::{HingeMotor, Joint, JointBreak, JointKind};
 pub use math::{Quat, Vec3};
 pub use platform::{FileDialog, FileDialogFilter, FileDialogId, FileDialogKind, FileDialogPoll};
 use std::collections::BTreeMap;
@@ -438,6 +440,9 @@ pub trait Script: 'static {
     /// Called once per update frame while this object overlaps a trigger pair. Runs on every frame
     /// of an active pair, including the frame it begins, and not per physics substep.
     fn on_trigger_stay(&mut self, _ctx: &mut Context<'_>, _other: Object) {}
+    /// Called when a joint between this object and another body breaks. Runs on both objects; the
+    /// joint is already removed.
+    fn on_joint_break(&mut self, _ctx: &mut Context<'_>, _event: JointBreak) {}
     /// Called when this instance starts running: it was enabled and its object is active.
     /// Runs right before `on_start` on the first run.
     fn on_enable(&mut self, _ctx: &mut Context<'_>) {}
@@ -4582,17 +4587,17 @@ impl Ui<'_> {
 #[doc(hidden)]
 pub mod __private {
     use super::{
-        AnimationMarker, Canvas, CollisionContact, Context, Element, Object, Params, Script,
-        UiEvent, ValueError, ui_event_kind, ui_value_from_abi,
+        AnimationMarker, Canvas, CollisionContact, Context, Element, JointBreak, Object, Params,
+        Script, UiEvent, ValueError, ui_event_kind, ui_value_from_abi,
     };
     use crate::abi::{
         RVE_COLLISION_ENTER, RVE_COLLISION_EXIT, RVE_NET_EVENT_MESSAGE,
         RVE_NET_EVENT_PEER_CONNECTED, RVE_NET_EVENT_PEER_DISCONNECTED, RVE_PARAM_HAS_MAX,
         RVE_PARAM_HAS_MIN, RVE_TRIGGER_ENTER, RVE_TRIGGER_EXIT, RVE_TRIGGER_STAY,
         RveAnimationMarker, RveAnimationMarkerFn, RveCollisionEvent, RveCollisionFn, RveCommandFn,
-        RveCreateFn, RveDropFn, RveHost, RveMessageFn, RveNetEvent, RveNetEventFn, RveParamDesc,
-        RveParams, RveSetPropertyFn, RveStartFn, RveStatus, RveStr, RveTimerFn, RveUiEvent,
-        RveUiEventFn, RveUpdateFn, RveValue,
+        RveCreateFn, RveDropFn, RveHost, RveJointBreakEvent, RveJointBreakFn, RveMessageFn,
+        RveNetEvent, RveNetEventFn, RveParamDesc, RveParams, RveSetPropertyFn, RveStartFn,
+        RveStatus, RveStr, RveTimerFn, RveUiEvent, RveUiEventFn, RveUpdateFn, RveValue,
     };
     use std::any::Any;
     use std::ffi::c_void;
@@ -4627,6 +4632,7 @@ pub mod __private {
         disable: RveStartFn,
         set_property: RveSetPropertyFn,
         animation_marker: RveAnimationMarkerFn,
+        joint_break: RveJointBreakFn,
         params: &'static [RveParamDesc],
     ) -> crate::abi::RveScriptDesc {
         crate::abi::RveScriptDesc {
@@ -4650,6 +4656,7 @@ pub mod __private {
             on_timer: Some(timer),
             set_property: Some(set_property),
             animation_marker: Some(animation_marker),
+            joint_break: Some(joint_break),
         }
     }
 
@@ -4861,6 +4868,31 @@ pub mod __private {
                 &instance.declared_properties,
             )?;
             instance.script.on_animation_marker(&mut context, &event);
+            context.sync_script_properties(instance.script.as_ref())?;
+            context.commit()
+        }));
+        status_from_result(host, result)
+    }
+
+    pub unsafe fn joint_break(
+        instance: *mut c_void,
+        host: *const RveHost,
+        event: *const RveJointBreakEvent,
+    ) -> RveStatus {
+        if instance.is_null() || host.is_null() || event.is_null() {
+            return report(host, "null joint-break callback argument", RveStatus::Error);
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the event pointer is valid for this ABI callback.
+            let event = JointBreak::from_abi(unsafe { *event });
+            // SAFETY: instance and host are valid for this synchronous ABI callback.
+            let instance = unsafe { &mut *instance.cast::<GuestInstance>() };
+            let mut context = Context::new_with_declared_properties(
+                unsafe { &*host },
+                &mut instance.properties,
+                &instance.declared_properties,
+            )?;
+            instance.script.on_joint_break(&mut context, event);
             context.sync_script_properties(instance.script.as_ref())?;
             context.commit()
         }));
@@ -5651,6 +5683,14 @@ macro_rules! __rve_script_descriptor {
             // SAFETY: host ABI owns the instance and call-scoped event pointer.
             unsafe { $crate::__private::animation_marker(instance, host, event) }
         }
+        unsafe extern "C" fn __rve_joint_break(
+            instance: *mut ::std::ffi::c_void,
+            host: *const $crate::abi::RveHost,
+            event: *const $crate::abi::RveJointBreakEvent,
+        ) -> $crate::abi::RveStatus {
+            // SAFETY: host ABI owns the instance and call-scoped event pointer.
+            unsafe { $crate::__private::joint_break(instance, host, event) }
+        }
         unsafe extern "C" fn __rve_drop_instance(
             instance: *mut ::std::ffi::c_void,
         ) -> $crate::abi::RveStatus {
@@ -5676,6 +5716,7 @@ macro_rules! __rve_script_descriptor {
             __rve_disable,
             __rve_set_property,
             __rve_animation_marker,
+            __rve_joint_break,
             __RVE_PARAMS,
         )
     }};

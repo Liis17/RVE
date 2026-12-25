@@ -13,6 +13,7 @@ Getters return tables or nil. Component setters return success and take partial 
 - `object:get_collider()`, `object:set_collider(fields)` use `shape` (box, sphere, capsule, read-only convex_mesh or triangle_mesh), vectors `size`, `offset`, numbers `radius`, `height`, boolean `trigger`. `object:set_collider_enabled(boolean) → boolean`, `object:is_collider_enabled() → boolean?`, `object:get_overlaps() → object[]` control participation and read contacts.
 - `object:get_rigid_body()`, `object:set_rigid_body(fields)` use `kind` (static, kinematic, dynamic), `mass`, `linear_damping`, `angular_damping`, `gravity_scale`, boolean `lock_rotation`. `object:get_velocity() → vector?`, `object:set_velocity(vector)`, `object:add_impulse(vector)`, `object:add_force(vector)` read velocity or return success applying motion.
 - `object:get_controller()`, `object:set_controller(fields)` use `radius`, `height`, `step_height`, `max_slope_deg`, `snap_distance`, `skin`, `push_strength`, `jump_height`, `gravity_scale` and boolean `use_gravity`. `object:move(displacement)`, `object:simple_move(velocity)` take vectors and return a table with `grounded`, `collided` flags or nil. `object:is_grounded() → boolean`, `object:jump() → boolean`, `object:vertical_velocity() → number` query or request a jump.
+- `object:get_joint()`, `object:set_joint(joint)`, `object:remove_joint() → boolean` read, replace or remove the joint owned by the object. The table fields, their defaults and `on_joint_break` are listed in [Joints](../../physics/joints.md#joint-component).
 
 ### Queries
 
@@ -139,6 +140,57 @@ Returns true after updating body settings. Dead objects return false. Invalid se
 local S = {}
 function S:on_start()
   self.object:set_rigid_body({kind="kinematic",mass=3})
+end
+return S
+```
+
+### object:get_joint
+
+`self.object:get_joint()`
+
+No parameters.
+
+Returns the [joint settings](../../physics/joints.md#joint-component) or nil when the object owns no joint. `connected` is an object, or nil for the world.
+
+```lua
+local S = {}
+function S:on_start()
+  local joint = self.object:get_joint()
+  if joint then rve.log(joint.kind, joint.connected and joint.connected.name) end
+end
+return S
+```
+
+### object:set_joint
+
+`self.object:set_joint(joint)`
+
+| Parameter | Type | Default | Allowed values |
+|---|---|---|---|
+| joint | table | Required | Complete joint. Omitted fields take component defaults |
+
+Returns true after creating or replacing the joint, false when either object no longer exists. Unknown fields, invalid numbers and pairs without colliders or a dynamic body raise errors.
+
+```lua
+local S = {}
+function S:on_start()
+  self.object:set_joint({kind="hinge",axis={x=0,y=0,z=1},limits_deg={-45,45}})
+end
+return S
+```
+
+### object:remove_joint
+
+`self.object:remove_joint()`
+
+No parameters.
+
+Removes the owned joint without a break event. Returns true, also without a joint, and false for a dead object.
+
+```lua
+local S = {}
+function S:on_disable()
+  self.object:remove_joint()
 end
 return S
 ```

@@ -4,7 +4,7 @@ The player integrates dynamic bodies at a fixed frequency. A static collider can
 
 ## Concepts
 
-Distances are in metres, time in seconds and Y points up. The simulation accumulates elapsed time and takes up to the configured number of steps per update. Rendering interpolates dynamic poses between steps. Fast dynamic bodies automatically use continuous collision detection for translation. Resting groups of bodies can sleep together.
+Distances are in metres, time in seconds and Y points up. The simulation accumulates elapsed time and takes up to the configured number of steps per update. Rendering interpolates dynamic poses between steps. Fast dynamic bodies automatically use continuous collision detection for translation. Resting groups of bodies connected by contacts or [joints](joints.md) can sleep together.
 
 ## Reference
 
@@ -77,6 +77,10 @@ In `[objects.collider]` choose `shape` from the following table. Dimensions are 
 | `lock_rotation` | boolean | false | Prevent rotation |
 
 A collider alone is static. Adding `[objects.rigid_body]` requires a collider. Its `kind` defaults to `dynamic` (simulation owns motion, no parent allowed). Use `static` for fixed scenery or `kinematic` for a moving platform driven by transforms. `mass` defaults to 1 and must be positive. Nonnegative `linear_damping` and `angular_damping` default to 0 and 0.05. `gravity_scale` multiplies acceleration (default 1). `lock_rotation` defaults to false.
+
+### Joint
+
+Use `[objects.joint]` to tie the body to another object or to the world. See [Joints](joints.md) for all fields, scripts and events.
 
 ### Character controller
 

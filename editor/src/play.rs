@@ -23,7 +23,7 @@ use engine_resources::ResourceHandle;
 use engine_scene::document::mesh_collider_model;
 use engine_scene::prefab::PREFAB_EXTENSION;
 use engine_scene::{
-    AudioRequest, MIX_SNAPSHOT_EXTENSION, ObjectHandle, PrefabTemplate, SceneDocument,
+    AudioRequest, MIX_SNAPSHOT_EXTENSION, NetMode, ObjectHandle, PrefabTemplate, SceneDocument,
     SoundEventCatalog, VoiceId, World, activity_audio_requests,
 };
 use engine_script::{
@@ -1334,6 +1334,9 @@ impl PlaySession {
                 .sync
                 .sync_world_commands(&mut self.world)
                 .map_err(|error| error.to_string())?;
+            // Соединения сверяются после всех вставок и удалений тел этого кадра, как в runtime.
+            let client = self.host.network_mode() == NetMode::Client;
+            let joints = physics.sync.sync_joints(&self.world, client);
             physics.warnings.extend(
                 physics
                     .sync
@@ -1343,7 +1346,8 @@ impl PlaySession {
             );
             commands.extend(synced);
             commands.append(&mut physics.velocities);
-            let changes = std::mem::take(&mut physics.changes);
+            let mut changes = std::mem::take(&mut physics.changes);
+            changes.extend(joints);
             physics
                 .client
                 .step_with_changes(frame_time.dt, changes, commands)
@@ -2031,7 +2035,7 @@ impl PlayPhysics {
             Some(PhysicsReceive::Step(result)) => {
                 if result.skipped_commands > 0 {
                     self.warnings.push(format!(
-                        "физика отклонила команд коллайдера или тела: {}",
+                        "физика отклонила команд коллайдера, тела или соединений: {}",
                         result.skipped_commands
                     ));
                 }
@@ -2039,6 +2043,7 @@ impl PlayPhysics {
                     .apply_physics_poses(world, &result.poses)
                     .map_err(|error| error.to_string())?;
                 host.set_physics_snapshot_with_sync(result.snapshot, &self.sync);
+                self.sync.apply_joint_breaks(world, &result.events);
                 host.queue_physics_events(result.events);
                 Ok(())
             }
@@ -2482,7 +2487,7 @@ rules = [{ event = "/audio/birds.rvesound", per_minute = 8.0, burst = 2, height 
             .rev()
             .find_map(|change| match change {
                 BodyChange::Insert { desc, .. } => Some(desc),
-                BodyChange::Remove { .. } | BodyChange::PendingRegions(_) => None,
+                _ => None,
             })
             .unwrap();
         let hit = engine_physics::raycast(&ray, &body.collider.shape, body.pose)
@@ -2841,6 +2846,64 @@ mass = 1.0
 
         let ball = session.world.handle("ball").unwrap();
         assert!(session.world.local_transform(ball).unwrap().position.y < 2.0);
+        session.stop();
+    }
+
+    #[test]
+    fn play_creates_joints_and_removes_the_component_after_a_break() {
+        let source = r#"
+[[assets]]
+path = "/joint.lua"
+[[objects]]
+id = "camera"
+[objects.camera]
+[[objects]]
+id = "held"
+[objects.collider]
+[objects.rigid_body]
+kind = "dynamic"
+[objects.joint]
+[[objects]]
+id = "torn"
+[objects.transform]
+position = [5.0, 0.0, 0.0]
+[objects.collider]
+[objects.rigid_body]
+kind = "dynamic"
+[objects.joint]
+break_force = 0.01
+[[objects.lite_scripts]]
+path = "/joint.lua"
+"#;
+        let script = r#"
+local Script = {}
+function Script:on_joint_break(other)
+  rve.log("break " .. tostring(other) .. " " .. tostring(self.object:get_joint()))
+end
+return Script
+"#;
+        let mut session =
+            PlaySession::start(&document(source), None, |_| Ok(script.to_owned())).unwrap();
+        let mut breaks = Vec::new();
+        for _ in 0..30 {
+            session.step(1.0 / 60.0).unwrap();
+            breaks.extend(
+                session
+                    .drain_events()
+                    .into_iter()
+                    .map(|event| event.message),
+            );
+        }
+        assert_eq!(breaks, ["break nil nil"]);
+        let position = |id: &str| {
+            let object = session.world.handle(id).unwrap();
+            session.world.local_transform(object).unwrap().position.y
+        };
+        assert!(position("held").abs() < 0.05, "{}", position("held"));
+        assert!(position("torn") < -0.5, "{}", position("torn"));
+        let joint = |id: &str| session.world.joint(session.world.handle(id).unwrap());
+        assert!(joint("held").is_some());
+        assert!(joint("torn").is_none());
         session.stop();
     }
 

@@ -6,7 +6,7 @@ use engine_mcp::{Permission, ToolSpec};
 use engine_scene::{
     AcousticProbesComponent, AcousticShapeComponent, AnimatorComponent, AudioSourceComponent,
     AudioZoneComponent, CameraComponent, CharacterControllerComponent, ColliderComponent,
-    DirectionalLightComponent, EnvironmentComponent, LodGroup, MeshRenderer,
+    DirectionalLightComponent, EnvironmentComponent, JointComponent, LodGroup, MeshRenderer,
     NetworkIdentityComponent, NetworkTransformComponent, ParamValue, ParticleEmitterComponent,
     PointLightComponent, RigidBodyComponent, SceneTransform, SpotLightComponent,
 };
@@ -62,7 +62,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "set_component",
         "Merge component JSON over its current value by default, validate, and store one undoable edit.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["transform","terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]},"value":{"type":"object"},"merge":{"type":"boolean"}},"required":["id","kind","value"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -82,7 +82,7 @@ pub(super) fn tool_specs() -> Vec<ToolSpec> {
     tools.push(ToolSpec::new(
         "remove_component",
         "Remove a component using its scene command and validation rules.",
-        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
+        json!({"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["terrain","camera","mesh_renderer","lod_group","directional_light","point_light","spot_light","environment","collider","rigid_body","character_controller","joint","audio_source","audio_zone","acoustic_shape","acoustic_probes","animator","particle_emitter","volumetric_fog","network_identity","network_transform","ui_canvas"]}},"required":["id","kind"],"additionalProperties":false}),
         Permission::EditScene,
     ));
     tools.push(ToolSpec::new(
@@ -426,9 +426,10 @@ fn remove_component(arguments: &Value, state: &mut EditorState) -> Result<Value,
         ComponentKind::Camera => scene.remove_camera(id)?,
         ComponentKind::MeshRenderer => scene.remove_mesh_renderer(id)?,
         ComponentKind::LodGroup => scene.set_lod_group(id, None)?,
-        ComponentKind::Collider | ComponentKind::RigidBody | ComponentKind::CharacterController => {
-            scene.remove_physics_component(id, kind)?
-        }
+        ComponentKind::Collider
+        | ComponentKind::RigidBody
+        | ComponentKind::CharacterController
+        | ComponentKind::Joint => scene.remove_physics_component(id, kind)?,
         ComponentKind::AudioSource => scene.remove_audio_source(id)?,
         ComponentKind::AudioZone => scene.remove_audio_zone(id)?,
         ComponentKind::AcousticShape => scene.remove_acoustic_shape(id)?,
@@ -618,6 +619,7 @@ fn component_from_value(kind: ComponentKind, value: Value) -> Result<Component, 
         ComponentKind::CharacterController => {
             parse!(CharacterControllerComponent, CharacterController)
         }
+        ComponentKind::Joint => parse!(JointComponent, Joint),
         ComponentKind::AudioSource => parse!(AudioSourceComponent, AudioSource),
         ComponentKind::AudioZone => parse!(AudioZoneComponent, AudioZone),
         ComponentKind::AcousticShape => parse!(AcousticShapeComponent, AcousticShape),
@@ -1150,6 +1152,56 @@ mod tests {
                 .audio_zone
                 .is_some()
         );
+    }
+
+    #[test]
+    fn joint_can_be_added_merged_removed_and_undone_through_mcp() {
+        let mut fixture = TempProject::new();
+        for (kind, value) in [
+            ("collider", json!({})),
+            ("rigid_body", json!({"kind":"dynamic"})),
+            ("joint", json!({"kind":"hinge","limits_deg":[-30.0,30.0]})),
+        ] {
+            call(
+                "set_component",
+                &json!({"id":"camera","kind":kind,"merge":false,"value":value}),
+                &mut fixture.state,
+            )
+            .unwrap();
+        }
+        call(
+            "set_component",
+            &json!({"id":"camera","kind":"joint","value":{"break_force":200.0}}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        let joint = |fixture: &TempProject| {
+            let scene = fixture.state.scene.as_ref().unwrap();
+            scene.object("camera").unwrap().joint.clone()
+        };
+        let merged = joint(&fixture).unwrap();
+        assert_eq!(merged.kind, engine_scene::JointType::Hinge);
+        assert_eq!(merged.limits_deg, Some([-30.0, 30.0]));
+        assert_eq!(merged.break_force, Some(200.0));
+
+        let error = call(
+            "set_component",
+            &json!({"id":"camera","kind":"joint","value":{"connected":"missing"}}),
+            &mut fixture.state,
+        )
+        .unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        assert_eq!(joint(&fixture), Some(merged.clone()));
+
+        call(
+            "remove_component",
+            &json!({"id":"camera","kind":"joint"}),
+            &mut fixture.state,
+        )
+        .unwrap();
+        assert!(joint(&fixture).is_none());
+        assert!(fixture.state.scene.as_mut().unwrap().undo());
+        assert_eq!(joint(&fixture), Some(merged));
     }
 
     #[test]

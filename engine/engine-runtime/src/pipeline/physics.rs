@@ -10,7 +10,7 @@ pub(crate) fn apply_physics_step(
 ) -> Result<(), String> {
     if result.skipped_commands > 0 {
         log::warn!(
-            "[physics] отклонено команд коллайдера или тела: {}",
+            "[physics] отклонено команд коллайдера, тела или соединений: {}",
             result.skipped_commands
         );
     }
@@ -23,6 +23,7 @@ pub(crate) fn apply_physics_step(
         result.interpolation_alpha,
     );
     scripts.set_physics_snapshot_with_sync(result.snapshot, sync);
+    sync.apply_joint_breaks(world, &result.events);
     scripts.queue_physics_events(result.events);
     Ok(())
 }

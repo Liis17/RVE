@@ -7,9 +7,9 @@ use engine_scene::document::MaterialOverride;
 use engine_scene::{
     AcousticProbesComponent, AcousticShapeComponent, AnimatorComponent, AudioSourceComponent,
     AudioZoneComponent, CameraComponent, CameraCursor, CharacterControllerComponent,
-    ColliderComponent, DirectionalLightComponent, EnvironmentComponent, Expansion, LodGroup,
-    MeshRenderer, NetworkIdentityComponent, NetworkTransformComponent, ObjectOrigin, ParamValue,
-    ParticleEmitterComponent, PointLightComponent, PrefabInstance, PrefabOverride,
+    ColliderComponent, DirectionalLightComponent, EnvironmentComponent, Expansion, JointComponent,
+    LodGroup, MeshRenderer, NetworkIdentityComponent, NetworkTransformComponent, ObjectOrigin,
+    ParamValue, ParticleEmitterComponent, PointLightComponent, PrefabInstance, PrefabOverride,
     ProceduralSkyComponent, RigidBodyComponent, SceneAsset, SceneDocument, SceneError, SceneObject,
     SceneTransform, SpotLightComponent,
 };
@@ -101,6 +101,7 @@ pub enum ComponentKind {
     Collider,
     RigidBody,
     CharacterController,
+    Joint,
     AudioSource,
     AudioZone,
     AcousticShape,
@@ -128,6 +129,7 @@ pub enum Component {
     Collider(ColliderComponent),
     RigidBody(RigidBodyComponent),
     CharacterController(CharacterControllerComponent),
+    Joint(JointComponent),
     AudioSource(AudioSourceComponent),
     AudioZone(AudioZoneComponent),
     AcousticShape(AcousticShapeComponent),
@@ -155,6 +157,7 @@ impl Component {
             Self::Collider(_) => ComponentKind::Collider,
             Self::RigidBody(_) => ComponentKind::RigidBody,
             Self::CharacterController(_) => ComponentKind::CharacterController,
+            Self::Joint(_) => ComponentKind::Joint,
             Self::AudioSource(_) => ComponentKind::AudioSource,
             Self::AudioZone(_) => ComponentKind::AudioZone,
             Self::AcousticShape(_) => ComponentKind::AcousticShape,
@@ -185,6 +188,7 @@ impl Component {
             ComponentKind::CharacterController => {
                 Self::CharacterController(object.character_controller?)
             }
+            ComponentKind::Joint => Self::Joint(object.joint.clone()?),
             ComponentKind::AudioSource => Self::AudioSource(object.audio_source.clone()?),
             ComponentKind::AudioZone => Self::AudioZone(object.audio_zone.clone()?),
             ComponentKind::AcousticShape => Self::AcousticShape(object.acoustic_shape.clone()?),
@@ -223,6 +227,11 @@ impl Component {
             ComponentKind::CharacterController => {
                 Self::CharacterController(CharacterControllerComponent::default())
             }
+            // Второй объект сохраняется: соединение с миром может оказаться недопустимым.
+            ComponentKind::Joint => Self::Joint(JointComponent {
+                connected: object.joint.as_ref()?.connected.clone(),
+                ..JointComponent::default()
+            }),
             // Как и модель Mesh Renderer, клип сохраняется: без него источник не задан.
             ComponentKind::AudioSource => Self::AudioSource(AudioSourceComponent::with_clip(
                 object.audio_source.as_ref()?.clip.clone(),
@@ -274,6 +283,7 @@ impl Component {
             Self::Collider(value) => object.collider = Some(value),
             Self::RigidBody(value) => object.rigid_body = Some(value),
             Self::CharacterController(value) => object.character_controller = Some(value),
+            Self::Joint(value) => object.joint = Some(value),
             Self::AudioSource(value) => object.audio_source = Some(value),
             Self::AudioZone(value) => object.audio_zone = Some(value),
             Self::AcousticShape(value) => object.acoustic_shape = Some(value),
@@ -1455,7 +1465,8 @@ impl EditorScene {
         self.delete_objects(&[id.to_owned()])
     }
 
-    /// Удаляет объекты с потомками одной записью истории.
+    /// Удаляет объекты с потомками одной записью истории. Соединения оставшихся объектов с
+    /// удалёнными удаляются вместе с ними.
     pub fn delete_objects(&mut self, ids: &[String]) -> Result<(), String> {
         let mut removed = HashSet::new();
         for id in ids {
@@ -1472,6 +1483,7 @@ impl EditorScene {
             document
                 .instances
                 .retain(|instance| !removed.contains(&instance.id));
+            detach_joints(document, |id| removed.contains(id));
             if document
                 .objects
                 .iter()
@@ -1571,7 +1583,7 @@ impl EditorScene {
                 .cloned()
                 .map(|mut object| {
                     object.parent = remap(object.parent);
-                    remap_object_script_refs(&mut object, |reference| {
+                    remap_object_refs(&mut object, |reference| {
                         rename_reference(&renamed, reference.to_owned())
                     });
                     object.id = renamed[&object.id].clone();
@@ -1588,7 +1600,7 @@ impl EditorScene {
                 .cloned()
                 .map(|mut instance| {
                     instance.parent = remap(instance.parent);
-                    remap_instance_script_refs(&mut instance, |reference| {
+                    remap_instance_refs(&mut instance, |reference| {
                         rename_reference(&renamed, reference.to_owned())
                     });
                     instance.id = renamed[&instance.id].clone();
@@ -1680,6 +1692,12 @@ impl EditorScene {
             })
             .map(|object| renamed[&object.id].clone())
             .collect::<Vec<_>>();
+        let known = self
+            .view()
+            .objects
+            .iter()
+            .map(|object| object.id.clone())
+            .collect::<HashSet<_>>();
         self.edit(None, |document| {
             if document
                 .objects
@@ -1705,7 +1723,14 @@ impl EditorScene {
                     _ => None,
                 };
                 object.id = renamed[&object.id].clone();
-                remap_object_script_refs(&mut object, |reference| {
+                // Второй объект мог остаться в другой сцене: такое соединение не вставляется.
+                object.joint = object.joint.take().filter(|joint| {
+                    joint
+                        .connected
+                        .as_ref()
+                        .is_none_or(|id| renamed.contains_key(id) || known.contains(id))
+                });
+                remap_object_refs(&mut object, |reference| {
                     rename_reference(&renamed, reference.to_owned())
                 });
                 if let Some(camera) = &mut object.camera {
@@ -1881,7 +1906,7 @@ impl EditorScene {
                     .take()
                     .map(|parent| rename_reference(&renamed, parent));
             }
-            remap_document_script_refs(document, |reference| {
+            remap_document_refs(document, |reference| {
                 rename_reference(&renamed, reference.to_owned())
             });
             Ok(())
@@ -2512,19 +2537,28 @@ impl EditorScene {
         })
     }
 
-    /// Удаляет физический компонент одной правкой. Rigid Body без коллайдера документ не
-    /// принимает, поэтому коллайдер удаляется вместе с телом.
+    /// Удаляет физический компонент одной правкой. Rigid Body и соединения без коллайдера документ
+    /// не принимает, поэтому вместе с коллайдером удаляются тело, соединение объекта и соединения
+    /// других объектов с ним.
     pub fn remove_physics_component(
         &mut self,
         id: &str,
         kind: ComponentKind,
     ) -> Result<(), String> {
+        if kind == ComponentKind::Collider && self.origin(id).is_none() {
+            return self.edit(None, |document| {
+                let object = find_object_mut(document, id)?;
+                object.collider = None;
+                object.rigid_body = None;
+                object.joint = None;
+                detach_joints(document, |connected| connected == id);
+                Ok(())
+            });
+        }
         self.edit_object(id, None, |object| {
             match kind {
-                ComponentKind::Collider => {
-                    object.collider = None;
-                    object.rigid_body = None;
-                }
+                ComponentKind::Collider => object.collider = None,
+                ComponentKind::Joint => object.joint = None,
                 ComponentKind::RigidBody => object.rigid_body = None,
                 ComponentKind::CharacterController => object.character_controller = None,
                 other => return Err(format!("{other:?} не является физическим компонентом")),
@@ -2883,10 +2917,8 @@ fn rename_reference(renamed: &std::collections::HashMap<String, String>, id: Str
     id
 }
 
-pub(super) fn remap_object_script_refs(
-    object: &mut SceneObject,
-    mut remap: impl FnMut(&str) -> String,
-) {
+/// Переносит ссылки на объекты в параметрах скриптов и соединении.
+pub(super) fn remap_object_refs(object: &mut SceneObject, mut remap: impl FnMut(&str) -> String) {
     fn remap_params(
         params: &mut BTreeMap<String, ParamValue>,
         remap: &mut impl FnMut(&str) -> String,
@@ -2906,6 +2938,7 @@ pub(super) fn remap_object_script_refs(
             visit(value, remap);
         }
     }
+    remap_joint(&mut object.joint, &mut remap);
     for script in &mut object.lite_scripts {
         remap_params(&mut script.params, &mut remap);
     }
@@ -2914,23 +2947,21 @@ pub(super) fn remap_object_script_refs(
     }
 }
 
-pub(super) fn remap_document_script_refs(
+pub(super) fn remap_document_refs(
     document: &mut SceneDocument,
     mut remap: impl FnMut(&str) -> String,
 ) {
     for object in &mut document.objects {
-        remap_object_script_refs(object, &mut remap);
+        remap_object_refs(object, &mut remap);
     }
     for instance in &mut document.instances {
-        remap_instance_script_refs(instance, &mut remap);
+        remap_instance_refs(instance, &mut remap);
     }
 }
 
-fn remap_instance_script_refs(
-    instance: &mut PrefabInstance,
-    mut remap: impl FnMut(&str) -> String,
-) {
+fn remap_instance_refs(instance: &mut PrefabInstance, mut remap: impl FnMut(&str) -> String) {
     for change in &mut instance.overrides {
+        remap_joint(&mut change.joint, &mut remap);
         for params in &mut change.lite_params {
             for value in params.params.values_mut() {
                 remap_param_value(value, &mut remap);
@@ -2941,6 +2972,36 @@ fn remap_instance_script_refs(
                 remap_param_value(value, &mut remap);
             }
         }
+    }
+}
+
+fn remap_joint(joint: &mut Option<JointComponent>, remap: &mut impl FnMut(&str) -> String) {
+    if let Some(connected) = joint.as_mut().and_then(|joint| joint.connected.as_mut()) {
+        *connected = remap(connected);
+    }
+}
+
+/// Удаляет соединения с объектами, для которых `gone` верно, и такие же overrides экземпляров.
+fn detach_joints(document: &mut SceneDocument, gone: impl Fn(&str) -> bool) {
+    let detach = |joint: &mut Option<JointComponent>| {
+        if joint
+            .as_ref()
+            .and_then(|joint| joint.connected.as_deref())
+            .is_some_and(&gone)
+        {
+            *joint = None;
+        }
+    };
+    for object in &mut document.objects {
+        detach(&mut object.joint);
+    }
+    for instance in &mut document.instances {
+        for change in &mut instance.overrides {
+            detach(&mut change.joint);
+        }
+        instance
+            .overrides
+            .retain(|change| !prefabs::is_empty(change));
     }
 }
 
@@ -4361,6 +4422,122 @@ mod tests {
         assert!(object.collider.is_some() && object.rigid_body.is_some());
         assert!(scene.redo());
         assert!(scene.object(&id).unwrap().collider.is_none());
+    }
+
+    /// Два dynamic тела: `crate` соединён с `anchor`.
+    fn joint_scene() -> EditorScene {
+        let mut scene = scene();
+        for name in ["anchor", "crate"] {
+            let id = scene.create_object(&NewObject::Empty, None).unwrap();
+            scene.change_id(&id, name).unwrap();
+            scene
+                .set_component(name, Component::Collider(ColliderComponent::default()))
+                .unwrap();
+            scene
+                .set_component(name, Component::RigidBody(RigidBodyComponent::default()))
+                .unwrap();
+        }
+        let joint = JointComponent {
+            kind: engine_scene::JointType::Hinge,
+            connected: Some("anchor".to_owned()),
+            ..JointComponent::default()
+        };
+        scene
+            .set_component("crate", Component::Joint(joint))
+            .unwrap();
+        scene
+    }
+
+    fn connected(scene: &EditorScene, id: &str) -> Option<String> {
+        scene.object(id)?.joint.clone()?.connected
+    }
+
+    #[test]
+    fn joint_references_follow_renames_copies_and_pastes() {
+        let mut scene = joint_scene();
+        scene.change_id("anchor", "hook").unwrap();
+        assert_eq!(connected(&scene, "crate").as_deref(), Some("hook"));
+        assert!(scene.undo());
+        assert_eq!(connected(&scene, "crate").as_deref(), Some("anchor"));
+
+        // Копия одного владельца держится за прежний объект, копия пары — за копию.
+        let copy = scene.duplicate_object("crate").unwrap();
+        assert_eq!(connected(&scene, &copy).as_deref(), Some("anchor"));
+        let roots = ["anchor".to_owned(), "crate".to_owned()];
+        let pair = scene.duplicate_roots(&roots).unwrap();
+        assert_eq!(connected(&scene, &pair[1]), Some(pair[0].clone()));
+
+        // В другой сцене второго объекта нет: владелец вставляется без соединения.
+        let alone = scene.subtrees(&roots[1..]).unwrap();
+        let both = scene.subtrees(&roots).unwrap();
+        let mut target = EditorScene::new_untitled().unwrap();
+        let pasted = target.insert_copies(alone).unwrap();
+        let object = target.object(&pasted[0]).unwrap();
+        assert!(object.rigid_body.is_some() && object.joint.is_none());
+        let pasted = target.insert_copies(both).unwrap();
+        assert_eq!(connected(&target, &pasted[1]), Some(pasted[0].clone()));
+    }
+
+    #[test]
+    fn deleting_a_joint_participant_or_its_collider_removes_the_joint_in_one_step() {
+        let mut scene = joint_scene();
+        scene.delete_object("anchor").unwrap();
+        assert!(scene.object("crate").unwrap().joint.is_none());
+        assert!(scene.undo());
+        assert_eq!(connected(&scene, "crate").as_deref(), Some("anchor"));
+
+        scene
+            .remove_physics_component("anchor", ComponentKind::Collider)
+            .unwrap();
+        assert!(scene.object("anchor").unwrap().collider.is_none());
+        assert!(scene.object("crate").unwrap().joint.is_none());
+        assert!(scene.undo());
+        assert!(scene.object("crate").unwrap().joint.is_some());
+
+        scene
+            .remove_physics_component("crate", ComponentKind::Collider)
+            .unwrap();
+        let object = scene.object("crate").unwrap();
+        assert!(object.collider.is_none());
+        assert!(object.rigid_body.is_none() && object.joint.is_none());
+        assert!(scene.undo());
+
+        scene
+            .remove_physics_component("crate", ComponentKind::Joint)
+            .unwrap();
+        let object = scene.object("crate").unwrap();
+        assert!(object.joint.is_none() && object.rigid_body.is_some());
+    }
+
+    #[test]
+    fn joint_component_resets_keeping_its_object_and_rejects_invalid_pairs() {
+        let mut scene = joint_scene();
+        let Some(Component::Joint(reset)) =
+            Component::reset(scene.object("crate").unwrap(), ComponentKind::Joint)
+        else {
+            panic!("joint сбрасывается");
+        };
+        assert_eq!(reset.connected.as_deref(), Some("anchor"));
+        assert_eq!(reset.kind, engine_scene::JointType::Fixed);
+
+        let itself = JointComponent {
+            connected: Some("crate".to_owned()),
+            ..JointComponent::default()
+        };
+        assert!(
+            scene
+                .set_component("crate", Component::Joint(itself))
+                .is_err()
+        );
+        scene
+            .remove_physics_component("anchor", ComponentKind::RigidBody)
+            .unwrap();
+        // Последнее dynamic тело пары убрать нельзя, пока соединение на месте.
+        let error = scene
+            .remove_physics_component("crate", ComponentKind::RigidBody)
+            .unwrap_err();
+        assert!(error.contains("dynamic"), "{error}");
+        assert!(scene.object("crate").unwrap().rigid_body.is_some());
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use glam::{Mat3, Quat, Vec3};
 
 use crate::broad::{BroadItem, BroadPhase, BroadPhaseOutput, CandidatePair};
+use crate::joint::{Joint, JointDesc, JointHandle};
 use crate::material::PhysicsMaterial;
 use crate::narrow::{ManifoldCache, PairKey, collide};
 use crate::pending::{PendingRegions, swept};
@@ -31,6 +32,10 @@ const CCD_MOTION_FRACTION: f32 = 0.5;
 /// Зазор броска CCD; после попадания тело заходит в препятствие на `CCD_SKIN + POSITIONAL_SLOP / 2`,
 /// чтобы следующий подшаг построил контакт.
 const CCD_SKIN: f32 = 1.0e-3;
+/// Проходы проекции коррекции соединений на плоскости контактов.
+const MAX_CORRECTION_PLANES: usize = 4;
+/// Остаток сдвига в опору, который ещё считается движением вдоль неё, м.
+const LINEAR_BLOCK_TOLERANCE: f32 = 1.0e-5;
 
 fn default_solver_threads() -> NonZeroUsize {
     let count = std::thread::available_parallelism().map_or(1, |available| available.get().min(4));
@@ -84,15 +89,30 @@ pub struct BodyDesc {
     pub layer: u32,
 }
 
-/// Изменение набора тел, которое сервер применяет до команд шага.
+/// Изменение набора тел и соединений. Тела и удаления сервер применяет до команд шага, а
+/// `InsertJoint` — после них: команда того же шага может сделать участника dynamic.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BodyChange {
     Insert {
         handle: BodyHandle,
         desc: BodyDesc,
     },
+    /// Удаляет тело вместе с его соединениями.
     Remove {
         handle: BodyHandle,
+    },
+    InsertJoint {
+        handle: JointHandle,
+        desc: JointDesc,
+    },
+    /// Меняет настройки соединения с теми же участниками и якорями; накопленные импульсы
+    /// сохраняются. Уже порвавшееся соединение не восстанавливается.
+    UpdateJoint {
+        handle: JointHandle,
+        desc: JointDesc,
+    },
+    RemoveJoint {
+        handle: JointHandle,
     },
     /// Заменяет весь набор ожидающих областей тирейна.
     PendingRegions(PendingRegions),
@@ -288,6 +308,15 @@ pub enum PhysicsEvent {
         first: BodyHandle,
         second: BodyHandle,
     },
+    /// Реакция превысила предел; соединение уже удалено.
+    JointBreak {
+        joint: JointHandle,
+        body: BodyHandle,
+        connected: Option<BodyHandle>,
+        /// Реакция последнего подшага: сила в ньютонах и момент в Н·м.
+        force: f32,
+        torque: f32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -303,6 +332,9 @@ pub enum PhysicsWorldError {
     UnknownBody(BodyHandle),
     DuplicateBody(BodyHandle),
     WrongBodyKind(BodyHandle),
+    InvalidJoint,
+    UnknownJoint(JointHandle),
+    DuplicateJoint(JointHandle),
 }
 
 impl fmt::Display for PhysicsWorldError {
@@ -326,6 +358,11 @@ impl fmt::Display for PhysicsWorldError {
             }
             Self::WrongBodyKind(handle) => {
                 write!(formatter, "command is not valid for body {}", handle.0)
+            }
+            Self::InvalidJoint => formatter.write_str("physics joint description is invalid"),
+            Self::UnknownJoint(handle) => write!(formatter, "unknown physics joint {}", handle.0),
+            Self::DuplicateJoint(handle) => {
+                write!(formatter, "physics joint {} already exists", handle.0)
             }
         }
     }
@@ -406,6 +443,14 @@ impl Body {
     /// Обратная масса для солвера и позиционной коррекции.
     pub(crate) fn solver_inverse_mass(&self) -> f32 {
         if self.held { 0.0 } else { self.inverse_mass }
+    }
+
+    pub(crate) fn solver_inverse_inertia_world(&self) -> Mat3 {
+        if self.held {
+            Mat3::ZERO
+        } else {
+            self.inverse_inertia_world()
+        }
     }
 
     pub(crate) fn mark_pose_changed(&mut self) {
@@ -562,6 +607,7 @@ pub struct PhysicsWorld {
     bodies: BTreeMap<BodyHandle, Body>,
     active_pairs: BTreeMap<PairKey, ActivePair>,
     manifolds: ManifoldCache,
+    joints: BTreeMap<JointHandle, Joint>,
     next_body_id: u64,
     skipped_pairs: usize,
     /// Персистентный порядок broadphase между шагами.
@@ -600,6 +646,7 @@ impl PhysicsWorld {
             bodies: BTreeMap::new(),
             active_pairs: BTreeMap::new(),
             manifolds: ManifoldCache::default(),
+            joints: BTreeMap::new(),
             next_body_id: 1,
             skipped_pairs: 0,
             broad: BroadPhase::default(),
@@ -694,6 +741,9 @@ impl PhysicsWorld {
         if self.bodies.remove(&handle).is_none() {
             return Err(PhysicsWorldError::UnknownBody(handle));
         }
+        for joint in self.joints_of(handle) {
+            self.remove_joint(joint)?;
+        }
         let mut events = Vec::new();
         let removed: Vec<_> = self
             .active_pairs
@@ -714,6 +764,143 @@ impl PhysicsWorld {
             self.wake_body(other);
         }
         Ok(events)
+    }
+
+    /// Вставляет соединение существующих тел. Хотя бы одно тело должно быть dynamic, персонаж
+    /// участником быть не может. Вставка будит оба тела и пересчитывает их пару.
+    pub fn insert_joint(
+        &mut self,
+        handle: JointHandle,
+        desc: JointDesc,
+    ) -> Result<(), PhysicsWorldError> {
+        if self.joints.contains_key(&handle) {
+            return Err(PhysicsWorldError::DuplicateJoint(handle));
+        }
+        desc.validate()?;
+        let mut has_dynamic = false;
+        for body in std::iter::once(desc.body).chain(desc.connected) {
+            let body = self
+                .bodies
+                .get(&body)
+                .ok_or(PhysicsWorldError::UnknownBody(body))?;
+            if body.character_controller {
+                return Err(PhysicsWorldError::InvalidJoint);
+            }
+            has_dynamic |= body.kind == BodyKind::Dynamic;
+        }
+        if !has_dynamic {
+            return Err(PhysicsWorldError::InvalidJoint);
+        }
+        self.joints.insert(handle, Joint::new(desc));
+        self.joint_changed(&desc);
+        Ok(())
+    }
+
+    /// Заменяет описание соединения без потери накопленных импульсов. Участники остаются прежними.
+    pub fn update_joint(
+        &mut self,
+        handle: JointHandle,
+        desc: JointDesc,
+    ) -> Result<(), PhysicsWorldError> {
+        desc.validate()?;
+        let joint = self
+            .joints
+            .get_mut(&handle)
+            .ok_or(PhysicsWorldError::UnknownJoint(handle))?;
+        if (joint.desc.body, joint.desc.connected) != (desc.body, desc.connected) {
+            return Err(PhysicsWorldError::InvalidJoint);
+        }
+        let same_kind =
+            std::mem::discriminant(&joint.desc.kind) == std::mem::discriminant(&desc.kind);
+        let impulses = joint.impulses;
+        *joint = Joint::new(desc);
+        if same_kind {
+            joint.impulses = impulses;
+        }
+        self.joint_changed(&desc);
+        Ok(())
+    }
+
+    /// Удаляет соединение, будит оба тела и пересчитывает их пару.
+    pub fn remove_joint(&mut self, handle: JointHandle) -> Result<(), PhysicsWorldError> {
+        // Тела будятся до удаления, пока соединение ещё связывает их спящий остров.
+        let desc = self
+            .joints
+            .get(&handle)
+            .ok_or(PhysicsWorldError::UnknownJoint(handle))?
+            .desc;
+        self.joint_changed(&desc);
+        self.joints.remove(&handle);
+        Ok(())
+    }
+
+    pub fn joint(&self, handle: JointHandle) -> Option<&JointDesc> {
+        self.joints.get(&handle).map(|joint| &joint.desc)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn joint_impulses(&self, handle: JointHandle) -> crate::joint::JointImpulses {
+        self.joints[&handle].impulses
+    }
+
+    pub fn joint_count(&self) -> usize {
+        self.joints.len()
+    }
+
+    /// `refresh_pairs` переносит пары спящих тел без проверки, поэтому смена соединения помечает
+    /// оба тела изменёнными.
+    fn joint_changed(&mut self, desc: &JointDesc) {
+        for handle in std::iter::once(desc.body).chain(desc.connected) {
+            self.wake_body(handle);
+            if let Some(body) = self.bodies.get_mut(&handle) {
+                body.pending_refresh = true;
+            }
+        }
+    }
+
+    fn joints_of(&self, body: BodyHandle) -> Vec<JointHandle> {
+        self.joints
+            .iter()
+            .filter(|(_, joint)| joint.involves(body))
+            .map(|(handle, _)| *handle)
+            .collect()
+    }
+
+    /// Пары соединённых тел, между которыми столкновения выключены.
+    fn joint_filtered_pairs(&self) -> HashSet<PairKey> {
+        self.joints
+            .values()
+            .filter(|joint| !joint.desc.collide_connected)
+            .filter_map(|joint| {
+                let connected = joint.desc.connected?;
+                Some(PairKey::new(joint.desc.body.0, connected.0))
+            })
+            .collect()
+    }
+
+    /// Удаляет соединения, реакция которых в этом подшаге превысила предел.
+    fn break_joints(&mut self, dt: f32) -> Vec<PhysicsEvent> {
+        let mut events = Vec::new();
+        for (&joint, state) in &self.joints {
+            let awake = std::iter::once(state.desc.body)
+                .chain(state.desc.connected)
+                .any(|body| self.bodies.get(&body).is_some_and(is_awake_dynamic));
+            if awake && let Some((force, torque)) = state.breaking_reaction(dt) {
+                events.push(PhysicsEvent::JointBreak {
+                    joint,
+                    body: state.desc.body,
+                    connected: state.desc.connected,
+                    force,
+                    torque,
+                });
+            }
+        }
+        for event in &events {
+            if let PhysicsEvent::JointBreak { joint, .. } = event {
+                self.remove_joint(*joint).expect("broken joint is present");
+            }
+        }
+        events
     }
 
     pub fn body_pose(&self, handle: BodyHandle) -> Option<Pose> {
@@ -798,6 +985,7 @@ impl PhysicsWorld {
                 .filter(|body| body.is_movable())
                 .map(|body| body.handle),
             &self.active_pairs,
+            &self.joints,
         )
     }
 
@@ -849,12 +1037,8 @@ impl PhysicsWorld {
             body.integrate_velocity(self.gravity, dt);
             body.advance_kinematic(dt, remaining_substeps);
         }
-        let events = self.refresh_pairs()?;
-        if !self
-            .bodies
-            .values()
-            .any(|body| body.is_movable() && !body.sleeping)
-        {
+        let mut events = self.refresh_pairs()?;
+        if !self.bodies.values().any(is_awake_dynamic) {
             return Ok(events);
         }
         let islands = self.islands_for_step();
@@ -863,9 +1047,13 @@ impl PhysicsWorld {
         #[cfg(not(test))]
         let parallel_min_constraints = crate::solver::PARALLEL_MIN_CONSTRAINTS;
         let ran_parallel = crate::solver::solve(
-            &mut self.bodies,
-            &mut self.active_pairs,
-            &mut self.manifolds,
+            crate::solver::SolverState {
+                bodies: &mut self.bodies,
+                pairs: &mut self.active_pairs,
+                manifolds: &mut self.manifolds,
+                joints: &mut self.joints,
+            },
+            dt,
             &islands,
             self.solver_threads,
             parallel_min_constraints,
@@ -876,12 +1064,14 @@ impl PhysicsWorld {
         }
         #[cfg(not(test))]
         let _ = ran_parallel;
+        events.extend(self.break_joints(dt));
         let fast_bodies = self.fast_bodies(dt);
         for body in self.bodies.values_mut() {
             body.integrate_position(dt);
         }
         self.sweep_fast_bodies(fast_bodies);
         crate::solver::correct_positions(&mut self.bodies, &self.active_pairs);
+        self.correct_joints();
         self.update_sleep(dt, &islands);
         Ok(events)
     }
@@ -915,58 +1105,24 @@ impl PhysicsWorld {
     /// контакт с ними решает солвер, а бросок вдоль опоры иначе остановил бы скольжение.
     /// Численный сбой броска не фатален и считается в `skipped_pairs`.
     fn sweep_fast_bodies(&mut self, fast_bodies: Vec<(BodyHandle, Pose)>) {
+        if fast_bodies.is_empty() {
+            return;
+        }
+        // Пары соединённых тел без столкновений нет среди активных, поэтому партнёр исключается явно.
+        let filtered = self.joint_filtered_pairs();
         for (handle, start) in fast_bodies {
             let Some(body) = self.bodies.get(&handle) else {
                 continue;
             };
             let end = body.collider_pose();
-            let cast_pose = Pose {
-                position: start.position,
-                rotation: end.rotation,
-            };
             let displacement = end.position - start.position;
-            let shape = &body.collider.shape;
-            let Ok(sweep) = shape
-                .aabb(cast_pose)
-                .and_then(|start| Ok(start.union(shape.aabb(end)?)))
-                .and_then(|bounds| expand_aabb(bounds, CCD_SKIN))
-            else {
-                continue;
-            };
-            let mut closest: Option<(f32, Vec3)> = None;
-            for other in self.bodies.values() {
-                let obstacle = !other.is_movable()
-                    && other.collider.enabled
-                    && !other.collider.trigger
-                    && layers_collide(&self.collision_matrix, body.layer, other.layer)
-                    && !self
-                        .active_pairs
-                        .contains_key(&PairKey::new(handle.0, other.handle.0));
-                if !obstacle
-                    || !other
-                        .collider_aabb()
-                        .is_ok_and(|bounds| bounds.overlaps(sweep))
-                {
-                    continue;
-                }
-                match cast_against(
-                    shape,
-                    cast_pose,
-                    displacement,
-                    CCD_SKIN,
-                    &other.collider.shape,
-                    other.collider_pose(),
-                    sweep,
-                ) {
-                    Ok(Some((fraction, distance, _))) => {
-                        if closest.is_none_or(|(old, _)| fraction < old) {
-                            closest = Some((fraction, distance.normal));
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => self.skipped_pairs += 1,
-                }
-            }
+            let closest = self.closest_obstacle(handle, start, end, |other| {
+                let key = PairKey::new(handle.0, other.handle.0);
+                (!self.active_pairs.contains_key(&key) && !filtered.contains(&key))
+                    .then_some(Vec3::ZERO)
+            });
+            let (closest, skipped) = closest;
+            self.skipped_pairs += skipped;
             let Some((fraction, normal)) = closest else {
                 continue;
             };
@@ -980,6 +1136,180 @@ impl PhysicsWorld {
             body.pose.position = collider_position - end.rotation * body.collider.offset;
             body.mark_pose_changed();
         }
+    }
+
+    /// Ближайшее касание при переносе коллайдера тела из `start` в `end` (с поворотом `end`):
+    /// доля переноса и нормаль в препятствие. Препятствия — включённые static и kinematic
+    /// не-триггеры, разрешённые матрицей слоёв; `start_offset` исключает препятствие (`None`) или
+    /// сдвигает начало броска к нему. Второе значение — число препятствий с численным сбоем.
+    fn closest_obstacle(
+        &self,
+        handle: BodyHandle,
+        start: Pose,
+        end: Pose,
+        start_offset: impl Fn(&Body) -> Option<Vec3>,
+    ) -> (Option<(f32, Vec3)>, usize) {
+        let mut skipped = 0;
+        let mut closest: Option<(f32, Vec3)> = None;
+        let body = &self.bodies[&handle];
+        let shape = &body.collider.shape;
+        let displacement = end.position - start.position;
+        for other in self.bodies.values() {
+            let obstacle = !other.is_movable()
+                && other.collider.enabled
+                && !other.collider.trigger
+                && layers_collide(&self.collision_matrix, body.layer, other.layer);
+            if !obstacle {
+                continue;
+            }
+            let Some(offset) = start_offset(other) else {
+                continue;
+            };
+            let cast_pose = Pose {
+                position: start.position + offset,
+                rotation: end.rotation,
+            };
+            let cast_end = Pose {
+                position: end.position + offset,
+                rotation: end.rotation,
+            };
+            let Ok(sweep) = shape
+                .aabb(cast_pose)
+                .and_then(|start| Ok(start.union(shape.aabb(cast_end)?)))
+                .and_then(|bounds| expand_aabb(bounds, CCD_SKIN))
+            else {
+                continue;
+            };
+            if !other
+                .collider_aabb()
+                .is_ok_and(|bounds| bounds.overlaps(sweep))
+            {
+                continue;
+            }
+            match cast_against(
+                shape,
+                cast_pose,
+                displacement,
+                CCD_SKIN,
+                &other.collider.shape,
+                other.collider_pose(),
+                sweep,
+            ) {
+                Ok(Some((fraction, distance, _))) => {
+                    if closest.is_none_or(|(old, _)| fraction < old) {
+                        closest = Some((fraction, distance.normal));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => skipped += 1,
+            }
+        }
+        (closest, skipped)
+    }
+
+    /// Коррекция поз соединений после интегрирования и контактной коррекции. Сдвиг каждого
+    /// участника, в том числе медленного, проверяется броском до применения: соединение не
+    /// протаскивает тело сквозь static и kinematic препятствия.
+    fn correct_joints(&mut self) {
+        if self.joints.is_empty() {
+            return;
+        }
+        let filtered = self.joint_filtered_pairs();
+        for (handle, target) in crate::joint::position_targets(&self.bodies, &self.joints) {
+            let (pose, skipped) = self.unobstructed_correction(handle, target, &filtered);
+            self.skipped_pairs += skipped;
+            if let Some(pose) = pose {
+                let body = self.bodies.get_mut(&handle).expect("body was corrected");
+                body.pose = pose;
+                body.mark_pose_changed();
+            }
+        }
+    }
+
+    /// Часть коррекции до `target`, которую не перекрывает препятствие; `None` — тело остаётся.
+    fn unobstructed_correction(
+        &self,
+        handle: BodyHandle,
+        mut target: Pose,
+        filtered: &HashSet<PairKey>,
+    ) -> (Option<Pose>, usize) {
+        let body = &self.bodies[&handle];
+        if !body.collider.enabled || body.collider.trigger {
+            return (Some(target), 0);
+        }
+        // Опоры, которых тело уже касается: сдвиг в них убирается, а вдоль них остаётся.
+        let mut contacts: BTreeMap<BodyHandle, (Vec3, f32)> = BTreeMap::new();
+        for (key, pair) in &self.active_pairs {
+            let (other, sign) = if key.first == handle.0 {
+                (BodyHandle(key.second), 1.0)
+            } else if key.second == handle.0 {
+                (BodyHandle(key.first), -1.0)
+            } else {
+                continue;
+            };
+            let fixed = self
+                .bodies
+                .get(&other)
+                .is_some_and(|other| !other.is_movable());
+            if let Some(manifold) = pair.manifold.as_ref().filter(|_| fixed) {
+                let depth = manifold
+                    .contacts
+                    .iter()
+                    .map(|contact| contact.penetration)
+                    .fold(0.0, f32::max);
+                contacts.insert(other, (manifold.normal * sign, depth));
+            }
+        }
+        let mut shift = target.position - body.pose.position;
+        for _ in 0..MAX_CORRECTION_PLANES {
+            for (normal, _) in contacts.values() {
+                shift -= *normal * shift.dot(*normal).max(0.0);
+            }
+        }
+        // Противоречивые опоры (клин) не дают сойтись за ограниченное число проекций.
+        if contacts
+            .values()
+            .any(|(normal, _)| shift.dot(*normal) > LINEAR_BLOCK_TOLERANCE)
+        {
+            shift = Vec3::ZERO;
+        }
+        target.position = body.pose.position + shift;
+
+        let start = body.collider_pose();
+        let end = Pose {
+            position: target.position + target.rotation * body.collider.offset,
+            rotation: target.rotation,
+        };
+        let (closest, skipped) = self.closest_obstacle(handle, start, end, |other| {
+            if filtered.contains(&PairKey::new(handle.0, other.handle.0)) {
+                return None;
+            }
+            match contacts.get(&other.handle) {
+                None => Some(Vec3::ZERO),
+                // Выпуклое препятствие целиком лежит за плоскостью контакта, а у сетки за опорой
+                // могут быть другие стены: бросок по ней начинается над опорой.
+                Some((normal, depth)) => matches!(
+                    other.collider.shape,
+                    Shape::TriMesh(_) | Shape::HeightField(_)
+                )
+                .then(|| -*normal * (depth + 2.0 * CCD_SKIN)),
+            }
+        });
+        let pose = match closest {
+            None => Some(target),
+            // Препятствие уже у начала: поворот тоже мог бы завести тело внутрь.
+            Some((fraction, _)) if fraction <= 0.0 => None,
+            Some((fraction, normal)) => {
+                let collider = start.position
+                    + (end.position - start.position) * fraction
+                    + normal * (CCD_SKIN + 0.5 * POSITIONAL_SLOP);
+                Some(Pose {
+                    position: collider - target.rotation * body.collider.offset,
+                    rotation: target.rotation,
+                })
+            }
+        };
+        (pose, skipped)
     }
 
     /// Статик или неподвижный kinematic, который появился или сдвинулся, может оказаться под
@@ -1085,6 +1415,7 @@ impl PhysicsWorld {
                 }
             }
         }
+        let filtered = self.joint_filtered_pairs();
         let mut candidates = output.pairs;
         if truncated {
             candidates.extend(recheck);
@@ -1113,6 +1444,9 @@ impl PhysicsWorld {
                 PairKind::Collision
             };
             let key = PairKey::new(handle_a.0, handle_b.0);
+            if filtered.contains(&key) {
+                continue;
+            }
             let outcome = collide(&collider_a.shape, *pose_a, &collider_b.shape, *pose_b);
             let mut manifold = match outcome {
                 Ok(Some(manifold)) => manifold,
@@ -1207,7 +1541,7 @@ impl PhysicsWorld {
         }
     }
 
-    /// Соседство динамических тел по активным контактным парам; основа островов сна.
+    /// Соседство динамических тел по активным контактным парам и соединениям; основа островов сна.
     fn dynamic_contact_graph(&self) -> BTreeMap<BodyHandle, Vec<BodyHandle>> {
         let is_dynamic = |handle: BodyHandle| {
             self.bodies
@@ -1223,10 +1557,21 @@ impl PhysicsWorld {
                 graph.entry(second).or_default().push(first);
             }
         }
+        for joint in self.joints.values() {
+            let first = joint.desc.body;
+            if let Some(second) = joint.desc.connected
+                && is_dynamic(first)
+                && is_dynamic(second)
+            {
+                graph.entry(first).or_default().push(second);
+                graph.entry(second).or_default().push(first);
+            }
+        }
         graph
     }
 
-    /// Будит тело вместе с его островом: спящие динамические тела, связанные контактами, тоже
+    /// Будит тело вместе с его островом: спящие динамические тела, связанные контактами и
+    /// соединениями, тоже
     /// поднимаются в этом же вызове.
     fn wake_body(&mut self, handle: BodyHandle) {
         let Some(body) = self.bodies.get_mut(&handle) else {
@@ -1273,6 +1618,11 @@ impl PhysicsWorld {
                     None
                 }
             })
+            .chain(
+                self.joints
+                    .values()
+                    .filter_map(|joint| joint.partner(handle)),
+            )
             .collect();
         for neighbor in neighbors {
             self.wake_body(neighbor);
@@ -1443,6 +1793,21 @@ impl PhysicsWorld {
                 {
                     return Err(PhysicsWorldError::InvalidBody);
                 }
+                let loses_last_dynamic = kind != BodyKind::Dynamic
+                    && self
+                        .joints
+                        .values()
+                        .filter(|joint| joint.involves(handle))
+                        .any(|joint| {
+                            !joint.partner(handle).is_some_and(|partner| {
+                                self.bodies
+                                    .get(&partner)
+                                    .is_some_and(|body| body.kind == BodyKind::Dynamic)
+                            })
+                        });
+                if loses_last_dynamic {
+                    return Err(PhysicsWorldError::InvalidJoint);
+                }
                 let (inverse_mass, center_of_mass_local, inverse_inertia_local) =
                     mass_terms(kind, &body.collider, mass, lock_rotation)?;
                 self.wake_neighbors(handle);
@@ -1465,13 +1830,20 @@ impl PhysicsWorld {
                     body.angular_velocity = Vec3::ZERO;
                 }
                 body.mark_collider_changed();
+                // Импульсы строк, которые новая инерция могла сделать неразрешимыми, не нужны.
+                for joint in self.joints.values_mut() {
+                    if joint.involves(handle) {
+                        joint.impulses = Default::default();
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// Засыпание островами: остров — компонента контактов между динамическими телами. Он засыпает
-    /// целиком, когда каждое тело успокоилось и ни одно не касается движущегося kinematic.
+    /// Засыпание островами: остров — компонента контактов и соединений между динамическими телами.
+    /// Он засыпает целиком, когда каждое тело успокоилось, ни одно не касается движущегося
+    /// kinematic и не соединено с ним, а в острове нет шарнира с работающим мотором.
     fn update_sleep(&mut self, dt: f32, islands: &[crate::island::Island]) {
         for body in self.bodies.values_mut() {
             if !body.is_movable() || body.sleeping {
@@ -1502,6 +1874,17 @@ impl PhysicsWorld {
                 held_awake.insert(first);
             }
         }
+        for joint in self.joints.values() {
+            for body in std::iter::once(joint.desc.body).chain(joint.desc.connected) {
+                let partner_moves = joint
+                    .partner(body)
+                    .and_then(|partner| self.bodies.get(&partner))
+                    .is_some_and(is_moving_kinematic);
+                if partner_moves || joint.is_driven() {
+                    held_awake.insert(body);
+                }
+            }
+        }
 
         for island in islands {
             if !island.has_awake_body(|handle| {
@@ -1527,6 +1910,10 @@ impl PhysicsWorld {
             }
         }
     }
+}
+
+fn is_awake_dynamic(body: &Body) -> bool {
+    body.is_movable() && !body.sleeping
 }
 
 fn is_moving_kinematic(body: &Body) -> bool {
@@ -1568,7 +1955,8 @@ pub struct StepResult {
     pub events: Vec<PhysicsEvent>,
     /// Pairs whose narrowphase hit a numeric limit during this step and were kept unresolved.
     pub skipped_pairs: usize,
-    /// Collider and body-property commands the solver rejected; their bodies kept old values.
+    /// Collider and body-property commands the solver rejected (their bodies kept old values) and
+    /// rejected joint insertions.
     pub skipped_commands: usize,
     /// Refresh'и пар в этом вызове, где broadphase остановился на пределе сравнений. Новые пары
     /// в хвосте sweep появляются позже, а прежние проверяются narrowphase заново.
@@ -1704,8 +2092,9 @@ impl StepDriver {
         self.advance_step_with_changes(dt, std::iter::empty(), commands)
     }
 
-    /// Applies body changes, then frame commands, then runs the capped fixed substeps. Exit events
-    /// of removed bodies are part of the returned step events. Removing an unknown body is ignored.
+    /// Applies body changes, then frame commands, then inserts joints and runs the capped fixed
+    /// substeps. Exit events of removed bodies are part of the returned step events. Removing an
+    /// unknown body or joint is ignored; a rejected joint is counted in `skipped_commands`.
     pub fn advance_step_with_changes(
         &mut self,
         dt: f32,
@@ -1716,8 +2105,21 @@ impl StepDriver {
         self.world.skipped_pairs = 0;
         self.world.broadphase_truncations = 0;
         let mut events = Vec::new();
+        let mut joints = Vec::new();
         for change in changes {
             match change {
+                BodyChange::InsertJoint { handle, desc } => joints.push((handle, desc)),
+                BodyChange::UpdateJoint { handle, desc } => {
+                    if self.world.joints.contains_key(&handle) {
+                        self.world.update_joint(handle, desc)?;
+                    }
+                }
+                BodyChange::RemoveJoint { handle } => {
+                    // Соединение могло порваться или исчезнуть вместе с телом раньше удаления.
+                    if self.world.joints.contains_key(&handle) {
+                        self.world.remove_joint(handle)?;
+                    }
+                }
                 BodyChange::Insert { handle, desc } => {
                     self.world.insert_body_with_handle(handle, desc)?;
                 }
@@ -1742,6 +2144,12 @@ impl StepDriver {
                 // Отказ формы или свойств не должен останавливать симуляцию: тело остаётся прежним.
                 Err(_) if rejectable => skipped_commands += 1,
                 Err(error) => return Err(error),
+            }
+        }
+        for (handle, desc) in joints {
+            // Отвергнутая команда могла оставить пару без dynamic-тела: шаг из-за этого не падает.
+            if self.world.insert_joint(handle, desc).is_err() {
+                skipped_commands += 1;
             }
         }
 
@@ -3038,6 +3446,7 @@ mod tests {
             | PhysicsEvent::CollisionExit { first, second }
             | PhysicsEvent::TriggerEnter { first, second }
             | PhysicsEvent::TriggerExit { first, second } => *first == body || *second == body,
+            PhysicsEvent::JointBreak { .. } => false,
         }
     }
 
@@ -4184,6 +4593,7 @@ mod script_physics_tests {
             | PhysicsEvent::CollisionExit { first, second }
             | PhysicsEvent::TriggerEnter { first, second }
             | PhysicsEvent::TriggerExit { first, second } => pair(first, second),
+            PhysicsEvent::JointBreak { .. } => false,
         }
     }
 
@@ -4939,6 +5349,7 @@ mod parallel_solver_tests {
                 .filter(|body| body.kind == BodyKind::Dynamic)
                 .map(|body| body.handle),
             &world.active_pairs,
+            &world.joints,
         )
         .iter()
         .filter(|island| !island.pairs.is_empty())
@@ -5424,6 +5835,7 @@ mod parallel_solver_tests {
                             .filter(|body| body.kind == BodyKind::Dynamic)
                             .map(|body| body.handle),
                         &candidate.active_pairs,
+                        &candidate.joints,
                     )
                     .iter()
                     .any(|island| island.bodies.contains(&candidate_awake)

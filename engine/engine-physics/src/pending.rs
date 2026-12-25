@@ -375,6 +375,38 @@ mod tests {
     }
 
     #[test]
+    fn joint_correction_cannot_move_a_body_held_over_pending_terrain() {
+        use crate::{JointDesc, JointHandle, JointKind};
+        let mut world = PhysicsWorld::default();
+        let anchor = at(1.0, 3.0, 4.0);
+        let mobile = at(-1.0, 3.0, 4.0);
+        let held = world.insert_body(ball(anchor)).unwrap();
+        let free = world.insert_body(ball(mobile)).unwrap();
+        let joint = JointDesc::from_poses(
+            JointKind::Fixed,
+            (held, anchor),
+            Some((free, mobile)),
+            Vec3::ZERO,
+            Vec3::Y,
+        );
+        world.insert_joint(JointHandle(1), joint).unwrap();
+        world.set_pending_regions(PendingRegions::new(vec![region(0.0, 0.0)]));
+        let mut driver = StepDriver::new(world, 60, 8).unwrap();
+        driver
+            .advance_step(
+                DT,
+                [PhysicsCommand::Teleport {
+                    body: free,
+                    pose: at(-2.0, 3.0, 4.0),
+                }],
+            )
+            .unwrap();
+        assert_eq!(driver.world().body_is_held(held), Some(true));
+        assert_eq!(position(&driver, held), anchor.position);
+        assert!(position(&driver, free).x > -2.0);
+    }
+
+    #[test]
     fn disabled_collider_does_not_wait_for_unrequested_terrain() {
         let (mut driver, handles) = pending_driver(vec![ball(at(-40.0, 3.0, 40.0))]);
         let body = handles[0];
