@@ -1415,9 +1415,11 @@ version = "0.9.0"
 dependencies = [
  "engine-assets",
  "engine-files",
+ "engine-physics",
  "engine-render",
  "engine-scene",
  "engine-terrain",
+ "glam",
 ]
 
 [[package]]

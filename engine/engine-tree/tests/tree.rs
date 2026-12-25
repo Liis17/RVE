@@ -628,3 +628,47 @@ fn dependencies_are_rooted_and_unique() {
     let source = tree.to_toml().unwrap();
     assert_eq!(TreeAsset::parse(&source).unwrap(), tree);
 }
+
+#[test]
+fn leaf_color_is_baked_without_changing_alpha() {
+    for style in [TreeStyle::Realistic, TreeStyle::Ps1] {
+        let mut tree = TreeAsset {
+            style,
+            ..Default::default()
+        };
+        let base = leaf_texture(&tree);
+        tree.leaves.texture_color = [255, 0, 0];
+        let tinted = leaf_texture(&tree);
+        assert!(
+            tinted
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] > 0 && p[3] > 0)
+        );
+        for (a, b) in base
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(tinted.rgba.as_chunks::<4>().0.iter())
+        {
+            assert_eq!(*b, [a[0], 0, 0, a[3]]);
+        }
+    }
+}
+
+#[test]
+fn legacy_trees_do_not_shed_and_bad_rates_are_rejected() {
+    let mut tree = TreeAsset::parse("version = 1").unwrap();
+    assert!(!tree.leaves.falling);
+    assert_eq!(tree.leaves.texture_color, [255; 3]);
+    tree.leaves.falling = true;
+    assert_eq!(TreeAsset::parse(&tree.to_toml().unwrap()).unwrap(), tree);
+    tree.leaves.fall_rate = 0.;
+    assert!(tree.validate().is_err());
+    tree.leaves.fall_rate = 20.;
+    tree.leaves.lifetime = f32::NAN;
+    assert!(tree.validate().is_err());
+}

@@ -49,6 +49,7 @@ mod exposure;
 mod filters;
 mod fog;
 mod fog_gpu;
+pub mod leaves;
 mod occlusion;
 mod particle_gpu;
 mod particles;
