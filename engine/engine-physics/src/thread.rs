@@ -410,6 +410,7 @@ impl PhysicsClient {
                         continue;
                     }
                 }
+                BodyChange::PendingRegions(_) => {}
                 BodyChange::InsertJoint { handle, desc }
                 | BodyChange::UpdateJoint { handle, desc } => {
                     desc.validate()

@@ -29,7 +29,8 @@ struct TerrainChunkGpu {
     ivec4 tile_cell_origin[8];
     vec4 tile_fraction[8];
     ivec2 global_vertex_origin;
-    ivec2 padding;
+    int far;
+    int padding;
 };
 
 #ifdef LOCAL_SHADOW
@@ -45,6 +46,7 @@ layout(set = 1, binding = 10, std430) readonly buffer TerrainChunkTable {
 layout(set = 1, binding = 11, std430) readonly buffer TerrainPatchTable {
     struct TerrainPatchGpu { ivec4 range; uvec4 draw; } patches[];
 } terrain_patch_table;
+layout(set = 1, binding = 12) uniform utexture2DArray terrain_far_heights;
 
 layout(push_constant) uniform TerrainPushConstants {
     vec4 origin_cell_size;
@@ -90,7 +92,8 @@ struct TerrainChunkGpu {
     ivec4 tile_cell_origin[8];
     vec4 tile_fraction[8];
     ivec2 global_vertex_origin;
-    ivec2 padding;
+    int far;
+    int padding;
 };
 
 layout(set = 1, binding = 0) uniform utexture2DArray terrain_chunk_heights;
@@ -101,6 +104,7 @@ layout(set = 1, binding = 10, std430) readonly buffer TerrainChunkTable {
 layout(set = 1, binding = 11, std430) readonly buffer TerrainPatchTable {
     struct TerrainPatchGpu { ivec4 range; uvec4 draw; } patches[];
 } terrain_patch_table;
+layout(set = 1, binding = 12) uniform utexture2DArray terrain_far_heights;
 
 layout(push_constant) uniform TerrainPushConstants {
     vec4 origin_cell_size;
@@ -115,11 +119,19 @@ int terrain_edge_mode(uint edge_modes, int edge, int segment) {
 }
 
 int terrain_height(uint chunk_slot, ivec2 local_cell) {
-    uint stored = texelFetch(
-        usampler2DArray(terrain_chunk_heights, terrain_chunk_sampler),
-        ivec3(local_cell, int(terrain_chunk_table.chunks[chunk_slot].layer)),
-        0
-    ).r;
+    int layer = int(terrain_chunk_table.chunks[chunk_slot].layer);
+    // Far chunks store every fourth vertex and are drawn with steps of at least four cells.
+    uint stored = terrain_chunk_table.chunks[chunk_slot].far != 0
+        ? texelFetch(
+            usampler2DArray(terrain_far_heights, terrain_chunk_sampler),
+            ivec3(local_cell >> 2, layer),
+            0
+        ).r
+        : texelFetch(
+            usampler2DArray(terrain_chunk_heights, terrain_chunk_sampler),
+            ivec3(local_cell, layer),
+            0
+        ).r;
     return terrain_chunk_table.chunks[chunk_slot].base + int(stored);
 }
 

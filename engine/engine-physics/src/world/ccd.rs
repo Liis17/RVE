@@ -11,6 +11,8 @@ const MAX_IMPACTS: usize = 8;
 const EPS: f32 = 1.0e-5;
 struct Motion<'a> {
     body: &'a Body,
+    linear_velocity: Vec3,
+    angular_velocity: Vec3,
     radius: f32,
     threshold: f32,
     bounds: Aabb,
@@ -29,8 +31,13 @@ impl<'a> Motion<'a> {
             Some(bounds) => bounds,
             None => body.collider_aabb()?,
         };
-        let delta = body.linear_velocity * dt;
-        let turn = (body.angular_velocity.length() * dt).min(2.) * radius;
+        let (linear_velocity, angular_velocity) = if body.held {
+            (Vec3::ZERO, Vec3::ZERO)
+        } else {
+            (body.linear_velocity, body.angular_velocity)
+        };
+        let delta = linear_velocity * dt;
+        let turn = (angular_velocity.length() * dt).min(2.) * radius;
         let bounds = expand_aabb(
             Aabb::new(
                 start.min + delta.min(Vec3::ZERO),
@@ -40,25 +47,27 @@ impl<'a> Motion<'a> {
         )?;
         Ok(Self {
             body,
+            linear_velocity,
+            angular_velocity,
             radius,
             threshold: local.half_extents().min_element() * CCD_MOTION_FRACTION,
             bounds,
         })
     }
     fn angular_speed(&self) -> f32 {
-        self.radius * self.body.angular_velocity.length()
+        self.radius * self.angular_velocity.length()
     }
     fn relative_speed(&self, other: &Self) -> f32 {
-        (self.body.linear_velocity - other.body.linear_velocity).length()
+        (self.linear_velocity - other.linear_velocity).length()
             + self.angular_speed()
             + other.angular_speed()
     }
     // For every point within radius r, n·(ω×p) is bounded by r|n×ω|.
     fn angular_bound(&self, normal: Vec3) -> f32 {
-        self.radius * self.body.angular_velocity.cross(normal).length()
+        self.radius * self.angular_velocity.cross(normal).length()
     }
     fn initiates(&self, path: f32) -> bool {
-        self.body.kind == BodyKind::Dynamic
+        self.body.is_movable()
             && match self.body.ccd {
                 CcdMode::Off => false,
                 CcdMode::On => path > 0.,
@@ -150,10 +159,9 @@ impl Sweep<'_> {
 
     fn approaching(&self, t: f32, d: DistanceResult) -> bool {
         let velocity = |m: &Motion<'_>, point: Vec3| {
-            m.body.linear_velocity
-                + m.body
-                    .angular_velocity
-                    .cross(point - m.body.center_of_mass_world() - m.body.linear_velocity * t)
+            m.linear_velocity
+                + m.angular_velocity
+                    .cross(point - m.body.center_of_mass_world() - m.linear_velocity * t)
         };
         (velocity(self.a, d.point_a) - velocity(self.b, d.point_b)).dot(d.normal) > EPS
     }
@@ -222,7 +230,7 @@ impl Sweep<'_> {
         trigger: bool,
     ) -> Result<Option<(f32, DistanceResult)>, QueryError> {
         let sign = (end - start).signum();
-        let v = (self.a.body.linear_velocity - self.b.body.linear_velocity) * sign;
+        let v = (self.a.linear_velocity - self.b.linear_velocity) * sign;
         let angular = self.a.angular_speed() + self.b.angular_speed();
         let skin = if trigger { 0. } else { CCD_SKIN };
         let mut t = start;
@@ -341,7 +349,7 @@ impl Segment {
         // Static scenery cannot move and must not join otherwise separate islands.
         let movable = |h: &BodyHandle| {
             let b = &world.bodies[h];
-            b.kind == BodyKind::Dynamic
+            b.is_movable()
                 || (b.kind == BodyKind::Kinematic
                     && (b.linear_velocity != Vec3::ZERO || b.angular_velocity != Vec3::ZERO))
         };
@@ -420,7 +428,7 @@ impl Segment {
         if let Some(mesh) = b.mesh() {
             let pose = b.pose(0.);
             let inverse = pose.rotation.inverse();
-            let delta = b.body.linear_velocity * dt;
+            let delta = b.linear_velocity * dt;
             let swept = Aabb::new(
                 a.bounds.min - delta.max(Vec3::ZERO),
                 a.bounds.max - delta.min(Vec3::ZERO),
@@ -492,7 +500,7 @@ impl PhysicsWorld {
             .collect::<Result<Vec<_>, _>>()?;
         let max_path = motions
             .iter()
-            .map(|m| (m.body.linear_velocity.length() + m.angular_speed()) * remaining)
+            .map(|m| (m.linear_velocity.length() + m.angular_speed()) * remaining)
             .fold(0.0_f32, f32::max);
         let items = motions
             .iter()
@@ -500,7 +508,7 @@ impl PhysicsWorld {
                 key: m.body.handle.0,
                 bounds: m.bounds,
                 paired: m.initiates(
-                    max_path + (m.body.linear_velocity.length() + m.angular_speed()) * remaining,
+                    max_path + (m.linear_velocity.length() + m.angular_speed()) * remaining,
                 ),
             })
             .collect::<Vec<_>>();
@@ -555,7 +563,7 @@ impl PhysicsWorld {
         if !self
             .bodies
             .values()
-            .any(|b| b.kind == BodyKind::Dynamic && b.collider.enabled && b.ccd != CcdMode::Off)
+            .any(|b| b.is_movable() && b.collider.enabled && b.ccd != CcdMode::Off)
         {
             for body in self.bodies.values_mut() {
                 body.integrate_position(dt);

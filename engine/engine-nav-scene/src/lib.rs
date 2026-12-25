@@ -19,7 +19,7 @@ use engine_physics::{
 use engine_scene::{
     ColliderComponent, ColliderShape, RigidBodyKind, SceneNavigation, World, WorldObject,
 };
-use engine_terrain::{CHUNK_CELLS, Terrain};
+use engine_terrain::{CHUNK_CELLS, ChunkCoord, Terrain, TerrainFar};
 use glam::{Mat3, Quat, Vec3};
 
 /// Версия крейта, заданная в `Cargo.toml`.
@@ -29,7 +29,7 @@ pub const NAV_EXTENSION: &str = "rvenav";
 
 /// Версия алгоритма запекания. Повышается при любом изменении, от которого сетка по тем же входам
 /// получается другой: прежние файлы становятся устаревшими.
-const ALGORITHM_VERSION: u32 = 1;
+const ALGORITHM_VERSION: u32 = 2;
 
 /// Входы запекания: мир сцены и геометрия, на которую ссылаются его коллайдеры.
 #[derive(Clone, Copy)]
@@ -106,6 +106,15 @@ pub fn collider_terrains(world: &World) -> BTreeSet<String> {
 /// коллайдеров, геометрия моделей и высоты тирейна. Мировые матрицы не входят: их последние биты
 /// могут различаться между платформами.
 pub fn input_hash(inputs: NavInputs<'_>) -> Result<[u8; 32], NavSceneError> {
+    input_hash_with_far(inputs, &|_| None)
+}
+
+/// Use the full-resolution height hashes from far data for streamed terrain.
+/// Baking still requires all full chunks.
+pub fn input_hash_with_far<'a>(
+    inputs: NavInputs<'a>,
+    far: &dyn Fn(&str) -> Option<&'a TerrainFar>,
+) -> Result<[u8; 32], NavSceneError> {
     let world = inputs.world;
     let settings = world.navigation().ok_or(NavSceneError::Disabled)?;
     let models = model_index(inputs.models);
@@ -142,7 +151,22 @@ pub fn input_hash(inputs: NavInputs<'_>) -> Result<[u8; 32], NavSceneError> {
             let digest = match terrain_hashes.get(path) {
                 Some(digest) => *digest,
                 None => {
-                    let digest = terrain_hash(find_terrain(inputs, object, path)?);
+                    let digest = if let Some(far) = far(path) {
+                        terrain_hash(
+                            far.cell_size(),
+                            far.height_step(),
+                            far.chunks().iter().map(|c| (c.coord(), *c.heights_hash())),
+                        )
+                    } else {
+                        let terrain = find_terrain(inputs, object, path)?;
+                        terrain_hash(
+                            terrain.desc().cell_size,
+                            terrain.desc().height_step,
+                            terrain
+                                .chunks()
+                                .map(|(coord, c)| (*coord, c.heights_hash())),
+                        )
+                    };
                     terrain_hashes.insert(path, digest);
                     digest
                 }
@@ -443,21 +467,18 @@ fn model_hash(model: &ModelGeometry) -> [u8; 32] {
 }
 
 /// Хеш рельефа без слоёв и растительности: они не меняют столкновения.
-fn terrain_hash(terrain: &Terrain) -> [u8; 32] {
+fn terrain_hash(
+    cell_size: f64,
+    height_step: f64,
+    chunks: impl Iterator<Item = (ChunkCoord, [u8; 32])>,
+) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    let desc = terrain.desc();
-    hasher.update(&desc.cell_size.to_le_bytes());
-    hasher.update(&desc.height_step.to_le_bytes());
-    let mut bytes = Vec::new();
-    for (coord, chunk) in terrain.chunks() {
-        bytes.clear();
-        bytes.extend_from_slice(&coord.x.to_le_bytes());
-        bytes.extend_from_slice(&coord.z.to_le_bytes());
-        bytes.extend_from_slice(&chunk.base().to_le_bytes());
-        for offset in chunk.height_offsets() {
-            bytes.extend_from_slice(&offset.to_le_bytes());
-        }
-        hasher.update(&bytes);
+    hasher.update(&cell_size.to_le_bytes());
+    hasher.update(&height_step.to_le_bytes());
+    for (coord, hash) in chunks {
+        hasher.update(&coord.x.to_le_bytes());
+        hasher.update(&coord.z.to_le_bytes());
+        hasher.update(&hash);
     }
     *hasher.finalize().as_bytes()
 }

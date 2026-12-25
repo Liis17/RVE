@@ -155,6 +155,12 @@ pub struct ManifoldCache {
 }
 
 impl ManifoldCache {
+    /// Забывает накопленные импульсы всех пар тела.
+    pub(crate) fn remove_body(&mut self, id: u64) {
+        self.entries
+            .retain(|key, _| key.first != id && key.second != id);
+    }
+
     pub fn update(
         &mut self,
         key: PairKey,

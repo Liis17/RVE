@@ -181,11 +181,15 @@ struct TerrainChunkGpu {
     ivec4 tile_cell_origin[8];
     vec4 tile_fraction[8];
     ivec2 global_vertex_origin;
-    ivec2 padding;
+    int far;
+    int padding;
 };
 layout(set = 1, binding = 10, std430) readonly buffer TerrainChunkTable {
     TerrainChunkGpu chunks[];
 } terrain_chunk_table;
+layout(set = 1, binding = 13) uniform texture2DArray terrain_far_normals;
+layout(set = 1, binding = 14) uniform texture2DArray terrain_far_weights_0;
+layout(set = 1, binding = 15) uniform texture2DArray terrain_far_weights_1;
 #endif
 
 struct Surface {
@@ -871,28 +875,46 @@ Surface terrain_surface() {
     vec3 local_dx = dFdx(in_terrain_local_position);
     vec3 local_dy = dFdy(in_terrain_local_position);
     uint chunk_slot = in_terrain_chunk_slot;
-    vec2 weight_position = in_terrain_local_position.xz / terrain_push.origin_cell_size.w;
-    vec2 weight_uv = (weight_position + vec2(0.5)) / 257.0;
-    vec2 encoded_normal = textureLod(
-        sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler),
-        vec3(weight_uv, float(terrain_chunk_table.chunks[chunk_slot].layer)),
-        0.0
-    ).rg;
+    bool far_chunk = terrain_chunk_table.chunks[chunk_slot].far != 0;
+    // Texels are chunk vertices: 257 with a step of one cell or 65 with a step of four.
+    float vertex_spacing = terrain_push.origin_cell_size.w * (far_chunk ? 4.0 : 1.0);
+    float vertex_count = far_chunk ? 65.0 : 257.0;
+    vec2 weight_position = in_terrain_local_position.xz / vertex_spacing;
+    vec2 weight_uv = (weight_position + vec2(0.5)) / vertex_count;
+    vec3 chunk_uv = vec3(weight_uv, float(terrain_chunk_table.chunks[chunk_slot].layer));
+    // The arrays have one mip level, so the explicit level equals gradient sampling.
+    vec2 encoded_normal;
+    vec4 first_weights;
+    vec4 second_weights;
+    if (far_chunk) {
+        encoded_normal = textureLod(
+            sampler2DArray(terrain_far_normals, terrain_chunk_sampler), chunk_uv, 0.0
+        ).rg;
+        first_weights = textureLod(
+            sampler2DArray(terrain_far_weights_0, terrain_chunk_sampler), chunk_uv, 0.0
+        );
+        second_weights = textureLod(
+            sampler2DArray(terrain_far_weights_1, terrain_chunk_sampler), chunk_uv, 0.0
+        );
+    } else {
+        encoded_normal = textureLod(
+            sampler2DArray(terrain_chunk_normals, terrain_chunk_sampler), chunk_uv, 0.0
+        ).rg;
+        vec2 weight_dx = local_dx.xz / vertex_spacing / vertex_count;
+        vec2 weight_dy = local_dy.xz / vertex_spacing / vertex_count;
+        first_weights = textureGrad(
+            sampler2DArray(terrain_chunk_weights_0, terrain_chunk_sampler),
+            chunk_uv, weight_dx, weight_dy
+        );
+        second_weights = textureGrad(
+            sampler2DArray(terrain_chunk_weights_1, terrain_chunk_sampler),
+            chunk_uv, weight_dx, weight_dy
+        );
+    }
     float normal_y = sqrt(max(1.0 - dot(encoded_normal, encoded_normal), 0.0));
     vec3 geometric_normal = safe_normalize(
         vec3(encoded_normal.x, normal_y, encoded_normal.y),
         vec3(0.0, 1.0, 0.0)
-    );
-    vec2 weight_dx = local_dx.xz / terrain_push.origin_cell_size.w / 257.0;
-    vec2 weight_dy = local_dy.xz / terrain_push.origin_cell_size.w / 257.0;
-    vec3 chunk_uv = vec3(weight_uv, float(terrain_chunk_table.chunks[chunk_slot].layer));
-    vec4 first_weights = textureGrad(
-        sampler2DArray(terrain_chunk_weights_0, terrain_chunk_sampler),
-        chunk_uv, weight_dx, weight_dy
-    );
-    vec4 second_weights = textureGrad(
-        sampler2DArray(terrain_chunk_weights_1, terrain_chunk_sampler),
-        chunk_uv, weight_dx, weight_dy
     );
     float weights[8] = float[8](
         first_weights.r, first_weights.g, first_weights.b, first_weights.a,

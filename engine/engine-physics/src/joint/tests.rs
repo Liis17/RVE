@@ -2,7 +2,8 @@ use std::num::NonZeroUsize;
 
 use super::*;
 use crate::{
-    BodyChange, BodyDesc, PhysicsCommand, PhysicsEvent, PhysicsWorld, Shape, StepDriver, StepResult,
+    BodyChange, BodyDesc, BodyKind, PhysicsCommand, PhysicsEvent, PhysicsWorld, Shape, StepDriver,
+    StepResult,
 };
 
 const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
