@@ -13,6 +13,8 @@ pub const TREE_FORMAT_VERSION: u32 = 1;
 pub mod limits {
     use std::ops::RangeInclusive;
 
+    pub const FALL_RATE: RangeInclusive<f32> = 0.1..=20.0;
+    pub const LEAF_LIFETIME: RangeInclusive<f32> = 0.25..=30.0;
     pub const TRUNK_HEIGHT: RangeInclusive<f32> = 0.0..=60.0;
     /// Наименьшая ненулевая высота: ноль означает куст без ствола.
     pub const TRUNK_MIN_HEIGHT: f32 = 0.2;
@@ -176,6 +178,11 @@ pub enum LeafShape {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Leaves {
+    pub texture_color: [u8; 3],
+    pub falling: bool,
+    pub fall_rate: f32,
+    pub lifetime: f32,
+    pub collisions: bool,
     pub shape: LeafShape,
     /// 1 — карточка с одним листом, больше — веточка (`branches`) или пучок (`clusters`).
     pub per_card: u32,
@@ -307,6 +314,8 @@ impl TreeAsset {
         number("bark.tile_size", bark.tile_size, limits::TILE_SIZE)?;
 
         integer("leaves.per_card", leaves.per_card, limits::LEAVES_PER_CARD)?;
+        number("leaves.fall_rate", leaves.fall_rate, limits::FALL_RATE)?;
+        number("leaves.lifetime", leaves.lifetime, limits::LEAF_LIFETIME)?;
         color("leaves.color_light", leaves.color_light)?;
         color("leaves.color_dark", leaves.color_dark)?;
         number(

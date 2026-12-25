@@ -17,6 +17,7 @@ pub(crate) struct VulkanBackend {
     pub(crate) debug_view: DebugView,
     pub(crate) current_environment: Option<(EnvironmentCacheKey, EnvironmentId)>,
     pub(crate) pipeline_cache_path: Option<std::path::PathBuf>,
+    leaves: engine_scene_render::leaves::LeafFall,
     /// Игровое время последнего отправленного кадра: шаг частиц считается от него.
     pub(crate) last_submitted_sim_time: Option<f64>,
     /// Эмиттеры частиц по хендлам объектов: сцены при загрузке, spawn-объекты по заявкам.
@@ -68,6 +69,7 @@ impl VulkanBackend {
             debug_view,
             current_environment: None,
             pipeline_cache_path,
+            leaves: Default::default(),
             last_submitted_sim_time: None,
             particle_emitters: HashMap::new(),
             prefab_particles: HashMap::new(),
@@ -549,6 +551,19 @@ impl RenderBackend for VulkanBackend {
         self.renderer.set_latency_frame(snapshot.sequence);
         let (light, shadow_cascades, environment) = self.frame_lighting(snapshot, width, height)?;
         let particle_step = particle_step(snapshot.sim_time, self.last_submitted_sim_time);
+        let leaves = self.leaves.update(
+            &self.renderer,
+            &snapshot.draws,
+            &snapshot.terrains,
+            snapshot.camera.position,
+            snapshot.sim_time,
+            snapshot.wind,
+            || &snapshot.leaf_obstacles,
+        );
+        let mut draws = std::borrow::Cow::Borrowed(snapshot.draws.as_slice());
+        if !leaves.is_empty() {
+            draws.to_mut().extend(leaves);
+        }
         let particles: Vec<ParticleEmitterFrame> = snapshot
             .particles
             .iter()
@@ -585,7 +600,7 @@ impl RenderBackend for VulkanBackend {
             local_light_shadows: &snapshot.local_light_shadows,
             shadow_cascades: &shadow_cascades,
             light,
-            draws: &snapshot.draws,
+            draws: &draws,
             overlay: &[],
             ui: &ui_primitives,
             debug_view: self.debug_view,
@@ -620,6 +635,7 @@ impl RenderBackend for VulkanBackend {
     }
 
     fn release_scene(&mut self) {
+        self.leaves = Default::default();
         self.game_ui.release_all(&mut self.renderer);
         for instance in self.scene_skin_instances.drain(..) {
             if let Err(error) = self.renderer.destroy_skin_instance(instance) {

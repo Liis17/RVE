@@ -874,6 +874,7 @@ fn empty_snapshot() -> FrameSnapshot {
         ui: crate::game_ui::empty_paint(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
+        leaf_obstacles: Vec::new(),
         terrains: Vec::new(),
         particle_commands: Vec::new(),
         sim_time: 0.0,
@@ -926,6 +927,7 @@ fn motion_snapshot(
         ui: crate::game_ui::empty_paint(),
         particles: Vec::new(),
         fog_volumes: Vec::new(),
+        leaf_obstacles: Vec::new(),
         terrains: Vec::new(),
         particle_commands: Vec::new(),
         sim_time: 0.0,
@@ -1814,6 +1816,7 @@ fn next_material_request(requests: &Receiver<RenderResourceRequest>) -> Box<Mate
 
 fn material_source() -> ObjectModel {
     ObjectModel {
+        leaf_collision_levels: Vec::new(),
         levels: vec![("models/crate.fbx".to_owned(), None)],
         sphere: None,
         material: None,
@@ -2012,6 +2015,45 @@ fn set_material_path_reaches_the_request_and_a_refused_reply_keeps_the_levels() 
 }
 
 #[test]
+fn leaf_obstacles_require_a_colliding_level_in_camera_range() {
+    let scene = format!("{MATERIAL_SCENE}[objects.collider]\nshape='box'\n");
+    let document = SceneDocument::parse("leaf.rvescene", &scene).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let object = world.handle("crate").unwrap();
+    let mut gpu = GpuSceneTable::default();
+    gpu.by_object.insert(object, material_levels(0));
+    gpu.material_sources.insert(object, material_source());
+    let (frame, _) = world.build_frame();
+    let count = |gpu: &GpuSceneTable, eye: Vec3| {
+        let mut frame = frame.clone();
+        frame.camera.position = eye;
+        make_snapshot(
+            frame,
+            &world,
+            gpu,
+            &AnimationBridge::default(),
+            &mut engine_scene::LodSelector::default(),
+            engine_scene::FogQuality::default(),
+        )
+        .unwrap()
+        .leaf_obstacles
+        .len()
+    };
+    assert_eq!(count(&gpu, Vec3::ZERO), 0);
+    gpu.material_sources
+        .get_mut(&object)
+        .unwrap()
+        .leaf_collision_levels = vec![1];
+    assert_eq!(count(&gpu, Vec3::ZERO), 0);
+    gpu.material_sources
+        .get_mut(&object)
+        .unwrap()
+        .leaf_collision_levels = vec![0];
+    assert_eq!(count(&gpu, Vec3::Z * 41.), 0);
+    assert_eq!(count(&gpu, Vec3::Z * 40.), 1);
+}
+
+#[test]
 fn snapshot_selects_screen_size_level_by_the_sphere_of_level_zero() {
     let scene = MATERIAL_LOD_SCENE
         .replace(
@@ -2072,6 +2114,7 @@ fn set_material_path_covers_parts_from_every_lod_level() {
     gpu_scene.material_sources.insert(
         crate_handle,
         ObjectModel {
+            leaf_collision_levels: Vec::new(),
             levels: vec![
                 ("models/crate.fbx".to_owned(), None),
                 ("models/crate_lod.fbx".to_owned(), None),

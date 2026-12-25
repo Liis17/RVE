@@ -105,6 +105,11 @@ impl Default for Bark {
 impl Default for Leaves {
     fn default() -> Self {
         Self {
+            texture_color: [255; 3],
+            falling: false,
+            fall_rate: 2.0,
+            lifetime: 8.0,
+            collisions: true,
             shape: LeafShape::Round,
             per_card: 1,
             color_light: [0.25, 0.6, 0.085],

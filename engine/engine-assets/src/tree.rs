@@ -33,11 +33,21 @@ pub enum ModelTreeKind {
 /// Поверхность дерева: по ней renderer выбирает встроенный шейдер деревьев.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelTreeSurface {
+    pub fall: Option<LeafFall>,
     pub kind: ModelTreeKind,
     /// Пиксельные текстуры стиля ps1: выборка без фильтрации.
     pub pixelated: bool,
     /// Сила просвечивания листьев против света, 0..1; у коры 0.
     pub translucency: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeafFall {
+    pub rate: f32,
+    pub lifetime: f32,
+    pub collisions: bool,
+    pub size: f32,
+    pub atlas: bool,
 }
 
 pub(crate) fn is_tree(path: &Path) -> bool {
@@ -95,6 +105,7 @@ pub(crate) fn build(
             base_color_texture: Some(push_texture(&mut model, albedo)),
             normal_texture: normal.map(|normal| push_texture(&mut model, normal)),
             tree: Some(ModelTreeSurface {
+                fall: None,
                 kind: ModelTreeKind::Bark,
                 pixelated,
                 translucency: 0.0,
@@ -118,6 +129,13 @@ pub(crate) fn build(
             double_sided: true,
             base_color_texture: Some(push_texture(&mut model, albedo)),
             tree: Some(ModelTreeSurface {
+                fall: tree.leaves.falling.then_some(LeafFall {
+                    rate: tree.leaves.fall_rate,
+                    lifetime: tree.leaves.lifetime,
+                    collisions: tree.leaves.collisions,
+                    size: tree.foliage.leaf_size,
+                    atlas: tree.leaves.texture.is_none(),
+                }),
                 kind: ModelTreeKind::Leaves,
                 pixelated,
                 translucency: tree.leaves.translucency,

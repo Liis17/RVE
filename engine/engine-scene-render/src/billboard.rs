@@ -600,6 +600,9 @@ fn shadow_caster(mesh: &ModelMesh) -> Option<ModelMesh> {
         let ids = ids.iter().map(|index| index - first + base as u32);
         out.indices.extend(ids);
     }
+    if let Some(surface) = &mut out.material.tree {
+        surface.fall = None;
+    }
     out.tree = Some(wind);
     Some(out)
 }
@@ -684,6 +687,7 @@ fn planes(
     }
     let surfaces = || model.meshes.iter().filter_map(|mesh| mesh.material.tree);
     let tree = surfaces().next().map(|first| ModelTreeSurface {
+        fall: None,
         pixelated: false,
         ..surfaces()
             .find(|surface| surface.kind == ModelTreeKind::Leaves)
@@ -882,6 +886,7 @@ mod tests {
     fn trees_bake_their_tint_and_bend_as_a_whole() {
         let mut leaves = quad([-1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 4.0, 0.0], [1.0; 3]);
         leaves.material.tree = Some(ModelTreeSurface {
+            fall: None,
             kind: ModelTreeKind::Leaves,
             pixelated: true,
             translucency: 0.5,
@@ -983,6 +988,7 @@ mod tests {
         let phase = |index: usize| index as f32 / 16.0;
         let tree = |mesh: &mut ModelMesh, kind| {
             mesh.material.tree = Some(ModelTreeSurface {
+                fall: None,
                 kind,
                 pixelated: false,
                 translucency: 0.0,

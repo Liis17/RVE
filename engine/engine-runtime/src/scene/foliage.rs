@@ -106,6 +106,7 @@ pub(super) fn upload(
                 let path = VirtualPath::parse(source.model.as_ref().unwrap()).unwrap();
                 let path = path.as_str().to_owned();
                 let object = ObjectModel {
+                    leaf_collision_levels: Vec::new(),
                     levels: vec![(path.clone(), None)],
                     sphere: None,
                     material: None,

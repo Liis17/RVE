@@ -139,8 +139,18 @@ pub fn bark_textures(tree: &TreeAsset) -> BarkTextures {
     }
 }
 
-/// Атлас листьев: нейтральная яркость (sRGB) и альфа силуэта.
+/// Атлас листьев: окрашенный рисунок (sRGB) и альфа силуэта.
 pub fn leaf_texture(tree: &TreeAsset) -> TreeTexture {
+    let mut texture = leaf_mask(tree);
+    for pixel in texture.rgba.as_chunks_mut::<4>().0 {
+        for (channel, tint) in pixel.iter_mut().zip(tree.leaves.texture_color) {
+            *channel = ((u16::from(*channel) * u16::from(tint) + 127) / 255) as u8;
+        }
+    }
+    texture
+}
+
+fn leaf_mask(tree: &TreeAsset) -> TreeTexture {
     let leaves = &tree.leaves;
     let size = match tree.style {
         // Рисуется вчетверо крупнее и усредняется в пиксели палитры.

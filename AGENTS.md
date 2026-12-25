@@ -134,9 +134,9 @@ Squash merge в этом репозитории не используется: P
   - engine-input (потребители engine-runtime и rve-editor): sdl3-sys (SDL3 собирается из исходников), libloading, getrandom, log, serde, toml, rve-sdk.
   - engine-mcp (потребитель rve-editor): tiny_http, base64, getrandom, flume, serde_json.
   - engine-tree (потребители engine-assets и rve-editor): engine-files, glam, serde, toml, toml_edit.
-  - engine-scene-render (потребители engine-runtime, rve-editor и sandbox): engine-scene, engine-render, engine-terrain, engine-assets, engine-files.
+  - engine-scene-render (потребители engine-runtime, rve-editor и sandbox): engine-scene, engine-render, engine-terrain, engine-assets, engine-files, engine-physics, glam.
   - engine-pak (потребители engine-resources, rve-build и утилита rvepak): engine-files.
-  - engine-physics (потребители sandbox, engine-script, engine-nav-scene, engine-runtime, rve-editor и rve-build): engine-scene, engine-terrain, glam, flume, log.
+  - engine-physics (потребители sandbox, engine-scene-render, engine-script, engine-nav-scene, engine-runtime, rve-editor и rve-build): engine-scene, engine-terrain, glam, flume, log.
   - engine-nav (потребители engine-nav-scene, engine-script, engine-runtime и rve-editor): glam; запекание навигационной сетки, формат `.rvenav` и запросы пути.
   - engine-nav-scene (потребители engine-runtime, rve-editor и rve-build): engine-nav, engine-physics, engine-scene, engine-terrain, blake3, glam; вход запекания из сцены и хеш входов.
   - engine-terrain-gen (потребители engine-geo-import и rve-editor): engine-terrain, engine-files, serde, toml, png, zstd; CPU-генерация рельефа, эрозия, импорт карты высот, правила слоёв/растительности и формат участка `.rvegeo`.

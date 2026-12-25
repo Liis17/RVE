@@ -814,6 +814,7 @@ impl SceneSwitch {
         // the terrain resources referenced by the replacement scene.
         gpu.terrains = table.terrains;
         gpu.terrain_meshes = table.terrain_meshes;
+        gpu.leaf_collision_terrains = table.leaf_collision_terrains;
         gpu.ui_scene_owners.extend(table.ui_scene_owners);
 
         ctx.animation.replace_objects(
