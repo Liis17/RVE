@@ -520,6 +520,35 @@ limits_deg = [0.0, 100.0]
 break_force = 400.0
 ```
 
+### `spline`
+
+Describe a curve for scripts in the local space of the object. See [splines](splines.md) for the kinds and queries.
+
+| Field | Type | Default | Limits and meaning |
+|---|---|---|---|
+| `kind` | string | catmull_rom | linear, catmull_rom or bezier |
+| `closed` | bool | false | Join the last point to the first |
+| `points` | tables | [] | Up to 1024 entries with `position` and optional `in_tangent` and `out_tangent` vectors |
+
+```toml
+[objects.spline]
+points = [{ position = [0.0, 0.0, 0.0] }, { position = [4.0, 0.0, 0.0] }]
+```
+
+```toml
+[objects.spline]
+kind = "bezier"
+closed = true
+[[objects.spline.points]]
+position = [-2.0, 0.0, 0.0]
+in_tangent = [0.0, 0.0, 1.5]
+out_tangent = [0.0, 0.0, -1.5]
+[[objects.spline.points]]
+position = [2.0, 0.0, 0.0]
+in_tangent = [0.0, 0.0, -1.5]
+out_tangent = [0.0, 0.0, 1.5]
+```
+
 ### `character_controller`
 
 Use on a non-static object without a collider or rigid body. See [physics](../physics/README.md).

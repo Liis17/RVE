@@ -16,6 +16,7 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [Vectors and rotations](math.md) — Vec3 supports addition, subtraction and scalar multiplication and division.
 - [Audio playback and mixing](audio.md) — Attach an audio source for object playback.
 - [Navigation](navigation.md) — Find paths over the baked navigation mesh.
+- [Splines](splines.md) — Edit curves of objects and move along them.
 - [Physics queries and bodies](physics.md) — A ray uses a world origin, a nonzero direction and a distance.
 - [Input and actions](input.md) — Read pressed and released for transitions and down for held controls.
 - [User interface](ui.md) — Resolve element IDs within a canvas.
@@ -242,6 +243,7 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`Object::has_authority`](network.md#objecthas_authority)
 - [`Object::has_component`](world-and-objects.md#objecthas_component)
 - [`Object::id`](world-and-objects.md#objectid)
+- [`Object::insert_spline_point`](splines.md#objectinsert_spline_point)
 - [`Object::is_active`](world-and-objects.md#objectis_active)
 - [`Object::is_alive`](world-and-objects.md#objectis_alive)
 - [`Object::is_collider_enabled`](physics.md#objectis_collider_enabled)
@@ -267,8 +269,12 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`Object::play_sound`](audio.md#objectplay_sound)
 - [`Object::post_process`](components.md#objectpost_process)
 - [`Object::remove_joint`](physics.md#objectremove_joint)
+- [`Object::remove_spline`](splines.md#objectremove_spline)
+- [`Object::remove_spline_point`](splines.md#objectremove_spline_point)
 - [`Object::restart_particles`](components.md#objectrestart_particles)
 - [`Object::rigid_body`](physics.md#objectrigid_body)
+- [`Object::sample_spline`](splines.md#objectsample_spline)
+- [`Object::sample_spline_distance`](splines.md#objectsample_spline_distance)
 - [`Object::screen_shader`](components.md#objectscreen_shader)
 - [`Object::screen_shader_count`](components.md#objectscreen_shader_count)
 - [`Object::script`](world-and-objects.md#objectscript)
@@ -304,12 +310,16 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`Object::set_screen_shader`](components.md#objectset_screen_shader)
 - [`Object::set_sound_param`](audio.md#objectset_sound_param)
 - [`Object::set_sound_volume`](audio.md#objectset_sound_volume)
+- [`Object::set_spline`](splines.md#objectset_spline)
+- [`Object::set_spline_point`](splines.md#objectset_spline_point)
 - [`Object::set_tag`](world-and-objects.md#objectset_tag)
 - [`Object::set_transform`](world-and-objects.md#objectset_transform)
 - [`Object::set_velocity`](physics.md#objectset_velocity)
 - [`Object::set_world_position`](world-and-objects.md#objectset_world_position)
 - [`Object::set_world_rotation`](world-and-objects.md#objectset_world_rotation)
 - [`Object::simple_move`](physics.md#objectsimple_move)
+- [`Object::spline`](splines.md#objectspline)
+- [`Object::spline_length`](splines.md#objectspline_length)
 - [`Object::stop_animation`](components.md#objectstop_animation)
 - [`Object::stop_sound`](audio.md#objectstop_sound)
 - [`Object::stop_sound_fade`](audio.md#objectstop_sound_fade)
@@ -407,6 +417,12 @@ Start with a factory and one implementation of `Script`. The host constructs one
 - [`SpawnOptions::rotation_deg`](world-and-objects.md#spawnoptionsrotation_deg)
 - [`SpawnOptions::scale`](world-and-objects.md#spawnoptionsscale)
 - [`SpawnOptions::velocity`](world-and-objects.md#spawnoptionsvelocity)
+- [`Spline`](splines.md#spline)
+- [`SplineError`](splines.md#splineerror)
+- [`SplineKind`](splines.md#splinekind)
+- [`SplinePoint`](splines.md#splinepoint)
+- [`SplinePoint::new`](splines.md#splinepointnew)
+- [`SplineSample`](splines.md#splinesample)
 - [`split_gamepad_name`](input.md#split_gamepad_name)
 - [`TimerId`](world-and-objects.md#timerid)
 - [`Tonemapper`](components.md#tonemapper)

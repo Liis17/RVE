@@ -118,6 +118,8 @@ Owner-driven movement allows an untrusted client to influence the shared pose. K
 
 Clients do not simulate [joints](../physics/joints.md) of objects with a network transform. They receive the poses from the server. A joint break is not replicated, so `on_joint_break` runs only on the server. Send a message if clients must react.
 
+The [spline](../scenes/splines.md) component is not replicated. Each machine loads it from its own scene, so a script that changes a spline must do so on every machine or send the change in a message.
+
 ## See also
 
 [Project setup](dedicated-server.md) · [Transport limits](troubleshooting.md)

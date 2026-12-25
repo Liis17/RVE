@@ -61,7 +61,7 @@ Lua: `rve.input.gamepad_down/pressed/released(button[, pad])`, `gamepad_axis(axi
 
 ## Rust ABI
 
-`ScriptLibrary::load` и `ScriptLibrary::from_module` — `unsafe`: загрузка исполняет native-инициализаторы, а `from_module` требует корректную неизменяемую таблицу со временем жизни процесса. Загрузчик принимает ABI v3–v37, проверяет header до чтения таблицы, затем проверяет имена descriptor, UTF-8 и дубликаты. ABI v20 и v21 модули сохраняют прежний layout descriptor и host и загружаются на текущем host по префиксу; их descriptor читается как сохранённый `RveScriptDescV20` и нормализуется с пустым `set_property`. ABI v22–v27 используют исторический layout `RveScriptDescV22`; ABI v28–v36 — `RveScriptDescV28`; ABI v37 читает текущий `RveScriptDesc` с `joint_break`. Успешная динамическая загрузка остаётся загруженной, пока живы `ScriptLibrary` и использующие её host; отклонённая библиотека не сохраняется.
+`ScriptLibrary::load` и `ScriptLibrary::from_module` — `unsafe`: загрузка исполняет native-инициализаторы, а `from_module` требует корректную неизменяемую таблицу со временем жизни процесса. Загрузчик принимает ABI v3–v38, проверяет header до чтения таблицы, затем проверяет имена descriptor, UTF-8 и дубликаты. ABI v20 и v21 модули сохраняют прежний layout descriptor и host и загружаются на текущем host по префиксу; их descriptor читается как сохранённый `RveScriptDescV20` и нормализуется с пустым `set_property`. ABI v22–v27 используют исторический layout `RveScriptDescV22`; ABI v28–v36 — `RveScriptDescV28`; ABI v37 читает текущий `RveScriptDesc` с `joint_break`. Успешная динамическая загрузка остаётся загруженной, пока живы `ScriptLibrary` и использующие её host; отклонённая библиотека не сохраняется.
 
 ABI v15 добавляет object/asset values и типизированные параметры с `argument`. Эта версия независимо использовалась в ветках references и UI; загрузчик распознаёт обе схемы параметров и оба descriptor stride. ABI v16 добавляет UI callbacks в host и `ui_event` в descriptor. ABI v17 добавляет hierarchy/activity/tag/layer/component/script-enable callbacks и lifecycle callbacks. ABI v18 добавляет physics callbacks и `on_trigger_stay`, сохраняя layout descriptor ABI v17. ABI v19 дописывает scene component callbacks после physics host хвоста; `RveAudioParams` ABI v7 и descriptor layout ABI v17 остаются прежними. ABI v20 дописывает time/timer host-хвост и nullable descriptor callbacks, не меняя layout ABI v3–v19. ABI v21 добавляет после timer-хвоста save callbacks и root-only `keep_on_load` callbacks; descriptor не меняется. ABI v22 добавляет ссылки на экземпляры и scene callbacks в хвост host и `set_property` в descriptor; ABI v23 дописывает `app_quit` после scene callbacks без изменения descriptor.
 
@@ -241,6 +241,15 @@ Runtime error Lua, panic ABI-скрипта или не конечная тра�
 Rust guest API ветра (`Context::scene()`, ABI 35) описан в [[Engine/RveSdk]].
 `abi_host.rs` использует те же `ScriptTransaction::wind/stage_wind`, что Lua,
 с общей валидацией `SceneWind::validated`, staged чтением и откатом callback.
+
+## Сплайны (ABI v38)
+
+Lua-методы объекта (`lite/spline_api.rs`) и callbacks `spline_*` (`abi_host/splines.rs`) вызывают одни методы `ScriptTransaction`. Заявка «задать или удалить» хранит [[Engine/EngineScene#Сплайн|сплайн]] целиком; поточечные правки складываются в ту же заявку, поэтому следующий запрос того же вызова видит их. Ошибка скрипта отбрасывает заявку вместе с остальными.
+
+- Запись требует живой объект, но не наличие компонента: `set_spline` создаёт его. Объект из `spawn` того же вызова ещё недоступен.
+- Запросы считаются по `World::current_world_matrix` — последнему коммиту мира, как `get_world_position`. Своё незакоммиченное движение объекта в них не входит.
+- Индексы точек в Lua с единицы, в ABI с нуля. Нечисловые значения — ошибка вызова; нет сплайна или точек — `nil`/`RVE_SPLINE_EMPTY`.
+- Callbacks не зависят от физики и работают в headless-сервере. Изменения не сохраняются в файл сцены и не реплицируются.
 
 ## Навигация
 
