@@ -1075,7 +1075,16 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         };
         attach("/oak.obj");
         let error = prepare_project(root.path()).unwrap_err().to_string();
-        assert!(error.contains(".fbx, .gltf, .glb или .rvetree"), "{error}");
+        for expected in [
+            "/terrain/island.rveterrain",
+            "/oak.obj",
+            ".fbx",
+            ".gltf",
+            ".glb",
+            ".rvetree",
+        ] {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
 
         attach("/oak.rvetree");
         fs::write(
