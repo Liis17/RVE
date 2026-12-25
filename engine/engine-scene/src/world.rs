@@ -20,7 +20,7 @@ use crate::joint::{
 };
 use crate::light::ShadowSettings;
 use crate::network::{NetworkIdentityComponent, NetworkTransformComponent};
-use crate::particles::ParticleEmitterComponent;
+use crate::particles::{ParticleEmitterComponent, ParticleRenderMode};
 use crate::physics_material::{resolve_collider_material, resolve_material};
 use crate::post_process::PostProcessSettings;
 use crate::prefab::{MAX_EXPANDED_ID_BYTES, PrefabTemplate, remap_object_refs};
@@ -301,6 +301,15 @@ pub struct WorldObject {
 }
 
 impl WorldObject {
+    /// Рисуют ли модель объекта частицы его эмиттера вместо самого объекта.
+    pub fn renders_mesh_particles(&self) -> bool {
+        self.mesh_renderer.is_some()
+            && self
+                .particle_emitter
+                .as_ref()
+                .is_some_and(|emitter| emitter.render_mode == ParticleRenderMode::Mesh)
+    }
+
     /// Есть ли у объекта dynamic тело: только его двигает физика.
     pub fn is_dynamic_body(&self) -> bool {
         self.collider.is_some()
@@ -385,6 +394,17 @@ pub struct ParticleEmitterInstance {
     pub model: Mat4,
     /// Рождаются ли новые частицы; `false` после `particles:stop()` (симуляция продолжается).
     pub emitting: bool,
+    /// Отрисовка модели объекта частицами; `None` у billboard-эмиттера.
+    pub mesh: Option<ParticleMeshInstance>,
+}
+
+/// Состояние `mesh_renderer` объекта, модель которого рисуют частицы.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleMeshInstance {
+    /// `false` после `set_visible(false)`: частицы не рисуются, но симуляция продолжается.
+    pub visible: bool,
+    pub wetness: Option<f32>,
+    pub ripple_strength: Option<f32>,
 }
 
 /// Данные мирового пространства для отрисовки одного кадра сцены.
@@ -1779,7 +1799,10 @@ impl World {
             .iter()
             .enumerate()
             .filter(|(index, object)| {
-                active[*index] && object.mesh_renderer.is_some() && object.mesh_visible
+                active[*index]
+                    && object.mesh_renderer.is_some()
+                    && object.mesh_visible
+                    && !object.renders_mesh_particles()
             })
             .map(|(index, object)| {
                 let material = object
@@ -1804,6 +1827,17 @@ impl World {
                 object: object.handle,
                 emitting: object.particles_playing,
                 model: self.world_matrices[index],
+                mesh: object.renders_mesh_particles().then(|| {
+                    let material = object
+                        .mesh_renderer
+                        .as_ref()
+                        .and_then(|mesh| mesh.material.as_ref());
+                    ParticleMeshInstance {
+                        visible: object.mesh_visible,
+                        wetness: material.and_then(|material| material.wetness),
+                        ripple_strength: material.and_then(|material| material.ripple_strength),
+                    }
+                }),
             })
             .collect();
         let fog_volumes = self
@@ -3438,5 +3472,33 @@ rate = 5.0
         assert_eq!(instance.object, fx);
         let translation = instance.model.w_axis.truncate();
         assert!((translation - glam::Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn mesh_emitter_replaces_the_object_draw_and_billboard_keeps_it() {
+        let scene = |mode: &str| {
+            let text = format!(
+                "[[assets]]\npath = \"rock.fbx\"\n{SCENE}{mode}\n[objects.mesh_renderer]\nmodel = \"rock.fbx\"\n[objects.mesh_renderer.material]\nwetness = 0.25\n"
+            );
+            World::from_document(&SceneDocument::parse("particles.rvescene", &text).unwrap())
+                .unwrap()
+        };
+        let mut billboard = scene("");
+        let (frame, _) = billboard.build_frame();
+        assert_eq!(frame.meshes.len(), 1);
+        assert_eq!(frame.particle_emitters[0].mesh, None);
+
+        let mut mesh = scene("render_mode = \"mesh\"");
+        let fx = handle_of(&mesh, "fx");
+        let (frame, _) = mesh.build_frame();
+        assert!(frame.meshes.is_empty());
+        let state = frame.particle_emitters[0].mesh.expect("mesh state");
+        assert!(state.visible);
+        assert_eq!(state.wetness, Some(0.25));
+
+        mesh.set_mesh_visible(fx, false).unwrap();
+        let (frame, _) = mesh.build_frame();
+        assert!(frame.meshes.is_empty());
+        assert!(!frame.particle_emitters[0].mesh.expect("mesh state").visible);
     }
 }

@@ -520,6 +520,39 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     }
 
     #[test]
+    fn mesh_particle_models_of_a_scene_and_a_prefab_are_packed() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-mesh-particles").unwrap();
+        create_demo_like_project(root.path());
+        let assets = root.path().join("Assets");
+        write_fixture_fbx(&assets.join("models/chunk.fbx"), None);
+        let debris = |id: &str, model: &str| {
+            format!(
+                "\n[[assets]]\npath = \"{model}\"\n[[objects]]\nid = \"{id}\"\n[objects.mesh_renderer]\nmodel = \"{model}\"\n[objects.particle_emitter]\nrender_mode = \"mesh\"\nshape = {{ kind = \"segment\", length = 4.0, angle = 0.4 }}\n"
+            )
+        };
+        fs::write(
+            assets.join("prefabs/debris.rveprefab"),
+            debris("chunks", "/models/chunk.fbx"),
+        )
+        .unwrap();
+        let scene = assets.join("scenes/main.rvescene");
+        let text = fs::read_to_string(&scene).unwrap()
+            + &debris("rocks", "/models/draft.fbx")
+            + "[[assets]]\npath = \"/prefabs/debris.rveprefab\"\n[[instances]]\nid = \"debris\"\nprefab = \"/prefabs/debris.rveprefab\"\n";
+        fs::write(&scene, text).unwrap();
+        let project = prepare_project(root.path()).unwrap();
+        let archives_dir = root.path().join("out-assets");
+        let registry =
+            build_project_archives(&project, &archives_dir, BuildCompression::default(), None)
+                .unwrap();
+        validate_staged_archives(&archives_dir).unwrap();
+        let assignments = file_assignments(&registry);
+        for path in ["/models/draft.fbx", "/models/chunk.fbx"] {
+            assert_eq!(assignments[path], "scene-main");
+        }
+    }
+
+    #[test]
     fn builds_and_validates_a_demo_like_archive_set_without_compiling_player() {
         let project_root = TempDir::create(&std::env::temp_dir(), "rve-build-project").unwrap();
         create_demo_like_project(project_root.path());

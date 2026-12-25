@@ -24,6 +24,7 @@ impl Renderer {
         }
         validate_debug_view(frame.debug_view, self.capabilities.wireframe)?;
         validate_draws(frame.draws, &self.meshes, &self.materials)?;
+        validate_particle_meshes(frame.particles, &self.meshes, &self.materials)?;
         terrain::validate_terrain_frames(frame.terrains, |id| {
             self.terrains
                 .resources
@@ -658,13 +659,18 @@ impl Renderer {
             view_projection,
             frame.debug_view,
             frame.camera.position,
+            &self.meshes,
         )?;
         let particle_pass = self.particle_pipelines().map(|pipelines| ParticlePass {
             wind: frame.wind,
             scene_time: frame.scene_time,
-            works: &particle_works,
+            works: &particle_works.billboards,
             pipelines,
             frame_set,
+        });
+        let mesh_particles = particle_pass.map(|pass| ParticlePass {
+            works: &particle_works.meshes,
+            ..pass
         });
         let record_started = Instant::now();
         let screen_context = ScreenContext {
@@ -690,6 +696,7 @@ impl Renderer {
                 instances,
                 shadow_cascades: frame.shadow_cascades,
                 local_shadow_matrices: &prepared.local_shadow_matrices,
+                mesh_particles,
                 stats: &draw_stats,
             };
             let scene = ScenePass {
@@ -750,6 +757,7 @@ impl Renderer {
                 fog: self.fog_pipelines,
                 projection_scale: [frame.camera.projection[0][0], frame.camera.projection[1][1]],
                 particles: particle_pass,
+                mesh_particles,
                 terrain: terrain_draws,
                 stats: &draw_stats,
             };

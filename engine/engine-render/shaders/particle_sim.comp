@@ -63,9 +63,31 @@ layout(push_constant) uniform SimPush {
     uint capacity;
     float render_width;
     float render_height;
-    uint padding0;
-    uint padding1;
+    // Отступ центра частицы-меша от поверхности при размере 1; 0 у billboard.
+    float contact_extent;
+    // Порог скорости, при котором частица-меш замирает на опоре; 0 — не замирает (billboard).
+    float sleep_speed;
 } push;
+
+// Множитель размера по кривой жизни; без ключей размер не меняется.
+float sample_size(float t) {
+    uint count = emitter.counts.y;
+    if (count == 0u) {
+        return 1.0;
+    }
+    if (count == 1u || t <= emitter.size_times.x) {
+        return emitter.size_values.x;
+    }
+    for (uint i = 1u; i < count; ++i) {
+        float next_time = emitter.size_times[i];
+        if (t <= next_time) {
+            float previous_time = emitter.size_times[i - 1u];
+            float weight = (t - previous_time) / max(next_time - previous_time, 1e-6);
+            return mix(emitter.size_values[i - 1u], emitter.size_values[i], weight);
+        }
+    }
+    return emitter.size_values[count - 1u];
+}
 
 // Мировая позиция поверхности по пикселю и значению depth.
 vec3 surface_position(ivec2 pixel, float depth) {
@@ -106,38 +128,39 @@ const float COLLISION_DEPTH_TOLERANCE = 0.002;
 // Столкновение с видимой геометрией: выталкивание по нормали и отражение скорости.
 // Частица, которая глубже `max_travel + tolerance` под поверхностью, не могла прийти спереди за один шаг
 // с учётом шума восстановления глубины: она за окклюдером, и вытягивать её на видимую сторону нельзя.
-// Толщина входит в `max_penetration` и в `penetration`, поэтому окно по высоте равно `-(max_travel + tolerance)`
-// независимо от толщины; толщина задаёт только величину выталкивания.
-void collide(inout vec3 position, inout vec3 velocity, float max_travel) {
+// Отступ `offset` (толщина и размер меша) входит в `max_penetration` и в `penetration`, поэтому окно по высоте равно
+// `-(max_travel + tolerance)` независимо от отступа; отступ задаёт только величину выталкивания.
+// Возвращает 0 без контакта, 1 при контакте и 2, если поверхность держит частицу против гравитации.
+int collide(inout vec3 position, inout vec3 velocity, float max_travel, float offset) {
     vec4 clip = frame.view_projection * vec4(position, 1.0);
     if (clip.w <= 0.0) {
-        return;
+        return 0;
     }
     vec3 ndc = clip.xyz / clip.w;
     if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
-        return;
+        return 0;
     }
     ivec2 pixel = ivec2(
         clamp((ndc.x * 0.5 + 0.5) * push.render_width, 0.0, push.render_width - 1.0),
         clamp((0.5 - ndc.y * 0.5) * push.render_height, 0.0, push.render_height - 1.0));
     float depth = texelFetch(scene_depth, pixel, 0).r;
     if (depth >= 1.0) {
-        return;
+        return 0;
     }
     vec3 surface = surface_position(pixel, depth);
     vec3 normal;
     if (!surface_normal(pixel, depth, surface, normal)) {
-        return;
+        return 0;
     }
     float height = dot(position - surface, normal);
     float tolerance = COLLISION_DEPTH_TOLERANCE * clip.w;
-    float max_penetration = emitter.collision.z + max_travel + tolerance;
-    float penetration = emitter.collision.z - height;
+    float max_penetration = offset + max_travel + tolerance;
+    float penetration = offset - height;
     if (penetration > max_penetration) {
-        return;
+        return 0;
     }
     if (penetration <= 0.0) {
-        return;
+        return 0;
     }
     float restitution = emitter.collision.x;
     float friction = emitter.collision.y;
@@ -147,6 +170,8 @@ void collide(inout vec3 position, inout vec3 velocity, float max_travel) {
         velocity = tangential * (1.0 - friction) - restitution * normal_speed * normal;
     }
     position += normal * penetration;
+    // Опора — поверхность не круче 60 градусов к гравитации; без гравитации держит любая.
+    return dot(normal, emitter.gravity.xyz) <= -0.5 * length(emitter.gravity.xyz) ? 2 : 1;
 }
 
 void main() {
@@ -162,6 +187,11 @@ void main() {
         return;
     }
     float step = push.step;
+    // Отрицательный размер — признак замершей частицы-меша: до конца жизни меняется только возраст.
+    if (particle.params.x < 0.0) {
+        particle_buffer.particles[slot].position_age.w = age + step;
+        return;
+    }
     vec3 velocity = particle.velocity_life.xyz;
     velocity += emitter.gravity.xyz * step;
     vec3 wind_acceleration = vec3(0.0);
@@ -178,7 +208,18 @@ void main() {
         max_travel = length(position - particle.position_age.xyz);
     }
     if (emitter.collision.w > 0.5) {
-        collide(position, velocity, max_travel);
+        // У billboard отступ — толщина, как и без мешей.
+        float offset = emitter.collision.z
+            + push.contact_extent * particle.params.x * sample_size(clamp(age / lifetime, 0.0, 1.0));
+        int contact = collide(position, velocity, max_travel, offset);
+        if (push.sleep_speed > 0.0 && contact > 0) {
+            particle.params.z *= 1.0 - emitter.collision.y;
+            if (contact == 2 && length(velocity) < push.sleep_speed) {
+                velocity = vec3(0.0);
+                particle.params.z = 0.0;
+                particle.params.x = -particle.params.x;
+            }
+        }
     }
     particle.position_age.xyz = position;
     particle.position_age.w = age + step;

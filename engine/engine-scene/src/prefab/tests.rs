@@ -1153,6 +1153,31 @@ fn particle_emitter_prefab_override_replaces_the_whole_component_and_checks_text
 }
 
 #[test]
+fn mesh_particle_override_is_checked_against_the_expanded_object() {
+    let expand = |components: &str| {
+        let prefab = format!(
+            "[[assets]]\npath = \"/rock.fbx\"\n[[objects]]\nid = \"fx\"\n[objects.particle_emitter]\n{components}"
+        );
+        let library = Library::new(&[("prefabs/fx.rveprefab", prefab.as_str())]);
+        let text = format!(
+            "[[assets]]\npath = \"/prefabs/fx.rveprefab\"\n{CAMERA}[[instances]]\nid = \"fx\"\nprefab = \"/prefabs/fx.rveprefab\"\n[[instances.overrides]]\ntarget = \"fx\"\nparticle_emitter = {{ render_mode = \"mesh\" }}\n"
+        );
+        library.expand(&scene(&text))
+    };
+    let expanded = expand("[objects.mesh_renderer]\nmodel = \"/rock.fbx\"\n").unwrap();
+    assert_eq!(
+        object(&expanded.document, "fx")
+            .particle_emitter
+            .as_ref()
+            .unwrap()
+            .render_mode,
+        crate::particles::ParticleRenderMode::Mesh
+    );
+    let error = expand("").unwrap_err();
+    assert!(error.message.contains("требует mesh_renderer"), "{error}");
+}
+
+#[test]
 fn prefab_with_environment_loads_as_a_template_and_only_spawn_is_refused() {
     let environment = "[objects.environment]\n[objects.environment.procedural]\nzenith_color = [0.2, 0.3, 0.5]\nhorizon_color = [0.8, 0.7, 0.5]\nground_color = [0.1, 0.1, 0.1]\nsun_size_deg = 3.0\nsun_intensity = 2.0\n";
     let text = format!("[[objects]]\nid = \"sky\"\n{environment}");

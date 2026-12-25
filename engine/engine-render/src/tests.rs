@@ -4213,6 +4213,8 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
         Some(150),
         Some(160),
         None,
+        None,
+        None,
         Some(165),
         Some(175),
         Some(180),
@@ -4242,6 +4244,8 @@ fn view_timings_split_ticks_between_recorded_boundaries() {
             Some(ns(5)),
             Some(ns(5)),
             Some(ns(10)),
+            None,
+            None,
             None,
             Some(ns(5)),
             Some(ns(10)),
@@ -4500,6 +4504,10 @@ fn fog_and_particle_stages_follow_wireframe_in_profile_order() {
     assert_eq!(position(GpuPass::ParticleSort), wireframe + 3);
     assert_eq!(position(GpuPass::ParticleDraw), wireframe + 4);
     assert_eq!(position(GpuPass::Exposure), wireframe + 5);
+    let opaque = position(GpuPass::FoliageDraw);
+    assert_eq!(position(GpuPass::MeshParticleSimulation), opaque + 1);
+    assert_eq!(position(GpuPass::MeshParticleDraw), opaque + 2);
+    assert_eq!(position(GpuPass::Skybox), opaque + 3);
     for (index, pass) in GpuPass::ALL.iter().enumerate() {
         assert_eq!(*pass as usize, index);
     }
@@ -4511,7 +4519,7 @@ fn fog_and_particle_stages_follow_wireframe_in_profile_order() {
 
 #[test]
 fn query_ranges_of_views_and_output_cover_pool_without_overlap() {
-    assert_eq!(TIMESTAMP_QUERY_COUNT, 98);
+    assert_eq!(TIMESTAMP_QUERY_COUNT, 106);
     let mut owner = [None::<usize>; TIMESTAMP_QUERY_COUNT as usize];
     let mut layout = GpuProfileLayout::default();
     for index in 0..MAX_PROFILED_VIEWS {

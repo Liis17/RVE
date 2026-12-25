@@ -26,6 +26,7 @@ use engine_scene::{
     AudioRequest, MIX_SNAPSHOT_EXTENSION, NetMode, ObjectHandle, PrefabTemplate, SceneDocument,
     SoundEventCatalog, VoiceId, World, activity_audio_requests,
 };
+use engine_scene_render::ParticleCommandQueue;
 use engine_script::{
     CommandError, GamepadRequest, PrefabCatalog, PrefabKind, PrefabRequest, PrefabSpec, PreparedUi,
     ScriptCursor, ScriptEvent, ScriptFrameTime, ScriptHost, ScriptInput, ScriptInterruptHandle,
@@ -707,7 +708,7 @@ pub struct PlaySession {
     /// Pad presets the scripts of this session started, by path.
     pad_presets: PresetCache,
     /// Команды эмиттеров частиц, поставленные скриптами с прошлого забора; забирает viewport.
-    particle_commands: Vec<engine_scene::world::ParticleCommand>,
+    particle_commands: ParticleCommandQueue,
     particle_dt: f32,
     heavy: HeavyLoads,
     last_step: PlayStep,
@@ -1071,7 +1072,7 @@ impl PlaySession {
             pad_gate: PadGate::default(),
             gamepad_requests: Vec::new(),
             pad_presets: PresetCache::default(),
-            particle_commands: Vec::new(),
+            particle_commands: ParticleCommandQueue::default(),
             particle_dt: 0.0,
             heavy: HeavyLoads::new(resources),
         })
@@ -1361,8 +1362,10 @@ impl PlaySession {
             world_changes,
             prefab_replies,
         };
+        // Редактор не вызывает build_frame, поэтому матрицы пересчитываются здесь.
+        self.world.recalculate_world_matrices();
         self.particle_commands
-            .extend(self.host.drain_particle_commands());
+            .push_tick(&self.world, self.host.drain_particle_commands());
         let particle_dt = self.particle_dt + frame_time.dt;
         self.particle_dt = if particle_dt.is_finite() {
             particle_dt
@@ -1373,8 +1376,6 @@ impl PlaySession {
             audio
                 .bridge
                 .apply(self.host.drain_audio_requests(), &self.world);
-            // Редактор не вызывает build_frame, поэтому матрицы пересчитываются здесь.
-            self.world.recalculate_world_matrices();
             audio
                 .bridge
                 .sync_positions_at(&self.world, Duration::from_secs_f64(self.elapsed.max(0.0)));
@@ -1821,17 +1822,14 @@ impl PlaySession {
     }
 
     /// Забирает команды эмиттеров частиц, накопленные со времени прошлого забора.
-    pub fn take_particle_commands(&mut self) -> Vec<engine_scene::world::ParticleCommand> {
+    pub fn take_particle_commands(&mut self) -> ParticleCommandQueue {
         std::mem::take(&mut self.particle_commands)
     }
 
     /// Возвращает забранные, но не применённые кадром команды: они идут перед накопленными.
-    pub fn restore_particle_commands(
-        &mut self,
-        commands: Vec<engine_scene::world::ParticleCommand>,
-    ) {
+    pub fn restore_particle_commands(&mut self, commands: ParticleCommandQueue) {
         let newer = std::mem::replace(&mut self.particle_commands, commands);
-        self.particle_commands.extend(newer);
+        self.particle_commands.append(&newer);
     }
 
     /// Забирает scaled time, накопленное для одного GPU шага частиц.

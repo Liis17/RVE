@@ -217,6 +217,10 @@ pub(crate) fn make_snapshot(
             object: instance.object,
             transform: instance.model.to_cols_array_2d(),
             emitting: instance.emitting,
+            mesh: instance
+                .mesh
+                .as_ref()
+                .map(|mesh| particle_mesh_frame(gpu_scene, instance.object, mesh)),
         })
         .collect();
     let fog_volumes = scene
@@ -246,7 +250,7 @@ pub(crate) fn make_snapshot(
         } else {
             Vec::new()
         },
-        particle_commands: Vec::new(),
+        particle_commands: ParticleCommandQueue::default(),
         sim_time: 0.0,
         wind: engine_scene_render::scene_wind(world.wind()),
         joint_palettes,

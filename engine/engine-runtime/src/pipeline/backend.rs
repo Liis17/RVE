@@ -22,6 +22,8 @@ pub(crate) struct VulkanBackend {
     pub(crate) last_submitted_sim_time: Option<f64>,
     /// Эмиттеры частиц по хендлам объектов: сцены при загрузке, spawn-объекты по заявкам.
     pub(crate) particle_emitters: HashMap<ObjectHandle, ParticleEmitterId>,
+    /// Объекты и материалы частиц-мешей, о пропуске которых уже сообщено.
+    reported_particle_parts: HashSet<(ObjectHandle, MaterialId)>,
     /// Текстуры тяжёлых префабов: описания ждут готовности, текстуры живут до освобождения.
     pub(crate) prefab_particles: HashMap<PrefabToken, PrefabParticles>,
     #[cfg(feature = "dev-console")]
@@ -72,6 +74,7 @@ impl VulkanBackend {
             leaves: Default::default(),
             last_submitted_sim_time: None,
             particle_emitters: HashMap::new(),
+            reported_particle_parts: HashSet::new(),
             prefab_particles: HashMap::new(),
             #[cfg(feature = "dev-console")]
             console_ui: None,
@@ -96,6 +99,25 @@ impl VulkanBackend {
     pub fn with_screenshots(mut self, screenshots: Receiver<PathBuf>) -> Self {
         self.screenshots = Some(screenshots);
         self
+    }
+
+    /// Один раз на объект и материал сообщает, что частицы-меши пропускают часть модели.
+    fn report_unsupported_particle_parts(&mut self, particles: &[ParticleSnapshot]) {
+        for instance in particles {
+            for part in instance.mesh.iter().flat_map(|mesh| &mesh.parts) {
+                if let Some(material) = part.material
+                    && !self.renderer.supports_particle_mesh(material)
+                    && self
+                        .reported_particle_parts
+                        .insert((instance.object, material))
+                {
+                    log::warn!(
+                        "частицы-меши объекта {:?}: часть модели пропущена, её материал должен быть Lit без Blend, custom shader и дерева",
+                        instance.object
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn queue_screenshots(&mut self) {
@@ -506,11 +528,13 @@ impl RenderBackend for VulkanBackend {
             .release_materials(&mut self.renderer, materials.iter().copied());
     }
 
-    fn apply_particle_commands(&mut self, commands: &[engine_scene::world::ParticleCommand]) {
+    fn apply_particle_commands(&mut self, commands: &ParticleCommandQueue) {
         for (emitter, burst) in resolve_particle_commands(&self.particle_emitters, commands) {
             let outcome = match burst {
                 None => self.renderer.restart_particle_emitter(emitter),
-                Some(count) => self.renderer.emit_particle_burst(emitter, count),
+                Some((count, transform)) => {
+                    self.renderer.emit_particle_burst(emitter, count, transform)
+                }
             };
             if let Err(error) = outcome {
                 log::error!("команда эмиттера частиц не применена: {error}");
@@ -564,6 +588,7 @@ impl RenderBackend for VulkanBackend {
         if !leaves.is_empty() {
             draws.to_mut().extend(leaves);
         }
+        self.report_unsupported_particle_parts(&snapshot.particles);
         let particles: Vec<ParticleEmitterFrame> = snapshot
             .particles
             .iter()
@@ -572,6 +597,7 @@ impl RenderBackend for VulkanBackend {
                     emitter: *self.particle_emitters.get(&instance.object)?,
                     transform: instance.transform,
                     emitting: instance.emitting,
+                    mesh: instance.mesh.clone(),
                 })
             })
             .collect();

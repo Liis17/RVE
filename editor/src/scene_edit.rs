@@ -4957,6 +4957,50 @@ mod tests {
     }
 
     #[test]
+    fn mesh_particles_need_the_mesh_renderer_and_copy_with_it() {
+        let mut scene = scene();
+        let id = scene.create_object(&NewObject::Empty, None).unwrap();
+        let mesh_emitter = Component::ParticleEmitter(engine_scene::ParticleEmitterComponent {
+            render_mode: engine_scene::ParticleRenderMode::Mesh,
+            shape: engine_scene::ParticleShapeComponent::Segment {
+                length: 3.0,
+                angle: 0.2,
+            },
+            ..engine_scene::ParticleEmitterComponent::default()
+        });
+        let error = scene.set_component(&id, mesh_emitter.clone()).unwrap_err();
+        assert!(error.contains("требует mesh_renderer"), "{error}");
+
+        scene
+            .set_component(
+                &id,
+                Component::MeshRenderer(MeshRenderer {
+                    model: VirtualPath::parse("rock.fbx").unwrap(),
+                    texture: None,
+                    material: None,
+                    materials: Vec::new(),
+                }),
+            )
+            .unwrap();
+        scene.set_component(&id, mesh_emitter).unwrap();
+        let before = scene.object(&id).unwrap().clone();
+        let error = scene.remove_mesh_renderer(&id).unwrap_err();
+        assert!(error.contains("требует mesh_renderer"), "{error}");
+        assert_eq!(scene.object(&id).unwrap(), &before);
+
+        let copied =
+            Component::read(scene.object(&id).unwrap(), ComponentKind::ParticleEmitter).unwrap();
+        scene.remove_particle_emitter(&id).unwrap();
+        scene.remove_mesh_renderer(&id).unwrap();
+        assert!(scene.undo());
+        scene.set_component(&id, copied).unwrap();
+        assert_eq!(
+            scene.object(&id).unwrap().particle_emitter,
+            before.particle_emitter
+        );
+    }
+
+    #[test]
     fn volumetric_fog_is_created_reset_removed_and_undone() {
         let mut scene = scene();
         let id = scene

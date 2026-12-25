@@ -61,7 +61,7 @@ impl Content {
             tree: None,
             environment: false,
         }];
-        if matches!(scene, Scene::Shadows | Scene::Stress) {
+        if matches!(scene, Scene::Shadows | Scene::Particles | Scene::Stress) {
             let (vertices, indices) = floor_mesh(scene);
             meshes.push(Mesh {
                 vertices,
@@ -162,7 +162,10 @@ impl Content {
                 environment: false,
             })
             .collect::<Vec<_>>();
-        if matches!(scene, Scene::Shadows | Scene::Materials | Scene::Stress) {
+        if matches!(
+            scene,
+            Scene::Shadows | Scene::Materials | Scene::Particles | Scene::Stress
+        ) {
             let (vertices, indices) = if scene == Scene::Materials {
                 materials_plane_mesh()
             } else {
@@ -226,7 +229,7 @@ impl Content {
     pub fn light(&self, elapsed: f32) -> DirectionalLight {
         if !matches!(
             self.motion,
-            Scene::Shadows | Scene::Materials | Scene::Stress | Scene::Terrain
+            Scene::Shadows | Scene::Materials | Scene::Particles | Scene::Stress | Scene::Terrain
         ) {
             return DirectionalLight::default();
         }
@@ -279,7 +282,7 @@ impl Content {
         }
         if !matches!(
             self.motion,
-            Scene::Shadows | Scene::Materials | Scene::Stress
+            Scene::Shadows | Scene::Materials | Scene::Particles | Scene::Stress
         ) {
             return Vec::new();
         }
@@ -326,7 +329,10 @@ impl Content {
             }
             return shadows;
         }
-        if !matches!(self.motion, Scene::Shadows | Scene::Stress) {
+        if !matches!(
+            self.motion,
+            Scene::Shadows | Scene::Particles | Scene::Stress
+        ) {
             return Vec::new();
         }
         let mut shadows = Vec::with_capacity(2);
@@ -389,12 +395,12 @@ impl Content {
     }
 }
 
-/// Пол сцен с тенями: малый квадрат для `Shadows`, широкий пол под сеткой `Stress`.
+/// Пол сцен с тенями: малый квадрат для `Shadows`, широкий под обломками и сеткой `Stress`.
 fn floor_mesh(scene: Scene) -> (Vec<Vertex>, Vec<u32>) {
-    if scene == Scene::Stress {
-        tiled_plane_mesh(STRESS_FLOOR_HALF_EXTENT, STRESS_FLOOR_HALF_EXTENT)
-    } else {
-        plane_mesh()
+    match scene {
+        Scene::Stress => tiled_plane_mesh(STRESS_FLOOR_HALF_EXTENT, STRESS_FLOOR_HALF_EXTENT),
+        Scene::Particles => tiled_plane_mesh(4.0, 4.0),
+        _ => plane_mesh(),
     }
 }
 

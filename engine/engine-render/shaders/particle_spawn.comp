@@ -99,6 +99,12 @@ void main() {
         float disc_radius = emitter.shape.z * sqrt(particle_random(seed, serial_low, serial_high, 3u));
         float disc_angle = 6.28318530718 * particle_random(seed, serial_low, serial_high, 4u);
         local_position = vec3(disc_radius * cos(disc_angle), 0.0, disc_radius * sin(disc_angle));
+    } else if (kind == 4) {
+        float cos_theta = mix(cos(emitter.shape.y), 1.0, particle_random(seed, serial_low, serial_high, 1u));
+        float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+        float phi = 6.28318530718 * particle_random(seed, serial_low, serial_high, 2u);
+        local_direction = vec3(sin_theta * cos(phi), cos_theta, sin_theta * sin(phi));
+        local_position.x = (particle_random(seed, serial_low, serial_high, 3u) - 0.5) * emitter.shape.z;
     } else {
         vec3 unit = vec3(
             particle_random(seed, serial_low, serial_high, 1u),
@@ -115,7 +121,16 @@ void main() {
     float flip_random = particle_random(seed, serial_low, serial_high, 10u);
 
     vec3 world_position = (push.transform * vec4(local_position, 1.0)).xyz;
-    vec3 world_velocity = mat3(push.transform) * (local_direction * speed);
+    mat3 velocity_basis = mat3(push.transform);
+    if (kind == 4) {
+        // Масштаб X отрезка — его длина: на скорость влияет только масштаб Y.
+        float speed_scale = length(velocity_basis[1]);
+        velocity_basis = mat3(
+            velocity_basis[0] * (speed_scale / max(length(velocity_basis[0]), 1e-6)),
+            velocity_basis[1],
+            velocity_basis[2] * (speed_scale / max(length(velocity_basis[2]), 1e-6)));
+    }
+    vec3 world_velocity = velocity_basis * (local_direction * speed);
 
     Particle particle;
     particle.position_age = vec4(world_position + world_velocity * start_age, start_age);

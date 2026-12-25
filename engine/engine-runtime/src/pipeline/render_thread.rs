@@ -150,7 +150,7 @@ pub(crate) fn render_loop(
     let mut releases: Vec<PendingRelease> = Vec::new();
     // Команды частиц принятых снимков, которые ещё не отрисованы. Снимок копирует их при приёме,
     // поэтому перерисовка того же снимка и пауза не применяют и не теряют их.
-    let mut particle_queue: Vec<engine_scene::world::ParticleCommand> = Vec::new();
+    let mut particle_queue = ParticleCommandQueue::default();
     let mut resources_open = true;
     #[cfg(feature = "dev-console")]
     let mut ui_frame = ConsoleUiFrame::default();
@@ -326,7 +326,7 @@ pub(crate) fn render_loop(
             | RenderSelection::Frame(Err(_)) => return Ok(()),
             RenderSelection::Frame(Ok(snapshot)) => {
                 taken_seq = snapshot.sequence;
-                particle_queue.extend_from_slice(&snapshot.particle_commands);
+                particle_queue.append(&snapshot.particle_commands);
                 latest_snapshot = Some(snapshot);
                 let Some(snapshot) = latest_snapshot.as_mut() else {
                     continue;
@@ -442,7 +442,7 @@ pub(crate) fn render_snapshot(
     backend: &mut dyn RenderBackend,
     snapshot: &mut FrameSnapshot,
     motion_history: &mut MotionHistory,
-    particle_queue: &mut Vec<engine_scene::world::ParticleCommand>,
+    particle_queue: &mut ParticleCommandQueue,
     paused: bool,
     width: u32,
     height: u32,

@@ -32,6 +32,7 @@ impl Renderer {
         for (viewport, frame) in scenes {
             validate_debug_view(frame.debug_view, self.capabilities.wireframe)?;
             validate_draws(frame.draws, &self.meshes, &self.materials)?;
+            validate_particle_meshes(frame.particles, &self.meshes, &self.materials)?;
             terrain::validate_terrain_frames(frame.terrains, |id| {
                 self.terrains
                     .resources
@@ -752,7 +753,7 @@ impl Renderer {
                 .and_then(|viewport| viewport.targets.get(frame_slot))
                 .is_some_and(Option::is_some);
             if !has_target {
-                particle_works.push(Vec::new());
+                particle_works.push(ParticleViewWorks::default());
                 continue;
             }
             particle_works.push(self.particles.plan_view(
@@ -761,6 +762,7 @@ impl Renderer {
                 multiply_4x4(entry.1.camera.projection, entry.1.camera.view),
                 entry.1.debug_view,
                 entry.1.camera.position,
+                &self.meshes,
             )?);
         }
         // Индексы совпадают с `rendered`: пропущенный вид без размера не получает экземпляров.
@@ -825,6 +827,17 @@ impl Renderer {
                         prepass_pipeline.is_some()
                             && occlusion_culling_enabled(frame.debug_view, frame.draws)
                     });
+                    let particles = particle_pipelines.map(|pipelines| ParticlePass {
+                        wind: frame.wind,
+                        scene_time: frame.scene_time,
+                        works: &particle_works[index].billboards,
+                        pipelines,
+                        frame_set: *frame_set,
+                    });
+                    let mesh_particles = particles.map(|pass| ParticlePass {
+                        works: &particle_works[index].meshes,
+                        ..pass
+                    });
                     (
                         *viewport,
                         ShadowPass {
@@ -845,6 +858,7 @@ impl Renderer {
                             },
                             shadow_cascades: frame.shadow_cascades,
                             local_shadow_matrices,
+                            mesh_particles,
                             stats: &draw_stats,
                         },
                         ScenePass {
@@ -919,13 +933,8 @@ impl Renderer {
                                 frame.camera.projection[1][1],
                             ],
                             terrain: &terrain_draws[index],
-                            particles: particle_pipelines.map(|pipelines| ParticlePass {
-                                wind: frame.wind,
-                                scene_time: frame.scene_time,
-                                works: &particle_works[index],
-                                pipelines,
-                                frame_set: *frame_set,
-                            }),
+                            particles,
+                            mesh_particles,
                             stats: &draw_stats,
                         },
                         *tonemap_set,

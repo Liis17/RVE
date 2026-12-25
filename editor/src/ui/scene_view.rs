@@ -644,6 +644,9 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                     Some("SUN")
                 } else if object.point_light.is_some() || object.spot_light.is_some() {
                     Some("LGT")
+                } else if object.renders_mesh_particles() {
+                    // Сама модель такого объекта не рисуется, поэтому выбирается маркер.
+                    Some("FX")
                 } else {
                     None
                 };
@@ -653,6 +656,9 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                     world: matrix,
                     label,
                     model: object.mesh_renderer.as_ref().and_then(|mesh| {
+                        if object.renders_mesh_particles() {
+                            return None;
+                        }
                         let group = object.lod_group.as_ref();
                         let drawn = drawn_lod.get(&object.id).copied().unwrap_or_default();
                         let level = world.select_lod(
@@ -1045,6 +1051,7 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             || object.point_light.is_some()
             || object.spot_light.is_some()
             || object.volumetric_fog.is_some()
+            || object.particle_emitter.is_some()
     }) {
         if world.active_in_hierarchy(object.handle) != Some(true) {
             continue;
@@ -1075,6 +1082,14 @@ fn draw_component_wires(ui: &egui::Ui, state: &mut EditorState, view_projection:
             draw(
                 wires::fog(matrix, fog.size),
                 Color32::from_rgb(176, 196, 222),
+            );
+        }
+        if let Some(emitter) = &object.particle_emitter
+            && let engine_scene::ParticleShapeComponent::Segment { length, .. } = emitter.shape
+        {
+            draw(
+                wires::particle_segment(matrix, length),
+                Color32::from_rgb(255, 150, 90),
             );
         }
         let light_color = Color32::from_rgb(255, 221, 126);

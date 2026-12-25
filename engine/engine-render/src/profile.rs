@@ -24,6 +24,11 @@ pub enum GpuPass {
     Opaque,
     /// Inclusive opaque rendering time when cards share the pass; outside rendering.
     FoliageDraw,
+    /// Частицы-меши: spawn и симуляция владельца сразу после непрозрачной геометрии; отсутствует,
+    /// если вид не записал ни clear, ни spawn, ни шаг.
+    MeshParticleSimulation,
+    /// Частицы-меши вида: цвет, скорость и глубина; отсутствует, если видимых нет.
+    MeshParticleDraw,
     /// Skybox.
     Skybox,
     /// Полупрозрачные меши.
@@ -57,7 +62,7 @@ pub enum GpuPass {
 
 impl GpuPass {
     /// Число проходов, для которых записываются границы.
-    pub const COUNT: usize = 23;
+    pub const COUNT: usize = 25;
     /// Все проходы в порядке выполнения.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Clusters,
@@ -69,6 +74,8 @@ impl GpuPass {
         Self::AmbientOcclusion,
         Self::Opaque,
         Self::FoliageDraw,
+        Self::MeshParticleSimulation,
+        Self::MeshParticleDraw,
         Self::Skybox,
         Self::Transparent,
         Self::Wireframe,
@@ -97,6 +104,8 @@ impl GpuPass {
             Self::AmbientOcclusion => "Ambient occlusion",
             Self::Opaque => "Opaque",
             Self::FoliageDraw => "FoliageDraw",
+            Self::MeshParticleSimulation => "Mesh particle sim",
+            Self::MeshParticleDraw => "Mesh particle draw",
             Self::Skybox => "Skybox",
             Self::Transparent => "Transparent",
             Self::Wireframe => "Wireframe",

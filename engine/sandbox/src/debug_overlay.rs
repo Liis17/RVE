@@ -90,10 +90,19 @@ struct Sample {
 }
 
 /// Суммы и число замеров по строкам профиля за окно выборки.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct ProfileAverages {
     sum: [Duration; PROFILE_ROWS],
     count: [u32; PROFILE_ROWS],
+}
+
+impl Default for ProfileAverages {
+    fn default() -> Self {
+        Self {
+            sum: [Duration::ZERO; PROFILE_ROWS],
+            count: [0; PROFILE_ROWS],
+        }
+    }
 }
 
 impl ProfileAverages {

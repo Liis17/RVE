@@ -312,14 +312,37 @@ impl Default for DirectionalLight {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ParticleEmitterId(pub(crate) usize);
 
-/// Эмиттер, который вид показывает в кадре.
+/// Часть модели, которую рисуют частицы: меш и его материал; `None` — материал по умолчанию.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleMeshPart {
+    pub mesh: MeshId,
+    pub material: Option<MaterialId>,
+}
+
+/// Модель частиц эмиттера `ParticleRenderMode::Mesh` в этом кадре.
+///
+/// Рисуются части с материалом Lit без альфа-смешивания, см. `Renderer::supports_particle_mesh`;
+/// остальные пропускаются. Skinned-меш рисуется в bind pose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticleMeshFrame {
+    pub parts: Vec<ParticleMeshPart>,
+    /// `false` скрывает частицы и их тени; симуляция продолжается.
+    pub visible: bool,
+    /// Как в [`DrawCommand`]: `None` наследует значение материала.
+    pub wetness: Option<f32>,
+    pub ripple_strength: Option<f32>,
+}
+
+/// Эмиттер, который вид показывает в кадре.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParticleEmitterFrame {
     pub emitter: ParticleEmitterId,
     /// Мировая матрица эмиттера (столбцы).
     pub transform: [[f32; 4]; 4],
     /// Рождение новых частиц; симуляция продолжается и при `false`.
     pub emitting: bool,
+    /// Модель частиц-мешей; у billboard-эмиттера не используется.
+    pub mesh: Option<ParticleMeshFrame>,
 }
 
 /// Camera matrices and world-space position for one rendered view.
