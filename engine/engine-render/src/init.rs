@@ -119,6 +119,7 @@ impl Renderer {
             prefilter_pipeline: None,
             brdf_image: None,
             environments: Vec::new(),
+            probes: Default::default(),
             shadow_image: None,
             shadow_layout: vk::ImageLayout::UNDEFINED,
             local_shadow_image: None,

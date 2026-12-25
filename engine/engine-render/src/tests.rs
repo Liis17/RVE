@@ -2277,6 +2277,7 @@ fn assert_close(actual: [f32; 3], expected: [f32; 3]) {
 #[test]
 fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
     let draw = |mesh, casts_shadow| DrawCommand {
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(mesh),
@@ -2305,6 +2306,7 @@ fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
 #[test]
 fn shadow_culling_uses_the_current_cascade_frustum() {
     let draw = DrawCommand {
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(0),
@@ -2353,6 +2355,7 @@ fn shadow_array_has_four_depth_layers_and_tracks_sample_layout_dependencies() {
 #[test]
 fn draw_validation_rejects_unknown_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(mesh),
@@ -2620,6 +2623,7 @@ fn wetness_distinguishes_a_real_height_map_from_fallback_and_runtime_override() 
         (Some(1.0), 2.0),
     ] {
         let draw = DrawCommand {
+            is_static: false,
             wetness: value,
             ..instance_draw(IDENTITY, None)
         };
@@ -2658,11 +2662,13 @@ fn water_ripple_uses_a_distinct_slot_without_changing_instance_stride_or_custom_
     let draws = [
         instance_draw(IDENTITY, None),
         DrawCommand {
+            is_static: false,
             wetness: Some(0.5),
             ripple_strength: Some(0.0),
             ..instance_draw(IDENTITY, None)
         },
         DrawCommand {
+            is_static: false,
             wetness: Some(0.5),
             ripple_strength: Some(1.0),
             ..instance_draw(IDENTITY, None)
@@ -2854,6 +2860,7 @@ fn foliage_requests_the_depth_prepass_except_in_overdraw_view() {
 fn occlusion_culling_skips_empty_frames_and_overdraw_view() {
     use super::occlusion_culling_enabled;
     let draw = DrawCommand {
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(0),
@@ -3004,6 +3011,7 @@ fn derivative_tangent_basis_maps_v_down_texels_and_preserves_mirrored_orientatio
 #[test]
 fn draw_validation_rejects_destroyed_meshes_and_materials() {
     let draw = |mesh, material: Option<usize>| DrawCommand {
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(mesh),
@@ -3276,6 +3284,7 @@ fn push_constants_hold_lod_and_shadow_layer() {
 
 fn instance_draw(model: [[f32; 4]; 4], previous_model: Option<[[f32; 4]; 4]>) -> DrawCommand {
     DrawCommand {
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh: MeshId(0),

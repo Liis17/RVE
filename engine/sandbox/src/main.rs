@@ -1312,6 +1312,7 @@ impl WindowHandler for Sandbox {
                 transforms
                     .iter()
                     .map(move |&(model, previous_model)| DrawCommand {
+                        is_static: false,
                         wetness: None,
                         ripple_strength: None,
                         mesh,

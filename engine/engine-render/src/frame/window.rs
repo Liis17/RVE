@@ -67,7 +67,7 @@ impl Renderer {
             .previous_wind(temporal_plan.reset_history);
         let prepared =
             prepare_frame_with_temporal(frame, render_extent, Some(temporal_plan), previous_wind)?;
-        let (environment_set, skybox) = self.environment_set_for(frame.environment)?;
+        let (mut environment_set, skybox) = self.environment_set_for(frame.environment)?;
         if self.output_extent.width == 0 || self.output_extent.height == 0 {
             self.screen_temporal.state.missed();
             return Ok(FrameOutcome {
@@ -111,6 +111,8 @@ impl Renderer {
         self.poll_uploads()?;
         self.flush_uploads()?;
         self.complete_frame_slot(frame_slot);
+        environment_set =
+            self.prepare_probes(TemporalViewId::Screen, frame, frame_slot, environment_set)?;
         let uploads = uploads_started.elapsed();
         let mut cpu = RenderCpuTimings {
             prepare,

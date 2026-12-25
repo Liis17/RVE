@@ -241,7 +241,7 @@ pub(crate) struct ScenePass<'a> {
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) frame_set: vk::DescriptorSet,
     pub(crate) environment_set: vk::DescriptorSet,
-    pub(crate) skybox: bool,
+    pub(crate) skybox: Option<vk::DescriptorSet>,
     pub(crate) meshes: &'a [Option<MeshBuffers>],
     pub(crate) materials: &'a [Option<GpuMaterial>],
     pub(crate) surface_shaders: &'a [Option<GpuSurfaceShader>],

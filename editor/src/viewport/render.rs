@@ -3133,6 +3133,7 @@ impl SceneRenderer {
                 }
             };
             self.scene_draws.push(DrawCommand {
+                is_static: false,
                 wetness: None,
                 ripple_strength: None,
                 mesh: grid,
@@ -3446,6 +3447,7 @@ impl SceneRenderer {
             material
         };
         let draw = DrawCommand {
+            is_static: false,
             wetness: None,
             ripple_strength: None,
             mesh,
@@ -4156,6 +4158,7 @@ fn append_world_draws(
             };
             let skin = resources.skin_binding(instance.object, level, mesh_index);
             draws.push(DrawCommand {
+                is_static: world.is_static(instance.object).unwrap_or(false),
                 wetness: instance.wetness,
                 ripple_strength: instance.ripple_strength,
                 mesh: *mesh_id,

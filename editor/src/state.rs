@@ -844,6 +844,9 @@ impl EditorState {
                         self.log.error(error);
                         self.camera_settings_error_revision = Some(revision);
                     }
+                    if let Some((_, previous)) = &self.edit_world {
+                        world.retain_probe_scene(previous);
+                    }
                     self.edit_world = Some((revision, world));
                 }
                 Err(error) => {

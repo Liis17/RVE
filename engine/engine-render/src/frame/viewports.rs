@@ -128,6 +128,10 @@ impl Renderer {
         self.poll_uploads()?;
         self.flush_uploads()?;
         self.complete_frame_slot(frame_slot);
+        for ((viewport, frame), (set, _)) in scenes.iter().zip(&mut scene_environment_sets) {
+            *set =
+                self.prepare_probes(TemporalViewId::Viewport(*viewport), frame, frame_slot, *set)?;
+        }
         let uploads = uploads_started.elapsed();
         let mut cpu = RenderCpuTimings {
             prepare,

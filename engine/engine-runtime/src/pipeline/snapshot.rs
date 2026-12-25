@@ -197,6 +197,7 @@ pub(crate) fn make_snapshot(
                     .map(|&instance| SkinBinding { instance, palette })
             });
             draws.push(DrawCommand {
+                is_static: world.is_static(instance.object).unwrap_or(false),
                 wetness: instance.wetness,
                 ripple_strength: instance.ripple_strength,
                 mesh: *mesh,

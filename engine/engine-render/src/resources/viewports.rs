@@ -135,6 +135,7 @@ impl Renderer {
             .get_mut(viewport.0)
             .and_then(Option::take)
             .ok_or_else(unknown_viewport)?;
+        self.release_probes(TemporalViewId::Viewport(viewport));
         for capture in &mut self.captures {
             if capture.viewport != Some(viewport) {
                 continue;
@@ -188,7 +189,9 @@ impl ViewportFrameSet {
         instance: &ash::Instance,
         device: &ash::Device,
         physical_device: vk::PhysicalDevice,
-        resources: &ViewportTargetResources,
+        layout: vk::DescriptorSetLayout,
+        shadows: [vk::ImageView; 2],
+        sampler: vk::Sampler,
     ) -> Result<Self, RenderError> {
         let buffer = HostBuffer::new(
             instance,
@@ -245,7 +248,7 @@ impl ViewportFrameSet {
             .pool_sizes(&pool_sizes);
         // SAFETY: the pool holds exactly one frame set and its light storage buffer.
         let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }?;
-        let layouts = [resources.frame_set_layout];
+        let layouts = [layout];
         let allocate_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
             .set_layouts(&layouts);
@@ -267,9 +270,9 @@ impl ViewportFrameSet {
             &local_shadow_matrix_buffer,
             &cluster_buffer,
             &cluster_bounds,
-            resources.shadow_view,
-            resources.local_shadow_view,
-            resources.shadow_sampler,
+            shadows[0],
+            shadows[1],
+            sampler,
         );
         Ok(Self {
             device: device.clone(),
@@ -398,7 +401,14 @@ impl ViewportTarget {
             color_subresource_range(),
         )?;
         let exposure = ExposureTarget::new(device, resources.exposure_set_layout)?;
-        let frame_set = ViewportFrameSet::new(instance, device, physical_device, resources)?;
+        let frame_set = ViewportFrameSet::new(
+            instance,
+            device,
+            physical_device,
+            resources.frame_set_layout,
+            [resources.shadow_view, resources.local_shadow_view],
+            resources.shadow_sampler,
+        )?;
         let (taa_pool, taa_set) = allocate_taa_image_set(device, resources.taa_set_layout)?;
         let (post_pool, post_sets) = allocate_post_image_sets(
             device,

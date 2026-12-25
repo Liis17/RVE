@@ -53,6 +53,7 @@ impl Drop for Renderer {
         self.frames.clear();
         self.retired.clear();
         self.terrains.resources.clear();
+        self.probes = Default::default();
         self.environments.clear();
         self.viewports.clear();
         // Пайплайны экранных шейдеров и их layout освобождаем до device; retired уже очищен выше.
@@ -335,6 +336,7 @@ impl Renderer {
         leak_option!(builtin_user_uniform);
         leak_option!(bindless);
         leak_option!(brdf_image);
+        std::mem::forget(std::mem::take(&mut self.probes));
         leak_vec!(environments);
         leak_option!(shadow_image);
         leak_option!(local_shadow_image);

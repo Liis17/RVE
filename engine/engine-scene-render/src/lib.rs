@@ -37,6 +37,7 @@ pub fn reflection_probe(
     probe: &engine_scene::ReflectionProbeInstance,
 ) -> engine_render::ReflectionProbe {
     engine_render::ReflectionProbe {
+        scene: probe.scene,
         key: probe.object.to_abi().expect("live scene object"),
         center: probe.center.to_array(),
         axes: probe.axes.to_cols_array_2d(),

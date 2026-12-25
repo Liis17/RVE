@@ -259,6 +259,23 @@ impl OffscreenTarget {
         extent: vk::Extent2D,
         depth_set_layout: vk::DescriptorSetLayout,
     ) -> Result<Self, RenderError> {
+        Self::with_color_usage(
+            instance,
+            device,
+            physical_device,
+            extent,
+            depth_set_layout,
+            vk::ImageUsageFlags::empty(),
+        )
+    }
+    pub(crate) fn with_color_usage(
+        instance: &ash::Instance,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        extent: vk::Extent2D,
+        depth_set_layout: vk::DescriptorSetLayout,
+        additional: vk::ImageUsageFlags,
+    ) -> Result<Self, RenderError> {
         let depth = DeviceImage::new(
             instance,
             device,
@@ -278,7 +295,7 @@ impl OffscreenTarget {
                 physical_device,
                 extent,
                 OFFSCREEN_FORMAT,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | additional,
                 color_subresource_range(),
             )?,
             velocity: DeviceImage::new(

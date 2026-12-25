@@ -20,6 +20,7 @@ pub enum ReflectionProbeComponent {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReflectionProbeInstance {
+    pub scene: u64,
     pub object: ObjectHandle,
     pub center: Vec3,
     pub axes: Mat3,
@@ -84,6 +85,7 @@ impl ReflectionProbeComponent {
             return Err("reflection_probe: неверный мировой размер или переход шире полуразмера");
         }
         Ok(ReflectionProbeInstance {
+            scene: 0,
             object,
             center: model.w_axis.truncate(),
             axes: Mat3::from_cols(x, y, z),
@@ -223,6 +225,22 @@ mod tests {
         world.despawn_many(&[room]).unwrap();
         assert!(world.build_frame().0.reflection_probes.is_empty());
         assert!(SceneDocument::parse("test", &format!("{source}\n{prefab}")).is_err());
+    }
+    #[test]
+    fn reload_changes_generation_even_when_handles_match() {
+        let doc = SceneDocument::parse(
+            "test",
+            &format!("{CAMERA}{PROBE}shape='sphere'\nradius=1.0"),
+        )
+        .unwrap();
+        let mut first = World::from_document(&doc).unwrap();
+        let mut next = World::from_document(&doc).unwrap();
+        let a = first.build_frame().0.reflection_probes[0];
+        let b = next.build_frame().0.reflection_probes[0];
+        assert_eq!(a.object, b.object);
+        assert_ne!(a.scene, b.scene);
+        next.retain_probe_scene(&first);
+        assert_eq!(next.build_frame().0.reflection_probes[0], a);
     }
     #[test]
     fn invalid_probes() {

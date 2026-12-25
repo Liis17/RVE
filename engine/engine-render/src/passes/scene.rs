@@ -505,7 +505,9 @@ pub(crate) fn record_scene(
             GpuPass::FoliageDraw
         },
     );
-    if scene.skybox && scene.debug_view != DebugView::Overdraw {
+    if let Some(skybox) = scene.skybox
+        && scene.debug_view != DebugView::Overdraw
+    {
         pipeline_barrier(
             device,
             command_buffer,
@@ -576,7 +578,7 @@ pub(crate) fn record_scene(
             .depth_attachment(&depth_attachment);
         // SAFETY: skybox loads the preceding scene attachments and does not write depth.
         unsafe { device.cmd_begin_rendering(command_buffer, &rendering_info) };
-        record_skybox(device, command_buffer, render_extent, scene);
+        record_skybox(device, command_buffer, render_extent, scene, skybox);
         // SAFETY: this matches the preceding dynamic-rendering begin call.
         unsafe { device.cmd_end_rendering(command_buffer) };
         mark_pass(device, command_buffer, scene.timestamps, GpuPass::Skybox);
@@ -899,6 +901,7 @@ pub(crate) fn record_skybox(
     command_buffer: vk::CommandBuffer,
     render_extent: vk::Extent2D,
     scene: &ScenePass<'_>,
+    skybox: vk::DescriptorSet,
 ) {
     let viewport = [scene_viewport(render_extent)];
     let scissor = [vk::Rect2D {
@@ -927,7 +930,7 @@ pub(crate) fn record_skybox(
             vk::PipelineBindPoint::GRAPHICS,
             scene.pipeline_layout,
             2,
-            &[scene.environment_set],
+            &[skybox],
             &[],
         );
         device.cmd_draw(command_buffer, 3, 1, 0, 0);

@@ -418,6 +418,7 @@ pub struct Renderer {
     prefilter_pipeline: Option<vk::Pipeline>,
     brdf_image: Option<DeviceImage>,
     environments: Vec<Option<GpuEnvironment>>,
+    probes: ProbeCache,
     shadow_image: Option<DeviceImage>,
     shadow_layout: vk::ImageLayout,
     local_shadow_image: Option<DeviceImage>,
@@ -611,21 +612,22 @@ impl Renderer {
     fn environment_set_for(
         &self,
         environment: Option<FrameEnvironment>,
-    ) -> Result<(vk::DescriptorSet, bool), RenderError> {
+    ) -> Result<(vk::DescriptorSet, Option<vk::DescriptorSet>), RenderError> {
         let id = environment.map_or(EnvironmentId(0), |environment| environment.id);
         let set = self
             .environments
             .get(id.0)
             .and_then(Option::as_ref)
-            .map(|environment| environment.set)
             .ok_or_else(|| {
                 RenderError::InvalidEnvironment(
                     "EnvironmentId не принадлежит renderer или уже удалён".to_owned(),
                 )
             })?;
         Ok((
-            set,
-            environment.is_some_and(|environment| environment.skybox),
+            set.set,
+            environment
+                .is_some_and(|environment| environment.skybox)
+                .then_some(set.sky.set),
         ))
     }
 

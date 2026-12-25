@@ -451,6 +451,7 @@ pub struct World {
     wind: crate::SceneWind,
     navigation: Option<crate::SceneNavigation>,
     source_label: String,
+    probe_scene: u64,
     asset_paths: Vec<VirtualPath>,
     /// Material assets declared by each spawned prefab instance, shared by its objects.
     spawned_material_paths: HashMap<ObjectHandle, Arc<[VirtualPath]>>,
@@ -588,6 +589,10 @@ impl World {
                 .unwrap_or_default()
                 .validated(document.source_label())?,
             source_label: document.source_label().to_owned(),
+            probe_scene: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             asset_paths: document
                 .assets
                 .iter()
@@ -1174,6 +1179,11 @@ impl World {
     /// Объёмный туман объекта, если у него есть `volumetric_fog`.
     pub fn volumetric_fog(&self, handle: ObjectHandle) -> Option<&VolumetricFogComponent> {
         self.object(handle)?.volumetric_fog.as_ref()
+    }
+
+    /// Сохраняет поколение при перестроении одного открытого документа редактора.
+    pub fn retain_probe_scene(&mut self, previous: &World) {
+        self.probe_scene = previous.probe_scene;
     }
 
     pub fn reflection_probe(&self, handle: ObjectHandle) -> Option<&ReflectionProbeComponent> {
@@ -1825,7 +1835,10 @@ impl World {
                 continue;
             }
             match probe.instance(object.handle, self.world_matrices[index]) {
-                Ok(instance) => reflection_probes.push(instance),
+                Ok(mut instance) => {
+                    instance.scene = self.probe_scene;
+                    reflection_probes.push(instance)
+                }
                 Err(problem) if self.invalid_probe_reported.insert(object.handle) => {
                     warnings.push(SceneWarning {
                         source: self.source_label.clone(),

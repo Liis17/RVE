@@ -296,6 +296,7 @@ impl TreePreviewFrame {
 
 fn draw(mesh: MeshId, material: MaterialId, casts_shadow: bool) -> DrawCommand {
     DrawCommand {
+        is_static: false,
         wetness: None,
         ripple_strength: None,
         mesh,
