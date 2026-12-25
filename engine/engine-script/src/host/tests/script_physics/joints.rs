@@ -655,3 +655,101 @@ return Script
         assert_eq!(kind("kept"), Some(JointType::BallSocket));
     }
 }
+
+/// Соединение `base` после кадра `script` и отката объектов `reverted` в этом порядке.
+fn joint_after_revert(script: &str, reverted: &[&str]) -> Option<(JointType, Option<String>)> {
+    let mut world = world(&pair_scene(
+        "[objects.joint]\nkind = \"ball_socket\"\nconnected = \"arm\"\n",
+    ));
+    let text = format!("[[objects]]\nid = \"root\"\n{DYNAMIC}");
+    let mut host = prefab_host(&world, script, Some(&text));
+    host.update(&mut world, DT, ScriptTime::default());
+    assert_eq!(event_messages(&mut host), Vec::<String>::new());
+    assert!(!host.drain_world_changes().spawned.is_empty());
+    for id in reverted {
+        let root = world.handle(id).unwrap();
+        host.revert_spawn(&mut world, root, "test");
+    }
+    let joint = world.joint(world.handle("base").unwrap())?;
+    Some((joint.kind, joint.connected.clone()))
+}
+
+fn revert_script(update: &str, late_update: &str) -> String {
+    format!(
+        r#"
+local Script = {{}}
+local function spawn(id) return rve.spawn("prefabs/link.rveprefab", {{ id = id }}) end
+function Script:on_update()
+  if self.object.id ~= "base" then return end
+  {update}
+end
+function Script:on_late_update()
+  if self.object.id ~= "base" then return end
+  {late_update}
+end
+return Script
+"#
+    )
+}
+
+#[test]
+fn reverted_spawn_returns_the_joint_it_replaced() {
+    let original = Some((JointType::BallSocket, Some("arm".to_owned())));
+    let deferred = revert_script(
+        "assert(self.object:set_joint({ connected = spawn(\"x\") }))",
+        "",
+    );
+    assert_eq!(joint_after_revert(&deferred, &["x"]), original);
+    assert_eq!(
+        joint_after_revert(&deferred, &[]),
+        Some((JointType::Fixed, Some("x".to_owned())))
+    );
+    // Объект уже в мире, но физика его ещё не приняла: обычная запись тоже обратима.
+    let direct = revert_script(
+        "spawn(\"x\")",
+        "assert(self.object:set_joint({ connected = rve.find(\"x\") }))",
+    );
+    assert_eq!(joint_after_revert(&direct, &["x"]), original);
+    // Настройка соединения с тем же объектом не скрывает исходное.
+    let tuned = revert_script(
+        "assert(self.object:set_joint({ connected = spawn(\"x\") }))",
+        "assert(self.object:set_joint({ connected = rve.find(\"x\"), break_force = 5 }))",
+    );
+    assert_eq!(joint_after_revert(&tuned, &["x"]), original);
+}
+
+#[test]
+fn reverted_spawn_keeps_a_newer_replacement() {
+    let first = "assert(self.object:set_joint({ connected = spawn(\"x\") }))";
+    let removed = revert_script(first, "assert(self.object:remove_joint())");
+    assert_eq!(joint_after_revert(&removed, &["x"]), None);
+    let world_joint = revert_script(first, "assert(self.object:set_joint({ kind = \"hinge\" }))");
+    assert_eq!(
+        joint_after_revert(&world_joint, &["x"]),
+        Some((JointType::Hinge, None))
+    );
+    let returned = revert_script(
+        first,
+        "assert(self.object:remove_joint()) \
+         assert(self.object:set_joint({ kind = \"hinge\", connected = rve.find(\"arm\") }))",
+    );
+    assert_eq!(
+        joint_after_revert(&returned, &["x"]),
+        Some((JointType::Hinge, Some("arm".to_owned())))
+    );
+}
+
+#[test]
+fn chained_replacements_fall_back_to_the_newest_living_target() {
+    let chain = revert_script(
+        "assert(self.object:set_joint({ kind = \"hinge\", connected = spawn(\"x\") }))",
+        "assert(self.object:set_joint({ connected = spawn(\"y\") }))",
+    );
+    let original = Some((JointType::BallSocket, Some("arm".to_owned())));
+    let to_x = Some((JointType::Hinge, Some("x".to_owned())));
+    let to_y = Some((JointType::Fixed, Some("y".to_owned())));
+    assert_eq!(joint_after_revert(&chain, &["y"]), to_x);
+    assert_eq!(joint_after_revert(&chain, &["x"]), to_y);
+    assert_eq!(joint_after_revert(&chain, &["x", "y"]), original);
+    assert_eq!(joint_after_revert(&chain, &["y", "x"]), original);
+}

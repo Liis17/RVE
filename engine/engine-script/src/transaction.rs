@@ -2,7 +2,7 @@ use crate::actions::{ActionFrame, ActionMutation, ActionValue};
 use crate::component_writes::{ComponentWrites, MAX_PARTICLE_COMMANDS_PER_CALL};
 use crate::lifecycle::{
     DestroyRequest, JointRequest, Lifecycle, ObjectState, PrefabKind, PrefabRequest, PrefabStatus,
-    SpawnArgs, SpawnRequest, check_spawn_request, prefab_display, prefab_key,
+    SpawnArgs, SpawnRequest, check_spawn_request, joint_state, prefab_display, prefab_key,
 };
 use crate::lite::EventQueue;
 use crate::net::{MAX_NET_REQUESTS_PER_FRAME, NetObjectState, NetScriptState, networked_template};
@@ -3870,9 +3870,19 @@ impl ScriptTransaction {
         }
 
         // Запись мира идёт до lifecycle: при сбое discard освободит резервации spawn.
+        let previous_joints: Vec<_> = self
+            .pending_joints
+            .keys()
+            .map(|&owner| (owner, joint_state(world, owner)))
+            .collect();
         if let Err(message) = self.apply_world_writes(world) {
             self.discard();
             return Err(message);
+        }
+        for (owner, previous) in previous_joints {
+            self.lifecycle
+                .borrow_mut()
+                .joint_written(world, owner, previous);
         }
         self.pending_transforms.clear();
         self.pending_camera_settings.clear();

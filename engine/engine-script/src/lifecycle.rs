@@ -172,6 +172,23 @@ pub(crate) struct JointRequest {
     pub(crate) source: String,
 }
 
+/// Соединение вместе с хендлом второго участника: id мог перейти другому объекту.
+pub(crate) type JointState = Option<(JointComponent, Option<ObjectHandle>)>;
+
+pub(crate) fn joint_state(world: &World, owner: ObjectHandle) -> JointState {
+    let joint = world.joint(owner)?;
+    let connected = joint.connected.as_deref().and_then(|id| world.handle(id));
+    Some((joint.clone(), connected))
+}
+
+/// Соединение владельца, которое заменила запись с целью `target` из неподтверждённого spawn.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplacedJoint {
+    owner: ObjectHandle,
+    target: ObjectHandle,
+    previous: JointState,
+}
+
 /// Заявка на удаление поддерева. `due = None` — в конце текущей фазы.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DestroyRequest {
@@ -249,6 +266,11 @@ pub(crate) struct Lifecycle {
     pub(crate) destroys: Vec<DestroyRequest>,
     /// Соединения, которые ждут создания своих объектов; не больше одного на владельца.
     pub(crate) joints: Vec<JointRequest>,
+    /// Замены соединений, которые отменит откат spawn, от старых к новым. Последняя запись
+    /// владельца всегда описывает его текущее соединение.
+    pub(crate) replaced_joints: Vec<ReplacedJoint>,
+    /// Объекты spawn из последнего `drain_world_changes`: физика ещё может их отвергнуть.
+    unconfirmed: HashSet<ObjectHandle>,
     /// Закоммиченные `set_enabled`: серийный номер экземпляра и новый флаг. Хост применяет их
     /// в конце фазы, а переходы `on_enable` и `on_disable` выполняет на следующей фазе.
     pub(crate) enabled_writes: Vec<(u64, bool)>,
@@ -269,6 +291,80 @@ impl Lifecycle {
     pub(crate) fn next_seq(&mut self) -> u64 {
         self.next_seq += 1;
         self.next_seq
+    }
+
+    /// Отдаёт накопленные изменения. Объекты прошлой выдачи с этого момента подтверждены, а новые
+    /// ждут решения физики.
+    pub(crate) fn drain_changes(&mut self) -> WorldChanges {
+        let changes = std::mem::take(&mut self.changes);
+        self.unconfirmed = changes
+            .spawned
+            .iter()
+            .flat_map(|spawned| spawned.objects.iter().copied())
+            .collect();
+        let unconfirmed = &self.unconfirmed;
+        self.replaced_joints
+            .retain(|replaced| unconfirmed.contains(&replaced.target));
+        changes
+    }
+
+    /// Учитывает уже выполненную запись соединения `owner`; `previous` — его состояние до неё.
+    /// Соединение с неподтверждённым объектом запоминает прежнее, любое другое решение скрипта
+    /// окончательно и отменяет возврат.
+    pub(crate) fn joint_written(
+        &mut self,
+        world: &World,
+        owner: ObjectHandle,
+        previous: JointState,
+    ) {
+        let target = joint_state(world, owner)
+            .and_then(|(_, connected)| connected)
+            .filter(|target| {
+                self.unconfirmed.contains(target)
+                    || self
+                        .changes
+                        .spawned
+                        .iter()
+                        .any(|spawned| spawned.objects.contains(target))
+            });
+        match target {
+            Some(target) => self.replaced_joints.push(ReplacedJoint {
+                owner,
+                target,
+                previous,
+            }),
+            None => self
+                .replaced_joints
+                .retain(|replaced| replaced.owner != owner),
+        }
+    }
+
+    /// После отката spawn возвращает владельцам последнее соединение, участники которого живы.
+    /// Владелец, чьё текущее соединение ведёт к живому объекту, не меняется.
+    pub(crate) fn restore_joints(&mut self, world: &mut World) {
+        let owners: HashSet<ObjectHandle> = self
+            .replaced_joints
+            .iter()
+            .map(|replaced| replaced.owner)
+            .collect();
+        for owner in owners {
+            while let Some(index) = self
+                .replaced_joints
+                .iter()
+                .rposition(|replaced| replaced.owner == owner)
+                .filter(|&index| !world.is_alive(self.replaced_joints[index].target))
+            {
+                let Some((joint, connected)) = self.replaced_joints.remove(index).previous else {
+                    break;
+                };
+                let same_target =
+                    joint.connected.as_deref().and_then(|id| world.handle(id)) == connected;
+                // Отказ возможен, если цели больше нет или тела пары перестали быть dynamic.
+                if same_target && world.set_joint(owner, Some(joint)).is_ok() {
+                    break;
+                }
+            }
+        }
     }
 
     /// Применяет заявку загрузки или выгрузки, закоммиченную транзакцией.

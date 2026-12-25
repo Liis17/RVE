@@ -4,7 +4,7 @@ use crate::library::{ScriptLibrary, SharedLibrary};
 use crate::lifecycle::{
     Lifecycle, MAX_SPAWNED_OBJECTS_PER_FRAME, PrefabCatalog, PrefabKind, PrefabRequest, PrefabSlot,
     PrefabSpec, PrefabStatus, SpawnArgs, SpawnRequest, SpawnedObject, WorldChanges,
-    check_spawn_request, prefab_display, prefab_key,
+    check_spawn_request, joint_state, prefab_display, prefab_key,
 };
 use crate::lite::{
     self, ActiveCall, ActiveOwner, ActiveSource, CommandGeneration, EventQueue, LitePhysicsEvent,
@@ -1459,12 +1459,15 @@ impl ScriptHost {
 
     /// Изменения мира с прошлого вызова: созданные и удалённые объекты, запросы загрузки.
     pub fn drain_world_changes(&mut self) -> WorldChanges {
-        std::mem::take(&mut self.lifecycle.borrow_mut().changes)
+        self.lifecycle.borrow_mut().drain_changes()
     }
 
     /// Откатывает spawn, который хост уже применил, но мир или физика его отвергли. Поддерево
     /// `root` удаляется вместе с экземплярами: не стартовавшие экземпляры снимаются без
     /// `on_destroy` и `on_start`, стартовавшие получают `on_destroy` как при `destroy`.
+    ///
+    /// Соединение живого объекта, которое скрипт заменил соединением с этим поддеревом, возвращается,
+    /// если его не заменила более поздняя запись.
     ///
     /// Удаления не попадают в [`WorldChanges`]: вызывающий код уже получил `spawned` для этого
     /// корня из последнего `drain_world_changes` и сам снимает его ресурсы. Пишет Error с
@@ -1478,6 +1481,7 @@ impl ScriptHost {
             {
                 // Откат возвращает место в лимите кадра: отказавший spawn его не тратит.
                 self.frame_spawned = self.frame_spawned.saturating_sub(count);
+                self.lifecycle.borrow_mut().restore_joints(world);
             }
         }
         self.events.borrow_mut().push(ScriptEvent {
@@ -2023,12 +2027,17 @@ impl ScriptHost {
                     .and_then(|object| world.object(object))
                     .map(|object| object.id.clone());
             }
-            if let Err(error) = world.set_joint(request.owner, request.joint) {
-                self.events.borrow_mut().push(ScriptEvent {
+            let previous = joint_state(world, request.owner);
+            match world.set_joint(request.owner, request.joint) {
+                Ok(()) => self
+                    .lifecycle
+                    .borrow_mut()
+                    .joint_written(world, request.owner, previous),
+                Err(error) => self.events.borrow_mut().push(ScriptEvent {
                     level: ScriptEventLevel::Error,
                     source: request.source,
                     message: error.to_string(),
-                });
+                }),
             }
         }
     }
@@ -4387,6 +4396,7 @@ impl ScriptHost {
             let mut lifecycle = self.lifecycle.borrow_mut();
             lifecycle.destroys.clear();
             lifecycle.joints.clear();
+            lifecycle.replaced_joints.clear();
             lifecycle.scheduled.clear();
             (
                 std::mem::take(&mut lifecycle.waiting),
