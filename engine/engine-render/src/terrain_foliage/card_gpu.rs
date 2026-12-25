@@ -165,13 +165,14 @@ impl Renderer {
                 "/foliage_card.shadow.local.vert.spv"
             )),
         )?;
+        let bindless = self.bindless.is_some();
         let fragment = ShaderModule::new(
             &device,
-            include_bytes!(concat!(env!("OUT_DIR"), "/foliage_card.frag.spv")),
+            material_shader!("foliage_card.frag").select(bindless),
         )?;
         let depth = ShaderModule::new(
             &device,
-            include_bytes!(concat!(env!("OUT_DIR"), "/foliage_card.depth.frag.spv")),
+            material_shader!("foliage_card.depth.frag").select(bindless),
         )?;
         let bindings = [vk::VertexInputBindingDescription::default()
             .stride(20)
@@ -547,6 +548,7 @@ pub(crate) struct Draw {
     pub(crate) local_count: usize,
     pub(crate) set: vk::DescriptorSet,
     pub(crate) material: vk::DescriptorSet,
+    pub(crate) material_index: u32,
     pub(crate) indirect: vk::Buffer,
     pub(crate) part_count: usize,
     pub(crate) command_index: usize,

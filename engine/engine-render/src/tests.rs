@@ -55,7 +55,7 @@ use super::{
     mip_upload_plan, normal_mip_chain, upload_flush_required, validate_texture_extent,
     validate_texture_role,
 };
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use std::time::{Duration, Instant};
 use std::{
     collections::HashSet,
@@ -910,6 +910,7 @@ fn best_device_index_prefers_discrete_suitable_devices_and_keeps_first_tie() {
             discrete: false,
             suitable: true,
             reasons: Vec::new(),
+            bindless_unsupported: Vec::new(),
         },
         DeviceReport {
             name: "integrated tie".to_owned(),
@@ -918,6 +919,7 @@ fn best_device_index_prefers_discrete_suitable_devices_and_keeps_first_tie() {
             discrete: false,
             suitable: true,
             reasons: Vec::new(),
+            bindless_unsupported: Vec::new(),
         },
         DeviceReport {
             name: "discrete".to_owned(),
@@ -926,6 +928,7 @@ fn best_device_index_prefers_discrete_suitable_devices_and_keeps_first_tie() {
             discrete: true,
             suitable: true,
             reasons: Vec::new(),
+            bindless_unsupported: Vec::new(),
         },
         DeviceReport {
             name: "discrete tie".to_owned(),
@@ -934,6 +937,7 @@ fn best_device_index_prefers_discrete_suitable_devices_and_keeps_first_tie() {
             discrete: true,
             suitable: true,
             reasons: Vec::new(),
+            bindless_unsupported: Vec::new(),
         },
         DeviceReport {
             name: "unsupported discrete".to_owned(),
@@ -942,6 +946,7 @@ fn best_device_index_prefers_discrete_suitable_devices_and_keeps_first_tie() {
             discrete: true,
             suitable: false,
             reasons: vec!["unsupported".to_owned()],
+            bindless_unsupported: Vec::new(),
         },
     ];
     assert_eq!(
@@ -1005,22 +1010,31 @@ fn acquire_result_classification_preserves_success_suboptimal_and_skip_actions()
 
 #[test]
 fn embedded_shaders_are_spirv_words() {
-    for shader in [
+    let material_shaders = [
         MESH_VERTEX_SHADER,
         MESH_OPAQUE_FRAGMENT_SHADER,
         MESH_MASK_FRAGMENT_SHADER,
         MESH_BLEND_FRAGMENT_SHADER,
         SHADOW_VERTEX_SHADER,
         SHADOW_FRAGMENT_SHADER,
-        OVERLAY_VERTEX_SHADER,
-        OVERLAY_FRAGMENT_SHADER,
-        UI_VERTEX_SHADER,
-        UI_FRAGMENT_SHADER,
-        FULLSCREEN_VERTEX_SHADER,
-        TONEMAP_FRAGMENT_SHADER,
-        OUTPUT_FRAGMENT_SHADER,
-        CLUSTER_COMPUTE_SHADER,
-    ] {
+    ];
+    for shader in material_shaders {
+        assert_ne!(shader.select(false), shader.select(true));
+    }
+    for shader in material_shaders
+        .into_iter()
+        .flat_map(|shader| [shader.select(false), shader.select(true)])
+        .chain([
+            OVERLAY_VERTEX_SHADER,
+            OVERLAY_FRAGMENT_SHADER,
+            UI_VERTEX_SHADER,
+            UI_FRAGMENT_SHADER,
+            FULLSCREEN_VERTEX_SHADER,
+            TONEMAP_FRAGMENT_SHADER,
+            OUTPUT_FRAGMENT_SHADER,
+            CLUSTER_COMPUTE_SHADER,
+        ])
+    {
         let words = ash::util::read_spv(&mut std::io::Cursor::new(shader)).unwrap();
         assert_eq!(words[0], 0x0723_0203);
     }
@@ -2605,7 +2619,7 @@ fn wetness_distinguishes_a_real_height_map_from_fallback_and_runtime_override() 
             wetness: value,
             ..instance_draw(IDENTITY, None)
         };
-        let (bytes, _) = pack_instances([&[draw][..]]);
+        let (bytes, _) = pack_instances([&[draw][..]], |_| 0);
         assert_eq!(floats(&bytes)[19], encoded);
     }
 }
@@ -2650,7 +2664,7 @@ fn water_ripple_uses_a_distinct_slot_without_changing_instance_stride_or_custom_
             ..instance_draw(IDENTITY, None)
         },
     ];
-    let (bytes, bases) = pack_instances([&draws[..2], &draws[2..]]);
+    let (bytes, bases) = pack_instances([&draws[..2], &draws[2..]], |_| 0);
     assert_eq!(bytes.len(), 3 * INSTANCE_STRIDE);
     assert_eq!(bases, [0, 2]);
     let film = bytes
@@ -3275,7 +3289,7 @@ fn instances_hold_model_normal_and_previous_model_column_by_column() {
     model[3] = [5.0, 6.0, 7.0, 1.0];
     let mut previous_model = IDENTITY;
     previous_model[3] = [2.0, 3.0, 4.0, 1.0];
-    let (bytes, bases) = pack_instances([&[instance_draw(model, Some(previous_model))][..]]);
+    let (bytes, bases) = pack_instances([&[instance_draw(model, Some(previous_model))][..]], |_| 0);
     assert_eq!(bases, [0]);
     assert_eq!(INSTANCE_STRIDE, 176);
     let values = floats(&bytes);
@@ -3291,19 +3305,56 @@ fn instances_hold_model_normal_and_previous_model_column_by_column() {
 }
 
 #[test]
+fn instances_carry_the_material_record_index_outside_the_normal_matrix() {
+    let mut second = instance_draw(IDENTITY, None);
+    second.material = Some(MaterialId(7));
+    let draws = [instance_draw(IDENTITY, None), second];
+    let last = super::BINDLESS_MATERIAL_CAPACITY - 1;
+    let index = |draw: &DrawCommand| draw.material.map_or(3, |_| last);
+    let (bytes, _) = pack_instances([&draws[..]], index);
+    assert_eq!(super::INSTANCE_MATERIAL_OFFSET, 108);
+    let values = floats(&bytes);
+    for (instance, expected) in [(0, 3), (1, last)] {
+        let column = &values[instance * 44 + 24..instance * 44 + 28];
+        assert_eq!(column, &[0.0, 0.0, 1.0, expected as f32]);
+        assert_eq!(column[3] as u32, expected);
+    }
+}
+
+#[test]
+fn draws_of_different_materials_share_a_batch_only_with_a_common_set() {
+    let key = |set| super::SceneDrawKey {
+        pipeline: vk::Pipeline::null(),
+        material_set: vk::DescriptorSet::from_raw(set),
+        vertex_buffers: [vk::Buffer::null(); 2],
+        index_buffer: vk::Buffer::null(),
+        index_count: 3,
+        rasterization: (vk::CullModeFlags::BACK, vk::FrontFace::COUNTER_CLOCKWISE),
+        lod_level: 0,
+    };
+    let counts = |sets: [u64; 3]| {
+        batch_draws(sets.into_iter().map(key).enumerate())
+            .map(|batch| batch.count)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts([1, 1, 1]), [3]);
+    assert_eq!(counts([1, 2, 1]), [1, 1, 1]);
+}
+
+#[test]
 fn instances_reuse_model_without_previous_and_place_views_back_to_back() {
     let mut model = IDENTITY;
     model[3] = [1.0, 2.0, 3.0, 1.0];
     let first = [instance_draw(IDENTITY, None), instance_draw(model, None)];
     let second = [instance_draw(model, None)];
-    let (bytes, bases) = pack_instances([&first[..], &[], &second[..]]);
+    let (bytes, bases) = pack_instances([&first[..], &[], &second[..]], |_| 0);
     assert_eq!(bases, [0, 2, 2]);
     assert_eq!(bytes.len(), 3 * INSTANCE_STRIDE);
     let values = floats(&bytes[INSTANCE_STRIDE..2 * INSTANCE_STRIDE]);
     // Без previous_model прошлый кадр совпадает с текущим: motion vector нулевой.
     assert_eq!(&values[..16], &values[28..44]);
     assert_eq!(&values[12..16], &[1.0, 2.0, 3.0, 1.0]);
-    assert_eq!(pack_instances([&[][..]]), (Vec::new(), vec![0]));
+    assert_eq!(pack_instances([&[][..]], |_| 0), (Vec::new(), vec![0]));
 }
 
 #[test]

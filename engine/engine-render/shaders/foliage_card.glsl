@@ -5,7 +5,12 @@ layout(set=3,binding=0,std430) readonly buffer CardCandidates { FoliageInstance 
 layout(set=3,binding=1,std430) readonly buffer CardList { uint values[]; } card_list;
 layout(set=3,binding=2,std430) readonly buffer CardTypes { CardType values[]; } card_types;
 layout(set=3,binding=3,std430) readonly buffer CardRanges { uvec4 values[]; } card_ranges;
+#define FOLIAGE 1
+#ifdef BINDLESS
+layout(push_constant) uniform CardPush { uint pass_index; uint type_id; uint list_offset; uint material_index; } card_push;
+#else
 layout(push_constant) uniform CardPush { uint pass_index; uint type_id; uint list_offset; } card_push;
+#endif
 // SCENE_WIND_SHARED
 #ifdef BILLBOARD_TRANSITION
 const float BILLBOARD_BAND = 10.0;

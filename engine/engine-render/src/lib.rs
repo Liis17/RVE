@@ -14,6 +14,7 @@ pub mod surface_shader;
 
 pub use latency::{LatencyHandle, LatencyMarker, LowLatencyMode};
 pub use skin::{SkinBinding, SkinId, SkinVertex};
+use surface_shader::compile_surface_shader_for;
 pub use surface_shader::{
     CompiledSurfaceShader, ShaderCompileError, SurfaceLighting, SurfaceProperty,
     SurfacePropertyKind, SurfaceShaderSource, SurfaceTextureFallback, compile_surface_shader,
@@ -39,6 +40,7 @@ use ui::{
 };
 
 mod ambient_occlusion;
+mod bindless_shader;
 mod bloom;
 mod clusters;
 mod color_lut;
@@ -175,7 +177,34 @@ const NO_GRAPHICS_QUEUE_FAMILY_REASON: &str = "нет graphics queue family";
 const NO_GRAPHICS_COMPUTE_QUEUE_FAMILY_REASON: &str =
     "нет graphics queue family с поддержкой compute";
 const NO_GRAPHICS_PRESENT_QUEUE_FAMILY_REASON: &str = "нет общей graphics + present queue family";
-const MESH_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.vert.spv"));
+/// SPIR-V этапа, который читает материал или передаёт его номер: вариант с собственным набором
+/// у каждого материала и bindless-вариант.
+#[derive(Clone, Copy)]
+struct MaterialShader {
+    classic: &'static [u8],
+    bindless: &'static [u8],
+}
+
+impl MaterialShader {
+    fn select(self, bindless: bool) -> &'static [u8] {
+        if bindless {
+            self.bindless
+        } else {
+            self.classic
+        }
+    }
+}
+
+macro_rules! material_shader {
+    ($name:literal) => {
+        crate::MaterialShader {
+            classic: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")),
+            bindless: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".bindless.spv")),
+        }
+    };
+}
+
+const MESH_VERTEX_SHADER: MaterialShader = material_shader!("mesh.vert");
 const TERRAIN_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv"));
 const TERRAIN_SHADOW_VERTEX_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/terrain.shadow.vert.spv"));
@@ -185,29 +214,20 @@ const TERRAIN_FRAGMENT_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.terrain.spv"));
 const CLUSTER_COMPUTE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cluster.comp.spv"));
 const SKIN_COMPUTE_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/skin.comp.spv"));
-const MESH_OPAQUE_FRAGMENT_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.opaque.spv"));
-const MESH_MASK_FRAGMENT_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.mask.spv"));
-const MESH_BLEND_FRAGMENT_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.blend.spv"));
-const TREE_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.tree.vert.spv"));
-const TREE_OPAQUE_FRAGMENT_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.tree.opaque.spv"));
-const TREE_MASK_FRAGMENT_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.tree.mask.spv"));
-const TREE_BLEND_FRAGMENT_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.tree.blend.spv"));
-const TREE_SHADOW_VERTEX_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shadow.tree.vert.spv"));
-const TREE_LOCAL_SHADOW_VERTEX_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shadow.tree.local.vert.spv"));
+const MESH_OPAQUE_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.opaque");
+const MESH_MASK_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.mask");
+const MESH_BLEND_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.blend");
+const TREE_VERTEX_SHADER: MaterialShader = material_shader!("mesh.tree.vert");
+const TREE_OPAQUE_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.tree.opaque");
+const TREE_MASK_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.tree.mask");
+const TREE_BLEND_FRAGMENT_SHADER: MaterialShader = material_shader!("mesh.frag.tree.blend");
+const TREE_SHADOW_VERTEX_SHADER: MaterialShader = material_shader!("shadow.tree.vert");
+const TREE_LOCAL_SHADOW_VERTEX_SHADER: MaterialShader = material_shader!("shadow.tree.local.vert");
 const WIREFRAME_FRAGMENT_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/wireframe.frag.spv"));
-const SHADOW_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
-const LOCAL_SHADOW_VERTEX_SHADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shadow.local.vert.spv"));
-const SHADOW_FRAGMENT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.frag.spv"));
+const SHADOW_VERTEX_SHADER: MaterialShader = material_shader!("shadow.vert");
+const LOCAL_SHADOW_VERTEX_SHADER: MaterialShader = material_shader!("shadow.local.vert");
+const SHADOW_FRAGMENT_SHADER: MaterialShader = material_shader!("shadow.frag");
 const OVERLAY_VERTEX_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay.vert.spv"));
 const OVERLAY_FRAGMENT_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/overlay.frag.spv"));
@@ -252,6 +272,8 @@ const PUSH_CONSTANTS_SIZE: usize = size_of::<[u32; 4]>();
 const INSTANCE_STRIDE: usize = MESH_INSTANCE_VECTORS as usize * size_of::<[f32; 4]>();
 /// Число `vec4` в данных экземпляра.
 const MESH_INSTANCE_VECTORS: u32 = 4 + 3 + 4;
+/// Номер записи материала bindless-пути: `w` третьего столбца матрицы нормалей.
+const INSTANCE_MATERIAL_OFFSET: usize = 6 * size_of::<[f32; 4]>() + 3 * size_of::<f32>();
 /// Привязка данных экземпляров в mesh-пайплайнах (после текущих и прошлых вершин).
 const MESH_INSTANCE_BINDING: u32 = 2;
 /// Привязка данных экземпляров в shadow-пайплайнах.
@@ -368,6 +390,8 @@ pub struct Renderer {
     indirect_instancing: bool,
     frame_set_layout: Option<vk::DescriptorSetLayout>,
     material_set_layout: Option<vk::DescriptorSetLayout>,
+    /// Общие таблицы материалов; `None` — у каждого материала свой набор дескрипторов.
+    bindless: Option<BindlessMaterials>,
     environment_set_layout: Option<vk::DescriptorSetLayout>,
     compute_set_layout: Option<vk::DescriptorSetLayout>,
     texture_set_layout: Option<vk::DescriptorSetLayout>,

@@ -3,6 +3,7 @@
 use crate::*;
 
 mod api;
+mod bindless;
 mod buffers;
 mod descriptors;
 mod environments;
@@ -12,6 +13,7 @@ mod materials;
 mod upload;
 mod viewports;
 
+pub(crate) use bindless::*;
 pub(crate) use buffers::*;
 pub(crate) use descriptors::*;
 pub(crate) use environments::*;

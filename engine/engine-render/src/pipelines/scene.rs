@@ -394,11 +394,12 @@ impl Renderer {
             .push_constant_ranges(&push_constant_ranges);
         // SAFETY: device selection checks the required push-constant range before device creation.
         self.pipeline_layout = Some(unsafe { device.create_pipeline_layout(&layout_info, None) }?);
+        let bindless = self.bindless.is_some();
         let pipelines = self.build_mesh_pipelines(&MeshShaders {
-            vertex: MESH_VERTEX_SHADER,
-            opaque: MESH_OPAQUE_FRAGMENT_SHADER,
-            mask: MESH_MASK_FRAGMENT_SHADER,
-            blend: MESH_BLEND_FRAGMENT_SHADER,
+            vertex: MESH_VERTEX_SHADER.select(bindless),
+            opaque: MESH_OPAQUE_FRAGMENT_SHADER.select(bindless),
+            mask: MESH_MASK_FRAGMENT_SHADER.select(bindless),
+            blend: MESH_BLEND_FRAGMENT_SHADER.select(bindless),
             second_stream_stride: size_of::<Vertex>(),
         })?;
         self.pipeline = Some(pipelines.opaque);
@@ -422,14 +423,16 @@ impl Renderer {
         let layout = self
             .pipeline_layout
             .ok_or(RenderError::InvalidState("pipeline layout отсутствует"))?;
+        let bindless = self.bindless.is_some();
         let scene = self.build_mesh_pipelines(&MeshShaders {
-            vertex: TREE_VERTEX_SHADER,
-            opaque: TREE_OPAQUE_FRAGMENT_SHADER,
-            mask: TREE_MASK_FRAGMENT_SHADER,
-            blend: TREE_BLEND_FRAGMENT_SHADER,
+            vertex: TREE_VERTEX_SHADER.select(bindless),
+            opaque: TREE_OPAQUE_FRAGMENT_SHADER.select(bindless),
+            mask: TREE_MASK_FRAGMENT_SHADER.select(bindless),
+            blend: TREE_BLEND_FRAGMENT_SHADER.select(bindless),
             second_stream_stride: size_of::<TreeVertex>(),
         })?;
-        let shadow = |shader| create_shadow_graphics_pipeline(device, cache, layout, shader, true);
+        let shadow =
+            |shader| create_shadow_graphics_pipeline(device, cache, layout, shader, true, bindless);
         let shadows = shadow(TREE_SHADOW_VERTEX_SHADER).and_then(|sun| {
             shadow(TREE_LOCAL_SHADOW_VERTEX_SHADER)
                 .map(|local| (sun, local))
@@ -777,7 +780,8 @@ impl Renderer {
         let layout = self
             .pipeline_layout
             .ok_or(RenderError::InvalidState("pipeline layout отсутствует"))?;
-        let vertex_module = ShaderModule::new(device, MESH_VERTEX_SHADER)?;
+        let vertex_module =
+            ShaderModule::new(device, MESH_VERTEX_SHADER.select(self.bindless.is_some()))?;
         let opaque_bytes = spirv_bytes(&compiled.opaque);
         let mask_bytes = spirv_bytes(&compiled.mask);
         let blend_bytes = spirv_bytes(&compiled.blend);
@@ -1024,6 +1028,7 @@ impl Renderer {
             layout,
             SHADOW_VERTEX_SHADER,
             false,
+            self.bindless.is_some(),
         )?);
         Ok(())
     }
@@ -1040,6 +1045,7 @@ impl Renderer {
             layout,
             LOCAL_SHADOW_VERTEX_SHADER,
             false,
+            self.bindless.is_some(),
         )?);
         Ok(())
     }

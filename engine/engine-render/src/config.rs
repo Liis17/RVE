@@ -16,6 +16,9 @@ pub struct RendererConfig {
     /// Opt in to premultiplied compositing on an alpha-capable 8-bit window swapchain.
     /// Unsupported surfaces retain the ordinary presentation path. The caller still owns the clear color.
     pub premultiplied_window_alpha: bool,
+    /// Рисовать материалы обычным путём, даже если устройство поддерживает bindless.
+    /// Нужно для сравнения путей; изображение от выбора не зависит.
+    pub disable_bindless_materials: bool,
 }
 
 /// Optional vendor runtime configuration for temporal upscalers.
@@ -49,6 +52,8 @@ pub struct Capabilities {
     pub present_fence: bool,
     /// Загрузки ресурсов идут в отдельной transfer-очереди с передачей владения graphics queue.
     pub transfer_queue: bool,
+    /// Материалы и текстуры лежат в общих таблицах; `false` — у материала свой набор дескрипторов.
+    pub bindless_materials: bool,
 }
 
 /// Результат проверки базовых Vulkan-требований для физического устройства.
@@ -60,4 +65,6 @@ pub struct DeviceReport {
     pub discrete: bool,
     pub suitable: bool,
     pub reasons: Vec<String>,
+    /// Почему материалы рисуются обычным путём; пусто — bindless доступен. Не влияет на `suitable`.
+    pub bindless_unsupported: Vec<String>,
 }
