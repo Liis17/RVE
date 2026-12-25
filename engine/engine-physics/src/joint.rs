@@ -466,7 +466,8 @@ pub(crate) struct JointConstraint {
     axial_is_linear: bool,
     drive: Option<Drive>,
     /// Наибольшие скорости к нижнему и верхнему пределу: зазор, делённый на шаг.
-    limits: Option<[f32; 2]>,
+    lower_speed: Option<f32>,
+    upper_speed: Option<f32>,
 }
 
 impl JointConstraint {
@@ -506,12 +507,11 @@ impl JointConstraint {
             axial: None,
             axial_is_linear: false,
             drive: None,
-            limits: None,
+            lower_speed: None,
+            upper_speed: None,
         };
         // Допустимая скорость к пределу: за шаг строка подходит к нему вплотную, но не дальше.
-        let gaps = |value: f32, min: f32, max: f32| {
-            Some([(value - min).max(0.0) / dt, (max - value).max(0.0) / dt])
-        };
+        let speed = |gap: f32| gap.max(0.0) / dt;
         match desc.kind {
             JointKind::Hinge { limits, motor } if limits.is_some() || motor.is_some() => {
                 let axial = block.expect("hinge has a block").axial(hinge_axis);
@@ -523,12 +523,13 @@ impl JointConstraint {
                     mass: axial.mass,
                     max_impulse: motor.max_torque * dt,
                 });
-                constraint.limits = limits.and_then(|[min, max]| {
+                if let Some([min, max]) = limits {
                     let reference = frame.rotation * desc.relative_rotation;
                     let rotation = first_body.pose.rotation;
                     let angle = hinge_angle(rotation, reference, hinge_axis, [min, max]);
-                    gaps(angle, min, max)
-                });
+                    constraint.lower_speed = Some(speed(angle - min));
+                    constraint.upper_speed = Some(speed(max - angle));
+                }
             }
             JointKind::Distance { min, max } => {
                 let (axis, length) = separation(first_point, second_point);
@@ -544,7 +545,10 @@ impl JointConstraint {
                         max_impulse: f32::INFINITY,
                     });
                 } else {
-                    constraint.limits = gaps(length, min, max);
+                    // Длина не бывает отрицательной. При совпадении якорей нижний
+                    // предел 0 мешал бы свободному движению вдоль запасной оси.
+                    constraint.lower_speed = (min > 0.0).then(|| speed(length - min));
+                    constraint.upper_speed = Some(speed(max - length));
                 }
             }
             JointKind::Spring {
@@ -577,8 +581,10 @@ impl JointConstraint {
         if !solvable || constraint.drive.is_none() {
             constraint.impulses.drive = 0.0;
         }
-        if !solvable || constraint.limits.is_none() {
+        if !solvable || constraint.lower_speed.is_none() {
             constraint.impulses.lower = 0.0;
+        }
+        if !solvable || constraint.upper_speed.is_none() {
             constraint.impulses.upper = 0.0;
         }
         constraint
@@ -619,12 +625,13 @@ impl JointConstraint {
                 (old - drive.mass * error).clamp(-drive.max_impulse, drive.max_impulse);
             self.apply_axial(bodies, axial, self.impulses.drive - old);
         }
-        if let Some([lower_speed, upper_speed]) = self.limits {
+        if let Some(lower_speed) = self.lower_speed {
             let speed = self.axial_speed(bodies, axial.axis);
             let old = self.impulses.lower;
             self.impulses.lower = (old - axial.mass * (speed + lower_speed)).max(0.0);
             self.apply_axial(bodies, axial, self.impulses.lower - old);
-
+        }
+        if let Some(upper_speed) = self.upper_speed {
             let speed = self.axial_speed(bodies, axial.axis);
             let old = self.impulses.upper;
             self.impulses.upper = (old + axial.mass * (speed - upper_speed)).max(0.0);

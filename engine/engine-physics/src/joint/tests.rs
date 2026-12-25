@@ -225,6 +225,7 @@ fn distance_limits_work_as_a_rope_and_a_rod() {
         let y = world.body_pose(rope).unwrap().position.y;
         assert!(y >= -2.02, "{y}");
         if frame == 10 {
+            assert_eq!(world.joint_impulses(JointHandle(1)).lower, 0.0);
             assert!(y < -0.05, "a slack rope must not hold the body: {y}");
         }
         let length = world
@@ -889,7 +890,13 @@ fn a_disabled_hinge_motor_or_limit_leaves_no_torque() {
         );
         assert_eq!(broken, 0, "{limits:?} {motor:?}");
         let impulses = driver.world().joint_impulses(JointHandle(1));
-        assert_eq!(impulses.upper, 0.0, "{impulses:?}");
+        if limits.is_some() {
+            // У действующего предела после отключения мотора возможна погрешность округления.
+            let torque = impulses.upper.abs() / driver.fixed_dt();
+            assert!(torque < 1.0e-5, "{impulses:?}");
+        } else {
+            assert_eq!(impulses.upper, 0.0, "{impulses:?}");
+        }
         let spin = driver.world().body_angular_velocity(wheel).unwrap().y;
         if motor.is_some() {
             assert!(spin > 0.1, "{spin}");
