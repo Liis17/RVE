@@ -3021,6 +3021,37 @@ return Hero
 
     #[test]
     fn animation_marker_reaches_play_script_before_animation_finished() {
+        let source = r#"
+local Hero = {}
+function Hero:on_update()
+  rve.log_info("update")
+  if rve.time.frame == 3 then
+    rve.start_coroutine(function() rve.log_info("resume") end)
+    rve.send("hero", "ordinary", true)
+    rve.timer.after(0.25, function() rve.log_info("timer") end)
+  end
+end
+function Hero:on_late_update()
+  if rve.time.frame == 1 then rve.find("hero"):play_animation("Walk", {loop=false}) end
+  rve.log_info("late")
+end
+function Hero:on_animation_marker(marker, motion, clip)
+  assert(motion == "Walk" and clip == "Walk")
+  rve.log_info(marker)
+  if rve.time.frame == 4 then
+    rve.send("hero", "reply", true)
+    local hero = rve.find("hero")
+    hero:play_animation("Walk", {loop=false})
+    hero:set_animation_speed(4)
+  end
+end
+function Hero:on_message(sender, name, value)
+  assert(sender == "hero")
+  if name == "animation_finished" then assert(value == "Walk") end
+  rve.log_info(name)
+end
+return Hero
+"#;
         let document = document(ANIMATED_SCENE);
         let world = World::from_document(&document).unwrap();
         let mut model = crate::viewport::animation::test_support::walk_model();
@@ -3040,7 +3071,7 @@ return Hero
             world,
             None,
             &InputSettings::default(),
-            |_| Ok(ANIMATED_HERO.to_owned()),
+            |_| Ok(source.to_owned()),
             PlayPrefabs::default(),
             Vec::new(),
             &PhysicsSettings::default(),
@@ -3058,9 +3089,10 @@ return Hero
                 .map(|event| event.message)
                 .collect();
             let expected = match frame {
-                4 => vec!["late", "animation_marker:last_step:Walk:Walk"],
-                5 => vec!["animation_finished:Walk", "late"],
-                _ => vec!["late"],
+                4 => vec!["update", "resume", "ordinary", "timer", "late", "last_step"],
+                5 => vec!["update", "animation_finished", "reply", "late", "last_step"],
+                6 => vec!["update", "animation_finished", "late"],
+                _ => vec!["update", "late"],
             };
             assert_eq!(messages, expected, "frame {frame}");
         }

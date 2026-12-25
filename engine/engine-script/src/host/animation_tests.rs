@@ -275,6 +275,39 @@ return S
 }
 
 #[test]
+fn descendant_markers_stop_only_for_immediate_ancestor_removal() {
+    for (delay, expected) in [(0, vec!["parent"]), (1, vec!["parent", "child"])] {
+        let (mut world, mut host) = load_both(
+            r#"
+local S = {}
+function S:on_animation_marker(delay)
+  assert(rve.destroy("hero", tonumber(delay)))
+  rve.log_info("parent")
+end
+return S
+"#,
+            r#"return {on_animation_marker = function() rve.log_info("child") end}"#,
+        );
+        let parent = world.handle("hero").unwrap();
+        let child = world.handle("silent").unwrap();
+        world.set_parent(child, Some(parent), false).unwrap();
+        host.update_frame_with_animation(&mut world, ScriptFrameTime::default(), |_, _| {
+            vec![
+                (parent, "walk".into(), "walk.fbx".into(), delay.to_string()),
+                (child, "walk".into(), "walk.fbx".into(), "step".into()),
+            ]
+        });
+        let messages: Vec<_> = host
+            .drain_events()
+            .into_iter()
+            .map(|event| event.message)
+            .collect();
+        assert_eq!(messages, expected, "delay {delay}");
+        assert_eq!(world.object(child).is_some(), delay > 0);
+    }
+}
+
+#[test]
 fn current_and_deferred_markers_share_one_budget_without_replaying() {
     let (mut world, mut host) = load(
         r#"

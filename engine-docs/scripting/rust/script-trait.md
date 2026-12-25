@@ -191,7 +191,7 @@ fn on_message(&mut self, _ctx: &mut Context<'_>, _sender: &str, _name: &str, _va
 
 ### Script::on_animation_marker
 
-Runs after `on_late_update` in the script frame that crosses the marker. Animation commands from this callback take effect on the next animation step. A matching `animation_finished` message is queued for the next frame.
+Runs after `on_late_update` in the script frame that crosses the marker. Animation commands from this callback take effect on the next animation step. When a non-looping motion finishes, the host queues `animation_finished` for the next script frame. Crossing an intermediate marker does not trigger this message.
 
 ```rust
 fn on_animation_marker(&mut self, _ctx: &mut Context<'_>, _marker: &AnimationMarker);
