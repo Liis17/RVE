@@ -1,8 +1,8 @@
 //! GPU storage, upload publication and per-frame tables for terrain resources.
 
 use crate::terrain::{
-    MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS, TERRAIN_PALETTE_SLOTS,
-    validate_terrain_desc,
+    MAX_TERRAIN_LAYERS, TERRAIN_BORDERED_VERTICES, TERRAIN_CHUNK_CELLS, TERRAIN_FAR_VERTICES,
+    TERRAIN_PALETTE_SLOTS, validate_terrain_desc,
 };
 use crate::*;
 use std::collections::BTreeMap;
@@ -207,13 +207,204 @@ pub(crate) struct TerrainLayerInfo {
     mean_albedo: [f32; 4],
 }
 
+#[derive(Debug)]
 pub(crate) struct TerrainChunk {
     heights_q: Vec<i32>,
     _foliage_masks: [[u64; 4]; 64],
     height_ranges: terrain::TerrainHeightPyramid,
-    palette: [u8; TERRAIN_PALETTE_SLOTS],
     base: i32,
     table: terrain::TerrainChunkGpu,
+}
+
+/// The part of a terrain description that chunk preparation depends on. It needs no renderer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainChunkFormat {
+    cell_size: f32,
+    height_step: f32,
+    layer_tiling: Vec<f32>,
+    foliage_types: Vec<terrain_foliage::FoliageType>,
+}
+
+impl TerrainChunkFormat {
+    /// Takes the grid, layer tiling and foliage ids of `desc`.
+    pub fn new(desc: &TerrainDesc<'_>) -> Self {
+        Self {
+            cell_size: desc.cell_size,
+            height_step: desc.height_step as f32,
+            layer_tiling: desc.layers.iter().map(|layer| layer.tiling).collect(),
+            foliage_types: desc.foliage_types.clone(),
+        }
+    }
+
+    fn validate(&self, chunks: &[([i32; 2], TerrainChunkData<'_>)]) -> Result<(), RenderError> {
+        terrain::validate_chunk_group_parts(self.layer_tiling.len(), self.height_step, chunks)?;
+        for (_, chunk) in chunks {
+            terrain_foliage::validate_map(chunk.foliage, &self.foliage_types)?;
+        }
+        Ok(())
+    }
+
+    /// Chunk-table record without its array layer. Fails when a tile coordinate leaves the range
+    /// the shader represents exactly.
+    fn table_record(
+        &self,
+        coord: [i32; 2],
+        [base, max_q]: [i32; 2],
+        palette: &[u8; TERRAIN_PALETTE_SLOTS],
+    ) -> Result<terrain::TerrainChunkGpu, RenderError> {
+        let mut record = terrain::TerrainChunkGpu {
+            base,
+            palette: palette.map(u32::from),
+            global_vertex_origin: coord.map(|axis| axis * TERRAIN_CHUNK_CELLS as i32),
+            ..terrain::TerrainChunkGpu::default()
+        };
+        for (slot, layer_index) in palette.iter().copied().enumerate() {
+            if layer_index == u8::MAX {
+                continue;
+            }
+            let tiling = self.layer_tiling[layer_index as usize];
+            let origin = terrain::terrain_tile_origin(
+                coord,
+                base,
+                self.cell_size,
+                f64::from(self.height_step),
+                tiling,
+            )
+            .ok_or_else(|| {
+                RenderError::InvalidTerrain("terrain tile origin exceeds shader range".to_owned())
+            })?;
+            terrain::terrain_tile_coordinate(
+                origin,
+                [
+                    TERRAIN_CHUNK_CELLS as f32 * self.cell_size,
+                    (max_q - base) as f32 * self.height_step,
+                    TERRAIN_CHUNK_CELLS as f32 * self.cell_size,
+                ],
+                tiling,
+            )
+            .ok_or_else(|| {
+                RenderError::InvalidTerrain(
+                    "terrain tile coordinate exceeds shader range".to_owned(),
+                )
+            })?;
+            record.tile_cell_origin[slot] = [
+                i32::from(origin.cell[0]),
+                i32::from(origin.cell[1]),
+                i32::from(origin.cell[2]),
+                0,
+            ];
+            record.tile_fraction[slot] = [
+                origin.fraction[0],
+                origin.fraction[1],
+                origin.fraction[2],
+                0.0,
+            ];
+        }
+        Ok(record)
+    }
+}
+
+/// A full chunk with everything the CPU can compute before publication: normals, height ranges,
+/// foliage masks, tile origins and staging bytes. Build it on a worker thread; it needs no
+/// renderer. Publish it with [`Renderer::set_prepared_terrain_chunks`].
+#[derive(Debug)]
+pub struct PreparedTerrainChunk {
+    format: Arc<TerrainChunkFormat>,
+    coord: [i32; 2],
+    chunk: TerrainChunk,
+    staging: Vec<u8>,
+}
+
+impl PreparedTerrainChunk {
+    /// Validates and prepares one chunk of a terrain described by `format`.
+    pub fn new(
+        format: &Arc<TerrainChunkFormat>,
+        coord: [i32; 2],
+        chunk: &TerrainChunkData<'_>,
+    ) -> Result<Self, RenderError> {
+        format.validate(&[(coord, *chunk)])?;
+        Self::from_valid(format, coord, chunk)
+    }
+
+    fn from_valid(
+        format: &Arc<TerrainChunkFormat>,
+        coord: [i32; 2],
+        chunk: &TerrainChunkData<'_>,
+    ) -> Result<Self, RenderError> {
+        let base = terrain::chunk_base(chunk.heights_q).ok_or_else(|| {
+            RenderError::InvalidTerrain("terrain chunk has no heights".to_owned())
+        })?;
+        let max_q = chunk.heights_q.iter().copied().max().unwrap_or(base);
+        let height_ranges = terrain::terrain_height_pyramid(chunk.heights_q).ok_or_else(|| {
+            RenderError::InvalidTerrain("terrain chunk has no height ranges".to_owned())
+        })?;
+        let table = format.table_record(coord, [base, max_q], &chunk.palette)?;
+        let normals = terrain::terrain_normals(
+            chunk.heights_q,
+            format.cell_size,
+            f64::from(format.height_step),
+        )?;
+        let layout = terrain::terrain_staging_layout();
+        let mut staging = Vec::new();
+        staging
+            .try_reserve_exact(layout.chunk_stride)
+            .map_err(|_| {
+                RenderError::InvalidTerrain("terrain staging allocation failed".to_owned())
+            })?;
+        staging.resize(layout.chunk_stride, 0);
+        pack_terrain_chunk(&mut staging, layout, chunk, base, &normals);
+        Ok(Self {
+            format: format.clone(),
+            coord,
+            chunk: TerrainChunk {
+                heights_q: chunk.heights_q.to_vec(),
+                _foliage_masks: terrain_foliage::tile_masks(chunk.foliage),
+                height_ranges,
+                base,
+                table,
+            },
+            staging,
+        })
+    }
+
+    /// Chunk coordinate.
+    pub fn coord(&self) -> [i32; 2] {
+        self.coord
+    }
+
+    /// Heap bytes held until publication.
+    pub fn memory_bytes(&self) -> usize {
+        self.staging.len() + size_of_val(self.chunk.heights_q.as_slice())
+    }
+
+    /// The X and Z normal components the shader reads at a chunk vertex, or `None` outside it.
+    pub fn normal(&self, vertex: [usize; 2]) -> Option<[i8; 2]> {
+        let extent = TERRAIN_CHUNK_EXTENT as usize;
+        if vertex.into_iter().any(|axis| axis >= extent) {
+            return None;
+        }
+        let offset = terrain::terrain_staging_layout().normals
+            + (vertex[1] * extent + vertex[0]) * size_of::<[i8; 2]>();
+        Some([self.staging[offset] as i8, self.staging[offset + 1] as i8])
+    }
+}
+
+/// Coarse data of one chunk kept for selection and culling.
+struct TerrainFarChunk {
+    /// Index in the chunk table, after the records of the full slots.
+    record: u32,
+    base: i32,
+    heights: Vec<u16>,
+    height_ranges: terrain::TerrainHeightPyramid,
+}
+
+/// Permanent 65×65 arrays with every chunk of a streamed terrain.
+struct TerrainFar {
+    heights: DeviceImage,
+    normals: DeviceImage,
+    weights_0: DeviceImage,
+    weights_1: DeviceImage,
+    chunks: BTreeMap<[i32; 2], TerrainFarChunk>,
 }
 
 pub(crate) struct TerrainResource {
@@ -241,11 +432,11 @@ pub(crate) struct TerrainResource {
     pub(crate) cell_size: f32,
     pub(crate) height_step: f32,
     pub(crate) lod_base_distance: f32,
-    pub(crate) layers: Vec<TerrainLayerInfo>,
+    format: Arc<TerrainChunkFormat>,
+    far: Option<TerrainFar>,
     pub(crate) chunks: BTreeMap<[i32; 2], TerrainChunk>,
     pub(crate) slots: terrain::TerrainSlotPool,
     pub(crate) max_upload_serial: u64,
-    pub(crate) foliage_revision: u64,
     pub(crate) last_read_frame_serial: u64,
 }
 
@@ -288,66 +479,49 @@ impl TerrainResource {
         Ok(record)
     }
 
-    fn record_table_at_slot(
-        &self,
-        coord: [i32; 2],
-        chunk: &TerrainChunk,
-        layer: u32,
-    ) -> Result<terrain::TerrainChunkGpu, RenderError> {
-        let mut record = terrain::TerrainChunkGpu {
-            layer,
-            base: chunk.base,
-            palette: chunk.palette.map(u32::from),
-            global_vertex_origin: [
-                coord[0] * TERRAIN_CHUNK_CELLS as i32,
-                coord[1] * TERRAIN_CHUNK_CELLS as i32,
-            ],
-            ..terrain::TerrainChunkGpu::default()
-        };
-        for (slot, layer_index) in chunk.palette.iter().copied().enumerate() {
-            if layer_index == u8::MAX {
-                continue;
-            }
-            let layer = self.layers[layer_index as usize];
-            let origin = terrain::terrain_tile_origin(
-                coord,
-                chunk.base,
-                self.cell_size,
-                f64::from(self.height_step),
-                layer.tiling,
-            )
-            .ok_or_else(|| {
-                RenderError::InvalidTerrain("terrain tile origin exceeds shader range".to_owned())
-            })?;
-            let max_height = chunk.heights_q.iter().copied().max().unwrap_or(chunk.base);
-            terrain::terrain_tile_coordinate(
-                origin,
-                [
-                    TERRAIN_CHUNK_CELLS as f32 * self.cell_size,
-                    (max_height - chunk.base) as f32 * self.height_step,
-                    TERRAIN_CHUNK_CELLS as f32 * self.cell_size,
-                ],
-                layer.tiling,
-            )
-            .ok_or_else(|| {
-                RenderError::InvalidTerrain(
-                    "terrain tile coordinate exceeds shader range".to_owned(),
-                )
-            })?;
-            record.tile_cell_origin[slot] = [
-                i32::from(origin.cell[0]),
-                i32::from(origin.cell[1]),
-                i32::from(origin.cell[2]),
-                0,
-            ];
-            record.tile_fraction[slot] = [
-                origin.fraction[0],
-                origin.fraction[1],
-                origin.fraction[2],
-                0.0,
-            ];
+    fn far_chunk(&self, coord: [i32; 2]) -> Option<&TerrainFarChunk> {
+        self.far.as_ref()?.chunks.get(&coord)
+    }
+
+    /// True for a chunk that is drawn from its far record because it is not published.
+    fn draws_far(&self, coord: [i32; 2]) -> bool {
+        !self.chunks.contains_key(&coord) && self.far_chunk(coord).is_some()
+    }
+
+    /// Every drawn chunk in ascending order. Published chunks are a subset of the far ones.
+    fn drawn_coordinates(&self) -> impl Iterator<Item = [i32; 2]> + '_ {
+        let far = self.far.as_ref().map(|far| far.chunks.keys());
+        let full = self.far.is_none().then(|| self.chunks.keys());
+        far.into_iter()
+            .flatten()
+            .chain(full.into_iter().flatten())
+            .copied()
+    }
+
+    fn heights(&self, coord: [i32; 2]) -> Option<terrain::TerrainHeights<'_>> {
+        if let Some(chunk) = self.chunks.get(&coord) {
+            return Some(terrain::TerrainHeights::Full(&chunk.heights_q));
         }
-        Ok(record)
+        self.far_chunk(coord)
+            .map(|chunk| terrain::TerrainHeights::Far {
+                base: chunk.base,
+                heights: &chunk.heights,
+            })
+    }
+
+    fn height_ranges(&self, coord: [i32; 2]) -> Option<&terrain::TerrainHeightPyramid> {
+        self.chunks
+            .get(&coord)
+            .map(|chunk| &chunk.height_ranges)
+            .or_else(|| self.far_chunk(coord).map(|chunk| &chunk.height_ranges))
+    }
+
+    /// Index of the chunk-table record a patch of this chunk reads.
+    fn table_index(&self, coord: [i32; 2]) -> Result<u32, RenderError> {
+        self.slots
+            .active_slot(coord)
+            .or_else(|| self.far_chunk(coord).map(|chunk| chunk.record))
+            .ok_or(RenderError::InvalidState("terrain chunk slot отсутствует"))
     }
 }
 
@@ -362,10 +536,7 @@ fn terrain_patch_record(
     resource: &TerrainResource,
     patch: terrain::TerrainPatch,
 ) -> Result<TerrainPatchGpu, RenderError> {
-    let chunk_slot = resource
-        .slots
-        .active_slot(patch.coord)
-        .ok_or(RenderError::InvalidState("terrain chunk slot отсутствует"))?;
+    let chunk_slot = resource.table_index(patch.coord)?;
     let (level, offset_x, offset_z) = match patch.kind {
         terrain::TerrainPatchKind::Full => (i32::from(patch.level), 0, 0),
         terrain::TerrainPatchKind::Quarter(quadrant) => (
@@ -463,15 +634,13 @@ fn append_culled_terrain_batches(
     scratch: &mut TerrainCullScratch<'_>,
 ) -> Result<(), RenderError> {
     terrain::cull_terrain_patches(
-        resource.chunks.keys().copied(),
+        resource.drawn_coordinates(),
         selected_patches,
         pass.frustum,
         scratch.visible_chunks,
         scratch.visible_patches,
         |coord, patch| {
-            resource.chunks.get(&coord).and_then(|chunk| {
-                terrain::terrain_patch_bounds(&chunk.height_ranges, coord, patch, pass.view)
-            })
+            terrain::terrain_patch_bounds(resource.height_ranges(coord)?, coord, patch, pass.view)
         },
     );
     append_visible_terrain_batches(
@@ -829,15 +998,14 @@ impl Renderer {
                     }
                 }
 
-                if resource.chunks.is_empty() {
+                if resource.chunks.is_empty() && resource.far.is_none() {
                     continue;
                 }
 
                 let height_above_terrain = terrain::terrain_height_under_camera(
                     resource
-                        .chunks
-                        .iter()
-                        .map(|(coord, chunk)| (*coord, chunk.heights_q.as_slice())),
+                        .drawn_coordinates()
+                        .filter_map(|coord| Some((coord, resource.heights(coord)?))),
                     source.frame.camera.position,
                     terrain_frame.origin,
                     resource.cell_size,
@@ -855,7 +1023,9 @@ impl Renderer {
                     height_above_terrain,
                 };
                 terrain::prepare_terrain_patches(
-                    resource.chunks.keys().copied(),
+                    resource.drawn_coordinates().map(|coord| {
+                        terrain::TerrainChunkLod::new(coord, |coord| resource.draws_far(coord))
+                    }),
                     terrain_view,
                     selected_patches,
                 );
@@ -1033,6 +1203,10 @@ impl Renderer {
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
             ),
             terrain_storage_binding(11, vk::ShaderStageFlags::VERTEX),
+            terrain_image_binding(12),
+            terrain_image_binding(13),
+            terrain_image_binding(14),
+            terrain_image_binding(15),
         ];
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         self.terrains.set_layout =
@@ -1141,6 +1315,13 @@ impl Renderer {
             ],
             desc.chunk_capacity,
         )?;
+        let format = Arc::new(TerrainChunkFormat::new(desc));
+        let mut table = vec![
+            terrain::TerrainChunkGpu::default();
+            desc.chunk_capacity as usize + desc.far_chunks.len()
+        ];
+        let far =
+            self.create_terrain_far(desc, &format, &mut table[desc.chunk_capacity as usize..])?;
 
         let layer_extent = vk::Extent2D {
             width: layer_size[0],
@@ -1287,7 +1468,7 @@ impl Renderer {
                 &device,
                 self.physical_device,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
-                &vec![0; desc.chunk_capacity as usize * TERRAIN_CHUNK_TABLE_ENTRY_SIZE],
+                bytemuck_bytes(&table),
             )?);
             patch_tables.push(GrowingBuffer::default());
             patch_tables.last_mut().expect("just pushed").write(
@@ -1304,7 +1485,7 @@ impl Renderer {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(7 * FRAMES_IN_FLIGHT as u32),
+                .descriptor_count(11 * FRAMES_IN_FLIGHT as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(2 * FRAMES_IN_FLIGHT as u32),
@@ -1333,6 +1514,16 @@ impl Renderer {
             (&layer_normals, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
             (&layer_heights, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
         ];
+        // Without far data no record sets `far`, so the bindings only need compatible images.
+        let far_images = match &far {
+            Some(far) => [&far.heights, &far.normals, &far.weights_0, &far.weights_1],
+            None => [
+                &chunk_heights,
+                &chunk_normals,
+                &chunk_weights_0,
+                &chunk_weights_1,
+            ],
+        };
         for (frame_slot, set) in descriptor_sets.iter().copied().enumerate() {
             self.write_terrain_set(
                 set,
@@ -1346,6 +1537,17 @@ impl Renderer {
                     .as_ref()
                     .expect("patch table initialized"),
             )?;
+            for (binding, image) in (12..).zip(far_images) {
+                let info = [vk::DescriptorImageInfo::default()
+                    .image_view(image.view)
+                    .image_layout(vk::ImageLayout::GENERAL)];
+                let write = [vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&info)];
+                unsafe { device.update_descriptor_sets(&write, &[]) };
+            }
         }
         let mut foliage_types = desc.foliage_types.clone();
         let foliage_parts = terrain_foliage::mesh::resolve(self, &mut foliage_types);
@@ -1382,11 +1584,11 @@ impl Renderer {
             cell_size: desc.cell_size,
             height_step: desc.height_step as f32,
             lod_base_distance: desc.lod_base_distance,
-            layers: layer_infos,
+            format,
+            far,
             chunks: BTreeMap::new(),
             slots: terrain::TerrainSlotPool::new(desc.chunk_capacity),
             max_upload_serial: 0,
-            foliage_revision: 0,
             last_read_frame_serial: 0,
         };
         self.terrains.resources.push(Some(resource));
@@ -1431,9 +1633,40 @@ impl Renderer {
         id: TerrainId,
         chunks: &[([i32; 2], TerrainChunkData<'_>)],
     ) -> Result<(), RenderError> {
-        let terrain = self.terrain_resource(id)?;
-        validate_terrain_chunk_inputs(terrain, chunks)?;
+        let chunks = self.prepare_terrain_chunks(id, chunks)?;
         self.upload_terrain_chunk_group(id, chunks, &[])
+    }
+
+    /// Publishes chunks prepared by [`PreparedTerrainChunk::new`]. The group is atomic like in
+    /// [`Renderer::set_terrain_chunks`], but the call only copies bytes and records uploads.
+    pub fn set_prepared_terrain_chunks(
+        &mut self,
+        id: TerrainId,
+        chunks: Vec<PreparedTerrainChunk>,
+    ) -> Result<(), RenderError> {
+        let format = &self.terrain_resource(id)?.format;
+        if chunks
+            .iter()
+            .any(|chunk| !Arc::ptr_eq(&chunk.format, format) && chunk.format != *format)
+        {
+            return Err(RenderError::InvalidTerrain(
+                "prepared chunk belongs to another terrain description".to_owned(),
+            ));
+        }
+        self.upload_terrain_chunk_group(id, chunks, &[])
+    }
+
+    fn prepare_terrain_chunks(
+        &self,
+        id: TerrainId,
+        chunks: &[([i32; 2], TerrainChunkData<'_>)],
+    ) -> Result<Vec<PreparedTerrainChunk>, RenderError> {
+        let format = &self.terrain_resource(id)?.format;
+        format.validate(chunks)?;
+        chunks
+            .iter()
+            .map(|(coord, chunk)| PreparedTerrainChunk::from_valid(format, *coord, chunk))
+            .collect()
     }
 
     pub fn remove_terrain_chunks(
@@ -1442,22 +1675,30 @@ impl Renderer {
         coordinates: &[[i32; 2]],
         replacements: &[([i32; 2], TerrainChunkData<'_>)],
     ) -> Result<(), RenderError> {
-        let terrain = self.terrain_resource(id)?;
-        validate_terrain_chunk_inputs(terrain, replacements)?;
+        let replacements = self.prepare_terrain_chunks(id, replacements)?;
         self.upload_terrain_chunk_group(id, replacements, coordinates)
     }
 
     fn upload_terrain_chunk_group(
         &mut self,
         id: TerrainId,
-        chunks: &[([i32; 2], TerrainChunkData<'_>)],
+        chunks: Vec<PreparedTerrainChunk>,
         removals: &[[i32; 2]],
     ) -> Result<(), RenderError> {
-        let coordinates = chunks.iter().map(|(coord, _)| *coord).collect::<Vec<_>>();
+        let coordinates = chunks.iter().map(|chunk| chunk.coord).collect::<Vec<_>>();
         terrain::validate_unique_coordinates(&coordinates)?;
         terrain::validate_unique_coordinates(removals)?;
         {
             let terrain = self.terrain_resource(id)?;
+            if terrain.far.is_some()
+                && coordinates
+                    .iter()
+                    .any(|coord| terrain.far_chunk(*coord).is_none())
+            {
+                return Err(RenderError::InvalidTerrain(
+                    "published chunk has no far record".to_owned(),
+                ));
+            }
             if removals
                 .iter()
                 .any(|coord| !terrain.chunks.contains_key(coord))
@@ -1534,55 +1775,14 @@ impl Renderer {
             })?;
             (base_offset, end, batch.serial)
         };
-        let mut packed = Vec::new();
-        packed.try_reserve_exact(packed_bytes).map_err(|_| {
-            RenderError::InvalidTerrain("terrain staging allocation failed".to_owned())
-        })?;
-        packed.resize(packed_bytes, 0);
-        let mut records = Vec::with_capacity(chunks.len());
-        let (cell_size, height_step) = {
-            let terrain = self.terrain_resource(id)?;
-            (terrain.cell_size, terrain.height_step)
-        };
-        for (index, (coord, chunk)) in chunks.iter().enumerate() {
-            let base = terrain::chunk_base(chunk.heights_q).ok_or_else(|| {
-                RenderError::InvalidTerrain("terrain chunk has no heights".to_owned())
-            })?;
-            let height_ranges =
-                terrain::terrain_height_pyramid(chunk.heights_q).ok_or_else(|| {
-                    RenderError::InvalidTerrain("terrain chunk has no height ranges".to_owned())
-                })?;
-            let normals =
-                terrain::terrain_normals(chunk.heights_q, cell_size, f64::from(height_step))?;
-            pack_terrain_chunk(
-                &mut packed[index * layout.chunk_stride..(index + 1) * layout.chunk_stride],
-                layout,
-                chunk,
-                base,
-                &normals,
-            );
-            records.push((
-                *coord,
-                TerrainChunk {
-                    heights_q: chunk.heights_q.to_vec(),
-                    _foliage_masks: terrain_foliage::tile_masks(chunk.foliage),
-                    height_ranges,
-                    palette: chunk.palette,
-                    base,
-                    table: terrain::TerrainChunkGpu::default(),
-                },
-            ));
-        }
-        let terrain = self.terrain_resource(id)?;
-        // Validate all shader tile-coordinate conversions before writing or recording any GPU command.
-        for (coord, chunk) in &mut records {
-            chunk.table = terrain.record_table_at_slot(*coord, chunk, 0)?;
-        }
-        self.pending_upload
+        let staging = &self
+            .pending_upload
             .as_ref()
             .ok_or(RenderError::InvalidState("upload batch отсутствует"))?
-            .staging
-            .write_at(base_offset, &packed)?;
+            .staging;
+        for (index, chunk) in chunks.iter().enumerate() {
+            staging.write_at(base_offset + index * layout.chunk_stride, &chunk.staging)?;
+        }
         let (terrains, pending_upload) = (&mut self.terrains, &mut self.pending_upload);
         let resource = terrains
             .resources
@@ -1611,14 +1811,13 @@ impl Renderer {
                 Ok(())
             },
         )?;
-        resource.foliage_revision = resource.foliage_revision.wrapping_add(1);
         batch.cursor = end;
         resource.max_upload_serial = resource.max_upload_serial.max(serial);
         for coord in removals {
             resource.chunks.remove(coord);
         }
-        for (coord, chunk) in records {
-            resource.chunks.insert(coord, chunk);
+        for prepared in chunks {
+            resource.chunks.insert(prepared.coord, prepared.chunk);
         }
         Ok(())
     }
@@ -1632,7 +1831,6 @@ impl Renderer {
         terrain
             .slots
             .remove_group(removals, terrain.last_read_frame_serial)?;
-        terrain.foliage_revision = terrain.foliage_revision.wrapping_add(1);
         for coord in removals {
             terrain.chunks.remove(coord);
         }
@@ -1660,6 +1858,128 @@ impl Renderer {
             .ok_or_else(|| {
                 RenderError::InvalidTerrain("TerrainId does not belong to renderer".to_owned())
             })
+    }
+
+    /// Uploads the far arrays and fills their chunk-table records. Nothing changes them later.
+    fn create_terrain_far(
+        &self,
+        desc: &TerrainDesc<'_>,
+        format: &TerrainChunkFormat,
+        records: &mut [terrain::TerrainChunkGpu],
+    ) -> Result<Option<TerrainFar>, RenderError> {
+        if desc.far_chunks.is_empty() {
+            return Ok(None);
+        }
+        let mut chunks = BTreeMap::new();
+        for (index, (chunk, record)) in desc.far_chunks.iter().zip(records).enumerate() {
+            let height_ranges = terrain::terrain_far_height_pyramid(chunk.base, chunk.heights)
+                .ok_or(RenderError::InvalidState(
+                    "far chunk heights не прошли проверку",
+                ))?;
+            let max = chunk.heights.iter().copied().max().unwrap_or(0);
+            *record = format.table_record(
+                chunk.coord,
+                [chunk.base, chunk.base + i32::from(max)],
+                &chunk.palette,
+            )?;
+            record.layer = index as u32;
+            record.far = 1;
+            chunks.insert(
+                chunk.coord,
+                TerrainFarChunk {
+                    record: desc.chunk_capacity + index as u32,
+                    base: chunk.base,
+                    heights: chunk.heights.to_vec(),
+                    height_ranges,
+                },
+            );
+        }
+        let layers = desc.far_chunks.len() as u32;
+        let extent = vk::Extent2D {
+            width: TERRAIN_FAR_VERTICES as u32,
+            height: TERRAIN_FAR_VERTICES as u32,
+        };
+        let image = |format| {
+            DeviceImage::new_array_without_layer_views(
+                self.instance()?,
+                self.device()?,
+                self.physical_device,
+                extent,
+                format,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                color_mip_subresource_range(0, 1),
+                layers,
+            )
+        };
+        let far = TerrainFar {
+            heights: image(vk::Format::R16_UINT)?,
+            normals: image(vk::Format::R8G8_SNORM)?,
+            weights_0: image(vk::Format::R8G8B8A8_UNORM)?,
+            weights_1: image(vk::Format::R8G8B8A8_UNORM)?,
+            chunks,
+        };
+        let (bytes, offsets) = pack_far_chunks(desc.far_chunks);
+        let device = self.device()?;
+        let staging = HostBuffer::new(
+            self.instance()?,
+            device,
+            self.physical_device,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            &bytes,
+        )?;
+        let images = [&far.heights, &far.normals, &far.weights_0, &far.weights_1];
+        self.submit_once(|command_buffer| {
+            let range = color_mip_subresource_range(0, 1).layer_count(layers);
+            for (image, offset) in images.into_iter().zip(offsets) {
+                pipeline_barrier(
+                    device,
+                    command_buffer,
+                    texture_image_barrier(
+                        image.image,
+                        range,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::GENERAL,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    ),
+                );
+                let region = [vk::BufferImageCopy::default()
+                    .buffer_offset(offset as u64)
+                    .image_subresource(color_subresource_layers().layer_count(layers))
+                    .image_extent(vk::Extent3D {
+                        width: extent.width,
+                        height: extent.height,
+                        depth: 1,
+                    })];
+                unsafe {
+                    device.cmd_copy_buffer_to_image(
+                        command_buffer,
+                        staging.buffer,
+                        image.image,
+                        vk::ImageLayout::GENERAL,
+                        &region,
+                    )
+                };
+                pipeline_barrier(
+                    device,
+                    command_buffer,
+                    texture_image_barrier(
+                        image.image,
+                        range,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::GENERAL,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        vk::PipelineStageFlags2::VERTEX_SHADER
+                            | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        vk::AccessFlags2::SHADER_SAMPLED_READ,
+                    ),
+                );
+            }
+        })?;
+        Ok(Some(far))
     }
 
     fn clear_terrain_chunk_images(
@@ -1930,7 +2250,7 @@ fn terrain_image_binding(binding: u32) -> vk::DescriptorSetLayoutBinding<'static
         .descriptor_count(1)
         .stage_flags(
             vk::ShaderStageFlags::FRAGMENT
-                | if binding == 0 {
+                | if matches!(binding, 0 | 12) {
                     vk::ShaderStageFlags::VERTEX
                 } else {
                     vk::ShaderStageFlags::empty()
@@ -1957,19 +2277,32 @@ fn terrain_storage_binding(
         .stage_flags(stages)
 }
 
-fn validate_terrain_chunk_inputs(
-    terrain: &TerrainResource,
-    chunks: &[([i32; 2], TerrainChunkData<'_>)],
-) -> Result<(), RenderError> {
-    terrain::validate_chunk_group_parts(terrain.layers.len(), terrain.height_step, chunks)?;
-    for (_, chunk) in chunks {
-        terrain_foliage::validate_map(chunk.foliage, &terrain.foliage_types)?;
+/// Packs far chunks image by image, one array layer after another, and returns the offsets of the
+/// height, normal and two weight images.
+fn pack_far_chunks(chunks: &[TerrainFarChunkData<'_>]) -> (Vec<u8>, [usize; 4]) {
+    const VERTICES: usize = TERRAIN_FAR_VERTICES * TERRAIN_FAR_VERTICES;
+    // Buffer offsets of image copies are aligned to four bytes.
+    let align = |bytes: &mut Vec<u8>| {
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        bytes.len()
+    };
+    let mut bytes = Vec::with_capacity(chunks.len() * VERTICES * 12 + 8);
+    let mut offsets = [0; 4];
+    for chunk in chunks {
+        bytes.extend(chunk.heights.iter().flat_map(|height| height.to_ne_bytes()));
     }
-    let mut coordinates = Vec::with_capacity(chunks.len());
-    for (coord, _) in chunks {
-        coordinates.push(*coord);
+    offsets[1] = align(&mut bytes);
+    for chunk in chunks {
+        let normals = chunk.normals.iter();
+        bytes.extend(normals.flat_map(|normal| normal.map(|axis| axis as u8)));
     }
-    terrain::validate_unique_coordinates(&coordinates)
+    for (half, offset) in offsets[2..].iter_mut().enumerate() {
+        *offset = align(&mut bytes);
+        for weights in chunks.iter().flat_map(|chunk| chunk.weights) {
+            bytes.extend_from_slice(&weights[half * 4..half * 4 + 4]);
+        }
+    }
+    (bytes, offsets)
 }
 
 fn validate_terrain_device_support(
@@ -2022,29 +2355,31 @@ fn validate_terrain_device_support(
             unsafe { instance.get_physical_device_format_properties(physical_device, format) };
         validate_terrain_format_features(properties.optimal_tiling_features, required, format)?;
     }
+    // The far arrays share formats and usage with the full ones and have a smaller extent.
+    let chunk_layers = desc.chunk_capacity.max(desc.far_chunks.len() as u32);
     for (format, usage, layers, is_chunk) in [
         (
             vk::Format::R8G8_UINT,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-            desc.chunk_capacity,
+            chunk_layers,
             true,
         ),
         (
             vk::Format::R16_UINT,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-            desc.chunk_capacity,
+            chunk_layers,
             true,
         ),
         (
             vk::Format::R8G8_SNORM,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-            desc.chunk_capacity,
+            chunk_layers,
             true,
         ),
         (
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-            desc.chunk_capacity,
+            chunk_layers,
             true,
         ),
         (
@@ -2374,6 +2709,94 @@ mod tests {
         );
         assert_eq!(layout.foliage % 4, 0);
         assert_eq!(layout.chunk_stride - layout.foliage, 128 * 1024);
+    }
+
+    #[test]
+    fn far_chunks_are_packed_image_by_image_in_layer_order() {
+        const VERTICES: usize = TERRAIN_FAR_VERTICES * TERRAIN_FAR_VERTICES;
+        let heights = [vec![0x0102_u16; VERTICES], vec![0x0304; VERTICES]];
+        let normals = [vec![[1_i8, -1]; VERTICES], vec![[2, -2]; VERTICES]];
+        let weights = [
+            vec![[10_u8, 11, 12, 13, 14, 15, 16, 17]; VERTICES],
+            vec![[20, 21, 22, 23, 24, 25, 26, 27]; VERTICES],
+        ];
+        let chunks: [_; 2] = std::array::from_fn(|index| TerrainFarChunkData {
+            coord: [index as i32, 0],
+            base: 0,
+            heights: &heights[index],
+            normals: &normals[index],
+            palette: [u8::MAX; TERRAIN_PALETTE_SLOTS],
+            weights: &weights[index],
+        });
+        let (bytes, offsets) = pack_far_chunks(&chunks);
+        assert_eq!(offsets[0], 0);
+        assert!(offsets.iter().all(|offset| offset % 4 == 0));
+        assert_eq!(bytes.len(), offsets[3] + 2 * VERTICES * 4);
+        for (layer, chunk) in chunks.iter().enumerate() {
+            for vertex in [0, VERTICES - 1] {
+                let texel = layer * VERTICES + vertex;
+                let at =
+                    |image: usize, size: usize| &bytes[offsets[image] + texel * size..][..size];
+                assert_eq!(at(0, 2), chunk.heights[vertex].to_ne_bytes());
+                assert_eq!(at(1, 2), chunk.normals[vertex].map(|axis| axis as u8));
+                assert_eq!(at(2, 4), &chunk.weights[vertex][..4]);
+                assert_eq!(at(3, 4), &chunk.weights[vertex][4..]);
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_chunk_carries_the_packed_upload_and_rejects_invalid_data() {
+        let format = Arc::new(TerrainChunkFormat {
+            cell_size: 1.0,
+            height_step: 0.5,
+            layer_tiling: vec![4.0],
+            foliage_types: Vec::new(),
+        });
+        let heights: Vec<i32> = (0..259 * 259).map(|index| 40 + index % 259).collect();
+        let weights = [vec![255_u8; 257 * 257 * 4], vec![0; 257 * 257 * 4]];
+        let mut palette = [u8::MAX; TERRAIN_PALETTE_SLOTS];
+        palette[0] = 0;
+        let mut first = weights[0].clone();
+        for vertex in first.as_chunks_mut::<4>().0 {
+            *vertex = [255, 0, 0, 0];
+        }
+        let foliage = vec![[u8::MAX, 0]; 256 * 256];
+        let data = TerrainChunkData {
+            heights_q: &heights,
+            palette,
+            weights: [&first, &weights[1]],
+            foliage: &foliage,
+        };
+        let prepared = PreparedTerrainChunk::new(&format, [-2, 5], &data).unwrap();
+        assert_eq!(prepared.coord(), [-2, 5]);
+        assert!(prepared.memory_bytes() >= prepared.staging.len());
+        assert_eq!(prepared.chunk.table.global_vertex_origin, [-512, 1280]);
+        let layout = terrain::terrain_staging_layout();
+        let base = prepared.chunk.base;
+        for index in [0, 256, 257 * 257 - 1] {
+            let offset = layout.heights + index * 2;
+            let packed =
+                u16::from_ne_bytes([prepared.staging[offset], prepared.staging[offset + 1]]);
+            let (x, z) = (index % 257, index / 257);
+            assert_eq!(base + i32::from(packed), heights[(z + 1) * 259 + x + 1]);
+        }
+        // The surface rises along +X by half a metre per metre.
+        let normal = prepared.normal([100, 100]).unwrap();
+        assert_eq!(normal, [(-127.0 / 5.0_f32.sqrt()).round() as i8, 0]);
+        assert_eq!(prepared.normal([257, 0]), None);
+
+        let short = TerrainChunkData {
+            heights_q: &heights[1..],
+            ..data
+        };
+        assert!(PreparedTerrainChunk::new(&format, [0, 0], &short).is_err());
+        let unknown_foliage = vec![[3, 200]; 256 * 256];
+        let unknown = TerrainChunkData {
+            foliage: &unknown_foliage,
+            ..data
+        };
+        assert!(PreparedTerrainChunk::new(&format, [0, 0], &unknown).is_err());
     }
 
     #[test]

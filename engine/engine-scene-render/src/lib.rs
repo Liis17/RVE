@@ -24,8 +24,8 @@ pub use model::{
 };
 pub use terrain::{
     TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMap, TerrainLayerMaps,
-    terrain_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_publish_regions,
-    terrain_render_desc,
+    terrain_chunk_data, terrain_chunk_data_from, terrain_far_chunk_data, terrain_layer_maps,
+    terrain_publish_group, terrain_publish_regions, terrain_render_desc,
 };
 
 /// Версия крейта, заданная в `Cargo.toml`.

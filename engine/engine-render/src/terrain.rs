@@ -27,6 +27,14 @@ pub const TERRAIN_VORONOI_JITTER: f32 = 0.45;
 pub const TERRAIN_VORONOI_BLEND_WIDTH: f32 = 0.2;
 /// Period of the terrain cell hash.
 pub const TERRAIN_VORONOI_PERIOD: i32 = 256;
+/// Cells between neighbouring vertices of a far chunk: the grid of CDLOD level 2.
+pub const TERRAIN_FAR_STEP: usize = 4;
+/// Number of far-chunk vertices on one side.
+pub const TERRAIN_FAR_VERTICES: usize = TERRAIN_CHUNK_CELLS / TERRAIN_FAR_STEP + 1;
+/// Finest level whose vertices a far chunk contains.
+const FAR_MIN_LOD: u8 = TERRAIN_FAR_STEP.trailing_zeros() as u8;
+/// Finest level of a full-chunk patch that shares an edge with a far chunk.
+const FAR_EDGE_MIN_LOD: u8 = FAR_MIN_LOD - 1;
 /// Default height-blend depth.
 pub const DEFAULT_TERRAIN_HEIGHT_BLEND_DEPTH: f32 = 0.2;
 /// Default slope threshold for triplanar sampling.
@@ -51,7 +59,7 @@ pub struct TerrainDesc<'a> {
     pub cell_size: f32,
     /// Height represented by one stored quantum, in metres.
     pub height_step: f64,
-    /// Fixed number of chunk-array layers allocated for this terrain.
+    /// Fixed number of full chunk-array layers allocated for this terrain.
     pub chunk_capacity: u32,
     /// CDLOD distance for level zero, in metres.
     pub lod_base_distance: f32,
@@ -65,6 +73,9 @@ pub struct TerrainDesc<'a> {
     pub layers: &'a [TerrainLayerDesc<'a>],
     /// Stable-id foliage schema; resource bindings are resolved separately.
     pub foliage_types: Vec<crate::terrain_foliage::FoliageType>,
+    /// Coarse data of every chunk, drawn while the full chunk is not published. An empty list
+    /// draws only published chunks; otherwise every published chunk must have a far record.
+    pub far_chunks: &'a [TerrainFarChunkData<'a>],
 }
 
 impl Default for TerrainDesc<'_> {
@@ -79,6 +90,7 @@ impl Default for TerrainDesc<'_> {
             variation_projections: TerrainVariationProjections::All,
             layers: &[],
             foliage_types: Vec::new(),
+            far_chunks: &[],
         }
     }
 }
@@ -137,6 +149,23 @@ pub struct TerrainChunkData<'a> {
     pub weights: [&'a [u8]; 2],
     /// Row-major RG8 [stable type id, density], 256 squared cells.
     pub foliage: &'a [[u8; 2]],
+}
+
+/// Coarse 65×65 data of one chunk: every fourth vertex of the full chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerrainFarChunkData<'a> {
+    /// Chunk coordinate.
+    pub coord: [i32; 2],
+    /// Height quantum added to every stored height.
+    pub base: i32,
+    /// Row-major height quanta above `base`.
+    pub heights: &'a [u16],
+    /// Signed normalized x and z of the full-resolution vertex normals.
+    pub normals: &'a [[i8; 2]],
+    /// Layer indices for weight slots; unused slots contain u8::MAX.
+    pub palette: [u8; TERRAIN_PALETTE_SLOTS],
+    /// Eight layer weights per vertex, summing to 255.
+    pub weights: &'a [[u8; TERRAIN_PALETTE_SLOTS]],
 }
 
 /// A terrain instance submitted with a frame.
@@ -259,6 +288,90 @@ pub(crate) fn validate_terrain_desc(desc: &TerrainDesc<'_>) -> Result<(), Render
             return Err(invalid_terrain("layer roughness must be in [0, 1]"));
         }
     }
+    validate_far_chunks(desc)
+}
+
+fn validate_far_chunks(desc: &TerrainDesc<'_>) -> Result<(), RenderError> {
+    const VERTICES: usize = TERRAIN_FAR_VERTICES * TERRAIN_FAR_VERTICES;
+    if desc.far_chunks.len() > MAX_TERRAIN_CHUNKS as usize {
+        return Err(invalid_terrain(
+            "terrain must contain at most 1024 far chunks",
+        ));
+    }
+    let mut coordinates = std::collections::BTreeSet::new();
+    for chunk in desc.far_chunks {
+        validate_chunk_coord(chunk.coord)?;
+        if !coordinates.insert(chunk.coord) {
+            return Err(invalid_terrain("far chunk coordinate is repeated"));
+        }
+        if chunk.heights.len() != VERTICES
+            || chunk.normals.len() != VERTICES
+            || chunk.weights.len() != VERTICES
+        {
+            return Err(invalid_terrain("far chunk must contain 65 * 65 vertices"));
+        }
+        validate_palette(desc.layers.len(), &chunk.palette)?;
+        let max_q = i64::from(chunk.base) + i64::from(u16::MAX);
+        if i32::try_from(max_q).is_err()
+            || !(chunk.base as f32 * desc.height_step as f32).is_finite()
+            || !(max_q as f32 * desc.height_step as f32).is_finite()
+        {
+            return Err(invalid_terrain(
+                "quantized far chunk height is not finite in f32",
+            ));
+        }
+        for weights in chunk.weights {
+            validate_weights(&chunk.palette, weights.iter().copied())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_chunk_coord(coord: [i32; 2]) -> Result<(), RenderError> {
+    if coord.into_iter().any(|value| value.unsigned_abs() > 32_767) {
+        return Err(invalid_terrain(
+            "chunk coordinate exceeds the exact 24-bit vertex range",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_palette(
+    layer_count: usize,
+    palette: &[u8; TERRAIN_PALETTE_SLOTS],
+) -> Result<(), RenderError> {
+    let mut used = [false; MAX_TERRAIN_LAYERS];
+    for layer in palette.iter().copied().filter(|layer| *layer != u8::MAX) {
+        let layer = layer as usize;
+        if layer >= layer_count {
+            return Err(invalid_terrain(
+                "palette references a layer outside the description",
+            ));
+        }
+        if used[layer] {
+            return Err(invalid_terrain("palette contains a repeated layer"));
+        }
+        used[layer] = true;
+    }
+    Ok(())
+}
+
+fn validate_weights(
+    palette: &[u8; TERRAIN_PALETTE_SLOTS],
+    weights: impl Iterator<Item = u8>,
+) -> Result<(), RenderError> {
+    let mut sum = 0_u16;
+    for (slot, value) in weights.enumerate() {
+        if palette[slot] == u8::MAX && value != 0 {
+            return Err(invalid_terrain("empty palette slots must have zero weight"));
+        }
+        sum += u16::from(value);
+    }
+    if sum != 255 {
+        return Err(invalid_terrain(
+            "weights at every chunk vertex must sum to 255",
+        ));
+    }
     Ok(())
 }
 
@@ -294,11 +407,7 @@ fn validate_chunk_parts(
     coord: [i32; 2],
     chunk: &TerrainChunkData<'_>,
 ) -> Result<(), RenderError> {
-    if coord.into_iter().any(|value| value.unsigned_abs() > 32_767) {
-        return Err(invalid_terrain(
-            "chunk coordinate exceeds the exact 24-bit vertex range",
-        ));
-    }
+    validate_chunk_coord(coord)?;
     if chunk.heights_q.len() != HEIGHT_VERTEX_COUNT {
         return Err(invalid_terrain("heights_q must contain 259 * 259 values"));
     }
@@ -317,24 +426,7 @@ fn validate_chunk_parts(
             "each weight map must contain 257 * 257 RGBA8 values",
         ));
     }
-    let mut used = [false; MAX_TERRAIN_LAYERS];
-    for layer in chunk
-        .palette
-        .iter()
-        .copied()
-        .filter(|layer| *layer != u8::MAX)
-    {
-        let layer = layer as usize;
-        if layer >= layer_count {
-            return Err(invalid_terrain(
-                "palette references a layer outside the description",
-            ));
-        }
-        if used[layer] {
-            return Err(invalid_terrain("palette contains a repeated layer"));
-        }
-        used[layer] = true;
-    }
+    validate_palette(layer_count, &chunk.palette)?;
     let (min_q, max_q) = chunk
         .heights_q
         .iter()
@@ -357,18 +449,7 @@ fn validate_chunk_parts(
         .iter()
         .zip(chunk.weights[1].as_chunks::<4>().0.iter())
     {
-        let mut sum = 0_u16;
-        for (slot, &value) in first.iter().chain(second).enumerate() {
-            if chunk.palette[slot] == u8::MAX && value != 0 {
-                return Err(invalid_terrain("empty palette slots must have zero weight"));
-            }
-            sum += u16::from(value);
-        }
-        if sum != 255 {
-            return Err(invalid_terrain(
-                "weights at every chunk vertex must sum to 255",
-            ));
-        }
+        validate_weights(&chunk.palette, first.iter().chain(second).copied())?;
     }
     Ok(())
 }
@@ -492,7 +573,45 @@ pub(crate) fn terrain_height_pyramid(heights_q: &[i32]) -> Option<TerrainHeightP
             levels[0].push(TerrainHeightRange { min_q, max_q });
         }
     }
-    for level in 1..levels.len() {
+    fill_height_pyramid(&mut levels, 0);
+    Some(TerrainHeightPyramid { levels })
+}
+
+/// Pyramid of a far chunk: only the footprints of CDLOD levels 2 and above, which are the only
+/// ones a far chunk is drawn with.
+pub(crate) fn terrain_far_height_pyramid(
+    base: i32,
+    heights: &[u16],
+) -> Option<TerrainHeightPyramid> {
+    if heights.len() != TERRAIN_FAR_VERTICES * TERRAIN_FAR_VERTICES {
+        return None;
+    }
+    // Quarter of a level-2 patch: 32 cells, 8 far cells.
+    const FIRST: usize = 2;
+    let mut levels: [Vec<TerrainHeightRange>; 6] = std::array::from_fn(|_| Vec::new());
+    for z in 0..8 {
+        for x in 0..8 {
+            let (mut min, mut max) = (u16::MAX, u16::MIN);
+            for row in z * 8..=z * 8 + 8 {
+                let start = row * TERRAIN_FAR_VERTICES + x * 8;
+                for &value in &heights[start..=start + 8] {
+                    min = min.min(value);
+                    max = max.max(value);
+                }
+            }
+            levels[FIRST].push(TerrainHeightRange {
+                min_q: base + i32::from(min),
+                max_q: base + i32::from(max),
+            });
+        }
+    }
+    fill_height_pyramid(&mut levels, FIRST);
+    Some(TerrainHeightPyramid { levels })
+}
+
+/// Fills the levels above `first` from its complete tile grid.
+fn fill_height_pyramid(levels: &mut [Vec<TerrainHeightRange>; 6], first: usize) {
+    for level in first + 1..levels.len() {
         let child_width = 32 >> (level - 1);
         let width = child_width / 2;
         for z in 0..width {
@@ -503,14 +622,15 @@ pub(crate) fn terrain_height_pyramid(heights_q: &[i32]) -> Option<TerrainHeightP
                     levels[level - 1][(z * 2 + 1) * child_width + x * 2],
                     levels[level - 1][(z * 2 + 1) * child_width + x * 2 + 1],
                 ];
-                levels[level].push(TerrainHeightRange {
-                    min_q: children.iter().map(|range| range.min_q).min()?,
-                    max_q: children.iter().map(|range| range.max_q).max()?,
-                });
+                levels[level].push(children[1..].iter().fold(children[0], |range, child| {
+                    TerrainHeightRange {
+                        min_q: range.min_q.min(child.min_q),
+                        max_q: range.max_q.max(child.max_q),
+                    }
+                }));
             }
         }
     }
-    Some(TerrainHeightPyramid { levels })
 }
 
 impl TerrainHeightPyramid {
@@ -678,8 +798,67 @@ pub(crate) struct TerrainView {
     pub height_above_terrain: f32,
 }
 
+/// A chunk to select and the finest CDLOD levels its data and neighbours allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TerrainChunkLod {
+    coord: [i32; 2],
+    far: bool,
+    /// Far neighbours of a full chunk: west, east, north, south.
+    far_edges: [bool; 4],
+}
+
+impl From<[i32; 2]> for TerrainChunkLod {
+    fn from(coord: [i32; 2]) -> Self {
+        Self {
+            coord,
+            far: false,
+            far_edges: [false; 4],
+        }
+    }
+}
+
+impl TerrainChunkLod {
+    /// `is_far` reports chunks that exist but are drawn from far data.
+    pub(crate) fn new(coord: [i32; 2], is_far: impl Fn([i32; 2]) -> bool) -> Self {
+        let far = is_far(coord);
+        let [x, z] = coord;
+        let far_edges = [[x - 1, z], [x + 1, z], [x, z - 1], [x, z + 1]]
+            .map(|neighbour| !far && is_far(neighbour));
+        Self {
+            coord,
+            far,
+            far_edges,
+        }
+    }
+
+    /// Finest level of a node. Far patches need vertices on the 4-cell grid, and a full patch on a
+    /// far edge stays within one level of it, so the ordinary edge morph closes the seam.
+    fn min_level(&self, origin: [i32; 2], side: u32) -> u8 {
+        if self.far {
+            return FAR_MIN_LOD;
+        }
+        let cells = TERRAIN_CHUNK_CELLS as i32;
+        let local = [
+            origin[0] - self.coord[0] * cells,
+            origin[1] - self.coord[1] * cells,
+        ];
+        let side = side as i32;
+        let touches = [
+            local[0] == 0,
+            local[0] + side == cells,
+            local[1] == 0,
+            local[1] + side == cells,
+        ];
+        if (0..4).any(|edge| touches[edge] && self.far_edges[edge]) {
+            FAR_EDGE_MIN_LOD
+        } else {
+            0
+        }
+    }
+}
+
 fn select_terrain_patches_for_coordinates(
-    coordinates: impl IntoIterator<Item = [i32; 2]>,
+    chunks: impl IntoIterator<Item = impl Into<TerrainChunkLod>>,
     view: TerrainView,
     leaves: &mut Vec<TerrainPatch>,
 ) {
@@ -696,11 +875,12 @@ fn select_terrain_patches_for_coordinates(
     }
     let h_cam = view.height_above_terrain.max(0.0);
     leaves.clear();
-    for coord in coordinates {
-        let x0 = coord[0] * TERRAIN_CHUNK_CELLS as i32;
-        let z0 = coord[1] * TERRAIN_CHUNK_CELLS as i32;
+    for chunk in chunks {
+        let chunk: TerrainChunkLod = chunk.into();
+        let x0 = chunk.coord[0] * TERRAIN_CHUNK_CELLS as i32;
+        let z0 = chunk.coord[1] * TERRAIN_CHUNK_CELLS as i32;
         select_node(
-            coord,
+            &chunk,
             [x0, z0],
             TERRAIN_CHUNK_CELLS as u32,
             MAX_LOD,
@@ -713,7 +893,7 @@ fn select_terrain_patches_for_coordinates(
 }
 
 fn select_node(
-    coord: [i32; 2],
+    chunk: &TerrainChunkLod,
     origin: [i32; 2],
     side: u32,
     level: u8,
@@ -721,7 +901,8 @@ fn select_node(
     h_cam: f32,
     leaves: &mut Vec<TerrainPatch>,
 ) {
-    if level == 0
+    let coord = chunk.coord;
+    if level <= chunk.min_level(origin, side)
         || node_min_distance(origin[0], origin[1], side, view, h_cam)
             >= view.lod_base_distance * (1_u32 << (level - 1)) as f32
     {
@@ -755,7 +936,7 @@ fn select_node(
             });
         } else {
             select_node(
-                coord,
+                chunk,
                 [child_x, child_z],
                 child_side,
                 level - 1,
@@ -868,18 +1049,66 @@ pub(crate) fn assign_terrain_edge_modes(leaves: &mut [TerrainPatch]) {
 
 /// Selects, balances, and assigns edge modes using the production chunk coordinates.
 pub(crate) fn prepare_terrain_patches(
-    coordinates: impl IntoIterator<Item = [i32; 2]>,
+    chunks: impl IntoIterator<Item = impl Into<TerrainChunkLod>>,
     view: TerrainView,
     leaves: &mut Vec<TerrainPatch>,
 ) {
-    select_terrain_patches_for_coordinates(coordinates, view, leaves);
+    select_terrain_patches_for_coordinates(chunks, view, leaves);
     balance_terrain_patches(leaves);
     assign_terrain_edge_modes(leaves);
 }
 
+/// Heights of a drawn chunk, addressed by its own vertex grid.
+#[derive(Clone, Copy)]
+pub(crate) enum TerrainHeights<'a> {
+    /// 259×259 absolute quanta with the border.
+    Full(&'a [i32]),
+    /// 65×65 quanta above `base`.
+    Far { base: i32, heights: &'a [u16] },
+}
+
+impl<'a> From<&'a [i32]> for TerrainHeights<'a> {
+    fn from(heights_q: &'a [i32]) -> Self {
+        Self::Full(heights_q)
+    }
+}
+
+#[cfg(test)]
+impl<'a> From<&'a Vec<i32>> for TerrainHeights<'a> {
+    fn from(heights_q: &'a Vec<i32>) -> Self {
+        Self::Full(heights_q)
+    }
+}
+
+impl TerrainHeights<'_> {
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::Full(heights) => heights.len() == HEIGHT_VERTEX_COUNT,
+            Self::Far { heights, .. } => {
+                heights.len() == TERRAIN_FAR_VERTICES * TERRAIN_FAR_VERTICES
+            }
+        }
+    }
+
+    /// Chunk cells between neighbouring vertices.
+    fn step(&self) -> usize {
+        match self {
+            Self::Full(_) => 1,
+            Self::Far { .. } => TERRAIN_FAR_STEP,
+        }
+    }
+
+    fn q(&self, x: usize, z: usize) -> i32 {
+        match self {
+            Self::Full(heights) => heights[(z + 1) * TERRAIN_BORDERED_VERTICES + x + 1],
+            Self::Far { base, heights } => base + i32::from(heights[z * TERRAIN_FAR_VERTICES + x]),
+        }
+    }
+}
+
 /// Interpolates terrain below the camera or uses the nearest loaded vertex outside the terrain.
-pub(crate) fn terrain_height_under_camera<'a>(
-    chunks: impl Iterator<Item = ([i32; 2], &'a [i32])>,
+pub(crate) fn terrain_height_under_camera<'a, H: Into<TerrainHeights<'a>>>(
+    chunks: impl Iterator<Item = ([i32; 2], H)>,
     camera: [f32; 3],
     origin: [f32; 3],
     cell_size: f32,
@@ -897,10 +1126,13 @@ pub(crate) fn terrain_height_under_camera<'a>(
     let grid_x = (camera[0] - origin[0]) / cell_size;
     let grid_z = (camera[2] - origin[2]) / cell_size;
     let mut nearest = None;
-    for (coord, heights_q) in chunks {
-        if heights_q.len() != HEIGHT_VERTEX_COUNT {
+    for (coord, heights) in chunks {
+        let heights: TerrainHeights<'_> = heights.into();
+        if !heights.is_complete() {
             continue;
         }
+        let step = heights.step();
+        let cells = TERRAIN_CHUNK_CELLS / step;
         let chunk_x = coord[0] as f32 * TERRAIN_CHUNK_CELLS as f32;
         let chunk_z = coord[1] as f32 * TERRAIN_CHUNK_CELLS as f32;
         let local_x = grid_x - chunk_x;
@@ -908,12 +1140,12 @@ pub(crate) fn terrain_height_under_camera<'a>(
         if (0.0..=TERRAIN_CHUNK_CELLS as f32).contains(&local_x)
             && (0.0..=TERRAIN_CHUNK_CELLS as f32).contains(&local_z)
         {
-            let cell_x = (local_x.floor() as usize).min(TERRAIN_CHUNK_CELLS - 1);
-            let cell_z = (local_z.floor() as usize).min(TERRAIN_CHUNK_CELLS - 1);
+            let (local_x, local_z) = (local_x / step as f32, local_z / step as f32);
+            let cell_x = (local_x.floor() as usize).min(cells - 1);
+            let cell_z = (local_z.floor() as usize).min(cells - 1);
             let fx = local_x - cell_x as f32;
             let fz = local_z - cell_z as f32;
-            let q_at =
-                |x: usize, z: usize| heights_q[(z + 1) * TERRAIN_BORDERED_VERTICES + x + 1] as f32;
+            let q_at = |x: usize, z: usize| heights.q(x, z) as f32;
             let q00 = q_at(cell_x, cell_z);
             let q10 = q_at(cell_x + 1, cell_z);
             let q01 = q_at(cell_x, cell_z + 1);
@@ -928,19 +1160,20 @@ pub(crate) fn terrain_height_under_camera<'a>(
 
         let chunk_x = coord[0] * TERRAIN_CHUNK_CELLS as i32;
         let chunk_z = coord[1] * TERRAIN_CHUNK_CELLS as i32;
-        let local_x = (((camera[0] - origin[0]) / cell_size - chunk_x as f32).round() as i32)
-            .clamp(0, TERRAIN_CHUNK_CELLS as i32);
-        let local_z = (((camera[2] - origin[2]) / cell_size - chunk_z as f32).round() as i32)
-            .clamp(0, TERRAIN_CHUNK_CELLS as i32);
-        let gx = chunk_x + local_x;
-        let gz = chunk_z + local_z;
+        let vertex_x = ((((camera[0] - origin[0]) / cell_size - chunk_x as f32) / step as f32)
+            .round() as i32)
+            .clamp(0, cells as i32);
+        let vertex_z = ((((camera[2] - origin[2]) / cell_size - chunk_z as f32) / step as f32)
+            .round() as i32)
+            .clamp(0, cells as i32);
+        let gx = chunk_x + vertex_x * step as i32;
+        let gz = chunk_z + vertex_z * step as i32;
         let x = origin[0] + gx as f32 * cell_size;
         let z = origin[2] + gz as f32 * cell_size;
         let dx = x - camera[0];
         let dz = z - camera[2];
         let distance_sq = dx * dx + dz * dz;
-        let q =
-            heights_q[(local_z as usize + 1) * TERRAIN_BORDERED_VERTICES + local_x as usize + 1];
+        let q = heights.q(vertex_x as usize, vertex_z as usize);
         let candidate = (distance_sq, coord, q);
         if nearest.is_none_or(|current: (f32, [i32; 2], i32)| {
             distance_sq.total_cmp(&current.0).is_lt()
@@ -1140,13 +1373,14 @@ pub(crate) fn canonical_terrain_vertex(
 
 /// Computes a morphed patch vertex from integer source heights and edge modes.
 #[cfg(test)]
-pub(crate) fn morphed_terrain_vertex(
-    heights_q: &[i32],
+pub(crate) fn morphed_terrain_vertex<'a>(
+    heights: impl Into<TerrainHeights<'a>>,
     patch: TerrainPatch,
     grid: [u8; 2],
     view: TerrainView,
 ) -> Option<[f32; 3]> {
-    if heights_q.len() != HEIGHT_VERTEX_COUNT || grid.into_iter().any(|v| v > patch.grid_width()) {
+    let heights = heights.into();
+    if !heights.is_complete() || grid.into_iter().any(|v| v > patch.grid_width()) {
         return None;
     }
     let step = 1_i32 << patch.level;
@@ -1160,7 +1394,12 @@ pub(crate) fn morphed_terrain_vertex(
         {
             return None;
         }
-        Some(heights_q[(z as usize + 1) * TERRAIN_BORDERED_VERTICES + x as usize + 1])
+        let step = heights.step() as i32;
+        assert!(
+            x % step == 0 && z % step == 0,
+            "patch reads a missing far vertex"
+        );
+        Some(heights.q((x / step) as usize, (z / step) as usize))
     };
     let q = q_at(local_x, local_z)?;
     let target_grid = [grid[0] & !1, grid[1] & !1];
@@ -1839,7 +2078,9 @@ pub(crate) struct TerrainChunkGpu {
     pub tile_cell_origin: [[i32; 4]; TERRAIN_PALETTE_SLOTS],
     pub tile_fraction: [[f32; 4]; TERRAIN_PALETTE_SLOTS],
     pub global_vertex_origin: [i32; 2],
-    pub padding: [i32; 2],
+    /// 1 when `layer` addresses the 65×65 far arrays.
+    pub far: i32,
+    pub padding: i32,
 }
 
 /// Packed layer parameters mirrored by a std430 shader block.
@@ -2200,6 +2441,19 @@ mod tests {
                 }
             }
             chunk
+        }
+
+        /// Every fourth vertex relative to the minimum of the selected ones.
+        fn far(&self) -> (i32, Vec<u16>) {
+            let mut far = Vec::new();
+            for z in 0..TERRAIN_FAR_VERTICES {
+                for x in 0..TERRAIN_FAR_VERTICES {
+                    let row = (z * TERRAIN_FAR_STEP + 1) * TERRAIN_BORDERED_VERTICES;
+                    far.push(self.heights[row + x * TERRAIN_FAR_STEP + 1]);
+                }
+            }
+            let base = *far.iter().min().unwrap();
+            (base, far.iter().map(|q| (q - base) as u16).collect())
         }
 
         fn data(&self) -> TerrainChunkData<'_> {
@@ -2670,13 +2924,14 @@ mod tests {
         }
     }
 
-    fn assert_patch_pair_edge(
+    fn assert_patch_pair_edge<'a>(
         left: TerrainPatch,
-        left_heights: &[i32],
+        left_heights: impl Into<TerrainHeights<'a>>,
         right: TerrainPatch,
-        right_heights: &[i32],
+        right_heights: impl Into<TerrainHeights<'a>>,
         view: TerrainView,
     ) {
+        let (left_heights, right_heights) = (left_heights.into(), right_heights.into());
         let Some((left_edge, _, start, end)) = edge_overlap(left, right) else {
             panic!("patches do not share an edge: {left:?} / {right:?}");
         };
@@ -3105,6 +3360,203 @@ mod tests {
                     view,
                 );
             }
+        }
+    }
+
+    /// Four chunks around the origin with every far/full combination.
+    #[test]
+    fn far_and_full_chunks_share_bit_exact_edges_and_corners() {
+        let coords = [[-1, -1], [0, -1], [-1, 0], [0, 0]];
+        let buffers = coords.map(|coord| {
+            ChunkBuffers::from_global(coord, |x, z| {
+                300 + ((x * 37 + z * 91) ^ (x * z / 3)).rem_euclid(700)
+            })
+        });
+        let far = buffers.each_ref().map(ChunkBuffers::far);
+        for mask in 0..16_u32 {
+            let index = |coord: [i32; 2]| coords.iter().position(|item| *item == coord);
+            let is_far = |coord| index(coord).is_some_and(|index| mask >> index & 1 == 1);
+            let heights = |coord| {
+                let index = index(coord).unwrap();
+                if is_far(coord) {
+                    let (base, heights) = &far[index];
+                    TerrainHeights::Far {
+                        base: *base,
+                        heights,
+                    }
+                } else {
+                    TerrainHeights::Full(&buffers[index].heights)
+                }
+            };
+            for camera in [
+                [0.0, 12.0, 0.0],
+                [-90.0, 9.0, -60.0],
+                [3.0, 9.0, 130.0],
+                [120.0, 400.0, -200.0],
+            ] {
+                let mut view = terrain_view(camera, 1.0, 57.0);
+                view.height_above_terrain = terrain_height_under_camera(
+                    coords.iter().map(|coord| (*coord, heights(*coord))),
+                    camera,
+                    view.origin,
+                    view.cell_size,
+                    view.height_step,
+                )
+                .map(|height| (camera[1] - height).max(0.0))
+                .unwrap();
+                let mut leaves = Vec::new();
+                let chunks = coords.map(|coord| TerrainChunkLod::new(coord, is_far));
+                prepare_terrain_patches(chunks, view, &mut leaves);
+                let covered = coords
+                    .iter()
+                    .copied()
+                    .zip(buffers.iter().map(ChunkBuffers::selection_data))
+                    .collect::<Vec<_>>();
+                assert_leaf_coverage(&covered, &leaves);
+                assert!(max_neighbor_level_delta(&leaves) <= 1);
+                for patch in &leaves {
+                    if is_far(patch.coord) {
+                        assert!(patch.level >= 2, "{patch:?}");
+                        assert!(
+                            terrain_far_height_pyramid(
+                                far[index(patch.coord).unwrap()].0,
+                                &far[index(patch.coord).unwrap()].1
+                            )
+                            .unwrap()
+                            .node_range(patch.coord, *patch)
+                            .is_some()
+                        );
+                    }
+                }
+                let mut corners = Vec::new();
+                for left in 0..leaves.len() {
+                    for right in left + 1..leaves.len() {
+                        let (left, right) = (leaves[left], leaves[right]);
+                        if patches_share_edge(left, right) {
+                            assert_patch_pair_edge(
+                                left,
+                                heights(left.coord),
+                                right,
+                                heights(right.coord),
+                                view,
+                            );
+                        }
+                    }
+                    if let Some(grid) = grid_for_cell(leaves[left], [0, 0]) {
+                        let coord = leaves[left].coord;
+                        corners.push(
+                            morphed_terrain_vertex(heights(coord), leaves[left], grid, view)
+                                .unwrap()
+                                .map(f32::to_bits),
+                        );
+                    }
+                }
+                assert_eq!(corners.len(), 4);
+                assert!(corners.iter().all(|corner| *corner == corners[0]));
+            }
+        }
+    }
+
+    #[test]
+    fn far_chunk_geometry_equals_the_full_chunk_at_its_levels() {
+        let buffer = ChunkBuffers::from_global([0, 0], |x, z| (x * x / 7 - z * 3).rem_euclid(5000));
+        let (base, heights) = buffer.far();
+        let far = TerrainHeights::Far {
+            base,
+            heights: &heights,
+        };
+        // From the root distance of level 4 the far chunk replaces the full one unnoticed.
+        for (camera, level) in [([128.0, 0.0, -920.0], 4), ([128.0, 0.0, -460.0], 4)] {
+            let view = terrain_view(camera, 1.0, 57.0);
+            let mut full = Vec::new();
+            prepare_terrain_patches([[0, 0]], view, &mut full);
+            let mut coarse = Vec::new();
+            prepare_terrain_patches([TerrainChunkLod::new([0, 0], |_| true)], view, &mut coarse);
+            assert_eq!(full, coarse);
+            assert_eq!(full[0].level, level);
+            for patch in full {
+                for grid in (0..=16).flat_map(|z| (0..=16).map(move |x| [x, z])) {
+                    assert_eq!(
+                        morphed_terrain_vertex(&buffer.heights, patch, grid, view),
+                        morphed_terrain_vertex(far, patch, grid, view),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn far_heights_are_used_under_and_beside_the_camera() {
+        let buffer = ChunkBuffers::from_global([0, 0], |x, z| 1000 + 4 * x + 8 * z);
+        let (base, heights) = buffer.far();
+        let height = |camera| {
+            let far = TerrainHeights::Far {
+                base,
+                heights: &heights,
+            };
+            terrain_height_under_camera([([0, 0], far)].into_iter(), camera, [0.0; 3], 1.0, 0.5)
+        };
+        let full = |camera| {
+            terrain_height_under_camera(
+                [([0, 0], &buffer.heights)].into_iter(),
+                camera,
+                [0.0; 3],
+                1.0,
+                0.5,
+            )
+        };
+        for camera in [[10.5, 0.0, 77.25], [256.0, 0.0, 256.0], [-40.0, 0.0, 8.0]] {
+            assert_eq!(height(camera), full(camera), "{camera:?}");
+        }
+    }
+
+    #[test]
+    fn far_chunks_are_validated_with_the_description() {
+        let layers = valid_layers();
+        let heights = vec![0_u16; TERRAIN_FAR_VERTICES * TERRAIN_FAR_VERTICES];
+        let normals = vec![[0_i8; 2]; heights.len()];
+        let weights = vec![[255, 0, 0, 0, 0, 0, 0, 0]; heights.len()];
+        let mut palette = [u8::MAX; TERRAIN_PALETTE_SLOTS];
+        palette[0] = 0;
+        let chunk = TerrainFarChunkData {
+            coord: [-3, 2],
+            base: -40,
+            heights: &heights,
+            normals: &normals,
+            palette,
+            weights: &weights,
+        };
+        let check = |chunks: &[TerrainFarChunkData<'_>]| {
+            validate_terrain_desc(&TerrainDesc {
+                far_chunks: chunks,
+                ..desc(&layers)
+            })
+        };
+        check(&[chunk]).unwrap();
+        assert_invalid_terrain(check(&[chunk, chunk]));
+        for invalid in [
+            TerrainFarChunkData {
+                coord: [40_000, 0],
+                ..chunk
+            },
+            TerrainFarChunkData {
+                heights: &heights[1..],
+                ..chunk
+            },
+            TerrainFarChunkData {
+                base: i32::MAX,
+                ..chunk
+            },
+            TerrainFarChunkData {
+                palette: [7; TERRAIN_PALETTE_SLOTS],
+                ..chunk
+            },
+            TerrainFarChunkData {
+                weights: &vec![[254, 0, 0, 0, 0, 0, 0, 0]; heights.len()],
+                ..chunk
+            },
+        ] {
+            assert_invalid_terrain(check(&[invalid]));
         }
     }
 
@@ -4071,6 +4523,44 @@ mod tests {
         assert_eq!(slots.free_count(), 3);
         slots.set_group(&[[1, 1]], 6, 3, || Ok(())).unwrap();
         assert!(slots.active_slot([1, 1]).is_some());
+    }
+
+    /// A teleport replaces every chunk of a full pool: removals go first, and the new chunks fit
+    /// as soon as the frames that read the old ones are finished.
+    #[test]
+    fn full_slot_pool_is_replaced_after_removal_and_never_grows() {
+        let area = |origin: i32| -> Vec<[i32; 2]> {
+            (0..4)
+                .map(|index| [origin + index % 2, index / 2])
+                .collect()
+        };
+        let mut pool = TerrainSlotPool::new(4);
+        pool.set_group(&area(0), 1, 1, || Ok(())).unwrap();
+        assert_eq!(pool.free_count(), 0);
+        assert_invalid_terrain(pool.set_group(&[[9, 9]], 1, 2, || Ok(())));
+        assert!(
+            area(0)
+                .iter()
+                .all(|coord| pool.active_slot(*coord).is_some())
+        );
+
+        pool.remove_group(&area(0), 7).unwrap();
+        assert!(
+            area(0)
+                .iter()
+                .all(|coord| pool.active_slot(*coord).is_none())
+        );
+        assert_eq!(pool.free_after_reclaim(6, 9), 0);
+        assert_eq!(pool.free_after_reclaim(7, 9), 4);
+        for pair in area(50).chunks(2) {
+            pool.set_group(pair, 7, 10, || Ok(())).unwrap();
+        }
+        let mut slots: Vec<_> = area(50)
+            .iter()
+            .map(|coord| pool.active_slot(*coord).unwrap())
+            .collect();
+        slots.sort_unstable();
+        assert_eq!(slots, [0, 1, 2, 3]);
     }
 
     #[test]

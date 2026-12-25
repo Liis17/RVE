@@ -2,12 +2,13 @@
 
 use engine_render::{
     TerrainChunkData as RenderTerrainChunkData, TerrainDesc as RenderTerrainDesc,
-    TerrainLayerDesc as RenderTerrainLayerDesc, TerrainTileVariation as RenderTerrainTileVariation,
+    TerrainFarChunkData as RenderTerrainFarChunkData, TerrainLayerDesc as RenderTerrainLayerDesc,
+    TerrainTileVariation as RenderTerrainTileVariation,
     TerrainVariationProjections as RenderTerrainVariationProjections,
 };
 use engine_terrain::{
     CHUNK_CELLS, CHUNK_VERTICES, ChunkCoord, MAX_TERRAIN_LAYERS, TERRAIN_PALETTE_SIZE, Terrain,
-    TerrainDesc, TerrainTileVariation, TerrainVariationProjections,
+    TerrainChunk, TerrainDesc, TerrainFar, TerrainTileVariation, TerrainVariationProjections,
 };
 use std::collections::BTreeSet;
 
@@ -146,9 +147,17 @@ pub fn terrain_chunk_data(
     terrain: &Terrain,
     coord: ChunkCoord,
 ) -> Result<TerrainChunkBuffers, String> {
-    let chunk = terrain
-        .chunk(coord)
-        .ok_or_else(|| format!("terrain chunk {coord} is missing"))?;
+    terrain_chunk_data_from(terrain.desc(), coord, |coord| terrain.chunk(coord))
+}
+
+/// Same as [`terrain_chunk_data`] for chunks that are loaded one by one. `source` must return
+/// every existing neighbor of `coord`: a missing one is treated as the terrain edge.
+pub fn terrain_chunk_data_from<'a>(
+    desc: &TerrainDesc,
+    coord: ChunkCoord,
+    source: impl Fn(ChunkCoord) -> Option<&'a TerrainChunk>,
+) -> Result<TerrainChunkBuffers, String> {
+    let chunk = source(coord).ok_or_else(|| format!("terrain chunk {coord} is missing"))?;
     // Resolve the nine source chunks once. Seam vertices are equal by the CPU contract.
     let neighbors: [[_; 3]; 3] = std::array::from_fn(|z| {
         std::array::from_fn(|x| {
@@ -156,7 +165,7 @@ pub fn terrain_chunk_data(
                 coord
                     .z
                     .checked_add(z as i32 - 1)
-                    .and_then(|cz| terrain.chunk(ChunkCoord::new(cx, cz)))
+                    .and_then(|cz| source(ChunkCoord::new(cx, cz)))
             })
         })
     });
@@ -218,19 +227,7 @@ pub fn terrain_chunk_data(
         }
     }
 
-    let palette = std::array::from_fn(|slot| {
-        let layer_id = chunk.palette()[slot];
-        if layer_id == u8::MAX {
-            u8::MAX
-        } else {
-            terrain
-                .desc()
-                .layers
-                .iter()
-                .position(|layer| layer.id == layer_id)
-                .expect("chunk palette references a declared layer") as u8
-        }
-    });
+    let palette = palette_indices(desc, chunk.palette())?;
     let mut weights = [
         vec![0_u8; CHUNK_VERTICES * CHUNK_VERTICES * 4],
         vec![0_u8; CHUNK_VERTICES * CHUNK_VERTICES * 4],
@@ -256,6 +253,45 @@ pub fn terrain_chunk_data(
             })
             .collect(),
     })
+}
+
+/// Maps layer ids of a chunk palette to layer indices in the manifest.
+fn palette_indices(
+    desc: &TerrainDesc,
+    palette: &[u8; TERRAIN_PALETTE_SIZE],
+) -> Result<[u8; TERRAIN_PALETTE_SIZE], String> {
+    let mut indices = [u8::MAX; TERRAIN_PALETTE_SIZE];
+    for (index, id) in indices.iter_mut().zip(palette) {
+        if *id != u8::MAX {
+            *index = desc
+                .layers
+                .iter()
+                .position(|layer| layer.id == *id)
+                .ok_or_else(|| format!("terrain chunk uses an undeclared layer {id}"))?
+                as u8;
+        }
+    }
+    Ok(indices)
+}
+
+/// Borrows the far data of a terrain for [`RenderTerrainDesc::far_chunks`].
+pub fn terrain_far_chunk_data<'a>(
+    desc: &TerrainDesc,
+    far: &'a TerrainFar,
+) -> Result<Vec<RenderTerrainFarChunkData<'a>>, String> {
+    far.chunks()
+        .iter()
+        .map(|chunk| {
+            Ok(RenderTerrainFarChunkData {
+                coord: [chunk.coord().x, chunk.coord().z],
+                base: chunk.base(),
+                heights: chunk.height_offsets(),
+                normals: chunk.normals(),
+                palette: palette_indices(desc, chunk.palette())?,
+                weights: chunk.vertex_weights(),
+            })
+        })
+        .collect()
 }
 
 /// Returns changed chunks and loaded neighbors whose height borders need republishing.
@@ -362,6 +398,7 @@ pub fn terrain_layer_maps(layers: &[TerrainLayerImages<'_>]) -> Result<TerrainLa
 /// Maps a validated terrain manifest and decoded maps to renderer descriptor inputs.
 ///
 /// `layer_descs` owns the temporary renderer layer descriptions referenced by the returned value.
+/// `far_chunks` stays empty; a streamed terrain sets it from [`terrain_far_chunk_data`].
 pub fn terrain_render_desc<'a>(
     desc: &TerrainDesc,
     layer_maps: &'a TerrainLayerMaps,
@@ -403,6 +440,7 @@ pub fn terrain_render_desc<'a>(
         triplanar_threshold: settings.triplanar_threshold,
         variation_projections: render_variation_projections(settings.variation_projections),
         layers: layer_descs,
+        far_chunks: &[],
         foliage_types: desc.foliage_types.iter().map(render_foliage_type).collect(),
     })
 }
@@ -563,8 +601,8 @@ fn render_foliage_type(
 #[cfg(test)]
 mod tests {
     use super::{
-        TerrainImage, TerrainLayerImages, terrain_chunk_data, terrain_layer_maps,
-        terrain_publish_group, terrain_render_desc,
+        TerrainImage, TerrainLayerImages, terrain_chunk_data, terrain_chunk_data_from,
+        terrain_far_chunk_data, terrain_layer_maps, terrain_publish_group, terrain_render_desc,
     };
     use engine_render::{
         TerrainTileVariation as RenderVariation, TerrainVariationProjections as RenderProjections,
@@ -577,6 +615,75 @@ mod tests {
 
     fn image(size: [u32; 2], rgba: &[u8]) -> TerrainImage<'_> {
         TerrainImage { size, rgba }
+    }
+
+    #[test]
+    fn far_data_agrees_with_the_prepared_full_chunks() {
+        use engine_render::{PreparedTerrainChunk, TERRAIN_FAR_STEP, TerrainChunkFormat};
+        let mut desc = TerrainDesc::new(vec![
+            TerrainLayer::new(9, "ground", "ground.png"),
+            TerrainLayer::new(4, "rock", "rock.png"),
+        ]);
+        desc.chunks = vec![
+            ChunkCoord::new(-1, 0),
+            ChunkCoord::new(0, 0),
+            ChunkCoord::new(0, 1),
+        ];
+        let mut terrain = Terrain::new(desc).unwrap();
+        for coord in terrain.desc().chunks.clone() {
+            let (x, z) = (i64::from(coord.x) * 256, i64::from(coord.z) * 256);
+            let rect = GridRect::new(x, z, x + 257, z + 257);
+            let cells = (z..z + 257).flat_map(|z| (x..x + 257).map(move |x| (x, z)));
+            let heights: Vec<_> = cells
+                .clone()
+                .map(|(x, z)| (x as f64 * 0.11).sin() * 14.0 + (z as f64 * 0.07).cos() * 23.0)
+                .collect();
+            terrain.write_heights_meters(rect, &heights).unwrap();
+            let weights: Vec<_> = cells
+                .map(|(x, z)| (x * 3 + z).rem_euclid(200) as u8)
+                .collect();
+            terrain.write_layer_weights(rect, 4, &weights).unwrap();
+        }
+        let mut builder = engine_terrain::TerrainFarBuilder::new(terrain.desc());
+        for (_, chunk) in terrain.chunks() {
+            builder.add(chunk, 1).unwrap();
+        }
+        let far = builder.finish().unwrap();
+        let far_chunks = terrain_far_chunk_data(terrain.desc(), &far).unwrap();
+
+        let pixels = [255_u8; 4];
+        let maps = terrain_layer_maps(
+            &[TerrainLayerImages {
+                albedo: image([1, 1], &pixels),
+                normal: None,
+                height: None,
+            }; 2],
+        )
+        .unwrap();
+        let mut layer_descs = Vec::new();
+        let render_desc = terrain_render_desc(terrain.desc(), &maps, 3, &mut layer_descs).unwrap();
+        let format = std::sync::Arc::new(TerrainChunkFormat::new(&render_desc));
+        assert_eq!(far_chunks.len(), 3);
+        for far in &far_chunks {
+            let coord = ChunkCoord::new(far.coord[0], far.coord[1]);
+            let full = terrain_chunk_data_from(terrain.desc(), coord, |coord| terrain.chunk(coord))
+                .unwrap();
+            assert_eq!(full, terrain_chunk_data(&terrain, coord).unwrap());
+            assert_eq!(far.palette, full.palette);
+            let prepared =
+                PreparedTerrainChunk::new(&format, far.coord, &full.render_data()).unwrap();
+            for (index, normal) in far.normals.iter().enumerate() {
+                let vertex = [index % 65, index / 65].map(|axis| axis * TERRAIN_FAR_STEP);
+                assert_eq!(prepared.normal(vertex), Some(*normal), "{coord} {vertex:?}");
+                assert_eq!(
+                    far.base + i32::from(far.heights[index]),
+                    full.heights_q[(vertex[1] + 1) * 259 + vertex[0] + 1]
+                );
+                let texel = (vertex[1] * CHUNK_VERTICES + vertex[0]) * 4;
+                assert_eq!(far.weights[index][..4], full.weights[0][texel..texel + 4]);
+                assert_eq!(far.weights[index][4..], full.weights[1][texel..texel + 4]);
+            }
+        }
     }
 
     #[test]
