@@ -3,6 +3,7 @@ mod joints;
 mod platform;
 mod scenes;
 mod script_refs;
+mod splines;
 
 use platform::{
     host_file_dialog_open, host_file_dialog_poll, host_window_fullscreen, host_window_screenshot,
@@ -486,6 +487,12 @@ impl<'a> AbiCallContext<'a> {
                 .transaction
                 .physics_attached()
                 .then_some(joints::host_physics_remove_joint),
+            spline_get: Some(splines::host_spline_get),
+            spline_set: Some(splines::host_spline_set),
+            spline_remove: Some(splines::host_spline_remove),
+            spline_edit_point: Some(splines::host_spline_edit_point),
+            spline_length: Some(splines::host_spline_length),
+            spline_sample: Some(splines::host_spline_sample),
         }
     }
 

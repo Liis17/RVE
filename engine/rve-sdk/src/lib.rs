@@ -12,6 +12,7 @@ pub mod navigation;
 mod platform;
 /// Call-scoped runtime scene API (ABI 35).
 pub mod scene;
+mod spline;
 
 /// Version of this SDK crate, as declared in its `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -47,6 +48,7 @@ pub use components::{ComponentError, FogQuality, LightKind, MAX_LOD_READ};
 pub use joint::{HingeMotor, Joint, JointBreak, JointKind};
 pub use math::{Quat, Vec3};
 pub use platform::{FileDialog, FileDialogFilter, FileDialogId, FileDialogKind, FileDialogPoll};
+pub use spline::{Spline, SplineError, SplineKind, SplinePoint, SplineSample};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
