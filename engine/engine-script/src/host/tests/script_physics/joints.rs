@@ -360,6 +360,10 @@ impl Script for JointGuest {
         );
         let object = ctx.object();
         let arm = ctx.find("arm");
+        let body = object.rigid_body(ctx).unwrap();
+        object.set_ccd(ctx, rve_sdk::CcdMode::On).unwrap();
+        object.set_rigid_body(ctx, body).unwrap();
+        assert_eq!(object.get_ccd(ctx), Ok(rve_sdk::CcdMode::On));
         assert_eq!(object.joint(ctx), Ok(None));
         let mut joint = Joint::new(
             JointKind::Hinge {
@@ -414,7 +418,7 @@ fn sdk_module() -> &'static RveModule {
 
 #[test]
 fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
-    assert_eq!(sdk_module().header.abi_version, 37);
+    assert_eq!(sdk_module().header.abi_version, 38);
     let mut scene_loop = guest_loop(sdk_module());
     let mut messages = Vec::new();
     for _ in 0..4 {
@@ -431,6 +435,22 @@ fn rust_guest_edits_joints_and_both_scripts_receive_the_break() {
     );
     let base = scene_loop.handle("base");
     assert!(scene_loop.world.joint(base).is_none());
+}
+
+#[test]
+fn abi37_keeps_the_joint_descriptor_stride() {
+    let current = sdk_module();
+    let module = Box::leak(Box::new(RveModule {
+        header: RveHeader {
+            abi_version: 37,
+            header_size: std::mem::size_of::<RveHeader>() as u32,
+        },
+        scripts: current.scripts,
+        script_count: current.script_count,
+    }));
+    let mut scene = guest_loop(module);
+    let messages = (0..4).flat_map(|_| scene.step()).collect::<Vec<_>>();
+    assert!(messages.iter().any(|line| line.contains("second broke")));
 }
 
 #[test]

@@ -6,6 +6,7 @@ use glam::Vec3;
 
 use crate::broad::MAX_BROADPHASE_ITEMS;
 use crate::narrow::{MAX_MESH_CANDIDATES, collide, convex_triangle_distance};
+use crate::pending::PendingRegions;
 use crate::ray::{Ray, RayHit, raycast};
 use crate::triangles::Triangles;
 use crate::world::{BodyHandle, BodyKind, PHYSICS_LAYER_COUNT, layers_collide};
@@ -136,6 +137,8 @@ pub struct QuerySnapshot {
     trigger_pairs: Vec<(BodyHandle, BodyHandle)>,
     gravity: Vec3,
     collision_matrix: [u32; PHYSICS_LAYER_COUNT],
+    /// Чанки тирейна, которых в снимке ещё нет.
+    pending_regions: PendingRegions,
     /// Эталон для тестов: кандидаты прежним линейным проходом по X-порядку.
     #[cfg(test)]
     linear_reference: bool,
@@ -229,6 +232,7 @@ impl QuerySnapshot {
         trigger_pairs: Vec<(BodyHandle, BodyHandle)>,
         gravity: Vec3,
         collision_matrix: [u32; PHYSICS_LAYER_COUNT],
+        pending_regions: PendingRegions,
         cached_static: Option<&Arc<ColliderTree>>,
     ) -> Result<Self, QueryError> {
         if colliders.len() > MAX_QUERY_CANDIDATES {
@@ -268,6 +272,7 @@ impl QuerySnapshot {
             trigger_pairs,
             gravity,
             collision_matrix,
+            pending_regions,
             #[cfg(test)]
             linear_reference: false,
         })
@@ -291,6 +296,19 @@ impl QuerySnapshot {
         (0..PHYSICS_LAYER_COUNT as u32)
             .filter(|&other| layers_collide(&self.collision_matrix, layer, other))
             .fold(0, |mask, other| mask | (1 << other))
+    }
+
+    /// Области тирейна, чьи тела ещё не загружены: запросы не находят в них землю.
+    pub fn pending_regions(&self) -> &PendingRegions {
+        &self.pending_regions
+    }
+
+    /// AABB и линейная скорость включённых dynamic- и kinematic-коллайдеров, включая персонажей.
+    pub fn moving_bounds(&self) -> impl Iterator<Item = (Aabb, Vec3)> + '_ {
+        self.colliders
+            .iter()
+            .filter(|collider| collider.enabled && collider.body_kind != BodyKind::Static)
+            .map(|collider| (collider.bounds, collider.body_velocity))
     }
 
     /// Активные trigger-пары на момент снимка, по возрастанию ключа пары.

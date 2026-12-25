@@ -46,14 +46,19 @@ pub(crate) struct SolverBody {
 
 impl SolverBody {
     fn from_body(body: &Body) -> Self {
+        let own = |value: Vec3| if body.held { Vec3::ZERO } else { value };
         Self {
             handle: body.handle,
-            kind: body.kind,
+            kind: if body.held {
+                BodyKind::Static
+            } else {
+                body.kind
+            },
             center_of_mass: body.center_of_mass_world(),
-            inverse_mass: body.inverse_mass,
-            inverse_inertia: body.inverse_inertia_world(),
-            linear_velocity: body.linear_velocity,
-            angular_velocity: body.angular_velocity,
+            inverse_mass: body.solver_inverse_mass(),
+            inverse_inertia: body.solver_inverse_inertia_world(),
+            linear_velocity: own(body.linear_velocity),
+            angular_velocity: own(body.angular_velocity),
             character_controller: body.character_controller,
         }
     }
@@ -102,6 +107,7 @@ struct SolverContact {
 }
 
 struct SolverPair {
+    index: usize,
     key: PairKey,
     contacts: Vec<SolverContact>,
 }
@@ -115,6 +121,7 @@ struct IslandSolver {
 }
 
 struct IslandWork {
+    warm: bool,
     order: usize,
     constraint_count: usize,
     solver: IslandSolver,
@@ -159,49 +166,56 @@ impl IslandSolver {
             let first_body = solver.body_index(body_a);
             let second_body = solver.body_index(body_b);
             let material = combine_materials(&body_a.collider.material, &body_b.collider.material);
-            let (tangent_1, tangent_2) = tangent_basis(manifold.normal);
-            let pair_index = solver.pairs.len();
-            let contact_states = manifold
-                .contacts
-                .iter()
-                .map(|contact| SolverContact {
-                    normal_impulse: contact.normal_impulse,
-                    tangent_impulse: contact.tangent_impulse,
-                    sliding: contact.sliding,
-                })
-                .collect();
-            solver.pairs.push(SolverPair {
-                key: *key,
-                contacts: contact_states,
-            });
-
-            for (contact_index, contact) in manifold.contacts.iter().enumerate() {
-                let relative_velocity = solver.bodies[second_body].velocity_at(contact.position)
-                    - solver.bodies[first_body].velocity_at(contact.position);
-                let normal_speed = relative_velocity.dot(manifold.normal);
-                let restitution_bias = if normal_speed < -RESTITUTION_THRESHOLD {
-                    material.bounciness * normal_speed
-                } else {
-                    0.0
-                };
-                // Режим трения фиксируется на весь solve по флагу скольжения прошлого шага.
-                let friction = if contact.sliding {
-                    material.dynamic_friction
-                } else {
-                    material.static_friction
-                };
-                solver.constraints.push(ContactConstraint {
-                    first_body,
-                    second_body,
-                    pair: pair_index,
-                    contact: contact_index,
-                    point: contact.position,
-                    normal: manifold.normal,
-                    tangent_1,
-                    tangent_2,
-                    friction,
-                    restitution_bias,
+            for (index, manifold) in std::iter::once(manifold)
+                .chain(&pair.additional)
+                .enumerate()
+            {
+                let (tangent_1, tangent_2) = tangent_basis(manifold.normal);
+                let pair_index = solver.pairs.len();
+                let contact_states = manifold
+                    .contacts
+                    .iter()
+                    .map(|contact| SolverContact {
+                        normal_impulse: contact.normal_impulse,
+                        tangent_impulse: contact.tangent_impulse,
+                        sliding: contact.sliding,
+                    })
+                    .collect();
+                solver.pairs.push(SolverPair {
+                    index,
+                    key: *key,
+                    contacts: contact_states,
                 });
+
+                for (contact_index, contact) in manifold.contacts.iter().enumerate() {
+                    let relative_velocity = solver.bodies[second_body]
+                        .velocity_at(contact.position)
+                        - solver.bodies[first_body].velocity_at(contact.position);
+                    let normal_speed = relative_velocity.dot(manifold.normal);
+                    let restitution_bias = if normal_speed < -RESTITUTION_THRESHOLD {
+                        material.bounciness * normal_speed
+                    } else {
+                        0.0
+                    };
+                    // Режим трения фиксируется на весь solve по флагу скольжения прошлого шага.
+                    let friction = if contact.sliding {
+                        material.dynamic_friction
+                    } else {
+                        material.static_friction
+                    };
+                    solver.constraints.push(ContactConstraint {
+                        first_body,
+                        second_body,
+                        pair: pair_index,
+                        contact: contact_index,
+                        point: contact.position,
+                        normal: manifold.normal,
+                        tangent_1,
+                        tangent_2,
+                        friction,
+                        restitution_bias,
+                    });
+                }
             }
         }
         solver.add_joints(island, bodies, joints, dt);
@@ -252,8 +266,10 @@ impl IslandSolver {
         index
     }
 
-    fn solve(&mut self) {
-        self.warm_start();
+    fn solve(&mut self, warm: bool) {
+        if warm {
+            self.warm_start();
+        }
         for _ in 0..SOLVER_ITERATIONS {
             // Контакты решаются последними: соединение не должно оставить скорость сквозь опору.
             for joint in &mut self.joints {
@@ -384,10 +400,13 @@ impl IslandSolver {
             }
         }
         for solver_pair in self.pairs {
-            let Some(manifold) = pairs
-                .get_mut(&solver_pair.key)
-                .and_then(|pair| pair.manifold.as_mut())
-            else {
+            let Some(manifold) = pairs.get_mut(&solver_pair.key).and_then(|pair| {
+                if solver_pair.index == 0 {
+                    pair.manifold.as_mut()
+                } else {
+                    pair.additional.get_mut(solver_pair.index - 1)
+                }
+            }) else {
                 continue;
             };
             for (contact, state) in manifold.contacts.iter_mut().zip(solver_pair.contacts) {
@@ -413,6 +432,7 @@ pub(crate) fn solve(
     islands: &[Island],
     threads: NonZeroUsize,
     parallel_min_constraints: usize,
+    warm: bool,
 ) -> bool {
     let SolverState {
         bodies,
@@ -433,6 +453,7 @@ pub(crate) fn solve(
         }
         total_constraints += constraint_count;
         work.push(IslandWork {
+            warm,
             order,
             constraint_count,
             solver,
@@ -484,7 +505,7 @@ pub(crate) fn solve(
         }
     } else {
         for work in &mut work {
-            work.solver.solve();
+            work.solver.solve(work.warm);
         }
         for work in work {
             work.solver.write_back(bodies, pairs, joints);
@@ -502,7 +523,7 @@ pub(crate) fn solve(
 
 fn solve_worker(mut work: Vec<IslandWork>) -> Vec<IslandWork> {
     for task in &mut work {
-        task.solver.solve();
+        task.solver.solve(task.warm);
     }
     work
 }
@@ -538,7 +559,9 @@ pub(crate) fn correct_positions(
         if !is_awake_dynamic(body_a) && !is_awake_dynamic(body_b) {
             continue;
         }
-        let inverse_mass_sum = body_a.inverse_mass + body_b.inverse_mass;
+        let (inverse_mass_a, inverse_mass_b) =
+            (body_a.solver_inverse_mass(), body_b.solver_inverse_mass());
+        let inverse_mass_sum = inverse_mass_a + inverse_mass_b;
         if inverse_mass_sum <= f32::MIN_POSITIVE {
             continue;
         }
@@ -550,8 +573,8 @@ pub(crate) fn correct_positions(
             / manifold.contacts.len().max(1) as f32;
         let correction =
             ((penetration - POSITIONAL_SLOP).max(0.0) * POSITIONAL_CORRECTION) / inverse_mass_sum;
-        let translation_a = -manifold.normal * (correction * body_a.inverse_mass);
-        let translation_b = manifold.normal * (correction * body_b.inverse_mass);
+        let translation_a = -manifold.normal * (correction * inverse_mass_a);
+        let translation_b = manifold.normal * (correction * inverse_mass_b);
         if let Some(body) = bodies.get_mut(&BodyHandle(key.first))
             && translation_a != Vec3::ZERO
         {
@@ -596,5 +619,5 @@ fn tangent_basis(normal: Vec3) -> (Vec3, Vec3) {
 }
 
 fn is_awake_dynamic(body: &Body) -> bool {
-    body.kind == BodyKind::Dynamic && !body.sleeping
+    body.is_movable() && !body.sleeping
 }

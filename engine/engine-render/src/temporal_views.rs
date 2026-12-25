@@ -504,26 +504,21 @@ impl FoliageHistory {
 }
 impl Renderer {
     pub(crate) fn foliage_snapshot(&self, frame: &Frame<'_>) -> FoliageSnapshot {
-        let mut key = 0u64;
-        for terrain in frame.terrains {
-            key = key
-                .wrapping_mul(1099511628211)
-                .wrapping_add(terrain.id.0 as u64 + 1);
-            if let Ok(resource) = self.terrain_resource(terrain.id) {
-                key = key
-                    .wrapping_mul(1099511628211)
-                    .wrapping_add(resource.foliage_revision);
-                key = key
-                    .wrapping_mul(1099511628211)
-                    .wrapping_add(resource.chunks.len() as u64);
-            }
-        }
         FoliageSnapshot {
             wind: frame.wind,
             time: frame.scene_time,
-            key,
+            key: terrain_set_key(frame.terrains),
         }
     }
+}
+
+/// Identifies the drawn terrains. Published chunks are left out: the previous deformation depends
+/// only on wind, time and position, so streaming must not reset the velocity of other foliage.
+fn terrain_set_key(terrains: &[TerrainFrame]) -> u64 {
+    terrains.iter().fold(0, |key, terrain| {
+        key.wrapping_mul(1099511628211)
+            .wrapping_add(terrain.id.0 as u64 + 1)
+    })
 }
 #[cfg(test)]
 mod foliage_history_tests {
@@ -552,6 +547,23 @@ mod foliage_history_tests {
         assert_eq!(a.previous(current, true), current);
         let replaced = FoliageSnapshot { key: 9, ..current };
         assert_eq!(a.previous(replaced, false), replaced);
+    }
+    #[test]
+    fn foliage_history_depends_on_the_drawn_terrains_only() {
+        let frame = |ids: &[usize]| {
+            let terrains: Vec<_> = ids
+                .iter()
+                .map(|id| TerrainFrame {
+                    id: TerrainId(*id),
+                    origin: [*id as f32; 3],
+                    casts_shadow: true,
+                })
+                .collect();
+            terrain_set_key(&terrains)
+        };
+        assert_eq!(frame(&[1, 2]), frame(&[1, 2]));
+        assert_ne!(frame(&[1, 2]), frame(&[2, 1]));
+        assert_ne!(frame(&[1, 2]), frame(&[1]));
     }
     #[test]
     fn tree_wind_history_ignores_terrain_changes_but_not_reset() {

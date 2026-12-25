@@ -9,6 +9,7 @@ use crate::broad::{BroadItem, BroadPhase, BroadPhaseOutput, CandidatePair};
 use crate::joint::{Joint, JointDesc, JointHandle};
 use crate::material::PhysicsMaterial;
 use crate::narrow::{ManifoldCache, PairKey, collide};
+use crate::pending::{PendingRegions, swept};
 use crate::query::{
     ColliderTree, QueryCollider, QueryColliderDesc, QueryError, QuerySnapshot, cast_against,
     expand_aabb,
@@ -28,8 +29,7 @@ const WAKE_SPEED_SQUARED: f32 = 1.0e-6;
 /// Подшаг включает CCD тела, когда его смещение больше этой доли наименьшего полуразмера
 /// локального AABB коллайдера: дальше контакт в конце подшага может оказаться за препятствием.
 const CCD_MOTION_FRACTION: f32 = 0.5;
-/// Зазор броска CCD; после попадания тело заходит в препятствие на `CCD_SKIN + POSITIONAL_SLOP / 2`,
-/// чтобы следующий подшаг построил контакт.
+mod ccd;
 const CCD_SKIN: f32 = 1.0e-3;
 /// Проходы проекции коррекции соединений на плоскости контактов.
 const MAX_CORRECTION_PLANES: usize = 4;
@@ -82,6 +82,7 @@ pub struct BodyDesc {
     pub mass: f32,
     pub linear_damping: f32,
     pub angular_damping: f32,
+    pub ccd: engine_scene::CcdMode,
     pub gravity_scale: f32,
     pub lock_rotation: bool,
     /// Слой столкновений `0..PHYSICS_LAYER_COUNT`; пара тел фильтруется матрицей мира.
@@ -113,6 +114,8 @@ pub enum BodyChange {
     RemoveJoint {
         handle: JointHandle,
     },
+    /// Заменяет весь набор ожидающих областей тирейна.
+    PendingRegions(PendingRegions),
 }
 
 impl BodyDesc {
@@ -125,6 +128,7 @@ impl BodyDesc {
             mass: 1.0,
             linear_damping: 0.0,
             angular_damping: 0.05,
+            ccd: Default::default(),
             gravity_scale: 1.0,
             lock_rotation: false,
             layer: 0,
@@ -276,6 +280,7 @@ pub enum PhysicsCommand {
         mass: f32,
         linear_damping: f32,
         angular_damping: f32,
+        ccd: engine_scene::CcdMode,
         gravity_scale: f32,
         lock_rotation: bool,
     },
@@ -395,6 +400,8 @@ pub(crate) enum PairKind {
 pub(crate) struct ActivePair {
     pub(crate) kind: PairKind,
     pub(crate) manifold: Option<ContactManifold>,
+    /// Additional simultaneous mesh normals, valid only for this impact solve.
+    pub(crate) additional: Vec<ContactManifold>,
 }
 
 pub(crate) struct Body {
@@ -410,6 +417,7 @@ pub(crate) struct Body {
     pub(crate) character_controller: bool,
     pub(crate) linear_damping: f32,
     pub(crate) angular_damping: f32,
+    pub(crate) ccd: engine_scene::CcdMode,
     pub(crate) gravity_scale: f32,
     pub(crate) sleeping: bool,
     pub(crate) sleep_time: f32,
@@ -426,9 +434,30 @@ pub(crate) struct Body {
     interpolation_start: Pose,
     /// Поза или коллайдер менялись с последнего `refresh_pairs`.
     pending_refresh: bool,
+    /// Dynamic-тело удержано над ожидающей областью: весь подшаг оно ведёт себя как static, а
+    /// `linear_velocity` и `angular_velocity` хранят скорость, с которой оно продолжит движение.
+    pub(crate) held: bool,
 }
 
 impl Body {
+    /// Dynamic-тело, которое двигает солвер: удержанное ведёт себя как static.
+    pub(crate) fn is_movable(&self) -> bool {
+        self.kind == BodyKind::Dynamic && !self.held
+    }
+
+    /// Обратная масса для солвера и позиционной коррекции.
+    pub(crate) fn solver_inverse_mass(&self) -> f32 {
+        if self.held { 0.0 } else { self.inverse_mass }
+    }
+
+    pub(crate) fn solver_inverse_inertia_world(&self) -> Mat3 {
+        if self.held {
+            Mat3::ZERO
+        } else {
+            self.inverse_inertia_world()
+        }
+    }
+
     pub(crate) fn mark_pose_changed(&mut self) {
         self.aabb = None;
         self.pose_reported = true;
@@ -450,7 +479,7 @@ impl Body {
             return true;
         }
         match self.kind {
-            BodyKind::Dynamic => self.pending_refresh || !self.sleeping,
+            BodyKind::Dynamic => self.pending_refresh || !(self.sleeping || self.held),
             BodyKind::Kinematic => {
                 self.pending_refresh || self.kinematic_target.is_some() || is_moving_kinematic(self)
             }
@@ -498,7 +527,7 @@ impl Body {
     }
 
     fn integrate_velocity(&mut self, gravity: Vec3, dt: f32) {
-        if self.kind != BodyKind::Dynamic || self.sleeping {
+        if !self.is_movable() || self.sleeping {
             return;
         }
         self.linear_velocity += gravity * (self.gravity_scale * dt);
@@ -507,9 +536,9 @@ impl Body {
     }
 
     /// Двигает позу по скорости, уже решённой солвером; вызывается после контактов.
-    fn integrate_position(&mut self, dt: f32) {
-        if self.kind != BodyKind::Dynamic || self.sleeping {
-            return;
+    fn predicted_pose(&self, dt: f32) -> Pose {
+        if self.kind == BodyKind::Static || self.held || self.sleeping || dt == 0. {
+            return self.pose;
         }
         let center = self.center_of_mass_world() + self.linear_velocity * dt;
         let angular_speed = self.angular_velocity.length();
@@ -520,10 +549,16 @@ impl Body {
         } else {
             self.pose.rotation
         };
-        self.pose = Pose {
+        Pose {
             position: center - rotation * self.center_of_mass_local,
             rotation,
-        };
+        }
+    }
+    fn integrate_position(&mut self, dt: f32) {
+        if self.kind == BodyKind::Static || self.held || self.sleeping || dt == 0. {
+            return;
+        }
+        self.pose = self.predicted_pose(dt);
         self.mark_pose_changed();
     }
 
@@ -597,6 +632,8 @@ pub struct PhysicsWorld {
     /// BVH static-коллайдеров последнего снимка запросов; `query_snapshot` переиспользует его,
     /// пока static-коллайдеры не менялись. `Mutex`, потому что снимок строится по `&self`.
     query_static_tree: Mutex<Option<Arc<ColliderTree>>>,
+    /// Чанки тирейна, тела которых ещё не вставлены.
+    pending_regions: PendingRegions,
     solver_threads: NonZeroUsize,
     #[cfg(test)]
     test_parallel_min_constraints: usize,
@@ -628,6 +665,7 @@ impl PhysicsWorld {
             broadphase_degraded: false,
             collision_matrix: [u32::MAX; PHYSICS_LAYER_COUNT],
             query_static_tree: Mutex::new(None),
+            pending_regions: PendingRegions::default(),
             solver_threads: default_solver_threads(),
             #[cfg(test)]
             test_parallel_min_constraints: crate::solver::PARALLEL_MIN_CONSTRAINTS,
@@ -650,6 +688,11 @@ impl PhysicsWorld {
     /// Задаёт маски слоёв до вставки тел; пары, запрещённые матрицей, не создаются.
     pub fn set_collision_matrix(&mut self, masks: [u32; PHYSICS_LAYER_COUNT]) {
         self.collision_matrix = masks;
+    }
+
+    /// Заменяет ожидающие области тирейна. Удержание тел пересчитывается в начале подшага.
+    pub fn set_pending_regions(&mut self, regions: PendingRegions) {
+        self.pending_regions = regions;
     }
 
     pub fn insert_body(&mut self, desc: BodyDesc) -> Result<BodyHandle, PhysicsWorldError> {
@@ -684,6 +727,7 @@ impl PhysicsWorld {
                 angular_velocity: Vec3::ZERO,
                 linear_damping: desc.linear_damping,
                 angular_damping: desc.angular_damping,
+                ccd: desc.ccd,
                 gravity_scale: desc.gravity_scale,
                 layer: desc.layer,
                 mass: desc.mass,
@@ -695,6 +739,7 @@ impl PhysicsWorld {
                 pose_reported: true,
                 interpolation_start: pose,
                 pending_refresh: true,
+                held: false,
             },
         );
         self.next_body_id = self.next_body_id.max(handle.0.saturating_add(1));
@@ -912,6 +957,7 @@ impl PhysicsWorld {
             trigger_pairs,
             self.gravity,
             self.collision_matrix,
+            self.pending_regions.clone(),
             cached_static.as_ref(),
         )?;
         *cached_static = Some(Arc::clone(snapshot.static_tree()));
@@ -930,6 +976,11 @@ impl PhysicsWorld {
         self.bodies.get(&handle).map(|body| body.sleeping)
     }
 
+    /// Удержано ли dynamic-тело над незагруженным чанком тирейна на последнем подшаге.
+    pub fn body_is_held(&self, handle: BodyHandle) -> Option<bool> {
+        self.bodies.get(&handle).map(|body| body.held)
+    }
+
     pub fn active_pair_count(&self) -> usize {
         self.active_pairs.len()
     }
@@ -943,11 +994,47 @@ impl PhysicsWorld {
         crate::island::build(
             self.bodies
                 .values()
-                .filter(|body| body.kind == BodyKind::Dynamic)
+                .filter(|body| body.is_movable())
                 .map(|body| body.handle),
             &self.active_pairs,
             &self.joints,
         )
+    }
+
+    /// Решает, какие dynamic-тела удержаны на этом подшаге: AABB тела, растянутый на перемещение
+    /// подшага, пересекает ожидающую область. Освобождённое тело просыпается с сохранённой
+    /// скоростью, его пары пересчитываются, а накопленные импульсы контактов сбрасываются.
+    fn update_held_bodies(&mut self, dt: f32) -> Result<(), PhysicsWorldError> {
+        let mut released = Vec::new();
+        for body in self.bodies.values_mut() {
+            if !body.held && self.pending_regions.is_empty() {
+                continue;
+            }
+            let held = body.kind == BodyKind::Dynamic
+                && body.collider.enabled
+                && !self.pending_regions.is_empty()
+                && {
+                    let aabb = match body.aabb {
+                        Some(aabb) => aabb,
+                        None => body.collider_aabb()?,
+                    };
+                    let velocity = body.linear_velocity + self.gravity * (body.gravity_scale * dt);
+                    self.pending_regions.overlaps(swept(aabb, velocity * dt))
+                };
+            if body.held && !held {
+                released.push(body.handle);
+            }
+            body.held = held;
+        }
+        for handle in released {
+            if let Some(body) = self.bodies.get_mut(&handle) {
+                body.pending_refresh = true;
+            }
+            self.manifolds.remove_body(handle.0);
+            self.wake_neighbors(handle);
+            self.wake_body(handle);
+        }
+        Ok(())
     }
 
     fn step_substep(
@@ -957,15 +1044,51 @@ impl PhysicsWorld {
     ) -> Result<Vec<PhysicsEvent>, PhysicsWorldError> {
         // Semi-implicit порядок: скорости, контакты и импульсы, затем позы, затем позиционная
         // коррекция. Покоящееся тело не проседает на g·dt² до решения контактов.
+        self.update_held_bodies(dt)?;
+        let mut targets = Vec::new();
         for body in self.bodies.values_mut() {
             body.integrate_velocity(self.gravity, dt);
-            body.advance_kinematic(dt, remaining_substeps);
+            if body.kind == BodyKind::Kinematic {
+                let start = body.pose;
+                body.advance_kinematic(dt, remaining_substeps);
+                if body.pose != start {
+                    targets.push((body.handle, body.pose));
+                    body.pose = start;
+                }
+            }
         }
         let mut events = self.refresh_pairs()?;
-        if !self.bodies.values().any(is_awake_dynamic) {
+        if targets.is_empty() && !self.bodies.values().any(is_awake_dynamic) {
             return Ok(events);
         }
         let islands = self.islands_for_step();
+        self.solve_islands(dt, &islands, true, &mut events);
+        let mut budget = self.broad.comparison_limit;
+        let stopped = self.advance_ccd(dt, &mut events, &mut budget)?;
+        if !targets.is_empty() {
+            for (handle, target) in targets {
+                if stopped.contains(&handle) {
+                    continue;
+                }
+                let body = self.bodies.get_mut(&handle).unwrap();
+                body.pose = target;
+                body.mark_pose_changed();
+            }
+            events.extend(self.refresh_at(Some((&mut budget, &BTreeMap::new())))?);
+        }
+        crate::solver::correct_positions(&mut self.bodies, &self.active_pairs);
+        self.correct_joints();
+        self.update_sleep(dt, &self.islands_for_step());
+        Ok(events)
+    }
+
+    fn solve_islands(
+        &mut self,
+        dt: f32,
+        islands: &[crate::island::Island],
+        warm: bool,
+        events: &mut Vec<PhysicsEvent>,
+    ) {
         #[cfg(test)]
         let parallel_min_constraints = self.test_parallel_min_constraints;
         #[cfg(not(test))]
@@ -978,9 +1101,10 @@ impl PhysicsWorld {
                 joints: &mut self.joints,
             },
             dt,
-            &islands,
+            islands,
             self.solver_threads,
             parallel_min_constraints,
+            warm,
         );
         #[cfg(test)]
         if ran_parallel {
@@ -989,79 +1113,7 @@ impl PhysicsWorld {
         #[cfg(not(test))]
         let _ = ran_parallel;
         events.extend(self.break_joints(dt));
-        let fast_bodies = self.fast_bodies(dt);
-        for body in self.bodies.values_mut() {
-            body.integrate_position(dt);
-        }
-        self.sweep_fast_bodies(fast_bodies);
-        crate::solver::correct_positions(&mut self.bodies, &self.active_pairs);
-        self.correct_joints();
-        self.update_sleep(dt, &islands);
-        Ok(events)
     }
-
-    /// Бодрствующие dynamic-тела, которые за подшаг `dt` сместятся дальше порога CCD, и позы их
-    /// коллайдеров до интегрирования.
-    fn fast_bodies(&self, dt: f32) -> Vec<(BodyHandle, Pose)> {
-        self.bodies
-            .values()
-            .filter(|body| {
-                body.kind == BodyKind::Dynamic
-                    && !body.sleeping
-                    && body.collider.enabled
-                    && !body.collider.trigger
-            })
-            .filter(|body| {
-                let Ok(local) = body.collider.shape.aabb(Pose::IDENTITY) else {
-                    return false;
-                };
-                let threshold = CCD_MOTION_FRACTION * 0.5 * (local.max - local.min).min_element();
-                body.linear_velocity.length() * dt > threshold
-            })
-            .map(|body| (body.handle, body.collider_pose()))
-            .collect()
-    }
-
-    /// CCD быстрых тел: перенос коллайдера от позы до интегрирования к новой проверяется броском
-    /// против включённых static и kinematic не-триггеров, разрешённых матрицей слоёв. При попадании
-    /// тело останавливается чуть внутри препятствия; скорость не меняется, а контакт, события и
-    /// отскок даёт следующий подшаг. Препятствия, с которыми у тела уже есть пара, пропускаются:
-    /// контакт с ними решает солвер, а бросок вдоль опоры иначе остановил бы скольжение.
-    /// Численный сбой броска не фатален и считается в `skipped_pairs`.
-    fn sweep_fast_bodies(&mut self, fast_bodies: Vec<(BodyHandle, Pose)>) {
-        if fast_bodies.is_empty() {
-            return;
-        }
-        // Пары соединённых тел без столкновений нет среди активных, поэтому партнёр исключается явно.
-        let filtered = self.joint_filtered_pairs();
-        for (handle, start) in fast_bodies {
-            let Some(body) = self.bodies.get(&handle) else {
-                continue;
-            };
-            let end = body.collider_pose();
-            let displacement = end.position - start.position;
-            let closest = self.closest_obstacle(handle, start, end, |other| {
-                let key = PairKey::new(handle.0, other.handle.0);
-                (!self.active_pairs.contains_key(&key) && !filtered.contains(&key))
-                    .then_some(Vec3::ZERO)
-            });
-            let (closest, skipped) = closest;
-            self.skipped_pairs += skipped;
-            let Some((fraction, normal)) = closest else {
-                continue;
-            };
-            let collider_position = start.position
-                + displacement * fraction
-                + normal * (CCD_SKIN + 0.5 * POSITIONAL_SLOP);
-            let body = self
-                .bodies
-                .get_mut(&handle)
-                .expect("fast body is still present");
-            body.pose.position = collider_position - end.rotation * body.collider.offset;
-            body.mark_pose_changed();
-        }
-    }
-
     /// Ближайшее касание при переносе коллайдера тела из `start` в `end` (с поворотом `end`):
     /// доля переноса и нормаль в препятствие. Препятствия — включённые static и kinematic
     /// не-триггеры, разрешённые матрицей слоёв; `start_offset` исключает препятствие (`None`) или
@@ -1079,7 +1131,7 @@ impl PhysicsWorld {
         let shape = &body.collider.shape;
         let displacement = end.position - start.position;
         for other in self.bodies.values() {
-            let obstacle = matches!(other.kind, BodyKind::Static | BodyKind::Kinematic)
+            let obstacle = !other.is_movable()
                 && other.collider.enabled
                 && !other.collider.trigger
                 && layers_collide(&self.collision_matrix, body.layer, other.layer);
@@ -1174,7 +1226,7 @@ impl PhysicsWorld {
             let fixed = self
                 .bodies
                 .get(&other)
-                .is_some_and(|other| other.kind != BodyKind::Dynamic);
+                .is_some_and(|other| !other.is_movable());
             if let Some(manifold) = pair.manifold.as_ref().filter(|_| fixed) {
                 let depth = manifold
                     .contacts
@@ -1243,6 +1295,7 @@ impl PhysicsWorld {
         let mut changed = Vec::new();
         for body in self.bodies.values() {
             let stationary_blocker = body.kind == BodyKind::Static
+                || body.held
                 || (body.kind == BodyKind::Kinematic && !is_moving_kinematic(body));
             if stationary_blocker
                 && !body.collider.trigger
@@ -1271,6 +1324,12 @@ impl PhysicsWorld {
     }
 
     fn refresh_pairs(&mut self) -> Result<Vec<PhysicsEvent>, PhysicsWorldError> {
+        self.refresh_at(None)
+    }
+    fn refresh_at(
+        &mut self,
+        impact: Option<(&mut usize, &BTreeMap<PairKey, Vec<ContactManifold>>)>,
+    ) -> Result<Vec<PhysicsEvent>, PhysicsWorldError> {
         self.wake_sleepers_under_changed_statics()?;
         let mut proxies = Vec::new();
         let mut items = Vec::new();
@@ -1293,7 +1352,7 @@ impl PhysicsWorld {
             }
             items.push(BroadItem {
                 key: body.handle.0,
-                bounds: aabb,
+                bounds: expand_aabb(aabb, CCD_SKIN)?,
                 paired: is_paired,
             });
             proxies.push((
@@ -1309,7 +1368,17 @@ impl PhysicsWorld {
         }
         // Неактивные тела не двигались и не менялись, поэтому их пары переносятся как есть.
         // Пары с активным телом пересчитываются broadphase и narrowphase.
-        let output = self.broad.update(&items)?;
+        let limit = self.broad.comparison_limit;
+        if let Some((budget, _)) = &impact {
+            self.broad.comparison_limit = **budget;
+        }
+        let output = self.broad.update(&items);
+        self.broad.comparison_limit = limit;
+        let output = output?;
+        let hits = impact.map(|(budget, hits)| {
+            *budget -= output.comparisons;
+            hits
+        });
         self.note_broadphase(&output, items.len());
         let mut current = BTreeMap::new();
         for (key, pair) in &self.active_pairs {
@@ -1334,6 +1403,10 @@ impl PhysicsWorld {
                     continue;
                 };
                 if !output.pair_compared(first, second) {
+                    if hits.is_some() {
+                        current.insert(*key, self.active_pairs[key].clone());
+                        continue;
+                    }
                     recheck.push(CandidatePair { first, second });
                 }
             }
@@ -1370,9 +1443,33 @@ impl PhysicsWorld {
             if filtered.contains(&key) {
                 continue;
             }
+            if hits.is_some_and(|hits| hits.contains_key(&key)) {
+                continue;
+            }
             let outcome = collide(&collider_a.shape, *pose_a, &collider_b.shape, *pose_b);
             let mut manifold = match outcome {
                 Ok(Some(manifold)) => manifold,
+                Ok(None)
+                    if pair_kind == PairKind::Collision
+                        && self.active_pairs.get(&key).is_some_and(|p| {
+                            p.manifold.as_ref().is_some_and(|m| {
+                                m.contacts.iter().any(|c| {
+                                    c.penetration == 0.
+                                        && c.point_a.distance_squared(c.point_b) > 0.
+                                })
+                            })
+                        }) =>
+                {
+                    match ccd::near_contact(&self.bodies[handle_a], &self.bodies[handle_b]) {
+                        Ok(Some(m)) => m,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            self.skipped_pairs += 1;
+                            current.insert(key, self.active_pairs[&key].clone());
+                            continue;
+                        }
+                    }
+                }
                 Ok(None) => continue,
                 Err(error) if error.is_numeric_limit() => {
                     // Пара не решается на этом шаге; существование пары сохраняется как было.
@@ -1391,6 +1488,7 @@ impl PhysicsWorld {
                     key,
                     ActivePair {
                         kind: pair_kind,
+                        additional: vec![],
                         manifold: Some(manifold),
                     },
                 );
@@ -1399,7 +1497,29 @@ impl PhysicsWorld {
                     key,
                     ActivePair {
                         kind: pair_kind,
+                        additional: vec![],
                         manifold: None,
+                    },
+                );
+            }
+        }
+        if let Some(hits) = hits {
+            for (&key, contact) in hits {
+                let a = BodyHandle(key.first);
+                let b = BodyHandle(key.second);
+                self.wake_contact_pair(a, b);
+                let manifold = self.manifolds.update(
+                    key,
+                    self.bodies[&a].collider_pose(),
+                    self.bodies[&b].collider_pose(),
+                    contact[0].clone(),
+                )?;
+                current.insert(
+                    key,
+                    ActivePair {
+                        kind: PairKind::Collision,
+                        additional: contact[1..].to_vec(),
+                        manifold: Some(manifold),
                     },
                 );
             }
@@ -1443,11 +1563,11 @@ impl PhysicsWorld {
         let dynamic_awake_a = self
             .bodies
             .get(&first)
-            .is_some_and(|body| body.kind == BodyKind::Dynamic && !body.sleeping);
+            .is_some_and(|body| body.is_movable() && !body.sleeping);
         let dynamic_awake_b = self
             .bodies
             .get(&second)
-            .is_some_and(|body| body.kind == BodyKind::Dynamic && !body.sleeping);
+            .is_some_and(|body| body.is_movable() && !body.sleeping);
         let dynamic_sleeping_a = self
             .bodies
             .get(&first)
@@ -1469,7 +1589,7 @@ impl PhysicsWorld {
         let is_dynamic = |handle: BodyHandle| {
             self.bodies
                 .get(&handle)
-                .is_some_and(|body| body.kind == BodyKind::Dynamic)
+                .is_some_and(|body| body.is_movable())
         };
         let mut graph: BTreeMap<BodyHandle, Vec<BodyHandle>> = BTreeMap::new();
         for (key, pair) in &self.active_pairs {
@@ -1598,6 +1718,10 @@ impl PhysicsWorld {
                 if !impulse.is_finite() {
                     return Err(PhysicsWorldError::InvalidBody);
                 }
+                // Постоянная сила за время удержания накопила бы огромную скорость.
+                if body.held {
+                    return Ok(());
+                }
                 self.wake_body(handle);
                 let body = self.bodies.get_mut(&handle).expect("body was checked");
                 body.apply_impulse(point, impulse);
@@ -1691,6 +1815,7 @@ impl PhysicsWorld {
                 mass,
                 linear_damping,
                 angular_damping,
+                ccd,
                 gravity_scale,
                 lock_rotation,
                 ..
@@ -1729,6 +1854,17 @@ impl PhysicsWorld {
                 }
                 let (inverse_mass, center_of_mass_local, inverse_inertia_local) =
                     mass_terms(kind, &body.collider, mass, lock_rotation)?;
+                if body.ccd != ccd
+                    && body.kind == kind
+                    && body.mass == mass
+                    && body.lock_rotation == lock_rotation
+                    && body.linear_damping == linear_damping
+                    && body.angular_damping == angular_damping
+                    && body.gravity_scale == gravity_scale
+                {
+                    self.bodies.get_mut(&handle).expect("body was checked").ccd = ccd;
+                    return Ok(());
+                }
                 self.wake_neighbors(handle);
                 self.wake_body(handle);
                 let body = self.bodies.get_mut(&handle).expect("body was checked");
@@ -1737,6 +1873,7 @@ impl PhysicsWorld {
                 body.lock_rotation = lock_rotation;
                 body.linear_damping = linear_damping;
                 body.angular_damping = angular_damping;
+                body.ccd = ccd;
                 body.gravity_scale = gravity_scale;
                 body.inverse_mass = inverse_mass;
                 body.center_of_mass_local = center_of_mass_local;
@@ -1765,7 +1902,7 @@ impl PhysicsWorld {
     /// kinematic и не соединено с ним, а в острове нет шарнира с работающим мотором.
     fn update_sleep(&mut self, dt: f32, islands: &[crate::island::Island]) {
         for body in self.bodies.values_mut() {
-            if body.kind != BodyKind::Dynamic || body.sleeping {
+            if !body.is_movable() || body.sleeping {
                 continue;
             }
             if body.linear_velocity.length_squared() <= SLEEP_LINEAR_SPEED.powi(2)
@@ -1832,7 +1969,7 @@ impl PhysicsWorld {
 }
 
 fn is_awake_dynamic(body: &Body) -> bool {
-    body.kind == BodyKind::Dynamic && !body.sleeping
+    body.is_movable() && !body.sleeping
 }
 
 fn is_moving_kinematic(body: &Body) -> bool {
@@ -1872,13 +2009,12 @@ pub struct StepResult {
     /// отрезке последнего подшага.
     pub interpolation_alpha: f32,
     pub events: Vec<PhysicsEvent>,
-    /// Pairs whose narrowphase hit a numeric limit during this step and were kept unresolved.
+    /// Geometry failures and CCD impact groups left unresolved at the iteration limit.
     pub skipped_pairs: usize,
     /// Collider and body-property commands the solver rejected (their bodies kept old values) and
     /// rejected joint insertions.
     pub skipped_commands: usize,
-    /// Refresh'и пар в этом вызове, где broadphase остановился на пределе сравнений. Новые пары
-    /// в хвосте sweep появляются позже, а прежние проверяются narrowphase заново.
+    /// Broadphase passes truncated by the comparison limit, including CCD sweeps.
     pub broadphase_truncated: usize,
 }
 
@@ -2047,6 +2183,7 @@ impl StepDriver {
                     Err(PhysicsWorldError::UnknownBody(_)) => {}
                     Err(error) => return Err(error),
                 },
+                BodyChange::PendingRegions(regions) => self.world.set_pending_regions(regions),
             }
         }
         let mut skipped_commands = 0;
@@ -4332,12 +4469,372 @@ mod tests {
     }
 
     #[test]
+    fn ccd_cut_holds_a_projectile_at_the_last_verified_pose() {
+        let (mut driver, bullet) = bullet_world(thin_box_wall());
+        let world = driver.world_mut();
+        let start = world.body_pose(bullet);
+        let mut free = BodyDesc::dynamic(
+            box_shape(0.1),
+            Pose::new(Vec3::Y * 50., Quat::IDENTITY).unwrap(),
+            1.,
+        );
+        free.ccd = engine_scene::CcdMode::Off;
+        let free = world.insert_body(free).unwrap();
+        world.bodies.get_mut(&free).unwrap().linear_velocity = Vec3::X * 30.;
+        let mut budget = 0;
+        let mut events = Vec::new();
+        assert!(
+            world
+                .advance_ccd(1. / 30., &mut events, &mut budget)
+                .unwrap()
+                .contains(&bullet)
+        );
+        assert!(events.is_empty());
+        assert_eq!(world.body_pose(bullet), start);
+        assert!((world.body_pose(free).unwrap().position.x - 1.).abs() < 1.0e-5);
+        assert_eq!(world.broadphase_truncations, 1);
+    }
+
+    #[test]
+    fn mesh_candidate_failure_holds_bullet_and_only_its_kinematic_target() {
+        let mesh = TriMesh::new(
+            vec![
+                Vec3::new(-2., -2., 0.),
+                Vec3::new(2., -2., 0.),
+                Vec3::new(0., 2., 0.),
+            ],
+            vec![[0, 1, 2]; crate::narrow::MAX_MESH_CANDIDATES + 1],
+        )
+        .unwrap();
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        let wall = world
+            .insert_body(BodyDesc::new(
+                BodyKind::Kinematic,
+                Pose::IDENTITY,
+                ColliderDesc::new(Shape::TriMesh(Arc::new(mesh))),
+            ))
+            .unwrap();
+        let free = world
+            .insert_body(BodyDesc::new(
+                BodyKind::Kinematic,
+                Pose::new(Vec3::X * 10., Quat::IDENTITY).unwrap(),
+                ColliderDesc::new(box_shape(0.1)),
+            ))
+            .unwrap();
+        let start = Pose::new(Vec3::Z, Quat::IDENTITY).unwrap();
+        let h = world
+            .insert_body(BodyDesc::dynamic(Shape::sphere(0.1).unwrap(), start, 1.))
+            .unwrap();
+        world.bodies.get_mut(&h).unwrap().linear_velocity = -Vec3::Z * 20.;
+        let target = Pose::new(Vec3::X * 11., Quat::IDENTITY).unwrap();
+        world.bodies.get_mut(&wall).unwrap().kinematic_target = Some(start);
+        world.bodies.get_mut(&free).unwrap().kinematic_target = Some(target);
+        // A separate projectile still reaches its verified impact. The first
+        // trajectory must remain blocked when the remaining time is swept.
+        let mut other_wall = thin_box_wall();
+        other_wall.pose.position = Vec3::X * 20.;
+        let other_wall = world.insert_body(other_wall).unwrap();
+        let other = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::sphere(0.1).unwrap(),
+                Pose::new(Vec3::new(20., 0., 1.), Quat::IDENTITY).unwrap(),
+                1.,
+            ))
+            .unwrap();
+        world.bodies.get_mut(&other).unwrap().linear_velocity = -Vec3::Z * 20.;
+        let events = world.step_fixed(0.1).unwrap();
+        assert_eq!(world.skipped_pairs, 1);
+        assert!(
+            matches!(events.as_slice(),[PhysicsEvent::CollisionEnter{first,second,..}] if *first==other_wall && *second==other),
+            "{events:?}"
+        );
+        assert!((world.body_pose(other).unwrap().position.z - 0.15).abs() < 0.01);
+        assert!(world.body_velocity(other).unwrap().z > -0.01);
+        assert_eq!(world.body_pose(h), Some(start));
+        assert_eq!(world.body_pose(wall), Some(Pose::IDENTITY));
+        assert_eq!(world.body_pose(free), Some(target));
+    }
+
+    #[test]
+    fn spinning_cube_can_slide_along_its_support() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        world.insert_body(floor_desc()).unwrap();
+        let mut desc = BodyDesc::dynamic(
+            box_shape(0.5),
+            Pose::new(Vec3::Y * 0.5, Quat::IDENTITY).unwrap(),
+            1.,
+        );
+        desc.angular_damping = 0.;
+        let cube = world.insert_body(desc).unwrap();
+        let body = world.bodies.get_mut(&cube).unwrap();
+        body.angular_velocity = Vec3::Y * 10.;
+        body.linear_velocity = Vec3::X * 5.;
+        let events = world.step_fixed(0.1).unwrap();
+        assert_eq!(collision_enters(&events), 1);
+        assert_eq!(world.skipped_pairs, 0);
+        let pose = world.body_pose(cube).unwrap();
+        assert!((pose.position.x - 0.5).abs() < 1.0e-5);
+        assert!(pose.rotation.dot(Quat::from_rotation_y(1.)).abs() > 0.99999);
+    }
+
+    #[test]
+    fn kinematic_final_refresh_preserves_unchecked_pairs_after_ccd_spends_budget() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        let at = |x| Pose::new(Vec3::X * x, Quat::IDENTITY).unwrap();
+        let mut sensor = BodyDesc::new(
+            BodyKind::Kinematic,
+            at(0.),
+            ColliderDesc::new(box_shape(0.1)),
+        );
+        sensor.collider.trigger = true;
+        let sensor = world.insert_body(sensor).unwrap();
+        let old = world
+            .insert_body(BodyDesc::static_collider(box_shape(0.1), at(0.)))
+            .unwrap();
+        world
+            .insert_body(BodyDesc::static_collider(box_shape(0.1), at(2.)))
+            .unwrap();
+        let mut gate = BodyDesc::static_collider(box_shape(0.1), at(10.5));
+        gate.collider.trigger = true;
+        world.insert_body(gate).unwrap();
+        let bullet = world
+            .insert_body(BodyDesc::dynamic(Shape::sphere(0.05).unwrap(), at(10.), 1.))
+            .unwrap();
+        world.refresh_pairs().unwrap();
+        world.bodies.get_mut(&sensor).unwrap().kinematic_target = Some(at(2.05));
+        world.bodies.get_mut(&bullet).unwrap().linear_velocity = Vec3::X * 10.;
+        world.broad.comparison_limit = 1;
+        let events = world.step_fixed(0.1).unwrap();
+        assert_eq!(world.broadphase_truncations, 1);
+        assert!(
+            world
+                .active_pairs
+                .contains_key(&super::PairKey::new(sensor.0, old.0))
+        );
+        assert!(!events.iter().any(|e|matches!(e,PhysicsEvent::TriggerExit{first,second} if *first==sensor || *second==sensor)));
+        world.broad.comparison_limit = MAX_BROADPHASE_COMPARISONS;
+        assert!(world.refresh_pairs().unwrap().iter().any(|e|matches!(e,PhysicsEvent::TriggerExit{first,second} if *first==sensor && *second==old)));
+    }
+
+    #[test]
+    fn simultaneous_mesh_corner_solves_both_normals() {
+        let mesh = TriMesh::new(
+            vec![
+                Vec3::new(-2., -2., 0.),
+                Vec3::new(2., -2., 0.),
+                Vec3::new(0., 2., 0.),
+                Vec3::new(0., -2., -2.),
+                Vec3::new(0., -2., 2.),
+                Vec3::new(0., 2., 0.),
+            ],
+            vec![[0, 1, 2], [3, 4, 5]],
+        )
+        .unwrap();
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        world
+            .insert_body(BodyDesc::static_collider(
+                Shape::TriMesh(Arc::new(mesh)),
+                Pose::IDENTITY,
+            ))
+            .unwrap();
+        let dir = Vec3::X + Vec3::Z;
+        let h = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::sphere(0.1).unwrap(),
+                Pose::new(dir, Quat::IDENTITY).unwrap(),
+                1.,
+            ))
+            .unwrap();
+        world.bodies.get_mut(&h).unwrap().linear_velocity = -dir * 20.;
+        let events = world.step_fixed(0.1).unwrap();
+        assert_eq!(collision_enters(&events), 1);
+        let velocity = world.body_velocity(h).unwrap();
+        assert!(velocity.x > -0.01 && velocity.z > -0.01, "{velocity:?}");
+        let pose = world.body_pose(h).unwrap();
+        assert!(pose.position.x > 0.09 && pose.position.z > 0.09);
+    }
+
+    #[test]
+    fn impact_cap_keeps_unrelated_trigger_transitions() {
+        let mut wall = thin_box_wall();
+        wall.collider.material = PhysicsMaterial::from_friction_restitution(0., 1.);
+        let (mut driver, bullet) = bullet_world(wall.clone());
+        let world = driver.world_mut();
+        wall.pose.position.z = 1.;
+        world.insert_body(wall).unwrap();
+        world.bodies.get_mut(&bullet).unwrap().linear_velocity = -Vec3::Z * 120.;
+        let mut gate = thin_box_wall();
+        gate.pose.position = Vec3::Y * 10.;
+        gate.collider.trigger = true;
+        world.insert_body(gate).unwrap();
+        let h = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::sphere(0.05).unwrap(),
+                Pose::new(Vec3::new(0., 10., 1.), Quat::IDENTITY).unwrap(),
+                1.,
+            ))
+            .unwrap();
+        world.bodies.get_mut(&h).unwrap().linear_velocity = -Vec3::Z * 12.;
+        let events = world.step_fixed(0.1).unwrap();
+        assert!(world.skipped_pairs > 0);
+        assert_eq!(
+            count_events(&events, |e| matches!(e, PhysicsEvent::TriggerEnter { .. })),
+            1
+        );
+        assert_eq!(
+            count_events(&events, |e| matches!(e, PhysicsEvent::TriggerExit { .. })),
+            1
+        );
+        assert!(world.body_pose(h).unwrap().position.z < -0.1);
+    }
+
+    #[test]
+    fn ccd_stops_in_the_impact_step_and_off_allows_discrete_motion() {
+        use engine_scene::CcdMode;
+        for mode in [CcdMode::Auto, CcdMode::On, CcdMode::Off] {
+            let (mut driver, bullet) = bullet_world(thin_box_wall());
+            driver.world_mut().bodies.get_mut(&bullet).unwrap().ccd = mode;
+            let events = driver.world_mut().step_fixed(1. / 30.).unwrap();
+            assert_eq!(collision_enters(&events), usize::from(mode != CcdMode::Off));
+            assert_eq!(
+                driver.world().body_velocity(bullet).unwrap().z > -1.,
+                mode != CcdMode::Off
+            );
+        }
+    }
+
+    #[test]
+    fn two_impacts_recompute_trigger_crossings_after_bounce() {
+        let mut wall = thin_box_wall();
+        wall.collider.material = PhysicsMaterial::from_friction_restitution(0., 1.);
+        let (mut driver, bullet) = bullet_world(wall.clone());
+        wall.pose.position.z = 1.;
+        driver.world_mut().insert_body(wall).unwrap();
+        let mut trigger = thin_box_wall();
+        trigger.collider.trigger = true;
+        trigger.pose.position.z = 0.4;
+        driver.world_mut().insert_body(trigger).unwrap();
+        let events = driver.world_mut().step_fixed(0.052).unwrap();
+        assert_eq!(collision_enters(&events), 2, "{events:?}");
+        assert_eq!(
+            count_events(&events, |e| matches!(e, PhysicsEvent::TriggerEnter { .. })),
+            2
+        );
+        assert_eq!(
+            count_events(&events, |e| matches!(e, PhysicsEvent::TriggerExit { .. })),
+            2
+        );
+        assert!(driver.world().body_velocity(bullet).unwrap().z < 0.);
+    }
+
+    #[test]
+    fn crossing_triggers_are_clipped_to_the_actual_path() {
+        let (mut driver, _) = bullet_world(thin_box_wall());
+        for z in [0.4, -0.15] {
+            let mut trigger = thin_box_wall();
+            trigger.pose.position.z = z;
+            trigger.collider.trigger = true;
+            driver.world_mut().insert_body(trigger).unwrap();
+        }
+        let events = driver.world_mut().step_fixed(1. / 30.).unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    PhysicsEvent::TriggerEnter { .. },
+                    PhysicsEvent::TriggerExit { .. },
+                    PhysicsEvent::CollisionEnter { .. }
+                ]
+            ),
+            "{events:?}"
+        );
+        assert!(
+            driver
+                .world_mut()
+                .step_fixed(1. / 30.)
+                .unwrap()
+                .iter()
+                .all(|e| !matches!(
+                    e,
+                    PhysicsEvent::TriggerEnter { .. } | PhysicsEvent::TriggerExit { .. }
+                ))
+        );
+    }
+
+    #[test]
+    fn rotating_rod_hits_with_clear_start_and_end() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        let rod = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::cuboid(Vec3::new(1., 0.03, 0.03)).unwrap(),
+                Pose::IDENTITY,
+                1.,
+            ))
+            .unwrap();
+        let mut target = BodyDesc::static_collider(
+            Shape::sphere(0.06).unwrap(),
+            Pose::new(Vec3::Y * 0.8, Quat::IDENTITY).unwrap(),
+        );
+        target.collider.trigger = true;
+        world.insert_body(target).unwrap();
+        world.bodies.get_mut(&rod).unwrap().angular_velocity =
+            Vec3::Z * std::f32::consts::TAU * 10.;
+        let events = world.step_fixed(0.1).unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    PhysicsEvent::TriggerEnter { .. },
+                    PhysicsEvent::TriggerExit { .. },
+                    PhysicsEvent::TriggerEnter { .. },
+                    PhysicsEvent::TriggerExit { .. }
+                ]
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
     fn fast_bullet_stops_at_thin_box_wall_with_one_collision_enter() {
         let (mut driver, bullet) = bullet_world(thin_box_wall());
         let events = run_steps(&mut driver, 30);
         let z = driver.world().body_pose(bullet).unwrap().position.z;
         assert!(z > 0.0, "bullet tunneled to z = {z}");
         assert_eq!(collision_enters(&events), 1);
+    }
+
+    #[test]
+    fn sliding_on_one_triangle_does_not_hide_a_wall_in_the_same_mesh() {
+        let mesh = TriMesh::new(
+            vec![
+                Vec3::new(-2., 0., -2.),
+                Vec3::new(2., 0., -2.),
+                Vec3::new(0., 0., 3.),
+                Vec3::new(-2., -1., 0.),
+                Vec3::new(2., -1., 0.),
+                Vec3::new(0., 3., 0.),
+            ],
+            vec![[0, 1, 2], [3, 4, 5]],
+        )
+        .unwrap();
+        let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+        world
+            .insert_body(BodyDesc::static_collider(
+                Shape::TriMesh(Arc::new(mesh)),
+                Pose::IDENTITY,
+            ))
+            .unwrap();
+        let ball = world
+            .insert_body(BodyDesc::dynamic(
+                Shape::sphere(0.1).unwrap(),
+                Pose::new(Vec3::new(0., 0.1, 1.), Quat::IDENTITY).unwrap(),
+                1.,
+            ))
+            .unwrap();
+        world.bodies.get_mut(&ball).unwrap().linear_velocity = -Vec3::Z * 20.;
+        world.step_fixed(0.1).unwrap();
+        let z = world.body_pose(ball).unwrap().position.z;
+        assert!((0.09..0.12).contains(&z), "{z}");
     }
 
     #[test]
@@ -4538,6 +5035,7 @@ mod script_physics_tests {
             mass,
             linear_damping: 0.0,
             angular_damping: 0.0,
+            ccd: Default::default(),
             gravity_scale: 1.0,
             lock_rotation: false,
         }
@@ -4699,6 +5197,7 @@ mod script_physics_tests {
                     mass: 1.0e-39,
                     linear_damping: 0.0,
                     angular_damping: 0.0,
+                    ccd: Default::default(),
                     gravity_scale: 1.0,
                     lock_rotation: false,
                 }],
@@ -4940,6 +5439,128 @@ mod parallel_solver_tests {
         world.test_parallel_min_constraints = threshold;
     }
 
+    #[test]
+    fn approaching_dynamic_spheres_use_relative_motion_and_stable_order() {
+        use engine_scene::CcdMode;
+        let simulate = |threads| {
+            let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+            configure(&mut world, threads, 0);
+            for y in [0., 2.] {
+                for sign in [-1., 1.] {
+                    let mut body = BodyDesc::dynamic(
+                        Shape::sphere(0.1).unwrap(),
+                        Pose::new(Vec3::new(sign, y, 0.), Quat::IDENTITY).unwrap(),
+                        1.,
+                    );
+                    if sign > 0. {
+                        body.ccd = CcdMode::Off;
+                    }
+                    let h = world.insert_body(body).unwrap();
+                    world.bodies.get_mut(&h).unwrap().linear_velocity = Vec3::X * (-sign * 20.);
+                }
+            }
+            let events = world.step_fixed(0.1).unwrap();
+            assert_eq!(events.len(), 2);
+            for b in world.bodies.values() {
+                assert!((b.pose.position.x.abs() - 0.1).abs() < 0.002);
+            }
+            if threads > 1 {
+                assert!(world.parallel_solver_runs > 0);
+            }
+            (world, events)
+        };
+        let (reference, events) = simulate(1);
+        for threads in [1, 2, 4, 7, 4] {
+            let (candidate, actual) = simulate(threads);
+            assert_world_bits(&reference, &candidate);
+            assert_events_bits(&events, &actual);
+        }
+    }
+
+    #[test]
+    fn ccd_break_motor_and_sleeping_stack_match_bitwise() {
+        use crate::{HingeMotor, JointKind};
+        let run = |threads| {
+            let (mut driver, stack) = sleeping_stack(threads, 0);
+            for _ in 0..300 {
+                driver.advance_step(driver.fixed_dt(), []).unwrap();
+            }
+            let world = driver.world_mut();
+            assert!(stack.iter().all(|h| world.bodies[h].sleeping));
+            let sleeping = body_motion(world, &stack);
+            let impulses = manifold_impulses_for_bodies(world, &stack);
+            let pose = |x| Pose::new(Vec3::new(x, 10., 0.), Quat::IDENTITY).unwrap();
+            let mut ball = |x| {
+                world
+                    .insert_body(BodyDesc::dynamic(Shape::sphere(0.25).unwrap(), pose(x), 1.))
+                    .unwrap()
+            };
+            let lead = ball(-1.);
+            let tail = ball(-2.);
+            let wheel = ball(5.);
+            let mut fixed = JointDesc::from_poses(
+                JointKind::Fixed,
+                (lead, pose(-1.)),
+                Some((tail, pose(-2.))),
+                -Vec3::X * 0.5,
+                Vec3::Y,
+            );
+            fixed.break_force = Some(1.);
+            world.insert_joint(JointHandle(1), fixed).unwrap();
+            let motor = JointKind::Hinge {
+                limits: None,
+                motor: Some(HingeMotor {
+                    speed: 5.,
+                    max_torque: 0.1,
+                }),
+            };
+            world
+                .insert_joint(
+                    JointHandle(2),
+                    JointDesc::from_poses(motor, (wheel, pose(5.)), None, Vec3::ZERO, Vec3::Y),
+                )
+                .unwrap();
+            world
+                .insert_body(BodyDesc::static_collider(
+                    Shape::cuboid(Vec3::new(0.01, 2., 2.)).unwrap(),
+                    pose(0.),
+                ))
+                .unwrap();
+            for h in [lead, tail] {
+                world.bodies.get_mut(&h).unwrap().linear_velocity = Vec3::X * 100.;
+            }
+            world.parallel_solver_runs = 0;
+            let events = world.step_fixed(1. / 60.).unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, PhysicsEvent::JointBreak { .. }))
+                    .count(),
+                1
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, PhysicsEvent::CollisionEnter { .. }))
+            );
+            if threads > 1 {
+                assert!(world.parallel_solver_runs > 0);
+            }
+            assert_body_motion_bits(world, &sleeping);
+            assert_eq!(impulses, manifold_impulses_for_bodies(world, &stack));
+            let motor_bits = world.joint_impulses(JointHandle(2)).bits();
+            assert_ne!(motor_bits[6], 0);
+            (driver, events, motor_bits)
+        };
+        let (reference, events, motor) = run(1);
+        for threads in [1, 2, 4, 7, 4] {
+            let (candidate, actual, impulse) = run(threads);
+            assert_world_bits(reference.world(), candidate.world());
+            assert_events_bits(&events, &actual);
+            assert_eq!(motor, impulse);
+        }
+    }
+
     fn bits3(value: Vec3) -> [u32; 3] {
         value.to_array().map(f32::to_bits)
     }
@@ -5004,6 +5625,25 @@ mod parallel_solver_tests {
                         second: second_b,
                     },
                 ) => assert_eq!((first_a, first_b), (second_a, second_b)),
+                (
+                    PhysicsEvent::JointBreak {
+                        joint: a,
+                        body: b,
+                        connected: c,
+                        force: f,
+                        torque: t,
+                    },
+                    PhysicsEvent::JointBreak {
+                        joint: x,
+                        body: y,
+                        connected: z,
+                        force: g,
+                        torque: u,
+                    },
+                ) => assert_eq!(
+                    (a, b, c, f.to_bits(), t.to_bits()),
+                    (x, y, z, g.to_bits(), u.to_bits())
+                ),
                 _ => panic!("event kinds differ: {first:?} != {second:?}"),
             }
         }
@@ -5681,11 +6321,13 @@ mod parallel_solver_tests {
                 1.0,
             ))
             .unwrap();
-        let kinematic = world
-            .insert_body(BodyDesc::new(
-                BodyKind::Kinematic,
-                Pose::new(Vec3::new(-30.0, 0.0, 0.0), Quat::IDENTITY).unwrap(),
-                ColliderDesc::new(Shape::cuboid(Vec3::splat(0.5)).unwrap()),
+        // Wake the first sleeper during the initial contact pass. A swept kinematic
+        // target would reach it later, when CCD solves only the impacted island.
+        world
+            .insert_body(BodyDesc::dynamic(
+                Shape::cuboid(Vec3::splat(0.5)).unwrap(),
+                Pose::new(Vec3::new(-0.7, 0.0, 0.0), Quat::IDENTITY).unwrap(),
+                1.0,
             ))
             .unwrap();
         for x in [20.0, 20.8] {
@@ -5707,15 +6349,6 @@ mod parallel_solver_tests {
             body.angular_velocity = Vec3::ZERO;
             body.mark_pose_changed();
         }
-        world
-            .apply_command(
-                PhysicsCommand::KinematicTarget {
-                    body: kinematic,
-                    pose: Pose::new(Vec3::new(-0.7, 0.0, 0.0), Quat::IDENTITY).unwrap(),
-                },
-                1.0 / 60.0,
-            )
-            .unwrap();
         configure(&mut world, threads, threshold);
         (world, first, second)
     }
