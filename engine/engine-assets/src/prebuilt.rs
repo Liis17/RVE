@@ -150,6 +150,7 @@ pub(crate) fn encode(model: &PreparedModel) -> Result<Vec<u8>, String> {
 
 #[cfg(any(feature = "fbx", feature = "gltf", test))]
 fn encode_with_limit(model: &PreparedModel, limit: usize) -> Result<Vec<u8>, String> {
+    validate_lods(model)?;
     let mut writer = Writer::new(limit);
     writer.bytes(MAGIC)?;
     writer.u32(PREBUILT_MODEL_VERSION)?;
@@ -692,7 +693,7 @@ fn decode_keys<const N: usize>(reader: &mut Reader<'_>) -> Result<Vec<ModelKey<[
     Ok(keys)
 }
 
-fn validate(model: &PreparedModel) -> Result<(), String> {
+fn validate_lods(model: &PreparedModel) -> Result<(), String> {
     let base = model.meshes.as_deref().unwrap_or_default();
     let mut previous = base.iter().map(|m| m.indices.len()).sum::<usize>();
     let mut threshold = f32::INFINITY;
@@ -714,6 +715,11 @@ fn validate(model: &PreparedModel) -> Result<(), String> {
         threshold = lod.screen_size;
         previous = size;
     }
+    Ok(())
+}
+
+fn validate(model: &PreparedModel) -> Result<(), String> {
+    validate_lods(model)?;
     if let Some(meshes) = &model.meshes {
         if meshes.is_empty() {
             return Err("готовая модель не содержит частей".to_owned());
@@ -1193,6 +1199,8 @@ mod tests {
         let last = bytes.len() - 4;
         bytes[last..].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode(&bytes).is_err());
+        input.lods[0].parts[0][2] = u32::MAX;
+        assert!(encode(&input).is_err());
         input.lods[0].parts.clear();
         assert!(encode(&input).is_err());
     }
