@@ -15,7 +15,9 @@ use crate::document::{
     camera_from_matrix, light_direction_from_matrix, valid_ascii_name,
 };
 use crate::fog::VolumetricFogComponent;
-use crate::joint::{JointComponent, joint_bodies_problem, joint_problem};
+use crate::joint::{
+    CHARACTER_JOINT_PROBLEM, JointBody, JointComponent, joint_bodies_problem, joint_problem,
+};
 use crate::light::ShadowSettings;
 use crate::network::{NetworkIdentityComponent, NetworkTransformComponent};
 use crate::particles::ParticleEmitterComponent;
@@ -1332,13 +1334,12 @@ impl World {
             self.live_index_or_error(owner)?;
         }
         let body = |object: &WorldObject| {
-            object.collider.as_ref().map(|_| {
-                bodies.get(&object.handle).copied().unwrap_or_else(|| {
-                    object
-                        .rigid_body
-                        .map_or(RigidBodyKind::Static, |body| body.kind)
-                })
-            })
+            let kind = bodies.get(&object.handle).copied();
+            JointBody::new(
+                object.collider.is_some(),
+                object.character_controller.is_some(),
+                kind.or(object.rigid_body.map(|body| body.kind)),
+            )
         };
         for (index, object) in self.objects.iter().enumerate() {
             let pending = joints.get(&object.handle);
@@ -1432,6 +1433,17 @@ impl World {
                 index,
                 "character_controller требует положительные radius/height, slope в (0, 90) и остальные значения >= 0",
             ));
+        }
+        let id = &self.objects[index].id;
+        let jointed = self.objects[index].joint.is_some()
+            || self.objects.iter().any(|object| {
+                object
+                    .joint
+                    .as_ref()
+                    .is_some_and(|joint| joint.connected.as_ref() == Some(id))
+            });
+        if jointed {
+            return Err(self.component_error(index, CHARACTER_JOINT_PROBLEM));
         }
         Ok(())
     }

@@ -114,7 +114,11 @@ fn participants_need_bodies_and_one_of_them_must_be_dynamic() {
             "[[objects]]\nid = \"hero\"\n[objects.character_controller]\n{arm}{}",
             joint("hero")
         ),
-        "без collider",
+        "character_controller",
+    );
+    rejected(
+        "[[objects]]\nid = \"arm\"\n[objects.character_controller]\n[objects.joint]\n".to_owned(),
+        "character_controller",
     );
     // Dynamic телом может быть и второй участник.
     parse(&format!(
@@ -265,4 +269,30 @@ fn scene_replacement_rejects_a_persistent_joint_to_a_removed_object() {
     kept.replace_nonpersistent(next).unwrap();
     let arm = kept.handle("arm").unwrap();
     assert_eq!(kept.joint(arm).unwrap().connected.as_deref(), Some("base"));
+}
+
+#[test]
+fn a_character_cannot_become_a_participant_on_either_side() {
+    let mut world = world(&format!(
+        "{CAMERA}{}[[objects]]\nid = \"hero\"\n[objects.character_controller]\n",
+        body("arm", "dynamic", "")
+    ));
+    let (arm, hero) = (world.handle("arm").unwrap(), world.handle("hero").unwrap());
+    let joint = |connected: Option<&str>| JointComponent {
+        connected: connected.map(str::to_owned),
+        ..JointComponent::default()
+    };
+    for (owner, connected) in [(arm, Some("hero")), (hero, Some("arm")), (hero, None)] {
+        let error = world.set_joint(owner, Some(joint(connected))).unwrap_err();
+        assert!(error.message.contains("character_controller"), "{error}");
+        assert!(world.joint(owner).is_none());
+        // Вид тела из той же пачки правок не делает персонажа участником.
+        let error = world
+            .check_joints(
+                &HashMap::from([(owner, Some(joint(connected)))]),
+                &HashMap::from([(hero, RigidBodyKind::Dynamic)]),
+            )
+            .unwrap_err();
+        assert!(error.message.contains("character_controller"), "{error}");
+    }
 }

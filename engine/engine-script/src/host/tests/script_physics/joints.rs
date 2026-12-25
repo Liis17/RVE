@@ -554,3 +554,56 @@ return Script
     assert!(scene_loop.world.joint(a).is_some());
     assert_eq!(scene_loop.driver.world().joint_count(), 1);
 }
+
+#[test]
+fn a_character_is_rejected_as_owner_and_target_in_the_callback_that_edits_it() {
+    let script = r#"
+local Script = {}
+local done = false
+function Script:on_update()
+  if done or self.object.id ~= "base" then return end
+  done = true
+  local hero = rve.find("hero")
+  local controller = hero:get_controller()
+  controller.jump_height = 3
+  assert(hero:set_controller(controller))
+  rve.log("target " .. tostring((pcall(function() return self.object:set_joint({ connected = hero }) end))))
+  rve.log("owner " .. tostring((pcall(function() return hero:set_joint({ connected = self.object }) end))))
+  assert(self.object:get_joint() == nil and hero:get_joint() == nil)
+end
+return Script
+"#;
+    let scene = format!(
+        "{}[[objects]]\nid = \"hero\"\n[objects.transform]\nposition = [0.0, 5.0, 0.0]\n\
+[objects.character_controller]\n",
+        pair_scene("")
+    );
+    let mut scene_loop = Loop::new(&scene, &[("joint.lua", script)]);
+    assert_eq!(scene_loop.step(), ["target false", "owner false"]);
+    let hero = scene_loop.handle("hero");
+    let controller = scene_loop.world.object(hero).unwrap().character_controller;
+    assert_eq!(controller.unwrap().jump_height, 3.0);
+    assert_eq!(scene_loop.driver.world().joint_count(), 0);
+}
+
+#[test]
+fn a_spawned_character_does_not_replace_the_joint_of_its_owner() {
+    let script = r#"
+local Script = {}
+local done = false
+function Script:on_update()
+  if done or self.object.id ~= "base" then return end
+  done = true
+  assert(self.object:set_joint({ connected = rve.spawn("prefabs/link.rveprefab", { id = "link" }) }))
+end
+return Script
+"#;
+    let mut world = world(&pair_scene("[objects.joint]\nconnected = \"arm\"\n"));
+    let prefab = "[[objects]]\nid = \"root\"\n[objects.character_controller]\n";
+    let mut host = prefab_host(&world, script, Some(prefab));
+    host.update(&mut world, DT, ScriptTime::default());
+    let errors = host_errors(&mut host, ScriptEventLevel::Error);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let joint = world.joint(world.handle("base").unwrap()).unwrap();
+    assert_eq!(joint.connected.as_deref(), Some("arm"));
+}

@@ -10,7 +10,7 @@ use crate::asset_kind::AssetKind;
 use crate::audio::{AudioSourceComponent, validate_audio_source};
 use crate::audio_zone::{AudioZoneComponent, validate_audio_zone};
 use crate::fog::{VolumetricFogComponent, validate_volumetric_fog};
-use crate::joint::{JointComponent, joint_bodies_problem, joint_problem};
+use crate::joint::{JointBody, JointComponent, joint_bodies_problem, joint_problem};
 use crate::material_slots_serde;
 use crate::network::{
     NetworkIdentityComponent, NetworkTransformComponent, validate_network_object,
@@ -1843,11 +1843,11 @@ fn validate_joints(
 ) -> Result<(), SceneError> {
     let source = document.source_label();
     let body = |object: &SceneObject| {
-        object.collider.as_ref().map(|_| {
-            object
-                .rigid_body
-                .map_or(RigidBodyKind::Static, |body| body.kind)
-        })
+        JointBody::new(
+            object.collider.is_some(),
+            object.character_controller.is_some(),
+            object.rigid_body.map(|body| body.kind),
+        )
     };
     for object in &document.objects {
         let Some(joint) = &object.joint else {

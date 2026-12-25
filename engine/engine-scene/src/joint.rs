@@ -161,25 +161,49 @@ pub fn joint_problem(joint: &JointComponent) -> Option<&'static str> {
     None
 }
 
-/// Тело участника: `None` — у объекта нет коллайдера, поэтому тела тоже нет.
-pub(crate) type JointBody = Option<RigidBodyKind>;
+/// Участник соединения с точки зрения физики.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum JointBody {
+    /// У объекта нет коллайдера, поэтому тела тоже нет.
+    Missing,
+    /// Капсулу персонажа двигает контроллер: соединение не может её тянуть.
+    Character,
+    Body(RigidBodyKind),
+}
+
+impl JointBody {
+    pub(crate) fn new(collider: bool, character: bool, kind: Option<RigidBodyKind>) -> Self {
+        if character {
+            Self::Character
+        } else if collider {
+            Self::Body(kind.unwrap_or(RigidBodyKind::Static))
+        } else {
+            Self::Missing
+        }
+    }
+}
 
 /// Проверяет пару участников; `connected` — `None` для якоря мира.
 pub(crate) fn joint_bodies_problem(
     owner: JointBody,
     connected: Option<JointBody>,
 ) -> Option<&'static str> {
-    let Some(owner) = owner else {
+    if owner == JointBody::Character || connected == Some(JointBody::Character) {
+        return Some(CHARACTER_JOINT_PROBLEM);
+    }
+    if owner == JointBody::Missing {
         return Some("joint требует collider");
-    };
-    let connected = match connected {
-        Some(None) => return Some("joint.connected ссылается на объект без collider"),
-        Some(Some(kind)) => Some(kind),
-        None => None,
-    };
-    (owner != RigidBodyKind::Dynamic && connected != Some(RigidBodyKind::Dynamic))
+    }
+    if connected == Some(JointBody::Missing) {
+        return Some("joint.connected ссылается на объект без collider");
+    }
+    let dynamic = JointBody::Body(RigidBodyKind::Dynamic);
+    (owner != dynamic && connected != Some(dynamic))
         .then_some("joint требует хотя бы одно dynamic тело")
 }
+
+pub(crate) const CHARACTER_JOINT_PROBLEM: &str =
+    "character_controller не может участвовать в joint";
 
 #[cfg(test)]
 mod tests;
