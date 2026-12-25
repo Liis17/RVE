@@ -13,7 +13,7 @@ use engine_scene::{
     AcousticShapeRole, AnimationMarker, AntiAliasing, AudioGroup, AudioRolloff,
     AudioSourceComponent, AudioZoneComponent, AudioZoneRule, AudioZoneShape, CameraComponent,
     CharacterControllerComponent, ColliderComponent, ColliderShape, EnvironmentComponent,
-    HeavyScript, LAYER_COUNT, LodGroup, LodLevel, MAX_ACOUSTIC_PROBE_COUNT,
+    HeavyScript, LAYER_COUNT, LodGroup, LodLevel, LodMode, MAX_ACOUSTIC_PROBE_COUNT,
     MAX_ACOUSTIC_PROBE_EXTENT, MAX_ACOUSTIC_PROBE_HEIGHT, MAX_ACOUSTIC_PROBE_SPACING,
     MAX_ACOUSTIC_SHAPE_EXTENT, MAX_AUDIO_ZONE_BURST, MAX_AUDIO_ZONE_EXTENT, MAX_AUDIO_ZONE_HEIGHT,
     MAX_AUDIO_ZONE_MARGIN, MAX_AUDIO_ZONE_RATE_PER_MINUTE, MAX_AUDIO_ZONE_RULES, MAX_LOD_LEVELS,
@@ -1350,6 +1350,74 @@ fn merge_response(combined: &mut Option<egui::Response>, response: egui::Respons
     });
 }
 
+/// Порог уровня `rank` (1.. и отсечение после последнего) по умолчанию: каждый следующий вдвое
+/// дальше прежнего.
+fn default_lod_threshold(mode: LodMode, rank: usize) -> f32 {
+    let step = (1 << (rank - 1)) as f32;
+    match mode {
+        LodMode::Distance => 10.0 * step,
+        LodMode::ScreenSize => 0.5 / step,
+    }
+}
+
+fn lod_mode_label(mode: LodMode) -> &'static str {
+    match mode {
+        LodMode::Distance => "Distance",
+        LodMode::ScreenSize => "Screen Size",
+    }
+}
+
+/// Порог уровня для режима `mode`.
+fn lod_threshold(level: &mut LodLevel, mode: LodMode) -> &mut Option<f32> {
+    match mode {
+        LodMode::Distance => &mut level.distance,
+        LodMode::ScreenSize => &mut level.screen_size,
+    }
+}
+
+/// Порог отсечения группы для её режима.
+fn lod_cull_threshold(group: &mut LodGroup) -> &mut Option<f32> {
+    match group.mode {
+        LodMode::Distance => &mut group.cull_distance,
+        LodMode::ScreenSize => &mut group.cull_screen_size,
+    }
+}
+
+/// Порог, вдвое более дальний, чем у последнего уровня.
+fn next_lod_threshold(group: &mut LodGroup) -> f32 {
+    let mode = group.mode;
+    let last = group
+        .levels
+        .last_mut()
+        .and_then(|level| *lod_threshold(level, mode));
+    match (last, mode) {
+        (Some(last), LodMode::Distance) => last * 2.0,
+        (Some(last), LodMode::ScreenSize) => last * 0.5,
+        (None, _) => default_lod_threshold(mode, 1),
+    }
+}
+
+/// Меняет режим группы. Пороги разных режимов не переводятся друг в друга без размера модели,
+/// поэтому уровни и включённое отсечение получают значения по умолчанию.
+fn set_lod_mode(group: &mut LodGroup, mode: LodMode) {
+    let culled = lod_cull_threshold(group).take().is_some();
+    let old = std::mem::replace(&mut group.mode, mode);
+    for (index, level) in group.levels.iter_mut().enumerate() {
+        *lod_threshold(level, old) = None;
+        *lod_threshold(level, mode) = Some(default_lod_threshold(mode, index + 1));
+    }
+    *lod_cull_threshold(group) =
+        culled.then(|| default_lod_threshold(mode, group.levels.len() + 1));
+}
+
+/// Поле порога LOD в единицах режима.
+fn lod_threshold_field(ui: &mut egui::Ui, mode: LodMode, value: &mut f32) -> egui::Response {
+    ui.add(match mode {
+        LodMode::Distance => egui::DragValue::new(value).speed(0.1).suffix(" m"),
+        LodMode::ScreenSize => egui::DragValue::new(value).speed(0.005).max_decimals(4),
+    })
+}
+
 fn show_lod_group(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
     let Some(mut group) = object.lod_group.clone() else {
         return;
@@ -1389,6 +1457,21 @@ fn show_lod_group(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
         true,
         |ui| {
             ui.add_enabled_ui(!locked, |ui| {
+                let mut mode = group.mode;
+                ui.horizontal(|ui| {
+                    ui.label("Mode");
+                    egui::ComboBox::from_id_salt("lod_mode")
+                        .selected_text(lod_mode_label(mode))
+                        .show_ui(ui, |ui| {
+                            for option in [LodMode::Distance, LodMode::ScreenSize] {
+                                ui.selectable_value(&mut mode, option, lod_mode_label(option));
+                            }
+                        });
+                });
+                if mode != group.mode {
+                    set_lod_mode(&mut group, mode);
+                    structure_changed = true;
+                }
                 let can_remove_level = group.levels.len() > 1;
                 let mut remove_level = None;
                 for (index, level) in group.levels.iter_mut().enumerate() {
@@ -1429,14 +1512,12 @@ fn show_lod_group(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
                                 }
                                 ui.end_row();
 
-                                ui.label("Distance");
-                                let distance = ui.add(
-                                    egui::DragValue::new(&mut level.distance)
-                                        .speed(0.1)
-                                        .suffix(" m"),
-                                );
-                                merge_response(&mut response, distance);
-                                ui.end_row();
+                                if let Some(value) = lod_threshold(level, mode) {
+                                    ui.label(lod_mode_label(mode));
+                                    let field = lod_threshold_field(ui, mode, value);
+                                    merge_response(&mut response, field);
+                                    ui.end_row();
+                                }
                             });
                         let remove =
                             ui.add_enabled(can_remove_level, egui::Button::new("Remove Level"));
@@ -1456,34 +1537,37 @@ fn show_lod_group(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObje
                     egui::Button::new("Add Level"),
                 );
                 if add.clicked() {
-                    let distance = group.levels.last().unwrap().distance * 2.0;
-                    group.levels.push(LodLevel {
+                    let threshold = next_lod_threshold(&mut group);
+                    let mut level = LodLevel {
                         model: base_model.clone(),
-                        texture: None,
-                        distance,
-                    });
+                        ..LodLevel::default()
+                    };
+                    *lod_threshold(&mut level, mode) = Some(threshold);
+                    group.levels.push(level);
                     structure_changed = true;
                 }
 
                 ui.separator();
-                let last_distance = group.levels.last().unwrap().distance;
-                let mut cull_enabled = group.cull_distance.is_some();
+                let next_threshold = next_lod_threshold(&mut group);
+                let cull = lod_cull_threshold(&mut group);
+                let mut cull_enabled = cull.is_some();
                 egui::Grid::new("lod_cull_fields")
                     .num_columns(2)
                     .show(ui, |ui| {
-                        ui.label("Cull Distance");
-                        let cull = ui.checkbox(&mut cull_enabled, "");
-                        if cull.changed() {
-                            group.cull_distance = cull_enabled.then_some(last_distance * 2.0);
+                        ui.label(match mode {
+                            LodMode::Distance => "Cull Distance",
+                            LodMode::ScreenSize => "Cull Screen Size",
+                        });
+                        let toggle = ui.checkbox(&mut cull_enabled, "");
+                        if toggle.changed() {
+                            *cull = cull_enabled.then_some(next_threshold);
                         }
-                        merge_response(&mut response, cull);
+                        merge_response(&mut response, toggle);
                         ui.end_row();
-                        if let Some(mut distance) = group.cull_distance {
-                            ui.label("Distance");
-                            let value =
-                                ui.add(egui::DragValue::new(&mut distance).speed(0.1).suffix(" m"));
-                            group.cull_distance = Some(distance);
-                            merge_response(&mut response, value);
+                        if let Some(value) = cull {
+                            ui.label(lod_mode_label(mode));
+                            let field = lod_threshold_field(ui, mode, value);
+                            merge_response(&mut response, field);
                             ui.end_row();
                         }
                     });
@@ -5524,10 +5608,10 @@ fn show_add_component(ui: &mut egui::Ui, state: &mut EditorState, object: &Scene
                                 Some(LodGroup {
                                     levels: vec![LodLevel {
                                         model: path.as_str().to_owned(),
-                                        texture: None,
-                                        distance: 10.0,
+                                        distance: Some(default_lod_threshold(LodMode::Distance, 1)),
+                                        ..LodLevel::default()
                                     }],
-                                    cull_distance: None,
+                                    ..LodGroup::default()
                                 }),
                             )
                         });
@@ -5871,6 +5955,39 @@ mod tests {
                 end: [1.0, 0.0, 0.0],
             }
         );
+    }
+
+    #[test]
+    fn switching_lod_mode_resets_thresholds_and_keeps_a_valid_group() {
+        let level = |distance| LodLevel {
+            model: "/lod.fbx".to_owned(),
+            distance: Some(distance),
+            ..LodLevel::default()
+        };
+        let original = LodGroup {
+            levels: vec![level(3.0), level(7.0)],
+            cull_distance: Some(9.0),
+            ..LodGroup::default()
+        };
+        let mut group = original.clone();
+        set_lod_mode(&mut group, LodMode::ScreenSize);
+        assert_eq!(group.threshold_problem(), None);
+        assert_eq!(group.levels[0].screen_size, Some(0.5));
+        assert_eq!(group.levels[1].screen_size, Some(0.25));
+        assert_eq!(group.cull_screen_size, Some(0.125));
+        assert_eq!(next_lod_threshold(&mut group), 0.125);
+
+        set_lod_mode(&mut group, LodMode::Distance);
+        assert_eq!(group.threshold_problem(), None);
+        assert_eq!(group.levels[1].distance, Some(20.0));
+        assert_eq!(group.cull_distance, Some(40.0));
+
+        let mut uncapped = LodGroup {
+            cull_distance: None,
+            ..original
+        };
+        set_lod_mode(&mut uncapped, LodMode::ScreenSize);
+        assert_eq!(uncapped.cull_screen_size, None);
     }
 
     #[test]

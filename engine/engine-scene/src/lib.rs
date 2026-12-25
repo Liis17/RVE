@@ -108,10 +108,10 @@ pub use color_lut::{CubeLut, CubeLutError, MAX_CUBE_LUT_SIZE, MIN_CUBE_LUT_SIZE}
 pub use document::{
     CameraComponent, CameraCursor, CharacterControllerComponent, ColliderComponent, ColliderShape,
     DirectionalLightComponent, EnvironmentComponent, HeavyScript, LAYER_COUNT, LOD_HYSTERESIS,
-    LiteScript, LodGroup, LodLevel, MAX_LOD_LEVELS, MAX_SCREEN_SHADER_PARAMS, MAX_SCREEN_SHADERS,
-    MaterialAlphaMode, MaterialOverride, MeshRenderer, ParamValue, PointLightComponent,
-    ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind, SceneAsset, SceneDocument,
-    SceneError, SceneObject, SceneTransform, ScreenShaderRef, ScreenShaderStage,
+    LiteScript, LodGroup, LodLevel, LodMode, MAX_LOD_LEVELS, MAX_SCREEN_SHADER_PARAMS,
+    MAX_SCREEN_SHADERS, MaterialAlphaMode, MaterialOverride, MeshRenderer, ParamValue,
+    PointLightComponent, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind, SceneAsset,
+    SceneDocument, SceneError, SceneObject, SceneTransform, ScreenShaderRef, ScreenShaderStage,
     SpotLightComponent,
 };
 pub use params::{ComponentKind, ParamKind, ParamSchema, ParamSpec};
@@ -128,7 +128,7 @@ pub use prefab::{
 };
 pub use world::{
     EnvironmentState, FogVolumeInstance, LOD_REFERENCE_FOV, LightState, LocalLightState,
-    LocalTransform, LodSelector, MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance, ObjectEdit,
-    ObjectHandle, ParticleEmitterInstance, SceneFrame, SceneReplacement, SceneWarning,
+    LocalTransform, LodSelector, LodSphere, MAX_GENERATION, MAX_LIVE_OBJECTS, MeshInstance,
+    ObjectEdit, ObjectHandle, ParticleEmitterInstance, SceneFrame, SceneReplacement, SceneWarning,
     SpawnOptions, World, WorldObject, quat_from_yxz_degrees, yxz_degrees_from_quat,
 };

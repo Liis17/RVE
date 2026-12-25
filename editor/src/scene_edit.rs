@@ -3950,9 +3950,11 @@ mod tests {
             levels: vec![LodLevel {
                 model: "/models/lod.fbx".to_owned(),
                 texture: Some("/textures/lod.png".to_owned()),
-                distance: 10.0,
+                distance: Some(10.0),
+                ..LodLevel::default()
             }],
             cull_distance: Some(20.0),
+            ..LodGroup::default()
         };
         scene.set_lod_group(&id, Some(group)).unwrap();
 
@@ -3993,10 +3995,12 @@ mod tests {
                 .map(|index| LodLevel {
                     model: format!("/lod{index}.fbx"),
                     texture: None,
-                    distance: (index + 1) as f32 * 10.0,
+                    distance: Some((index + 1) as f32 * 10.0),
+                    ..LodLevel::default()
                 })
                 .collect(),
             cull_distance: None,
+            ..LodGroup::default()
         };
         let error = scene.set_lod_group(&id, Some(seven)).unwrap_err();
         assert!(error.contains("от 1 до 6 уровней"), "{error}");
@@ -4007,15 +4011,18 @@ mod tests {
                 LodLevel {
                     model: "/lod1.fbx".to_owned(),
                     texture: None,
-                    distance: 20.0,
+                    distance: Some(20.0),
+                    ..LodLevel::default()
                 },
                 LodLevel {
                     model: "/lod2.fbx".to_owned(),
                     texture: None,
-                    distance: 10.0,
+                    distance: Some(10.0),
+                    ..LodLevel::default()
                 },
             ],
             cull_distance: None,
+            ..LodGroup::default()
         };
         let error = scene.set_lod_group(&id, Some(unordered)).unwrap_err();
         assert!(
@@ -4038,9 +4045,11 @@ mod tests {
                     levels: vec![LodLevel {
                         model: "/lod.fbx".to_owned(),
                         texture: None,
-                        distance: 10.0,
+                        distance: Some(10.0),
+                        ..LodLevel::default()
                     }],
                     cull_distance: None,
+                    ..LodGroup::default()
                 }),
             )
             .unwrap();

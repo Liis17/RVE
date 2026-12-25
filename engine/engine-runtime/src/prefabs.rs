@@ -1671,6 +1671,7 @@ mod tests {
                 .iter()
                 .map(|(path, _)| ((*path).to_owned(), overridden.then(|| "tex.png".to_owned())))
                 .collect(),
+            sphere: None,
             material: None,
             material_slots: Vec::new(),
             animated: false,

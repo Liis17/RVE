@@ -467,10 +467,7 @@ fn component_sample() -> SceneObject {
             material: None,
             materials: Vec::new(),
         }),
-        lod_group: Some(LodGroup {
-            levels: Vec::new(),
-            cull_distance: None,
-        }),
+        lod_group: Some(LodGroup::default()),
         directional_light: Some(default_light()),
         point_light: Some(PointLightComponent::default()),
         spot_light: Some(SpotLightComponent::default()),

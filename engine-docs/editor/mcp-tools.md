@@ -675,6 +675,14 @@ Returns `id,kind`. **Possible failure** — Invalid component fields.
 {"id":23,"jsonrpc":"2.0","result":{"content":[{"text":"{\"id\":\"cube\",\"kind\":\"transform\"}","type":"text"}],"structuredContent":{"id":"cube","kind":"transform"}}}
 ```
 
+### LOD group modes
+
+For `kind: "lod_group"`, `value` has the fields of the [LOD group component](../scenes/components.md#lod_group). Merging keeps a `cull_distance` or `cull_screen_size` of the previous mode, and thresholds of both modes in one group are an error. Send `merge: false` to change `mode`. `levels` is always replaced as a whole.
+
+```json
+{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"set_component","arguments":{"id":"cube","kind":"lod_group","merge":false,"value":{"mode":"screen_size","levels":[{"model":"models/far.fbx","screen_size":0.3}],"cull_screen_size":0.01}}}}
+```
+
 ### Terrain collision fields
 
 For `kind: "terrain"`, `set_component` accepts `terrain` (required declared `.rveterrain` path), `casts_shadow` (boolean, default true), `collides` (boolean, default true) and `physics_material` (optional `.rvephysmat` path, default absent). Missing collision material uses friction 0.5 and bounciness 0. The material is added to scene assets. `get_object` returns these settings under `object.terrain`; default-true booleans and an absent material may be omitted. Treat omitted `collides` as true. Unknown fields, invalid paths or a non-static/non-root object reject the edit; incompatible physics components reject physics preparation. Play must be stopped. See [terrain component](../scenes/components.md#terrain) and [Terrain Inspector](terrain-tools.md).

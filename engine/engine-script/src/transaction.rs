@@ -27,7 +27,7 @@ use engine_scene::world::{MeshMaterialParams, ParticleCommand};
 use engine_scene::{
     AnimationMatch, AnimationRequest, AudioRequest, AudioSourceComponent, CameraSettings,
     CharacterControllerComponent, ColliderComponent, ColliderShape, ComponentKind,
-    DirectionalLightComponent, LAYER_COUNT, LocalTransform, MAX_MESSAGE_DEPTH,
+    DirectionalLightComponent, LAYER_COUNT, LocalTransform, LodMode, MAX_MESSAGE_DEPTH,
     MAX_MESSAGE_ELEMENTS, MAX_MESSAGE_STRING_BYTES, MAX_SCREEN_SHADER_PARAMS, NetMode, NetRequest,
     NetTarget, ObjectEdit, ObjectHandle, ParamValue, PeerId, PointLightComponent,
     PostProcessSettings, ProceduralSkyComponent, RigidBodyComponent, RigidBodyKind, SERVER_PEER_ID,
@@ -4181,13 +4181,21 @@ impl ScriptTransaction {
         Some((intensity, sky))
     }
 
-    /// Дистанции уровней LOD и дистанция отсечения (с учётом заявок); `None` без `lod_group`.
+    /// Дистанции уровней LOD и дистанция отсечения (с учётом заявок); `None` без `lod_group`
+    /// и для группы с `mode = "screen_size"`: дистанций у неё нет.
     pub(crate) fn lod_distances(&self, handle: ObjectHandle) -> Option<(Vec<f32>, Option<f32>)> {
         let group = self.stored_object(handle)?.lod_group.as_ref()?;
+        if group.mode != LodMode::Distance {
+            return None;
+        }
         Some(match self.component_writes.lod.get(&handle) {
             Some((distances, cull)) => (distances.clone(), *cull),
             None => (
-                group.levels.iter().map(|level| level.distance).collect(),
+                group
+                    .levels
+                    .iter()
+                    .filter_map(|level| level.distance)
+                    .collect(),
                 group.cull_distance,
             ),
         })
@@ -4512,7 +4520,14 @@ impl ScriptTransaction {
     ) -> Result<(), String> {
         self.require_writable("LOD changes")?;
         let Some((levels, _)) = self.lod_distances(handle) else {
-            return Err("object has no lod_group".to_owned());
+            let has_group = self
+                .stored_object(handle)
+                .is_some_and(|object| object.lod_group.is_some());
+            return Err(if has_group {
+                "lod_group in screen_size mode has no distances".to_owned()
+            } else {
+                "object has no lod_group".to_owned()
+            });
         };
         if levels.len() != distances.len() {
             return Err(format!(
