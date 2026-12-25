@@ -3725,6 +3725,22 @@ id = "camera"
         }
 
         let prepared =
+            load_scene(&handle, &resources.assets, "/scenes/joints.rvescene", true).unwrap();
+        let geometry = prepared.physics_geometry();
+        let (_, mut sync) = prepared
+            .build_physics(&geometry, &PhysicsSettings::default())
+            .unwrap();
+        let joints = sync.sync_joints(&prepared.world, false);
+        assert_eq!(joints.len(), 5, "{joints:?}");
+        engine_script::ScriptHost::load(
+            &prepared.world,
+            "/scenes/joints.rvescene",
+            &prepared.sources,
+            None,
+        )
+        .unwrap();
+
+        let prepared =
             load_scene(&handle, &resources.assets, "/scenes/physics.rvescene", true).unwrap();
         let resolved = |id: &str| {
             prepared

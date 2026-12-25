@@ -4622,6 +4622,7 @@ kind = \"dynamic\"
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
         (inserted > 0).then_some(())
@@ -4631,6 +4632,105 @@ kind = \"dynamic\"
         "без render thread замена применяется на scripts thread"
     );
     assert_eq!(removed, 1, "тело старой сцены снято");
+    stop_test_scripts(scripts, worker);
+}
+
+/// Соединения сверяются после вставок и удалений тел: соединение исчезает вместе со старой сценой,
+/// а соединение новой сцены вставляется после её тела.
+#[test]
+fn joints_follow_the_bodies_of_a_scene_switch() {
+    const SWITCHER: &str = r#"
+local Switcher = {}
+function Switcher:on_update(dt)
+  self.frames = (self.frames or 0) + 1
+  if self.frames == 3 then
+    rve.scene.load("levels/b.rvescene")
+  end
+end
+return Switcher
+"#;
+    const START: &str = "[[assets]]
+path = \"switcher.lua\"
+[[objects]]
+id = \"camera\"
+[objects.camera]
+active = true
+[[objects]]
+id = \"player\"
+keep_on_load = true
+[objects.collider]
+[[objects.lite_scripts]]
+path = \"switcher.lua\"
+[[objects]]
+id = \"crate\"
+[objects.collider]
+[objects.rigid_body]
+kind = \"dynamic\"
+[objects.joint]
+kind = \"ball_socket\"
+connected = \"player\"
+";
+    const NEXT: &str = "[[objects]]
+id = \"camera_b\"
+[objects.camera]
+active = true
+[[objects]]
+id = \"boss\"
+[objects.collider]
+[objects.rigid_body]
+kind = \"dynamic\"
+[objects.joint]
+kind = \"hinge\"
+";
+
+    let dir = SceneDir::new("joint-switch");
+    dir.write("levels/b.rvescene", NEXT);
+    let (_resources, loader) = scene_loader(&dir);
+    let world =
+        World::from_document(&SceneDocument::parse("levels/a.rvescene", START).unwrap()).unwrap();
+    let (client, initialization, steps, worker) = fake_physics(&world);
+    let scripts = start_test_scripts_wired(
+        world,
+        &[("switcher.lua", SWITCHER)],
+        PreparedPrefabs::default(),
+        Some((client, initialization)),
+        Arc::new(FakeClock::default()),
+        None,
+        false,
+        SceneWiring {
+            prebuilt_physics: None,
+            loader: Some(loader),
+            render_resources: None,
+            enabled_scenes: vec!["levels/b.rvescene".to_owned()],
+        },
+    );
+    scripts.thread.ready.recv().unwrap().unwrap();
+    scripts
+        .control
+        .send(ScriptControl::Go(Box::default()))
+        .unwrap();
+
+    let first = step_until(&scripts, &steps, |step| {
+        (!step.changes.is_empty()).then(|| step.changes.clone())
+    });
+    let [BodyChange::InsertJoint { handle: old, .. }] = first.as_slice() else {
+        panic!("первый шаг создаёт соединение стартовой сцены: {first:?}");
+    };
+    let mut switched = Vec::new();
+    step_until(&scripts, &steps, |step| {
+        switched.extend(step.changes.iter().cloned());
+        switched
+            .iter()
+            .any(|change| matches!(change, BodyChange::InsertJoint { .. }))
+            .then_some(())
+    });
+    let position = |predicate: &dyn Fn(&BodyChange) -> bool| switched.iter().position(predicate);
+    let removed =
+        position(&|change| matches!(change, BodyChange::RemoveJoint { handle } if handle == old));
+    let body = position(&|change| matches!(change, BodyChange::Insert { .. }));
+    let joint = position(&|change| matches!(change, BodyChange::InsertJoint { .. }));
+    assert!(removed.is_some(), "{switched:?}");
+    assert!(body.is_some() && body < joint, "{switched:?}");
     stop_test_scripts(scripts, worker);
 }
 
@@ -4726,6 +4826,7 @@ return Switcher
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
         (inserted > 0).then_some(())
@@ -4867,6 +4968,7 @@ fn scene_preparation_leaves_the_current_scene_ticking_until_its_result_arrives()
             match change {
                 BodyChange::Insert { .. } => inserted += 1,
                 BodyChange::Remove { .. } => removed += 1,
+                other => panic!("в сцене нет соединений: {other:?}"),
             }
         }
         (inserted > 0).then_some(())

@@ -18,6 +18,9 @@ use crate::world::{
 };
 use crate::{CombineMode, GeometryError, PhysicsMaterial, Pose, Shape, TriMesh};
 
+mod joints;
+pub use joints::joint_kind;
+
 pub const MAX_TERRAIN_BODIES: usize = 4096;
 
 const POSE_POSITION_EPSILON_SQUARED: f32 = 1.0e-8;
@@ -290,6 +293,10 @@ pub struct PhysicsSceneSync {
     retired_bodies: HashMap<BodyHandle, ObjectHandle>,
     /// Компонент контроллера, по которому запечена капсула привязки. Капсула пересчитывается только при его смене.
     controller_sources: HashMap<BodyHandle, CharacterControllerComponent>,
+    /// Соединения по объектам-владельцам, в том числе временно снятые деактивацией.
+    joints: HashMap<ObjectHandle, joints::SceneJoint>,
+    /// Следующий хендл соединения. Хендлы не переиспользуются.
+    next_joint: u64,
     /// Ошибки пересчёта привязок, которые ещё не забрал `take_warnings`.
     warnings: Vec<PhysicsSceneSyncError>,
     /// Отрезки `(поза перед последним подшагом, поза физики)` dynamic-тел для изображения.
@@ -337,6 +344,8 @@ impl PhysicsSceneSync {
             removed_bodies: HashMap::new(),
             retired_bodies: HashMap::new(),
             controller_sources,
+            joints: HashMap::new(),
+            next_joint: 1,
             warnings: Vec::new(),
             interpolation: HashMap::new(),
             interpolation_alpha: 1.0,

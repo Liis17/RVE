@@ -116,6 +116,8 @@ impl Script for Room {
 
 Owner-driven movement allows an untrusted client to influence the shared pose. Keep competitive movement server-controlled and send input requests. Replication does not automatically synchronize arbitrary script fields, physics simulation or game rules.
 
+Clients do not simulate [joints](../physics/joints.md) of objects with a network transform. They receive the poses from the server. A joint break is not replicated, so `on_joint_break` runs only on the server. Send a message if clients must react.
+
 ## See also
 
 [Project setup](dedicated-server.md) · [Transport limits](troubleshooting.md)

@@ -485,3 +485,28 @@ fn material_params_and_path_need_a_mesh_renderer_and_bump_the_revision_per_chang
     // Два изменения одного объекта дают одну запись: загрузка идёт по текущему состоянию.
     assert_eq!(world.take_mesh_material_changes(), vec![crate_handle]);
 }
+
+#[test]
+fn a_controller_of_a_jointed_object_is_rejected_on_both_sides() {
+    let text = "[[objects]]\nid = \"camera\"\n[objects.camera]\n\
+[[objects]]\nid = \"base\"\n[objects.collider]\n\
+[[objects]]\nid = \"arm\"\n[objects.collider]\n[objects.rigid_body]\n\
+[objects.joint]\nconnected = \"base\"\n\
+[[objects]]\nid = \"free\"\n[objects.character_controller]\n";
+    let document = SceneDocument::parse("controller.rvescene", text).unwrap();
+    let mut world = World::from_document(&document).unwrap();
+    let controller = CharacterControllerComponent::default();
+    for id in ["base", "arm"] {
+        // Документ такую пару не пропускает, поэтому компонент ставится в обход проверок.
+        let handle = world.handle(id).unwrap();
+        let index = world.live_index_or_error(handle).unwrap();
+        world.objects[index].character_controller = Some(controller);
+        let error = world
+            .check_character_controller(handle, &controller)
+            .unwrap_err();
+        assert!(error.message.contains("joint"), "{error}");
+        assert!(world.set_character_controller(handle, controller).is_err());
+    }
+    let free = world.handle("free").unwrap();
+    world.set_character_controller(free, controller).unwrap();
+}
