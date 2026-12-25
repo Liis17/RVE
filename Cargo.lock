@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.67.2"
+version = "0.68.0"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.45.0"
+version = "0.46.0"
 dependencies = [
  "engine-console",
  "engine-files",
@@ -4271,7 +4271,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.106.0"
+version = "0.107.0"
 dependencies = [
  "base64",
  "blake3",

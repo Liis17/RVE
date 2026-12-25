@@ -10,10 +10,12 @@ An enabled script on an active object enters `on_enable`, then `on_start` once i
 
 ### Frame order
 
-1. The host snapshots due work and queued messages and animation markers. It runs zero or more `on_fixed_update` steps using the fixed simulation delta.
+1. The host snapshots due work and queued messages. It runs zero or more `on_fixed_update` steps using the fixed simulation delta.
 2. At the start of the update phase the host delivers physics collision and trigger events (including trigger stay) and [joint breaks](../physics/joints.md#breaking), then UI events, then network events. After that `on_update` receives the frame delta in seconds. Run frame-based controls here. Do not count fixed callbacks as rendered frames.
-3. Due Lua coroutines resume, then animation markers, queued messages and timers are delivered in that order. New messages wait for a later delivery batch. Sending does not call the receiver recursively.
+3. Due Lua coroutines resume, then queued messages and timers are delivered in that order. New messages wait for a later delivery batch. Sending does not call the receiver recursively.
 4. `on_late_update` runs before save changes are persisted. Use it for work that depends on earlier phases.
+5. Runtime and editor Play apply animation commands, advance playback once and publish motion matches. Markers run in this same script frame before save changes are persisted. A committed request for immediate removal skips subsequent marker callbacks on that object and its descendants. Delayed removal takes effect when due.
+6. The next frame delivers queued `animation_finished` messages before messages sent by those marker callbacks, subject to queue capacity and recipient lifetime. Animation commands from markers wait for the next animation step.
 
 Each callback stages host writes. A callback error discards its pending transaction and can disable that instance while other instances continue. Private Lua or Rust state and external side effects cannot be rolled back. World matrices reflect a phase snapshot. Do not infer that another callback already sees a new transform. Structural changes synchronize at phase boundaries.
 

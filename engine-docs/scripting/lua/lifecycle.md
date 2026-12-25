@@ -17,7 +17,7 @@ Return one class table. Declare methods with `:` so the first argument is the in
 
 ### Callback order
 
-Each update runs fixed steps, physics events and trigger stays, UI events, network events, update callbacks, due coroutines, animation markers, queued messages, timers and late updates in that order. A message queued by a message handler waits for the next delivery batch. Activity changes take effect at phase boundaries. Disable precedes destruction of an active instance.
+Each update runs fixed steps, physics events and trigger stays, UI events, network events, update callbacks, due coroutines, queued messages, timers, late updates, animation advancement and marker callbacks in that order. A message queued by a message handler waits for the next delivery batch. Activity changes take effect at phase boundaries. Disable precedes destruction of an active instance.
 
 All hooks are optional and their return values are ignored. See [animation](animation.md), [networking](network.md) and [UI](ui.md) for their hooks.
 
