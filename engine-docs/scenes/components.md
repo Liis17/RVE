@@ -145,7 +145,7 @@ Prepare [models and textures](assets.md) before assignment. See [rendering](../r
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `model` | path | required | FBX or [tree model](../rendering/trees.md) |
+| `model` | path | required | [FBX, glTF](assets.md#models) or [tree model](../rendering/trees.md) |
 | `texture` | path | absent | PNG base color |
 | `materials` | paths | [] | One per part in import order, empty string retains slot |
 | `material` | table | absent | Override individual properties |
@@ -192,7 +192,7 @@ The base mesh covers near views and `levels` replace it one after another as the
 |---|---|---|---|
 | `mode` | string | `distance` | `distance` or `screen_size` |
 | `levels` | tables | required | 1–6 increasingly distant models |
-| `levels.model` | path | required | Replacement FBX or [tree model](../rendering/trees.md) |
+| `levels.model` | path | required | Replacement FBX, glTF or [tree model](../rendering/trees.md) |
 | `levels.distance` | number | required in `distance` mode | Positive strictly increasing threshold. The level starts at this distance |
 | `levels.screen_size` | number | required in `screen_size` mode | Positive strictly decreasing threshold. The level starts below this size |
 | `levels.texture` | path | absent | PNG replacement |
@@ -311,7 +311,7 @@ Requires a non-static skinned mesh. See [Animation](animation.md) for nested fie
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `clips` | paths | [] | Additional FBX motions with distinct stems |
+| `clips` | paths | [] | Additional `.fbx`, `.gltf` or `.glb` motions with distinct stems |
 | `default_motion` | string | absent | Nonempty startup motion |
 | `play_on_start` | bool | true | Start automatically |
 | `looping` | bool | true | Repeat playback |

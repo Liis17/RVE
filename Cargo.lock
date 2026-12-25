@@ -1148,15 +1148,21 @@ dependencies = [
 
 [[package]]
 name = "engine-assets"
-version = "0.8.0"
+version = "0.9.1"
 dependencies = [
+ "base64",
  "bevy_mikktspace",
  "engine-files",
  "engine-pak",
  "engine-resources",
  "engine-tree",
+ "glam",
+ "gltf",
  "png",
+ "serde",
+ "serde_json",
  "ufbx",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1370,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.67.0"
+version = "0.67.1"
 dependencies = [
  "crash-handler",
  "egui",
@@ -1414,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.49.0"
+version = "0.49.1"
 dependencies = [
  "blake3",
  "engine-files",
@@ -2070,6 +2076,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "gltf"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3ce1918195723ce6ac74e80542c5a96a40c2b26162c1957a5cd70799b8cacf7"
+dependencies = [
+ "byteorder",
+ "gltf-json",
+ "lazy_static",
+ "serde_json",
+]
+
+[[package]]
+name = "gltf-derive"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14070e711538afba5d6c807edb74bcb84e5dbb9211a3bf5dea0dfab5b24f4c51"
+dependencies = [
+ "inflections",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "gltf-json"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6176f9d60a7eab0a877e8e96548605dedbde9190a7ae1e80bbcc1c9af03ab14"
+dependencies = [
+ "gltf-derive",
+ "serde",
+ "serde_derive",
+ "serde_json",
+]
+
+[[package]]
 name = "gobject-sys"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2371,6 +2413,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "inflections"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
+
+[[package]]
 name = "inotify"
 version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2524,6 +2572,12 @@ dependencies = [
  "polycool",
  "smallvec",
 ]
+
+[[package]]
+name = "lazy_static"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lebe"
@@ -4156,7 +4210,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rve-build"
-version = "0.37.0"
+version = "0.37.1"
 dependencies = [
  "blake3",
  "engine-assets",
@@ -4193,7 +4247,7 @@ dependencies = [
 
 [[package]]
 name = "rve-editor"
-version = "0.105.0"
+version = "0.105.1"
 dependencies = [
  "base64",
  "blake3",
@@ -4257,7 +4311,7 @@ version = "0.3.0"
 
 [[package]]
 name = "rve-player"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "engine-runtime",
 ]
@@ -4268,7 +4322,7 @@ version = "0.37.0"
 
 [[package]]
 name = "rve-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-runtime",
 ]
@@ -4292,7 +4346,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "engine-assets",
  "engine-core",

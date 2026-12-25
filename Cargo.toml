@@ -25,6 +25,8 @@ font8x8 = { version = "=0.3.1", default-features = false }
 flume = { version = "=0.11.1", default-features = false, features = ["async", "select"] }
 getrandom = "=0.4.3"
 glam = "=0.34.1"
+# Разбор glTF без feature `import`: буферы и изображения читает engine-assets через пути ресурсов.
+gltf = { version = "=1.4.1", default-features = false, features = ["names", "extras", "extensions", "KHR_texture_transform", "KHR_materials_emissive_strength"] }
 lz4_flex = "=0.14.0"
 lewton = "=0.10.2"
 libc = "=0.2.190"
@@ -67,6 +69,7 @@ winit = "=0.30.13"
 x25519-dalek = { version = "=2.0.1", features = ["static_secrets", "zeroize"] }
 zeroize = "=1.9.1"
 zstd = "=0.14.2"
+zune-jpeg = "=0.5.15"
 
 # Без оптимизаций кадр редактора в dev-сборке в десятки раз медленнее release.
 [profile.dev]

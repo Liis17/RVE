@@ -4159,6 +4159,51 @@ fn converting_an_image_replaces_the_source_with_a_png_and_selects_it() {
 }
 
 #[test]
+fn converting_a_jpeg_used_by_a_gltf_model_updates_its_uri() {
+    let (fixture, mut harness) = jpeg_fixture();
+    let gltf = "{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"wall.jpg\",\"mimeType\":\"image/jpeg\"}]}";
+    fixture.write_asset("textures/house.gltf", gltf);
+    let convert = |harness: &mut Harness| {
+        asset_inspector::convert_image(
+            &mut harness.state,
+            "textures/wall.jpg",
+            "textures/wall.png",
+            |file| std::fs::remove_file(file),
+        );
+    };
+    // Файл с непонятными ссылками не даёт удалить исходник, а созданный PNG не мешает повтору.
+    let folder = fixture.0.join("Assets/textures");
+    fixture.write_asset("textures/broken.gltf", "{");
+    convert(&mut harness);
+    assert!(folder.join("wall.jpg").exists());
+    assert!(!folder.join("wall.png").exists());
+    std::fs::remove_file(folder.join("broken.gltf")).unwrap();
+
+    convert(&mut harness);
+    assert!(!folder.join("wall.jpg").exists());
+    assert_eq!(
+        std::fs::read_to_string(folder.join("house.gltf")).unwrap(),
+        gltf.replace("wall.jpg", "wall.png")
+            .replace("image/jpeg", "image/png")
+    );
+}
+
+#[test]
+fn png_of_a_failed_conversion_is_removed_only_after_a_complete_rollback() {
+    let fixture = ProjectFixture::new("");
+    fixture.write_asset("wall.png", "created");
+    let png = fixture.0.join("Assets/wall.png");
+    let error = |restored| crate::asset_refs::RetargetError {
+        message: String::new(),
+        restored,
+    };
+    asset_inspector::discard_unused_png(&error(false), &png);
+    assert!(png.exists());
+    asset_inspector::discard_unused_png(&error(true), &png);
+    assert!(!png.exists());
+}
+
+#[test]
 fn failed_image_conversion_keeps_the_source_and_the_existing_png() {
     let (fixture, mut harness) = jpeg_fixture();
     fixture.write_asset("textures/wall.png", "keep");

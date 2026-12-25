@@ -2386,7 +2386,7 @@ pub(crate) fn require_extension(
     }
 }
 
-/// Модель объекта — FBX или дерево `.rvetree`.
+/// Модель объекта — FBX, glTF или дерево `.rvetree`.
 pub(crate) fn require_model_extension(
     source: &str,
     object_id: &str,
@@ -2400,7 +2400,7 @@ pub(crate) fn require_model_extension(
         source,
         Some(object_id),
         format!(
-            "{kind} /{} должен иметь расширение .fbx или .rvetree",
+            "{kind} /{} должен иметь расширение .fbx, .gltf, .glb или .rvetree",
             path.as_str()
         ),
     ))

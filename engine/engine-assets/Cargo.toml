@@ -1,6 +1,6 @@
 [package]
 name = "engine-assets"
-version = "0.8.0"
+version = "0.9.1"
 edition.workspace = true
 license.workspace = true
 
@@ -8,15 +8,22 @@ license.workspace = true
 path = "src/lib.rs"
 
 [features]
-default = ["fbx"]
+default = ["fbx", "gltf"]
 fbx = ["dep:bevy_mikktspace", "dep:ufbx"]
+gltf = ["dep:base64", "dep:bevy_mikktspace", "dep:glam", "dep:gltf", "dep:serde", "dep:serde_json", "dep:zune-jpeg"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
 bevy_mikktspace = { workspace = true, optional = true }
 engine-resources = { path = "../engine-resources" }
 engine-tree = { path = "../engine-tree" }
+glam = { workspace = true, optional = true }
+gltf = { workspace = true, optional = true }
 png.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["raw_value"], optional = true }
 ufbx = { workspace = true, optional = true }
+zune-jpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
 engine-files = { path = "../engine-files" }

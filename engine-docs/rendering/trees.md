@@ -72,9 +72,9 @@ The section name in the first column applies until the next section.
 
 ### Trees in terrain foliage
 
-A mesh foliage type accepts a `.rvetree` as its `model`, next to static FBX. Set it in the [terrain manifest](../scenes/terrain.md) or in [Foliage Types](../editor/terrain-tools.md#foliage-types-and-rendering). Trees are placed by painting or by generator rules, get random scale and rotation from the type and move in the scene wind as in a Mesh Renderer. `wind_bend` of the type has no effect on them. Per-part `materials` must be standard Lit with Opaque or Mask alpha and keep the tree motion. Foliage has no collision; use scene objects where the player must hit a trunk.
+A mesh foliage type accepts a `.rvetree` as its `model`, next to static FBX and glTF. Set it in the [terrain manifest](../scenes/terrain.md) or in [Foliage Types](../editor/terrain-tools.md#foliage-types-and-rendering). Trees are placed by painting or by generator rules, get random scale and rotation from the type and move in the scene wind as in a Mesh Renderer. `wind_bend` of the type has no effect on them. Per-part `materials` must be standard Lit with Opaque or Mask alpha and keep the tree motion. Foliage has no collision; use scene objects where the player must hit a trunk.
 
-Beyond `billboard_distance`, 60 m by default for `.rvetree`, a tree is drawn as a billboard: two crossed vertical planes with a front and a side picture of the model. FBX foliage can use billboards too, but its default is 0, which turns them off. Pictures are made when the terrain loads, one set per foliage type, and are not saved to disk.
+Beyond `billboard_distance`, 60 m by default for `.rvetree`, a tree is drawn as a billboard: two crossed vertical planes with a front and a side picture of the model. FBX and glTF foliage can use billboards too, but its default is 0, which turns them off. Pictures are made when the terrain loads, one set per foliage type, and are not saved to disk.
 
 A billboard is an approximation:
 
