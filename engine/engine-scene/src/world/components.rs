@@ -8,7 +8,8 @@
 use super::{ObjectHandle, World};
 use crate::audio::{AudioSourceComponent, audio_source_problem};
 use crate::document::{
-    DirectionalLightComponent, PointLightComponent, ProceduralSkyComponent, SpotLightComponent,
+    DirectionalLightComponent, LodMode, PointLightComponent, ProceduralSkyComponent,
+    SpotLightComponent,
 };
 use crate::fog::{VolumetricFogComponent, volumetric_fog_problem};
 use crate::{SceneError, light::MAX_SHADOW_CASCADES};
@@ -483,13 +484,19 @@ impl World {
             return Err(self.handle_error(handle, problem));
         }
         let index = self.live_index_or_error(handle)?;
-        let Some(group_levels) = self.objects[index]
+        let Some((mode, group_levels)) = self.objects[index]
             .lod_group
             .as_ref()
-            .map(|group| group.levels.len())
+            .map(|group| (group.mode, group.levels.len()))
         else {
             return Err(self.handle_error(handle, "у объекта нет lod_group"));
         };
+        if mode != LodMode::Distance {
+            return Err(self.handle_error(
+                handle,
+                "lod_group с mode = \"screen_size\" не имеет дистанций",
+            ));
+        }
         if group_levels != distances.len() {
             return Err(self.handle_error(
                 handle,
@@ -503,7 +510,7 @@ impl World {
             return Err(self.handle_error(handle, "у объекта нет lod_group"));
         };
         for (level, &distance) in group.levels.iter_mut().zip(distances) {
-            level.distance = distance;
+            level.distance = Some(distance);
         }
         group.cull_distance = cull_distance;
         Ok(())

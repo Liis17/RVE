@@ -142,6 +142,10 @@ pub(crate) fn make_snapshot(
             lod,
             world,
             instance.object,
+            gpu_scene
+                .material_sources
+                .get(&instance.object)
+                .and_then(|model| model.sphere),
             camera_position,
             fov_narrow,
             levels,
@@ -471,11 +475,12 @@ pub(crate) fn selected_level<'a, T>(
     lod: &mut LodSelector,
     world: &World,
     object: ObjectHandle,
+    sphere: Option<LodSphere>,
     eye: Vec3,
     fov_narrow: f32,
     levels: &'a [T],
 ) -> Option<(u8, &'a T)> {
-    let level = lod.select(world, object, eye, fov_narrow)?;
+    let level = lod.select(world, object, sphere, eye, fov_narrow)?;
     Some((level.try_into().ok()?, levels.get(level)?))
 }
 

@@ -410,8 +410,8 @@ impl Areas<'_> {
         let mut edge = |a: [f64; 2], b: [f64; 2], left: bool| {
             // The same order for both neighbours of a shared edge leaves no gap between them.
             let (a, b) = if a[1] <= b[1] { (a, b) } else { (b, a) };
-            let (start, end) = (window.first(1, a[1]), window.first(1, b[1]));
-            for (z, row) in parity.0.iter_mut().enumerate().take(end).skip(start) {
+            let rows = parity.0.iter_mut().enumerate();
+            for (z, row) in rows.take(window.first(1, b[1])).skip(window.first(1, a[1])) {
                 let x = if left {
                     0
                 } else {
