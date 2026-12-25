@@ -6,6 +6,7 @@
 mod animation;
 #[cfg(feature = "gltf")]
 mod gltf_model;
+pub mod lit;
 mod prebuilt;
 mod skin;
 mod tree;
