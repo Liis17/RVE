@@ -571,6 +571,16 @@ impl JointConstraint {
             }
             _ => {}
         }
+        // Смена настроек могла выключить строку: её прежний импульс нельзя ни применить, ни
+        // считать реакцией.
+        let solvable = constraint.axial.is_some_and(|axial| axial.mass > 0.0);
+        if !solvable || constraint.drive.is_none() {
+            constraint.impulses.drive = 0.0;
+        }
+        if !solvable || constraint.limits.is_none() {
+            constraint.impulses.lower = 0.0;
+            constraint.impulses.upper = 0.0;
+        }
         constraint
     }
 

@@ -781,3 +781,121 @@ fn thread_count_does_not_change_a_single_bit() {
     };
     assert_eq!(run(1), run(4));
 }
+
+/// Нагружает соединение тела `desc` силой `force` до покоя.
+fn loaded_driver(
+    body: BodyDesc,
+    joint: impl FnOnce(&PhysicsWorld, BodyHandle) -> JointDesc,
+    force: Vec3,
+) -> (StepDriver, BodyHandle, JointDesc) {
+    let mut world = PhysicsWorld::new(Vec3::ZERO).unwrap();
+    let body = world.insert_body(body).unwrap();
+    let desc = joint(&world, body);
+    world.insert_joint(JointHandle(1), desc).unwrap();
+    let mut driver = StepDriver::new(world, 60, 8).unwrap();
+    for _ in 0..240 {
+        let dt = driver.fixed_dt();
+        let push = PhysicsCommand::AddForce {
+            body,
+            force,
+            point: None,
+        };
+        driver.advance_step(dt, [push]).unwrap();
+    }
+    (driver, body, desc)
+}
+
+fn release(driver: &mut StepDriver, desc: JointDesc) -> usize {
+    let update = BodyChange::UpdateJoint {
+        handle: JointHandle(1),
+        desc,
+    };
+    breaks(&step(driver, vec![update]).events)
+}
+
+#[test]
+fn a_disabled_distance_or_spring_row_neither_pushes_nor_breaks() {
+    let distance = |min: f32, max: f32| JointKind::Distance { min, max };
+    let spring = |stiffness: f32, damping: f32| JointKind::Spring {
+        rest_length: 1.0,
+        stiffness,
+        damping,
+    };
+    let pull = Vec3::new(10.0, 0.0, 0.0);
+    for (loaded, released, force) in [
+        (distance(1.0, 1.0), distance(0.0, 3.0), pull),
+        (distance(0.0, 1.0), distance(0.0, 3.0), pull),
+        (distance(1.0, 3.0), distance(0.0, 3.0), -pull),
+        (spring(200.0, 20.0), spring(0.0, 0.0), pull),
+    ] {
+        let (mut driver, body, desc) = loaded_driver(
+            ball(at(1.0, 0.0, 0.0)),
+            |world, body| JointDesc {
+                connected_anchor: Vec3::ZERO,
+                ..world_joint(world, loaded, body, Vec3::ZERO)
+            },
+            force,
+        );
+        let impulses = driver.world().joint_impulses(JointHandle(1));
+        let axial = impulses.drive + impulses.lower - impulses.upper;
+        assert!((axial.abs() * 60.0 - 10.0).abs() < 0.2, "{impulses:?}");
+        let broken = release(
+            &mut driver,
+            JointDesc {
+                kind: released,
+                break_force: Some(1.0),
+                ..desc
+            },
+        );
+        assert_eq!(broken, 0, "{loaded:?} -> {released:?}");
+        // Прежний импульс толкнул бы тело на 10 / 60 м/с.
+        let velocity = driver.world().body_velocity(body).unwrap();
+        assert!(velocity.length() < 0.02, "{loaded:?}: {velocity}");
+        let impulses = driver.world().joint_impulses(JointHandle(1));
+        assert_eq!(impulses, JointImpulses::default(), "{loaded:?}");
+    }
+}
+
+#[test]
+fn a_disabled_hinge_motor_or_limit_leaves_no_torque() {
+    let motor = Some(HingeMotor {
+        speed: 2.0,
+        max_torque: 5.0,
+    });
+    let limits = Some([-0.2, 0.2]);
+    // Мотор давит на верхний предел, поэтому нагружены обе строки.
+    let loaded = JointKind::Hinge { limits, motor };
+    for (limits, motor, break_torque) in [
+        (limits, None, 1.0),
+        (None, None, 1.0),
+        // Момент самого мотора допустим, но снятый предел к нему не прибавляется.
+        (None, motor, 5.5),
+    ] {
+        let (mut driver, wheel, desc) = loaded_driver(
+            cube(at(0.0, 0.0, 0.0)),
+            |world, body| world_joint(world, loaded, body, Vec3::ZERO),
+            Vec3::ZERO,
+        );
+        let impulses = driver.world().joint_impulses(JointHandle(1));
+        assert!((impulses.drive * 60.0 - 5.0).abs() < 0.05, "{impulses:?}");
+        assert!((impulses.upper * 60.0 - 5.0).abs() < 0.05, "{impulses:?}");
+        let broken = release(
+            &mut driver,
+            JointDesc {
+                kind: JointKind::Hinge { limits, motor },
+                break_torque: Some(break_torque),
+                ..desc
+            },
+        );
+        assert_eq!(broken, 0, "{limits:?} {motor:?}");
+        let impulses = driver.world().joint_impulses(JointHandle(1));
+        assert_eq!(impulses.upper, 0.0, "{impulses:?}");
+        let spin = driver.world().body_angular_velocity(wheel).unwrap().y;
+        if motor.is_some() {
+            assert!(spin > 0.1, "{spin}");
+        } else {
+            assert_eq!(impulses.drive, 0.0);
+            assert!(spin.abs() < 0.02, "{spin}");
+        }
+    }
+}

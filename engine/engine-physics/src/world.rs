@@ -805,6 +805,11 @@ impl PhysicsWorld {
         self.joints.get(&handle).map(|joint| &joint.desc)
     }
 
+    #[cfg(test)]
+    pub(crate) fn joint_impulses(&self, handle: JointHandle) -> crate::joint::JointImpulses {
+        self.joints[&handle].impulses
+    }
+
     pub fn joint_count(&self) -> usize {
         self.joints.len()
     }
