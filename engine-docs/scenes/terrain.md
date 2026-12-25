@@ -20,7 +20,7 @@ Distance is measured horizontally to the nearest point on each chunk. Loading ad
 
 For `Assets/terrain/hill.rveterrain`, Save writes `Assets/terrain/hill.chunks/far.rvetfar` (version 1). You may omit this derived file from source control. The loose player rebuilds it in memory if it is absent, unreadable, incompatible with the grid or chunk list, or any chunk file length differs. Save the terrain again to avoid this startup cost. Every listed chunk file must exist. An invalid or missing far file in a game archive fails scene loading (startup exit code 2).
 
-If a chunk changes without changing its file length, the player detects the content mismatch when it loads that chunk. It logs the path, keeps the distant surface and leaves collision pending. Save the terrain again and rebuild packaged games. A failed read during streaming also leaves the chunk pending until scene reload.
+If a chunk changes without changing its file length, the player detects the content mismatch when it loads that chunk. It logs the path, keeps the distant surface and leaves collision pending. Reopen the project in the editor and save it, even if you made no edits. The editor compares the decoded chunks with the stored content hashes and replaces stale far data on Save. Rebuild packaged games. A failed read during streaming also leaves the chunk pending until scene reload.
 
 All multi-byte fields are little-endian. A 26-byte header stores ASCII `RVTF`, version 1 (`u16`), `cell_size` and `height_step` (two `f64` values matching the manifest), and the record count (`u32`, at most 1,024). One Zstandard frame contains records sorted by X then Z with no duplicate coordinates. Each record contains these fields in order.
 

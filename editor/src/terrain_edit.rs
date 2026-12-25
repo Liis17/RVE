@@ -1245,8 +1245,13 @@ fn load_entry(assets_root: &Path, path: &str, slot: u64) -> Result<(EditorTerrai
     }
     let terrain = Terrain::from_parts(desc, chunks).map_err(|error| format!("{path}: {error}"))?;
     let disk_chunks = terrain.desc().chunks.iter().copied().collect();
-    let far_outdated = !read_far(assets_root, &virtual_path)
-        .is_some_and(|far| far.is_current(terrain.desc(), |coord| file_lens.get(&coord).copied()));
+    let far_outdated = !read_far(assets_root, &virtual_path).is_some_and(|far| {
+        far.is_current(terrain.desc(), |coord| file_lens.get(&coord).copied())
+            && terrain.chunks().all(|(coord, chunk)| {
+                far.chunk(*coord)
+                    .is_some_and(|record| *record.content_hash() == chunk.content_hash())
+            })
+    });
     let generator = load_generator(assets_root, path);
     Ok((
         EditorTerrain {
@@ -1820,6 +1825,59 @@ mod tests {
                 .unwrap();
         }
         builder.finish().unwrap()
+    }
+
+    #[test]
+    fn save_repairs_same_length_chunk_replacement() {
+        let root = root("same-length");
+        let path = "island.rveterrain";
+        let doc = SceneDocument::parse(
+            "main.rvescene",
+            r#"[[assets]]
+path = "/island.rveterrain"
+[[objects]]
+id = "terrain"
+static = true
+[objects.terrain]
+terrain = "/island.rveterrain"
+[[objects]]
+id = "camera"
+[objects.camera]
+"#,
+        )
+        .unwrap();
+        let mut original = terrain();
+        original.set_height_q(8, 8, 1).unwrap();
+        write_fixture(&root, path, &original);
+        let file = root.join(
+            TerrainDesc::chunk_path(&VirtualPath::parse(path).unwrap(), ChunkCoord::new(0, 0))
+                .unwrap()
+                .as_str()
+                .trim_start_matches('/'),
+        );
+        let mut replacement = terrain();
+        replacement.set_height_q(8, 8, 2).unwrap();
+        let bytes = replacement.chunks().next().unwrap().1.encode().unwrap();
+        assert_eq!(bytes.len(), fs::read(&file).unwrap().len());
+        fs::write(file, bytes).unwrap();
+        let (mut loaded, _) = EditorTerrains::load_for_document(&doc, &root).unwrap();
+        assert!(!loaded.is_dirty());
+        loaded.save_dirty(&root).unwrap();
+        let reopened = EditorTerrains::load_for_document(&doc, &root).unwrap().0;
+        assert_eq!(
+            read_far(&root, &VirtualPath::parse(path).unwrap())
+                .unwrap()
+                .chunks()[0]
+                .content_hash(),
+            &replacement.chunks().next().unwrap().1.content_hash()
+        );
+        assert!(
+            !reopened
+                .by_slot(reopened.slot_for_path(path).unwrap())
+                .unwrap()
+                .far_outdated
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
