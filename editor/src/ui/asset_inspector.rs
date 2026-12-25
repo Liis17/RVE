@@ -1003,12 +1003,36 @@ pub(crate) fn convert_image(
         .and_then(|source| Ok((source, project.assets_dir.resolve(target)?)));
     let result = files
         .map_err(|error| error.to_string())
-        .and_then(|(source, png)| crate::image_convert::convert_to_png(&source, &png));
-    if let Err(error) = result {
-        state
-            .log
-            .error(format!("Не удалось конвертировать {path}: {error}"));
-        return;
+        .and_then(|(source, png)| {
+            crate::image_convert::convert_to_png(&source, &png).map(|()| png)
+        });
+    let png = match result {
+        Ok(png) => png,
+        Err(error) => {
+            state
+                .log
+                .error(format!("Не удалось конвертировать {path}: {error}"));
+            return;
+        }
+    };
+    // Модели glTF ссылаются на JPEG напрямую: исходник удаляется, только когда ссылки переведены.
+    match crate::asset_refs::retarget_references(&project.root, &project.assets_dir, path, target) {
+        Ok(written) => {
+            for source in written {
+                state
+                    .log
+                    .info(format!("{source}: {path} заменён на {target}"));
+            }
+        }
+        Err(error) => {
+            let outcome = discard_unused_png(&error, &png);
+            state.log.error(format!(
+                "Не удалось конвертировать {path}: ссылки не обновлены: {}; {outcome}",
+                error.message
+            ));
+            state.action(Action::RefreshTree);
+            return;
+        }
     }
     state.log.info(format!("{path} конвертирован в {target}"));
     match project.assets_dir.trash_with(&[path.to_owned()], recycle) {
@@ -1018,6 +1042,24 @@ pub(crate) fn convert_image(
     state.project_selection = Some(target.to_owned());
     state.inspected_asset = Some(target.to_owned());
     state.action(Action::RefreshTree);
+}
+
+/// Удаляет PNG, созданный неудавшейся конвертацией, чтобы её можно было повторить. Если откат
+/// ссылок неполный, на PNG может ссылаться модель, поэтому файл остаётся.
+pub(crate) fn discard_unused_png(
+    error: &crate::asset_refs::RetargetError,
+    png: &std::path::Path,
+) -> String {
+    if !error.restored {
+        return format!(
+            "{} оставлен: на него могут ссылаться невосстановленные файлы",
+            png.display()
+        );
+    }
+    match std::fs::remove_file(png) {
+        Ok(()) => "созданный PNG удалён".to_owned(),
+        Err(error) => format!("созданный PNG не удалён: {}: {error}", png.display()),
+    }
 }
 
 /// Поля `.rvephysmat`, `.camerasettings` и `.postprocess`; во время Play только для чтения.

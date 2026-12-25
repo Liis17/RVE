@@ -45,7 +45,7 @@ use terrain_scene::{TerrainShowcase, TerrainTiling};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx|/путь.rvetree] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--no-bindless] [--benchmark-json /путь.json] [--warmup-frames N]";
+const USAGE: &str = "Использование: sandbox [--frames N] [--render-scale S] [--camera-settings /путь.camerasettings] [--post-process /путь.postprocess] [--resize-test] [--scene triangle|cube|shadows|materials|clustered|particles|stress|terrain] [--model /путь.fbx|/путь.gltf|/путь.glb|/путь.rvetree] [--texture /путь.png] [--environment procedural|/путь.hdr] [--debug-view lit|wireframe|normals|overdraw|lod|cascades] [--terrain-tiling plain|voronoi] [--terrain-variation-projections all|top] [--terrain-camera flyover|flat|slope] [--fog low|medium|high] [--capture /путь.png] [--debug-overlay] [--no-bindless] [--benchmark-json /путь.json] [--warmup-frames N]";
 const RESIZE_SIZE: PhysicalSize<u32> = PhysicalSize::new(960, 540);
 const RESTORE_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 720);
 

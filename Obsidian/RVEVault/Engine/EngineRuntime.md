@@ -25,7 +25,7 @@ Parent: [[Index]]
 `Contents/Resources` того же бандла: Finder запускает «голый» исполняемый файл через
 Terminal, поэтому `rve-build` публикует macOS-релиз как `.app`.
 
-Distribution player и server собираются без feature `engine-runtime/fbx`, поэтому не содержат ufbx и читают [[Glossary#Готовая модель|готовую модель]] из RVEPAK под её исходным virtual path с расширением `.fbx`. Dev-player с `--project` собирается с feature `fbx` и читает обычные FBX; диспетчеризация `Assets` по magic позволяет сохранить один путь в сцене и архиве.
+Distribution player и server собираются без features `engine-runtime/fbx` и `engine-runtime/gltf`, поэтому не содержат импортёров исходных моделей и читают [[Glossary#Готовая модель|готовую модель]] из RVEPAK под её исходным virtual path (`.fbx`, `.gltf`, `.glb`). Dev-player с `--project` собирается с обеими features и читает исходные модели; диспетчеризация `Assets` по magic позволяет сохранить один путь в сцене и архиве.
 
 На Windows `runtime.fsr_library` задаёт путь к FSR loader DLL: dev-player читает его
 относительно каталога проекта, release-player ищет файл с тем же именем в `Engine/`.

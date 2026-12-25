@@ -1,4 +1,4 @@
-//! Фоновая загрузка FBX: разбор моделей идёт в отдельном потоке, а загрузку в GPU
+//! Фоновая загрузка моделей: разбор моделей идёт в отдельном потоке, а загрузку в GPU
 //! выполняет главный поток, когда модель готова.
 
 use engine_assets::{Assets, Model};
@@ -103,7 +103,7 @@ impl ModelLoader {
             let normal_chains =
                 build_normal_chains(&model).map_err(|error| format!("{path}: {error}"))?;
             let (dependencies, dependency_warning) = match assets
-                .model_dependencies(path)
+                .model_source_dependencies(path)
                 .map_err(|error| error.to_string())
             {
                 Ok(paths) => (

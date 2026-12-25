@@ -54,7 +54,7 @@ The optional sibling `.rveterraingen` contains editor-only [generator settings](
 | `texture` | path | required for card | Card only; PNG with sRGB color and alpha |
 | `alpha_cutoff` | number | 0.5 | Card only; finite 0-1 |
 | `width, height` | number | 1 | Card only; finite 0.01-20 metres |
-| `model` | path | required for mesh | Mesh only; static `.fbx` or `.rvetree` |
+| `model` | path | required for mesh | Mesh only; static `.fbx`, `.gltf`, `.glb` or `.rvetree` |
 | `materials` | path array | [] | Mesh only; .rvemat overrides per model part |
 | `billboard_distance` | number | `.rvetree`: 60, other models: 0 | Mesh only; finite 0–2000 metres. Farther instances are drawn as billboards (see below). 0 or a value of at least `max_distance` turns billboards off |
 
@@ -268,9 +268,9 @@ wind_bend = 0.0
 
 ## Pitfalls
 
-Wind displacement is limited to half the scaled card or FBX mesh bounding-box height. Increasing `wind_bend` approaches that limit; it does not increase the height or move the base.
+Wind displacement is limited to half the scaled card or model bounding-box height. Increasing `wind_bend` approaches that limit; it does not increase the height or move the base.
 
-The player skips an individual foliage type if its PNG, FBX, `.rvetree`, or material cannot be loaded. Skinned models, Blend materials, and custom surface shaders are unsupported for foliage. One warning identifies the terrain resource and type; other types and the terrain surface remain available.
+The player skips an individual foliage type if its PNG, FBX, glTF, `.rvetree`, or material cannot be loaded. Skinned models, Blend materials, and custom surface shaders are unsupported for foliage. One warning identifies the terrain resource and type; other types and the terrain surface remain available.
 
 
 The builder validates foliage `texture`, `model` and `materials` dependencies and packages them with the terrain, including textures referenced by models and materials. Missing or invalid dependencies fail the build with exit code 2.

@@ -2,7 +2,7 @@
 
 Parent: [[Index]]
 
-`engine/engine-scene-render/src/model.rs` переносит цвет, маску и данные ветра [[Engine/EngineTree]] в renderer. Растительность тирейна принимает .rvetree наравне с FBX.
+`engine/engine-scene-render/src/model.rs` переносит цвет, маску и данные ветра [[Engine/EngineTree]] в renderer. Растительность тирейна принимает .rvetree наравне с FBX и glTF.
 
 ## Назначение
 
@@ -30,7 +30,7 @@ Parent: [[Index]]
 
 `particle_emitter_desc` forwards `wind_influence` unchanged; `scene_wind` translates runtime scene wind into the renderer frame contract.
 
-`foliage::prepare_type` выполняет общую CPU-проверку и подготовку PNG, статических FBX, `.rvetree` и Lit-материалов растительности для runtime и редактора через переданные загрузчики. `FoliageAssets` хранит модели, текстуры, материалы и пути normal maps; GPU upload и освобождение остаются у потребителей.
+`foliage::prepare_type` выполняет общую CPU-проверку и подготовку PNG, статических FBX и glTF, `.rvetree` и Lit-материалов растительности для runtime и редактора через переданные загрузчики. `FoliageAssets` хранит модели, текстуры, материалы и пути normal maps; GPU upload и освобождение остаются у потребителей.
 
 `billboard::bake_billboard` рисует на CPU дальнюю карточку типа из уже подготовленных `FoliageAssets`: два ортографических вида модели (спереди и сбоку) по 256×512 с mip-уровнями в одной текстуре 512×512, карту нормалей и меш из двух перекрещённых плоскостей через ось ствола. Результат детерминирован, на диск не пишется; потребители вызывают его вне render thread, один тип занимает 50–80 мс и 2,8 МБ. Приближения:
 

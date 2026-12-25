@@ -1,6 +1,6 @@
 # Skeletal animation
 
-Attach `animator` to a non-static object with a `mesh_renderer`. The model supplies the skeleton. Its FBX animation stacks and optional additional FBX files supply motions.
+Attach `animator` to a non-static object with a `mesh_renderer`. The model supplies the skeleton. Its FBX animation stacks or [glTF animations](assets.md#gltf-20) and optional additional FBX or glTF files supply motions.
 
 ## Concepts
 
@@ -14,7 +14,7 @@ All fields below belong to `[objects.animator]`. Lists default to empty. Use fin
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `clips` | paths | [] | Additional FBX motions with distinct stems |
+| `clips` | paths | [] | Additional `.fbx`, `.gltf` or `.glb` motions with distinct stems |
 | `default_motion` | string | absent | Nonempty startup motion |
 | `play_on_start` | bool | true | Start automatically |
 | `looping` | bool | true | Repeat playback |
@@ -24,7 +24,7 @@ All fields below belong to `[objects.animator]`. Lists default to empty. Use fin
 | `markers` | tables | [] | Timed clip events |
 | `marker_min_weight` | number | 0.5 | 0–1 minimum event weight |
 
-The filename stem of each additional FBX becomes its clip name. Stems must be unique ignoring ASCII case.
+The filename stem of each additional file becomes its clip name; a file with several animations adds `stem:animation` clips. glTF files have no marker data: add markers in the scene. Stems must be unique ignoring ASCII case.
 
 ### `[[objects.animator.blend_trees]]`
 

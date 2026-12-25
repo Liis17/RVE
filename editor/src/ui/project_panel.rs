@@ -671,6 +671,7 @@ fn kind_label(entry: &AssetEntry) -> &'static str {
         AssetKind::Material => "MATERIAL",
         AssetKind::Shader => "SHADER",
         AssetKind::Model if crate::assets_fs::is_tree(&entry.path) => "TREE",
+        AssetKind::Model if crate::assets_fs::is_gltf(&entry.path) => "GLTF",
         AssetKind::Model => "FBX",
         AssetKind::Texture => "PNG",
         AssetKind::Hdr => "HDR",

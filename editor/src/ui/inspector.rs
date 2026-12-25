@@ -1257,7 +1257,7 @@ fn show_mesh(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
             ui.separator();
             ui.label("Materials");
             if slot_count == 0 {
-                ui.weak("FBX part slots appear after the model loads.");
+                ui.weak("Part slots appear after the model loads.");
             }
             for index in 0..slot_count {
                 ui.horizontal(|ui| {
@@ -1270,12 +1270,12 @@ fn show_mesh(ui: &mut egui::Ui, state: &mut EditorState, object: &SceneObject) {
                     let mut next = current.clone();
                     egui::ComboBox::from_id_salt(("mesh-material-slot", id, index))
                         .selected_text(if current.is_empty() {
-                            "None (FBX)"
+                            "None (Model)"
                         } else {
                             &current
                         })
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut next, String::new(), "None (FBX)");
+                            ui.selectable_value(&mut next, String::new(), "None (Model)");
                             for path in &material_assets {
                                 ui.selectable_value(&mut next, path.clone(), path);
                             }
@@ -1360,7 +1360,7 @@ fn show_assigned_materials(
             });
     }
     if !any {
-        ui.weak("Assign a .rvemat above to edit a shared asset. Built-in FBX materials have no editable asset file.");
+        ui.weak("Assign a .rvemat above to edit a shared asset. Built-in model materials have no editable asset file.");
     }
 }
 
@@ -1759,7 +1759,7 @@ fn show_point_light(
     run_menu_action(state, id, ComponentKind::PointLight, action);
 }
 
-/// Секция аниматора: поля компонента, клипы из FBX и одномерные blend tree.
+/// Секция аниматора: поля компонента, клипы из FBX и glTF и одномерные blend tree.
 ///
 /// Каждое изменение идёт через `commit`, поэтому правки попадают в историю и откатываются
 /// при ошибке валидации, как у остальных компонентов.

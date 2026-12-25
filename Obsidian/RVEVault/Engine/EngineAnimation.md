@@ -36,7 +36,7 @@ Parent: [[Index]]
 |---|---|---|
 | `engine/engine-animation/src/lib.rs` | `VERSION` | Публичные реэкспорты, версия крейта `0.6.0` |
 | `engine/engine-animation/src/skeleton.rs` | `Skeleton`, `SkeletonNode`, `Joint` | Узлы в порядке родитель-первым и палитры joints |
-| `engine/engine-animation/src/clip.rs` | `Clip`, `Track`, `Key` | Привязка треков FBX к узлам по имени и сэмплинг времени |
+| `engine/engine-animation/src/clip.rs` | `Clip`, `Track`, `Key` | Привязка треков FBX и glTF к узлам по имени и сэмплинг времени |
 | `engine/engine-animation/src/pose.rs` | `Pose`, `Transform`, `skin_matrices`, `world_matrices` | Локальные TRS, композиция world с inherit modes и `inverse_bind` |
 | `engine/engine-animation/src/blend.rs` | `blend`, `line_weights` | Смешивание поз и веса одномерного дерева по порогам |
 | `engine/engine-animation/src/animator.rs` | `Animator`, `Motion`, `MotionSource`, `PlayOptions`, `MotionEvent`, `AnimatorError` | Проигрывания, crossfade, one-shot, `seek` и параметры дерева |
@@ -118,7 +118,7 @@ Parent: [[Index]]
 
 - Отдельный крейт, а не часть `engine-scene` или `engine-assets`: математика (`glam`) и состояние проигрывания отделены от схемы сцены и от данных FBX. Решение пользователя (план, этап 2).
 - Состояние аниматора не хранится в `World`, как и состояние звука: сцена остаётся схемой, а запросы скриптов применяются мостом. Поэтому Undo/Redo сцены не откатывает проигрывание.
-- Клипы из модели и из отдельных FBX сопоставляются по имени узла. Так работает процесс Mixamo: клип в своём файле, скелет в модели. Непопавшие треки становятся предупреждением, а не ошибкой.
+- Клипы из модели и из отдельных FBX и glTF сопоставляются по имени узла. Так работает процесс Mixamo: клип в своём файле, скелет в модели. Непопавшие треки становятся предупреждением, а не ошибкой.
 - Палитра строится по joints, а не по узлам: один узел может быть joint с разными `inverse_bind` в разных частях меша.
 - LOD skinned-объекта: мост считает одну палитру по модели уровня 0, а `PaletteRemap` (`engine/engine-animation/src/remap.rs`) переводит её на скелет модели уровня по именам костей: `palette0[k] · inverse(inverse_bind0_k) · inverse_bind_lod_j`. Так уровни могут иметь меньше костей и другой их порядок, а поза считается один раз. Runtime и редактор создают экземпляры skinning для частей каждого уровня с переводом.
 - Оракул `ufbx::evaluate_scene` проверяет позы, skinned-вершины и inherit modes в нескольких моментах времени; ручная математика без него не считается проверенной.

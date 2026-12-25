@@ -1134,13 +1134,14 @@ fn record_asset_recursive(
     }
 
     let tree = extension_is(path.as_str(), "rvetree");
-    if tree || extension_is(path.as_str(), "fbx") {
+    let gltf = extension_is(path.as_str(), "gltf") || extension_is(path.as_str(), "glb");
+    if tree || gltf || extension_is(path.as_str(), "fbx") {
         let dependencies = if !tree && walk.preparers.models.converts_models() {
             if let Some(dependencies) = walk.preparers.models.dependencies_for(path) {
                 dependencies
             } else {
                 let asset_path = format!("/{path}");
-                let fbx_bytes = sources
+                let source_bytes = sources
                     .handle
                     .read_all(asset_path.clone())
                     .and_then(|request| request.wait())
@@ -1148,7 +1149,7 @@ fn record_asset_recursive(
                 let prepared = walk
                     .preparers
                     .models
-                    .prepare(sources.assets, path, &fbx_bytes)?;
+                    .prepare(sources.assets, path, source_bytes)?;
                 let dependencies = sources
                     .assets
                     .model_dependencies_from_bytes(&asset_path, &prepared)
@@ -1182,6 +1183,8 @@ fn record_asset_recursive(
                 &dependency,
                 if tree {
                     "текстура дерева"
+                } else if gltf {
+                    "текстура glTF"
                 } else {
                     "текстура FBX"
                 },
@@ -1344,7 +1347,12 @@ fn record_terrain_dependencies(
             .texture
             .iter()
             .map(|p| (p, &["png"][..]))
-            .chain(foliage.model.iter().map(|p| (p, &["fbx", "rvetree"][..])))
+            .chain(
+                foliage
+                    .model
+                    .iter()
+                    .map(|p| (p, &["fbx", "gltf", "glb", "rvetree"][..])),
+            )
             .chain(foliage.materials.iter().map(|p| (p, &["rvemat"][..])))
         {
             let dependency = VirtualPath::parse(source).map_err(|error| {

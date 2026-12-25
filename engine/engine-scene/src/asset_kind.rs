@@ -39,7 +39,7 @@ impl AssetKind {
             Some("rvephysmat") => Self::PhysicsMaterial,
             Some("rvemat") => Self::Material,
             Some("rveshader") => Self::Shader,
-            Some("fbx" | "rvetree") => Self::Model,
+            Some("fbx" | "gltf" | "glb" | "rvetree") => Self::Model,
             Some("png") => Self::Texture,
             Some("hdr") => Self::Hdr,
             Some("wav" | "ogg" | "rvesound") => Self::Audio,
@@ -101,6 +101,14 @@ mod tests {
         assert_eq!(AssetKind::of("ui/hud.RVEUI"), AssetKind::Ui);
         assert_eq!(AssetKind::parse("ui"), Some(AssetKind::Ui));
         assert_eq!(AssetKind::Ui.name(), "ui");
+    }
+
+    #[test]
+    fn every_model_format_is_a_model() {
+        for path in ["a.fbx", "a.gltf", "models/a.GLB", "a.rvetree"] {
+            assert_eq!(AssetKind::of(path), AssetKind::Model, "{path}");
+        }
+        assert_eq!(AssetKind::of("a.bin"), AssetKind::Other);
     }
 
     #[test]

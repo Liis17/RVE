@@ -936,9 +936,9 @@ pub(crate) fn build_sdk_binary(
     package: &str,
     distribution: Option<BuildProfile>,
     dlss: bool,
-    fbx: bool,
+    source_models: bool,
 ) -> Result<PathBuf, BuildError> {
-    let mut command = sdk_build_command(package, distribution, dlss, fbx)?;
+    let mut command = sdk_build_command(package, distribution, dlss, source_models)?;
     let stdout = run_cargo(&mut command, "SDK build", CargoFailure::Operational)?;
     let artifact =
         parse_cargo_output(&stdout, package, "bin", None).map_err(BuildError::operational)?;
@@ -952,7 +952,7 @@ fn sdk_build_command(
     package: &str,
     distribution: Option<BuildProfile>,
     dlss: bool,
-    fbx: bool,
+    source_models: bool,
 ) -> Result<Command, BuildError> {
     let root = repo_root()?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
@@ -983,8 +983,9 @@ fn sdk_build_command(
     if dlss {
         features.push(format!("{package}/dlss"));
     }
-    if fbx {
+    if source_models {
         features.push(format!("{package}/fbx"));
+        features.push(format!("{package}/gltf"));
     }
     if !features.is_empty() {
         command.args(["--features", &features.join(",")]);
@@ -1587,7 +1588,10 @@ mod tests {
             .windows(2)
             .find(|pair| pair[0] == "--features")
             .map(|pair| pair[1]);
-        assert_eq!(features, Some("rve-server/crash-dumps,rve-server/fbx"));
+        assert_eq!(
+            features,
+            Some("rve-server/crash-dumps,rve-server/fbx,rve-server/gltf")
+        );
         assert!(arguments.contains(&"--no-default-features"));
     }
 

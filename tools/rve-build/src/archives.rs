@@ -672,6 +672,107 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
     }
 
     #[test]
+    fn gltf_model_is_packed_ready_with_external_png_and_without_source_files() {
+        let root = TempDir::create(&std::env::temp_dir(), "rve-build-gltf").unwrap();
+        let assets = root.path().join("Assets");
+        for folder in ["scenes", "models", "textures"] {
+            fs::create_dir_all(assets.join(folder)).unwrap();
+        }
+        fs::write(
+            root.path().join("project.rveproject"),
+            "id = \"gltf-test\"\nname = \"glTF Test\"\nversion = \"1\"\n[[scenes]]\npath = \"/scenes/main.rvescene\"\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("bootstrap.rves"), "").unwrap();
+        fs::write(
+            assets.join("scenes/main.rvescene"),
+            "[[assets]]\npath = \"/models/wall.gltf\"\n[[objects]]\nid = \"camera\"\n[objects.camera]\n[[objects]]\nid = \"wall\"\n[objects.mesh_renderer]\nmodel = \"/models/wall.gltf\"\n",
+        )
+        .unwrap();
+        let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let uvs = [0.0_f32, 1.0, 1.0, 1.0, 0.0, 0.0];
+        let buffer: Vec<u8> = positions
+            .iter()
+            .chain(&uvs)
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        fs::write(assets.join("models/wall.bin"), buffer).unwrap();
+        fs::write(
+            assets.join("models/wall.jpg"),
+            include_bytes!("../../../engine/engine-assets/tests/fixtures/gltf/gradient.jpg"),
+        )
+        .unwrap();
+        write_png(&assets.join("textures/wall.png"), 2, 2, [90, 90, 90, 255]);
+        let gltf = r#"{
+            "asset": { "version": "2.0" },
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "TEXCOORD_0": 1 }, "material": 0 }] }],
+            "materials": [{
+                "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } },
+                "emissiveTexture": { "index": 1 }
+            }],
+            "textures": [{ "source": 0 }, { "source": 1 }],
+            "images": [{ "uri": "../textures/wall.png" }, { "uri": "wall.jpg" }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] },
+                { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": 24 }
+            ],
+            "buffers": [{ "uri": "wall.bin", "byteLength": 60 }]
+        }"#;
+        let model = assets.join("models/wall.gltf");
+        fs::write(&model, gltf).unwrap();
+
+        let expected = Assets::new(&assets)
+            .load_model("/models/wall.gltf")
+            .unwrap();
+        let project = prepare_project(root.path()).unwrap();
+        let out = root.path().join("out");
+        let registry =
+            build_project_archives(&project, &out, BuildCompression::default(), None).unwrap();
+        let packed: Vec<_> = registry
+            .assets()
+            .keys()
+            .map(|path| path.as_str())
+            .filter(|path| path.starts_with("models/") || path.starts_with("textures/"))
+            .collect();
+        assert_eq!(packed, ["models/wall.gltf", "textures/wall.png"]);
+
+        let mut resources = ResourceSystem::start(ResourceConfig {
+            root: out,
+            source_mode: SourceMode::Registry,
+            ..ResourceConfig::default()
+        })
+        .unwrap();
+        let handle = resources.handle();
+        let bytes = handle
+            .read_all("/models/wall.gltf")
+            .and_then(|request| request.wait())
+            .unwrap();
+        assert!(is_prebuilt_model(&bytes));
+        assert_eq!(
+            Assets::with_resources(handle)
+                .load_model("/models/wall.gltf")
+                .unwrap(),
+            expected
+        );
+        resources.shutdown().unwrap();
+
+        fs::write(
+            &model,
+            gltf.replace("\"byteLength\": 60", "\"byteLength\": 61"),
+        )
+        .unwrap();
+        let error = prepare_project(root.path()).err().unwrap();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("/models/wall.gltf"), "{error}");
+    }
+
+    #[test]
     fn distribution_archive_contains_prepared_audio_for_event_and_zone_at_original_paths() {
         const OGG: &[u8] =
             include_bytes!("../../../engine/engine-audio/tests/fixtures/tone_mono_22050.ogg");
@@ -984,7 +1085,16 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
         };
         attach("/oak.obj");
         let error = prepare_project(root.path()).unwrap_err().to_string();
-        assert!(error.contains(".fbx или .rvetree"), "{error}");
+        for expected in [
+            "/terrain/island.rveterrain",
+            "/oak.obj",
+            ".fbx",
+            ".gltf",
+            ".glb",
+            ".rvetree",
+        ] {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
 
         attach("/oak.rvetree");
         fs::write(

@@ -472,9 +472,9 @@ pub(super) fn prepare_foliage_assets(
         },
         &mut |path| {
             dependencies.borrow_mut().insert(path.to_owned());
-            // Recorded before loading: a missing PNG must bring the tree back when it appears.
-            if crate::assets_fs::is_tree(path) {
-                let textures = project_assets.model_dependencies(path);
+            // Recorded before loading: a missing file must bring the model back when it appears.
+            if crate::assets_fs::is_tree(path) || crate::assets_fs::is_gltf(path) {
+                let textures = project_assets.model_source_dependencies(path);
                 dependencies
                     .borrow_mut()
                     .extend(textures.unwrap_or_default());
@@ -2117,7 +2117,7 @@ impl SceneRenderer {
             &pending,
         );
         let unknown_dependencies_changed = changes.rescan
-            || changes.png_paths().next().is_some()
+            || changes.model_dependency_paths().next().is_some()
             || !changes.directory_paths.is_empty();
         if unknown_dependencies_changed {
             loader.stale_pending();
@@ -4417,8 +4417,14 @@ fn model_reload_plan<T>(
     pending: &[String],
 ) -> ModelReloadPlan {
     let unknown_dependencies_changed = changes.rescan
-        || changes.png_paths().next().is_some()
+        || changes.model_dependency_paths().next().is_some()
         || !changes.directory_paths.is_empty();
+    // У внешнего буфера glTF может быть любое расширение или ни одного. До успешной
+    // загрузки точный список зависимостей текущей версии модели неизвестен.
+    let retry_unknown = |path: &str| {
+        unknown_dependencies_changed
+            || (!changes.paths.is_empty() && crate::assets_fs::is_gltf(path))
+    };
     let cached = models
         .iter()
         .filter_map(|(path, model)| {
@@ -4433,14 +4439,13 @@ fn model_reload_plan<T>(
             (changes.rescan
                 || key_matches_model(changes, path)
                 || dependency_changed
-                || ((model.is_none() || failed_reloads.contains(path))
-                    && unknown_dependencies_changed))
-                .then(|| path.clone())
+                || ((model.is_none() || failed_reloads.contains(path)) && retry_unknown(path)))
+            .then(|| path.clone())
         })
         .collect();
     let pending = pending
         .iter()
-        .filter(|path| unknown_dependencies_changed || key_matches_model(changes, path))
+        .filter(|path| retry_unknown(path) || key_matches_model(changes, path))
         .cloned()
         .collect();
     ModelReloadPlan { cached, pending }
@@ -5727,6 +5732,36 @@ mod tests {
     }
 
     #[test]
+    fn changed_gltf_buffer_reloads_its_model_and_models_that_failed_to_load() {
+        let models = HashMap::from([
+            ("models/a.gltf".to_owned(), Some(())),
+            ("models/b.gltf".to_owned(), Some(())),
+            ("models/failed.gltf".to_owned(), None),
+        ]);
+        let dependencies = HashMap::from([
+            (
+                "models/a.gltf".to_owned(),
+                vec![VirtualPath::parse("models/a.bin").unwrap()],
+            ),
+            (
+                "models/b.gltf".to_owned(),
+                vec![VirtualPath::parse("models/b.bin").unwrap()],
+            ),
+        ]);
+        let changes = AssetChanges {
+            paths: HashSet::from([VirtualPath::parse("models/a.bin").unwrap()]),
+            ..AssetChanges::default()
+        };
+        let pending = ["models/loading.gltf".to_owned()];
+        let plan = model_reload_plan(&changes, &models, &dependencies, &HashSet::new(), &pending);
+        assert_eq!(
+            plan.cached,
+            HashSet::from(["models/a.gltf".to_owned(), "models/failed.gltf".to_owned()])
+        );
+        assert_eq!(plan.pending, HashSet::from(pending));
+    }
+
+    #[test]
     fn hot_reload_rereads_every_slot_version_of_a_png_with_its_role() {
         // Одна PNG в metallic-roughness и normal слотах .rvemat: два ключа с разными ролями.
         let keys = [
@@ -5853,6 +5888,48 @@ mod tests {
             }],
         };
         assert_eq!(slot_texture_role(&custom, 0), TextureRole::Color);
+    }
+
+    #[test]
+    fn arbitrary_buffer_creation_retries_only_unresolved_gltf_and_known_dependents() {
+        let models = HashMap::from([
+            ("missing.gltf".to_owned(), None),
+            ("reload.GLB".to_owned(), Some(())),
+            ("other.gltf".to_owned(), Some(())),
+            ("owner.glb".to_owned(), Some(())),
+            ("missing.fbx".to_owned(), None),
+        ]);
+        let failed = HashSet::from(["reload.GLB".to_owned()]);
+        let pending = ["loading.glb".to_owned(), "loading.fbx".to_owned()];
+        for file in ["buffers/mesh.dat", "buffers/mesh"] {
+            let buffer = VirtualPath::parse(file).unwrap();
+            let dependencies = HashMap::from([
+                ("owner.glb".to_owned(), vec![buffer.clone()]),
+                (
+                    "other.gltf".to_owned(),
+                    vec![VirtualPath::parse("other.dat").unwrap()],
+                ),
+                (
+                    "reload.GLB".to_owned(),
+                    vec![VirtualPath::parse("old.bin").unwrap()],
+                ),
+            ]);
+            let changes = AssetChanges {
+                paths: HashSet::from([buffer]),
+                tree_changed: true,
+                ..AssetChanges::default()
+            };
+            let plan = model_reload_plan(&changes, &models, &dependencies, &failed, &pending);
+            assert_eq!(
+                plan.cached,
+                HashSet::from([
+                    "missing.gltf".to_owned(),
+                    "reload.GLB".to_owned(),
+                    "owner.glb".to_owned()
+                ])
+            );
+            assert_eq!(plan.pending, HashSet::from(["loading.glb".to_owned()]));
+        }
     }
 
     #[test]

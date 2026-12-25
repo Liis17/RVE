@@ -16,6 +16,13 @@ pub fn is_tree(path: &str) -> bool {
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case(engine_tree::TREE_EXTENSION))
 }
 
+/// Модель glTF: её буферы и изображения могут лежать в соседних файлах.
+pub fn is_gltf(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("gltf") || extension.eq_ignore_ascii_case("glb")
+    })
+}
+
 /// Участок местности `.rvegeo`: исходник генератора тирейна.
 pub fn is_geo_area(path: &str) -> bool {
     path.rsplit_once('.')

@@ -1,11 +1,14 @@
-//! Ссылки сцен, префабов, тирейнов, деревьев и `prefabs.rveprefabs` на файлы ресурсов: поиск перед переименованием
+//! Ссылки сцен, префабов, тирейнов, деревьев, моделей glTF и `prefabs.rveprefabs` на файлы ресурсов: поиск перед переименованием
 //! или удалением в панели Project и переписывание после переименования.
 //!
 //! Ссылкой считается любое строковое значение TOML, равное virtual path файла (`/a/b.fbx`) или
 //! начинающееся с пути папки и `/`. Файлы переписываются через `toml_edit`, поэтому меняются
 //! только сами строки, а комментарии и форматирование сохраняются.
+//!
+//! Модели `.gltf` и `.glb` ссылаются на буферы и изображения относительными URI, поэтому правка
+//! нужна и при переносе самой модели: URI пересчитываются от её нового пути.
 
-use crate::assets_fs::{AssetEntry, AssetKind, AssetsDir, is_tree, renamed_path};
+use crate::assets_fs::{AssetEntry, AssetKind, AssetsDir, is_gltf, is_tree, renamed_path};
 use crate::scene_edit::write_atomic;
 use engine_project::{PREFAB_CATALOG_FILE_NAME, PrefabCatalogFile};
 use engine_scene::SceneDocument;
@@ -233,6 +236,11 @@ impl VisitMut for Rewrite<'_> {
 /// Все сцены и префабы в `Assets/` и `prefabs.rveprefabs`, ссылающиеся на `remap.old`.
 /// Нечитаемые файлы попадают в `errors` и не считаются ссылками.
 pub fn scan(project_root: &Path, assets: &AssetsDir, remap: &PathRemap) -> ScanResult {
+    scan_all(project_root, assets, std::slice::from_ref(remap))
+}
+
+/// [`scan`] для нескольких ресурсов сразу: каждый файл читается один раз.
+fn scan_all(project_root: &Path, assets: &AssetsDir, remaps: &[PathRemap]) -> ScanResult {
     let mut result = ScanResult::default();
     let mut files = Vec::new();
     match assets.list() {
@@ -251,25 +259,9 @@ pub fn scan(project_root: &Path, assets: &AssetsDir, remap: &PathRemap) -> ScanR
         sources.push((ReferenceSource::ProjectPrefabs, catalog));
     }
     for (source, file) in sources {
-        let counted = std::fs::read_to_string(&file)
+        let counted = std::fs::read(&file)
             .map_err(|error| error.to_string())
-            .and_then(|text| match &source {
-                ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
-                    count_terrain_references(&text, remap)
-                }
-                ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Material => {
-                    let (_, count) = rewrite_material(&text, remap, false)?;
-                    Ok(count)
-                }
-                ReferenceSource::Asset(path) if is_tree(path) => {
-                    let (_, count) = rewrite_tree(&text, remap, false)?;
-                    Ok(count)
-                }
-                ReferenceSource::Asset(path) if is_generator(path) => {
-                    generator_references(&text, remap, false).map(|(_, count)| count)
-                }
-                _ => count_in_text(&text, remap),
-            });
+            .and_then(|bytes| count_references(&source, &bytes, remaps));
         match counted {
             Ok(0) => {}
             Ok(count) => result.references.push(Reference { source, count }),
@@ -277,6 +269,44 @@ pub fn scan(project_root: &Path, assets: &AssetsDir, remap: &PathRemap) -> ScanR
         }
     }
     result
+}
+
+fn count_references(
+    source: &ReferenceSource,
+    bytes: &[u8],
+    remaps: &[PathRemap],
+) -> Result<usize, String> {
+    if let ReferenceSource::Asset(path) = source
+        && is_gltf(path)
+    {
+        let files = engine_assets::gltf_references(bytes, path)?;
+        return Ok(files
+            .iter()
+            .filter(|file| map_all(remaps, file).is_some())
+            .count());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+    let mut count = 0;
+    for remap in remaps {
+        count += match source {
+            ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Terrain => {
+                count_terrain_references(text, remap)?
+            }
+            ReferenceSource::Asset(path) if AssetKind::of(path) == AssetKind::Material => {
+                rewrite_material(text, remap, false)?.1
+            }
+            ReferenceSource::Asset(path) if is_tree(path) => rewrite_tree(text, remap, false)?.1,
+            ReferenceSource::Asset(path) if is_generator(path) => {
+                generator_references(text, remap, false)?.1
+            }
+            _ => count_in_text(text, remap)?,
+        };
+    }
+    Ok(count)
+}
+
+fn map_all(remaps: &[PathRemap], value: &str) -> Option<String> {
+    remaps.iter().find_map(|remap| remap.map(value))
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -293,6 +323,7 @@ fn collect_documents(entries: &[AssetEntry], files: &mut Vec<String>) {
             AssetKind::of(&entry.path),
             AssetKind::Scene | AssetKind::Prefab | AssetKind::Terrain | AssetKind::Material
         ) || is_tree(&entry.path)
+            || is_gltf(&entry.path)
             || is_generator(&entry.path)
         {
             files.push(entry.path.clone());
@@ -402,8 +433,8 @@ type FileWriter<'a> = dyn FnMut(&Path, &[u8]) -> Result<(), String> + 'a;
 struct PreparedRewrite {
     /// Файл после переименования.
     source: ReferenceSource,
-    original: String,
-    rewritten: String,
+    original: Vec<u8>,
+    rewritten: Vec<u8>,
 }
 
 /// Переименовывает `path` в `new_name` и, если `update_references`, переписывает ссылки в
@@ -460,44 +491,30 @@ pub fn move_batch(
         .iter()
         .map(|(a, b)| PathRemap::new(a, b))
         .collect::<Vec<_>>();
-    let mut sources = Vec::new();
-    for remap in &remaps {
-        let found = scan(project_root, assets, remap);
-        if !found.errors.is_empty() {
-            return Err(format!("Перенос отменён: {}", found.errors.join("; ")));
-        }
-        for found in found.references {
-            if !sources.contains(&found.source) {
-                sources.push(found.source);
-            }
+    let found = scan_all(project_root, assets, &remaps);
+    if !found.errors.is_empty() {
+        return Err(format!(
+            "Перенос отменён: {}",
+            unreadable_message(&found.errors)
+        ));
+    }
+    let mut sources: Vec<_> = found
+        .references
+        .into_iter()
+        .map(|reference| reference.source)
+        .collect();
+    // URI перенесённой модели отсчитываются от её папки, даже если её файлы остались на месте.
+    for path in moved_gltf(assets, &remaps)? {
+        let source = ReferenceSource::Asset(path);
+        if !sources.contains(&source) {
+            sources.push(source);
         }
     }
     let mut rewrites = Vec::new();
-    for source in sources {
-        let file = source_file(project_root, assets, &source)?;
-        let original =
-            std::fs::read_to_string(file).map_err(|error| format!("{source}: {error}"))?;
-        let mut rewritten = original.clone();
-        for remap in &remaps {
-            if let Some(next) = rewrite_source(&source, &rewritten, remap)? {
-                rewritten = next;
-            }
-        }
-        let target = match &source {
-            ReferenceSource::Asset(path) => ReferenceSource::Asset(
-                remaps
-                    .iter()
-                    .find_map(|r| r.map_asset_path(path))
-                    .unwrap_or_else(|| path.clone()),
-            ),
-            ReferenceSource::ProjectPrefabs => source.clone(),
-        };
-        validate(&target, &rewritten)?;
-        rewrites.push(PreparedRewrite {
-            source: target,
-            original,
-            rewritten,
-        });
+    for source in &sources {
+        let rewrite = prepare_rewrite(project_root, assets, source, &remaps, None)
+            .map_err(|error| format!("{source}: {error}"))?;
+        rewrites.extend(rewrite);
     }
     let mut relocated: Vec<(&str, &str)> = Vec::new();
     let mut written = Vec::new();
@@ -510,7 +527,7 @@ pub fn move_batch(
         }
         for rewrite in &rewrites {
             let file = source_file(project_root, assets, &rewrite.source)?;
-            write_atomic(&file, rewrite.rewritten.as_bytes())?;
+            write_atomic(&file, &rewrite.rewritten)?;
             written.push((rewrite, file));
         }
         Ok(())
@@ -518,7 +535,7 @@ pub fn move_batch(
     if let Err(error) = transaction {
         let mut message = format!("Перенос отменён: {error}");
         for (rewrite, file) in written.into_iter().rev() {
-            if let Err(error) = write_atomic(&file, rewrite.original.as_bytes()) {
+            if let Err(error) = write_atomic(&file, &rewrite.original) {
                 message.push_str(&format!("; не восстановлен {}: {error}", rewrite.source));
             }
         }
@@ -530,6 +547,93 @@ pub fn move_batch(
         return Err(message);
     }
     Ok(rewrites.into_iter().map(|rewrite| rewrite.source).collect())
+}
+
+/// Модели glTF, которые переносятся сами или вместе с папкой.
+fn moved_gltf(assets: &AssetsDir, remaps: &[PathRemap]) -> Result<Vec<String>, String> {
+    let entries = assets.list().map_err(|error| error.to_string())?;
+    let mut files = Vec::new();
+    collect_documents(&entries, &mut files);
+    files.retain(|path| is_gltf(path) && map_all(remaps, &format!("/{path}")).is_some());
+    Ok(files)
+}
+
+/// Ошибка [`retarget_references`].
+#[derive(Debug)]
+pub struct RetargetError {
+    pub message: String,
+    /// Записей не было либо все затронутые файлы побайтно совпадают с исходными.
+    pub restored: bool,
+}
+
+/// Переводит ссылки проекта с изображения `path` на уже созданный из него PNG `target`; сам файл
+/// не перемещается, явно заданный `mimeType` изображений glTF обновляется.
+/// При ошибке уже записанные файлы восстанавливаются.
+pub fn retarget_references(
+    project_root: &Path,
+    assets: &AssetsDir,
+    path: &str,
+    target: &str,
+) -> Result<Vec<ReferenceSource>, RetargetError> {
+    retarget_with_writer(project_root, assets, path, target, &mut |file, contents| {
+        write_atomic(file, contents)
+    })
+}
+
+fn retarget_with_writer(
+    project_root: &Path,
+    assets: &AssetsDir,
+    path: &str,
+    target: &str,
+    write: &mut FileWriter<'_>,
+) -> Result<Vec<ReferenceSource>, RetargetError> {
+    let untouched = |message| RetargetError {
+        message,
+        restored: true,
+    };
+    let remap = [PathRemap::new(path, target)];
+    let found = scan_all(project_root, assets, &remap);
+    if !found.errors.is_empty() {
+        return Err(untouched(unreadable_message(&found.errors)));
+    }
+    // Все правки готовятся до первой записи.
+    let mut prepared = Vec::new();
+    for Reference { source, .. } in &found.references {
+        let rewrite = prepare_rewrite(project_root, assets, source, &remap, Some("image/png"))
+            .and_then(|rewrite| Ok((rewrite, source_file(project_root, assets, source)?)))
+            .map_err(|error| untouched(format!("{source}: {error}")))?;
+        if let (Some(rewrite), file) = rewrite {
+            prepared.push((rewrite, file));
+        }
+    }
+    for (index, (rewrite, file)) in prepared.iter().enumerate() {
+        let Err(error) = write(file, &rewrite.rewritten) else {
+            continue;
+        };
+        let mut message = format!("{}: {error}", rewrite.source);
+        for (rewrite, file) in prepared[..index].iter().rev() {
+            if let Err(error) = write(file, &rewrite.original) {
+                message.push_str(&format!("; не восстановлен {}: {error}", rewrite.source));
+            }
+        }
+        // Файл, на котором запись упала, тоже проверяется: итог важнее ответа записи.
+        let restored = prepared[..=index].iter().all(|(rewrite, file)| {
+            std::fs::read(file).is_ok_and(|contents| contents == rewrite.original)
+        });
+        return Err(RetargetError { message, restored });
+    }
+    Ok(prepared
+        .into_iter()
+        .map(|(rewrite, _)| rewrite.source)
+        .collect())
+}
+
+/// Нечитаемый файл может ссылаться на ресурс в любой папке, поэтому операция не выполняется.
+fn unreadable_message(errors: &[String]) -> String {
+    format!(
+        "ссылки в этих файлах нельзя проверить, исправьте их или уберите из Assets: {}",
+        errors.join("; ")
+    )
 }
 
 /// Переносит ресурс между папками с теми же проверками и откатом, что и переименование.
@@ -559,10 +663,10 @@ fn relocate_with_writer(
     references: &[Reference],
     write: &mut FileWriter<'_>,
 ) -> Result<(String, Vec<ReferenceSource>), String> {
-    let remap = PathRemap::new(path, target);
+    let remaps = [PathRemap::new(path, target)];
     let mut prepared = Vec::new();
     for reference in references {
-        let rewrite = prepare_rewrite(project_root, assets, &reference.source, &remap)
+        let rewrite = prepare_rewrite(project_root, assets, &reference.source, &remaps, None)
             .map_err(|error| format!("{}: {error}", reference.source))?;
         prepared.extend(rewrite);
     }
@@ -573,7 +677,7 @@ fn relocate_with_writer(
     let mut written: Vec<(&PreparedRewrite, std::path::PathBuf)> = Vec::new();
     for rewrite in &prepared {
         let result = source_file(project_root, assets, &rewrite.source)
-            .and_then(|file| write(&file, rewrite.rewritten.as_bytes()).map(|()| file));
+            .and_then(|file| write(&file, &rewrite.rewritten).map(|()| file));
         match result {
             Ok(file) => written.push((rewrite, file)),
             Err(error) => {
@@ -582,7 +686,7 @@ fn relocate_with_writer(
                     rewrite.source
                 );
                 for (restored, file) in written.iter().rev() {
-                    if let Err(error) = write(file, restored.original.as_bytes()) {
+                    if let Err(error) = write(file, &restored.original) {
                         message
                             .push_str(&format!("; не восстановлен {}: {error}", restored.source));
                     }
@@ -603,34 +707,55 @@ fn relocate_with_writer(
     Ok((target, written))
 }
 
-/// Читает файл по пути до переименования и готовит его новый текст; `None` — ссылок нет.
+/// Читает файл по пути до переименования и готовит его новое содержимое; `None` — менять нечего.
+/// `image_type` — новый MIME-тип, если изображения заменяются файлами другого формата.
 fn prepare_rewrite(
     project_root: &Path,
     assets: &AssetsDir,
     source: &ReferenceSource,
-    remap: &PathRemap,
+    remaps: &[PathRemap],
+    image_type: Option<&str>,
 ) -> Result<Option<PreparedRewrite>, String> {
     let file = source_file(project_root, assets, source)?;
-    let original = std::fs::read_to_string(&file).map_err(|error| error.to_string())?;
-    let rewritten = rewrite_source(source, &original, remap)?;
-    let Some(rewritten) = rewritten else {
-        return Ok(None);
-    };
+    let original = std::fs::read(&file).map_err(|error| error.to_string())?;
     // Файл внутри переименованной папки после переименования лежит по новому пути.
-    let source = match source {
-        ReferenceSource::Asset(path) => {
-            ReferenceSource::Asset(remap.map_asset_path(path).unwrap_or_else(|| path.clone()))
-        }
+    let target = match source {
+        ReferenceSource::Asset(path) => ReferenceSource::Asset(
+            remaps
+                .iter()
+                .find_map(|remap| remap.map_asset_path(path))
+                .unwrap_or_else(|| path.clone()),
+        ),
         ReferenceSource::ProjectPrefabs => ReferenceSource::ProjectPrefabs,
     };
-    validate(&source, &rewritten)?;
-    Ok(Some(PreparedRewrite {
-        source,
+    let rewritten = match (source, &target) {
+        (ReferenceSource::Asset(old), ReferenceSource::Asset(new)) if is_gltf(old) => {
+            engine_assets::rewrite_gltf_references(&original, old, new, image_type, |file| {
+                map_all(remaps, file)
+            })?
+            .map(|(bytes, _)| bytes)
+        }
+        _ => {
+            let text = std::str::from_utf8(&original).map_err(|error| error.to_string())?;
+            let mut rewritten: Option<String> = None;
+            for remap in remaps {
+                let next = rewrite_source(source, rewritten.as_deref().unwrap_or(text), remap)?;
+                rewritten = next.or(rewritten);
+            }
+            if let Some(rewritten) = &rewritten {
+                validate(&target, rewritten)?;
+            }
+            rewritten.map(String::into_bytes)
+        }
+    };
+    Ok(rewritten.map(|rewritten| PreparedRewrite {
+        source: target,
         original,
         rewritten,
     }))
 }
 
+/// Переписывает текстовый формат; `None` — ссылок нет.
 fn rewrite_source(
     source: &ReferenceSource,
     original: &str,
@@ -1055,6 +1180,180 @@ mod tests {
         assert!(text.contains("# дерево"), "{text}");
         let tree = engine_tree::TreeAsset::parse(&text).unwrap();
         assert_eq!(tree.dependencies(), ["/tex/new.png", "/tex/leaf.png"]);
+    }
+
+    const GLTF: &str = "{\"asset\":{\"version\":\"2.0\"},\n \"buffers\":[{\"uri\":\"hero.bin\",\"byteLength\":3}],\n \"images\":[{\"uri\":\"../tex/skin.png\"}]}";
+
+    fn gltf_project() -> TempProject {
+        let project = TempProject::new();
+        project.write("Assets/models/hero.gltf", GLTF);
+        project.write("Assets/models/hero.bin", "abc");
+        project.write("Assets/tex/skin.png", "image");
+        project
+    }
+
+    #[test]
+    fn gltf_uris_follow_renamed_buffers_and_images() {
+        let project = gltf_project();
+        let assets = project.assets();
+        for (path, name, target) in [
+            ("tex/skin.png", "body.png", "tex/body.png"),
+            ("models/hero.bin", "data.bin", "models/data.bin"),
+        ] {
+            let found = scan(&project.0, &assets, &PathRemap::new(path, target));
+            assert_eq!(
+                found.references,
+                [Reference {
+                    source: ReferenceSource::Asset("models/hero.gltf".into()),
+                    count: 1,
+                }]
+            );
+            rename_with_references(&project.0, &assets, path, name, &found.references, true)
+                .unwrap();
+        }
+        assert_eq!(
+            project.read("Assets/models/hero.gltf"),
+            GLTF.replace("skin.png", "body.png")
+                .replace("hero.bin", "data.bin")
+        );
+
+        // Бинарный контейнер переписывается так же, а битый файл попадает в ошибки.
+        let json = GLTF.replace("hero.bin", "data.bin");
+        let json = format!("{json:<width$}", width = json.len().next_multiple_of(4));
+        let mut glb = b"glTF\x02\0\0\0".to_vec();
+        glb.extend_from_slice(&(json.len() as u32 + 20).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(json.as_bytes());
+        fs::write(project.0.join("Assets/models/hero.glb"), glb).unwrap();
+        project.write("Assets/models/broken.gltf", "{");
+        let found = scan(
+            &project.0,
+            &assets,
+            &PathRemap::new("models/data.bin", "models/data.bin"),
+        );
+        assert_eq!(found.references.len(), 2);
+        assert_eq!(found.errors.len(), 1, "{:?}", found.errors);
+        assert!(found.errors[0].contains("broken.gltf"));
+    }
+
+    #[test]
+    fn moving_a_gltf_recalculates_its_own_uris() {
+        let project = gltf_project();
+        let assets = project.assets();
+        fs::create_dir(project.0.join("Assets/props")).unwrap();
+        // Модель и текстура переезжают одним пакетом, буфер остаётся на месте.
+        let written = move_batch(
+            &project.0,
+            &assets,
+            &[
+                ("models/hero.gltf".into(), "props/hero.gltf".into()),
+                ("tex/skin.png".into(), "props/skin.png".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(written, [ReferenceSource::Asset("props/hero.gltf".into())]);
+        assert_eq!(
+            project.read("Assets/props/hero.gltf"),
+            GLTF.replace("hero.bin", "../models/hero.bin")
+                .replace("../tex/skin.png", "skin.png")
+        );
+
+        // Папка целиком: относительные URI внутри неё остаются верными.
+        let project = gltf_project();
+        fs::create_dir(project.0.join("Assets/props")).unwrap();
+        move_batch(
+            &project.0,
+            &project.assets(),
+            &[("models".into(), "props/models".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            project.read("Assets/props/models/hero.gltf"),
+            GLTF.replace("../tex/", "../../tex/")
+        );
+    }
+
+    #[test]
+    fn failed_gltf_write_restores_the_model_and_the_renamed_file() {
+        let project = gltf_project();
+        let assets = project.assets();
+        let references = scan(
+            &project.0,
+            &assets,
+            &PathRemap::new("tex/skin.png", "tex/body.png"),
+        )
+        .references;
+        relocate_with_writer(
+            &project.0,
+            &assets,
+            "tex/skin.png",
+            "tex/body.png",
+            &references,
+            &mut |_, _| Err("injected".into()),
+        )
+        .unwrap_err();
+        assert_eq!(project.read("Assets/models/hero.gltf"), GLTF);
+        assert!(project.0.join("Assets/tex/skin.png").is_file());
+    }
+
+    #[test]
+    fn unreadable_gltf_blocks_moves_and_retargeting_without_changes() {
+        // Битый файл лежит отдельно, но может ссылаться на любую папку.
+        let project = gltf_project();
+        let assets = project.assets();
+        project.write(
+            "Assets/vendor/broken.gltf",
+            "{\"images\":[{\"uri\":\"../tex/",
+        );
+        fs::create_dir(project.0.join("Assets/props")).unwrap();
+        let moves = [("tex/skin.png".to_owned(), "props/skin.png".to_owned())];
+
+        let error = move_batch(&project.0, &assets, &moves).unwrap_err();
+        assert!(error.contains("vendor/broken.gltf"), "{error}");
+        assert!(project.0.join("Assets/tex/skin.png").is_file());
+        let error =
+            retarget_references(&project.0, &assets, "tex/skin.png", "tex/new.png").unwrap_err();
+        assert!(error.message.contains("vendor/broken.gltf"), "{error:?}");
+        assert!(error.restored);
+        assert_eq!(project.read("Assets/models/hero.gltf"), GLTF);
+
+        fs::remove_file(project.0.join("Assets/vendor/broken.gltf")).unwrap();
+        move_batch(&project.0, &assets, &moves).unwrap();
+        assert_eq!(
+            project.read("Assets/models/hero.gltf"),
+            GLTF.replace("../tex/", "../props/")
+        );
+    }
+
+    #[test]
+    fn failed_retargeting_reports_whether_every_file_was_restored() {
+        // Сбой второй записи; третья — откат первого файла.
+        for (failed, restored) in [(&[1][..], true), (&[1, 2][..], false)] {
+            let project = gltf_project();
+            project.write("Assets/models/copy.gltf", GLTF);
+            let mut calls = 0;
+            let error = retarget_with_writer(
+                &project.0,
+                &project.assets(),
+                "tex/skin.png",
+                "tex/new.png",
+                &mut |file, contents| {
+                    calls += 1;
+                    if failed.contains(&(calls - 1)) {
+                        return Err("injected".into());
+                    }
+                    write_atomic(file, contents)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.restored, restored, "{error:?}");
+            assert_eq!(calls, 3);
+            let unchanged = ["Assets/models/hero.gltf", "Assets/models/copy.gltf"]
+                .iter()
+                .all(|path| project.read(path) == GLTF);
+            assert_eq!(unchanged, restored);
+        }
     }
 
     struct TempProject(PathBuf);
