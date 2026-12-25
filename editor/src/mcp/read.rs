@@ -995,7 +995,18 @@ mod tests {
 
         let described = call("describe_components", &json!({}), &mut state, permissions).unwrap();
         let described_components = described["components"].as_array().unwrap();
-        assert_eq!(described_components.len(), 22);
+        assert_eq!(
+            described_components.len(),
+            super::component_kind_list().len()
+        );
+        let joint = described_components
+            .iter()
+            .find(|component| component["kind"] == "joint")
+            .expect("describe_components must include joint");
+        assert_eq!(
+            joint["default"],
+            json!(engine_scene::JointComponent::default())
+        );
         for kind in ["acoustic_shape", "acoustic_probes", "volumetric_fog"] {
             assert!(
                 described_components
