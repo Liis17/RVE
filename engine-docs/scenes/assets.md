@@ -19,7 +19,21 @@ A mesh renderer draws the parts of an FBX or glTF 2.0 model (`.fbx`, `.gltf`, `.
 
 The importer converts FBX source axes to Y-up; glTF is Y-up already. Skinned vertices keep the four largest influences with normalized weights. FBX animation stacks and glTF animations supply named clips.
 
-`rve-build` converts FBX and glTF models to prebuilt version 2 models. A release keeps the original path, for example `/models/crate.gltf`, and the player detects the prebuilt format by content. A prebuilt model is limited to 256 MiB; the limit does not apply to source files. Models of any other prebuilt version are rejected: rebuild the release with the `rve-build` of the same SDK.
+`rve-build` converts FBX and glTF models to prebuilt version 3 models. A release keeps the original path, for example `/models/crate.gltf`, and the player detects the prebuilt format by content. A prebuilt model is limited to 256 MiB; the limit does not apply to source files. Models of any other prebuilt version are rejected: rebuild the release with the `rve-build` of the same SDK.
+
+### Automatic mesh LOD
+
+Place a UTF-8 TOML file beside an FBX, GLB or glTF model. Append `.lod.toml` to the full filename. The editor, project player and release builder read this file automatically. Only the model belongs in the scene asset list. Remove the file to disable generation. A manual [LOD group](components.md#lod_group) always takes priority, including when a model is used as a manual level.
+
+The required `levels` array contains 1 to 8 tables. All fields are required finite numbers. Unknown fields, invalid values and malformed TOML fail model import.
+
+| Field | Range | Meaning |
+|---|---|---|
+| `screen_size` | Positive, strictly decreasing | Switch below this fraction of the shorter view dimension, using the level 0 bounding sphere and 10% return hysteresis |
+| `ratio` | Greater than 0 and less than 1, strictly decreasing | Target fraction of the original triangle count per part, rounded down with a minimum of one triangle |
+| `max_error` | 0 to 1 inclusive | Maximum relative simplification error, including vertex attributes. Smaller values favor fidelity |
+
+Parts keep their order, material slots and skin weights. Joint boundaries, topology and the error limit can prevent reaching a target. Import warns when a part misses its target and discards levels that do not reduce the total triangle count. Each retained level keeps its own screen threshold. With no usable levels the original model remains visible. Physics and navigation use level 0. Automatic selection applies to scene mesh renderers. Trees use manual levels only.
 
 ### glTF 2.0
 
@@ -96,6 +110,33 @@ The decoder expands indexed images and converts pixels to RGBA with a 512 MiB bu
 HDR data decodes to linear RGB within a 512 MiB limit. Invalid headers and unsupported encodings fail import.
 
 ## Examples
+
+### Add one automatic level
+
+For an existing mesh renderer referencing `/models/rock.glb`, save `Assets/models/rock.glb.lod.toml` and leave the object without a `lod_group`.
+
+```toml
+[[levels]]
+screen_size = 0.25
+ratio = 0.5
+max_error = 0.02
+```
+
+### Reduce a multi-part character
+
+For a character already using `/models/hero.fbx`, save `Assets/models/hero.fbx.lod.toml`. Keep the animator and material overrides on the original mesh renderer. Rebuild the release after changing either target.
+
+```toml
+[[levels]]
+screen_size = 0.45
+ratio = 0.65
+max_error = 0.015
+
+[[levels]]
+screen_size = 0.12
+ratio = 0.25
+max_error = 0.08
+```
 
 ### Use the template cube
 

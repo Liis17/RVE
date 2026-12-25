@@ -419,7 +419,7 @@ fn cache_key(source: &ModelSource) -> [u8; 32] {
 
 fn converter_revision() -> String {
     format!(
-        "engine-assets-{};ufbx-{UFBX_VERSION};bevy_mikktspace-{MIKKTSPACE_VERSION};gltf-{GLTF_VERSION};zune-jpeg-{ZUNE_JPEG_VERSION}",
+        "engine-assets-{};meshopt-0.7.0;ufbx-{UFBX_VERSION};bevy_mikktspace-{MIKKTSPACE_VERSION};gltf-{GLTF_VERSION};zune-jpeg-{ZUNE_JPEG_VERSION}",
         engine_assets::VERSION
     )
 }
@@ -530,6 +530,75 @@ mod tests {
         assets
             .model_source_from_bytes("/models/skin.fbx", bytes.to_vec())
             .unwrap()
+    }
+
+    #[test]
+    fn sidecar_changes_invalidate_the_snapshot_and_release_matches_loose() {
+        let root = temp_dir("rve-model-lods");
+        let assets = Assets::new(root.path());
+        let path = root.path().join("skin.fbx");
+        fs::write(&path, FIXTURE).unwrap();
+        let read = || assets.read_model_source("/skin.fbx").unwrap();
+        let plain = read();
+        let settings = root.path().join("skin.fbx.lod.toml");
+        fs::write(
+            &settings,
+            "levels=[{screen_size=0.5,ratio=0.5,max_error=1.0}]",
+        )
+        .unwrap();
+        let configured = read();
+        assert_ne!(cache_key(&plain), cache_key(&configured));
+        let loose = assets.load_model("/skin.fbx").unwrap();
+        fs::write(settings, "levels=[]").unwrap();
+        assert_ne!(cache_key(&configured), cache_key(&read()));
+        assert!(assets.load_model("/skin.fbx").is_err());
+        fs::write(path, assets.convert_model_source(&configured).unwrap()).unwrap();
+        let release = assets.load_model("/skin.fbx").unwrap();
+        assert_eq!(loose.lods, release.lods);
+        assert_eq!(loose.meshes, release.meshes);
+    }
+
+    #[test]
+    fn release_preserves_a_reduced_grid_lod_without_the_sidecar() {
+        let root = temp_dir("rve-grid-lod");
+        let assets = Assets::new(root.path());
+        let path = root.path().join("grid.fbx");
+        let settings = root.path().join("grid.fbx.lod.toml");
+        fs::write(
+            &path,
+            r#"; FBX 7.4.0 project file
+FBXHeaderExtension: { FBXHeaderVersion: 1003 FBXVersion: 7400 }
+GlobalSettings: { Version: 1000 }
+Objects: {
+ Geometry: 1000, "Geometry::Grid", "Mesh" {
+  Vertices: *27 { a: 0,0,0, 1,0,0, 2,0,0, 0,1,0, 1,1,0, 2,1,0, 0,2,0, 1,2,0, 2,2,0 }
+  PolygonVertexIndex: *16 { a: 0,1,4,-4, 1,2,5,-5, 3,4,7,-7, 4,5,8,-8 }
+  GeometryVersion: 124
+ }
+ Model: 2000, "Model::Grid", "Mesh" { Version: 232 }
+}
+Connections: {
+ C: "OO",1000,2000
+ C: "OO",2000,0
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &settings,
+            "levels=[{screen_size=0.5,ratio=0.5,max_error=1.0}]",
+        )
+        .unwrap();
+        let loose = assets.load_model("/grid.fbx").unwrap();
+        assert_eq!(loose.lods.len(), 1);
+        let indices = &loose.lods[0].parts[0];
+        assert!(!indices.is_empty() && indices.len() < loose.meshes[0].indices.len());
+
+        let bytes = assets.convert_model("/grid.fbx").unwrap();
+        fs::remove_file(settings).unwrap();
+        fs::write(path, bytes).unwrap();
+        let release = assets.load_model("/grid.fbx").unwrap();
+        assert_eq!(release.lods, loose.lods);
     }
 
     #[test]
@@ -872,6 +941,10 @@ mod tests {
         assert!(super::converter_revision().contains(&format!("ufbx-{UFBX_VERSION}")));
         assert!(
             super::converter_revision().contains(&format!("bevy_mikktspace-{MIKKTSPACE_VERSION}"))
+        );
+        assert!(
+            super::converter_revision()
+                .contains(&format!("meshopt-{}", locked_version(lock, "meshopt")))
         );
         assert_eq!(locked_version(lock, "ufbx"), UFBX_VERSION);
         assert!(super::converter_revision().contains(&format!("gltf-{GLTF_VERSION}")));

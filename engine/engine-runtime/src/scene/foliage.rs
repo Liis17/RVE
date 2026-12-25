@@ -106,6 +106,7 @@ pub(super) fn upload(
                 let path = VirtualPath::parse(source.model.as_ref().unwrap()).unwrap();
                 let path = path.as_str().to_owned();
                 let object = ObjectModel {
+                    lod_thresholds: Vec::new(),
                     leaf_collision_levels: Vec::new(),
                     levels: vec![(path.clone(), None)],
                     sphere: None,
@@ -213,6 +214,7 @@ mod tests {
     }
     fn model() -> Model {
         Model {
+            lods: Vec::new(),
             meshes: vec![ModelMesh {
                 vertices: vec![ModelVertex {
                     position: [1., 2., 3.],

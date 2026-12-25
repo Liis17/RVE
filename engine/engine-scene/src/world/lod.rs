@@ -138,6 +138,34 @@ impl LodSelector {
         level
     }
 
+    /// Select a shared-vertex index stream only for objects without a manual group.
+    pub fn select_embedded(
+        &mut self,
+        world: &World,
+        handle: ObjectHandle,
+        sphere: Option<LodSphere>,
+        eye: Vec3,
+        fov: f32,
+        thresholds: &[f32],
+    ) -> u8 {
+        if thresholds.is_empty() || world.object(handle).is_none_or(|o| o.lod_group.is_some()) {
+            return 0;
+        }
+        let Some(size) = sphere.and_then(|s| world.lod_screen_size(handle, s, eye, fov)) else {
+            return 0;
+        };
+        let previous = self.previous_level(handle).flatten().unwrap_or_default();
+        let mut level = thresholds.partition_point(|&limit| size < limit);
+        if previous > level
+            && previous <= thresholds.len()
+            && size < thresholds[previous - 1] * (1. + crate::document::LOD_HYSTERESIS)
+        {
+            level = previous;
+        }
+        self.current.insert(handle, Some(level));
+        level as u8
+    }
+
     /// Last drawn LOD, including whether the object was culled.
     pub fn previous_level(&self, handle: ObjectHandle) -> Option<Option<usize>> {
         self.previous.get(&handle).copied()

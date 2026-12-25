@@ -111,6 +111,7 @@ fn model(bones: usize) -> Model {
         .map(|(clip, name)| clip_animation(name, clip, bones))
         .collect();
     Model {
+        lods: Vec::new(),
         meshes: Vec::new(),
         textures: Vec::new(),
         skeleton: Some(ModelSkeleton { nodes, joints }),

@@ -246,6 +246,7 @@ mod tests {
 
     fn empty_model() -> Model {
         Model {
+            lods: Vec::new(),
             meshes: Vec::new(),
             textures: Vec::new(),
             skeleton: None,
@@ -282,6 +283,7 @@ mod tests {
             },
         };
         Model {
+            lods: Vec::new(),
             meshes: vec![mesh],
             textures,
             skeleton: None,

@@ -21,7 +21,8 @@ mod model;
 mod terrain;
 
 pub use model::{
-    create_model_mesh, model_alpha_mode, model_tree_surface, model_tree_vertices, model_vertices,
+    create_model_mesh, create_scene_part, model_alpha_mode, model_tree_surface,
+    model_tree_vertices, model_vertices,
 };
 pub use terrain::{
     TerrainChunkBuffers, TerrainImage, TerrainLayerImages, TerrainLayerMap, TerrainLayerMaps,

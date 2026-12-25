@@ -2699,6 +2699,40 @@ parent="rig"
     }
 
     #[test]
+    fn embedded_lod_uses_hysteresis_and_defers_to_manual_groups() {
+        let (world, mesh, sphere) = screen_lod_world("");
+        let mut selector = crate::LodSelector::default();
+        let eye = Vec3::splat(100.);
+        assert_eq!(
+            selector.select_embedded(&world, mesh, Some(sphere), eye, 1., &[0.9]),
+            0
+        );
+        let scene = format!(
+            "[[assets]]\npath=\"/base.fbx\"\n{CAMERA_SCENE}\n[[objects]]\nid=\"base\"\n[objects.mesh_renderer]\nmodel=\"/base.fbx\"\n"
+        );
+        let world = World::from_document(&parse(&scene)).unwrap();
+        let mesh = world.handle("base").unwrap();
+        let size = world.lod_screen_size(mesh, sphere, eye, 1.).unwrap();
+        assert_eq!(
+            selector.select_embedded(&world, mesh, None, eye, 1., &[0.9]),
+            0
+        );
+        assert_eq!(
+            selector.select_embedded(&world, mesh, Some(sphere), eye, 1., &[size * 1.1]),
+            1
+        );
+        selector.finish_frame();
+        assert_eq!(
+            selector.select_embedded(&world, mesh, Some(sphere), eye, 1., &[size * 0.95]),
+            1
+        );
+        assert_eq!(
+            selector.select_embedded(&world, mesh, Some(sphere), eye, 1., &[size * 0.8]),
+            0
+        );
+    }
+
+    #[test]
     fn lod_level_uses_parented_world_origin_and_unconfigured_objects_use_level_zero() {
         let scene = format!(
             "[[assets]]\npath=\"/base.fbx\"\n[[assets]]\npath=\"/lod.fbx\"\n{CAMERA_SCENE}\n[[objects]]\nid=\"root\"\n[objects.transform]\nposition=[10.0,0.0,0.0]\n[[objects]]\nid=\"mesh\"\nparent=\"root\"\n[objects.transform]\nposition=[0.0,0.0,5.0]\n[objects.mesh_renderer]\nmodel=\"/base.fbx\"\n[objects.lod_group]\n[[objects.lod_group.levels]]\nmodel=\"/lod.fbx\"\ndistance=11.0\n"
