@@ -210,6 +210,7 @@ pub(crate) struct TerrainLayerInfo {
 #[derive(Debug)]
 pub(crate) struct TerrainChunk {
     heights_q: Vec<i32>,
+    pub(crate) leaf_sources: Vec<terrain_foliage::Instance>,
     _foliage_masks: [[u64; 4]; 64],
     height_ranges: terrain::TerrainHeightPyramid,
     base: i32,
@@ -223,6 +224,7 @@ pub struct TerrainChunkFormat {
     height_step: f32,
     layer_tiling: Vec<f32>,
     foliage_types: Vec<terrain_foliage::FoliageType>,
+    leaf_ids: Vec<u8>,
 }
 
 impl TerrainChunkFormat {
@@ -233,6 +235,7 @@ impl TerrainChunkFormat {
             height_step: desc.height_step as f32,
             layer_tiling: desc.layers.iter().map(|layer| layer.tiling).collect(),
             foliage_types: desc.foliage_types.clone(),
+            leaf_ids: Vec::new(),
         }
     }
 
@@ -353,11 +356,24 @@ impl PreparedTerrainChunk {
             })?;
         staging.resize(layout.chunk_stride, 0);
         pack_terrain_chunk(&mut staging, layout, chunk, base, &normals);
+        let mut leaf_types = [None; 256];
+        for ty in &format.foliage_types {
+            if format.leaf_ids.contains(&ty.id) {
+                leaf_types[ty.id as usize] = Some(ty);
+            }
+        }
         Ok(Self {
             format: format.clone(),
             coord,
             chunk: TerrainChunk {
                 heights_q: chunk.heights_q.to_vec(),
+                leaf_sources: terrain_foliage::leaf_sources(
+                    coord,
+                    *chunk,
+                    &leaf_types,
+                    format.cell_size,
+                    format.height_step,
+                ),
                 _foliage_masks: terrain_foliage::tile_masks(chunk.foliage),
                 height_ranges,
                 base,
@@ -374,7 +390,9 @@ impl PreparedTerrainChunk {
 
     /// Heap bytes held until publication.
     pub fn memory_bytes(&self) -> usize {
-        self.staging.len() + size_of_val(self.chunk.heights_q.as_slice())
+        self.staging.len()
+            + size_of_val(self.chunk.heights_q.as_slice())
+            + size_of_val(self.chunk.leaf_sources.as_slice())
     }
 
     /// The X and Z normal components the shader reads at a chunk vertex, or `None` outside it.
@@ -1315,7 +1333,17 @@ impl Renderer {
             ],
             desc.chunk_capacity,
         )?;
-        let format = Arc::new(TerrainChunkFormat::new(desc));
+        let mut format = TerrainChunkFormat::new(desc);
+        for ty in &desc.foliage_types {
+            if ty
+                .mesh_parts
+                .iter()
+                .any(|(mesh, _)| mesh.and_then(|id| self.leaf_source(id)).is_some())
+            {
+                format.leaf_ids.push(ty.id);
+            }
+        }
+        let format = Arc::new(format);
         let mut table = vec![
             terrain::TerrainChunkGpu::default();
             desc.chunk_capacity as usize + desc.far_chunks.len()
@@ -1618,6 +1646,14 @@ impl Renderer {
         self.retired
             .retire(RetiredResource::Terrain(id, Box::new(terrain)), serial);
         Ok(())
+    }
+
+    /// CPU preparation format including the foliage types that emit falling leaves.
+    pub fn terrain_chunk_format(
+        &self,
+        id: TerrainId,
+    ) -> Result<Arc<TerrainChunkFormat>, RenderError> {
+        Ok(self.terrain_resource(id)?.format.clone())
     }
 
     /// Returns reusable chunk slots after reclaiming completed frame/upload work.
@@ -2752,6 +2788,7 @@ mod tests {
             height_step: 0.5,
             layer_tiling: vec![4.0],
             foliage_types: Vec::new(),
+            leaf_ids: Vec::new(),
         });
         let heights: Vec<i32> = (0..259 * 259).map(|index| 40 + index % 259).collect();
         let weights = [vec![255_u8; 257 * 257 * 4], vec![0; 257 * 257 * 4]];

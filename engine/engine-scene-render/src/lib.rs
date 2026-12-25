@@ -16,6 +16,7 @@ use engine_scene::{
 
 pub mod billboard;
 pub mod foliage;
+pub mod leaves;
 mod model;
 mod terrain;
 

@@ -164,9 +164,18 @@ fn conflict_bar(ui: &mut egui::Ui, document: &mut TreeDocument) {
 }
 
 fn preview(ui: &mut egui::Ui, preview: &mut TreePreview) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(4.0);
-        ui.checkbox(&mut preview.wind, "Preview Wind")
+        for (label, speed) in [("Calm", 0.0), ("Breeze", 4.0), ("Strong", 12.0)] {
+            if ui
+                .selectable_label(preview.wind_strength == speed && preview.wind, label)
+                .clicked()
+            {
+                preview.wind = true;
+                preview.wind_strength = speed;
+            }
+        }
+        ui.checkbox(&mut preview.wind, "Strength")
             .on_hover_text("Only for this preview: the scene uses its own Scene → Wind");
         ui.add_enabled(
             preview.wind,
@@ -278,6 +287,25 @@ fn parameters(ui: &mut egui::Ui, state: &mut EditorState, path: &str, tree: &mut
     section(ui, "Foliage", |ui| foliage(ui, tree));
     section(ui, "Bark", |ui| bark(ui, state, tree));
     section(ui, "Leaves", |ui| leaves(ui, state, tree));
+    section(ui, "Falling leaves", |ui| {
+        let leaves = &mut tree.leaves;
+        ui.checkbox(&mut leaves.falling, "Falling leaves");
+        slider(
+            ui,
+            "Rate",
+            "Cards per second per tree",
+            &mut leaves.fall_rate,
+            limits::FALL_RATE,
+        );
+        slider(
+            ui,
+            "Lifetime",
+            "Seconds",
+            &mut leaves.lifetime,
+            limits::LEAF_LIFETIME,
+        );
+        ui.checkbox(&mut leaves.collisions, "Collisions");
+    });
     section(ui, "Wind", |ui| {
         slider(
             ui,
@@ -569,6 +597,23 @@ fn leaves(ui: &mut egui::Ui, state: &mut EditorState, tree: &mut TreeAsset) {
     );
     // Своя текстура сама задаёт рисунок карточки.
     ui.add_enabled_ui(leaves.texture.is_none(), |ui| {
+        row(
+            ui,
+            "Texture Color",
+            "sRGB baked into the generated atlas",
+            |ui| {
+                ui.color_edit_button_srgb(&mut leaves.texture_color);
+            },
+        );
+        ui.horizontal(|ui| {
+            for (label, rgb) in [("Green", [118, 186, 62]), ("Autumn", [244, 124, 32])] {
+                if ui.button(label).clicked() {
+                    leaves.texture_color = rgb;
+                    leaves.color_light = [1.0; 3];
+                    leaves.color_dark = [0.42; 3];
+                }
+            }
+        });
         row(ui, "Shape", "Outline of a generated leaf", |ui| {
             egui::ComboBox::from_id_salt("tree_leaf_shape")
                 .selected_text(shape_label(leaves.shape))

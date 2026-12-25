@@ -129,6 +129,9 @@ pub(crate) fn make_snapshot(
             casts_shadow,
         },
     );
+    let mut leaf_collisions = terrains
+        .iter()
+        .any(|frame| gpu_scene.leaf_collision_terrains.contains(&frame.id));
     let mut draws = Vec::new();
     let mut joint_palettes = Vec::new();
     let camera_position = scene.camera.position;
@@ -138,20 +141,30 @@ pub(crate) fn make_snapshot(
         let Some(levels) = gpu_scene.by_object.get(&instance.object) else {
             continue;
         };
+        let source = gpu_scene.material_sources.get(&instance.object);
         let Some((lod_level, meshes)) = selected_level(
             lod,
             world,
             instance.object,
-            gpu_scene
-                .material_sources
-                .get(&instance.object)
-                .and_then(|model| model.sphere),
+            source.and_then(|model| model.sphere),
             camera_position,
             fov_narrow,
             levels,
         ) else {
             continue;
         };
+        if !leaf_collisions
+            && source.is_some_and(|model| {
+                model
+                    .leaf_collision_levels
+                    .contains(&usize::from(lod_level))
+            })
+        {
+            leaf_collisions = engine_scene_render::leaves::in_range(
+                camera_position,
+                instance.model.w_axis.truncate(),
+            );
+        }
         let model = instance.model.to_cols_array_2d();
         let draw_start = draws.len();
         // Анимируемый объект рисуется экземплярами skinning выбранного уровня, пока у моста есть
@@ -228,6 +241,11 @@ pub(crate) fn make_snapshot(
         particles,
         fog_volumes,
         terrains,
+        leaf_obstacles: if leaf_collisions {
+            engine_scene_render::leaves::obstacles(world)
+        } else {
+            Vec::new()
+        },
         particle_commands: Vec::new(),
         sim_time: 0.0,
         wind: engine_scene_render::scene_wind(world.wind()),

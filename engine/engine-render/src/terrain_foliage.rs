@@ -414,41 +414,119 @@ pub fn emit(
             let t = types.iter().find(|t| t.id == id).unwrap();
             let s = seed(tile.coord, c, id);
             for i in 0..n {
-                let stable_id = hash(s ^ hash(i));
-                let uv = [unit(stable_id ^ 1), unit(stable_id ^ 2)];
-                let x = c % 256;
-                let z = c / 256;
-                let a = (z + 1) * 259 + x + 1;
-                let h = [
-                    chunk.heights_q[a],
-                    chunk.heights_q[a + 1],
-                    chunk.heights_q[a + 259],
-                    chunk.heights_q[a + 260],
-                ]
-                .map(|v| v as f32 * step);
-                let (y, normal) = surface(h, uv, size);
-                let pack = |v: f32| (v.clamp(-1., 1.) * 32767.).round() as i16 as u16 as u32;
-                out.push(Instance {
-                    position: [
-                        origin[0] + (tile.coord[0] as f32 * 256. + x as f32 + uv[0]) * size,
-                        origin[1] + y,
-                        origin[2] + (tile.coord[1] as f32 * 256. + z as f32 + uv[1]) * size,
-                    ],
-                    yaw: if t.random_yaw {
-                        unit(stable_id ^ 3) * std::f32::consts::TAU
-                    } else {
-                        0.
-                    },
-                    scale: t.scale[0] + unit(stable_id ^ 4) * (t.scale[1] - t.scale[0]),
-                    normal: pack(normal[0]) | (pack(normal[2]) << 16),
-                    type_id: u32::from(id),
-                    stable_id,
-                });
+                out.push(scatter_instance(
+                    tile.coord,
+                    c,
+                    chunk.heights_q,
+                    t,
+                    s,
+                    i,
+                    size,
+                    step,
+                    origin,
+                ));
             }
         }
     }
     out
 }
+#[allow(clippy::too_many_arguments)]
+fn scatter_instance(
+    coord: [i32; 2],
+    c: usize,
+    heights: &[i32],
+    t: &FoliageType,
+    s: u32,
+    i: u32,
+    size: f32,
+    step: f32,
+    origin: [f32; 3],
+) -> Instance {
+    let id = t.id;
+    let stable_id = hash(s ^ hash(i));
+    let uv = [unit(stable_id ^ 1), unit(stable_id ^ 2)];
+    let x = c % 256;
+    let z = c / 256;
+    let a = (z + 1) * 259 + x + 1;
+    let h = [
+        heights[a],
+        heights[a + 1],
+        heights[a + 259],
+        heights[a + 260],
+    ]
+    .map(|v| v as f32 * step);
+    let (y, normal) = surface(h, uv, size);
+    let pack = |v: f32| (v.clamp(-1., 1.) * 32767.).round() as i16 as u16 as u32;
+    Instance {
+        position: [
+            origin[0] + (coord[0] as f32 * 256. + x as f32 + uv[0]) * size,
+            origin[1] + y,
+            origin[2] + (coord[1] as f32 * 256. + z as f32 + uv[1]) * size,
+        ],
+        yaw: if t.random_yaw {
+            unit(stable_id ^ 3) * std::f32::consts::TAU
+        } else {
+            0.
+        },
+        scale: t.scale[0] + unit(stable_id ^ 4) * (t.scale[1] - t.scale[0]),
+        normal: pack(normal[0]) | (pack(normal[2]) << 16),
+        type_id: u32::from(id),
+        stable_id,
+    }
+}
+
+/// Keep a bounded, spatially distributed sample only for trees that shed leaves.
+pub(crate) fn leaf_sources(
+    coord: [i32; 2],
+    chunk: TerrainChunkData<'_>,
+    types: &[Option<&FoliageType>; 256],
+    size: f32,
+    step: f32,
+) -> Vec<Instance> {
+    if types.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    let mut samples = Vec::new();
+    for index in 0..64 {
+        let mut count = 0;
+        let start = samples.len();
+        let tile = Tile {
+            coord,
+            index,
+            types: [0; 4],
+            bounds: [[0.; 3]; 2],
+            distance_squared: 0.,
+        };
+        for c in cells(&tile) {
+            let [id, d] = chunk.foliage[c];
+            let Some(t) = types[id as usize] else {
+                continue;
+            };
+            let s = seed(coord, c, id);
+            let n = cell_count(d, t.density, size * size, unit(s));
+            for i in 0..n.min(16) {
+                count += 1;
+                let slot = if count <= 16 {
+                    count - 1
+                } else {
+                    hash(s ^ hash(i)) % count
+                };
+                if slot >= 16 {
+                    continue;
+                }
+                let instance =
+                    scatter_instance(coord, c, chunk.heights_q, t, s, i, size, step, [0.; 3]);
+                if count <= 16 {
+                    samples.push(instance)
+                } else {
+                    samples[start + slot as usize] = instance
+                }
+            }
+        }
+    }
+    samples
+}
+
 #[derive(Clone, Copy)]
 pub struct Pass {
     pub view_projection: [[f32; 4]; 4],
@@ -817,6 +895,33 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Instance, type_id), 24);
         assert_eq!(std::mem::offset_of!(Instance, stable_id), 28);
         assert_eq!(Wind::default().strength, 0.);
+    }
+    #[test]
+    fn shedding_sample_matches_scatter_and_is_bounded() {
+        let heights = vec![4; 259 * 259];
+        let map = vec![[0, 255]; 256 * 256];
+        let data = chunk(&heights, &map);
+        let mut types = [None; 256];
+        assert!(leaf_sources([0, 0], data, &types, 1., 0.5).is_empty());
+        let tree = ty(0);
+        types[0] = Some(&tree);
+        let samples = leaf_sources([0, 0], data, &types, 1., 0.5);
+        assert_eq!(samples.len(), 64 * 16);
+        let chunks = [([0, 0], data)];
+        let types = [tree];
+        let tiles = select_tiles(&chunks, &types, 1., 0.5, [0.; 3], [0.; 3], Wind::default());
+        let prefix = candidate_prefix(&[1024], 1024);
+        let all = emit(
+            &tiles[..1],
+            &chunks,
+            &types,
+            &prefix,
+            1.,
+            0.5,
+            [0.; 3],
+            [0.; 3],
+        );
+        assert!(samples[..16].iter().all(|s| all.contains(s)));
     }
     #[test]
     fn scatter_order_and_overflow_are_byte_stable() {
