@@ -22,6 +22,7 @@ mod input;
 mod layout;
 mod materials;
 mod mcp;
+mod nav_bake;
 mod new_project;
 mod pad_preset_edit;
 mod play;

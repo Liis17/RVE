@@ -114,6 +114,7 @@ pub fn project_file_icon(path: &str) -> &'static str {
     for (extension, icon) in [
         ("rveacoustic", "acoustic-material"),
         ("rveacoustics", "acoustic-probes"),
+        ("rvenav", "Folders/scene"),
         ("rvepadpreset", "pad-preset"),
         ("rvetchunk", "terrain"),
         ("rveterraingen", "terrain"),
@@ -468,6 +469,7 @@ mod tests {
             ("a.rvesound", "audio-file"),
             ("a.RVEACOUSTIC", "acoustic-material"),
             ("a.rveacoustics", "acoustic-probes"),
+            ("a.rvenav", "Folders/scene"),
             ("a.rvepadpreset", "pad-preset"),
             ("a.cube", "color-lut"),
             ("a.ttf", "font"),

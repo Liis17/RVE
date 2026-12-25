@@ -18,6 +18,7 @@ use crate::ui::UiDelivery;
 use crate::ui_lua;
 use engine_console::CommandSpec;
 use engine_files::VirtualPath;
+use engine_nav::PathStatus;
 use engine_physics::Ray;
 use engine_project::InputActionKind;
 use engine_scene::{
@@ -572,6 +573,7 @@ pub(crate) fn create_lua(
     rve.set("destroy", destroy_function(&lua, active_call.clone())?)?;
     rve.set("scene", scene_table(&lua, active_call.clone())?)?;
     rve.set("app", app_table(&lua, active_call.clone())?)?;
+    rve.set("nav", nav_table(&lua, active_call.clone())?)?;
     rve.set("prefabs", prefabs_table(&lua, active_call.clone())?)?;
     rve.set("send", send_function(&lua, active_call.clone())?)?;
     rve.set("broadcast", broadcast_function(&lua, active_call.clone())?)?;
@@ -5941,6 +5943,43 @@ fn scene_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
         })?,
     )?;
     Ok(scene)
+}
+
+/// `rve.nav`: `find_path(from, to)` возвращает `{status, points}` либо `nil` и причину отказа.
+fn nav_table(lua: &Lua, active_call: ActiveCall) -> mlua::Result<Table> {
+    let nav = lua.create_table()?;
+    nav.set(
+        "find_path",
+        lua.create_function(move |lua, (from, to): (Table, Table)| {
+            let from = Vec3::from_array(read_vector(&from, "from")?);
+            let to = Vec3::from_array(read_vector(&to, "to")?);
+            let result = with_active_call(&active_call, |transaction| {
+                Ok(transaction.find_path(from, to))
+            })?;
+            let path = match result {
+                Ok(path) => path,
+                Err(failure) => {
+                    let reason = lua.create_string(failure.reason())?;
+                    return Ok((Value::Nil, Value::String(reason)));
+                }
+            };
+            let table = lua.create_table()?;
+            table.set(
+                "status",
+                match path.status {
+                    PathStatus::Found => "complete",
+                    PathStatus::Partial => "partial",
+                },
+            )?;
+            let points = lua.create_table()?;
+            for point in path.points {
+                points.push(vector_table(lua, point.to_array())?)?;
+            }
+            table.set("points", points)?;
+            Ok((Value::Table(table), Value::Nil))
+        })?,
+    )?;
+    Ok(nav)
 }
 
 /// `rve.app`: `quit()` запрашивает штатное завершение после успешного callback.

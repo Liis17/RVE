@@ -259,6 +259,11 @@ impl ResourceHandle {
         &self.inner.root
     }
 
+    /// The configured source selection. [`SourceMode::Registry`] means a packed release build.
+    pub fn source_mode(&self) -> &SourceMode {
+        &self.inner.source_mode
+    }
+
     /// Returns a snapshot of request statistics for this service.
     pub fn stats(&self) -> ResourceStats {
         self.inner
@@ -464,6 +469,7 @@ fn close_jobs(jobs: &JobSender) {
 
 struct HandleInner {
     root: PathBuf,
+    source_mode: SourceMode,
     jobs: JobSender,
     outstanding: Arc<Outstanding>,
     memory: Arc<MemoryBudget>,
@@ -855,6 +861,7 @@ fn start_inner(
             let handle = ResourceHandle {
                 inner: Arc::new(HandleInner {
                     root: config.root,
+                    source_mode: config.source_mode,
                     jobs,
                     outstanding: Arc::new(Outstanding {
                         used: AtomicUsize::new(0),

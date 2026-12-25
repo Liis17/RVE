@@ -911,7 +911,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi20_and_abi21_descriptor_tables_use_the_historical_stride_on_the_current_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -966,7 +966,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi22_and_abi27_guest_descriptor_tables_use_the_historical_layout() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1025,7 +1025,7 @@ mod abi_compat_tests {
 
     #[test]
     fn abi28_guest_descriptor_table_loads_on_the_abi29_host() {
-        assert_eq!(RVE_SCRIPT_ABI_VERSION, 35);
+        assert_eq!(RVE_SCRIPT_ABI_VERSION, 36);
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
@@ -1046,12 +1046,12 @@ mod abi_compat_tests {
     }
 
     #[test]
-    fn abi29_through_abi34_guest_descriptor_tables_load_on_the_current_host() {
+    fn abi29_through_abi35_guest_descriptor_tables_load_on_the_current_host() {
         let current = rve_sdk::script_module! {
             "Probe" => probe,
             "SecondProbe" => second_probe,
         };
-        for abi_version in [29, 30, 31, 32, 33, 34] {
+        for abi_version in [29, 30, 31, 32, 33, 34, 35] {
             let guest = Box::leak(Box::new(RveModule {
                 header: RveHeader {
                     abi_version,

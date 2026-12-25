@@ -5,8 +5,10 @@
 //! только после конца кадра. Текущая сцена меняется лишь при успешной замене.
 
 use engine_files::VirtualPath;
+use engine_nav::NavGraph;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub(crate) struct SceneState {
@@ -18,6 +20,8 @@ pub(crate) struct SceneState {
     pub(crate) request: Option<String>,
     /// Запрос штатного завершения приложения, принятый успешным callback.
     pub(crate) quit_requested: bool,
+    /// Навигационная сетка текущей сцены.
+    pub(crate) navigation: Option<Arc<NavGraph>>,
 }
 
 pub(crate) type SharedSceneState = Rc<RefCell<SceneState>>;

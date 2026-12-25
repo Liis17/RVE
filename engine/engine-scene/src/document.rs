@@ -65,6 +65,8 @@ impl Error for SceneError {}
 pub struct SceneDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind: Option<crate::SceneWind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation: Option<crate::SceneNavigation>,
     #[serde(default)]
     pub assets: Vec<SceneAsset>,
     #[serde(default)]
@@ -175,6 +177,16 @@ impl SceneDocument {
                 ));
             }
             wind.validated(source)?;
+        }
+        if let Some(navigation) = self.navigation {
+            if self.kind == DocumentKind::Prefab {
+                return Err(SceneError::new(
+                    source,
+                    None,
+                    "navigation is not allowed in a prefab",
+                ));
+            }
+            navigation.validate(source)?;
         }
         let mut asset_paths = HashSet::with_capacity(self.assets.len());
         for asset in &self.assets {

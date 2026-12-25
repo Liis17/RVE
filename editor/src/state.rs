@@ -410,6 +410,8 @@ pub struct EditorState {
     pub(crate) placement_preview_bounds: Option<(String, [glam::Vec3; 2])>,
     pub terrain_generate: crate::terrain_generate::TerrainGenerateManager,
     pub terrain_geo_import: crate::terrain_geo_import::GeoImport,
+    /// Background bake of the open scene's navigation mesh.
+    pub nav_bake: crate::nav_bake::NavBake,
     pub terrain_chunk_editing: bool,
     pub terrain_tools: crate::ui::scene_view::terrain_tools::Settings,
     pub terrain_preview_segments: Vec<[glam::Vec3; 2]>,
@@ -586,6 +588,7 @@ impl EditorState {
             },
             terrain_generate: Default::default(),
             terrain_geo_import: Default::default(),
+            nav_bake: Default::default(),
             terrain_chunk_editing: false,
             terrain_tools: Default::default(),
             terrain_preview_segments: Vec::new(),

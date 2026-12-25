@@ -40,7 +40,7 @@ printf "status=%s\n" "$?"
 
 `rve-build check PROJECT`
 
-Validate project and reachable assets, print project, scene, asset and per-archive counts. No export, Rust compilation, player build or Vulkan test. Does not generally verify Windows DLLs. Acoustic probes require a valid Steam Audio library even for this check.
+Validate project and reachable assets, print project, scene, asset and per-archive counts. No export, Rust compilation, player build or Vulkan test. Does not generally verify Windows DLLs. Acoustic probes require a valid Steam Audio library even for this check. Scenes with `[navigation]` have their collision models and terrain loaded, but the mesh is not baked.
 
 | Key | Type | Default | Meaning and constraints |
 |---|---|---|---|
@@ -326,7 +326,7 @@ echo "$?"  # 0
 
 - `--output DIR` is required by build and sdk. The destination must not already exist. Use a fresh name for each export.
 - `--debug` selects debug player or server and debug Rust scripts. The debug player includes the developer console. Both profiles use packaged assets. Omit for optimized distribution.
-- `--with-server` adds the dedicated server. `--server-only` emits a standalone headless layout and skips client Vulkan and acoustic baking. Choose at most one. Enable networking in the project before running a server.
+- `--with-server` adds the dedicated server. `--server-only` emits a standalone headless layout and skips client Vulkan and acoustic baking. Navigation meshes are included. Choose at most one. Enable networking in the project before running a server.
 - `--compression` defaults to `zstd`. Use `lz4` for LZ4 blocks or `none` for uncompressed payloads. See [Archives](archives.md).
 - `--vulkan-sdk DIR` selects the Vulkan SDK for macOS packaging. Supply a complete installation including the loader, MoltenVK and ICD manifest. An invalid explicit path fails. Without it the builder can use the bundled runtime, `VULKAN_SDK` or a Homebrew installation.
 - `sdk` requires exactly one toolchain choice. `--rust-toolchain DIR` copies a Rust installation including Cargo and rustc. `--no-rust-toolchain` omits it. Rust projects still require a working toolchain.

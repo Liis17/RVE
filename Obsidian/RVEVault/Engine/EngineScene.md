@@ -235,6 +235,10 @@ Parent: [[Index]]
 
 Контракты: `SceneObject.volumetric_fog`, accessor `World::volumetric_fog`, запись `World::set_volumetric_fog`; `PrefabOverride.volumetric_fog` заменяет компонент целиком; `SceneFrame.fog_volumes: Vec<FogVolumeInstance>` содержит активные объёмы в порядке объектов. Перевод в renderer — [[Engine/EngineSceneRender]].
 
+## Навигация сцены
+
+Опциональная секция `[navigation]` (`SceneNavigation`, `engine/engine-scene/src/navigation.rs`) включает [[Engine/EngineNav|навигационную сетку]] и задаёт профиль агента: `agent_radius` 0..10 (0.4), `agent_height` 0.1..20 (1.8), `max_climb` 0..5 и меньше высоты (0.3), `max_slope` 0..89 (45), `cell_size` 0.05..10 (0.2), `cell_height` 0.01..5 (0.1), `layer_mask` ненулевая (все слои). Пустая секция — значения по умолчанию; они не записываются. Неизвестные поля запрещены, в префабе секция запрещена. `World::navigation` отдаёт настройки текущей сцены; `replace_nonpersistent` берёт их из новой. Сама сетка в `World` не хранится.
+
 ## Игровой UI canvas
 
 Объект может содержать `ui_canvas` с объявленным в `[[assets]]` документом `.rveui`, `visible` и необязательным layer override. Сцена проверяет только ссылку и расширение; формат и содержимое документа проверяет [[Engine/EngineGui]]. Полная схема — `engine/engine-scene/src/ui_canvas.rs`; компонент входит в prefab override целиком.

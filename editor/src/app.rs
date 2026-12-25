@@ -169,13 +169,17 @@ fn prepare_play_scene(
     warnings.extend(editor_scene.load_terrains(project.assets_dir.root())?);
     prefabs.prepare_terrain_physics(&world, editor_scene.terrains())?;
     prefabs.prepare_ui(&world, &project.assets)?;
-    let scene = PlayScene::prepare(
+    let mut scene = PlayScene::prepare(
         path,
         world,
         prefabs,
         |label| project.read_text(label),
         &project.assets,
     )?;
+    if let Err(warning) = scene.load_navigation(project.assets_dir.root(), editor_scene.terrains())
+    {
+        warnings.push(warning);
+    }
     Ok((scene, warnings))
 }
 
@@ -920,6 +924,7 @@ impl EditorApp {
         self.state.build_settings = None;
         self.state.terrain_generate.reset();
         self.state.terrain_geo_import.close();
+        self.state.nav_bake.reset();
         self.acoustic_bake.reset();
         if let Some(job) = self.state.build.take() {
             job.kill();
@@ -1039,6 +1044,7 @@ impl EditorApp {
             || (self.state.tree_preview.view.visible && self.state.tree_preview.is_building())
             || self.state.model_loader.has_pending()
             || self.acoustic_bake.is_running()
+            || self.state.nav_bake.is_running()
             || self
                 .gpu
                 .as_ref()
@@ -1545,6 +1551,7 @@ impl EditorApp {
             scene.commit_terrain_stroke();
         }
         self.state.terrain_generate.reset();
+        self.state.nav_bake.reset();
         self.acoustic_bake.reset();
         self.state.advance_mcp_generation();
         self.state.scene = Some(scene);
@@ -2070,6 +2077,8 @@ impl EditorApp {
                 }
             };
         let play_document = editor_scene.view().clone();
+        let scene_path = editor_scene.path().cloned();
+        let terrains = editor_scene.terrains().clone();
         let mut prefabs = prefabs.with_enabled_scenes(enabled_scene_paths(project));
         let mut world = match World::from_document(&play_document) {
             Ok(world) => world,
@@ -2126,6 +2135,7 @@ impl EditorApp {
         let mut ui_images = None;
         let player_save_path = player_save_path(&project.root);
         let mut save_warning = None;
+        let mut navigation_warning = None;
         let splash = play_shows_splash(&project.settings, self.state.scene.as_ref()).then(|| {
             crate::play_splash::PlaySplash::new(
                 &project.settings.splash,
@@ -2141,6 +2151,17 @@ impl EditorApp {
             ui_images = Some(prefabs.ui_images().clone());
             let model_geometry =
                 PlaySession::load_model_geometry(&world, &prefabs, &project.assets)?;
+            let navigation = crate::nav_bake::load_for_play(
+                project.assets_dir.root(),
+                scene_path.as_ref().map(VirtualPath::as_str),
+                &world,
+                &model_geometry,
+                &terrains,
+            )
+            .unwrap_or_else(|warning| {
+                navigation_warning = Some(warning);
+                None
+            });
             let animation = crate::viewport::animation::project_bridge(&world, &project.assets);
             let steam_audio_library = project
                 .settings
@@ -2170,6 +2191,7 @@ impl EditorApp {
                 animation,
             )?;
             session.set_fog_quality(project.fog_quality);
+            session.set_navigation(navigation);
             let loaded = play_save_schema(&project.settings.save, |path| project.read_text(path))
                 .and_then(|schema| session.load_save_file(&player_save_path, &schema));
             if let Err(error) = loaded {
@@ -2180,6 +2202,9 @@ impl EditorApp {
             }
             Ok(session)
         })();
+        if let Some(warning) = navigation_warning {
+            self.state.log.warn(warning);
+        }
         if let Some(error) = save_warning {
             self.state
                 .log
@@ -3142,15 +3167,15 @@ fn spawn_play_process(
         None
     };
     let scene = match editor_scene
-        .map(|scene| write_play_scene_snapshot(root, scene))
+        .map(|scene| {
+            let (path, virtual_path) = write_play_scene_snapshot(root, scene)?;
+            temp_files.push(path.clone());
+            temp_files.extend(copy_play_navigation(root, scene, &path)?);
+            Ok::<_, String>(virtual_path)
+        })
         .transpose()
     {
-        Ok(scene) => {
-            if let Some((path, _)) = &scene {
-                temp_files.push(path.clone());
-            }
-            scene.map(|(_, virtual_path)| virtual_path)
-        }
+        Ok(scene) => scene,
         Err(error) => {
             for path in &temp_files {
                 let _ = std::fs::remove_file(path);
@@ -3197,6 +3222,30 @@ fn write_play_scene_snapshot(
     let path = root.join("Assets").join(&file_name);
     std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok((path, virtual_path.as_str().to_owned()))
+}
+
+/// Копирует запечённую навигационную сетку сцены к её снимку: player ищет `.rvenav` рядом со
+/// сценой, которую открыл. Без файла player сам предупредит об отсутствии сетки.
+fn copy_play_navigation(
+    root: &Path,
+    scene: &EditorScene,
+    snapshot: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let assets = root.join("Assets");
+    let (Some(_), Some(path)) = (scene.document().navigation, scene.path()) else {
+        return Ok(None);
+    };
+    let (Some(source), Some(target)) = (
+        engine_nav_scene::sidecar_path(&assets.join(path.as_str())),
+        engine_nav_scene::sidecar_path(snapshot),
+    ) else {
+        return Ok(None);
+    };
+    if !source.is_file() {
+        return Ok(None);
+    }
+    std::fs::copy(&source, &target).map_err(|error| format!("{}: {error}", source.display()))?;
+    Ok(Some(target))
 }
 
 /// Снимок несохранённого списка тяжёлых префабов для `--prefab-catalog`. Файл живёт в каталоге
@@ -4266,6 +4315,12 @@ impl WindowHandler for EditorApp {
             self.state.log.push(level, message);
             self.refresh_tree_only();
         }
+        let nav_bake_result = self.state.nav_bake.poll();
+        let nav_bake_changed = nav_bake_result.is_some();
+        if let Some((level, message)) = nav_bake_result {
+            self.state.log.push(level, message);
+            self.refresh_tree_only();
+        }
         let acoustic_bake_changed = self.acoustic_bake.poll();
         self.sync_acoustic_bake_state();
         let background_pending = self.background_pending();
@@ -4280,6 +4335,7 @@ impl WindowHandler for EditorApp {
             || repair_pending
             || play_output
             || acoustic_bake_changed
+            || nav_bake_changed
             || terrain_preview_pending
             || self.state.terrain_generate.needs_poll()
             || geo_import_pending
@@ -5985,6 +6041,53 @@ return S
         let document = engine_scene::SceneDocument::parse("play.rvescene", &text).unwrap();
         assert_eq!(document.wind.unwrap().strength, 7.0);
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn process_play_copies_the_navigation_mesh_next_to_the_scene_snapshot() {
+        let root = std::env::temp_dir().join(format!("rve-play-nav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Assets/scenes")).unwrap();
+        let mut scene = EditorScene::parse(
+            VirtualPath::parse("scenes/open.rvescene").unwrap(),
+            "[navigation]\n[[objects]]\nid = \"camera\"\n[objects.camera]\n",
+            crate::scene_edit::no_prefabs(),
+        )
+        .unwrap();
+        let snapshot = root.join("Assets/rve-play-1-2.rvescene");
+        assert_eq!(copy_play_navigation(&root, &scene, &snapshot), Ok(None));
+
+        std::fs::write(root.join("Assets/scenes/open.rvenav"), b"mesh").unwrap();
+        let copy = root.join("Assets/rve-play-1-2.rvenav");
+        assert_eq!(
+            copy_play_navigation(&root, &scene, &snapshot),
+            Ok(Some(copy.clone()))
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"mesh");
+
+        // Копия удаляется вместе со снимком, даже если процесс не запустился.
+        std::fs::remove_file(&copy).unwrap();
+        let failed = spawn_play_process(
+            &root,
+            None,
+            None,
+            Some(&scene),
+            false,
+            root.join("no-such-player"),
+            &[],
+            None,
+            Arc::new(|| {}),
+        );
+        assert!(failed.is_err());
+        let left = std::fs::read_dir(root.join("Assets"))
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_file())
+            .count();
+        assert_eq!(left, 0);
+
+        scene.set_navigation(None, None).unwrap();
+        assert_eq!(copy_play_navigation(&root, &scene, &snapshot), Ok(None));
         std::fs::remove_dir_all(root).unwrap();
     }
 
