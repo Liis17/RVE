@@ -1296,6 +1296,7 @@ impl WindowHandler for Sandbox {
                         material: Some(material),
                         model,
                         previous_model: Some(previous_model),
+                        mesh_lod: 0,
                         lod_level: 0,
                         casts_shadow: true,
                         skin: None,

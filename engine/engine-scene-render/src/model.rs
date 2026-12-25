@@ -80,6 +80,47 @@ pub fn model_alpha_mode(mode: ModelAlphaMode) -> AlphaMode {
     }
 }
 
+/// Upload a scene part with one shared vertex stream for all embedded levels.
+pub fn create_scene_part(
+    renderer: &mut Renderer,
+    model: &engine_assets::Model,
+    part: usize,
+    animated: bool,
+) -> Result<MeshId, RenderError> {
+    let mesh = &model.meshes[part];
+    let skin = mesh
+        .skin
+        .as_ref()
+        .zip(model.skeleton.as_ref())
+        .filter(|_| animated);
+    if model.lods.is_empty() && skin.is_none() {
+        return create_model_mesh(renderer, mesh);
+    }
+    let lods = model
+        .lods
+        .iter()
+        .map(|lod| lod.parts[part].as_slice())
+        .collect::<Vec<_>>();
+    let weights = skin.map(|(skin, skeleton)| {
+        let vertices = skin
+            .joints
+            .iter()
+            .zip(&skin.weights)
+            .map(|(joints, weights)| engine_render::SkinVertex {
+                joints: *joints,
+                weights: *weights,
+            })
+            .collect::<Vec<_>>();
+        (vertices, skeleton.joints.len() as u32)
+    });
+    renderer.create_mesh_with_lods(
+        &model_vertices(mesh),
+        &mesh.indices,
+        weights.as_ref().map(|(v, n)| (v.as_slice(), *n)),
+        &lods,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

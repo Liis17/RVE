@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 pub(crate) const MAGIC: &[u8; 8] = b"RVEMODEL";
-pub const PREBUILT_MODEL_VERSION: u32 = 2;
+pub const PREBUILT_MODEL_VERSION: u32 = 3;
 pub const PREBUILT_MODEL_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +94,7 @@ pub(crate) struct PreparedMesh {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreparedModel {
+    pub(crate) lods: Vec<crate::ModelLod>,
     pub(crate) texture_references: Vec<TextureReference>,
     /// `None` is a clip-only file. `Some` contains all model parts in load order.
     pub(crate) meshes: Option<Vec<PreparedMesh>>,
@@ -149,6 +150,7 @@ pub(crate) fn encode(model: &PreparedModel) -> Result<Vec<u8>, String> {
 
 #[cfg(any(feature = "fbx", feature = "gltf", test))]
 fn encode_with_limit(model: &PreparedModel, limit: usize) -> Result<Vec<u8>, String> {
+    validate_lods(model)?;
     let mut writer = Writer::new(limit);
     writer.bytes(MAGIC)?;
     writer.u32(PREBUILT_MODEL_VERSION)?;
@@ -256,6 +258,16 @@ fn encode_with_limit(model: &PreparedModel, limit: usize) -> Result<Vec<u8>, Str
     }
     writer.bool(model.has_animation_stacks)?;
     encode_animations(&mut writer, &model.clips)?;
+    writer.count(model.lods.len())?;
+    for lod in &model.lods {
+        writer.f32(lod.screen_size)?;
+        for part in &lod.parts {
+            writer.count(part.len())?;
+            for &i in part {
+                writer.u32(i)?;
+            }
+        }
+    }
     Ok(writer.into_inner())
 }
 
@@ -415,11 +427,31 @@ fn decode_with_limits(
     };
     let has_animation_stacks = reader.bool()?;
     let clips = decode_animations(&mut reader)?;
+    let count = reader.count(4, "LOD")?;
+    if count > 8 {
+        return Err("слишком много уровней LOD".into());
+    }
+    let mut lods = reader.vector::<crate::ModelLod>(count)?;
+    for _ in 0..count {
+        let screen_size = reader.f32()?;
+        let n = meshes.as_ref().map_or(0, Vec::len);
+        let mut parts = reader.vector::<Vec<u32>>(n)?;
+        for _ in 0..n {
+            let len = reader.count(4, "индексов LOD")?;
+            let mut indices = reader.vector::<u32>(len)?;
+            for _ in 0..len {
+                indices.push(reader.u32()?);
+            }
+            parts.push(indices);
+        }
+        lods.push(crate::ModelLod { screen_size, parts });
+    }
     if reader.remaining() != 0 {
         return Err("готовая модель содержит лишние байты в конце".to_owned());
     }
 
     let model = PreparedModel {
+        lods,
         texture_references,
         meshes,
         skeleton,
@@ -661,7 +693,33 @@ fn decode_keys<const N: usize>(reader: &mut Reader<'_>) -> Result<Vec<ModelKey<[
     Ok(keys)
 }
 
+fn validate_lods(model: &PreparedModel) -> Result<(), String> {
+    let base = model.meshes.as_deref().unwrap_or_default();
+    let mut previous = base.iter().map(|m| m.indices.len()).sum::<usize>();
+    let mut threshold = f32::INFINITY;
+    for lod in &model.lods {
+        let size = lod.parts.iter().map(Vec::len).sum::<usize>();
+        if model.lods.len() > 8
+            || !(lod.screen_size > 0. && lod.screen_size < threshold)
+            || size >= previous
+            || lod.parts.len() != base.len()
+            || lod.parts.iter().zip(base).any(|(p, m)| {
+                p.is_empty()
+                    || !p.len().is_multiple_of(3)
+                    || p.len() > m.indices.len()
+                    || p.iter().any(|&i| i as usize >= m.vertices.len())
+            })
+        {
+            return Err("некорректный уровень LOD".into());
+        }
+        threshold = lod.screen_size;
+        previous = size;
+    }
+    Ok(())
+}
+
 fn validate(model: &PreparedModel) -> Result<(), String> {
+    validate_lods(model)?;
     if let Some(meshes) = &model.meshes {
         if meshes.is_empty() {
             return Err("готовая модель не содержит частей".to_owned());
@@ -1011,6 +1069,7 @@ mod tests {
 
     fn model() -> PreparedModel {
         PreparedModel {
+            lods: Vec::new(),
             texture_references: vec![TextureReference::Embedded {
                 name: "texture.png".to_owned(),
                 png: vec![1, 2, 3],
@@ -1127,10 +1186,30 @@ mod tests {
     }
 
     #[test]
+    fn embedded_parts_round_trip_and_invalid_streams_fail() {
+        let mut input = model_with_skeleton_skin_and_clips();
+        let mesh = &mut input.meshes.as_mut().unwrap()[0];
+        mesh.indices.extend([0, 0, 0]);
+        input.lods.push(crate::ModelLod {
+            screen_size: 0.3,
+            parts: vec![vec![0, 0, 0]],
+        });
+        let mut bytes = encode(&input).unwrap();
+        assert_eq!(decode(&bytes).unwrap(), input);
+        let last = bytes.len() - 4;
+        bytes[last..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode(&bytes).is_err());
+        input.lods[0].parts[0][2] = u32::MAX;
+        assert!(encode(&input).is_err());
+        input.lods[0].parts.clear();
+        assert!(encode(&input).is_err());
+    }
+
+    #[test]
     fn rejects_an_unknown_alpha_mode() {
         let mut bytes = encode(&model()).unwrap();
-        // After the material: skeleton flag, animation count, stack flag and clip count.
-        let alpha = bytes.len() - (1 + 4 + 1 + 4) - 1;
+        // After the material: skeleton flag, animation count, stack flag, clip count and LOD count.
+        let alpha = bytes.len() - (1 + 4 + 1 + 4 + 4) - 1;
         assert_eq!(bytes[alpha], 0);
         bytes[alpha] = 9;
         assert!(decode(&bytes).unwrap_err().contains("режим альфы"));

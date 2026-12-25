@@ -627,6 +627,7 @@ fn handle_camera(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
 
 /// Объект сцены с данными, нужными для выбора и маркеров.
 struct Marker {
+    mesh_lod: usize,
     handle: engine_scene::world::ObjectHandle,
     id: String,
     world: Mat4,
@@ -657,6 +658,14 @@ fn collect_markers(state: &mut EditorState) -> Option<Vec<Marker>> {
                     None
                 };
                 Some(Marker {
+                    mesh_lod: if object.lod_group.is_none() {
+                        drawn_lod
+                            .get(&object.id)
+                            .and_then(|lod| lod.level.flatten())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    },
                     handle: object.handle,
                     id: object.id.clone(),
                     world: matrix,
@@ -1285,7 +1294,7 @@ fn nearest_geometry<'a>(
             && let Some(model) = models.get(key)
             && let Some((distance, part)) = ray_model_part_cached(
                 pick_cache,
-                key,
+                (key, marker.mesh_lod),
                 model,
                 ray,
                 marker.world,

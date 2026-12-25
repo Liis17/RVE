@@ -2282,6 +2282,7 @@ fn shadow_pass_skips_draws_that_do_not_cast_shadows() {
         material: None,
         model: IDENTITY,
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow,
 
@@ -2309,6 +2310,7 @@ fn shadow_culling_uses_the_current_cascade_frustum() {
         material: None,
         model: IDENTITY,
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow: true,
 
@@ -2356,6 +2358,7 @@ fn draw_validation_rejects_unknown_meshes_and_materials() {
         material: material.map(MaterialId),
         model: IDENTITY,
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow: true,
 
@@ -2856,6 +2859,7 @@ fn occlusion_culling_skips_empty_frames_and_overdraw_view() {
         material: None,
         model: IDENTITY,
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow: false,
         skin: None,
@@ -3005,6 +3009,7 @@ fn draw_validation_rejects_destroyed_meshes_and_materials() {
         material: material.map(MaterialId),
         model: IDENTITY,
         previous_model: None,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow: true,
 
@@ -3276,6 +3281,7 @@ fn instance_draw(model: [[f32; 4]; 4], previous_model: Option<[[f32; 4]; 4]>) ->
         material: None,
         model,
         previous_model,
+        mesh_lod: 0,
         lod_level: 0,
         casts_shadow: true,
         skin: None,
@@ -3330,6 +3336,7 @@ fn draws_of_different_materials_share_a_batch_only_with_a_common_set() {
         index_buffer: vk::Buffer::null(),
         index_count: 3,
         rasterization: (vk::CullModeFlags::BACK, vk::FrontFace::COUNTER_CLOCKWISE),
+        index_offset: 0,
         lod_level: 0,
     };
     let counts = |sets: [u64; 3]| {

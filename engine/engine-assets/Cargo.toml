@@ -1,6 +1,6 @@
 [package]
 name = "engine-assets"
-version = "0.9.1"
+version = "0.9.2"
 edition.workspace = true
 license.workspace = true
 
@@ -9,10 +9,13 @@ path = "src/lib.rs"
 
 [features]
 default = ["fbx", "gltf"]
-fbx = ["dep:bevy_mikktspace", "dep:ufbx"]
-gltf = ["dep:base64", "dep:bevy_mikktspace", "dep:glam", "dep:gltf", "dep:serde", "dep:serde_json", "dep:zune-jpeg"]
+fbx = ["dep:meshopt", "dep:toml", "dep:log", "dep:serde", "dep:bevy_mikktspace", "dep:ufbx"]
+gltf = ["dep:meshopt", "dep:toml", "dep:log", "dep:base64", "dep:bevy_mikktspace", "dep:glam", "dep:gltf", "dep:serde", "dep:serde_json", "dep:zune-jpeg"]
 
 [dependencies]
+meshopt = { version = "=0.7.0", optional = true }
+toml = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bevy_mikktspace = { workspace = true, optional = true }
 engine-resources = { path = "../engine-resources" }
