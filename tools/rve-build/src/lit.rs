@@ -182,7 +182,11 @@ impl Cooker {
             let staged = self.stage(&bytes)?;
             self.staged.insert(hash, staged);
         }
-        self.tables.entry(path.clone()).or_default().push(Entry {
+        let entries = self.tables.entry(path.clone()).or_default();
+        if entries.len() >= engine_assets::lit::MAX_LIT_ENTRIES {
+            return Err(BuildError::input(format!("/{path}: too many Lit entries")));
+        }
+        entries.push(Entry {
             part,
             map,
             blend,
@@ -287,7 +291,12 @@ fn compress(map: LitMap, t: &TextureData) -> Result<Option<LitTexture>, String> 
         if chain.is_some() {
             pixels = &pixels[len..]
         } else {
-            next = downsample(pixels, w as usize, h as usize, map.vk_format() == 146);
+            next = downsample(
+                pixels,
+                w as usize,
+                h as usize,
+                map.vk_format() == engine_assets::lit::VK_FORMAT_BC7_SRGB_BLOCK,
+            );
             pixels = &next;
         }
         w = (w / 2).max(1);
@@ -406,6 +415,28 @@ mod tests {
             downsample(&[0, 0, 0, 0, 255, 255, 255, 255], 2, 1, true),
             [188, 188, 188, 128]
         );
+    }
+    #[test]
+    fn normal_direction_and_orm_channels_survive_every_level() {
+        let t = TextureData {
+            width: 7,
+            height: 5,
+            rgba: [204, 128, 230, 255].repeat(35),
+        };
+        let normal = compress(LitMap::Normal, &t).unwrap().unwrap().rgba();
+        for pixel in normal.as_chunks::<4>().0 {
+            let x = f32::from(pixel[0]) / 127.5 - 1.;
+            let y = f32::from(pixel[1]) / 127.5 - 1.;
+            let z = (1. - x * x - y * y).max(0.).sqrt();
+            assert!(0.6 * x + 0.8 * z > 2f32.to_radians().cos());
+        }
+        let orm = compress(LitMap::MetallicRoughness, &t)
+            .unwrap()
+            .unwrap()
+            .rgba();
+        for pixel in orm.as_chunks::<4>().0 {
+            assert!(pixel[1].abs_diff(128) <= 2 && pixel[2].abs_diff(230) <= 2)
+        }
     }
     #[test]
     fn gradient_quality_and_alpha() {

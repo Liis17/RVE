@@ -387,7 +387,9 @@ impl Assets {
         let virtual_path = virtual_asset_path(asset_path);
         if prebuilt::is_prebuilt_model(&bytes) {
             let prepared = decode_prebuilt(&bytes, &path)?;
-            return assemble_model(prepared, &path, &virtual_path, self, cancel);
+            return assemble_model(prepared, &path, &virtual_path, self, &|| {
+                cancel.load(Ordering::Relaxed)
+            });
         }
         let model = if is_gltf(&path) {
             #[cfg(feature = "gltf")]
@@ -396,7 +398,9 @@ impl Assets {
                     gltf_model::prepare(&bytes, &virtual_path, &path, cancel, &mut |file| {
                         self.read_source_file(file)
                     })?;
-                assemble_model(prepared, &path, &virtual_path, self, cancel)
+                assemble_model(prepared, &path, &virtual_path, self, &|| {
+                    cancel.load(Ordering::Relaxed)
+                })
             }
             #[cfg(not(feature = "gltf"))]
             {
@@ -1402,7 +1406,10 @@ fn write_hdr_pixel(rgb: &mut [f32], index: usize, rgbe: [u8; 4]) {
 }
 
 fn check_cancel(cancel: &AtomicBool, path: &Path) -> Result<(), AssetError> {
-    if cancel.load(Ordering::Relaxed) {
+    check_stopped(&|| cancel.load(Ordering::Relaxed), path)
+}
+fn check_stopped(stop: &dyn Fn() -> bool, path: &Path) -> Result<(), AssetError> {
+    if stop() {
         Err(AssetError::Cancelled {
             path: path.to_owned(),
         })
@@ -1413,12 +1420,12 @@ fn check_cancel(cancel: &AtomicBool, path: &Path) -> Result<(), AssetError> {
 
 fn for_each_cancellable<T>(
     items: impl IntoIterator<Item = T>,
-    cancel: &AtomicBool,
+    cancel: &dyn Fn() -> bool,
     path: &Path,
     mut visit: impl FnMut(T) -> Result<(), AssetError>,
 ) -> Result<(), AssetError> {
     for item in items {
-        check_cancel(cancel, path)?;
+        check_stopped(cancel, path)?;
         visit(item)?;
     }
     Ok(())
@@ -1448,7 +1455,7 @@ fn load_fbx(
             assets,
             model: &mut model,
             texture_cache: &mut texture_cache,
-            cancel,
+            cancel: &|| cancel.load(Ordering::Relaxed),
         };
         prepare_fbx_parts(&scene, path, cancel, |mesh, references| {
             check_cancel(cancel, path)?;
@@ -1712,7 +1719,7 @@ fn assemble_model(
     path: &Path,
     virtual_path: &str,
     assets: &Assets,
-    cancel: &AtomicBool,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<Model, AssetError> {
     let Some(meshes) = prepared.meshes else {
         return Err(AssetError::Decode {
@@ -1998,7 +2005,7 @@ struct ModelMaterialLoader<'a> {
     assets: &'a Assets,
     model: &'a mut Model,
     texture_cache: &'a mut ModelTextureCache,
-    cancel: &'a AtomicBool,
+    cancel: &'a dyn Fn() -> bool,
 }
 
 #[cfg(feature = "fbx")]
@@ -2299,7 +2306,7 @@ impl ModelMaterialLoader<'_> {
         source_id: usize,
         texture_references: &[prebuilt::TextureReference],
     ) -> Result<usize, AssetError> {
-        check_cancel(self.cancel, self.model_path)?;
+        check_stopped(self.cancel, self.model_path)?;
         if let Some(&index) = self.texture_cache.loaded_textures.get(&source_id) {
             return Ok(index);
         }
@@ -5500,14 +5507,15 @@ mod tests {
         let path = Path::new("ready.fbx");
         let cancel = AtomicBool::new(false);
         let mut visited = Vec::new();
-        let error = for_each_cancellable([0, 1], &cancel, path, |part| {
-            visited.push(part);
-            if part == 0 {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            Ok(())
-        })
-        .unwrap_err();
+        let error =
+            for_each_cancellable([0, 1], &|| cancel.load(Ordering::Relaxed), path, |part| {
+                visited.push(part);
+                if part == 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+            .unwrap_err();
         assert_eq!(visited, [0]);
         assert!(matches!(error, AssetError::Cancelled { .. }));
 
@@ -5528,7 +5536,7 @@ mod tests {
             assets: &assets,
             model: &mut model,
             texture_cache: &mut texture_cache,
-            cancel: &cancel,
+            cancel: &|| cancel.load(Ordering::Relaxed),
         };
         let references = [super::prebuilt::TextureReference::Embedded {
             name: "texture.png".to_owned(),

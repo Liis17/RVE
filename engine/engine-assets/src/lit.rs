@@ -8,13 +8,23 @@ pub enum LitMap {
     MetallicRoughness,
 }
 
+const VK_FORMAT_BC4_UNORM_BLOCK: u32 = 139;
+const VK_FORMAT_BC5_UNORM_BLOCK: u32 = 141;
+const VK_FORMAT_BC7_UNORM_BLOCK: u32 = 145;
+pub const VK_FORMAT_BC7_SRGB_BLOCK: u32 = 146;
+const KHR_DF_MODEL_BC4: u32 = 131;
+const KHR_DF_MODEL_BC5: u32 = 132;
+const KHR_DF_MODEL_BC7: u32 = 134;
+const KHR_DF_PRIMARIES_BT709: u32 = 1;
+const KHR_DF_TRANSFER_LINEAR: u32 = 1;
+const KHR_DF_TRANSFER_SRGB: u32 = 2;
 impl LitMap {
     pub fn vk_format(self) -> u32 {
         match self {
-            Self::Base | Self::Emissive => 146,
-            Self::MetallicRoughness => 145,
-            Self::Normal => 141,
-            Self::Occlusion => 139,
+            Self::Base | Self::Emissive => VK_FORMAT_BC7_SRGB_BLOCK,
+            Self::MetallicRoughness => VK_FORMAT_BC7_UNORM_BLOCK,
+            Self::Normal => VK_FORMAT_BC5_UNORM_BLOCK,
+            Self::Occlusion => VK_FORMAT_BC4_UNORM_BLOCK,
         }
     }
     pub fn block(self) -> usize {
@@ -78,11 +88,15 @@ impl LitTexture {
         let bc5 = self.map == LitMap::Normal;
         let size = if bc5 { 60 } else { 44 };
         let model = match self.map {
-            LitMap::Occlusion => 131,
-            LitMap::Normal => 132,
-            _ => 134,
+            LitMap::Occlusion => KHR_DF_MODEL_BC4,
+            LitMap::Normal => KHR_DF_MODEL_BC5,
+            _ => KHR_DF_MODEL_BC7,
         };
-        let transfer = if self.map.vk_format() == 146 { 2 } else { 1 };
+        let transfer = if self.map.vk_format() == VK_FORMAT_BC7_SRGB_BLOCK {
+            KHR_DF_TRANSFER_SRGB
+        } else {
+            KHR_DF_TRANSFER_LINEAR
+        };
         let mut out = b"\xabKTX 20\xbb\r\n\x1a\n".to_vec();
         for x in [
             self.map.vk_format(),
@@ -110,11 +124,11 @@ impl LitTexture {
             size,
             0,
             2 | ((size - 4) << 16),
-            model | (1 << 8) | (transfer << 16),
+            model | (KHR_DF_PRIMARIES_BT709 << 8) | (transfer << 16),
             0x303,
             self.map.block() as u32,
             0,
-            (if model == 134 { 127 } else { 63 }) << 16,
+            (if model == KHR_DF_MODEL_BC7 { 127 } else { 63 }) << 16,
             0,
             0,
             u32::MAX,
@@ -229,7 +243,6 @@ use super::{
     AssetError, Assets, Model, ModelAlphaMode, assemble_model, decode_prebuilt,
     is_missing_texture_candidate,
 };
-use std::sync::atomic::AtomicBool;
 
 // One manifest per original file. Model parts share their material across AutoLOD levels.
 pub const SLOTS: [LitMap; 5] = [
@@ -270,8 +283,18 @@ pub struct Manifest {
     pub entries: Vec<Entry>,
 }
 
+pub const MAX_LIT_ENTRIES: usize = 65_536;
+const ENTRY_SIZE: usize = 38;
+const MAX_TABLE_BYTES: usize = 65 + MAX_LIT_ENTRIES * ENTRY_SIZE;
+
+fn checked_size(size: u64, limit: usize, name: &str) -> Result<(), String> {
+    if size == 0 || size > limit as u64 {
+        return Err(format!("{name}: invalid Lit resource size {size}"));
+    }
+    Ok(())
+}
 impl Assets {
-    pub fn lit_manifest(&self, source: &str) -> Result<Option<Manifest>, String> {
+    pub fn lit_manifest(&self, source: &str, remaining: usize) -> Result<Option<Manifest>, String> {
         if !self
             .resources
             .as_ref()
@@ -281,25 +304,39 @@ impl Assets {
         }
         let name = manifest_path(source);
         let path = self.resolve(&name).map_err(|e| e.to_string())?;
-        let bytes = match self.read_asset(&name, &path) {
+        let stat = match self.stat_asset(&name, &path) {
             Ok(b) => b,
             Err(e) if is_missing_texture_candidate(&e) => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
+        let limit = remaining.min(MAX_LIT_ENTRIES);
+        checked_size(
+            stat.size,
+            MAX_TABLE_BYTES - (MAX_LIT_ENTRIES - limit) * ENTRY_SIZE,
+            &name,
+        )?;
+        let bytes = self.read_asset(&name, &path).map_err(|e| e.to_string())?;
         let bad = || format!("invalid Lit table {name}");
+        if bytes.len() as u64 != stat.size {
+            return Err(bad());
+        }
         let end = bytes.iter().position(|b| *b == 0).ok_or_else(bad)?;
         let (owner, records) = (&bytes[..end], &bytes[end + 1..]);
         let owner = std::str::from_utf8(owner).map_err(|_| bad())?;
         if owner.is_empty()
-            || owner.contains(['/', ':', '\\'])
+            || owner.len() > 64
+            || !owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             || records.is_empty()
-            || !records.len().is_multiple_of(38)
+            || !records.len().is_multiple_of(ENTRY_SIZE)
+            || records.len() / ENTRY_SIZE > limit
         {
             return Err(bad());
         }
         let mut seen = std::collections::HashSet::new();
         let mut entries = Vec::new();
-        for row in records.as_chunks::<38>().0 {
+        for row in records.as_chunks::<ENTRY_SIZE>().0 {
             let part = word(row, 0);
             let map = *SLOTS.get(row[4] as usize).ok_or_else(bad)?;
             if row[5] > 1 || !seen.insert((part, map)) {
@@ -318,13 +355,22 @@ impl Assets {
         }))
     }
 
-    pub fn lit_payload(&self, owner: &str, entry: &Entry) -> Result<LitTexture, String> {
+    pub fn lit_payload(
+        &self,
+        owner: &str,
+        entry: &Entry,
+        remaining: usize,
+    ) -> Result<LitTexture, String> {
         let name = payload_path(owner, &entry.hash);
         let path = self.resolve(&name).map_err(|e| e.to_string())?;
+        let stat = self
+            .stat_asset(&name, &path)
+            .map_err(|e| format!("{name} {:?}: {e}", entry.map))?;
+        checked_size(stat.size, remaining.min(super::PNG_DECODE_LIMIT), &name)?;
         let bytes = self
             .read_asset(&name, &path)
             .map_err(|e| format!("{name} {:?}: {e}", entry.map))?;
-        if blake3::hash(&bytes).as_bytes() != &entry.hash {
+        if bytes.len() as u64 != stat.size || blake3::hash(&bytes).as_bytes() != &entry.hash {
             return Err(format!("{name} {:?}: checksum mismatch", entry.map));
         }
         LitTexture::parse(entry.map, &bytes).map_err(|e| format!("{name}: {e}"))
@@ -342,17 +388,25 @@ impl Assets {
             &path,
             &super::virtual_asset_path(source),
             self,
-            &AtomicBool::new(false),
+            &|| false,
         )
         .map(Some)
     }
 
     /// Only for graphical preparation. Cooked slots refer to manifest entries, never RGBA indices.
-    pub fn lit_model(&self, source: &str, entries: &[Entry]) -> Result<Model, AssetError> {
+    pub fn lit_model(
+        &self,
+        source: &str,
+        entries: &[Entry],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Model, AssetError> {
         let path = self.resolve(source)?;
+        super::check_stopped(stop, &path)?;
         let bytes = self.read_model_asset(source, &path)?;
+        super::check_stopped(stop, &path)?;
         let mut prepared = decode_prebuilt(&bytes, &path)?;
         for entry in entries {
+            super::check_stopped(stop, &path)?;
             let recipe = &mut prepared
                 .meshes
                 .as_mut()
@@ -388,9 +442,10 @@ impl Assets {
             &path,
             &super::virtual_asset_path(source),
             self,
-            &AtomicBool::new(false),
+            stop,
         )?;
         for (i, entry) in entries.iter().enumerate() {
+            super::check_stopped(stop, &path)?;
             let m = &mut model.meshes[entry.part as usize].material;
             m.lit_slots[SLOTS.iter().position(|m| *m == entry.map).unwrap()] = Some(i)
         }
@@ -400,6 +455,32 @@ impl Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_bc5_ktx2_layout() {
+        // Independent 1x1 fixture. DFD words follow Khronos KTX-Software 186a0b4a,
+        // external/dfdutils/vk2dfd.inl and createdfd.c, c_BC5 / s_UNORM.
+        let words: [u32; 41] = [
+            0x58544bab, 0xbb303220, 0x0a1a0a0d, 141, 1, 1, 1, 0, 0, 1, 1, 0, 104, 60, 164, 20, 0,
+            0, 0, 0, 192, 0, 16, 0, 16, 0, 60, 0, 0x00380002, 0x00010184, 0x303, 16, 0, 0x003f0000,
+            0, 0, 0xffffffff, 0x013f0040, 0, 0, 0xffffffff,
+        ];
+        let mut bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        bytes.extend([14, 0, 0, 0]);
+        bytes.extend(b"KTXwriter\0RVE\0");
+        bytes.resize(192, 0);
+        bytes.extend([64, 0, 0, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0]);
+        let t = LitTexture::parse(LitMap::Normal, &bytes).unwrap();
+        assert_eq!(t.rgba(), [64, 192, 0, 255]);
+        assert_eq!(t.encode(), bytes);
+    }
+    #[test]
+    fn invalid_sizes_are_rejected_before_read() {
+        for size in [0, MAX_TABLE_BYTES as u64 + 1, u64::MAX] {
+            assert!(checked_size(size, MAX_TABLE_BYTES, "table").is_err());
+        }
+        assert!(checked_size(112, 111, "payload").is_err());
+        assert!(checked_size(112, 112, "payload").is_ok());
+    }
     #[test]
     fn bc4_known_block_and_profile_bounds() {
         let t = LitTexture::new(LitMap::Occlusion, 1, 1, vec![42, 0, 0, 0, 0, 0, 0, 0]).unwrap();

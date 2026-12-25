@@ -800,14 +800,38 @@ Material: 3000, "Material::Paint", "" { Version: 102 ShadingModel: "lambert" }
             expected
         );
         let player = Assets::with_resources(handle);
-        let table = player.lit_manifest("/models/wall.gltf").unwrap().unwrap();
+        assert!(
+            player
+                .lit_manifest("/textures/wall.png", 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(player.lit_manifest("/models/wall.gltf", 0).is_err());
+        let table = player
+            .lit_manifest("/models/wall.gltf", usize::MAX)
+            .unwrap()
+            .unwrap();
         assert_eq!(table.entries.len(), 2);
+        let probes = std::cell::Cell::new(0);
+        let stopped = player.lit_model("/models/wall.gltf", &table.entries, &|| {
+            probes.set(probes.get() + 1);
+            probes.get() > 2 + table.entries.len()
+        });
+        assert!(matches!(
+            stopped,
+            Err(engine_assets::AssetError::Cancelled { .. })
+        ));
+        assert!(
+            player
+                .lit_payload(&table.owner, &table.entries[0], 1)
+                .is_err()
+        );
         let cooked = player
-            .lit_model("/models/wall.gltf", &table.entries)
+            .lit_model("/models/wall.gltf", &table.entries, &|| false)
             .unwrap();
         assert!(cooked.textures.is_empty());
         for e in &table.entries {
-            let t = player.lit_payload(&table.owner, e).unwrap();
+            let t = player.lit_payload(&table.owner, e, usize::MAX).unwrap();
             assert_eq!(t.map(), e.map);
         }
         resources.shutdown().unwrap();

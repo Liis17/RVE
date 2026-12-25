@@ -1096,6 +1096,9 @@ fn prepare_terrain_assets(
 #[derive(Default)]
 pub(crate) struct Cooked {
     checked: HashSet<String>,
+    verified: HashSet<(String, [u8; 32])>,
+    bytes: usize,
+    entries: usize,
     scene: HashMap<(String, LitMap), [u8; 32]>,
     model: HashMap<(String, usize), [u8; 32]>,
     payloads: HashMap<[u8; 32], LitTexture>,
@@ -1123,6 +1126,33 @@ impl Cooked {
         Some((*id, self.payloads.get(id)?))
     }
 
+    fn verify(
+        &mut self,
+        owner: &str,
+        entry: &engine_assets::lit::Entry,
+        read: impl FnOnce(usize) -> Result<LitTexture, String>,
+    ) -> Result<(), String> {
+        const MAX_BYTES: usize = 512 * 1024 * 1024;
+        let key = (owner.to_owned(), entry.hash);
+        let existing = self.payloads.get(&entry.hash);
+        if existing.is_some_and(|t| t.map().vk_format() != entry.map.vk_format()) {
+            return Err(format!("{owner}: incompatible {:?} Lit payload", entry.map));
+        }
+        if !self.verified.contains(&key) {
+            let t = read(if existing.is_some() {
+                MAX_BYTES
+            } else {
+                MAX_BYTES - self.bytes
+            })?;
+            if existing.is_none() {
+                self.bytes += t.blocks().len();
+                self.payloads.insert(entry.hash, t);
+            }
+            self.verified.insert(key);
+        }
+        Ok(())
+    }
+
     fn read(
         &mut self,
         assets: &Assets,
@@ -1130,30 +1160,39 @@ impl Cooked {
         stop: &dyn Fn() -> bool,
         model: bool,
     ) -> Result<Option<Model>, LoadError> {
-        if !self.checked.insert(path.to_owned()) {
+        if !model && !self.checked.insert(path.to_owned()) {
             return Ok(None);
         }
-        let Some(table) = assets.lit_manifest(path).map_err(LoadError::Failed)? else {
+        check_scene_interrupted(stop)?;
+        let Some(table) = classify_scene_load(
+            assets.lit_manifest(path, engine_assets::lit::MAX_LIT_ENTRIES - self.entries),
+            stop,
+        )?
+        else {
             return Ok(None);
         };
+        self.entries += table.entries.len();
         let loaded = if model {
-            Some(
+            Some(classify_scene_load(
                 assets
-                    .lit_model(path, &table.entries)
-                    .map_err(|e| LoadError::Failed(e.to_string()))?,
-            )
+                    .lit_model(path, &table.entries, stop)
+                    .map_err(|e| e.to_string()),
+                stop,
+            )?)
         } else {
             None
         };
         for (i, entry) in table.entries.iter().enumerate() {
             check_scene_interrupted(stop)?;
-            if let std::collections::hash_map::Entry::Vacant(v) = self.payloads.entry(entry.hash) {
-                v.insert(
-                    assets
-                        .lit_payload(&table.owner, entry)
-                        .map_err(LoadError::Failed)?,
-                );
+            if !model && entry.part != 0 {
+                return Err(LoadError::Failed(format!("{path}: invalid Lit scene slot")));
             }
+            classify_scene_load(
+                self.verify(&table.owner, entry, |limit| {
+                    assets.lit_payload(&table.owner, entry, limit)
+                }),
+                stop,
+            )?;
             if loaded.is_some() {
                 self.model.insert((path.to_owned(), i), entry.hash);
             } else {
@@ -3240,7 +3279,7 @@ fn upload_resolved_material(
     }
     let base_color_texture = upload_material_texture(
         renderer,
-        Some(SLOTS[0]),
+        Some(LitMap::Base),
         resolved.base_color_texture.as_ref(),
         TextureColorSpace::Srgb,
         TextureRole::Color,
@@ -3251,7 +3290,7 @@ fn upload_resolved_material(
     )?;
     let metallic_roughness_texture = upload_material_texture(
         renderer,
-        Some(SLOTS[1]),
+        Some(LitMap::MetallicRoughness),
         resolved.metallic_roughness_texture.as_ref(),
         TextureColorSpace::Linear,
         TextureRole::Color,
@@ -3262,7 +3301,7 @@ fn upload_resolved_material(
     )?;
     let normal_texture = upload_material_texture(
         renderer,
-        Some(SLOTS[2]),
+        Some(LitMap::Normal),
         resolved.normal_texture.as_ref(),
         TextureColorSpace::Linear,
         normal_texture_role(resolved),
@@ -3273,7 +3312,7 @@ fn upload_resolved_material(
     )?;
     let emissive_texture = upload_material_texture(
         renderer,
-        Some(SLOTS[3]),
+        Some(LitMap::Emissive),
         resolved.emissive_texture.as_ref(),
         TextureColorSpace::Srgb,
         TextureRole::Color,
@@ -3284,7 +3323,7 @@ fn upload_resolved_material(
     )?;
     let occlusion_texture = upload_material_texture(
         renderer,
-        Some(SLOTS[4]),
+        Some(LitMap::Occlusion),
         resolved.occlusion_texture.as_ref(),
         TextureColorSpace::Linear,
         TextureRole::Color,
@@ -6797,4 +6836,29 @@ mod terrain_prepare_tests {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn cooked_verifies_each_archive_and_role_before_sharing() {
+    use engine_assets::lit::Entry;
+    let mut maps = Cooked::default();
+    let mut entry = Entry {
+        part: 0,
+        map: LitMap::Base,
+        blend: false,
+        hash: [3; 32],
+    };
+    let read = |_| LitTexture::new(LitMap::Base, 1, 1, vec![0; 16]);
+    maps.verify("first", &entry, read).unwrap();
+    entry.map = LitMap::Emissive;
+    maps.verify("first", &entry, |_| panic!("duplicate read"))
+        .unwrap();
+    assert!(
+        maps.verify("second", &entry, |_| Err("missing".into()))
+            .is_err()
+    );
+    maps.verify("second", &entry, read).unwrap();
+    assert_eq!(maps.bytes, 16);
+    entry.map = LitMap::Normal;
+    assert!(maps.verify("first", &entry, |_| unreachable!()).is_err());
 }

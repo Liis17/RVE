@@ -36,7 +36,7 @@ impl Renderer {
                     width,
                     height,
                     rgba,
-                    role,
+                    MipSource::BaseLevel,
                 )?;
                 Ok(self.finish_texture(image, color_space, upload_serial, slot))
             }
@@ -58,7 +58,7 @@ impl Renderer {
             chain.width(),
             chain.height(),
             chain.data(),
-            TextureRole::Normal,
+            MipSource::AllLevels,
         )?;
         Ok(self.finish_texture(image, TextureColorSpace::Linear, upload_serial, slot))
     }
@@ -90,7 +90,7 @@ impl Renderer {
         }
     }
 
-    /// `data` — либо базовый уровень, либо вся mip-цепочка (для `Normal`).
+    /// `data` — либо базовый уровень, либо вся mip-цепочка.
     pub(crate) fn upload_image(
         &mut self,
         format: vk::Format,
@@ -98,7 +98,7 @@ impl Renderer {
         width: u32,
         height: u32,
         data: &[u8],
-        role: TextureRole,
+        source: MipSource,
     ) -> Result<(DeviceImage, u64), RenderError> {
         let instance = self.instance()?.clone();
         let device = self.device()?.clone();
@@ -144,7 +144,7 @@ impl Renderer {
             vk::Extent2D { width, height },
             format,
             vk::ImageUsageFlags::SAMPLED
-                | if role == TextureRole::Color {
+                | if source == MipSource::BaseLevel {
                     vk::ImageUsageFlags::TRANSFER_SRC
                 } else {
                     vk::ImageUsageFlags::empty()
@@ -160,12 +160,17 @@ impl Renderer {
             RenderError::InvalidTexture("размер данных текстуры переполняет DeviceSize".to_owned()),
         )?;
         batch.staging.write_at(layout.0, data)?;
-        let plan = match format {
-            vk::Format::BC4_UNORM_BLOCK => block_plan(width, height, layout.0, 8),
-            vk::Format::BC5_UNORM_BLOCK
-            | vk::Format::BC7_UNORM_BLOCK
-            | vk::Format::BC7_SRGB_BLOCK => block_plan(width, height, layout.0, 16),
-            _ => mip_upload_plan(role, layout.0, width, height, mip_levels),
+        let plan = match (source, format) {
+            (MipSource::AllLevels, vk::Format::BC4_UNORM_BLOCK) => {
+                block_plan(width, height, layout.0, 8)
+            }
+            (
+                MipSource::AllLevels,
+                vk::Format::BC5_UNORM_BLOCK
+                | vk::Format::BC7_UNORM_BLOCK
+                | vk::Format::BC7_SRGB_BLOCK,
+            ) => block_plan(width, height, layout.0, 16),
+            _ => mip_upload_plan(source, layout.0, width, height, mip_levels),
         };
         batch.record_image_upload(
             image.image,
@@ -173,7 +178,7 @@ impl Renderer {
             height,
             mip_levels,
             (plan, layout.0),
-            role,
+            source,
         );
         batch.cursor = layout.1;
         let upload_serial = batch.serial;
@@ -613,6 +618,12 @@ pub(crate) fn upload_flush_required(
         || upload_data_layout(cursor, data_len, alignment).is_none_or(|(_, end)| end > capacity)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MipSource {
+    BaseLevel,
+    AllLevels,
+}
+
 /// Способ записи mip-уровней текстуры из staging.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MipUploadPlan {
@@ -652,15 +663,15 @@ fn block_offsets_include_partial_edges() {
 }
 
 pub(crate) fn mip_upload_plan(
-    role: TextureRole,
+    source: MipSource,
     base_offset: usize,
     width: u32,
     height: u32,
     mip_levels: u32,
 ) -> MipUploadPlan {
-    match role {
-        TextureRole::Color => MipUploadPlan::Blit,
-        TextureRole::Normal => MipUploadPlan::Copies(
+    match source {
+        MipSource::BaseLevel => MipUploadPlan::Blit,
+        MipSource::AllLevels => MipUploadPlan::Copies(
             mip_chain_layout(width, height, mip_levels)
                 .into_iter()
                 .map(|(level, offset, extent)| (level, base_offset + offset, extent))
@@ -815,7 +826,7 @@ pub(crate) struct ImageUploadBarriers {
 pub(crate) fn image_upload_barriers(
     image: vk::Image,
     mip_levels: u32,
-    role: TextureRole,
+    source: MipSource,
     ownership: Option<OwnershipTransfer>,
 ) -> ImageUploadBarriers {
     let range = color_mip_subresource_range(0, mip_levels);
@@ -826,12 +837,12 @@ pub(crate) fn image_upload_barriers(
         before_copy = before_copy.dst_stage_mask(vk::PipelineStageFlags2::COPY);
         published = published.src_stage_mask(vk::PipelineStageFlags2::COPY);
     }
-    let (release, acquire) = match role {
-        TextureRole::Normal => {
+    let (release, acquire) = match source {
+        MipSource::AllLevels => {
             let (release, acquire) = split_image_barrier(published, ownership);
             (release, Some(acquire))
         }
-        TextureRole::Color if ownership.is_some() => {
+        MipSource::BaseLevel if ownership.is_some() => {
             // Уровень 0 скопирован, остальные заполнят blit-ы graphics queue: layout не меняется.
             let keep = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
@@ -845,7 +856,7 @@ pub(crate) fn image_upload_barriers(
             let (release, acquire) = split_image_barrier(keep, ownership);
             (release, Some(acquire))
         }
-        TextureRole::Color => (None, None),
+        MipSource::BaseLevel => (None, None),
     };
     ImageUploadBarriers {
         before_copy,
@@ -1088,10 +1099,10 @@ impl UploadBatch {
         height: u32,
         mip_levels: u32,
         (plan, buffer_offset): (MipUploadPlan, usize),
-        role: TextureRole,
+        source: MipSource,
     ) {
         let copy_buffer = self.copy_command_buffer();
-        let barriers = image_upload_barriers(image, mip_levels, role, self.ownership);
+        let barriers = image_upload_barriers(image, mip_levels, source, self.ownership);
         pipeline_barrier(&self.device, copy_buffer, barriers.before_copy);
 
         let blit = match plan {

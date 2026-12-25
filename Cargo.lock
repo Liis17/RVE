@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene-render"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "engine-assets",
  "engine-files",

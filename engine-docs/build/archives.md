@@ -12,6 +12,8 @@ The builder follows enabled scenes, declared assets, prefab references and depen
 
 Player exports keep the original PNG files and ready models. The builder also places a texture table and KTX2 files under the reserved `/rve/lit/` prefix in the same archive as their source. This increases package size. Each file contains every mip level through 1×1. The player uploads supported BC formats directly and decodes the same levels to RGBA8 on devices without the required sampling and transfer support. Older packages without a table follow the original path. A missing or damaged file referenced by a table is a load error.
 
+The player checks each archive copy and each material role before sharing identical data. Scene or prefab preparation accepts at most 65,536 Lit entries and 512 MiB of unique compressed blocks. Resource read limits also apply to each file. Mesh foliage uses these textures for rendering. When baking a billboard, the CPU still reads the original model and PNG maps.
+
 For example, a PNG shared by a UI button and a Lit base color remains available to the UI. The material uses BC7 sRGB with linear alpha. Emissive maps use the same format.
 
 For another example, a glTF image shared by metallic-roughness and occlusion produces two linear variants. BC7 stores the green roughness and blue metallic channels. BC4 stores red occlusion. BC5 normal maps store XY and reconstruct positive Z before normal scaling. A negative Z texel keeps the whole normal map on the original path.

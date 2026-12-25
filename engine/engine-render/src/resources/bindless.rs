@@ -77,6 +77,14 @@ impl SlotAllocator {
 pub(crate) struct SlotTable(Arc<Mutex<SlotAllocator>>);
 
 impl SlotTable {
+    pub(crate) fn allocate_texture(&self) -> Result<BindlessSlot, RenderError> {
+        self.allocate().ok_or_else(|| {
+            RenderError::InvalidTexture(format!(
+                "одновременно поддерживается не более {BINDLESS_TEXTURE_CAPACITY} текстур, включая встроенные"
+            ))
+        })
+    }
+
     pub(crate) fn new(capacity: u32) -> Self {
         Self(Arc::new(Mutex::new(SlotAllocator::new(capacity))))
     }
@@ -196,11 +204,7 @@ impl BindlessMaterials {
     }
 
     pub(crate) fn allocate_texture(&self) -> Result<BindlessSlot, RenderError> {
-        self.textures.allocate().ok_or_else(|| {
-            RenderError::InvalidTexture(format!(
-                "одновременно поддерживается не более {BINDLESS_TEXTURE_CAPACITY} текстур, включая встроенные"
-            ))
-        })
+        self.textures.allocate_texture()
     }
 
     /// Записывает дескриптор только что выданного места.

@@ -450,4 +450,4 @@ GPU particles share `shaders/scene_wind.glsl` with foliage. `ParticleEmitterDesc
 
 ## Текстуры Lit в релизе
 
-`Renderer::create_lit_texture` проверяет textureCompressionBC и поддержку конкретного формата, размеров и mip. При отсутствии поддержки bcdec_rs распаковывает уровни в RGBA8. Оба пути копируют готовые уровни через staging с передачей владения очередями. В обычных и bindless материалах parameters.w равен 2 для восстановления Z из XY до применения normal_scale.
+`Renderer::create_lit_texture` проверяет textureCompressionBC и поддержку конкретного формата, размеров и mip. При отсутствии поддержки bcdec_rs распаковывает уровни в RGBA8. Оба пути копируют готовые уровни через staging с передачей владения очередями. В обычных и bindless материалах parameters.w равен 2 для восстановления Z из XY до применения normal_scale. MipSource::BaseLevel и MipSource::AllLevels задают копии и барьеры независимо от роли карты. Готовые уровни не требуют TRANSFER_SRC.

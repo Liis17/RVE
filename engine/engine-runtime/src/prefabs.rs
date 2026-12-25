@@ -734,7 +734,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             base_color: self.acquire_slot(
                 gpu,
                 sources,
-                Some(engine_assets::lit::SLOTS[0]),
+                Some(engine_assets::lit::LitMap::Base),
                 resolved.base_color_texture.as_ref(),
                 TextureColorSpace::Srgb,
                 TextureRole::Color,
@@ -743,7 +743,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             metallic_roughness: self.acquire_slot(
                 gpu,
                 sources,
-                Some(engine_assets::lit::SLOTS[1]),
+                Some(engine_assets::lit::LitMap::MetallicRoughness),
                 resolved.metallic_roughness_texture.as_ref(),
                 TextureColorSpace::Linear,
                 TextureRole::Color,
@@ -752,7 +752,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             normal: self.acquire_slot(
                 gpu,
                 sources,
-                Some(engine_assets::lit::SLOTS[2]),
+                Some(engine_assets::lit::LitMap::Normal),
                 resolved.normal_texture.as_ref(),
                 TextureColorSpace::Linear,
                 normal_texture_role(resolved),
@@ -761,7 +761,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             emissive: self.acquire_slot(
                 gpu,
                 sources,
-                Some(engine_assets::lit::SLOTS[3]),
+                Some(engine_assets::lit::LitMap::Emissive),
                 resolved.emissive_texture.as_ref(),
                 TextureColorSpace::Srgb,
                 TextureRole::Color,
@@ -770,7 +770,7 @@ impl<G: GpuResources> PrefabGpu<G> {
             occlusion: self.acquire_slot(
                 gpu,
                 sources,
-                Some(engine_assets::lit::SLOTS[4]),
+                Some(engine_assets::lit::LitMap::Occlusion),
                 resolved.occlusion_texture.as_ref(),
                 TextureColorSpace::Linear,
                 TextureRole::Color,

@@ -14,9 +14,51 @@ pub(super) fn prepare(
 ) -> Result<(HashSet<u8>, HashMap<u8, Billboard>), LoadError> {
     let mut disabled = HashSet::new();
     let mut billboards = HashMap::new();
+    let assets = Assets::with_resources(resources.clone());
     for ty in &terrain.desc().foliage_types {
         check_scene_interrupted(interrupted)?;
-        match prepare_type(resources, ty, set, load_model, load_texture) {
+        let model_path = ty.model.as_deref().and_then(|p| VirtualPath::parse(p).ok());
+        let mut cooked = None;
+        if ty.kind == Some(TerrainFoliageKind::Mesh)
+            && let Some(p) = &model_path
+            && !set.models.contains_key(p.as_str())
+        {
+            cooked = set.cooked.read(&assets, p.as_str(), interrupted, true)?;
+        }
+        let mut failure = None;
+        let result = prepare_type(
+            resources,
+            ty,
+            set,
+            &mut |path| {
+                if !ty.has_billboards()
+                    && let Some(model) = cooked.take()
+                {
+                    return Ok(model);
+                }
+                load_model(path)
+            },
+            load_texture,
+            &mut |maps, path, slot| {
+                let Some(&map) = SLOTS.get(slot) else {
+                    return Ok(false);
+                };
+                if let Err(e) = maps.read(&assets, path, interrupted, false) {
+                    failure = Some(e);
+                    return Err(format!("{path}: Lit load failed"));
+                }
+                Ok(maps.scene.contains_key(&(path.to_owned(), map)))
+            },
+        );
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        if result.is_ok()
+            && let (Some(path), Some(model)) = (model_path, cooked)
+        {
+            set.models.insert(path.as_str().into(), model);
+        }
+        match result {
             Ok(billboard) => billboards.extend(billboard.map(|billboard| (ty.id, billboard))),
             Err(error) => {
                 warn(ty, &error);
@@ -34,6 +76,7 @@ fn prepare_type(
     set: &mut RenderAssetSet,
     load_model: &mut impl FnMut(&str) -> Result<Model, String>,
     load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
+    covered: &mut impl FnMut(&mut Cooked, &str, usize) -> Result<bool, String>,
 ) -> Result<Option<Billboard>, String> {
     let mut assets = engine_scene_render::foliage::FoliageAssets {
         models: std::mem::take(&mut set.models),
@@ -55,12 +98,13 @@ fn prepare_type(
             })
         })
         .and_then(|p| assets.models.remove_entry(p.as_str()));
-    let result = engine_scene_render::foliage::prepare_type(
+    let result = engine_scene_render::foliage::prepare_type_with_maps(
         ty,
         &mut assets,
         &mut |path| read_utf8(resources, path),
         load_model,
         load_texture,
+        &mut |path, slot| covered(&mut set.cooked, path, slot),
     )
     .map(|()| {
         ty.has_billboards()
@@ -217,6 +261,23 @@ pub(super) fn upload(
 }
 
 #[cfg(test)]
+fn prepare_cpu_type(
+    resources: &ResourceHandle,
+    ty: &TerrainFoliageType,
+    set: &mut RenderAssetSet,
+    load_model: &mut impl FnMut(&str) -> Result<Model, String>,
+    load_texture: &mut impl FnMut(&str) -> Result<TextureData, String>,
+) -> Result<Option<Billboard>, String> {
+    prepare_type(
+        resources,
+        ty,
+        set,
+        load_model,
+        load_texture,
+        &mut |_, _, _| Ok(false),
+    )
+}
+#[cfg(test)]
 mod tests {
     use super::*;
     use engine_assets::{ModelAlphaMode, ModelMesh, ModelVertex};
@@ -264,7 +325,7 @@ mod tests {
             let mut tree = ty(TerrainFoliageKind::Mesh);
             tree.model = Some("/oak.rvetree".into());
             let mut set = RenderAssetSet::default();
-            prepare_type(
+            prepare_cpu_type(
                 &resources,
                 &tree,
                 &mut set,
@@ -330,7 +391,7 @@ mod tests {
         with_resources(|resources| {
             for kind in [TerrainFoliageKind::Card, TerrainFoliageKind::Mesh] {
                 let mut set = RenderAssetSet::default();
-                let error = prepare_type(
+                let error = prepare_cpu_type(
                     &resources,
                     &ty(kind),
                     &mut set,
@@ -364,7 +425,7 @@ mod tests {
             };
             for _ in 0..2 {
                 for kind in [TerrainFoliageKind::Card, TerrainFoliageKind::Mesh] {
-                    prepare_type(
+                    prepare_cpu_type(
                         &resources,
                         &ty(kind),
                         &mut set,
@@ -389,7 +450,7 @@ mod tests {
             for model in [blend, skinned] {
                 let mut set = RenderAssetSet::default();
                 assert!(
-                    prepare_type(
+                    prepare_cpu_type(
                         &resources,
                         &ty(TerrainFoliageKind::Mesh),
                         &mut set,
@@ -418,7 +479,7 @@ mod tests {
                 let mut ty = ty(TerrainFoliageKind::Mesh);
                 ty.materials.push("/tree.rvemat".into());
                 assert!(
-                    prepare_type(
+                    prepare_cpu_type(
                         &resources,
                         &ty,
                         &mut set,

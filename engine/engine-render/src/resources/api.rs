@@ -2,6 +2,27 @@
 
 use crate::*;
 
+fn supports_bc(
+    enabled: bool,
+    features: vk::FormatFeatureFlags,
+    (w, h, levels): (u32, u32, u32),
+    properties: impl FnOnce() -> Result<vk::ImageFormatProperties, vk::Result>,
+) -> Result<bool, RenderError> {
+    let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+        | vk::FormatFeatureFlags::TRANSFER_DST;
+    if !enabled || !features.contains(required) {
+        return Ok(false);
+    }
+    match properties() {
+        Ok(p) => {
+            Ok(w <= p.max_extent.width && h <= p.max_extent.height && levels <= p.max_mip_levels)
+        }
+        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Renderer {
     /// Upload one vertex stream and additional triangle lists sharing it.
     pub fn create_mesh_with_lods(
@@ -305,35 +326,28 @@ impl Renderer {
         };
         let instance = self.instance()?;
         let gpu = self.physical_device;
-        let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
-            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
-            | vk::FormatFeatureFlags::TRANSFER_DST;
-        // SAFETY: the device is owned by this instance and all calls only query capabilities.
+        // SAFETY: the selected physical device belongs to this instance.
         let direct = unsafe {
-            instance
-                .get_physical_device_features(gpu)
-                .texture_compression_bc
-                != 0
-                && instance
+            supports_bc(
+                instance
+                    .get_physical_device_features(gpu)
+                    .texture_compression_bc
+                    != 0,
+                instance
                     .get_physical_device_format_properties(gpu, format)
-                    .optimal_tiling_features
-                    .contains(required)
-                && match instance.get_physical_device_image_format_properties(
-                    gpu,
-                    format,
-                    vk::ImageType::TYPE_2D,
-                    vk::ImageTiling::OPTIMAL,
-                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                    vk::ImageCreateFlags::empty(),
-                ) {
-                    Ok(p) => {
-                        w <= p.max_extent.width
-                            && h <= p.max_extent.height
-                            && levels <= p.max_mip_levels
-                    }
-                    Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => false,
-                    Err(e) => return Err(e.into()),
-                }
+                    .optimal_tiling_features,
+                (w, h, levels),
+                || {
+                    instance.get_physical_device_image_format_properties(
+                        gpu,
+                        format,
+                        vk::ImageType::TYPE_2D,
+                        vk::ImageTiling::OPTIMAL,
+                        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                        vk::ImageCreateFlags::empty(),
+                    )
+                },
+            )?
         };
         let slot = self.reserve_texture_slot()?;
         let rgba;
@@ -344,7 +358,7 @@ impl Renderer {
             (texture_format(space), rgba.as_slice())
         };
         let (image, serial) =
-            self.upload_image(storage, levels, w, h, bytes, TextureRole::Normal)?;
+            self.upload_image(storage, levels, w, h, bytes, MipSource::AllLevels)?;
         let mut texture = self.finish_texture(image, space, serial, slot);
         texture.reconstruct_z = format == vk::Format::BC5_UNORM_BLOCK;
         self.textures.push(Some(Arc::new(texture)));
@@ -370,8 +384,7 @@ impl Renderer {
             width,
             height,
             levels,
-            // The role of data that already holds every level.
-            TextureRole::Normal,
+            MipSource::AllLevels,
         )?;
         let texture = self.finish_texture(image, TextureColorSpace::Srgb, upload_serial, slot);
         self.textures.push(Some(Arc::new(texture)));
@@ -575,7 +588,7 @@ impl Renderer {
             width,
             height,
             rgba,
-            TextureRole::Color,
+            MipSource::BaseLevel,
         )?;
         let (pool, set) = match allocate_image_set(&device, image_set_layout, image.view, sampler) {
             Ok(resources) => resources,
@@ -871,4 +884,48 @@ impl Renderer {
             _ => Ok(()),
         }
     }
+}
+
+#[test]
+fn partial_bc_support_is_independent_of_descriptor_slots() {
+    use vk::FormatFeatureFlags as F;
+    let full = F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR | F::TRANSFER_DST;
+    let properties = || {
+        Ok(vk::ImageFormatProperties {
+            max_extent: vk::Extent3D {
+                width: 8,
+                height: 8,
+                depth: 1,
+            },
+            max_mip_levels: 4,
+            ..Default::default()
+        })
+    };
+    let size = (8, 8, 4);
+    for bindless in [false, true] {
+        let slots = bindless.then(|| SlotTable::new(1));
+        for (flags, direct) in [
+            (full, true),
+            (full & !F::TRANSFER_DST, false),
+            (full & !F::SAMPLED_IMAGE_FILTER_LINEAR, false),
+            (F::empty(), false),
+        ] {
+            let held = slots.as_ref().map(|s| s.allocate_texture().unwrap());
+            assert_eq!(supports_bc(true, flags, size, properties).unwrap(), direct);
+            if let Some(table) = &slots {
+                assert!(table.allocate_texture().is_err());
+                drop(held);
+                assert_eq!(table.allocate_texture().unwrap().index(), 0);
+            }
+        }
+    }
+    assert!(!supports_bc(false, full, size, || unreachable!()).unwrap());
+    assert!(!supports_bc(true, full, (16, 8, 5), properties).unwrap());
+    assert!(
+        !supports_bc(true, full, size, || Err(
+            vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+        ))
+        .unwrap()
+    );
+    assert!(supports_bc(true, full, size, || Err(vk::Result::ERROR_DEVICE_LOST)).is_err());
 }
