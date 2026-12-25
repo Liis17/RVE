@@ -37,6 +37,9 @@ layout(location = 8) out vec4 out_current_clip;
 layout(location = 9) out vec4 out_previous_clip;
 layout(location = 10) out vec4 out_tangent;
 layout(location = 11) flat out vec2 out_instance_film;
+#ifdef BINDLESS
+layout(location = 12) flat out uint out_material_index;
+#endif
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
     mat4 view_projection;
@@ -106,6 +109,9 @@ void main() {
     }
     out_world_position = world_position.xyz;
     out_instance_film = vec2(in_normal_from_model_0.w, in_normal_from_model_1.w);
+#ifdef BINDLESS
+    out_material_index = uint(in_normal_from_model_2.w);
+#endif
     out_normal = normal_from_model * in_normal;
     out_uv = in_uv;
     out_color = in_color;
