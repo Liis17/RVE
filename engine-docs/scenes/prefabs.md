@@ -52,7 +52,7 @@ Declare the file in `[[assets]]`, then add `[[instances]]` with required unique 
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `model` | path | inherited | Declared FBX model |
+| `model` | path | inherited | Declared `.fbx`, `.gltf`, `.glb` or `.rvetree` model |
 | `texture` | path | inherited | Declared PNG image |
 | `material` | table | inherited | Merge [material fields](components.md) individually |
 | `materials` | paths | inherited | Replace all part assignments |

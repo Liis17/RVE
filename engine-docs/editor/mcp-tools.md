@@ -1004,7 +1004,7 @@ Returns `path`. **Possible failure** — Path outside Assets.
 
 `rename_asset(path: string, new_path: string)`
 
-Rename a file or folder within Assets. Requires `assets`.
+Rename a file or folder within Assets. References in scenes and URIs inside glTF models are not updated; use the Project panel for that. Requires `assets`.
 
 | Field | JSON type and limits | Default |
 |---|---|---|

@@ -4,7 +4,7 @@ Parent: [[Index]]
 
 ## Назначение
 
-`sandbox` — оконное приложение и ручная проверка рабочего пути RVE: время, окно, рисование мешей с текстурой и светом через Vulkan, загрузка моделей FBX, деревьев .rvetree и текстур PNG через фоновый сервис ресурсов, аргументы запуска и изменение размера.
+`sandbox` — оконное приложение и ручная проверка рабочего пути RVE: время, окно, рисование мешей с текстурой и светом через Vulkan, загрузка моделей FBX и glTF, деревьев .rvetree и текстур PNG через фоновый сервис ресурсов, аргументы запуска и изменение размера.
 
 ## Источники
 
@@ -33,7 +33,7 @@ Parent: [[Index]]
 | `--post-process /путь.postprocess` | Загружает настройки постобработки из assets; требует расширение `.postprocess`. LUT `color_grading.lut` читается при запуске; ошибка чтения или разбора даёт код 2, см. [[EnginePostProcess]] |
 | `--resize-test` | Запускает сценарий изменения размера и сворачивания/восстановления |
 | `--scene triangle\|cube\|shadows\|materials\|clustered\|particles\|stress\|terrain` | Демонстрационная сцена; по умолчанию `shadows` |
-| `--model /путь.fbx` или `--model /путь.rvetree` | Модель FBX или [[Engine/EngineTree]] из `assets`; сочетание допустимо со сценами `cube`, `shadows` и `materials`, но не с `triangle` |
+| `--model /путь` (`.fbx`, `.gltf`, `.glb` или `.rvetree`) | Модель FBX, glTF или [[Engine/EngineTree]] из `assets`; сочетание допустимо со сценами `cube`, `shadows` и `materials`, но не с `triangle` |
 | `--texture /путь.png` | PNG из `assets`, заменяющий base-color map всех мешей сцены или модели |
 | `--environment procedural\|/путь.hdr` | Использует procedural sky либо Radiance `.hdr` из `assets` для IBL и skybox; поддерживает end-to-end проверку с `--resize-test` |
 | `--debug-view lit\|wireframe\|normals\|overdraw\|lod\|cascades` | Выбирает вид renderer для `--scene terrain`; по умолчанию `lit` |

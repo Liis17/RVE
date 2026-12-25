@@ -4,20 +4,55 @@ Keep source files under `Assets/` and reference them by virtual path. A scene de
 
 ## Concepts
 
-A mesh renderer draws FBX parts with imported materials or [tree models](../rendering/trees.md) with generated bark and foliage. Mesh foliage types of a [terrain](terrain.md) accept the same two model formats. Use a base-color override for a shared model with different artwork. An environment supplies lighting and can also draw a skybox.
+A mesh renderer draws the parts of an FBX or glTF 2.0 model (`.fbx`, `.gltf`, `.glb`) with imported materials, or a [tree model](../rendering/trees.md) with generated bark and foliage. Mesh foliage types of a [terrain](terrain.md) accept the same formats. Use a base-color override for a shared model with different artwork. An environment supplies lighting and can also draw a skybox.
 
 ## Reference
 
-### FBX geometry and materials
+### Models
 
 | Field | Type | Default | Limits and meaning |
 |---|---|---|---|
-| `model` | path | required | FBX mesh or .rvetree model |
+| `model` | path | required | `.fbx`, `.gltf`, `.glb` or `.rvetree` model |
 | `texture` | path | imported | Base-color PNG override |
 | `materials` | paths | [] | Material slots in model part order, empty string preserves the original material |
 | `material` | table | inherited | [Individual property overrides](components.md) |
 
-The importer converts source axes to Y-up. Skinned vertices keep the four largest influences with normalized weights. Animation stacks supply named clips. Prebuilt version 1 models use the same reference and are detected by content. Their 256 MiB limit does not apply to source FBX.
+The importer converts FBX source axes to Y-up; glTF is Y-up already. Skinned vertices keep the four largest influences with normalized weights. FBX animation stacks and glTF animations supply named clips.
+
+`rve-build` converts FBX and glTF models to prebuilt version 2 models. A release keeps the original path, for example `/models/crate.gltf`, and the player detects the prebuilt format by content. A prebuilt model is limited to 256 MiB; the limit does not apply to source files. Models of any other prebuilt version are rejected: rebuild the release with the `rve-build` of the same SDK.
+
+### glTF 2.0
+
+Export `.gltf` with separate files, `.gltf` with embedded data or `.glb`. The scene, `lod_group`, foliage and `animator.clips` use the model path the same way as for FBX.
+
+| Feature | Behavior |
+|---|---|
+| Scene | The default scene, otherwise the first one. A file without scenes is loaded whole |
+| Primitives | Triangles, strips and fans. Points and lines are skipped. Parts follow file node order, then primitive order; `materials` uses this order |
+| Node transforms | Baked into the parts. Mirrored nodes keep front faces and normal maps correct |
+| Normals and tangents | Read from the file. Missing normals become flat; missing tangents are generated when the part has UVs |
+| Accessors | Sparse and normalized integer accessors are supported |
+| Skins | All `JOINTS_n`/`WEIGHTS_n` sets, reduced to the four largest influences. The transform of the skinned mesh node is ignored, as the specification requires |
+| Animations | Translation, rotation and scale. STEP and CUBICSPLINE are converted to linear keys, CUBICSPLINE at 60 keys per second |
+| Names | Unnamed nodes and animations become `node_N` and `animation_N` with the file index. Repeated names get `_1`, `_2` and so on. Clips bind to bones by these names |
+| Material | Base color, metallic-roughness, normal with `scale`, occlusion with `strength`, emissive, `doubleSided` |
+| Alpha | `OPAQUE`, `MASK` with `alphaCutoff` (0.5 by default) and `BLEND` |
+| Images | PNG and JPEG from files, data URIs or buffer views |
+| Extensions | `KHR_texture_transform`, `KHR_materials_emissive_strength` |
+
+These cases stop the import with an error that names the model:
+
+- `extensionsRequired` lists any other extension, for example Draco or meshopt compression.
+- A URI is absolute, has a scheme other than `data:` or leaves `Assets/`. Use a path relative to the model with `/` separators.
+- A buffer is missing or shorter than declared, an accessor leaves its buffer, or the node hierarchy has a cycle.
+- Textures of one material use different UV sets or different `KHR_texture_transform` values. The engine stores one UV set per vertex.
+- A sampler uses `CLAMP_TO_EDGE` or `MIRRORED_REPEAT` and the UVs leave the 0–1 range. The engine always repeats textures. Inside 0–1 these modes are accepted.
+- A factor or `alphaCutoff` is outside 0–1. HDR emission needs `KHR_materials_emissive_strength`.
+- A `matrix` of a skeleton or animated node has shear and cannot be split into translation, rotation and scale.
+
+These features are ignored without an error: vertex colors, morph targets, cameras, lights, nearest filtering and optional extensions such as clearcoat or unlit.
+
+The editor watches buffers and images next to the model and reloads it when they change. Renaming or moving a file in the Project panel with **Update references** rewrites the URIs inside `.gltf` and `.glb`; moving the model itself recalculates them. A release contains the prebuilt model and its external PNG files. Buffers and JPEG images are stored inside the prebuilt model, JPEG as lossless PNG.
 
 ### PNG textures
 
@@ -29,7 +64,7 @@ The importer converts source axes to Y-up. Skinned vertices keep the four larges
 | `emissive_texture` | path | inherited | Emission map |
 | `occlusion_texture` | path | inherited | Ambient occlusion map |
 
-The decoder expands indexed images and converts pixels to RGBA with a 512 MiB budget. Embed PNG data in the FBX or keep external files beside it or in the relative directories used by the exporter. On failure check the paths reported by the loader.
+The decoder expands indexed images and converts pixels to RGBA with a 512 MiB budget. JPEG is accepted only as an image of a glTF model; scene and material fields need PNG. Embed PNG data in the FBX or keep external files beside it or in the relative directories used by the exporter. On failure check the paths reported by the loader.
 
 ### Radiance HDR environments
 
@@ -67,6 +102,101 @@ id = "box"
 position = [0.0, 0.0, -4.0]
 [objects.mesh_renderer]
 model = "/models/cube.fbx"
+```
+
+### Write a minimal glTF model
+
+Save this self-contained triangle as `Assets/models/sail.gltf`.
+
+```json
+{
+  "asset": { "version": "2.0" },
+  "scene": 0,
+  "scenes": [{ "nodes": [0] }],
+  "nodes": [{ "name": "Sail", "mesh": 0 }],
+  "meshes": [{
+    "primitives": [{
+      "attributes": { "POSITION": 0, "TEXCOORD_0": 1 },
+      "indices": 2,
+      "material": 0
+    }]
+  }],
+  "materials": [{
+    "name": "Canvas",
+    "doubleSided": true,
+    "pbrMetallicRoughness": {
+      "baseColorFactor": [0.9, 0.3, 0.1, 1.0],
+      "metallicFactor": 0.0,
+      "roughnessFactor": 0.8
+    }
+  }],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-1, 0, 0], "max": [1, 1.5, 0] },
+    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2" },
+    { "bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR" }
+  ],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+    { "buffer": 0, "byteOffset": 36, "byteLength": 24 },
+    { "buffer": 0, "byteOffset": 60, "byteLength": 6 }
+  ],
+  "buffers": [{
+    "byteLength": 66,
+    "uri": "data:application/octet-stream;base64,AACAvwAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAwD8AAAAAAAAAAAAAgD8AAIA/AACAPwAAAD8AAAAAAAABAAIA"
+  }]
+}
+```
+
+Save this scene as `Assets/scenes/main.rvescene`.
+
+```toml
+[[assets]]
+path = "/models/sail.gltf"
+[[objects]]
+id = "view"
+[objects.camera]
+[[objects]]
+id = "sail"
+[objects.transform]
+position = [0.0, -0.5, -4.0]
+[objects.mesh_renderer]
+model = "/models/sail.gltf"
+```
+
+### Use an exported glTF character with separate files
+
+Export the character as **glTF Separate** so that the folder looks like this:
+
+```text
+Assets/models/hero/hero.gltf
+Assets/models/hero/hero.bin
+Assets/models/hero/skin.jpg
+Assets/models/hero/skin_normal.png
+Assets/anims/run.glb
+```
+
+`hero.gltf` contains a skin and an animation named `Idle`; `run.glb` contains one animation for the same bone names. Declare only the models: buffers and images are found through the URIs. The material override changes only the alpha test; other imported values stay.
+
+```toml
+[[assets]]
+path = "/models/hero/hero.gltf"
+[[assets]]
+path = "/anims/run.glb"
+[[objects]]
+id = "view"
+[objects.transform]
+position = [0.0, 1.0, 4.0]
+[objects.camera]
+[[objects]]
+id = "hero"
+[objects.mesh_renderer]
+model = "/models/hero/hero.gltf"
+[objects.mesh_renderer.material]
+alpha_mode = "mask"
+alpha_cutoff = 0.4
+[objects.animator]
+clips = ["/anims/run.glb"]
+default_motion = "Idle"
 ```
 
 ### Minimal panorama and texture override
@@ -130,7 +260,7 @@ roughness = 0.45
 
 ## Pitfalls
 
-Keep the source FBX for editing. Replacing a texture does not require changing the scene's model path. A missing external image can prevent a prebuilt model from loading.
+Keep the source model for editing. Replacing a texture does not require changing the scene's model path. A missing external image can prevent a prebuilt model from loading.
 
 ## See also
 

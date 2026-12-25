@@ -4,7 +4,7 @@ Build an object hierarchy in edit mode. The last selected object is active. Insp
 
 ## Concepts
 
-Use **GameObject** to create an empty object, Camera, Directional Light, Point Light, Spot Light, Terrain, Environment, Volumetric Fog or a mesh from an FBX or a [tree model](../rendering/trees.md). Only one Environment is available. Hierarchy also offers Cube, Pyramid, Sphere and Capsule primitives. First use creates reusable models under `Assets/RVE Primitives/`.
+Use **GameObject** to create an empty object, Camera, Directional Light, Point Light, Spot Light, Terrain, Environment, Volumetric Fog or a mesh from an FBX, a glTF (`.gltf`, `.glb`) or a [tree model](../rendering/trees.md). Only one Environment is available. Hierarchy also offers Cube, Pyramid, Sphere and Capsule primitives. First use creates reusable models under `Assets/RVE Primitives/`.
 
 ## Reference
 
