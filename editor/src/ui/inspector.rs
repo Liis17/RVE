@@ -4002,7 +4002,7 @@ fn show_spline(ui: &mut egui::Ui, state: &mut EditorState, id: &str, spline: &Sp
                 let button = egui::Button::new("Edit Points").selected(editing);
                 if ui
                     .add(button)
-                    .on_hover_text("Move, insert and delete points in Scene. Esc leaves the mode")
+                    .on_hover_text("Move, insert and delete points in Scene. Needs a visible Scene tab. Esc leaves the mode")
                     .clicked()
                 {
                     scene_view::spline_tools::toggle(state);

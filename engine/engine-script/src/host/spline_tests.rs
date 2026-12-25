@@ -245,7 +245,7 @@ fn lua_errors_name_the_problem_and_change_nothing() {
     {"integer index from 1", function() path:spline_remove_point() end},
     {"expects a point table", function() path:spline_insert_point(3) end},
     {"needs a position", function() path:spline_insert_point({}) end},
-    {"unknown field \"x\"", function() path:spline_insert_point({x=1, y=2, z=3}) end},
+    {"unknown field \"x\"", function() path:spline_insert_point({x=1}) end},
     {"finite", function() path:spline_set_point(1, {position = {x=0/0, y=0, z=0}}) end},
     {"no spline", function() bare:spline_insert_point(point) end},
     {"expects a table", function() path:set_spline(3) end},
@@ -361,4 +361,41 @@ fn spawned_and_dead_objects_have_no_spline_access() {
             .iter()
             .any(|message| message == "done")
     );
+}
+
+/// Примеры публичной документации выполняются как есть.
+#[test]
+fn documented_lua_examples_run() {
+    let page = include_str!("../../../../engine-docs/scripting/lua/splines.md");
+    let examples = page
+        .split("```lua")
+        .skip(1)
+        .map(|block| block.split("```").next().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(examples.len(), 2);
+    for (index, source) in examples.into_iter().enumerate() {
+        let scene = format!("{SCENE}{LUA_SCRIPT}").replace("id = \"path\"", "id = \"loop\"");
+        let document = SceneDocument::parse("test.rvescene", &scene).unwrap();
+        let mut world = World::from_document(&document).unwrap();
+        let sources = BTreeMap::from([("driver.lua".to_owned(), source)]);
+        let mut host = ScriptHost::load(&world, "scene", &sources, None).unwrap();
+        let mut log = messages(&mut world, &mut host);
+        for _ in 0..30 {
+            log.extend(messages(&mut world, &mut host));
+        }
+        let object = |id: &str| world.object_by_id(id).unwrap();
+        if index == 0 {
+            let path = object("loop");
+            let start = world
+                .current_world_matrix(path.handle)
+                .unwrap()
+                .transform_point3(glam::Vec3::ZERO);
+            let driver = object("driver").transform;
+            assert!(driver.position.distance(start) > 0.5);
+            assert_ne!(driver.rotation_deg, glam::Vec3::ZERO);
+        } else {
+            assert_eq!(object("driver").spline.as_ref().unwrap().points.len(), 3);
+            assert_eq!(log, ["Route length: 7.0"]);
+        }
+    }
 }

@@ -72,7 +72,7 @@ For a minimal joint, add Collider and Rigid Body to a cube, then **Add Component
 
 Scene draws the line of every spline. Turn **Splines** off in **Overlays** to see only those of selected objects. A selected object also shows its points and Bezier handles.
 
-With **Edit Points** on, clicks and drags in Scene act on the points of the active object:
+With **Edit Points** on and the Scene tab visible, clicks and drags in Scene act on the points of the active object:
 
 | Action | Result |
 |---|---|
@@ -83,7 +83,7 @@ With **Edit Points** on, clicks and drags in Scene act on the points of the acti
 | Delete | Delete the selected point. The object is not deleted, even without a selected point |
 | Escape | Leave the mode and keep the object selected |
 
-Selecting another object, opening another scene, a modal window and Play also leave the mode. The point selection is cleared when the number of points changes, including after Undo and Redo.
+Selecting another object, opening another scene, hiding the Scene tab, choosing a terrain tool, a modal window and Play also leave the mode. The point selection is cleared when the number of points changes, including after Undo and Redo.
 
 ### Particle emitter wind
 

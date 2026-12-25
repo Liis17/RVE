@@ -4664,13 +4664,7 @@ impl ScriptTransaction {
                 "spline cannot have more than {MAX_SPLINE_POINTS} points"
             ));
         }
-        let finite = point.is_none_or(|point| {
-            [point.position, point.in_tangent, point.out_tangent]
-                .iter()
-                .flatten()
-                .all(|value| value.is_finite())
-        });
-        if !finite {
+        if point.is_some_and(|point| point.non_finite_field().is_some()) {
             return Err("spline point must contain finite numbers".to_owned());
         }
         if !self.component_writes.splines.contains_key(&handle) {

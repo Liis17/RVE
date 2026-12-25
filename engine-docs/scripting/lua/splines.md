@@ -128,9 +128,9 @@ function Follow:on_update(dt)
   if not sample then return end
   self.distance = sample.distance
   self.object:set_world_position(sample.position)
-  local forward = sample.tangent
-  self.object:set_world_rotation(
-    rve.look_rotation(rve.vec3(forward.x, forward.y, forward.z), rve.vec3(0, 1, 0)))
+  local forward = rve.vec3(sample.tangent.x, sample.tangent.y, sample.tangent.z)
+  local angles = rve.quat_to_euler(rve.look_rotation(forward, rve.vec3(0, 1, 0)))
+  self.object:set_world_rotation({ x = angles.x, y = angles.y, z = angles.z })
 end
 
 return Follow

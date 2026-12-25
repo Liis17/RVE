@@ -72,6 +72,18 @@ impl SplinePoint {
         }
     }
 
+    /// Имя первого поля с NaN или бесконечностью.
+    pub fn non_finite_field(&self) -> Option<&'static str> {
+        [
+            ("position", self.position),
+            ("in_tangent", self.in_tangent),
+            ("out_tangent", self.out_tangent),
+        ]
+        .into_iter()
+        .find(|(_, value)| !value.iter().all(|number| number.is_finite()))
+        .map(|(field, _)| field)
+    }
+
     fn has_tangents(&self) -> bool {
         !is_zero(&self.in_tangent) || !is_zero(&self.out_tangent)
     }
@@ -100,14 +112,9 @@ pub fn spline_problem(spline: &SplineComponent) -> Option<String> {
         ));
     }
     spline.points.iter().enumerate().find_map(|(index, point)| {
-        [
-            ("position", point.position),
-            ("in_tangent", point.in_tangent),
-            ("out_tangent", point.out_tangent),
-        ]
-        .into_iter()
-        .find(|(_, value)| !value.iter().all(|number| number.is_finite()))
-        .map(|(field, _)| format!("spline.points[{index}].{field} должен содержать конечные числа"))
+        point
+            .non_finite_field()
+            .map(|field| format!("spline.points[{index}].{field} должен содержать конечные числа"))
     })
 }
 

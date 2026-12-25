@@ -322,6 +322,9 @@ pub(super) fn show(
     view_projection: Mat4,
     rect: Rect,
 ) -> bool {
+    if ui.ctx().memory(|memory| memory.top_modal_layer().is_some()) {
+        hide(state);
+    }
     sync(state);
     let Some(id) = state.spline_edit.as_ref().map(|edit| edit.object.clone()) else {
         return false;
@@ -345,6 +348,7 @@ pub(super) fn show(
         )
     });
     let mut dragged = None;
+    let mut missed = None;
     if let Some(edit) = &mut state.spline_edit
         && let Some((index, part)) = edit.selected
         && let Some((drag, start)) = edit.drag.take()
@@ -379,7 +383,9 @@ pub(super) fn show(
     {
         if !modifiers.shift {
             let hit = hit_part(spline, matrix, view_projection, rect, pointer);
-            if let Some(edit) = &mut state.spline_edit {
+            if hit.is_none() {
+                missed = Some(pointer);
+            } else if let Some(edit) = &mut state.spline_edit {
                 edit.selected = hit;
             }
         } else if let Some((segment, u)) = hit_line(spline, matrix, view_projection, rect, pointer)
@@ -401,16 +407,23 @@ pub(super) fn show(
     };
     let local = part_position(&point, part);
     let origin = matrix.transform_point3(local);
-    let painter = ui.painter_at(rect);
-    if let Some(at) = to_screen(view_projection, rect, origin) {
-        painter.circle(at, 6.0, ACTIVE_COLOR, Stroke::new(1.0, Color32::BLACK));
-    }
     let frame = GizmoFrame {
         origin,
         axes: gizmo_axes(matrix, GizmoTool::Move, state.space).1,
         length: origin.distance(state.camera.eye()) * HANDLE_SCREEN_FRACTION,
     };
     let gizmo = Projected::new(GizmoTool::Move, frame, [1.0; 3], view);
+    // Щелчок по стрелке без движения выбор не снимает.
+    if missed.is_some_and(|at| gizmo.hit(at).is_none()) {
+        if let Some(edit) = &mut state.spline_edit {
+            edit.selected = None;
+        }
+        return true;
+    }
+    let painter = ui.painter_at(rect);
+    if let Some(at) = to_screen(view_projection, rect, origin) {
+        painter.circle(at, 6.0, ACTIVE_COLOR, Stroke::new(1.0, Color32::BLACK));
+    }
     let starting = response.drag_started_by(egui::PointerButton::Primary);
     let probe = if starting {
         ui.input(|input| input.pointer.press_origin())

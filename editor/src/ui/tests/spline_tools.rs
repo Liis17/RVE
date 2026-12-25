@@ -119,6 +119,43 @@ fn dragging_a_point_under_a_transformed_parent_is_one_undo_step() {
 }
 
 #[test]
+fn clicking_an_arrow_keeps_the_point_and_a_miss_clears_it() {
+    let (mut h, id) = harness(default_spline());
+    let at = point_on_screen(&mut h, &id, [1.0, 0.0, 0.0]);
+    h.click(at, scene_view::show);
+    let origin = matrix(&mut h, &id).transform_point3(Vec3::X);
+    let length = origin.distance(h.state.camera.eye()) * 0.18;
+    let arrow = on_screen(&h, origin + Vec3::Y * length * 0.8);
+    h.click(arrow, scene_view::show);
+    assert_eq!(selected(&h), Some((1, Part::Point)));
+    h.click(pos2(30.0, 60.0), scene_view::show);
+    assert_eq!(selected(&h), None);
+}
+
+#[test]
+fn a_terrain_tool_replaces_point_mode() {
+    let mut h = terrain_brush_harness();
+    let id = h.scene().selection().unwrap().to_owned();
+    h.scene_mut()
+        .set_component(&id, Component::Spline(default_spline()))
+        .unwrap();
+    spline_tools::toggle(&mut h.state);
+    h.labels(Vec::new(), scene_view::show);
+    assert!(h.state.spline_edit.is_some());
+    let labels = h.labels(Vec::new(), scene_view::show);
+    let (_, rect) = labels
+        .iter()
+        .find(|(text, _)| text == "Edit Chunks")
+        .unwrap();
+    h.click(rect.center(), scene_view::show);
+    assert!(h.state.terrain_chunk_editing);
+    assert!(h.state.spline_edit.is_none());
+    spline_tools::toggle(&mut h.state);
+    assert!(!h.state.terrain_chunk_editing);
+    assert!(h.state.spline_edit.is_some());
+}
+
+#[test]
 fn a_world_axis_drag_accounts_for_parent_rotation_and_scale() {
     let (mut h, id) = harness(default_spline());
     h.state.space = crate::viewport::gizmo::GizmoSpace::Global;
@@ -225,8 +262,21 @@ fn point_mode_ends_on_escape_other_selection_modal_and_play() {
     h.panel(Vec::new(), scene_view::show);
     assert!(h.state.spline_edit.is_none());
 
+    // Любое модальное окно, а не только сборка и генератор.
     h.scene_mut().select(Some(&id));
     spline_tools::toggle(&mut h.state);
+    for _ in 0..2 {
+        h.panel(Vec::new(), |ui, state| {
+            egui::Modal::new(egui::Id::new("prompt")).show(ui.ctx(), |ui| ui.label("Prompt"));
+            scene_view::show(ui, state);
+        });
+    }
+    assert!(h.state.spline_edit.is_none());
+    h.panel(Vec::new(), scene_view::show);
+    h.panel(Vec::new(), scene_view::show);
+
+    spline_tools::toggle(&mut h.state);
+    assert!(h.state.spline_edit.is_some());
     h.state.terrain_generate.confirmation = Some(crate::terrain_generate::Kind::Generate);
     h.panel(Vec::new(), scene_view::show);
     assert!(h.state.spline_edit.is_none());
