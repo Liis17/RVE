@@ -810,14 +810,17 @@ impl PhysicsWorld {
             if !body.held && self.pending_regions.is_empty() {
                 continue;
             }
-            let held = body.kind == BodyKind::Dynamic && !self.pending_regions.is_empty() && {
-                let aabb = match body.aabb {
-                    Some(aabb) => aabb,
-                    None => body.collider_aabb()?,
+            let held = body.kind == BodyKind::Dynamic
+                && body.collider.enabled
+                && !self.pending_regions.is_empty()
+                && {
+                    let aabb = match body.aabb {
+                        Some(aabb) => aabb,
+                        None => body.collider_aabb()?,
+                    };
+                    let velocity = body.linear_velocity + self.gravity * (body.gravity_scale * dt);
+                    self.pending_regions.overlaps(swept(aabb, velocity * dt))
                 };
-                let velocity = body.linear_velocity + self.gravity * (body.gravity_scale * dt);
-                self.pending_regions.overlaps(swept(aabb, velocity * dt))
-            };
             if body.held && !held {
                 released.push(body.handle);
             }

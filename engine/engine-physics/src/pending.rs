@@ -375,6 +375,43 @@ mod tests {
     }
 
     #[test]
+    fn disabled_collider_does_not_wait_for_unrequested_terrain() {
+        let (mut driver, handles) = pending_driver(vec![ball(at(-40.0, 3.0, 40.0))]);
+        let body = handles[0];
+        driver
+            .advance_step(
+                DT,
+                [
+                    PhysicsCommand::SetColliderEnabled {
+                        body,
+                        enabled: false,
+                    },
+                    PhysicsCommand::Teleport {
+                        body,
+                        pose: at(40.0, 3.0, 40.0),
+                    },
+                ],
+            )
+            .unwrap();
+        steps(&mut driver, 3);
+        assert_eq!(driver.world().body_is_held(body), Some(false));
+        let y = position(&driver, body).y;
+        assert!(y < 3.0);
+        driver
+            .advance_step(
+                DT,
+                [PhysicsCommand::SetColliderEnabled {
+                    body,
+                    enabled: true,
+                }],
+            )
+            .unwrap();
+        steps(&mut driver, 3);
+        assert_eq!(driver.world().body_is_held(body), Some(true));
+        assert_eq!(position(&driver, body).y, y);
+    }
+
+    #[test]
     fn character_waits_for_the_ground_and_walks_after_it_appears() {
         let controller = CharacterController::new(0.5, 1.0, 0.3, 45.0, 0.2, 0.01, 1.0).unwrap();
         let mut desc = BodyDesc::new(
